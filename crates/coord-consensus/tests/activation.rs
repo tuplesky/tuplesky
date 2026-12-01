@@ -12372,6 +12372,259 @@ fn a_submission_is_held_over_an_accepted_nothing_and_refused_over_a_committed_on
     );
 }
 
+/// task-d121, C5b (#315 review, #328's item 7): a retry before the
+/// decision is held, not refused, at a leader holding the nothing at
+/// ACCEPT and at a follower holding its marker at PRE-ACCEPT. Three
+/// voters: `H` (r0) alone holds `D`'s payload, and `E` (r2) holds `X`
+/// naming `D`.
+///
+/// - At `b2`, `A` (r1) selects from `{A, E}` with the rule on and makes
+///   `D` a nothing re-proposal; only `A`'s own acceptance is durable. A
+///   retry of `D` reaches `A`, leading: it is neither refused nor
+///   admitted.
+/// - `A` is cut off. At `b3`, `H` selects from `{H, E}` and re-proposes
+///   `D` with its payload. `A` comes back and installs `b3`'s Sync while
+///   the proposal to it is withheld: it holds `D`'s marker at PRE-ACCEPT,
+///   and a second retry there is neither refused nor admitted.
+/// - The proposal is delivered: `A` replaces the nothing, and `D` commits
+///   with its payload at every voter. The retries' answer is `D`'s
+///   release, its result.
+///
+/// **Control** (by mutation): with the gate off, `undecided_nothing`
+/// answered as refused, the leader answers the first retry
+/// `DecidedNothing` at ACCEPT and the test fails there; with the
+/// follower's gate alone off, it fails at the second retry, at
+/// PRE-ACCEPT. Either caller would hold a refusal the commit contradicts.
+///
+/// The state at `b1` is seeded as durable rows, each voter restarted on
+/// them: driven by messages, `E` held `X` at PRE-ACCEPT naming no `D`.
+#[test]
+fn a_retry_before_the_decision_is_held_at_a_leader_and_a_follower_and_d_commits_with_its_payload() {
+    let (h, a, e) = (0usize, 1usize, 2usize);
+    let rules = coord_consensus::SelectionRules {
+        leave_out_unheld: true,
+        decide_nothing: true,
+    };
+    let refused = |cluster: &Cluster, d: CommandId| {
+        cluster
+            .frontend
+            .iter()
+            .filter(|(_, m)| matches!(m, ProtocolMessage::Refused { command, .. } if *command == d))
+            .count()
+    };
+    let mut cluster = Cluster::new(3);
+    // D and X as H takes them, with every frame from H cut: H holds both,
+    // X naming D, on one key.
+    cluster.cut = vec![(0, 1), (0, 2), (1, 0), (2, 0)];
+    let d = cluster.admit_at(1, 1, &[h]);
+    let x = cluster.admit_at(2, 1, &[h]);
+    cluster.settle();
+    let payloads = payload_rows(&cluster.nodes[h].storage);
+    let payload = |c: CommandId| {
+        payloads
+            .iter()
+            .find(|(p, _)| *p == c)
+            .map(|(_, p)| p.clone())
+            .expect("H holds the payload")
+    };
+    let (pd, px) = (payload(d), payload(x));
+    // b1, led by H: its Sync keeps X at ACCEPT naming D, and re-proposes
+    // D, which only H holds. Every voter holds X.
+    let b1 = ballot(1, 0);
+    let accepted = |deps: Vec<CommandId>, p: &coord_consensus::PayloadRecordV1| CommandRecord {
+        phase: Phase::Accept,
+        deps,
+        keys: vec![coord_consensus::CONSERVATIVE_KEY.to_vec()],
+        payload: Some(p.admission_digest()),
+        paths: Vec::new(),
+        synced_seq: Some(1),
+        path: coord_consensus::empty_path(),
+    };
+    let sync1 = SyncDecision {
+        ballot: b1,
+        source_ballot: ballot(0, 0),
+        entries: [(
+            x,
+            coord_consensus::SyncEntry {
+                deps: vec![d],
+                seqnum: 1,
+                ..sync_entry(x, Phase::Accept, px.admission_digest())
+            },
+        )]
+        .into(),
+        reproposed: [d].into(),
+        counted: Default::default(),
+        nothing: Default::default(),
+    };
+    for i in [h, a, e] {
+        cluster.crash(i);
+        let mut updates = vec![
+            coord_consensus::rows::promise_update(
+                epoch(),
+                &coord_consensus::PromiseRecordV1 {
+                    promised: b1,
+                    synced: b1,
+                },
+            )
+            .unwrap(),
+            coord_consensus::rows::sync_update(
+                epoch(),
+                &coord_consensus::rows::SyncRecordV1 {
+                    decision: sync1.clone(),
+                },
+            )
+            .unwrap(),
+            coord_consensus::rows::dependency_update(epoch(), &x, &accepted(vec![d], &px)).unwrap(),
+            coord_consensus::rows::payload_update(&x, &px).unwrap(),
+        ];
+        if i == h {
+            updates.push(
+                coord_consensus::rows::dependency_update(epoch(), &d, &accepted(vec![], &pd))
+                    .unwrap(),
+            );
+            updates.push(coord_consensus::rows::payload_update(&d, &pd).unwrap());
+        }
+        let barrier = BarrierId {
+            node_generation: ReplicaIncarnation::new(1).unwrap(),
+            boot_id: BootId([0x5e; 16]),
+            sequence: 1,
+        };
+        cluster.nodes[i].storage.submit(PersistBatch {
+            barrier,
+            base: None,
+            updates,
+        });
+        cluster.nodes[i].storage.complete(barrier);
+        cluster.revive(i, quorum(b1));
+    }
+    cluster.cut.clear();
+    // A fetches nothing it lacks: D's payload stays at H alone.
+    cluster.no_fetch = vec![a, e];
+    assert!(cluster.nodes[e].follower().table().record(&d).is_none());
+    assert!(cluster.nodes[a].follower().table().record(&d).is_none());
+
+    // b2: H is cut off. A campaigns from {A, E} with the rule on, and no
+    // proposal of A's reaches E.
+    cluster.cut = vec![(0, 1), (1, 0), (0, 2), (2, 0)];
+    cluster.drop_proposals = vec![(1, 2)];
+    cluster.nodes[a].follower_mut().set_selection_rules(rules);
+    let b2 = ballot(2, 1);
+    cluster.campaign(a, b2);
+    cluster.settle();
+    if let Some(Role::Follower(f)) = cluster.nodes[a].role.as_mut() {
+        let effects = f.end_report_wait();
+        cluster.handle(a, effects);
+        cluster.settle();
+    }
+    let Some(Role::Leader(l)) = cluster.nodes[a].role.as_mut() else {
+        panic!("A did not lead b2");
+    };
+    let record = l.table().record(&d).cloned();
+    assert!(
+        record
+            .as_ref()
+            .is_some_and(|r| r.is_nothing() && r.phase == Phase::Accept),
+        "A holds D's nothing at ACCEPT: {record:?}"
+    );
+    // The first retry reaches A, leading.
+    let _ = l.take_rejections();
+    cluster.frontend.clear();
+    assert_eq!(cluster.admit_at(1, 1, &[a]), d);
+    let Some(Role::Leader(l)) = cluster.nodes[a].role.as_mut() else {
+        panic!("A stopped leading");
+    };
+    assert_eq!(
+        l.take_rejections(),
+        vec![coord_consensus::Rejection::HeldOverNothing(d)]
+    );
+    assert_eq!(refused(&cluster, d), 0, "held at ACCEPT, not refused");
+    assert!(
+        cluster.nodes[e]
+            .follower()
+            .table()
+            .record(&d)
+            .is_none_or(|r| r.phase < Phase::Accept),
+        "only A's own acceptance of the nothing"
+    );
+
+    // b3: A is cut off, and H, restarted as a follower, campaigns from
+    // {H, E} with the rule on.
+    cluster.cut = vec![(1, 0), (0, 1), (1, 2), (2, 1)];
+    cluster.drop_proposals.clear();
+    cluster.crash(h);
+    cluster.revive(h, quorum(ballot(0, 0)));
+    cluster.nodes[h].follower_mut().set_selection_rules(rules);
+    let b3 = ballot(3, 0);
+    cluster.campaign(h, b3);
+    cluster.settle();
+    if let Some(Role::Follower(f)) = cluster.nodes[h].role.as_mut() {
+        let effects = f.end_report_wait();
+        cluster.handle(h, effects);
+        cluster.settle();
+    }
+    let Some(Role::Leader(l)) = cluster.nodes[h].role.as_ref() else {
+        panic!("H did not lead b3");
+    };
+    let record = l.table().record(&d).cloned();
+    assert!(
+        record.as_ref().is_some_and(|r| !r.is_nothing()),
+        "H re-proposes D with its payload: {record:?}"
+    );
+
+    // A comes back and installs b3's Sync; the proposal of D, and what
+    // would tell it D's decision, are withheld.
+    cluster.cut.clear();
+    cluster.drop_proposals = vec![(0, 1)];
+    cluster.drop_committed = vec![(0, 1)];
+    cluster.settle_resending(3);
+    let record = cluster.nodes[a].follower().table().record(&d).cloned();
+    assert!(
+        record
+            .as_ref()
+            .is_some_and(|r| r.is_nothing() && r.phase == Phase::PreAccept),
+        "A holds D's marker at PRE-ACCEPT: {record:?}"
+    );
+    // The second retry reaches A there.
+    let _ = cluster.nodes[a].follower_mut().take_rejections();
+    assert_eq!(cluster.admit_at(1, 1, &[a]), d);
+    assert_eq!(
+        cluster.nodes[a].follower_mut().take_rejections(),
+        vec![FollowerRejection::HeldOverNothing(d)]
+    );
+    assert_eq!(refused(&cluster, d), 0, "held at PRE-ACCEPT, not refused");
+
+    // The proposal is delivered: D commits with its payload everywhere,
+    // and its release answers the retries.
+    cluster.drop_proposals.clear();
+    cluster.drop_committed.clear();
+    cluster.no_fetch.clear();
+    cluster.settle_resending(5);
+    assert_eq!(refused(&cluster, d), 0, "no refusal the commit contradicts");
+    for (i, node) in cluster.nodes.iter().enumerate() {
+        assert!(node.executed.contains(&d), "voter {i} executed D");
+    }
+    let record = cluster.nodes[a].follower().table().record(&d).cloned();
+    assert!(
+        record.as_ref().is_none_or(|r| !r.is_nothing()),
+        "A replaced the nothing: {record:?}"
+    );
+    assert!(
+        cluster.nodes[h]
+            .released
+            .iter()
+            .any(|r| r.established().command() == d),
+        "H released D"
+    );
+    let Some(Role::Leader(l)) = cluster.nodes[h].role.as_ref() else {
+        panic!("H stopped leading");
+    };
+    assert!(
+        !l.table().decided_nothing(&d),
+        "D decided with its payload: {:?}",
+        l.table().record(&d)
+    );
+}
+
 /// task-d121, C2b (#325): the same at a leader. A voter holding a
 /// committed nothing wins a campaign; a submission of the command to it
 /// as the leader is refused as `DecidedNothing`, and nothing is proposed.
