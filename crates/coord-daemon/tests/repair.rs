@@ -3043,3 +3043,215 @@ fn a_grouped_leader_announces_its_frontier_once_a_turn() {
     assert_eq!(w.executed(), [4, 4, 4]);
     assert!(frontiers(&w) > 0, "no frontier was announced");
 }
+
+/// A protocol batch of `updates` on `applier`'s store, under a barrier
+/// from the runtime's sequences, which the applier's allocator never
+/// reaches.
+fn protocol_batch<P: Persistence>(
+    applier: &mut Applier<P>,
+    updates: Vec<coord_core::effect::StoreUpdate>,
+) {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(coord_core::outbox::RUNTIME_BARRIERS);
+    let store = applier.store_mut();
+    let barrier = coord_core::effect::BarrierId {
+        node_generation: inc(),
+        boot_id: store.boot(),
+        sequence: NEXT.fetch_add(1, Ordering::Relaxed),
+    };
+    store
+        .submit(
+            coord_core::effect::PersistBatch {
+                barrier,
+                base: None,
+                updates,
+            },
+            coord_storage::TransitionKind::Protocol,
+        )
+        .unwrap();
+}
+
+/// An applier over `engine` as it is, opened by a new boot: what a node
+/// reads its records from after a restart.
+fn reopened(engine: ModelEngine, boot: BootId) -> Applier<StoreWorker<ModelEngine>> {
+    let worker = StoreWorker::open(engine, boot, inc(), GroupLimits::default()).unwrap();
+    Applier::new(worker, BarrierAllocator::new(inc(), boot)).unwrap()
+}
+
+/// A caller held at ACCEPT whose release is lost gets the refusal from
+/// its own node's executed nothing, read by command id with no retry
+/// record under its key (task-d121, #328's item 7; the plan's "How the
+/// refusal reaches a caller whose release is lost"). The node reads it so
+/// as it runs, after its store is reopened, and after the same backup is
+/// restored to two successor voters: the executed row and its canonical
+/// digest are what it reads, through the index a store rebuilds when it
+/// opens, not memory.
+///
+/// **Negative control:** a command executed as an ordinary refusal, with
+/// no retry record and its release lost. Its row names the command but
+/// holds another digest, so the node settles nothing from it, as it runs,
+/// after the reopen, or after the restore.
+///
+/// **Control:** with the read by key alone (`RecordReads::read` not
+/// falling back to `nothing_record`), the nothing reads as absent and the
+/// test fails as the node runs, before any reopen.
+#[test]
+fn a_nothing_executed_here_settles_its_caller_after_a_reopen_and_a_restore() {
+    use coord_checkpoint::export::{CheckpointOrigin, ExportLimits, export_shared};
+    use coord_checkpoint::install::{ChunkSet, InstallLimits};
+    use coord_checkpoint::restore::{
+        Artifact, BackupManifestV1, FencingAttestationV1, plan_restore, restore_shared,
+    };
+    use coord_consensus::commands::NOTHING_ADMISSION;
+    use coord_store_api::engine::{LocalEngine as _, SnapshotSource as _, WriteTxn as _};
+    use coord_store_api::registry::{Collection, meta_fields};
+
+    let mut applier = store(BootId([1; 16]));
+    // `D`, decided as nothing: its record at COMMIT under the marker, and
+    // no payload. Its caller's key, `retry_key(1)`, holds no record.
+    let nothing = CommandId::derive(&retry_key(1), &logical(1)).unwrap();
+    let decided = coord_consensus::CommandRecord {
+        phase: coord_consensus::Phase::Commit,
+        deps: Vec::new(),
+        keys: Vec::new(),
+        payload: Some(NOTHING_ADMISSION),
+        paths: Vec::new(),
+        synced_seq: None,
+        path: coord_consensus::empty_path(),
+    };
+    protocol_batch(
+        &mut applier,
+        vec![coord_consensus::rows::dependency_update(epoch(), &nothing, &decided).unwrap()],
+    );
+    let executed = applier.apply_nothing(nothing).unwrap();
+    assert_eq!(
+        executed.result_digest,
+        coord_storage::retry::decided_nothing_digest()
+    );
+    // An ordinary refusal: an establishing operation with no admission,
+    // refused as `AdmissionMismatch`. It too writes no retry record.
+    let refusal = LogicalRequest::new(NS, CanonicalOperation::ConsumeAdmission);
+    let refused = CommandId::derive(&retry_key(2), &refusal).unwrap();
+    let payload = coord_consensus::PayloadRecordV1 {
+        ack_through: 0,
+        retry_key: retry_key(2),
+        logical: postcard::to_allocvec(&refusal).unwrap(),
+        admission: None,
+    };
+    protocol_batch(
+        &mut applier,
+        vec![coord_consensus::rows::payload_update(&refused, &payload).unwrap()],
+    );
+    let ordinary = applier.apply(refused, &payload).unwrap();
+    assert_eq!(ordinary.revision, None);
+    assert_ne!(
+        ordinary.result_digest,
+        coord_storage::retry::decided_nothing_digest()
+    );
+    applier.store_mut().flush().unwrap();
+
+    // What the node's settling turn reads for the two half-held entries.
+    let settles = |applier: &Applier<StoreWorker<ModelEngine>>, when: &str| {
+        let read = RecordReads::default()
+            .read(applier, [(nothing, retry_key(1)), (refused, retry_key(2))]);
+        assert!(read.conflicts.is_empty(), "{when}: {read:?}");
+        let [(settled, record)] = read.records.as_slice() else {
+            panic!("{when}: {read:?}");
+        };
+        assert_eq!((*settled, record.command_id), (nothing, nothing), "{when}");
+        assert_eq!(record.position, executed.position, "{when}");
+        assert_eq!(record.revision, None, "{when}");
+        assert_eq!(
+            record.response,
+            coord_storage::retry::decided_nothing_response(),
+            "{when}"
+        );
+        assert_eq!(
+            record.result_digest,
+            coord_storage::retry::decided_nothing_digest(),
+            "{when}"
+        );
+        // The refusal's row is there, naming its command: it is its digest
+        // that settles nothing.
+        let gated = applier.store().reader().snapshot().unwrap();
+        let row = coord_storage::protocol::executed_record(&gated, &refused)
+            .unwrap()
+            .unwrap_or_else(|| panic!("{when}: the refusal's row"));
+        assert_eq!(row.position, ordinary.position, "{when}");
+        assert!(
+            coord_daemon::settle::nothing_record(&gated, &refused).is_none(),
+            "{when}"
+        );
+    };
+    settles(&applier, "as it runs");
+
+    // The store reopened.
+    let engine = applier.into_store().into_engine();
+    let applier = reopened(engine, BootId([2; 16]));
+    settles(&applier, "after a reopen");
+
+    // The same backup, restored to two successor voters.
+    let engine = applier.into_store().into_engine();
+    let checkpoint = export_shared(
+        &engine.reader().snapshot().unwrap(),
+        CheckpointOrigin {
+            cluster: CLUSTER,
+            domain: DOMAIN,
+        },
+        &ExportLimits::default(),
+    )
+    .unwrap();
+    let successor = ClusterId([0xc5; 16]);
+    let backup = BackupManifestV1::of(&checkpoint.manifest, 1_700_000_000);
+    let fencing = FencingAttestationV1 {
+        abandoned: backup.source,
+        successor,
+        backup: backup.root,
+        action: "revoked the old cluster's node certificates".into(),
+        at: 1_700_000_600,
+    };
+    let plan = plan_restore(
+        &backup,
+        Artifact::Shared,
+        successor,
+        epoch(),
+        Some(&fencing),
+    )
+    .expect("an attested restore into a new cluster");
+    for me in [0x5e, 0x5f] {
+        let mut target = ModelEngine::new();
+        let mut tx = target.begin_write().unwrap();
+        let meta = Collection::MetaV1.id();
+        tx.put(meta, meta_fields::CLUSTER_ID, successor.as_bytes())
+            .unwrap();
+        tx.put(meta, meta_fields::DOMAIN_ID, DOMAIN.as_bytes())
+            .unwrap();
+        tx.put(
+            meta,
+            meta_fields::REPLICA_ID,
+            ReplicaId([me; 16]).as_bytes(),
+        )
+        .unwrap();
+        tx.commit_durable().unwrap();
+        let mut chunks = ChunkSet::for_manifest(&checkpoint.manifest).unwrap();
+        for chunk in &checkpoint.chunks {
+            chunks
+                .accept(&checkpoint.manifest, chunk.encode().unwrap())
+                .unwrap();
+        }
+        restore_shared(
+            &mut target,
+            &checkpoint.manifest,
+            chunks,
+            &plan,
+            &fencing,
+            &InstallLimits {
+                rows_per_commit: 4,
+                bytes_per_commit: 4096,
+            },
+        )
+        .expect("the restore");
+        let restored = reopened(target, BootId([me; 16]));
+        settles(&restored, &format!("restored to {me:#x}"));
+    }
+}
