@@ -117,6 +117,11 @@ fn membership() -> Membership {
 }
 
 fn identity(me: u8) -> ConfigurationIdentity {
+    identity_on(me, coord_types::ids::StoreInstanceId(r(me).0))
+}
+
+/// [`identity`], on the store `store`.
+fn identity_on(me: u8, store: coord_types::ids::StoreInstanceId) -> ConfigurationIdentity {
     ConfigurationIdentity {
         cluster: CLUSTER,
         domain: DOMAIN,
@@ -124,7 +129,7 @@ fn identity(me: u8) -> ConfigurationIdentity {
         voters: (0..3).map(r).collect(),
         replica: r(me),
         incarnation: inc(),
-        store: coord_types::ids::StoreInstanceId(r(me).0),
+        store,
         role: ReplicaRole::Voter,
     }
 }
@@ -178,13 +183,22 @@ fn store(boot: BootId) -> Applier<StoreWorker<ModelEngine>> {
 /// Voter `me`, booted, with the ingress a co-located collector may
 /// deliver through. Replica 0 leads the ballot.
 fn voter(me: u8, capacity: usize) -> Voter<StoreWorker<ModelEngine>> {
+    voter_on(me, capacity, coord_types::ids::StoreInstanceId(r(me).0))
+}
+
+/// [`voter`], on an empty store `store`.
+fn voter_on(
+    me: u8,
+    capacity: usize,
+    instance: coord_types::ids::StoreInstanceId,
+) -> Voter<StoreWorker<ModelEngine>> {
     let boot = BootId([me + 1; 16]);
     let applier = store(boot);
     let bootstrapped = applier.store().application_base().execution_position;
     let machine = if me == 0 {
         let mut machine = Leader::new(
             LeaderConfig {
-                identity: identity(0),
+                identity: identity_on(0, instance),
                 quorum: quorum(),
                 genesis: ballot(),
                 frontend: FRONTEND,
@@ -197,7 +211,7 @@ fn voter(me: u8, capacity: usize) -> Voter<StoreWorker<ModelEngine>> {
         Machine::Leader(Box::new(machine))
     } else {
         let mut machine = Follower::new(FollowerConfig {
-            identity: identity(me),
+            identity: identity_on(me, instance),
             quorum: quorum(),
             genesis: ballot(),
             frontend: FRONTEND,
@@ -1166,4 +1180,161 @@ fn a_group_that_leads_to_the_next_catch_up_window_is_not_held() {
         w.settle();
     }
     assert_eq!(through(&w), leader);
+}
+
+/// Voter `i` as the wiped-voter schedule runs it: the release rule and
+/// `DecidedNothing` on, so its campaigns select with the rule, and the
+/// peer store check kept where `check` says.
+fn ruled_voter(voter: &mut Voter<StoreWorker<ModelEngine>>, i: u8, check: bool) {
+    let node = voter.node_mut();
+    if check {
+        node.keep_peer_stores(coord_daemon::peer_store::PeerStores::new(
+            inc(),
+            BootId([i + 1; 16]),
+        ));
+    }
+    node.set_release_at_execution(true);
+    node.set_decided_nothing(true);
+}
+
+/// The plan's wiped voter that campaigns (task-d121, C5b; the C4
+/// precondition under the store identity's limits), at three voters with
+/// the rule on. `L` (r2) leads with `f1`'s (r1's) promise, so `f2` (r0)
+/// records `f1`'s store from the Sync that counted it. `L` and `f1`
+/// decide and execute `D` while `f2` is down. `f1` is wiped and comes
+/// back on an empty store under its identity, `L` is lost, and `f1`
+/// campaigns with `f2`. With `counted_f1` false, `f1`'s promise is lost
+/// instead, so `L` counts `f2`'s and `f2` records no store for `f1`.
+/// Returns the cluster and `D`.
+fn wiped_voter_campaigns(check: bool, counted_f1: bool) -> (Cluster, CommandId) {
+    let mut cluster = Cluster::new();
+    for (i, voter) in cluster.voters.iter_mut().enumerate() {
+        ruled_voter(voter, i as u8, check);
+    }
+    // f2's promise is lost, so L's campaign counts f1's, and the Sync
+    // names f1's store to f2; or f1's is, and the Sync names none.
+    cluster.mute = Some(if counted_f1 { (0, 2) } else { (1, 2) });
+    let (_, out) = cluster.voters[2]
+        .campaign()
+        .expect("stepped")
+        .expect("a follower campaigns");
+    cluster.carry(2, out);
+    cluster.settle();
+    cluster.mute = None;
+    assert!(cluster.voters[2].leads(), "L did not lead");
+    if check {
+        let gated = coord_storage::Persistence::reader(cluster.voters[0].node().applier().store())
+            .snapshot()
+            .expect("a view");
+        assert_eq!(
+            coord_checkpoint::peer_store::read_peer_store(gated.view(), &r(1), inc())
+                .expect("the row reads")
+                .map(|row| row.store),
+            counted_f1.then_some(coord_types::ids::StoreInstanceId(r(1).0)),
+            "f2's row for f1"
+        );
+    }
+    // L and f1 decide D, f2 down.
+    cluster.down = vec![0];
+    cluster.submit();
+    cluster.settle();
+    let d = CommandId::derive(&retry_key(cluster.sequence), &logical(cluster.sequence, 1)).unwrap();
+    for i in [1, 2] {
+        assert!(
+            cluster.executed_rows(i).iter().any(|(_, c, _)| *c == d),
+            "voter {i} executed D"
+        );
+    }
+    // f1 is wiped, and comes back on an empty store under its identity.
+    cluster.voters[1] = voter_on(1, CAPACITY, coord_types::ids::StoreInstanceId([0xee; 16]));
+    ruled_voter(&mut cluster.voters[1], 1, check);
+    // L is lost; f1 campaigns with f2, as often as it is refused.
+    cluster.down = vec![2];
+    for _ in 0..4 {
+        if cluster.voters[1].leads() {
+            break;
+        }
+        if let Some((_, out)) = cluster.voters[1].campaign().expect("stepped") {
+            cluster.carry(1, out);
+        }
+        cluster.settle();
+    }
+    (cluster, d)
+}
+
+/// With the check on, `f2` refuses the wiped candidate a promise, so no
+/// selection from `{f1, f2}` binds: `D`, which `L` executed, is not lost,
+/// and nothing decides it as nothing.
+///
+/// **Control:** [`without_the_check_a_wiped_voter_leads_without_a_decided_command`],
+/// the same schedule with no voter keeping the check.
+#[test]
+fn a_wiped_voter_that_campaigns_does_not_lead_past_a_decided_command() {
+    let (mut cluster, d) = wiped_voter_campaigns(true, true);
+    assert!(!cluster.voters[1].leads(), "the wiped voter led");
+    let counts = cluster.voters[0].node().peer_stores().expect("kept").counts;
+    assert!(counts.refused_candidates >= 1, "{counts:?}");
+    for i in [0, 1] {
+        assert!(
+            !record_of(&cluster.voters[i], &d).is_some_and(|rec| rec.is_nothing()),
+            "voter {i} decided D as nothing"
+        );
+    }
+    // L comes back, and D stays its own.
+    cluster.down.clear();
+    for _ in 0..3 {
+        cluster.tick();
+    }
+    assert!(
+        cluster.executed_rows(0).iter().any(|(_, c, _)| *c == d),
+        "f2 executes D once L is back"
+    );
+}
+
+/// The control: with no voter keeping the check, `f2` promises the wiped
+/// candidate, which leads from `{f1, f2}`, neither holding `D`: `D`,
+/// decided and executed at `L`, is in no history the new leader builds.
+#[test]
+fn without_the_check_a_wiped_voter_leads_without_a_decided_command() {
+    let (cluster, d) = wiped_voter_campaigns(false, true);
+    assert!(cluster.voters[1].leads(), "the wiped voter did not lead");
+    for i in [0, 1] {
+        assert!(
+            record_of(&cluster.voters[i], &d).is_none(),
+            "voter {i} holds D"
+        );
+    }
+}
+
+/// The check's limit (task-d121, C4): it covers a candidate whose store
+/// reached a voter the campaign needs. Here `L` counted `f2`'s promise,
+/// not `f1`'s, so `f2` has no row for `f1` and promises the wiped
+/// candidate as before, with the check on (the schedule asserts there is
+/// no row before the wipe; `f2` records the wiped store from the Sync that
+/// follows, which counted it): it leads from `{f1, f2}`,
+/// neither holding `D`, as in the control. Closing this needs more than
+/// a check on what a voter receives (the plan's C4 precondition).
+#[test]
+fn with_no_row_for_it_a_wiped_voter_leads_past_the_check() {
+    let (cluster, d) = wiped_voter_campaigns(true, false);
+    assert!(cluster.voters[1].leads(), "the wiped voter did not lead");
+    let counts = cluster.voters[0].node().peer_stores().expect("kept").counts;
+    assert_eq!(counts.refused_candidates, 0, "{counts:?}");
+    for i in [0, 1] {
+        assert!(
+            record_of(&cluster.voters[i], &d).is_none(),
+            "voter {i} holds D"
+        );
+    }
+}
+
+/// Voter `voter`'s record of `command`, in either role.
+fn record_of(
+    voter: &Voter<StoreWorker<ModelEngine>>,
+    command: &CommandId,
+) -> Option<coord_consensus::CommandRecord> {
+    match voter.node().machine() {
+        coord_daemon::node::Machine::Leader(l) => l.table().record(command).cloned(),
+        coord_daemon::node::Machine::Follower(f) => f.table().record(command).cloned(),
+    }
 }
