@@ -39,10 +39,12 @@
 # task-d121's rule (`PROTOCOL_SIM_DECIDE_NOTHING=1`), which alpha's
 # genesis turns on, runs in a sweep of its own: every job above, sweep
 # and `checked`, with the rule on. A rule-on leg in the same run would
-# take it past GitHub's 256 jobs. Three ways start one: the
-# `decide_nothing` input of a dispatch, the second weekly schedule
-# (Wednesdays), and, in the code branches' copy, the `run-sweep-rule-on`
-# label on a pull request. Each job's name says whether the rule is on.
+# take it past GitHub's 256 jobs. Two ways start one: the
+# `decide_nothing` input of a dispatch, and, in the code branches' copy,
+# the `run-sweep-rule-on` label on a pull request. No schedule runs it
+# yet: a weekly rule-on schedule is added once the first rule-on sweep
+# has passed (the owner's ruling on #341). Each job's name says whether
+# the rule is on.
 name: protocol-sim-sweep
 
 on:
@@ -64,13 +66,10 @@ on:
   schedule:
     # Weekly (Sundays 04:41 UTC), apart from CI's Monday run.
     - cron: "41 4 * * 0"
-    # Weekly with task-d121's rule on (Wednesdays 04:41 UTC): each job
-    # reads `github.event.schedule` to tell the two apart.
-    - cron: "41 4 * * 3"
   # GitHub takes `schedule` and `workflow_dispatch` only from the default
   # branch. This copy on `main` exists for those triggers: `main` holds no
   # code, so every job checks out `ref` (the carry branch by default, and on
-  # both schedules). The copy on the code branches adds the `run-sweep` and
+  # the schedule). The copy on the code branches adds the `run-sweep` and
   # `run-sweep-rule-on` label triggers for pull requests; keep the jobs of
   # the two copies the same, apart from each checkout's `ref`.
 
@@ -80,14 +79,14 @@ permissions:
 # Scheduled and dispatched runs of one ref, with the rule on or off, wait
 # for each other.
 concurrency:
-  group: protocol-sim-sweep-${{ inputs.ref || 'claude/batch-carry-d90-d99' }}-rule-${{ (inputs.decide_nothing || github.event.schedule == '41 4 * * 3') && 'on' || 'off' }}
+  group: protocol-sim-sweep-${{ inputs.ref || 'claude/batch-carry-d90-d99' }}-rule-${{ (inputs.decide_nothing) && 'on' || 'off' }}
   cancel-in-progress: false
 
 env:
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: "0"
   # "1" where this run is the rule-on sweep, empty otherwise.
-  DECIDE_NOTHING: ${{ (inputs.decide_nothing || github.event.schedule == '41 4 * * 3') && '1' || '' }}
+  DECIDE_NOTHING: ${{ (inputs.decide_nothing) && '1' || '' }}
 
 jobs:
   # A rule-on run of a simulator that doesn't read the rule's variable
@@ -96,7 +95,7 @@ jobs:
   # job fails such a run before the matrix starts; with the rule off it
   # checks nothing.
   preflight:
-    name: preflight (rule ${{ (inputs.decide_nothing || github.event.schedule == '41 4 * * 3') && 'on' || 'off' }})
+    name: preflight (rule ${{ (inputs.decide_nothing) && 'on' || 'off' }})
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     # The commit checked here, which every job below checks out: a branch
@@ -126,7 +125,7 @@ jobs:
           fi
 
   sweep:
-    name: row ${{ matrix.row }} (${{ matrix.catch-up }}, peer-ack loss ${{ matrix.peer-ack-loss || 'of the row' }}, rule ${{ (inputs.decide_nothing || github.event.schedule == '41 4 * * 3') && 'on' || 'off' }})
+    name: row ${{ matrix.row }} (${{ matrix.catch-up }}, peer-ack loss ${{ matrix.peer-ack-loss || 'of the row' }}, rule ${{ (inputs.decide_nothing) && 'on' || 'off' }})
     needs: preflight
     runs-on: ubuntu-24.04
     timeout-minutes: 120
@@ -205,7 +204,7 @@ jobs:
             --exact "$ROW" --nocapture
 
   checked:
-    name: ${{ matrix.name }} (debug checks, rule ${{ (inputs.decide_nothing || github.event.schedule == '41 4 * * 3') && 'on' || 'off' }})
+    name: ${{ matrix.name }} (debug checks, rule ${{ (inputs.decide_nothing) && 'on' || 'off' }})
     needs: preflight
     runs-on: ubuntu-24.04
     timeout-minutes: 120
