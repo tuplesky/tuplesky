@@ -89,6 +89,12 @@ struct Node {
     established: Vec<EstablishedResult>,
     released: Vec<coord_core::capability::ReleasedResult>,
     executed: Vec<CommandId>,
+    /// Each command executed, with whether the machine had it execute as
+    /// a decided nothing (`executes_as_nothing`), read just before
+    /// `applied`: the decision the daemon chooses its apply path by. The
+    /// harness's outcome is the same either way, and the record may be
+    /// gone afterwards (Astra on #340).
+    executed_as: Vec<(CommandId, bool)>,
     alive: bool,
     boot: u8,
 }
@@ -138,6 +144,12 @@ impl Node {
         match self.role.as_ref().unwrap() {
             Role::Leader(m) => m.executed_through(),
             Role::Follower(m) => m.executed_through(),
+        }
+    }
+    fn executes_as_nothing(&self, c: &CommandId) -> bool {
+        match self.role.as_ref().unwrap() {
+            Role::Leader(m) => m.executes_as_nothing(c),
+            Role::Follower(m) => m.executes_as_nothing(c),
         }
     }
     fn applied(&mut self, c: CommandId, o: &AppliedOutcome) -> Vec<Effect> {
@@ -285,6 +297,7 @@ impl Cluster {
                 established: Vec::new(),
                 released: Vec::new(),
                 executed: Vec::new(),
+                executed_as: Vec::new(),
                 alive: true,
                 boot: 1,
             };
@@ -611,8 +624,10 @@ impl Cluster {
                         result_digest: Digest32(c.0.0),
                         response: c.0.0.to_vec(),
                     };
+                    let as_nothing = self.nodes[i].executes_as_nothing(&c);
                     let effects = self.nodes[i].applied(c, &outcome);
                     self.nodes[i].executed.push(c);
+                    self.nodes[i].executed_as.push((c, as_nothing));
                     self.handle(i, effects);
                     progressed = true;
                 }
@@ -12601,8 +12616,21 @@ fn a_retry_before_the_decision_is_held_at_a_leader_and_a_follower_and_d_commits_
     cluster.no_fetch.clear();
     cluster.settle_resending(5);
     assert_eq!(refused(&cluster, d), 0, "no refusal the commit contradicts");
-    for (i, node) in cluster.nodes.iter().enumerate() {
-        assert!(node.executed.contains(&d), "voter {i} executed D");
+    // Each voter executed D with its payload: the machine's own choice of
+    // apply path, read as it executed (Astra on #340). The harness's
+    // outcome is the same for both paths, so the release alone can't tell.
+    for (i, name) in [(a, "A"), (h, "H"), (e, "E")] {
+        let as_nothing: Vec<bool> = cluster.nodes[i]
+            .executed_as
+            .iter()
+            .filter(|(c, _)| *c == d)
+            .map(|(_, n)| *n)
+            .collect();
+        assert_eq!(
+            as_nothing,
+            vec![false],
+            "{name} executed D once, with its payload"
+        );
     }
     for (i, name) in [(a, "A"), (e, "E")] {
         let table = cluster.nodes[i].follower().table();
