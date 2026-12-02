@@ -111,8 +111,11 @@ rcgen = { version = "=0.14.10", default-features = false, features = ["aws_lc_rs
 x509-parser = { version = "=0.18.1", default-features = false }
 time = { version = "=0.3.55", default-features = false }
 axum = { version = "=0.8.9", default-features = false, features = ["http1", "tokio", "json", "form", "query"] }
-openidconnect = { version = "=4.1.0", default-features = false, features = ["reqwest"] }
-oauth2 = { version = "=5.0.0", default-features = false, features = ["reqwest"] }
+# No `reqwest` feature on either: coord-login hands them only its own
+# `BoundedHttpClient`, so passing an unbounded `reqwest::Client` is a
+# compile error (#339 review).
+openidconnect = { version = "=4.1.0", default-features = false }
+oauth2 = { version = "=5.0.0", default-features = false }
 keyring-core = { version = "=1.0.0", default-features = false }
 apple-native-keyring-store = { version = "=1.0.2", default-features = false }
 zbus-secret-service-keyring-store = { version = "=1.0.1", default-features = false }
