@@ -82,7 +82,9 @@ jobs:
     # as it was. The sweep's rule-on runs are `protocol-sim-sweep.yml`'s.
     name: protocol sim (rule on)
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    # 90, as the Rust jobs: its simulator step took 54 minutes on #341's
+    # first run. Proposed for the owner's ruling with theirs.
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
         with:
