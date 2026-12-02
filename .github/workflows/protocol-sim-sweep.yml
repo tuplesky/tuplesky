@@ -90,8 +90,31 @@ env:
   DECIDE_NOTHING: ${{ (inputs.decide_nothing || github.event.schedule == '41 4 * * 3') && '1' || '' }}
 
 jobs:
+  # A rule-on run of a simulator that doesn't read the rule's variable
+  # (a dispatch of a ref from before task-d121's C5b) would run every job
+  # with the rule off and pass under a rule-on name (#342 review). This
+  # job fails such a run before the matrix starts; with the rule off it
+  # checks nothing.
+  preflight:
+    name: preflight (rule ${{ (inputs.decide_nothing || github.event.schedule == '41 4 * * 3') && 'on' || 'off' }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
+        with:
+          ref: ${{ inputs.ref || 'claude/batch-carry-d90-d99' }}
+          persist-credentials: false
+      - name: The simulator reads the rule's variable
+        run: |
+          if [ -n "$DECIDE_NOTHING" ] && ! grep -qF 'env::var("PROTOCOL_SIM_DECIDE_NOTHING")' \
+              crates/coord-consensus/tests/protocol_sim.rs; then
+            echo "::error::this ref's protocol_sim doesn't read PROTOCOL_SIM_DECIDE_NOTHING, so a rule-on sweep would run with the rule off"
+            exit 1
+          fi
+
   sweep:
     name: row ${{ matrix.row }} (${{ matrix.catch-up }}, peer-ack loss ${{ matrix.peer-ack-loss || 'of the row' }}, rule ${{ (inputs.decide_nothing || github.event.schedule == '41 4 * * 3') && 'on' || 'off' }})
+    needs: preflight
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     strategy:
@@ -170,6 +193,7 @@ jobs:
 
   checked:
     name: ${{ matrix.name }} (debug checks, rule ${{ (inputs.decide_nothing || github.event.schedule == '41 4 * * 3') && 'on' || 'off' }})
+    needs: preflight
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     strategy:
