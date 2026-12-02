@@ -19,9 +19,17 @@ What a damaged voter does, case by case (design
   Under the default journal profile, `journaled-strict-v1`, the voter
   refuses to start. Under `journaled-replay-v1`, it discards the
   projection, installs its local baseline and replays its own journal
-  onto it, then serves.
+  onto it, then serves. That needs a local checkpoint the voter
+  published, readable in its checkpoint directory. Without one, or with
+  one it can't read, the voter refuses to start and leaves the
+  projection file where it is, and an operator acts, as for a journal
+  that fails to open.
 
-Either way, the domain goes on serving while a majority of voters is up.
+Either way, the domain goes on serving while the voters still up are a
+majority that can elect or keep a leader. A majority can be up and still
+not elect one: after a command's payload is lost with every voter that
+held it, an election can give up on that command or wait for it, as the
+next entry says.
 
 ## Alpha: a command whose payload is lost with its holders (task-d121)
 

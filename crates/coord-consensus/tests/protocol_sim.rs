@@ -1142,7 +1142,12 @@ struct Stats {
     /// with the command's payload counts here and not in
     /// `nothing_executed`. Both kinds: a re-proposal the selection
     /// proposes as nothing and an adopted entry it marks (Astra on #337).
+    /// Only what the selection itself decided (`Campaign::decided_nothing`):
+    /// a nothing an earlier ballot decided counts in `nothing_carried`.
     nothing_selected: u32,
+    /// Nothings a selection that led carried from an earlier ballot, as
+    /// marked entries, without deciding them itself.
+    nothing_carried: u32,
     /// Voters a heal left stopped at a record every donor withholds
     /// (`Knobs::forget_everywhere`, `Sim::stopped_at_withheld`).
     withheld_stops: u32,
@@ -1961,8 +1966,19 @@ impl Sim {
                 self.stats.unreported_drops += drops.undecided;
                 self.stats.bound_unreported += drops.bound_decided;
                 self.stats.bound_unreported_undecided += drops.bound_undecided;
-                // Both kinds of selected nothing: a re-proposal proposed
-                // as nothing, and an adopted entry marked (Astra on #337).
+                // What this selection decided as nothing, both kinds: a
+                // re-proposal proposed as nothing, and an adopted entry
+                // marked (Astra on #337). The campaign counts only its
+                // own decisions: a nothing an earlier ballot decided,
+                // which the Sync carries as a marked entry
+                // (`decision.nothing` holds only this selection's), is
+                // counted as carried, not again.
+                let Some(fresh) = f
+                    .campaign_state()
+                    .map(coord_consensus::Campaign::decided_nothing)
+                else {
+                    self.fail(&format!("node {i} won without the campaign that selected"));
+                };
                 let marked = decision
                     .entries
                     .values()
@@ -1972,8 +1988,19 @@ impl Sim {
                             .is_some_and(coord_consensus::is_nothing)
                     })
                     .count();
-                self.stats.nothing_selected +=
-                    u32::try_from(decision.nothing.len() + marked).unwrap_or(u32::MAX);
+                let named = u64::try_from(decision.nothing.len() + marked).unwrap_or(u64::MAX);
+                // The count is taken before the re-proposals are bounded
+                // (`within_bound`): a nothing counted and then trimmed
+                // would read as fewer carried, not as a mismatch (Gemini
+                // on #338).
+                if fresh > named {
+                    self.fail(&format!(
+                        "node {i} won a selection that counted {fresh} nothings and names {named}"
+                    ));
+                }
+                self.stats.nothing_selected += u32::try_from(fresh).unwrap_or(u32::MAX);
+                self.stats.nothing_carried +=
+                    u32::try_from(named.saturating_sub(fresh)).unwrap_or(u32::MAX);
                 let q = f.quorum().clone();
                 let (mut l, effects) = Leader::from_recovered(f.into_recovered(), q, &decision);
                 l.set_learning(LearningMode::Full);
@@ -4303,10 +4330,7 @@ impl Sim {
         {
             return true;
         }
-        let from_record = self.reoffered.contains(command)
-            || self.forgotten.contains(command)
-            || self.refused_for.contains_key(command);
-        if !from_record {
+        if !self.answered_from_record(command) {
             return false;
         }
         let host = &self.nodes[usize::from(self.offers[command].host)];
@@ -4315,6 +4339,17 @@ impl Sim {
                 .refused_for
                 .get(command)
                 .is_some_and(|bound| host.executed.contains(bound))
+    }
+
+    /// Whether `command` is an entry only the durable record answers,
+    /// which [`Self::settled`] reads from its host's executed rows: its
+    /// collector asked for it again, or a voter refused it as `Forgotten`
+    /// or bound to another command. [`Self::healed_but`] excuses no
+    /// other command for its host being behind (Gemini on #338).
+    fn answered_from_record(&self, command: &CommandId) -> bool {
+        self.reoffered.contains(command)
+            || self.forgotten.contains(command)
+            || self.refused_for.contains_key(command)
     }
 
     fn unsettled(&self) -> Vec<CommandId> {
@@ -4342,18 +4377,32 @@ impl Sim {
 
     /// [`Self::healed`], with the voters in `stopped` left behind where
     /// they are: each may have executed less than the order, and of its
-    /// own clients' commands, those at or after its stop in the order
-    /// may stay unsettled. Every other voter still executes the whole
-    /// order, and every other command settles.
+    /// own clients' commands, those its settling waits on at or after its
+    /// stop in the order may stay unsettled. Every other voter still
+    /// executes the whole order, and every other command settles.
+    ///
+    /// A command's settling waits on what [`Self::settled`] reads from its
+    /// host's executed rows, once only the record answers it
+    /// ([`Self::answered_from_record`]): the command itself, or, for a retry refused
+    /// as bound to another command, that command. The retry is often in
+    /// no order at all, the command its key is bound to having taken its
+    /// place (Astra on #337: row 14, three voters, seed 5).
     fn healed_but(&self, stopped: &[u8]) -> bool {
+        let behind = |c: &CommandId, host: u8| {
+            self.order
+                .iter()
+                .position(|x| x == c)
+                .is_some_and(|at| at >= self.nodes[usize::from(host)].executed.len())
+        };
         let blocked = |c: &CommandId| {
             let host = self.offers[c].host;
             stopped.contains(&host)
-                && self
-                    .order
-                    .iter()
-                    .position(|x| x == c)
-                    .is_some_and(|at| at >= self.nodes[usize::from(host)].executed.len())
+                && self.answered_from_record(c)
+                && (behind(c, host)
+                    || self
+                        .refused_for
+                        .get(c)
+                        .is_some_and(|bound| behind(bound, host)))
         };
         self.leader_index().is_some()
             && (0..self.n)
@@ -5710,18 +5759,26 @@ fn the_two_campaign_stops_heal_when_another_donor_serves_the_record() {
 /// does not lead either (lead on #336): a destroyed holder never
 /// reports, so each wait ends at its bound and the campaign is given up
 /// as before.
-#[test]
-fn a_dependency_whose_only_holder_is_destroyed_leaves_the_domain_without_a_leader() {
-    let knobs = |destroy| Knobs {
+/// Seed 2135's knobs (row 10), which the holders-gone tests share: the
+/// voters holding the command a campaign gave up on are destroyed when
+/// `destroy`, and the moment is only marked otherwise
+/// ([`Knobs::holders_gone`]), with task-d121's rule set to `rule`.
+fn holders_gone_knobs(destroy: bool, rule: bool) -> Knobs {
+    Knobs {
         peer_ack_loss: 750_000,
         hold: 160_000,
         campaign: 12_000,
         crash: 5_000,
         holders_gone: Some(destroy),
-        // Without the rule, whatever the environment says.
-        decide_nothing: Some(false),
+        decide_nothing: Some(rule),
         ..Knobs::row(10)
-    };
+    }
+}
+
+#[test]
+fn a_dependency_whose_only_holder_is_destroyed_leaves_the_domain_without_a_leader() {
+    // Without the rule, whatever the environment says.
+    let knobs = |destroy| holders_gone_knobs(destroy, false);
     let run =
         |destroy| run_knobs(3, knobs(destroy), 2135, Some(false)).unwrap_or_else(|e| panic!("{e}"));
     let (gone, marked) = (run(true), run(false));
@@ -5776,15 +5833,7 @@ fn a_dependency_whose_only_holder_is_destroyed_leaves_the_domain_without_a_leade
 /// behind it waited for a third vote that never came.
 #[test]
 fn a_dependency_whose_only_holder_is_destroyed_is_decided_as_nothing_and_the_survivors_lead() {
-    let knobs = |destroy| Knobs {
-        peer_ack_loss: 750_000,
-        hold: 160_000,
-        campaign: 12_000,
-        crash: 5_000,
-        holders_gone: Some(destroy),
-        decide_nothing: Some(true),
-        ..Knobs::row(10)
-    };
+    let knobs = |destroy| holders_gone_knobs(destroy, true);
     let run =
         |destroy| run_knobs(3, knobs(destroy), 2135, Some(false)).unwrap_or_else(|e| panic!("{e}"));
     let (gone, marked) = (run(true), run(false));
@@ -5841,15 +5890,7 @@ fn a_dependency_whose_only_holder_is_destroyed_is_decided_as_nothing_and_the_sur
 /// only marked, the run leads either way and decides nothing as nothing.
 #[test]
 fn seed_2971_decides_both_shapes_as_nothing_at_five_voters_and_the_survivors_lead() {
-    let knobs = |destroy, rule| Knobs {
-        peer_ack_loss: 750_000,
-        hold: 160_000,
-        campaign: 12_000,
-        crash: 5_000,
-        holders_gone: Some(destroy),
-        decide_nothing: Some(rule),
-        ..Knobs::row(10)
-    };
+    let knobs = holders_gone_knobs;
     let run = |destroy, rule| run_knobs_keeping(5, knobs(destroy, rule), 2971, Some(false));
     // The runs whose rows the test reads, kept whole.
     let kept = |destroy| {
@@ -6025,6 +6066,35 @@ fn seed_2971_decides_both_shapes_as_nothing_at_five_voters_and_the_survivors_lea
     assert!(
         marked.probe_rounds.is_some(),
         "no command submitted after the control's heal: {marked:?}"
+    );
+}
+
+/// The selection counter's carry-only control (Astra on #337): in seed
+/// 3212 (row 10, five voters, seed 2971's knobs), the two nothings the
+/// voters left execute are decided by a selection that never leads. The
+/// selection that then leads carries them as marked entries without
+/// deciding them, so it counts them as carried and selects none. Counted
+/// from the Sync's markers, as before, the carried two read as selected.
+#[test]
+fn seed_3212_leads_with_nothings_it_carried_and_selects_none() {
+    // Catch-up pinned on, whatever the environment says (Gemini on #338).
+    let stats = match run_knobs_keeping(5, holders_gone_knobs(true, true), 3212, Some(true)) {
+        Ok(stats) => stats,
+        Err(failed) => panic!("{}", failed.0),
+    };
+    assert!(
+        stats.gone_on.is_some(),
+        "seed 3212 no longer reaches a moment with every holder down: {stats:?}"
+    );
+    assert!(stats.led_after_gone, "no voter led after the mark");
+    assert_eq!(stats.nothing_executed, 2, "not two nothings: {stats:?}");
+    assert_eq!(
+        stats.nothing_selected, 0,
+        "a selection counted nothings an earlier ballot decided: {stats:?}"
+    );
+    assert!(
+        stats.nothing_carried >= 2,
+        "the leading selection carried no nothing: {stats:?}"
     );
 }
 
@@ -6524,7 +6594,7 @@ fn seeds_from_the_environment() {
             let line = format!(
                 "holders of {} gone (mask {:b}), led after {}, \
                  behind after {} ({} on it, {} with an undecided drop), \
-                 boots after {}, selected as nothing {}, executed as nothing {}, \
+                 boots after {}, selected as nothing {} (carried {}), executed as nothing {}, \
                  served as nothing {}, healed {}, probe committed in {:?} rounds",
                 short(&on),
                 s.gone,
@@ -6534,6 +6604,7 @@ fn seeds_from_the_environment() {
                 s.behind_after_gone_undecided,
                 s.boots_after_gone,
                 s.nothing_selected,
+                s.nothing_carried,
                 s.nothing_executed,
                 s.nothing_served,
                 s.healed,
@@ -6562,6 +6633,7 @@ fn seeds_from_the_environment() {
                 totals.bound_unreported += s.bound_unreported;
                 totals.fenced += s.fenced;
                 totals.nothing_selected += s.nothing_selected;
+                totals.nothing_carried += s.nothing_carried;
                 totals.nothing_executed += s.nothing_executed;
                 totals.nothing_kept_by_drop += s.nothing_kept_by_drop;
             }
@@ -6584,7 +6656,7 @@ fn seeds_from_the_environment() {
          with an undecided drop {}, of those on a command no voter executed {}), \
          report waits {}, half-initialized {}, \
          unreported drops {} in {} runs, bound past an unreported dependency held decided {}, \
-         fenced {}, selected as nothing {}, executed as nothing {}, \
+         fenced {}, selected as nothing {} (carried {}), executed as nothing {}, \
          kept off the rule by a drop {}, failed {}",
         v[2],
         v[3],
@@ -6599,6 +6671,7 @@ fn seeds_from_the_environment() {
         totals.bound_unreported,
         totals.fenced,
         totals.nothing_selected,
+        totals.nothing_carried,
         totals.nothing_executed,
         totals.nothing_kept_by_drop,
         failures.len()
@@ -6670,16 +6743,8 @@ fn row_21_fails_a_commands_vote_and_adoption_batches_in_order() {
 #[test]
 fn a_voter_catching_up_past_a_nothing_reads_the_order_its_donor_executed() {
     for seed in [254, 681, 1099] {
-        let knobs = Knobs {
-            peer_ack_loss: 750_000,
-            hold: 160_000,
-            campaign: 12_000,
-            crash: 5_000,
-            holders_gone: Some(true),
-            decide_nothing: Some(true),
-            ..Knobs::row(10)
-        };
-        let stats = run_knobs(3, knobs, seed, Some(true)).unwrap_or_else(|e| panic!("{e}"));
+        let stats = run_knobs(3, holders_gone_knobs(true, true), seed, Some(true))
+            .unwrap_or_else(|e| panic!("{e}"));
         assert_eq!(stats.gone, 0b1, "seed {seed}: {stats:?}");
         assert!(stats.nothing_executed > 0, "seed {seed}: {stats:?}");
         assert!(
