@@ -1022,3 +1022,509 @@ fn entry_order_is_the_order_of_placing_by_passes() {
         );
     }
 }
+
+// ---------------------------------------------------------------------
+// task-d121, C5b: the fast case, directed (the plan's re-review schedule).
+// ---------------------------------------------------------------------
+
+/// Voter `me` among `n`.
+fn identity_among(me: u8, n: u8) -> ConfigurationIdentity {
+    ConfigurationIdentity {
+        voters: (0..n).map(r).collect(),
+        ..identity(me)
+    }
+}
+
+/// An outside command on the conservative key, its payload as the
+/// client's frontend wrote it.
+fn chained(seq: u64) -> (CommandId, coord_consensus::PayloadRecordV1) {
+    let request = LogicalRequest::new(
+        NamespaceId([5; 16]),
+        CanonicalOperation::Put(PutOp {
+            key: vec![7],
+            value: seq.to_be_bytes().to_vec(),
+            lease: None,
+            prev_kv: false,
+        }),
+    );
+    let rk = RetryKey {
+        session_id: SessionId([9; 16]),
+        ..retry_key(seq)
+    };
+    let command = CommandId::derive(&rk, &request).unwrap();
+    let payload = coord_consensus::PayloadRecordV1 {
+        retry_key: rk,
+        logical: postcard::to_allocvec(&request).unwrap(),
+        admission: None,
+        ack_through: 0,
+    };
+    (command, payload)
+}
+
+/// `c` held at `phase` naming `deps`, under `payload`'s digest.
+fn held(
+    phase: Phase,
+    deps: Vec<CommandId>,
+    payload: &coord_consensus::PayloadRecordV1,
+) -> CommandRecord {
+    CommandRecord {
+        phase,
+        deps,
+        keys: vec![CONSERVATIVE_KEY.to_vec()],
+        payload: Some(payload.admission_digest()),
+        paths: Vec::new(),
+        synced_seq: Some(1),
+        path: coord_consensus::empty_path(),
+    }
+}
+
+fn sync_entry(
+    c: CommandId,
+    deps: Vec<CommandId>,
+    payload: &coord_consensus::PayloadRecordV1,
+) -> coord_consensus::SyncEntry {
+    coord_consensus::SyncEntry {
+        command: c,
+        phase: Phase::Accept,
+        deps,
+        path: coord_consensus::empty_path(),
+        paths: Vec::new(),
+        seqnum: 1,
+        admission: Some(payload.admission_digest()),
+    }
+}
+
+/// Settle `effects` of voter `from` among `voters`: every send to one of
+/// them is delivered, and what each makes durable is settled, until
+/// nothing more is sent among them.
+fn pump(voters: &mut [(u8, &mut Follower)], from: u8, effects: Vec<Effect>) {
+    let mut queue: std::collections::VecDeque<(u8, Effect)> =
+        effects.into_iter().map(|e| (from, e)).collect();
+    let mut steps = 0;
+    while let Some((at, effect)) = queue.pop_front() {
+        steps += 1;
+        assert!(steps < 10_000, "did not settle");
+        let (to, event) = match &effect {
+            Effect::Persist(_) => {
+                let Some(event) = durable_of(core::slice::from_ref(&effect)).pop() else {
+                    continue;
+                };
+                (at, event)
+            }
+            Effect::SendWhenDurable { to, frame, .. } => {
+                let Ok(message) = ProtocolMessage::decode(frame) else {
+                    continue;
+                };
+                let Some(i) = voters.iter().position(|(v, _)| r(*v) == to.replica) else {
+                    continue;
+                };
+                (voters[i].0, peer(at, message))
+            }
+            _ => continue,
+        };
+        let i = voters.iter().position(|(v, _)| *v == to).unwrap();
+        let out = voters[i].1.step(event);
+        queue.extend(out.into_iter().map(|e| (to, e)));
+    }
+}
+
+/// The re-review's fast case (task-d121, C5b; the plan's "Why no fast
+/// decision stands behind `D`"), set up at `b7` among `n` voters: `r0`
+/// leads `b7`, and its Sync keeps `A` and `X` at ACCEPT, `X` naming `D`,
+/// and re-proposes `D`, which names `A`: every command is on the
+/// conservative key, so the order is `A`, `D`, `X`, then `C`. Only `r0` holds `D`'s payload. Each other
+/// fast-set member refused `D`'s re-proposal and took the Sync, so `X`
+/// waits uninstalled there, unless [`MemberD`] says it holds `D`. The
+/// voters outside the fast set hold no `D`.
+struct FastCase {
+    voters: Vec<Follower>,
+    d: CommandId,
+    x: CommandId,
+}
+
+/// What each fast-set member other than `r0` holds of `D`.
+#[derive(Clone, Copy, PartialEq)]
+enum MemberD {
+    /// Nothing: the `Behind` shape.
+    Absent,
+    /// `D`'s record at ACCEPT without its payload: the payload shape.
+    Record,
+    /// `D`'s record at ACCEPT with its payload: the payload shape's
+    /// comparison, where a report supplies it.
+    WithPayload,
+}
+
+/// The fast-set members of `b7` among `n` voters, `r0` first.
+fn fast_set_of(n: u8) -> BTreeSet<ReplicaId> {
+    BallotConfiguration::c2_default(epoch(), ballot(7, 0), (0..n).map(r).collect())
+        .unwrap()
+        .fast_set()
+        .clone()
+}
+
+fn fast_case(n: u8, member_d: MemberD) -> FastCase {
+    let b7 = ballot(7, 0);
+    let promise = coord_consensus::PromiseRecordV1 {
+        promised: b7,
+        synced: b7,
+    };
+    FastCase {
+        voters: (0..n)
+            .map(|me| fast_case_voter(n, me, member_d, promise.clone(), None))
+            .collect(),
+        d: chained(2).0,
+        x: chained(3).0,
+    }
+}
+
+/// Voter `me` of [`fast_case`], booted from its durable state under
+/// `promise`: as set up, or restarted later, holding `decided` (a
+/// command, its payload and dependencies) at COMMIT besides.
+fn fast_case_voter(
+    n: u8,
+    me: u8,
+    member_d: MemberD,
+    promise: coord_consensus::PromiseRecordV1,
+    decided: Option<(CommandId, coord_consensus::PayloadRecordV1, Vec<CommandId>)>,
+) -> Follower {
+    let b6 = ballot(6, 0);
+    let b7 = ballot(7, 0);
+    let (a, pa) = chained(1);
+    let (d, pd) = chained(2);
+    let (x, px) = chained(3);
+    let sync7 = coord_consensus::SyncDecision {
+        ballot: b7,
+        source_ballot: b6,
+        entries: [
+            (a, sync_entry(a, vec![], &pa)),
+            (x, sync_entry(x, vec![d], &px)),
+        ]
+        .into(),
+        reproposed: [d].into(),
+        counted: Default::default(),
+        nothing: Default::default(),
+    };
+    let mut rows = vec![
+        (a, held(Phase::Accept, vec![], &pa)),
+        (x, held(Phase::Accept, vec![d], &px)),
+    ];
+    let mut payloads = vec![(a, pa), (x, px)];
+    if me == 0 {
+        rows.push((d, held(Phase::Accept, vec![a], &pd)));
+        payloads.push((d, pd));
+    } else if member_d != MemberD::Absent && fast_set_of(n).contains(&r(me)) {
+        rows.push((d, held(Phase::Accept, vec![a], &pd)));
+        if member_d == MemberD::WithPayload {
+            payloads.push((d, pd));
+        }
+    }
+    if let Some((c, pc, deps)) = decided {
+        rows.push((c, held(Phase::Commit, deps, &pc)));
+        payloads.push((c, pc));
+    }
+    let mut f = Follower::recover_with_syncs(
+        FollowerConfig {
+            identity: identity_among(me, n),
+            quorum: BallotConfiguration::c2_default(epoch(), b7, (0..n).map(r).collect()).unwrap(),
+            genesis: ballot(0, 0),
+            frontend: FRONTEND,
+            capacity: 16,
+        },
+        Some(promise),
+        None,
+        rows,
+        payloads,
+        [(b7, sync7)],
+        ExecutionPosition::ZERO,
+    );
+    f.step(boot_event());
+    f
+}
+
+/// `C`, submitted to voter `me` in `b7`'s fast path: the dependencies of
+/// its durable vote. A member other than `r0` sends `r0` a fast
+/// acknowledgement under them; `r0`'s own pre-acceptance is its vote.
+fn fast_vote(f: &mut Follower, me: u8, submission: Event, c: CommandId) -> Vec<CommandId> {
+    let out = f.step(submission);
+    let mut sent = Vec::new();
+    for e in durable_of(&out) {
+        sent.extend(sends(&f.step(e)));
+    }
+    let Some(record) = f.table().record(&c).cloned() else {
+        panic!("voter {me} holds no C: {:?}", f.take_rejections());
+    };
+    assert_eq!(record.phase, Phase::PreAccept);
+    if me != 0 {
+        let acked = sent.into_iter().find_map(|(to, m)| match m {
+            ProtocolMessage::FastAck(ack) if to == r(0) && ack.command == c => Some(ack.deps),
+            _ => None,
+        });
+        assert_eq!(
+            acked.as_ref(),
+            Some(&record.deps),
+            "voter {me}'s fast acknowledgement"
+        );
+    }
+    record.deps
+}
+
+/// The rule on, as a domain that activated `decided-nothing` runs it.
+fn ruled(f: &mut Follower) {
+    f.set_selection_rules(coord_consensus::SelectionRules {
+        leave_out_unheld: true,
+        decide_nothing: true,
+    });
+}
+
+/// `o` campaigns for `b` and hears only from `heard`: every message
+/// among them is delivered, and none to or from another voter. Then the
+/// wait for the reports it hasn't read ends, as task-d120's bound
+/// passes, and the exchange runs on.
+fn campaign_among(voters: &mut [Follower], o: u8, b: Ballot, heard: &[u8]) {
+    let mut among: Vec<(u8, &mut Follower)> = voters
+        .iter_mut()
+        .enumerate()
+        .filter(|(i, _)| *i as u8 == o || heard.contains(&(*i as u8)))
+        .map(|(i, f)| (i as u8, f))
+        .collect();
+    let at = among.iter().position(|(i, _)| *i == o).unwrap();
+    let out = among[at].1.campaign(b);
+    pump(&mut among, o, out);
+    let at = among.iter().position(|(i, _)| *i == o).unwrap();
+    let out = among[at].1.end_report_wait();
+    pump(&mut among, o, out);
+}
+
+/// Each fast-set member acknowledges `C` fast with `{X}`, a fast quorum,
+/// so `C` is decided at `b7`. No `Leader` is built and no acknowledgement
+/// is delivered: `r0` stands in for `b7`'s leader by its own fast vote,
+/// and the caller decides what it learned. Then `r0` is lost, and `o`,
+/// the first voter outside the fast set, campaigns for `b8` with the rule
+/// on, hearing a majority: the members but `r0`, and `o`. Returns `C`,
+/// its payload as `r0` holds it, `o` and the voters `o` heard.
+fn decide_fast_and_lose_r0(
+    n: u8,
+    voters: &mut [Follower],
+    x: CommandId,
+) -> (CommandId, coord_consensus::PayloadRecordV1, u8, Vec<u8>) {
+    let fast = fast_set_of(n);
+    let (submission, c) = admitted(1, 7);
+    for v in &fast {
+        let i = v.0[0] as usize;
+        let deps = fast_vote(&mut voters[i], v.0[0], submission.clone(), c);
+        assert_eq!(deps, vec![x], "member {i} acknowledged C with {{X}}");
+    }
+    let c_payload = voters[0]
+        .payload(&c)
+        .cloned()
+        .expect("r0 holds C's payload");
+    let members: Vec<u8> = fast.iter().map(|v| v.0[0]).filter(|i| *i != 0).collect();
+    let outside: Vec<u8> = (0..n).filter(|i| !fast.contains(&r(*i))).collect();
+    let o = outside[0];
+    // `c2_default`'s fast set is a majority, so the members but `r0` and
+    // `o` make one (Gemini on #340).
+    assert_eq!(members.len() + 1, usize::from(n) / 2 + 1);
+    let heard = members;
+    for f in voters.iter_mut() {
+        ruled(f);
+    }
+    campaign_among(voters, o, ballot(8, o), &heard);
+    (c, c_payload, o, heard)
+}
+
+/// The fast case at `n` voters, in the `Behind` shape (the plan's
+/// acceptance, C5b). When `r0_learned`, `r0` comes back holding `C` at
+/// COMMIT, as `b7`'s leader would once it counted the fast quorum: the
+/// test restarts it on that record, since no `Leader` is built. Or else
+/// it comes back holding only its own fast vote, at PRE-ACCEPT, its
+/// commit row never durable, and the selection carries `C` by the
+/// possible-fast rule (Gemini on #340).
+fn the_fast_case_at(n: u8, r0_learned: bool) {
+    let FastCase {
+        mut voters, d, x, ..
+    } = fast_case(n, MemberD::Absent);
+    // The fast set decides C with `{X}`; `r0` is lost, and `o` campaigns.
+    let (c, c_payload, o, heard) = decide_fast_and_lose_r0(n, &mut voters, x);
+    let b8 = ballot(8, o);
+    let candidate = &mut voters[usize::from(o)];
+    // The order check drops C behind D, which no report holds and `o`
+    // doesn't hold decided, so condition 5 keeps the rule off: D is not
+    // decided as nothing, C is bound under no other dependencies, and the
+    // campaign gives up as `Behind` on D.
+    let rejections = candidate.take_rejections();
+    assert!(
+        rejections.contains(&FollowerRejection::Behind { missing: d }),
+        "{rejections:?}"
+    );
+    assert!(candidate.won().is_none(), "no selection was bound");
+    assert_eq!(candidate.nothing_kept_by_drop(), 1);
+    assert_eq!(candidate.report_waits(), 1, "it waited for r0's report");
+    for v in &heard {
+        let f = &voters[usize::from(*v)];
+        assert!(
+            f.table().record(&c).is_none_or(|rec| rec.deps == vec![x]),
+            "voter {v} holds C under {{X}} or not at all"
+        );
+        assert!(
+            f.table().record(&d).is_none_or(|rec| !rec.is_nothing()),
+            "voter {v} holds D as nothing"
+        );
+    }
+    // With `r0` back, the selection carries C with `{X}`, and D and X
+    // from `r0`'s ACCEPT, and the domain leads. `o` gave its campaign up for this boot, so it
+    // restarts from its durable state first.
+    voters[usize::from(o)] = fast_case_voter(
+        n,
+        o,
+        MemberD::Absent,
+        coord_consensus::PromiseRecordV1 {
+            promised: b8,
+            synced: ballot(7, 0),
+        },
+        None,
+    );
+    ruled(&mut voters[usize::from(o)]);
+    if r0_learned {
+        voters[0] = fast_case_voter(
+            n,
+            0,
+            MemberD::Absent,
+            coord_consensus::PromiseRecordV1 {
+                promised: ballot(7, 0),
+                synced: ballot(7, 0),
+            },
+            Some((c, c_payload, vec![x])),
+        );
+        ruled(&mut voters[0]);
+    } else {
+        assert_eq!(
+            voters[0].table().record(&c).map(|rec| rec.phase),
+            Some(Phase::PreAccept),
+            "r0 holds its own fast vote"
+        );
+    }
+    let b9 = ballot(9, o);
+    let mut all: Vec<u8> = (0..n).filter(|i| *i != o).collect();
+    all.sort_unstable();
+    campaign_among(&mut voters, o, b9, &all);
+    let candidate = &mut voters[usize::from(o)];
+    let Some(won) = candidate.won().cloned() else {
+        panic!("o did not lead: {:?}", candidate.take_rejections());
+    };
+    assert_eq!(won.ballot, b9);
+    // Nothing decided as nothing, as a re-proposal or a marked entry.
+    assert!(won.nothing.is_empty(), "{won:?}");
+    assert!(
+        !won.entries.values().any(|e| e
+            .admission
+            .as_ref()
+            .is_some_and(coord_consensus::is_nothing)),
+        "{won:?}"
+    );
+    assert_eq!(
+        won.entries.get(&c).map(|e| e.deps.clone()),
+        Some(vec![x]),
+        "C carried with {{X}}"
+    );
+    assert!(!won.reproposed.contains(&c), "C not re-proposed");
+    assert_eq!(
+        won.entries.get(&d).map(|e| e.deps.clone()),
+        Some(vec![chained(1).0]),
+        "D carried from r0's ACCEPT, naming A"
+    );
+    assert_eq!(
+        won.entries.get(&x).map(|e| e.deps.clone()),
+        Some(vec![d]),
+        "X carried naming D"
+    );
+}
+
+/// The fast case, directed at three voters (task-d121, C5b; the plan's
+/// "Why no fast decision stands behind `D`", #315's re-review, seed 147
+/// with seed 905's reports): `r0` leads `b7`, `m` refuses `D` and `X`
+/// waits uninstalled, `{r0, m}` decide `C` fast, `r0` is lost, and `o`
+/// reads `{o, m}`. No seed reaches it, so real machines are driven
+/// message by message. With the rule on, the order check counts the
+/// drop, condition 5 keeps the rule off, and the campaign gives up as
+/// `Behind`; with `r0` back, the selection carries C with `{X}`, whether
+/// `r0` holds C committed or only its own fast vote.
+///
+/// **Control:** with condition 5 off (`recovery::decide_nothing` not
+/// returning on `found && dropped`), `o`'s selection decides D as
+/// nothing and re-proposes C, which the fast quorum decided with `{X}`:
+/// `o` binds that selection, and both this test and the five-voter one
+/// fail at the `Behind` give-up. The payload-shape tests pass either way,
+/// as their selections count no drop.
+#[test]
+fn the_fast_case_behind_a_dependency_no_report_holds_gives_up_and_leads_once_r0_is_back() {
+    the_fast_case_at(3, true);
+    the_fast_case_at(3, false);
+}
+
+/// [`the_fast_case_behind_a_dependency_no_report_holds_gives_up_and_leads_once_r0_is_back`]
+/// at five voters: a third fast-set member beside `m`, and a second
+/// voter beside `o`. `{r0, m, m'}` decide C fast, and `o` reads
+/// `{o, m, m'}`.
+#[test]
+fn the_fast_case_at_five_voters_gives_up_and_leads_once_r0_is_back() {
+    the_fast_case_at(5, true);
+    the_fast_case_at(5, false);
+}
+
+/// The fast case in the payload shape at `n` voters (the plan's
+/// acceptance, C5b): each fast-set member other than `r0` holds `D`'s
+/// record without its payload and acknowledges `C` fast with `{X}`. After
+/// `r0`, `D`'s only payload holder, is lost, `o`'s selection with the
+/// rule on keeps `C` as the same selection keeps it where a report
+/// supplies `D`'s payload, and `C`'s decided value, `{X}`, is unchanged.
+fn the_fast_case_in_the_payload_shape_at(n: u8) {
+    let selected = |member_d| {
+        let FastCase { mut voters, d, x } = fast_case(n, member_d);
+        let (c, _, o, _) = decide_fast_and_lose_r0(n, &mut voters, x);
+        let candidate = &mut voters[usize::from(o)];
+        let Some(won) = candidate.won().cloned() else {
+            panic!("o did not lead: {:?}", candidate.take_rejections());
+        };
+        assert_eq!(candidate.nothing_kept_by_drop(), 0);
+        (won, c, d, x)
+    };
+    let (shape, c, d, x) = selected(MemberD::Record);
+    let (supplied, ..) = selected(MemberD::WithPayload);
+    assert_eq!(
+        shape.entries.get(&c).map(|e| e.deps.clone()),
+        Some(vec![x]),
+        "C kept with {{X}}"
+    );
+    assert!(!shape.reproposed.contains(&c), "C not re-proposed");
+    assert_eq!(
+        shape.entries.keys().collect::<Vec<_>>(),
+        supplied.entries.keys().collect::<Vec<_>>(),
+        "the same entries as with D's payload supplied"
+    );
+    for (k, e) in &shape.entries {
+        let s = &supplied.entries[k];
+        assert_eq!((e.phase, &e.deps), (s.phase, &s.deps), "entry {k:?}");
+    }
+    assert_eq!(shape.reproposed, supplied.reproposed);
+    // The rule fired: D stays an entry, decided as nothing, where the
+    // comparison carries it with its payload's admission.
+    assert_eq!(
+        shape.entries.get(&d).and_then(|e| e.admission),
+        Some(coord_consensus::NOTHING_ADMISSION),
+        "D stays an entry, as nothing"
+    );
+    assert_ne!(
+        supplied.entries.get(&d).and_then(|e| e.admission),
+        Some(coord_consensus::NOTHING_ADMISSION)
+    );
+}
+
+#[test]
+fn the_fast_case_in_the_payload_shape_keeps_c_as_with_ds_payload() {
+    the_fast_case_in_the_payload_shape_at(3);
+}
+
+#[test]
+fn the_fast_case_in_the_payload_shape_at_five_voters_keeps_c_as_with_ds_payload() {
+    the_fast_case_in_the_payload_shape_at(5);
+}
