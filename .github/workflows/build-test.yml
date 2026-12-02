@@ -34,7 +34,7 @@ jobs:
             runner: ubuntu-24.04-arm
     runs-on: ${{ matrix.runner }}
     # 90, not 60: the Test step took 55 to 59 minutes of the 60 on both
-    # runners on #340 (task-d121, C5c). Proposed for the owner's ruling.
+    # runners on #340 (task-d121, C5c). The owner approved it.
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
@@ -83,7 +83,7 @@ jobs:
     name: protocol sim (rule on)
     runs-on: ubuntu-24.04
     # 90, as the Rust jobs: its simulator step took 54 minutes on #341's
-    # first run. Proposed for the owner's ruling with theirs.
+    # first run. The owner approved it with theirs.
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
