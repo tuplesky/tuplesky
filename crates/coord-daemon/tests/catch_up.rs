@@ -420,39 +420,27 @@ impl Cluster {
 
     /// One client request, submitted to every voter that is up.
     fn submit(&mut self) {
-        self.sequence += 1;
-        let Submitted::FanOut(fan_out) = self
-            .collector
-            .submit(
-                MonotonicMillis::ZERO,
-                &admitted(self.sequence, self.value_len),
-            )
-            .expect("submitted")
-        else {
-            panic!("not new work")
-        };
-        let submit = frame(&fan_out.frame);
-        for to in 0..3 {
-            if self.down.contains(&to) {
-                continue;
-            }
-            let out = self.voters[to]
-                .on_submission(PeerRole::Frontend, &submit, Origin::Connection(7))
-                .expect("driven")
-                .expect("admitted");
-            self.carry(to, out);
-        }
+        let request = logical(self.sequence + 1, self.value_len);
+        self.submit_request(&request, &[0, 1, 2]);
     }
 
     /// A put of `key` as the next client request, submitted to each voter
     /// of `to` that is up. Returns its command, and its submission for a
     /// voter it reaches later.
     fn submit_put(&mut self, key: &[u8], to: &[usize]) -> (CommandId, Frame) {
-        self.sequence += 1;
         let put = put_of(key, self.value_len);
+        let submit = self.submit_request(&put, to);
+        let command = CommandId::derive(&retry_key(self.sequence), &put).unwrap();
+        (command, submit)
+    }
+
+    /// `request` as the next client request, through the collector, and
+    /// submitted to each voter of `to` that is up. Returns its submission.
+    fn submit_request(&mut self, request: &LogicalRequest, to: &[usize]) -> Frame {
+        self.sequence += 1;
         let Submitted::FanOut(fan_out) = self
             .collector
-            .submit(MonotonicMillis::ZERO, &admitted_as(self.sequence, &put))
+            .submit(MonotonicMillis::ZERO, &admitted_as(self.sequence, request))
             .expect("submitted")
         else {
             panic!("not new work")
@@ -468,8 +456,7 @@ impl Cluster {
                 .expect("admitted");
             self.carry(i, out);
         }
-        let command = CommandId::derive(&retry_key(self.sequence), &put).unwrap();
-        (command, submit)
+        submit
     }
 
     /// The peer plane and execution until nothing moves.
@@ -1460,8 +1447,12 @@ fn a_wiped_voter_that_campaigns_does_not_decide_a_decided_command_as_nothing() {
 
 /// The control: with no voter keeping the check, `f2` promises the wiped
 /// candidate, whose selection from `{f1, f2}` decides `D` as nothing once
-/// its wait for `D`'s payload ends, and leads. `X` commits on top of it.
+/// its wait for `D`'s payload ends, and leads. `X` executes on top of it.
 /// `D`, which `L` executed and answered, is lost.
+///
+/// Each survivor's durable rows show it, not a live marker alone (Astra on
+/// #340): `D` executed as the canonical refusal, at a position below
+/// `X`'s.
 #[test]
 fn without_the_check_a_wiped_voter_decides_a_decided_command_as_nothing() {
     let (mut cluster, d, x) = wiped_voter_campaigns(false, true);
@@ -1470,13 +1461,22 @@ fn without_the_check_a_wiped_voter_decides_a_decided_command_as_nothing() {
         cluster.tick();
     }
     for i in [0, 1] {
-        assert!(
-            holds_as_nothing(&cluster, i, &d),
-            "voter {i} holds D as nothing"
+        let rows = cluster.executed_rows(i);
+        let row = |c: CommandId| {
+            rows.iter()
+                .find(|(_, e, _)| *e == c)
+                .map(|(position, _, digest)| (*position, *digest))
+        };
+        let (at_d, d_digest) = row(d).unwrap_or_else(|| panic!("voter {i} executed D: {rows:?}"));
+        let (at_x, _) = row(x).unwrap_or_else(|| panic!("voter {i} executed X: {rows:?}"));
+        assert_eq!(
+            d_digest,
+            coord_storage::retry::decided_nothing_digest(),
+            "voter {i} executed D as nothing"
         );
         assert!(
-            cluster.executed_rows(i).iter().any(|(_, c, _)| *c == x),
-            "voter {i} executed X"
+            at_d < at_x,
+            "voter {i} executed X ({at_x}) on top of D ({at_d})"
         );
     }
     assert!(
@@ -1488,10 +1488,49 @@ fn without_the_check_a_wiped_voter_decides_a_decided_command_as_nothing() {
 /// The rule is what loses the write: with the check off and the rule off,
 /// the wiped candidate's selection waits for `D`'s payload, which nobody
 /// it can reach holds, and doesn't lead. Nothing decides `D` as nothing.
+///
+/// It waits on `D`'s payload, not short of a quorum (Astra on #340). The
+/// campaign holds both complete reports, `f2`'s with `D` accepted and
+/// neither with `D`'s payload, and selecting from them fails as
+/// `HalfInitialized` on `D`, named by `f2`. Without the rule, a campaign
+/// that fails so with a voter unheard from waits for that voter's report
+/// (`Campaign::try_select`), here `L`'s, which nobody delivers.
 #[test]
 fn without_the_check_or_the_rule_a_wiped_voter_waits_for_the_payload() {
     let (cluster, d, _) = wiped_voter_campaigns(false, false);
     assert!(!cluster.voters[1].leads(), "the wiped voter led");
+    let coord_daemon::Machine::Follower(m) = cluster.voters[1].node().machine() else {
+        panic!("the wiped voter leads")
+    };
+    let campaign = m
+        .campaign_state()
+        .expect("the wiped voter's campaign waits");
+    assert!(campaign.decision().is_none(), "the wiped voter selected");
+    assert_eq!(campaign.unpromised(), vec![r(2)], "it waits for L alone");
+    let reports = campaign.reports();
+    let mut from: Vec<ReplicaId> = reports.iter().map(|r| r.replica).collect();
+    from.sort();
+    assert_eq!(from, vec![r(0), r(1)], "both reports are complete");
+    let of_d = |replica: ReplicaId| {
+        reports
+            .iter()
+            .find(|r| r.replica == replica)
+            .and_then(|r| r.entries.iter().find(|e| e.command == d))
+    };
+    let at_f2 = of_d(r(0)).expect("f2 reports D");
+    assert!(
+        at_f2.phase >= coord_consensus::Phase::Accept && !at_f2.payload_present,
+        "f2 accepted D without its payload: {at_f2:?}"
+    );
+    assert!(of_d(r(1)).is_none(), "the wiped voter reports D");
+    assert!(
+        matches!(
+            coord_consensus::recovery::select(campaign.config(), &reports),
+            Err(coord_consensus::RecoveryError::HalfInitialized { replica, command })
+                if replica == r(0) && command == d
+        ),
+        "selecting from the two reports fails on D's payload"
+    );
     for i in [0, 1] {
         assert!(
             !holds_as_nothing(&cluster, i, &d),
