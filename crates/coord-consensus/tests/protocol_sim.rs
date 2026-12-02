@@ -1145,8 +1145,8 @@ struct Stats {
     /// Only what the selection itself decided (`Campaign::decided_nothing`):
     /// a nothing an earlier ballot decided counts in `nothing_carried`.
     nothing_selected: u32,
-    /// Nothings a selection that led carried from an earlier ballot, as a
-    /// marked entry or a re-proposal, without deciding them itself.
+    /// Nothings a selection that led carried from an earlier ballot, as
+    /// marked entries, without deciding them itself.
     nothing_carried: u32,
     /// Voters a heal left stopped at a record every donor withholds
     /// (`Knobs::forget_everywhere`, `Sim::stopped_at_withheld`).
@@ -1970,8 +1970,9 @@ impl Sim {
                 // re-proposal proposed as nothing, and an adopted entry
                 // marked (Astra on #337). The campaign counts only its
                 // own decisions: a nothing an earlier ballot decided,
-                // which the Sync carries as a marked entry or a
-                // re-proposal, is counted as carried, not again.
+                // which the Sync carries as a marked entry
+                // (`decision.nothing` holds only this selection's), is
+                // counted as carried, not again.
                 let Some(fresh) = f
                     .campaign_state()
                     .map(coord_consensus::Campaign::decided_nothing)
@@ -1988,6 +1989,15 @@ impl Sim {
                     })
                     .count();
                 let named = u64::try_from(decision.nothing.len() + marked).unwrap_or(u64::MAX);
+                // The count is taken before the re-proposals are bounded
+                // (`within_bound`): a nothing counted and then trimmed
+                // would read as fewer carried, not as a mismatch (Gemini
+                // on #338).
+                if fresh > named {
+                    self.fail(&format!(
+                        "node {i} won a selection that counted {fresh} nothings and names {named}"
+                    ));
+                }
                 self.stats.nothing_selected += u32::try_from(fresh).unwrap_or(u32::MAX);
                 self.stats.nothing_carried +=
                     u32::try_from(named.saturating_sub(fresh)).unwrap_or(u32::MAX);
@@ -4320,10 +4330,7 @@ impl Sim {
         {
             return true;
         }
-        let from_record = self.reoffered.contains(command)
-            || self.forgotten.contains(command)
-            || self.refused_for.contains_key(command);
-        if !from_record {
+        if !self.answered_from_record(command) {
             return false;
         }
         let host = &self.nodes[usize::from(self.offers[command].host)];
@@ -4332,6 +4339,17 @@ impl Sim {
                 .refused_for
                 .get(command)
                 .is_some_and(|bound| host.executed.contains(bound))
+    }
+
+    /// Whether `command` is an entry only the durable record answers,
+    /// which [`Self::settled`] reads from its host's executed rows: its
+    /// collector asked for it again, or a voter refused it as `Forgotten`
+    /// or bound to another command. [`Self::healed_but`] excuses no
+    /// other command for its host being behind (Gemini on #338).
+    fn answered_from_record(&self, command: &CommandId) -> bool {
+        self.reoffered.contains(command)
+            || self.forgotten.contains(command)
+            || self.refused_for.contains_key(command)
     }
 
     fn unsettled(&self) -> Vec<CommandId> {
@@ -4364,7 +4382,8 @@ impl Sim {
     /// executes the whole order, and every other command settles.
     ///
     /// A command's settling waits on what [`Self::settled`] reads from its
-    /// host's executed rows: the command itself, or, for a retry refused
+    /// host's executed rows, once only the record answers it
+    /// ([`Self::answered_from_record`]): the command itself, or, for a retry refused
     /// as bound to another command, that command. The retry is often in
     /// no order at all, the command its key is bound to having taken its
     /// place (Astra on #337: row 14, three voters, seed 5).
@@ -4378,6 +4397,7 @@ impl Sim {
         let blocked = |c: &CommandId| {
             let host = self.offers[c].host;
             stopped.contains(&host)
+                && self.answered_from_record(c)
                 && (behind(c, host)
                     || self
                         .refused_for
@@ -5739,18 +5759,26 @@ fn the_two_campaign_stops_heal_when_another_donor_serves_the_record() {
 /// does not lead either (lead on #336): a destroyed holder never
 /// reports, so each wait ends at its bound and the campaign is given up
 /// as before.
-#[test]
-fn a_dependency_whose_only_holder_is_destroyed_leaves_the_domain_without_a_leader() {
-    let knobs = |destroy| Knobs {
+/// Seed 2135's knobs (row 10), which the holders-gone tests share: the
+/// voters holding the command a campaign gave up on are destroyed when
+/// `destroy`, and the moment is only marked otherwise
+/// ([`Knobs::holders_gone`]), with task-d121's rule set to `rule`.
+fn holders_gone_knobs(destroy: bool, rule: bool) -> Knobs {
+    Knobs {
         peer_ack_loss: 750_000,
         hold: 160_000,
         campaign: 12_000,
         crash: 5_000,
         holders_gone: Some(destroy),
-        // Without the rule, whatever the environment says.
-        decide_nothing: Some(false),
+        decide_nothing: Some(rule),
         ..Knobs::row(10)
-    };
+    }
+}
+
+#[test]
+fn a_dependency_whose_only_holder_is_destroyed_leaves_the_domain_without_a_leader() {
+    // Without the rule, whatever the environment says.
+    let knobs = |destroy| holders_gone_knobs(destroy, false);
     let run =
         |destroy| run_knobs(3, knobs(destroy), 2135, Some(false)).unwrap_or_else(|e| panic!("{e}"));
     let (gone, marked) = (run(true), run(false));
@@ -5805,15 +5833,7 @@ fn a_dependency_whose_only_holder_is_destroyed_leaves_the_domain_without_a_leade
 /// behind it waited for a third vote that never came.
 #[test]
 fn a_dependency_whose_only_holder_is_destroyed_is_decided_as_nothing_and_the_survivors_lead() {
-    let knobs = |destroy| Knobs {
-        peer_ack_loss: 750_000,
-        hold: 160_000,
-        campaign: 12_000,
-        crash: 5_000,
-        holders_gone: Some(destroy),
-        decide_nothing: Some(true),
-        ..Knobs::row(10)
-    };
+    let knobs = |destroy| holders_gone_knobs(destroy, true);
     let run =
         |destroy| run_knobs(3, knobs(destroy), 2135, Some(false)).unwrap_or_else(|e| panic!("{e}"));
     let (gone, marked) = (run(true), run(false));
@@ -5870,15 +5890,7 @@ fn a_dependency_whose_only_holder_is_destroyed_is_decided_as_nothing_and_the_sur
 /// only marked, the run leads either way and decides nothing as nothing.
 #[test]
 fn seed_2971_decides_both_shapes_as_nothing_at_five_voters_and_the_survivors_lead() {
-    let knobs = |destroy, rule| Knobs {
-        peer_ack_loss: 750_000,
-        hold: 160_000,
-        campaign: 12_000,
-        crash: 5_000,
-        holders_gone: Some(destroy),
-        decide_nothing: Some(rule),
-        ..Knobs::row(10)
-    };
+    let knobs = holders_gone_knobs;
     let run = |destroy, rule| run_knobs_keeping(5, knobs(destroy, rule), 2971, Some(false));
     // The runs whose rows the test reads, kept whole.
     let kept = |destroy| {
@@ -6065,16 +6077,8 @@ fn seed_2971_decides_both_shapes_as_nothing_at_five_voters_and_the_survivors_lea
 /// from the Sync's markers, as before, the carried two read as selected.
 #[test]
 fn seed_3212_leads_with_nothings_it_carried_and_selects_none() {
-    let knobs = Knobs {
-        peer_ack_loss: 750_000,
-        hold: 160_000,
-        campaign: 12_000,
-        crash: 5_000,
-        holders_gone: Some(true),
-        decide_nothing: Some(true),
-        ..Knobs::row(10)
-    };
-    let stats = match run_knobs_keeping(5, knobs, 3212, None) {
+    // Catch-up pinned on, whatever the environment says (Gemini on #338).
+    let stats = match run_knobs_keeping(5, holders_gone_knobs(true, true), 3212, Some(true)) {
         Ok(stats) => stats,
         Err(failed) => panic!("{}", failed.0),
     };
@@ -6739,16 +6743,8 @@ fn row_21_fails_a_commands_vote_and_adoption_batches_in_order() {
 #[test]
 fn a_voter_catching_up_past_a_nothing_reads_the_order_its_donor_executed() {
     for seed in [254, 681, 1099] {
-        let knobs = Knobs {
-            peer_ack_loss: 750_000,
-            hold: 160_000,
-            campaign: 12_000,
-            crash: 5_000,
-            holders_gone: Some(true),
-            decide_nothing: Some(true),
-            ..Knobs::row(10)
-        };
-        let stats = run_knobs(3, knobs, seed, Some(true)).unwrap_or_else(|e| panic!("{e}"));
+        let stats = run_knobs(3, holders_gone_knobs(true, true), seed, Some(true))
+            .unwrap_or_else(|e| panic!("{e}"));
         assert_eq!(stats.gone, 0b1, "seed {seed}: {stats:?}");
         assert!(stats.nothing_executed > 0, "seed {seed}: {stats:?}");
         assert!(
