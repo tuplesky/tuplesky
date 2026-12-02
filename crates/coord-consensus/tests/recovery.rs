@@ -1319,9 +1319,10 @@ fn decide_fast_and_lose_r0(
     let members: Vec<u8> = fast.iter().map(|v| v.0[0]).filter(|i| *i != 0).collect();
     let outside: Vec<u8> = (0..n).filter(|i| !fast.contains(&r(*i))).collect();
     let o = outside[0];
-    let majority = usize::from(n) / 2 + 1;
-    let mut heard = members.clone();
-    heard.extend(outside[1..].iter().take(majority - 1 - members.len()));
+    // `c2_default`'s fast set is a majority, so the members but `r0` and
+    // `o` make one (Gemini on #340).
+    assert_eq!(members.len() + 1, usize::from(n) / 2 + 1);
+    let heard = members;
     for f in voters.iter_mut() {
         ruled(f);
     }
@@ -1330,8 +1331,12 @@ fn decide_fast_and_lose_r0(
 }
 
 /// The fast case at `n` voters, in the `Behind` shape (the plan's
-/// acceptance, C5b).
-fn the_fast_case_at(n: u8) {
+/// acceptance, C5b). `r0` comes back holding `C` at COMMIT when
+/// `r0_learned`, the decision it learned as `b7`'s leader, or else
+/// holding only its own fast vote, at PRE-ACCEPT, its commit row never
+/// durable: the selection then carries `C` by the possible-fast rule
+/// (Gemini on #340).
+fn the_fast_case_at(n: u8, r0_learned: bool) {
     let FastCase {
         mut voters, d, x, ..
     } = fast_case(n, MemberD::Absent);
@@ -1373,17 +1378,25 @@ fn the_fast_case_at(n: u8) {
         None,
     );
     ruled(&mut voters[usize::from(o)]);
-    voters[0] = fast_case_voter(
-        n,
-        0,
-        MemberD::Absent,
-        coord_consensus::PromiseRecordV1 {
-            promised: ballot(7, 0),
-            synced: ballot(7, 0),
-        },
-        Some((c, c_payload, vec![x])),
-    );
-    ruled(&mut voters[0]);
+    if r0_learned {
+        voters[0] = fast_case_voter(
+            n,
+            0,
+            MemberD::Absent,
+            coord_consensus::PromiseRecordV1 {
+                promised: ballot(7, 0),
+                synced: ballot(7, 0),
+            },
+            Some((c, c_payload, vec![x])),
+        );
+        ruled(&mut voters[0]);
+    } else {
+        assert_eq!(
+            voters[0].table().record(&c).map(|rec| rec.phase),
+            Some(Phase::PreAccept),
+            "r0 holds its own fast vote"
+        );
+    }
     let b9 = ballot(9, o);
     let mut all: Vec<u8> = (0..n).filter(|i| *i != o).collect();
     all.sort_unstable();
@@ -1393,7 +1406,15 @@ fn the_fast_case_at(n: u8) {
         panic!("o did not lead: {:?}", candidate.take_rejections());
     };
     assert_eq!(won.ballot, b9);
+    // Nothing decided as nothing, as a re-proposal or a marked entry.
     assert!(won.nothing.is_empty(), "{won:?}");
+    assert!(
+        !won.entries.values().any(|e| e
+            .admission
+            .as_ref()
+            .is_some_and(coord_consensus::is_nothing)),
+        "{won:?}"
+    );
     assert_eq!(
         won.entries.get(&c).map(|e| e.deps.clone()),
         Some(vec![x]),
@@ -1419,7 +1440,8 @@ fn the_fast_case_at(n: u8) {
 /// reads `{o, m}`. No seed reaches it, so real machines are driven
 /// message by message. With the rule on, the order check counts the
 /// drop, condition 5 keeps the rule off, and the campaign gives up as
-/// `Behind`; with `r0` back, the selection carries C with `{X}`.
+/// `Behind`; with `r0` back, the selection carries C with `{X}`, whether
+/// `r0` holds C committed or only its own fast vote.
 ///
 /// **Control:** with condition 5 off (`recovery::decide_nothing` not
 /// returning on `found && dropped`), `o`'s selection decides D as
@@ -1429,7 +1451,8 @@ fn the_fast_case_at(n: u8) {
 /// as their selections count no drop.
 #[test]
 fn the_fast_case_behind_a_dependency_no_report_holds_gives_up_and_leads_once_r0_is_back() {
-    the_fast_case_at(3);
+    the_fast_case_at(3, true);
+    the_fast_case_at(3, false);
 }
 
 /// [`the_fast_case_behind_a_dependency_no_report_holds_gives_up_and_leads_once_r0_is_back`]
@@ -1438,7 +1461,8 @@ fn the_fast_case_behind_a_dependency_no_report_holds_gives_up_and_leads_once_r0_
 /// `{o, m, m'}`.
 #[test]
 fn the_fast_case_at_five_voters_gives_up_and_leads_once_r0_is_back() {
-    the_fast_case_at(5);
+    the_fast_case_at(5, true);
+    the_fast_case_at(5, false);
 }
 
 /// The fast case in the payload shape at `n` voters (the plan's

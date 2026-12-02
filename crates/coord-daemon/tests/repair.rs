@@ -3174,6 +3174,16 @@ fn a_nothing_executed_here_settles_its_caller_after_a_reopen_and_a_restore() {
         // The refusal's row is there, naming its command: it is its digest
         // that settles nothing.
         let gated = applier.store().reader().snapshot().unwrap();
+        // Neither has a retry record: what settles the nothing is its
+        // executed row (Gemini on #340).
+        for key in [retry_key(1), retry_key(2)] {
+            assert!(
+                coord_storage::retry::lookup(gated.view(), &key)
+                    .unwrap()
+                    .is_none(),
+                "{when}: a retry record under {key:?}"
+            );
+        }
         let row = coord_storage::protocol::executed_record(&gated, &refused)
             .unwrap()
             .unwrap_or_else(|| panic!("{when}: the refusal's row"));

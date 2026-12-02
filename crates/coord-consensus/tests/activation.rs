@@ -12603,17 +12603,20 @@ fn a_retry_before_the_decision_is_held_at_a_leader_and_a_follower_and_d_commits_
     for (i, node) in cluster.nodes.iter().enumerate() {
         assert!(node.executed.contains(&d), "voter {i} executed D");
     }
-    let record = cluster.nodes[a].follower().table().record(&d).cloned();
+    for (i, name) in [(a, "A"), (e, "E")] {
+        let record = cluster.nodes[i].follower().table().record(&d).cloned();
+        assert!(
+            record.as_ref().is_none_or(|r| !r.is_nothing()),
+            "{name} holds D as nothing: {record:?}"
+        );
+    }
+    // H's release carries D's own execution: the harness's outcome for D
+    // (Gemini on #340).
     assert!(
-        record.as_ref().is_none_or(|r| !r.is_nothing()),
-        "A replaced the nothing: {record:?}"
-    );
-    assert!(
-        cluster.nodes[h]
-            .released
-            .iter()
-            .any(|r| r.established().command() == d),
-        "H released D"
+        cluster.nodes[h].released.iter().any(|r| {
+            r.established().command() == d && r.established().result_digest() == Digest32(d.0.0)
+        }),
+        "H released D with its outcome"
     );
     let Some(Role::Leader(l)) = cluster.nodes[h].role.as_ref() else {
         panic!("H stopped leading");
