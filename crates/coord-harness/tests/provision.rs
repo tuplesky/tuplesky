@@ -83,6 +83,32 @@ fn genesis_commits_the_key_every_node_presents() {
     }
 }
 
+/// Alpha's genesis names task-d121's rule (`release-at-execution` and
+/// `decided-nothing`), under the version a manifest naming features
+/// carries, and verifies with them: every voter records both active at
+/// `init`, since neither can be switched on once a payload is lost with
+/// every holder.
+#[test]
+fn the_genesis_turns_the_rule_on() {
+    use coord_types::formats::Feature;
+
+    let (_dir, out) = provisioned(3);
+    let manifest =
+        coord_harness::domain::verified_genesis(&out.manifest).expect("a signed manifest");
+    assert_eq!(
+        manifest.protocol_version,
+        coord_membership::genesis::FEATURES_PROTOCOL_VERSION
+    );
+    assert_eq!(
+        manifest
+            .genesis_features()
+            .expect("features this build supports"),
+        [Feature::ReleaseAtExecution, Feature::DecidedNothing]
+            .into_iter()
+            .collect()
+    );
+}
+
 /// The two authorities of the storage edge are different authorities.
 ///
 /// The API server's client CA is not the domain's peer CA, and a harness

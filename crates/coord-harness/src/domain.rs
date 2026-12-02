@@ -748,6 +748,18 @@ pub fn provision(plan: &Plan) -> std::io::Result<Provisioned> {
     // is this provisioning's own and signs this one manifest: only its
     // public half is written, beside the manifest, where every node's
     // configuration names it.
+    //
+    // Alpha's domain starts with task-d121's rule on: the manifest names
+    // `release-at-execution` and `decided-nothing`, and every voter
+    // records both active at `init`. Neither can be switched on once a
+    // payload is lost with every holder, since activating one needs
+    // every voter. A manifest that names features carries the version
+    // that means it does.
+    let features = [
+        coord_types::formats::Feature::ReleaseAtExecution,
+        coord_types::formats::Feature::DecidedNothing,
+    ]
+    .map(coord_types::formats::Feature::name);
     let manifest: coord_membership::genesis::GenesisManifest =
         serde_json::from_value(serde_json::json!({
             "cluster": hex(&cluster.0),
@@ -757,7 +769,8 @@ pub fn provision(plan: &Plan) -> std::io::Result<Provisioned> {
             "issuer_roots": [coord_sts::keys::b64url(&[0xca; 8])],
             "wif_rules": [{ "issuer": "harness" }],
             "admin": hex(&principal),
-            "protocol_version": 1,
+            "protocol_version": coord_membership::genesis::FEATURES_PROTOCOL_VERSION,
+            "features": features,
         }))
         .map_err(std::io::Error::other)?;
     let admin = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256)
