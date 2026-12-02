@@ -139,6 +139,7 @@ on:
       - scripts/ci/jepsen_bounded.sh
       - scripts/ci/jepsen_cpu_quota.sh
       - scripts/ci/jepsen_tcp.sh
+      - scripts/ci/jepsen_udp.sh
       - scripts/ci/jepsen_etcd.sh
       - scripts/ci/jepsen_key_groups.py
       - scripts/ci/jepsen_fork_tests
@@ -490,6 +491,12 @@ jobs:
         # bursts to its period while the runner shows idle cores. Read
         # again after the runs, below.
         run: tuplesky/scripts/ci/jepsen_cpu_quota.sh "$RUNNER_TEMP/cluster/nodes" start
+      - name: Read the nodes' UDP
+        # Each node container's net.core socket buffer limits, and its UDP
+        # counters kept for the reading after the runs, below, which
+        # reports datagrams dropped at a full socket buffer
+        # (scripts/ci/jepsen_udp.sh). Report-only.
+        run: tuplesky/scripts/ci/jepsen_udp.sh "$RUNNER_TEMP/cluster/nodes" start "$RUNNER_TEMP/udp-start" || true
       - name: Set the nodes' TCP
         # etcd-version ...@tcp: best-effort TCP in each node container's
         # own network namespace, for etcd's side; either way each
@@ -1287,6 +1294,9 @@ jobs:
       - name: Read the nodes' TCP again
         if: always() && env.CPU_MISS != 'true' && (env.ETCD_BESIDE == 'true' || env.IN_ETCD_TCP == 'tuned')
         run: tuplesky/scripts/ci/jepsen_tcp.sh "$RUNNER_TEMP/cluster/nodes" "$IN_ETCD_TCP" "after the runs" || true
+      - name: Read the nodes' UDP again
+        if: always() && env.CPU_MISS != 'true'
+        run: tuplesky/scripts/ci/jepsen_udp.sh "$RUNNER_TEMP/cluster/nodes" "after the runs" "$RUNNER_TEMP/udp-start" || true
       - name: Take the cluster down
         if: always() && env.CPU_MISS != 'true'
         run: jepsen/tuplesky/docker/down.sh --dir "$RUNNER_TEMP/cluster"

@@ -810,6 +810,25 @@ up and again after the runs, into the job summary
 (`scripts/ci/jepsen_cpu_quota.sh`): a quota would hold a voter's bursts to
 its period while the runner shows idle cores.
 
+It reads each node container's UDP the same way
+(`scripts/ci/jepsen_udp.sh`), since TupleSky's QUIC is UDP. After the
+cluster is up, the summary records each container's `net.core`
+`rmem_default`, `rmem_max`, `wmem_default` and `wmem_max`, with the
+runner's own: `coordd` doesn't size its socket's buffers, so it gets the
+defaults. After the runs, it records each container's UDP counters from its
+own `/proc/net/snmp` and `snmp6` (IPv4 and IPv6 summed) less the start
+reading, so they cover every run in the job:
+
+- `RcvbufErrors`: datagrams the kernel dropped because the socket's
+  receive buffer was full, which QUIC sees as loss;
+- `SndbufErrors`: sends refused for a full send buffer;
+- `InErrors`: every receive error, `RcvbufErrors` included;
+- `MemErrors`: drops at UDP's memory limit, where the kernel counts them;
+- the datagrams in and out, `NoPorts` and `InCsumErrors`.
+
+A node with any `RcvbufErrors`, `SndbufErrors` or `MemErrors` gets a
+warning annotation. The reading is report-only: it never fails the job.
+
 **etcd's register mix.** The register workload's two tests split their
 client threads differently. Jepsen's register test, which jepsen.tuplesky
 runs, reads on n threads in each key's group of 2n and mixes write, cas,
