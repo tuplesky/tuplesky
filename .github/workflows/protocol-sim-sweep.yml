@@ -106,12 +106,25 @@ jobs:
     if: github.event_name != 'pull_request' || github.event.label.name == 'run-sweep' || github.event.label.name == 'run-sweep-rule-on'
     runs-on: ubuntu-24.04
     timeout-minutes: 5
+    # The commit checked here, which every job below checks out: a branch
+    # moved while the matrix waits for runners would otherwise mix
+    # revisions in one run, or run one without the rule under its name.
+    outputs:
+      commit: ${{ steps.checkout.outputs.commit }}
     steps:
-      - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
+      - id: checkout
+        uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
         with:
           persist-credentials: false
-      - name: The simulator reads the rule's variable
+      - name: The commit the matrix checks out, and the rule's variable
+        env:
+          COMMIT: ${{ steps.checkout.outputs.commit }}
         run: |
+          # An empty output would check out the default branch below.
+          if [ "$COMMIT" != "$(git rev-parse HEAD)" ]; then
+            echo "::error::checkout's commit output ('$COMMIT') isn't the commit checked out"
+            exit 1
+          fi
           if [ -n "$DECIDE_NOTHING" ] && ! grep -qF 'env::var("PROTOCOL_SIM_DECIDE_NOTHING")' \
               crates/coord-consensus/tests/protocol_sim.rs; then
             echo "::error::this ref's protocol_sim doesn't read PROTOCOL_SIM_DECIDE_NOTHING, so a rule-on sweep would run with the rule off"
@@ -168,6 +181,7 @@ jobs:
     steps:
       - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
         with:
+          ref: ${{ needs.preflight.outputs.commit }}
           persist-credentials: false
       - name: Install the exact Rust toolchain from rust-toolchain.toml
         run: |
@@ -214,6 +228,7 @@ jobs:
     steps:
       - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
         with:
+          ref: ${{ needs.preflight.outputs.commit }}
           persist-credentials: false
       - name: Install the exact Rust toolchain from rust-toolchain.toml
         run: |
