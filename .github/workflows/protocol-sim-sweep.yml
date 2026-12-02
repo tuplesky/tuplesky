@@ -65,14 +65,15 @@ on:
     # reads `github.event.schedule` to tell the two apart.
     - cron: "41 4 * * 3"
   # GitHub takes `schedule` and `workflow_dispatch` only from the default
-  # branch, and `main` doesn't hold this file, so neither has started it.
-  # A branch reaches it through a pull request, as jepsen.yml is reached:
-  # that one's `pull_request` trigger runs it once on a pull request that
-  # changes the harness, at its dispatch defaults. Here the trigger is the
-  # `run-sweep` label. Putting it on a pull request runs the sweep once on
-  # the pull request's merge commit, at the defaults below. Taking it off
-  # and putting it back runs it again and cancels the older run. The
-  # `run-sweep-rule-on` label does the same with the rule on.
+  # branch, so these two start the copy on `main` (#304), which checks out
+  # a `ref` input (the carry branch by default, and on both schedules)
+  # since `main` holds no code. Keep the jobs of the two copies the same,
+  # apart from that checkout's `ref`. In this copy a pull request reaches
+  # the sweep through the `run-sweep` label: putting it on runs the sweep
+  # once on the pull request's merge commit, at the defaults below, and
+  # taking it off and putting it back runs it again and cancels the older
+  # run. The `run-sweep-rule-on` label does the same with the rule on.
+  # Both labels must exist in the repository before one can be put on.
   pull_request:
     types: [labeled]
 
