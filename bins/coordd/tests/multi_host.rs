@@ -123,6 +123,24 @@ impl Voter {
         );
     }
 
+    /// The features this voter holds active, from its admin socket's
+    /// `feature status` (task-d99).
+    fn active_features(&self) -> String {
+        let answer = coordctl::admin::request(
+            &self.bundle.join("admin.sock"),
+            "feature status",
+            Duration::from_secs(20),
+        )
+        .unwrap_or_else(|e| panic!("the admin socket: {e}:\n{}", self.said()));
+        assert!(answer.ok, "feature status refused: {}", answer.text);
+        answer
+            .text
+            .lines()
+            .find_map(|line| line.strip_prefix("active "))
+            .unwrap_or_else(|| panic!("no active line: {}", answer.text))
+            .to_owned()
+    }
+
     /// Everything the daemon has written, across restarts.
     fn said(&self) -> String {
         std::fs::read_to_string(self.bundle.join("coordd.log")).unwrap_or_default()
@@ -259,6 +277,18 @@ async fn a_voter_started_after_the_first_write_serves_reads() {
         "the late voter's policy never turned fresh:\n{}",
         voters[2].said()
     );
+    // Alpha's genesis turns task-d121's rule on: every voter holds both
+    // features active from `init`, the late one included.
+    for (i, voter) in voters.iter().enumerate() {
+        let active = voter.active_features();
+        for feature in ["release-at-execution", "decided-nothing"] {
+            assert!(
+                active.split(',').any(|f| f == feature),
+                "voter {} holds {active}, without {feature}",
+                i + 1
+            );
+        }
+    }
     let mut late = Caller::connect(&run, &provisioned, &minter, 2, 1)
         .await
         .expect("a caller bound at the late voter");

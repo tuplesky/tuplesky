@@ -10,12 +10,18 @@ Acknowledged writes survive process crashes and modeled power loss (fsync semant
 What a damaged voter does, case by case (design
 [Section 5.4](../design/tuplesky-design.md#s5-4) and its failure table):
 
-- **Its journal fails to open.** The voter quarantines its disk and
-  exits with status 2 at start, before it contacts any peer. Waiting
-  doesn't bring it back: an operator acts. It doesn't restart as an
-  empty voter. It comes back as a learner under a new generation,
-  through membership, and catches up from its peers from there.
+- **Its journal fails to open.** The voter exits with status 2 at
+  start, before it contacts any peer. Nothing on its disk records the
+  failure: the next start opens the journal again and stops the same
+  way. Waiting doesn't bring it back: an operator acts. It doesn't
+  restart as an empty voter. An operator replaces the voter. Bringing
+  it back as a learner under a new generation, through membership, is
+  the design's way (Section 5.4's failure table), and isn't built yet.
 - **Its projection is lost or unreadable, and its journal is sound.**
+  Lost means the selected generation's database file is missing, empty
+  or unreadable. A store whose generation selector (`CURRENT`) or
+  selected generation directory is missing reads as not initialized,
+  under either profile, and the voter refuses to start.
   Under the default journal profile, `journaled-strict-v1`, the voter
   refuses to start. Under `journaled-replay-v1`, it discards the
   projection, installs its local baseline and replays its own journal
@@ -56,8 +62,9 @@ Design [4.9](../design/tuplesky-design.md#s4-9) states the rule and this
 limit.
 
 - **Turning it on.** The rule is a feature, on in a domain where both
-  `release-at-execution` and `decided-nothing` are active. There are two
-  ways:
+  `release-at-execution` and `decided-nothing` are active. Alpha's
+  domains, as `coord-harness` provisions them, have it on from genesis.
+  There are two ways:
   - its genesis manifest names both (its `features`);
   - a running domain activates them live while every voter is up,
     through the leader's admin socket (`<state_directory>/admin.sock`,

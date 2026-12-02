@@ -213,6 +213,14 @@ pub struct Provisioned {
     /// set.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_admitted_per_second: Option<u32>,
+    /// Whether the genesis names no feature ([`Plan::featureless_genesis`]),
+    /// so a features-off run is labelled as one. Every description
+    /// written since task-d121's C5c carries it, `true` or `false`. One
+    /// from before carries none, and its genesis named no feature either,
+    /// so `None` is not alpha's: [`Provisioned::genesis_features`] reads
+    /// the answer from the signed genesis, whichever wrote it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub featureless_genesis: Option<bool>,
 }
 
 impl Provisioned {
@@ -225,6 +233,19 @@ impl Provisioned {
     /// The frontend a caller reaches by default: the first voter.
     pub fn frontend(&self) -> &str {
         &self.voters[0].api
+    }
+
+    /// The features the domain's signed genesis turns on at `init`: what
+    /// every voter ran with from its first command, for a description
+    /// from before `featureless_genesis` was written as much as after.
+    /// Empty is a features-off domain; alpha's names
+    /// `release-at-execution` and `decided-nothing`.
+    pub fn genesis_features(
+        &self,
+    ) -> std::io::Result<std::collections::BTreeSet<coord_types::formats::Feature>> {
+        verified_genesis(&self.manifest)?
+            .genesis_features()
+            .map_err(|e| std::io::Error::other(format!("genesis features: {e:?}")))
     }
 }
 
@@ -266,6 +287,11 @@ pub struct Plan {
     /// daemon's default of 1,000 (task-d26): new requests each frontend
     /// admits a second, the rest refused `BACKPRESSURE`.
     pub max_admitted_per_second: Option<u32>,
+    /// Write a genesis that names no feature, at protocol version 1, as
+    /// this harness did before task-d121's C5c: a features-off control
+    /// (the qualification's T3), where `release-at-execution` and the
+    /// rule stay off. Alpha's domains never set it.
+    pub featureless_genesis: bool,
 }
 
 /// The `[limits]` a voter's configuration carries when the plan sets one
@@ -400,6 +426,7 @@ impl Plan {
             journal: JournalPlan::default(),
             checkpoint_after_records: None,
             max_admitted_per_second: None,
+            featureless_genesis: false,
         }
     }
 }
@@ -748,18 +775,35 @@ pub fn provision(plan: &Plan) -> std::io::Result<Provisioned> {
     // is this provisioning's own and signs this one manifest: only its
     // public half is written, beside the manifest, where every node's
     // configuration names it.
+    //
+    // Alpha's domain starts with task-d121's rule on: the manifest names
+    // `release-at-execution` and `decided-nothing`, and every voter
+    // records both active at `init`. Neither can be switched on once a
+    // payload is lost with every holder, since activating one needs
+    // every voter. A manifest that names features carries the version
+    // that means it does. A featureless genesis, the features-off
+    // control's, is the version-1 manifest written before.
+    let mut manifest = serde_json::json!({
+        "cluster": hex(&cluster.0),
+        "domain": hex(&domain.0),
+        "epoch": 1,
+        "voters": voters,
+        "issuer_roots": [coord_sts::keys::b64url(&[0xca; 8])],
+        "wif_rules": [{ "issuer": "harness" }],
+        "admin": hex(&principal),
+        "protocol_version": 1,
+    });
+    if !plan.featureless_genesis {
+        let features = [
+            coord_types::formats::Feature::ReleaseAtExecution,
+            coord_types::formats::Feature::DecidedNothing,
+        ]
+        .map(coord_types::formats::Feature::name);
+        manifest["protocol_version"] = coord_membership::genesis::FEATURES_PROTOCOL_VERSION.into();
+        manifest["features"] = features.into();
+    }
     let manifest: coord_membership::genesis::GenesisManifest =
-        serde_json::from_value(serde_json::json!({
-            "cluster": hex(&cluster.0),
-            "domain": hex(&domain.0),
-            "epoch": 1,
-            "voters": voters,
-            "issuer_roots": [coord_sts::keys::b64url(&[0xca; 8])],
-            "wif_rules": [{ "issuer": "harness" }],
-            "admin": hex(&principal),
-            "protocol_version": 1,
-        }))
-        .map_err(std::io::Error::other)?;
+        serde_json::from_value(manifest).map_err(std::io::Error::other)?;
     let admin = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256)
         .map_err(std::io::Error::other)?;
     let signed = coord_membership::sign_genesis_pem(
@@ -901,6 +945,7 @@ pub fn provision(plan: &Plan) -> std::io::Result<Provisioned> {
         journal_profile: plan.journal.profile,
         checkpoint_after_records: plan.checkpoint_after_records,
         max_admitted_per_second: plan.max_admitted_per_second,
+        featureless_genesis: Some(plan.featureless_genesis),
     };
     std::fs::write(
         dir.join("harness.json"),
