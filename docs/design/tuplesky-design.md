@@ -1736,7 +1736,7 @@ Use Rust 2024 and initial declared minimum 1.90 matching the selected redb. task
 | Async shell | tokio 1.53.1 | Outside pure core; bounded I/O/tasks |
 | Encoding | postcard 1.1.3; serde 1.0.229; bytes 1.12.1 | Frozen bounded schemas, not ordered-key encoding |
 | Digests | blake3 1.8.7 | Domain-separated command/checkpoint identity, not token/password cryptography |
-| OIDC/OAuth | openidconnect 4.0.1; oauth2 5.0.0 | Upstream client flows; not a ready-made service authorization server |
+| OIDC/OAuth | openidconnect 4.1.0; oauth2 5.0.0 | Upstream client flows; not a ready-made service authorization server |
 | HTTPS client | reqwest 0.12.28 | Deliberate compatibility with selected OAuth stack; no implicit redirects/proxies |
 | HTTP control | axum 0.8.9; tower-http 0.7.1; hyper 1; hyper-util 0.1; tokio-rustls 0.26 | Identity/admin only, never native KV/consensus |
 | JWT | jsonwebtoken 11.0.0 with aws_lc_rs | Distinct issuer/algorithm/purpose verifiers |
@@ -1775,7 +1775,7 @@ postcard = { version = "=1.1.3", default-features = false, features = ["alloc"] 
 serde = { version = "=1.0.229", default-features = false, features = ["derive", "alloc"] }
 bytes = "=1.12.1"
 blake3 = "=1.8.7"
-openidconnect = { version = "=4.0.1", default-features = false, features = ["reqwest"] }
+openidconnect = { version = "=4.1.0", default-features = false, features = ["reqwest"] }
 oauth2 = { version = "=5.0.0", default-features = false, features = ["reqwest"] }
 reqwest = { version = "=0.12.28", default-features = false, features = ["json", "rustls-tls-webpki-roots-no-provider"] }
 jsonwebtoken = { version = "=11.0.0", default-features = false, features = ["aws_lc_rs"] }

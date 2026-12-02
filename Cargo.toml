@@ -111,7 +111,7 @@ rcgen = { version = "=0.14.10", default-features = false, features = ["aws_lc_rs
 x509-parser = { version = "=0.18.1", default-features = false }
 time = { version = "=0.3.55", default-features = false }
 axum = { version = "=0.8.9", default-features = false, features = ["http1", "tokio", "json", "form", "query"] }
-openidconnect = { version = "=4.0.1", default-features = false, features = ["reqwest"] }
+openidconnect = { version = "=4.1.0", default-features = false, features = ["reqwest"] }
 oauth2 = { version = "=5.0.0", default-features = false, features = ["reqwest"] }
 keyring-core = { version = "=1.0.0", default-features = false }
 apple-native-keyring-store = { version = "=1.0.2", default-features = false }
