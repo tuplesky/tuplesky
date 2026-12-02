@@ -109,6 +109,89 @@ fn the_genesis_turns_the_rule_on() {
     );
 }
 
+/// A features-off control (the qualification's T3) provisions the
+/// version-1 genesis this harness wrote before task-d121's C5c: it names
+/// no feature, so `release-at-execution` and the rule stay off, and the
+/// description says so. The binary takes it from `--featureless-genesis`
+/// or `COORD_HARNESS_FEATURELESS_GENESIS`, refuses a value that is not
+/// `true` or `false`, and without either writes alpha's genesis.
+#[test]
+fn a_featureless_genesis_names_no_feature_and_says_so() {
+    use coord_types::formats::Feature;
+
+    let alpha: std::collections::BTreeSet<Feature> =
+        [Feature::ReleaseAtExecution, Feature::DecidedNothing]
+            .into_iter()
+            .collect();
+    let dir = tempfile::tempdir().expect("a run directory");
+    let out = provision(&Plan {
+        featureless_genesis: true,
+        ..Plan::loopback(dir.path().to_path_buf(), 3, 0)
+    })
+    .expect("provisioned");
+    let manifest =
+        coord_harness::domain::verified_genesis(&out.manifest).expect("a signed manifest");
+    assert_eq!(manifest.protocol_version, 1);
+    assert!(
+        manifest
+            .genesis_features()
+            .expect("features this build supports")
+            .is_empty()
+    );
+    assert!(
+        Provisioned::read(dir.path())
+            .expect("the description")
+            .featureless_genesis
+    );
+    let (alpha_dir, _) = provisioned(3);
+    assert!(
+        !Provisioned::read(alpha_dir.path())
+            .expect("the description")
+            .featureless_genesis
+    );
+
+    let binary = env!("CARGO_BIN_EXE_coord-harness");
+    let run = |args: &[&str], env: &[(&str, &str)]| {
+        let dir = tempfile::tempdir().expect("a run directory");
+        let output = std::process::Command::new(binary)
+            .arg("provision")
+            .arg("--dir")
+            .arg(dir.path())
+            .arg("--voters")
+            .arg("3")
+            .args(args)
+            .env_remove("COORD_HARNESS_FEATURELESS_GENESIS")
+            .envs(env.iter().copied())
+            .output()
+            .expect("ran");
+        let features = output.status.success().then(|| {
+            coord_harness::domain::verified_genesis(&dir.path().join("genesis.json"))
+                .expect("a signed manifest")
+                .genesis_features()
+                .expect("features this build supports")
+        });
+        (
+            features,
+            String::from_utf8_lossy(&output.stderr).into_owned(),
+        )
+    };
+    let none = std::collections::BTreeSet::new();
+    assert_eq!(run(&[], &[]).0, Some(alpha.clone()));
+    assert_eq!(run(&["--featureless-genesis"], &[]).0, Some(none.clone()));
+    let on = [("COORD_HARNESS_FEATURELESS_GENESIS", "true")];
+    assert_eq!(run(&[], &on).0, Some(none));
+    let off = [("COORD_HARNESS_FEATURELESS_GENESIS", "false")];
+    assert_eq!(run(&[], &off).0, Some(alpha.clone()));
+    let empty = [("COORD_HARNESS_FEATURELESS_GENESIS", "")];
+    assert_eq!(run(&[], &empty).0, Some(alpha));
+    let (refused, stderr) = run(&[], &[("COORD_HARNESS_FEATURELESS_GENESIS", "1")]);
+    assert_eq!(refused, None);
+    assert!(
+        stderr.contains("COORD_HARNESS_FEATURELESS_GENESIS"),
+        "{stderr}"
+    );
+}
+
 /// The two authorities of the storage edge are different authorities.
 ///
 /// The API server's client CA is not the domain's peer CA, and a harness
