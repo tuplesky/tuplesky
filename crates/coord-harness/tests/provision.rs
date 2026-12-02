@@ -112,7 +112,9 @@ fn the_genesis_turns_the_rule_on() {
 /// A features-off control (the qualification's T3) provisions the
 /// version-1 genesis this harness wrote before task-d121's C5c: it names
 /// no feature, so `release-at-execution` and the rule stay off, and the
-/// description says so. The binary takes it from `--featureless-genesis`
+/// description says so: `true` or `false` on every description written
+/// since. One from before carries neither and reads as unknown, not as
+/// alpha's; its signed genesis says it ran features off. The binary takes it from `--featureless-genesis`
 /// or `COORD_HARNESS_FEATURELESS_GENESIS`, refuses a value that is not
 /// `true` or `false`, and without either writes alpha's genesis.
 #[test]
@@ -138,16 +140,38 @@ fn a_featureless_genesis_names_no_feature_and_says_so() {
             .expect("features this build supports")
             .is_empty()
     );
+    let read = Provisioned::read(dir.path()).expect("the description");
+    assert_eq!(read.featureless_genesis, Some(true));
     assert!(
-        Provisioned::read(dir.path())
-            .expect("the description")
-            .featureless_genesis
+        read.genesis_features()
+            .expect("the signed genesis")
+            .is_empty()
     );
     let (alpha_dir, _) = provisioned(3);
+    let read = Provisioned::read(alpha_dir.path()).expect("the description");
+    assert_eq!(read.featureless_genesis, Some(false));
+    assert_eq!(read.genesis_features().expect("the signed genesis"), alpha);
+
+    // A description from before C5c: its genesis was the version-1 one
+    // naming no feature, as the featureless one is, and it carries no
+    // `featureless_genesis`. Reading it says neither that it was alpha's
+    // nor that it wasn't; its signed genesis says it ran features off.
+    let description = dir.path().join("harness.json");
+    let mut legacy: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&description).expect("the description"))
+            .expect("JSON");
+    legacy
+        .as_object_mut()
+        .expect("an object")
+        .remove("featureless_genesis")
+        .expect("written since C5c");
+    std::fs::write(&description, serde_json::to_vec(&legacy).expect("JSON")).expect("written");
+    let read = Provisioned::read(dir.path()).expect("a description from before C5c");
+    assert_eq!(read.featureless_genesis, None);
     assert!(
-        !Provisioned::read(alpha_dir.path())
-            .expect("the description")
-            .featureless_genesis
+        read.genesis_features()
+            .expect("the signed genesis")
+            .is_empty()
     );
 
     let binary = env!("CARGO_BIN_EXE_coord-harness");
@@ -439,7 +463,10 @@ fn provisioning_without_hosts_writes_what_it_always_wrote() {
         ["DNS:kine.tuplesky.harness", "IP:127.0.0.1"]
     );
 
-    // The description has the fields it had, and no new ones.
+    // The description has the fields it had, and no new ones but
+    // `featureless_genesis`, which every description written since
+    // task-d121's C5c carries: without it, one from before (whose genesis
+    // named no feature) would read as alpha's.
     let description: serde_json::Value =
         serde_json::from_slice(&std::fs::read(root.join("harness.json")).expect("read"))
             .expect("json");
@@ -458,6 +485,7 @@ fn provisioning_without_hosts_writes_what_it_always_wrote() {
             "cluster",
             "domain",
             "edge",
+            "featureless_genesis",
             "issuer",
             "issuer_claim",
             "manifest",
