@@ -33,7 +33,9 @@ jobs:
           - arch: aarch64
             runner: ubuntu-24.04-arm
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 60
+    # 90, not 60: the Test step took 55 to 59 minutes of the 60 on both
+    # runners on #340 (task-d121, C5c). Proposed for the owner's ruling.
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
         with:
@@ -71,6 +73,33 @@ jobs:
         run: |
           rustc -Vv
           cargo tree --workspace --locked -e features --depth 1 | head -200
+
+  protocol-sim-rule-on:
+    # task-d121's rule, as alpha's genesis turns it on: task-d30's
+    # simulator once more with `PROTOCOL_SIM_DECIDE_NOTHING=1`, at the
+    # Test step's 12 seeds per row and size and in its profile, so with
+    # the debug checks on. A job of its own, so the Rust jobs' time stays
+    # as it was. The sweep's rule-on runs are `protocol-sim-sweep.yml`'s.
+    name: protocol sim (rule on)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
+        with:
+          persist-credentials: false
+      - name: Install the exact Rust toolchain from rust-toolchain.toml
+        run: |
+          rustup show active-toolchain || rustup toolchain install
+          cargo --version && rustc --version
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        with:
+          key: protocol-sim-rule-on
+      - name: Build the simulator
+        run: cargo test --locked -p coord-consensus --test protocol_sim --no-run
+      - name: Every row with the rule on
+        env:
+          PROTOCOL_SIM_DECIDE_NOTHING: "1"
+        run: cargo test --locked -p coord-consensus --test protocol_sim
 
   command-cost:
     # What one command costs every voter of a three-voter domain --
