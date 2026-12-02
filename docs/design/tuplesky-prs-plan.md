@@ -5460,7 +5460,14 @@ Condition 2 is not redundant. A voter that executed `D` can report it executed w
   - `Feature::requires` is the one prerequisite table: a live activation reads it too (`coord_daemon::feature::requires`), so `decided-nothing` isn't activated before `release-at-execution` and a manifest naming `batched-round` needs `answer-on-release` (#329 review).
   - `init`, and `restore`, which finishes as `init` does, write the rows in the genesis-policy batch, before the pin (`feature::genesis_rows`): the activation record every voter writes alike from the manifest (each feature with its marker, the genesis epoch, every genesis voter as a reporter), and this voter's own support row.
   - `SelectionRules::decide_nothing` is on only where both features are active. Nothing reads it until the rule's step.
-  - No manifest the repository's harnesses and tests write names a feature yet, so `release-at-execution` and the rule stay off where they were.
+  - Until C5c, no manifest the repository's harnesses and tests wrote named a feature, so `release-at-execution` and the rule stayed off where they were.
+- **How C5c turns it on for alpha:**
+  - `coord-harness provision`, which writes the genesis of every domain the repository stands up (the multi-host runbook, the Kubernetes certification, and the command-cost, WAN and fault benches), names both features at version 2. `the_genesis_turns_the_rule_on` checks the signed manifest. `a_voter_started_after_the_first_write_serves_reads` checks that each running voter holds both active, the voter started late included, and fails with a manifest that names none.
+  - The command-cost job stands up such a domain, so from C5c it measures release at execution with the rule on.
+  - CI runs task-d30's simulator once more with the rule on (`protocol sim (rule on)` in `build-test.yml`), at the Test step's 12 seeds per row and size, in a job of its own so the Rust jobs' time stays as it was.
+  - The Rust jobs' limit goes from 60 to 90 minutes: their Test step took 55 to 59 minutes on #340. This is proposed for the owner's ruling (#312, lead).
+  - The sweep runs with the rule on from a dispatch's `decide_nothing` input, a second weekly schedule (Wednesdays) or the `run-sweep-rule-on` label, `checked` included. A rule-on leg in the same run would take it past GitHub's 256 jobs.
+  - Before alpha, one rule-on sweep at the defaults (1,000 seeds per row and size, `checked` at 400) passes with no failure the rule-off sweep doesn't also have. The owner or testing starts it.
 - **Carrying a nothing isn't behind the feature.** The selection, a Sync install and the demotion take a nothing wherever one appears, since one can reach a voter whose own feature row isn't durable yet. Only deciding a new nothing is.
 - **task-d99's activation in a running domain stays,** for a domain created before that format. There the rule is on only where every voter activated it, after `release-at-execution`, while all were up.
 
