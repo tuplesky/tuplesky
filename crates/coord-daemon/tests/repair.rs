@@ -3078,25 +3078,27 @@ fn reopened(engine: ModelEngine, boot: BootId) -> Applier<StoreWorker<ModelEngin
     Applier::new(worker, BarrierAllocator::new(inc(), boot)).unwrap()
 }
 
-/// A caller held at ACCEPT whose release is lost gets the refusal from
-/// its own node's executed nothing, read by command id with no retry
-/// record under its key (task-d121, #328's item 7; the plan's "How the
-/// refusal reaches a caller whose release is lost"). The node reads it so
-/// as it runs, after its store is reopened, and after the same backup is
-/// restored to two successor voters: the executed row and its canonical
-/// digest are what it reads, through the index a store rebuilds when it
-/// opens, not memory.
+/// For a caller held at ACCEPT whose release is lost, the node's
+/// settling read finds the refusal in its own executed nothing, by
+/// command id, with no retry record under the key (task-d121, #328's
+/// item 7; the plan's "How the refusal reaches a caller whose release is
+/// lost"). This tests the read, `RecordReads::read`, which hands the
+/// collector the record it settles from, not the collector. The node
+/// reads it as it runs, after its store is reopened, and after the same
+/// backup is restored to two successor voters: the executed row and its
+/// canonical digest are what it reads, through the index a store rebuilds
+/// when it opens, not memory.
 ///
-/// **Negative control:** a command executed as an ordinary refusal, with
-/// no retry record and its release lost. Its row names the command but
-/// holds another digest, so the node settles nothing from it, as it runs,
-/// after the reopen, or after the restore.
+/// **Negative control:** a command executed as an ordinary refusal
+/// (`AdmissionMismatch`), with no retry record and its release lost. Its
+/// row names the command but holds another digest, so the read finds no
+/// record for it, as it runs, after the reopen, or after the restore.
 ///
 /// **Control:** with the read by key alone (`RecordReads::read` not
 /// falling back to `nothing_record`), the nothing reads as absent and the
 /// test fails as the node runs, before any reopen.
 #[test]
-fn a_nothing_executed_here_settles_its_caller_after_a_reopen_and_a_restore() {
+fn a_nothing_executed_here_is_read_for_its_caller_after_a_reopen_and_a_restore() {
     use coord_checkpoint::export::{CheckpointOrigin, ExportLimits, export_shared};
     use coord_checkpoint::install::{ChunkSet, InstallLimits};
     use coord_checkpoint::restore::{
@@ -3144,6 +3146,17 @@ fn a_nothing_executed_here_settles_its_caller_after_a_reopen_and_a_restore() {
     );
     let ordinary = applier.apply(refused, &payload).unwrap();
     assert_eq!(ordinary.revision, None);
+    assert!(
+        matches!(
+            postcard::from_bytes::<coord_state::Response>(&ordinary.response)
+                .unwrap()
+                .outcome,
+            coord_state::Outcome::ErrRejected {
+                reason: coord_state::RejectionReason::AdmissionMismatch
+            }
+        ),
+        "refused as AdmissionMismatch"
+    );
     assert_ne!(
         ordinary.result_digest,
         coord_storage::retry::decided_nothing_digest()

@@ -1295,11 +1295,13 @@ fn campaign_among(voters: &mut [Follower], o: u8, b: Ballot, heard: &[u8]) {
     pump(&mut among, o, out);
 }
 
-/// The fast set decides `C` fast with `{X}` in `case`, and `r0`, `b7`'s
-/// leader, learns it. Then `r0` is lost, and `o`, the first voter outside
-/// the fast set, campaigns for `b8` with the rule on, hearing a majority:
-/// the members but `r0`, and the outsiders it needs. Returns `C`, its
-/// payload as `r0` holds it, `o` and the voters `o` heard.
+/// Each fast-set member acknowledges `C` fast with `{X}`, a fast quorum,
+/// so `C` is decided at `b7`. No `Leader` is built and no acknowledgement
+/// is delivered: `r0` stands in for `b7`'s leader by its own fast vote,
+/// and the caller decides what it learned. Then `r0` is lost, and `o`,
+/// the first voter outside the fast set, campaigns for `b8` with the rule
+/// on, hearing a majority: the members but `r0`, and `o`. Returns `C`,
+/// its payload as `r0` holds it, `o` and the voters `o` heard.
 fn decide_fast_and_lose_r0(
     n: u8,
     voters: &mut [Follower],
@@ -1331,11 +1333,12 @@ fn decide_fast_and_lose_r0(
 }
 
 /// The fast case at `n` voters, in the `Behind` shape (the plan's
-/// acceptance, C5b). `r0` comes back holding `C` at COMMIT when
-/// `r0_learned`, the decision it learned as `b7`'s leader, or else
-/// holding only its own fast vote, at PRE-ACCEPT, its commit row never
-/// durable: the selection then carries `C` by the possible-fast rule
-/// (Gemini on #340).
+/// acceptance, C5b). When `r0_learned`, `r0` comes back holding `C` at
+/// COMMIT, as `b7`'s leader would once it counted the fast quorum: the
+/// test restarts it on that record, since no `Leader` is built. Or else
+/// it comes back holding only its own fast vote, at PRE-ACCEPT, its
+/// commit row never durable, and the selection carries `C` by the
+/// possible-fast rule (Gemini on #340).
 fn the_fast_case_at(n: u8, r0_learned: bool) {
     let FastCase {
         mut voters, d, x, ..
@@ -1362,7 +1365,10 @@ fn the_fast_case_at(n: u8, r0_learned: bool) {
             f.table().record(&c).is_none_or(|rec| rec.deps == vec![x]),
             "voter {v} holds C under {{X}} or not at all"
         );
-        assert!(f.table().record(&d).is_none_or(|rec| rec.payload.is_some()));
+        assert!(
+            f.table().record(&d).is_none_or(|rec| !rec.is_nothing()),
+            "voter {v} holds D as nothing"
+        );
     }
     // With `r0` back, the selection carries C with `{X}`, and D and X
     // from `r0`'s ACCEPT, and the domain leads. `o` gave its campaign up for this boot, so it

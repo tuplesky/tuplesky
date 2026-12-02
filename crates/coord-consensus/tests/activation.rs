@@ -12387,8 +12387,9 @@ fn a_submission_is_held_over_an_accepted_nothing_and_refused_over_a_committed_on
 ///   the proposal to it is withheld: it holds `D`'s marker at PRE-ACCEPT,
 ///   and a second retry there is neither refused nor admitted.
 /// - The proposal is delivered: `A` replaces the nothing, and `D` commits
-///   with its payload at every voter. The retries' answer is `D`'s
-///   release, its result.
+///   with its payload at every voter. Neither retry was answered as
+///   refused, no voter holds `D` as nothing, and `H` releases `D` with
+///   its result.
 ///
 /// **Control** (by mutation): with the gate off, `undecided_nothing`
 /// answered as refused, the leader answers the first retry
@@ -12494,7 +12495,7 @@ fn a_retry_before_the_decision_is_held_at_a_leader_and_a_follower_and_d_commits_
             base: None,
             updates,
         });
-        cluster.nodes[i].storage.complete(barrier);
+        cluster.nodes[i].storage.complete(barrier).unwrap();
         cluster.revive(i, quorum(b1));
     }
     cluster.cut.clear();
@@ -12594,7 +12595,7 @@ fn a_retry_before_the_decision_is_held_at_a_leader_and_a_follower_and_d_commits_
     assert_eq!(refused(&cluster, d), 0, "held at PRE-ACCEPT, not refused");
 
     // The proposal is delivered: D commits with its payload everywhere,
-    // and its release answers the retries.
+    // no retry was refused, and H releases D with its result.
     cluster.drop_proposals.clear();
     cluster.drop_committed.clear();
     cluster.no_fetch.clear();
@@ -12604,9 +12605,10 @@ fn a_retry_before_the_decision_is_held_at_a_leader_and_a_follower_and_d_commits_
         assert!(node.executed.contains(&d), "voter {i} executed D");
     }
     for (i, name) in [(a, "A"), (e, "E")] {
-        let record = cluster.nodes[i].follower().table().record(&d).cloned();
+        let table = cluster.nodes[i].follower().table();
+        let record = table.record(&d).cloned();
         assert!(
-            record.as_ref().is_none_or(|r| !r.is_nothing()),
+            !table.decided_nothing(&d) && record.as_ref().is_none_or(|r| !r.is_nothing()),
             "{name} holds D as nothing: {record:?}"
         );
     }
