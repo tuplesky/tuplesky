@@ -5738,6 +5738,22 @@ fn the_two_campaign_stops_heal_when_another_donor_serves_the_record() {
     }
 }
 
+/// Seed 2135's knobs (row 10), which the holders-gone tests share: the
+/// voters holding the command a campaign gave up on are destroyed when
+/// `destroy`, and the moment is only marked otherwise
+/// ([`Knobs::holders_gone`]), with task-d121's rule set to `rule`.
+fn holders_gone_knobs(destroy: bool, rule: bool) -> Knobs {
+    Knobs {
+        peer_ack_loss: 750_000,
+        hold: 160_000,
+        campaign: 12_000,
+        crash: 5_000,
+        holders_gone: Some(destroy),
+        decide_nothing: Some(rule),
+        ..Knobs::row(10)
+    }
+}
+
 /// Option (c)'s permanent case (task-d121): the one voter that held a
 /// command another depends on loses its storage for good. Row 10 at
 /// three voters under task-d119's targeted schedule (acknowledgements to
@@ -5759,22 +5775,6 @@ fn the_two_campaign_stops_heal_when_another_donor_serves_the_record() {
 /// does not lead either (lead on #336): a destroyed holder never
 /// reports, so each wait ends at its bound and the campaign is given up
 /// as before.
-/// Seed 2135's knobs (row 10), which the holders-gone tests share: the
-/// voters holding the command a campaign gave up on are destroyed when
-/// `destroy`, and the moment is only marked otherwise
-/// ([`Knobs::holders_gone`]), with task-d121's rule set to `rule`.
-fn holders_gone_knobs(destroy: bool, rule: bool) -> Knobs {
-    Knobs {
-        peer_ack_loss: 750_000,
-        hold: 160_000,
-        campaign: 12_000,
-        crash: 5_000,
-        holders_gone: Some(destroy),
-        decide_nothing: Some(rule),
-        ..Knobs::row(10)
-    }
-}
-
 #[test]
 fn a_dependency_whose_only_holder_is_destroyed_leaves_the_domain_without_a_leader() {
     // Without the rule, whatever the environment says.

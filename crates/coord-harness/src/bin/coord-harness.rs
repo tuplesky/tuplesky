@@ -104,6 +104,11 @@ struct Provisioning {
     /// one.
     #[arg(long)]
     max_admitted_per_second: Option<u32>,
+    /// Write a genesis that names no feature, so `release-at-execution`
+    /// and task-d121's rule stay off: a features-off control, never
+    /// alpha's domain (`COORD_HARNESS_FEATURELESS_GENESIS=true`).
+    #[arg(long)]
+    featureless_genesis: bool,
 }
 
 /// A `COORD_HARNESS_*` variable: `None` when unset or empty, refused
@@ -181,6 +186,16 @@ impl Provisioning {
             return Err("max_admitted_per_second must be at least 1".into());
         }
         Ok(rate)
+    }
+
+    /// `featureless_genesis` from its flag, or from its variable, which
+    /// is `true` or `false`; anything else is refused, since a run would
+    /// otherwise be labelled features-off and run alpha's genesis.
+    fn featureless_genesis(&self) -> Result<bool, String> {
+        if self.featureless_genesis {
+            return Ok(true);
+        }
+        Ok(from_env("COORD_HARNESS_FEATURELESS_GENESIS")?.unwrap_or(false))
     }
 }
 
@@ -327,11 +342,13 @@ fn provision(
     let journal = provisioning.journal()?;
     let checkpoint_after_records = provisioning.checkpoint_after_records()?;
     let max_admitted_per_second = provisioning.max_admitted_per_second()?;
+    let featureless_genesis = provisioning.featureless_genesis()?;
     Ok(coord_harness::provision(&Plan {
         hosts,
         journal,
         checkpoint_after_records,
         max_admitted_per_second,
+        featureless_genesis,
         listen_any: provisioning.listen_any,
         edge_host: provisioning.edge_host,
         issuer_listen: provisioning.issuer_listen,

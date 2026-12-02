@@ -83,6 +83,139 @@ fn genesis_commits_the_key_every_node_presents() {
     }
 }
 
+/// Alpha's genesis names task-d121's rule (`release-at-execution` and
+/// `decided-nothing`), under the version a manifest naming features
+/// carries, and verifies with them: every voter records both active at
+/// `init`, since neither can be switched on once a payload is lost with
+/// every holder.
+#[test]
+fn the_genesis_turns_the_rule_on() {
+    use coord_types::formats::Feature;
+
+    let (_dir, out) = provisioned(3);
+    let manifest =
+        coord_harness::domain::verified_genesis(&out.manifest).expect("a signed manifest");
+    assert_eq!(
+        manifest.protocol_version,
+        coord_membership::genesis::FEATURES_PROTOCOL_VERSION
+    );
+    assert_eq!(
+        manifest
+            .genesis_features()
+            .expect("features this build supports"),
+        [Feature::ReleaseAtExecution, Feature::DecidedNothing]
+            .into_iter()
+            .collect()
+    );
+}
+
+/// A features-off control (the qualification's T3) provisions the
+/// version-1 genesis this harness wrote before task-d121's C5c: it names
+/// no feature, so `release-at-execution` and the rule stay off, and the
+/// description says so: `true` or `false` on every description written
+/// since. One from before carries neither and reads as unknown, not as
+/// alpha's; its signed genesis says it ran features off. The binary takes it from `--featureless-genesis`
+/// or `COORD_HARNESS_FEATURELESS_GENESIS`, refuses a value that is not
+/// `true` or `false`, and without either writes alpha's genesis.
+#[test]
+fn a_featureless_genesis_names_no_feature_and_says_so() {
+    use coord_types::formats::Feature;
+
+    let alpha: std::collections::BTreeSet<Feature> =
+        [Feature::ReleaseAtExecution, Feature::DecidedNothing]
+            .into_iter()
+            .collect();
+    let dir = tempfile::tempdir().expect("a run directory");
+    let out = provision(&Plan {
+        featureless_genesis: true,
+        ..Plan::loopback(dir.path().to_path_buf(), 3, 0)
+    })
+    .expect("provisioned");
+    let manifest =
+        coord_harness::domain::verified_genesis(&out.manifest).expect("a signed manifest");
+    assert_eq!(manifest.protocol_version, 1);
+    assert!(
+        manifest
+            .genesis_features()
+            .expect("features this build supports")
+            .is_empty()
+    );
+    let read = Provisioned::read(dir.path()).expect("the description");
+    assert_eq!(read.featureless_genesis, Some(true));
+    assert!(
+        read.genesis_features()
+            .expect("the signed genesis")
+            .is_empty()
+    );
+    let (alpha_dir, _) = provisioned(3);
+    let read = Provisioned::read(alpha_dir.path()).expect("the description");
+    assert_eq!(read.featureless_genesis, Some(false));
+    assert_eq!(read.genesis_features().expect("the signed genesis"), alpha);
+
+    // A description from before C5c: its genesis was the version-1 one
+    // naming no feature, as the featureless one is, and it carries no
+    // `featureless_genesis`. Reading it says neither that it was alpha's
+    // nor that it wasn't; its signed genesis says it ran features off.
+    let description = dir.path().join("harness.json");
+    let mut legacy: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&description).expect("the description"))
+            .expect("JSON");
+    legacy
+        .as_object_mut()
+        .expect("an object")
+        .remove("featureless_genesis")
+        .expect("written since C5c");
+    std::fs::write(&description, serde_json::to_vec(&legacy).expect("JSON")).expect("written");
+    let read = Provisioned::read(dir.path()).expect("a description from before C5c");
+    assert_eq!(read.featureless_genesis, None);
+    assert!(
+        read.genesis_features()
+            .expect("the signed genesis")
+            .is_empty()
+    );
+
+    let binary = env!("CARGO_BIN_EXE_coord-harness");
+    let run = |args: &[&str], env: &[(&str, &str)]| {
+        let dir = tempfile::tempdir().expect("a run directory");
+        let output = std::process::Command::new(binary)
+            .arg("provision")
+            .arg("--dir")
+            .arg(dir.path())
+            .arg("--voters")
+            .arg("3")
+            .args(args)
+            .env_remove("COORD_HARNESS_FEATURELESS_GENESIS")
+            .envs(env.iter().copied())
+            .output()
+            .expect("ran");
+        let features = output.status.success().then(|| {
+            coord_harness::domain::verified_genesis(&dir.path().join("genesis.json"))
+                .expect("a signed manifest")
+                .genesis_features()
+                .expect("features this build supports")
+        });
+        (
+            features,
+            String::from_utf8_lossy(&output.stderr).into_owned(),
+        )
+    };
+    let none = std::collections::BTreeSet::new();
+    assert_eq!(run(&[], &[]).0, Some(alpha.clone()));
+    assert_eq!(run(&["--featureless-genesis"], &[]).0, Some(none.clone()));
+    let on = [("COORD_HARNESS_FEATURELESS_GENESIS", "true")];
+    assert_eq!(run(&[], &on).0, Some(none));
+    let off = [("COORD_HARNESS_FEATURELESS_GENESIS", "false")];
+    assert_eq!(run(&[], &off).0, Some(alpha.clone()));
+    let empty = [("COORD_HARNESS_FEATURELESS_GENESIS", "")];
+    assert_eq!(run(&[], &empty).0, Some(alpha));
+    let (refused, stderr) = run(&[], &[("COORD_HARNESS_FEATURELESS_GENESIS", "1")]);
+    assert_eq!(refused, None);
+    assert!(
+        stderr.contains("COORD_HARNESS_FEATURELESS_GENESIS"),
+        "{stderr}"
+    );
+}
+
 /// The two authorities of the storage edge are different authorities.
 ///
 /// The API server's client CA is not the domain's peer CA, and a harness
@@ -330,7 +463,10 @@ fn provisioning_without_hosts_writes_what_it_always_wrote() {
         ["DNS:kine.tuplesky.harness", "IP:127.0.0.1"]
     );
 
-    // The description has the fields it had, and no new ones.
+    // The description has the fields it had, and no new ones but
+    // `featureless_genesis`, which every description written since
+    // task-d121's C5c carries: without it, one from before (whose genesis
+    // named no feature) would read as alpha's.
     let description: serde_json::Value =
         serde_json::from_slice(&std::fs::read(root.join("harness.json")).expect("read"))
             .expect("json");
@@ -349,6 +485,7 @@ fn provisioning_without_hosts_writes_what_it_always_wrote() {
             "cluster",
             "domain",
             "edge",
+            "featureless_genesis",
             "issuer",
             "issuer_claim",
             "manifest",
