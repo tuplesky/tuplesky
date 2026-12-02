@@ -1775,8 +1775,8 @@ postcard = { version = "=1.1.3", default-features = false, features = ["alloc"] 
 serde = { version = "=1.0.229", default-features = false, features = ["derive", "alloc"] }
 bytes = "=1.12.1"
 blake3 = "=1.8.7"
-openidconnect = { version = "=4.1.0", default-features = false, features = ["reqwest"] }
-oauth2 = { version = "=5.0.0", default-features = false, features = ["reqwest"] }
+openidconnect = { version = "=4.1.0", default-features = false }
+oauth2 = { version = "=5.0.0", default-features = false }
 reqwest = { version = "=0.12.28", default-features = false, features = ["json", "rustls-tls-webpki-roots-no-provider"] }
 jsonwebtoken = { version = "=11.0.0", default-features = false, features = ["aws_lc_rs"] }
 rcgen = { version = "=0.14.10", default-features = false, features = ["aws_lc_rs", "x509-parser", "zeroize"] }
