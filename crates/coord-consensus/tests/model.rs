@@ -2389,6 +2389,67 @@ fn a_fast_decision_after_an_acceptance_whose_record_names_a_demoted_command_is_k
     assert!(decision.reproposed.contains(&u));
 }
 
+/// task-d123 review: an acceptance and the member's record of it that
+/// both carry the demoted path. The walk follows the acceptance's
+/// dependencies, an order a ballot's leader gave (see `closure` in
+/// `recovery.rs`), and x is kept; e, which only the
+/// member's demoted record names, is re-proposed. With the acceptance
+/// under a path of its own, the member's record is walked, reaches e,
+/// and x is re-proposed after it.
+#[test]
+fn an_acceptance_and_a_record_both_demoted_are_read_through_the_acceptance() {
+    let cfg = config(3, 2, &[2, 0], 1);
+    let (b, e, f, x) = (cmd(1), cmd(2), cmd(3), cmd(4));
+    let demoted = coord_consensus::demoted_path();
+    let run = |accepted_path: Digest32| {
+        let reports = vec![
+            report_for(
+                1,
+                ballot(1, 2),
+                0,
+                vec![
+                    entry(b, Phase::Commit, &[]),
+                    pre_accept_with(e, &[b], 5),
+                    ReportEntry {
+                        path: demoted,
+                        paths: vec![(b"*".to_vec(), demoted)],
+                        ..entry(f, Phase::PreAccept, &[e])
+                    },
+                    pre_accept_with(x, &[f], 7),
+                ],
+            ),
+            report_for(
+                2,
+                ballot(1, 2),
+                0,
+                vec![
+                    entry(b, Phase::Commit, &[]),
+                    ReportEntry {
+                        path: accepted_path,
+                        paths: vec![(b"*".to_vec(), accepted_path)],
+                        ..entry(f, Phase::Accept, &[b])
+                    },
+                ],
+            ),
+        ];
+        select(&cfg, &reports).unwrap()
+    };
+    let both = run(demoted);
+    assert_eq!(
+        both.entries.get(&x).map(|e| (e.phase, e.deps.clone())),
+        Some((Phase::Accept, vec![f])),
+        "reproposed {:?}",
+        both.reproposed
+    );
+    assert!(both.reproposed.contains(&e), "{:?}", both.reproposed);
+    let other = run(Digest32([6; 32]));
+    assert!(
+        other.reproposed.contains(&x),
+        "entries {:?}",
+        other.entries.get(&x)
+    );
+}
+
 /// task-d123's still-drops control (#312 verdict, test 2): the seed 771
 /// shape, with g, a conflicting command the source leader accepted,
 /// that r1 never held and x's dependencies don't reach. The leader
