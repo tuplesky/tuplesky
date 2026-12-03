@@ -377,6 +377,14 @@ pub struct CommandTable {
     /// report (design Section 4.5, "Releasing before the execution group
     /// is durable", point 2).
     durable_executions: Option<u64>,
+    /// Commands executed here, the execution not yet durable, when the
+    /// batch that wrote the row they executed over failed (task-d124).
+    /// The execution group behind that batch is lost with it, as
+    /// `coordd`'s journal drops its queue and its runtime restarts on a
+    /// lost group: no execution of these may be counted durable, which
+    /// [`CommandTable::executions_durable_except`] asserts. Kept in the
+    /// table so the check survives a change of role.
+    executed_over_failed: BTreeSet<CommandId>,
 }
 
 impl CommandTable {
@@ -404,6 +412,7 @@ impl CommandTable {
             examined: core::cell::Cell::new(0),
             execution_order: BTreeMap::new(),
             durable_executions: None,
+            executed_over_failed: BTreeSet::new(),
         }
     }
 
@@ -431,6 +440,7 @@ impl CommandTable {
             examined: core::cell::Cell::new(0),
             execution_order: BTreeMap::new(),
             durable_executions: None,
+            executed_over_failed: BTreeSet::new(),
         }
     }
 
@@ -465,6 +475,7 @@ impl CommandTable {
             examined: core::cell::Cell::new(0),
             execution_order: BTreeMap::new(),
             durable_executions: None,
+            executed_over_failed: BTreeSet::new(),
         };
         let mut committed = Vec::new();
         for (c, r) in records {
@@ -1427,6 +1438,56 @@ impl CommandTable {
         if let Some(durable) = self.durable_executions.as_mut() {
             *durable = (*durable).max(noted.saturating_sub(undurable));
         }
+        debug_assert!(
+            self.executed_over_failed
+                .iter()
+                .all(|c| !self.execution_durable(c)),
+            "an execution went durable over a row whose batch failed (task-d124): {:?}",
+            self.executed_over_failed
+                .iter()
+                .filter(|c| self.execution_durable(c))
+                .collect::<Vec<_>>()
+        );
+    }
+
+    /// The batch that wrote `command`'s newest row failed (task-d124):
+    /// if this replica has executed it and the execution is not yet
+    /// durable, that execution is over a row the journal does not hold,
+    /// and must never be counted durable until a batch writes the row
+    /// again ([`CommandTable::row_written`]). Kept with debug assertions
+    /// only, for the check in [`CommandTable::executions_durable_except`].
+    pub fn row_failed(&mut self, command: CommandId) {
+        if cfg!(debug_assertions) && self.execution_undurable(&command) {
+            self.executed_over_failed.insert(command);
+        }
+    }
+
+    /// A batch writing a row of `command` is durable: an execution of it
+    /// is over a row the journal holds again (task-d124).
+    pub fn row_written(&mut self, command: &CommandId) {
+        self.executed_over_failed.remove(command);
+    }
+
+    /// Whether any execution here is over a row whose batch failed and
+    /// was not written again (task-d124).
+    pub fn executed_over_failed_any(&self) -> bool {
+        !self.executed_over_failed.is_empty()
+    }
+
+    /// Whether this replica executed `command` and its runtime has not
+    /// yet said the execution is durable (task-d90).
+    fn execution_undurable(&self, command: &CommandId) -> bool {
+        self.execution_order
+            .get(command)
+            .is_some_and(|k| *k >= self.durable_executions())
+    }
+
+    /// Whether this replica executed `command` and the execution is
+    /// counted durable (task-d90).
+    fn execution_durable(&self, command: &CommandId) -> bool {
+        self.execution_order
+            .get(command)
+            .is_some_and(|k| *k < self.durable_executions())
     }
 
     /// How many executions are durable: all of them without tracking.
