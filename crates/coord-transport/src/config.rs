@@ -122,8 +122,9 @@ pub struct Limits {
     pub initial_rtt: Option<Duration>,
     /// The UDP receive buffer this endpoint's socket asks the kernel for,
     /// in bytes (`SO_RCVBUF`), clamped to the host's cap
-    /// (`net.core.rmem_max` on Linux) and never below what the socket
-    /// has; `None` leaves the socket's own. What was granted is
+    /// (`net.core.rmem_max` on Linux), and not asked where the socket
+    /// already reports what the request would give (Linux reports twice
+    /// what it is given); `None` leaves the socket's own. What was granted is
     /// [`crate::Transport::socket_buffers`] ([`crate::udp`]).
     pub udp_receive_buffer: Option<usize>,
     /// The UDP send buffer, as [`Limits::udp_receive_buffer`]

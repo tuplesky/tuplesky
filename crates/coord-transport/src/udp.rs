@@ -13,10 +13,13 @@
 //! `net.core.rmem_max` (`wmem_max` for sending), whatever it asks for. So
 //! the request is clamped to the cap it reads, and what the kernel then
 //! reports is kept ([`SocketBuffers`]) for the daemon to log at startup:
-//! a host whose cap is still the default gets little more than before,
-//! and the log says so. A request no larger than what the socket has is
-//! not made, so a host with larger defaults isn't shrunk. A size the
-//! kernel refuses is reported, not fatal: the socket still serves.
+//! a host whose cap is still the default gets at most twice the
+//! default, and the log says so. Linux reports twice what it was given, so a
+//! fresh socket at the default 212,992 bytes still gains from asking
+//! for 212,992: it then reports 425,984. A request is not made only
+//! when the socket already reports at least what the request would
+//! give, so a host with larger defaults isn't shrunk. A size the kernel
+//! refuses is reported, not fatal: the socket still serves.
 //!
 //! [`Limits::udp_receive_buffer`]: crate::Limits::udp_receive_buffer
 //! [`Limits::udp_send_buffer`]: crate::Limits::udp_send_buffer
@@ -56,15 +59,31 @@ pub struct SocketBuffers {
     pub send: BufferGrant,
 }
 
+/// Whether the kernel reports twice the size it was asked for, as
+/// Linux does (`socket(7)`): the other half is its own bookkeeping.
+const REPORTS_DOUBLE: bool = cfg!(any(target_os = "linux", target_os = "android"));
+
 /// What to ask the kernel for: `wanted`, clamped to `cap`, unless the
-/// socket already has at least that (`current`). `None` asks nothing.
-fn request(wanted: Option<usize>, cap: Option<usize>, current: Option<usize>) -> Option<usize> {
+/// socket already reports (`current`) at least what that request would
+/// leave it reporting: twice the request where the kernel `doubles`.
+/// `None` asks nothing.
+fn request(
+    wanted: Option<usize>,
+    cap: Option<usize>,
+    current: Option<usize>,
+    doubles: bool,
+) -> Option<usize> {
     let asked = match cap {
         Some(cap) => wanted?.min(cap),
         None => wanted?,
     };
+    let would_report = if doubles {
+        asked.saturating_mul(2)
+    } else {
+        asked
+    };
     match current {
-        Some(current) if current >= asked => None,
+        Some(current) if current >= would_report => None,
         _ => Some(asked),
     }
 }
@@ -121,12 +140,14 @@ pub(crate) fn size(
             receive_cap,
             || state.recv_buffer_size(socket.into()),
             |bytes| state.set_recv_buffer_size(socket.into(), bytes),
+            REPORTS_DOUBLE,
         ),
         send: grant(
             send,
             send_cap,
             || state.send_buffer_size(socket.into()),
             |bytes| state.set_send_buffer_size(socket.into(), bytes),
+            REPORTS_DOUBLE,
         ),
     }
 }
@@ -137,10 +158,11 @@ fn grant(
     cap: Option<usize>,
     read: impl Fn() -> io::Result<usize>,
     set: impl FnOnce(usize) -> io::Result<()>,
+    doubles: bool,
 ) -> BufferGrant {
     let mut error = None;
     let current = read().map_err(|e| error = Some(e.to_string())).ok();
-    let asked = request(wanted, cap, current);
+    let asked = request(wanted, cap, current, doubles);
     if let Some(bytes) = asked
         && let Err(e) = set(bytes)
     {
@@ -165,7 +187,7 @@ impl fmt::Display for BufferGrant {
         match (self.wanted, self.asked) {
             (None, _) => f.write_str(" (nothing asked)")?,
             (Some(_), None) if self.error.is_none() => {
-                f.write_str(" (already at least what was wanted)")?;
+                f.write_str(" (already at least what asking would give)")?;
             }
             (Some(wanted), asked) => {
                 write!(f, " (wanted {wanted}")?;
@@ -201,21 +223,51 @@ mod tests {
 
     #[test]
     fn a_request_is_clamped_to_the_cap_and_never_shrinks_the_socket() {
-        // Clamped to the cap.
-        assert_eq!(request(Some(4 << 20), Some(212_992), None), Some(212_992));
-        assert_eq!(request(Some(4 << 20), Some(8 << 20), None), Some(4 << 20));
-        // No cap read: asked as wanted.
-        assert_eq!(request(Some(4 << 20), None, None), Some(4 << 20));
-        // Nothing wanted, nothing asked.
-        assert_eq!(request(None, Some(212_992), Some(212_992)), None);
-        // The socket already has at least that much: not asked.
-        assert_eq!(request(Some(4 << 20), Some(212_992), Some(212_992)), None);
-        assert_eq!(request(Some(1 << 20), None, Some(2 << 20)), None);
-        // It has less: asked.
+        for doubles in [true, false] {
+            // Clamped to the cap.
+            assert_eq!(
+                request(Some(4 << 20), Some(212_992), None, doubles),
+                Some(212_992)
+            );
+            assert_eq!(
+                request(Some(4 << 20), Some(8 << 20), None, doubles),
+                Some(4 << 20)
+            );
+            // No cap read: asked as wanted.
+            assert_eq!(request(Some(4 << 20), None, None, doubles), Some(4 << 20));
+            // Nothing wanted, nothing asked.
+            assert_eq!(request(None, Some(212_992), Some(212_992), doubles), None);
+            // It has less: asked.
+            assert_eq!(
+                request(Some(4 << 20), Some(8 << 20), Some(212_992), doubles),
+                Some(4 << 20)
+            );
+            // It already reports at least twice the request: not asked,
+            // whichever way the kernel reports.
+            assert_eq!(request(Some(1 << 20), None, Some(2 << 20), doubles), None);
+        }
+        // The default cap on Linux: a fresh socket reports 212,992, and
+        // asking for 212,992 leaves it reporting 425,984, so it is asked.
         assert_eq!(
-            request(Some(4 << 20), Some(8 << 20), Some(212_992)),
-            Some(4 << 20)
+            request(Some(4 << 20), Some(212_992), Some(212_992), true),
+            Some(212_992)
         );
+        // Asked once already (it reports twice the cap): not asked again.
+        assert_eq!(
+            request(Some(4 << 20), Some(212_992), Some(425_984), true),
+            None
+        );
+        // A kernel that reports what it gives: the socket already has it.
+        assert_eq!(
+            request(Some(4 << 20), Some(212_992), Some(212_992), false),
+            None
+        );
+        // Between the request and its double: asked where it doubles.
+        assert_eq!(
+            request(Some(1 << 20), None, Some(3 << 19), true),
+            Some(1 << 20)
+        );
+        assert_eq!(request(Some(1 << 20), None, Some(3 << 19), false), None);
     }
 
     #[test]
@@ -238,6 +290,7 @@ mod tests {
                 size.set(2 * bytes);
                 Ok(())
             },
+            true,
         );
         assert_eq!(g.asked, Some(1 << 20));
         assert_eq!(g.granted, Some(2 << 20));
@@ -252,6 +305,7 @@ mod tests {
             None,
             || Ok(212_992),
             |_| Err(io::Error::from(io::ErrorKind::PermissionDenied)),
+            true,
         );
         assert_eq!(g.asked, Some(4 << 20));
         assert_eq!(g.granted, Some(212_992));
@@ -270,15 +324,42 @@ mod tests {
                 set = true;
                 Ok(())
             },
+            true,
         );
         assert!(!set);
         assert_eq!(g.asked, None);
         assert_eq!(
             g.to_string(),
-            "2097152 bytes (already at least what was wanted)"
+            "2097152 bytes (already at least what asking would give)"
         );
 
-        let g = grant(None, Some(212_992), || Ok(212_992), |_| unreachable!());
+        // The default cap on Linux, from a fresh socket: asked, and the
+        // kernel's double is what it then reports.
+        let size = std::cell::Cell::new(212_992);
+        let g = grant(
+            Some(4 << 20),
+            Some(212_992),
+            || Ok(size.get()),
+            |bytes| {
+                size.set(2 * bytes);
+                Ok(())
+            },
+            true,
+        );
+        assert_eq!(g.asked, Some(212_992));
+        assert_eq!(g.granted, Some(425_984));
+        assert_eq!(
+            g.to_string(),
+            "425984 bytes (wanted 4194304, cap 212992, asked 212992)"
+        );
+
+        let g = grant(
+            None,
+            Some(212_992),
+            || Ok(212_992),
+            |_| unreachable!(),
+            true,
+        );
         assert_eq!(g.to_string(), "212992 bytes (nothing asked)");
     }
 
@@ -291,7 +372,7 @@ mod tests {
             let granted = b.granted.expect("the size reads back");
             // Asked or not, the socket now has the request as clamped, or
             // more (Linux reports twice what it gives).
-            let floor = request(b.wanted, b.cap, None).unwrap();
+            let floor = request(b.wanted, b.cap, None, REPORTS_DOUBLE).unwrap();
             assert!(granted >= floor, "{buffers}");
         }
     }
