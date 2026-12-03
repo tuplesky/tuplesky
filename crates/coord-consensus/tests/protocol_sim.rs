@@ -7229,6 +7229,29 @@ fn seeds_928_and_558_bind_a_superseded_selection_without_the_rule() {
     }
 }
 
+/// Seed 19/3/2427 (half the acknowledgements to a follower lost, catch-up
+/// off, fence off; the 6,000-seed sweep of row 19 on #312): node 0 binds
+/// b14/0 from reports that predate b17/2's decision of a command it
+/// re-proposes. Without this check the oracle fails it at selection time
+/// ("node 0 bound b14/0 re-proposing 8ffb, decided after [34c5,3a38]
+/// (executed by node 2 at 15)"), with the rule off and on. With it, the
+/// bind is counted as superseded and the run passes every other oracle
+/// and heals.
+#[test]
+fn seed_2427_binds_a_superseded_selection_with_the_rule_off_or_on() {
+    for rule in [false, true] {
+        let knobs = Knobs {
+            decide_nothing: Some(rule),
+            peer_ack_loss: 500_000,
+            fence: Fence::Off,
+            ..Knobs::row(19)
+        };
+        let stats = run_knobs(3, knobs, 2427, Some(false)).unwrap();
+        assert!(stats.superseded_binds > 0, "rule {rule}: {stats:?}");
+        assert!(stats.healed, "rule {rule}: {stats:?}");
+    }
+}
+
 /// `Sim::superseded` counts durable promise rows of a later ballot of
 /// the same epoch, and wants a quorum of them.
 #[test]
