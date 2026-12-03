@@ -1641,7 +1641,11 @@ fn possible_fast_decisions(
     //
     // A record a Sync demoted is walked like any other: the prefix check
     // below passes the demoted command itself, and reads what its record
-    // names behind it.
+    // names behind it. Where the selection holds that command at ACCEPT
+    // under the demoted path too (an acceptance taken over a demoted
+    // record without the leader's path), the paths are equal and the walk
+    // follows the acceptance, the direction that can only keep more
+    // (`an_acceptance_and_a_record_both_demoted_are_read_through_the_acceptance`).
     let closure = |m: usize, c: &CommandId| -> BTreeSet<CommandId> {
         let mut seen = BTreeSet::new();
         let mut stack: Vec<CommandId> = record(m, c).map(|e| e.deps.clone()).unwrap_or_default();
