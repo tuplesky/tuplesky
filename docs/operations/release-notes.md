@@ -10,8 +10,8 @@ These are the limits alpha ships with. Each has its own entry below.
 1. **A decided command whose committed holders are all lost for good.**
    The domain can't elect a leader until a voter holding that command
    committed or executed comes back. On this path the voters left
-   decide nothing twice. See "a
-   decided command whose executors are all lost".
+   decide nothing twice. See "a decided command whose executors are
+   all lost".
 2. **The same command, named only by an acceptance committed nowhere.**
    If every voter that held it committed has executed and forgotten it,
    and only an acceptance at its source ballot still names it, a later
