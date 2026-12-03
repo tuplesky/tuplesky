@@ -48,6 +48,17 @@
 # on a pull request. No schedule runs it yet: a weekly rule-on schedule
 # is added once the first rule-on sweep has passed (the owner's ruling on
 # #341). Each job's name says whether the rule is on.
+#
+# The simulator fences each voter's store at its promises in about half
+# the seeds, by a fixed hash of the seed (`Fence::BySeed`), so every job
+# reaches both schedules. The `fence_off` input of a dispatch runs every
+# job with the fence off (`PROTOCOL_SIM_FENCE=0`), and its jobs' names
+# say so. With `checked_test` it narrows the `every row` job to one test:
+# #313's T2 leg is a dispatch with `fence_off`, `checked_seeds` at 1,854
+# and `checked_test` at `row_21_a_payload_batch_failed_under_a_later_vote`,
+# which reaches row 21's seed 1853 at three voters unfenced, with debug
+# checks. Every row at 1,854 seeds would take hours past the job's
+# 120-minute limit: it took about 66 minutes at 400.
 name: protocol-sim-sweep
 
 on:
@@ -72,6 +83,13 @@ on:
         description: "Every job with task-d121's rule on (PROTOCOL_SIM_DECIDE_NOTHING=1)"
         type: boolean
         default: false
+      fence_off:
+        description: "Every job with the simulator's fence off (PROTOCOL_SIM_FENCE=0); otherwise each seed's hash sets it"
+        type: boolean
+        default: false
+      checked_test:
+        description: "One test for the `every row` debug-checks job to run alone (an exact name); empty, every test"
+        default: ""
   schedule:
     # Weekly (Sundays 04:41 UTC), apart from CI's Monday run.
     - cron: "41 4 * * 0"
@@ -97,7 +115,7 @@ permissions:
 # `if`), in a group of its own, so it cancels nothing. Scheduled and
 # dispatched runs wait for each other rather than cancel.
 concurrency:
-  group: protocol-sim-sweep-${{ github.event.pull_request.number || github.ref }}-${{ github.event.label.name || 'run' }}
+  group: protocol-sim-sweep-${{ github.event.pull_request.number || github.ref }}-${{ github.event.label.name || 'run' }}${{ inputs.fence_off && '-fence-off' || '' }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
@@ -105,6 +123,8 @@ env:
   CARGO_INCREMENTAL: "0"
   # "1" where this run is the rule-on sweep, empty otherwise.
   DECIDE_NOTHING: ${{ (inputs.decide_nothing || github.event.label.name == 'run-sweep-rule-on') && '1' || '' }}
+  # "1" where this run has the simulator's fence off, empty otherwise.
+  FENCE_OFF: ${{ inputs.fence_off && '1' || '' }}
 
 jobs:
   # A rule-on run of a simulator that doesn't read the rule's variable
@@ -143,7 +163,7 @@ jobs:
           fi
 
   sweep:
-    name: row ${{ matrix.row }} (${{ matrix.catch-up }}, peer-ack loss ${{ matrix.peer-ack-loss || 'of the row' }}, rule ${{ (inputs.decide_nothing || github.event.label.name == 'run-sweep-rule-on') && 'on' || 'off' }})
+    name: row ${{ matrix.row }} (${{ matrix.catch-up }}, peer-ack loss ${{ matrix.peer-ack-loss || 'of the row' }}${{ inputs.fence_off && ', fence off' || '' }}, rule ${{ (inputs.decide_nothing || github.event.label.name == 'run-sweep-rule-on') && 'on' || 'off' }})
     if: github.event_name != 'pull_request' || github.event.label.name == 'run-sweep' || github.event.label.name == 'run-sweep-rule-on'
     needs: preflight
     runs-on: ubuntu-24.04
@@ -214,6 +234,7 @@ jobs:
           FRAMES: ${{ inputs.frames }}
         run: |
           if [ -n "$DECIDE_NOTHING" ]; then export PROTOCOL_SIM_DECIDE_NOTHING=1; fi
+          if [ -n "$FENCE_OFF" ]; then export PROTOCOL_SIM_FENCE=0; fi
           if [ -n "$NO_CATCH_UP" ]; then export PROTOCOL_SIM_NO_CATCH_UP=1; fi
           if [ -n "$PEER_ACK_LOSS" ]; then export PROTOCOL_SIM_PEER_ACK_LOSS="$PEER_ACK_LOSS"; fi
           # task-d100's marked commands and task-d102's relay and frames,
@@ -244,7 +265,7 @@ jobs:
             --exact "$ROW" --nocapture
 
   checked:
-    name: ${{ matrix.name }} (debug checks, rule ${{ (inputs.decide_nothing || github.event.label.name == 'run-sweep-rule-on') && 'on' || 'off' }})
+    name: ${{ matrix.test == '' && inputs.checked_test || matrix.name }} (debug checks${{ inputs.fence_off && ', fence off' || '' }}, rule ${{ (inputs.decide_nothing || github.event.label.name == 'run-sweep-rule-on') && 'on' || 'off' }})
     if: github.event_name != 'pull_request' || github.event.label.name == 'run-sweep' || github.event.label.name == 'run-sweep-rule-on'
     needs: preflight
     runs-on: ubuntu-24.04
@@ -277,9 +298,10 @@ jobs:
       - name: Sweep with debug checks
         env:
           PROTOCOL_SIM_SEEDS: ${{ matrix.test == '' && (inputs.checked_seeds || '400') || (inputs.seeds || '1000') }}
-          TEST: ${{ matrix.test }}
+          TEST: ${{ matrix.test || inputs.checked_test }}
         run: |
           if [ -n "$DECIDE_NOTHING" ]; then export PROTOCOL_SIM_DECIDE_NOTHING=1; fi
+          if [ -n "$FENCE_OFF" ]; then export PROTOCOL_SIM_FENCE=0; fi
           set -- --nocapture
           if [ -n "$TEST" ]; then
             # `--exact` with a name that matches nothing runs 0 tests and passes.
