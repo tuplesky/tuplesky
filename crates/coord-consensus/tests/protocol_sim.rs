@@ -1140,6 +1140,9 @@ struct Sim {
     released: BTreeMap<CommandId, Vec<u8>>,
     /// The voter whose journal is slow (task-d90's execution lag).
     lagging: Option<u8>,
+    /// A campaign forced at a step, for a node, once (diagnostic:
+    /// `PROTOCOL_SIM_FORCE_CAMPAIGN=<step>:<node>`).
+    forced_campaign: Option<(u32, u8)>,
     /// Commands seen in task-d89's window at a leader.
     gate_seen: BTreeSet<CommandId>,
     /// Report pages oracle 9 read, by node, boot, ballot number and page:
@@ -1490,6 +1493,12 @@ impl Sim {
             donors_lost: vec![0; usize::from(n)],
             released: BTreeMap::new(),
             lagging: None,
+            forced_campaign: std::env::var("PROTOCOL_SIM_FORCE_CAMPAIGN")
+                .ok()
+                .and_then(|v| {
+                    let (at, who) = v.split_once(':')?;
+                    Some((at.parse().ok()?, who.parse().ok()?))
+                }),
             gate_seen: BTreeSet::new(),
             pages_read: BTreeSet::new(),
             window: vec![false; usize::from(n)],
@@ -2115,7 +2124,16 @@ impl Sim {
                         continue;
                     }
                     let held: Vec<CommandId> = deps.iter().copied().collect();
-                    if decision.reproposed.contains(c) {
+                    if decision.reproposed.contains(c)
+                        && std::env::var_os("PROTOCOL_SIM_NO_SELECTION_CHECK").is_some()
+                    {
+                        eprintln!(
+                            "selection check skipped: step {} node {i} bound {} re-proposing {}",
+                            self.step,
+                            bn(&decision.ballot),
+                            short(c)
+                        );
+                    } else if decision.reproposed.contains(c) {
                         self.fail(&format!(
                             "node {i} bound {} re-proposing {}, decided after [{}] ({source})",
                             bn(&decision.ballot),
@@ -3934,6 +3952,15 @@ impl Sim {
             if self.knobs.execution_lag > 0 && step % LAG_SPELL == 0 {
                 self.lagging = Some(self.below("lagging", usize::from(self.n)) as u8);
             }
+            if let Some((at, who)) = self.forced_campaign
+                && step >= at
+                && alive.contains(&who)
+                && matches!(self.nodes[usize::from(who)].role, Some(Role::Follower(_)))
+            {
+                self.forced_campaign = None;
+                self.note(|| format!("forced campaign at node {who}"));
+                self.campaign(who);
+            }
             // task-d90's crash of every voter, drawn only in the rows that
             // set it and only at a cut, so every other row's draws are as
             // they were.
@@ -4086,6 +4113,13 @@ impl Sim {
                  command no report holds and the candidate doesn't hold decided",
                 self.stats.bound_unreported_undecided
             ));
+        }
+        if std::env::var_os("PROTOCOL_SIM_DUMP_TRACE").is_some()
+            && let Some(t) = &self.trace
+        {
+            for line in t {
+                eprintln!("{line}");
+            }
         }
         self.stats.unreported_drop_runs = u32::from(self.stats.unreported_drops > 0);
         self.stats.ballots = self.highest_ballot;

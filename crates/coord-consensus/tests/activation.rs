@@ -13693,3 +13693,143 @@ fn a_stray_acknowledgement_under_the_digest_does_not_keep_the_nothing_from_being
     refused.sort();
     assert_eq!(refused, vec![r(0), r(1), r(2)], "{:?}", c.frontend);
 }
+
+/// Seed 19/3/507's shape at the leader that holds the demoted record
+/// (#312, 7383453418): a known gap, kept as it stands until the fix is
+/// ruled on.
+///
+/// `x` was decided after `p` at an earlier ballot and executed there by
+/// another voter, which then forgot it. A later Sync left `x` out, and
+/// this voter, whose execution of `x` a crash had lost, demoted its ACCEPT
+/// of `x` to a pre-acceptance (`follower.rs`, the `demoted` filter). It
+/// now leads, and its selection holds `x` only through that record, so it
+/// re-proposes `x`, beside `u`, a command no ballot has decided, which
+/// sorts before `x`. Re-proposals are chained after the recovered tail in
+/// identity order, so `u` follows `p` and `x` follows `u`: `x` is proposed
+/// under dependencies other than the ones it was decided with. Accepted by
+/// a quorum, that is a second decision of `x`, and this voter would
+/// execute `p, u, x` where the other executed `p, x`.
+///
+/// In seed 507 itself the leader's selection re-proposed `x` alone, so
+/// the tail was `p` and the dependencies came out the same: the test
+/// checks that case first.
+#[test]
+fn known_gap_a_demoted_decided_command_is_reproposed_after_another_reproposal() {
+    let pos = |n: u64| ExecutionPosition::new(n).unwrap();
+    let commands: Vec<_> = (1..=16u64).map(outside_command).collect();
+    let p = commands[0].clone();
+    let mut rest: Vec<_> = commands[1..].to_vec();
+    rest.sort_by_key(|(c, _)| *c);
+    let (u, x) = (rest[0].clone(), rest[rest.len() - 1].clone());
+    assert!(u.0 < x.0);
+    let record =
+        |phase: Phase, deps: Vec<CommandId>, payload: &coord_consensus::PayloadRecordV1, path| {
+            CommandRecord {
+                phase,
+                deps,
+                keys: vec![vec![7]],
+                payload: Some(payload.admission_digest()),
+                paths: Vec::new(),
+                synced_seq: Some(1),
+                path,
+            }
+        };
+    let synced = ballot(3, 2);
+    let b = ballot(4, 1);
+    let lead = |reproposed: BTreeSet<CommandId>| -> BTreeMap<CommandId, Vec<CommandId>> {
+        let mut voter = Follower::recover_with_syncs(
+            FollowerConfig {
+                identity: identity(1),
+                quorum: quorum(b),
+                genesis: ballot(0, 0),
+                frontend: FRONTEND,
+                capacity: 32,
+            },
+            Some(coord_consensus::PromiseRecordV1 {
+                promised: b,
+                synced,
+            }),
+            None,
+            [
+                (
+                    p.0,
+                    record(
+                        Phase::Commit,
+                        Vec::new(),
+                        &p.1,
+                        coord_consensus::empty_path(),
+                    ),
+                ),
+                (
+                    x.0,
+                    record(
+                        Phase::PreAccept,
+                        vec![p.0],
+                        &x.1,
+                        coord_consensus::demoted_path(),
+                    ),
+                ),
+                (
+                    u.0,
+                    record(
+                        Phase::PreAccept,
+                        vec![p.0],
+                        &u.1,
+                        coord_consensus::demoted_path(),
+                    ),
+                ),
+            ],
+            [p.clone(), x.clone(), u.clone()],
+            vec![(
+                synced,
+                SyncDecision {
+                    ballot: synced,
+                    source_ballot: ballot(2, 2),
+                    entries: BTreeMap::new(),
+                    reproposed: BTreeSet::new(),
+                    counted: Default::default(),
+                    nothing: Default::default(),
+                },
+            )],
+            pos(1),
+        )
+        .restore_execution(pos(1), [p.0]);
+        voter.step(boot_event(1));
+
+        let (mut leader, first) = Leader::from_recovered(
+            voter.into_recovered(),
+            quorum(b),
+            &SyncDecision {
+                ballot: b,
+                source_ballot: synced,
+                entries: BTreeMap::new(),
+                reproposed,
+                counted: Default::default(),
+                nothing: Default::default(),
+            },
+        );
+        let mut effects = first.clone();
+        let mut pending: VecDeque<Event> = durable_events(&first).into();
+        while let Some(e) = pending.pop_front() {
+            let out = leader.step(e);
+            pending.extend(durable_events(&out));
+            effects.extend(out);
+        }
+        [r(0), r(2)]
+            .into_iter()
+            .flat_map(|to| sent_to(&effects, to))
+            .filter_map(|m| match m {
+                ProtocolMessage::Proposal(a) => Some((a.command, a.deps)),
+                _ => None,
+            })
+            .collect()
+    };
+    // Re-proposed alone, as in seed 507, `x` follows the tail `p`: the
+    // dependencies it was decided with.
+    let alone = lead(BTreeSet::from([x.0]));
+    assert_eq!(alone.get(&x.0), Some(&vec![p.0]), "{alone:?}");
+    let proposed = lead(BTreeSet::from([u.0, x.0]));
+    assert_eq!(proposed.get(&u.0), Some(&vec![p.0]), "{proposed:?}");
+    // The gap: decided after `p`, `x` is proposed after `u`.
+    assert_eq!(proposed.get(&x.0), Some(&vec![u.0]), "{proposed:?}");
+}
