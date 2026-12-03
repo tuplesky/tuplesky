@@ -2305,23 +2305,27 @@ def admission_table(store: str, nodes: list[str]) -> list[str]:
 
 
 def features_table(store: str, nodes: list[str]) -> list[str]:
-    """The replicated features each voter reported after the harness
-    activated them at setup and again before its logs were taken
-    (jepsen.tuplesky's --activate, task-d99); [] when the run activated
-    nothing."""
+    """The replicated features each voter reported: once every voter was
+    submittable, before anything activated more, which must be exactly
+    what the domain's genesis names (jepsen.tuplesky's genesis check,
+    task-d121); after the harness activated them at setup (--activate,
+    task-d99) and under load (--activate-after); and before its logs were
+    taken. [] when no voter kept any status."""
     rows = []
     for i, _ in enumerate(nodes, 1):
         node = f"n{i}"
-        start = read_features(os.path.join(store, node, "features-start.txt"))
-        late = read_features(os.path.join(store, node, "features-late.txt"))
-        end = read_features(os.path.join(store, node, "features-end.txt"))
-        if start or late or end:
-            rows.append((node, start, late, end))
+        statuses = [read_features(os.path.join(store, node, f"features-{at}.txt"))
+                    for at in ("genesis", "start", "late", "end")]
+        if any(statuses):
+            rows.append((node, *statuses))
     if not rows:
         return []
-    # Columns for the activation under load (--activate-after) only where
-    # a voter saved its status after one.
-    lates = any(late for _, _, late, _ in rows)
+    # Columns only for the statuses some voter kept: at genesis with a
+    # harness that checks it, at start where the run activated at setup,
+    # and after an activation under load.
+    shown = [any(row[1 + k] for row in rows) for k in range(3)] + [True]
+    heads = ["At genesis: active | Holding, at genesis | ", "At start: active | Holding, at start | ",
+             "After the activation under load: active | Holding, then | ", "At end: active | Holding, at end |"]
 
     def active(f):
         if f is None:
@@ -2338,20 +2342,19 @@ def features_table(store: str, nodes: list[str]) -> list[str]:
         return f"{n} of {len(f['held'])}"
 
     out = [
-        "**Replicated features** (task-d99: `coordctl feature status` on each voter's admin socket, after the "
-        "harness activated them at setup and before the voter's logs were taken at the end; the leader's view is "
-        "the domain's, and holding counts the voters it sees holding every active feature)",
+        "**Replicated features** (`coordctl feature status` on each voter's admin socket: at genesis, once every "
+        "voter was submittable and before anything activated more, where the test requires exactly the features "
+        "the domain's genesis names (task-d121); after the harness activated them at setup (task-d99); and before "
+        "the voter's logs were taken at the end. The leader's view is the domain's, and holding counts the voters "
+        "it sees holding every active feature)",
         "",
-        "| Node | At start: active | Holding, at start | "
-        + ("After the activation under load: active | Holding, then | " if lates else "")
-        + "At end: active | Holding, at end |",
-        "| --- | --- | --- | " + ("--- | --- | " if lates else "") + "--- | --- |",
+        "| Node | " + "".join(h for h, on in zip(heads, shown) if on),
+        "| --- | " + "".join("--- | --- | " if k < 3 else "--- | --- |" for k, on in enumerate(shown) if on),
     ]
-    for node, start, late, end in rows:
-        out.append(f"| {node} | {active(start)} | {holding(start)} | "
-                   + (f"{active(late)} | {holding(late)} | " if lates else "")
-                   + f"{active(end)} | {holding(end)} |")
-    if lates:
+    for node, *statuses in rows:
+        cells = [f"{active(f)} | {holding(f)} |" for f, on in zip(statuses, shown) if on]
+        out.append(f"| {node} | " + " ".join(cells))
+    if shown[2]:
         out += ["", "A voter with no status after the activation under load was down, paused or cut off for its "
                 "minute; its end status says whether it holds them."]
     out.append("")

@@ -422,6 +422,28 @@ of an inactive build, and the end shows restarts kept them. The title
 says ", F active". In an `env:` pair, both sides are the same build, so
 both activate.
 
+Every run, with or without `features`, checks what the voters start with
+(jepsen.tuplesky's genesis check, task-d121). The domain's signed genesis
+names the replicated features active at every voter from its first boot.
+Alpha's genesis names `release-at-execution` and `decided-nothing`, and a
+build before it names none. Once every voter says `voters submittable`,
+and before any activation, the nemesis and the workload, each voter's
+`coordctl feature status` must show exactly the features that genesis
+names, as the harness wrote it into the run directory. Otherwise the test
+fails at setup. Each voter's status then comes with its log
+(`features-genesis.txt`), and the **Replicated features** table shows it
+as "At genesis" for every voter, so every cell records the features its
+voters started with. A voter with no admin socket, a pair's base built
+before task-d99, says so and isn't checked. The entry
+`featureless-genesis` in `features` is no feature: it runs that side as
+the control, provisioned from a genesis that names none
+(`--featureless-genesis`, the harness's
+`COORD_HARNESS_FEATURELESS_GENESIS`). The test fails at setup if the
+harness writes a genesis that names any. With features after it, such as
+`featureless-genesis,release-at-execution`, the control activates them at
+setup as above. The title says ", featureless genesis". `features` takes
+the token because the workflow is at GitHub's limit of 25 dispatch inputs.
+
 `voter-env` gives every voter of every run one more variable through
 `--voter-env` (such as `COORDD_ACK_FREQUENCY=8,25000`), and the title says
 ", with NAME=VALUE". `voter-env` `cpu:MODEL[|MODEL...]` sets no variable:
@@ -814,8 +836,12 @@ It reads each node container's UDP the same way
 (`scripts/ci/jepsen_udp.sh`), since TupleSky's QUIC is UDP. After the
 cluster is up, the summary records each container's `net.core`
 `rmem_default`, `rmem_max`, `wmem_default` and `wmem_max`, with the
-runner's own: `coordd` doesn't size its socket's buffers, so it gets the
-defaults. After the runs, it records each container's UDP counters from its
+runner's own. `coordd` asks for 4 MiB buffers each way, up to these
+limits, and a step before it raises the runner's `rmem_max` and
+`wmem_max` to 4 MiB where they are lower ([UDP socket
+buffers](udp-buffers.md)); each voter's log says what it was granted
+(`udp buffers`). A pair's base built before then asks for nothing and
+gets the defaults. After the runs, it records each container's UDP counters from its
 own `/proc/net/snmp` and `snmp6` (IPv4 and IPv6 summed) less the start
 reading, so they cover every run in the job:
 

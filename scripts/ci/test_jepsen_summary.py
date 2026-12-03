@@ -1081,6 +1081,35 @@ class CarryReadingTests(unittest.TestCase):
     def test_a_run_that_activated_nothing_prints_no_features(self):
         self.assertNotIn("**Replicated features**", self.summarize({"n1": self.line(1, 1, 1, 1)}))
 
+    def test_every_voters_features_at_genesis_without_an_activation(self):
+        both = "decided-nothing,release-at-execution"
+        leader = (f"epoch 1 leader ab12 (this node)\nactive {both}\nactivating -\n"
+                  f"voter ab12 advertised {both} prepared - held {both}\n"
+                  f"voter cd34 advertised {both} prepared - held {both}\n")
+        follower = f"epoch 1 leader ab12 (not this node: its view is not the domain's)\nactive {both}\nactivating -\n"
+        text = self.summarize(
+            {"n1": self.line(1, 1, 1, 1), "n2": self.line(1, 1, 1, 1)},
+            {("n1", "features-genesis.txt"): leader, ("n1", "features-end.txt"): leader,
+             ("n2", "features-genesis.txt"): follower, ("n2", "features-end.txt"): follower})
+        self.assertIn("| Node | At genesis: active | Holding, at genesis | At end: active | Holding, at end |", text)
+        self.assertNotIn("At start: active", text)
+        self.assertIn(f"| n1 | {both} (leads) | 2 of 2 | {both} (leads) | 2 of 2 |", text)
+        self.assertIn(f"| n2 | {both} |  | {both} |  |", text)
+
+    def test_a_featureless_genesis_then_an_activation(self):
+        start = ("epoch 1 leader ab12 (this node)\nactive release-at-execution\nactivating -\n"
+                 "voter ab12 advertised release-at-execution prepared - held release-at-execution\n")
+        text = self.summarize(
+            {"n1": self.line(1, 1, 1, 1), "n2": self.line(1, 1, 1, 1)},
+            {("n1", "features-genesis.txt"): "epoch 1 leader ab12 (this node)\nactive -\nactivating -\n",
+             ("n1", "features-start.txt"): start, ("n1", "features-end.txt"): start,
+             ("n2", "features-genesis.txt"): "no admin socket\n"})
+        self.assertIn("| Node | At genesis: active | Holding, at genesis | At start: active | Holding, at start "
+                      "| At end: active | Holding, at end |", text)
+        self.assertIn("| n1 | none (leads) | 0 of 0 | release-at-execution (leads) | 1 of 1 "
+                      "| release-at-execution (leads) | 1 of 1 |", text)
+        self.assertIn("| n2 | no admin socket |  | - |  | - |  |", text)
+
 
 class RunnerCpuTests(unittest.TestCase):
     """Where the runner's CPU went over the workload, from the sampler's

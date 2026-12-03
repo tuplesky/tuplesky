@@ -36,7 +36,11 @@ on:
       jepsen-ref:
         # The default is a commit, not a branch, so a push to the fork
         # never changes what an undispatched run tests: tuplesky/jepsen's
-        # claude/partition-one-follower at e2657b7: 82e5972 (055c0fa, its
+        # claude/partition-one-follower at 0eef4a9: every voter must start
+        # with exactly the features its genesis names before anything
+        # activates more, its status kept in features-genesis.txt, and
+        # --featureless-genesis for the control (task-d121); on e2657b7:
+        # 82e5972 (055c0fa, its
         # merge of the fork's main 3e6f96e: upstream v0.3.15 as
         # 0.3.15-tuplesky, Elle 0.2.8, and the concurrent generator's
         # update in its group's context; with the end-of-run barrier and
@@ -48,7 +52,7 @@ on:
         # and the no-traffic cell (45480058610, 45482504015, 45484606315,
         # 45486698038).
         description: Branch, tag or commit of tuplesky/jepsen to run
-        default: e2657b710def55da9775f2d47ab1197b1249875c
+        default: 0eef4a94aa6a47802d2cd68a3e0fa11253b107f3
       scenario:
         description: "faults (kill, pause, partition at 20/s), throughput (no faults, unthrottled, register), wan (three simulated regions, packet faults), wan-throughput, or service (wr at about 80% reads, 1000 uniform keys, 300/s from 4 clients, no faults; etcd at the same rate)"
         type: choice
@@ -79,7 +83,7 @@ on:
         description: "etcd for the baseline: a version such as 3.7.2, latest (the newest stable release), or none to skip it; beside, or beside:VERSION, runs it in the TupleSky job, on its runner and cluster, after each pair (or after the one run), with each TupleSky run's ratio to it, instead of in a job of its own on another runner. etcd runs at its own default snapshot count; /COUNT after any of them (beside/100) also runs it at --snapshot-count COUNT at each sweep step, labelled etcd-snapCOUNT; +tls before it (beside+tls, beside+tls+auth/100) makes etcd with TLS, client certificates required on both planes, the baseline every ratio is over, labelled etcd-tls, since TupleSky's QUIC is always encrypted, with plain etcd (etcd) as a side row, and +tls+auth adds a side row with a non-root user checked against a role's grant (etcd-tlsauth); in a sweep TupleSky runs first at odd steps and etcd at even ones, and without a pair TupleSky and the baseline run twice a step, in both orders; @fork after a beside setting (beside+tls@fork) runs the etcd test on the jepsen-ref's Jepsen jar in place of its own 0.3.11, readers drawn by thread as on 0.3.11; @tcp after any of them (beside+tls@tcp) tunes the node containers' TCP for etcd under a WAN, each container's own network namespace (BBR, tcp_rmem and tcp_wmem maxima of 16 MiB, no slow start after idle, tcp_notsent_lowat 131072; tcp_reordering and RACK left at the kernel's; TupleSky's QUIC is UDP, which none of them touch), and with etcd beside or @tcp the summary records each container's effective TCP settings at the start and after the runs"
         default: latest
       features:
-        description: "Replicated features TupleSky's voters activate once every voter is submittable, before the nemesis and the workload (jepsen.tuplesky's --activate, task-d99), comma-separated in order, such as early-proposal,release-at-execution; NAME@SECS activates one under load, SECS into the workload (--activate-after), such as early-proposal,answer-on-release@60; a build without an admin socket (a pair's base before task-d99) is left as it is; empty for none; BASE/HEAD gives a pair's two sides their own lists (either may be empty)"
+        description: "Replicated features TupleSky's voters activate once every voter is submittable, before the nemesis and the workload (jepsen.tuplesky's --activate, task-d99), comma-separated in order, such as early-proposal,release-at-execution; the entry featureless-genesis is no feature but the control, a domain provisioned from a genesis that names none (--featureless-genesis, task-d121), where alpha's names release-at-execution and decided-nothing; NAME@SECS activates one under load, SECS into the workload (--activate-after), such as early-proposal,answer-on-release@60; a build without an admin socket (a pair's base before task-d99) is left as it is; empty for none; BASE/HEAD gives a pair's two sides their own lists (either may be empty)"
         default: ""
       store:
         description: "Where TupleSky's voters and etcd keep their stores: disk (the runner's ext4 as mounted, nobarrier, so an fsync reaches the device's cache only), disk-barrier (the same with ext4's write barriers turned on, so an fsync sends the device a cache flush; scripts/ci/disk_barrier.sh), or tmpfs to measure without the runner's disk"
@@ -167,7 +171,7 @@ env:
   # Scheduled runs have no inputs; these are the dispatch defaults. The
   # load, faults and network come from the scenario, in each job's first
   # step (scripts/ci/jepsen_scenario.sh); a non-empty input overrides it.
-  JEPSEN_REF: ${{ inputs.jepsen-ref || 'e2657b710def55da9775f2d47ab1197b1249875c' }}
+  JEPSEN_REF: ${{ inputs.jepsen-ref || '0eef4a94aa6a47802d2cd68a3e0fa11253b107f3' }}
   SCENARIO: ${{ inputs.scenario || 'faults' }}
   IN_WORKLOAD: ${{ inputs.workload }}
   IN_NEMESIS: ${{ inputs.nemesis }}
@@ -491,6 +495,21 @@ jobs:
         # bursts to its period while the runner shows idle cores. Read
         # again after the runs, below.
         run: tuplesky/scripts/ci/jepsen_cpu_quota.sh "$RUNNER_TEMP/cluster/nodes" start
+      - name: Raise the UDP buffer limits
+        # coordd asks for 4 MiB socket buffers each way
+        # (coord_transport::SOCKET_BUFFER_BYTES), and the kernel grants
+        # at most net.core.rmem_max and wmem_max, which the node
+        # containers share with this runner. A runner below that (some
+        # have rmem_max at the 208 KiB default) gets it raised, as
+        # docs/operations/udp-buffers.md tells an operator to; one above
+        # it is left as it is. Read back in the step below.
+        run: |
+          for limit in rmem_max wmem_max; do
+            if [ "$(cat /proc/sys/net/core/$limit)" -lt 4194304 ]; then
+              sudo sysctl -w "net.core.$limit=4194304" \
+                || echo "::warning::net.core.$limit could not be raised; coordd's buffers stay below their ask"
+            fi
+          done
       - name: Read the nodes' UDP
         # Each node container's net.core socket buffer limits, and its UDP
         # counters kept for the reading after the runs, below, which
@@ -549,6 +568,14 @@ jobs:
               IFS=, read -ra fs <<< "$1"
               for f in "${fs[@]}"; do
                 case $f in
+                  featureless-genesis)
+                    # Not a feature: the side's domain starts from a
+                    # genesis that names none, the control (task-d121).
+                    if ! grep -q -- '--featureless-genesis' src/jepsen/tuplesky.clj; then
+                      echo "::error::tuplesky/jepsen@$JEPSEN_REF has no --featureless-genesis; dispatch with a jepsen-ref that has it"
+                      exit 1
+                    fi
+                    into+=(--featureless-genesis) ;;
                   *@*)
                     if [ -n "$secs" ] && [ "$secs" != "${f#*@}" ]; then
                       echo "::error::features $1: every NAME@SECS needs the same SECS"; exit 1

@@ -77,7 +77,10 @@
 #                  task-d99), comma-separated; a build without an admin
 #                  socket is left as it is; empty for none. BASE/HEAD
 #                  gives a pair's two sides their own lists (either may be
-#                  empty), and a single run takes HEAD
+#                  empty), and a single run takes HEAD. The entry
+#                  featureless-genesis is no feature: it provisions that
+#                  side's domain with a genesis naming none, the control
+#                  (jepsen.tuplesky's --featureless-genesis, task-d121)
 #   IN_VOTER_WORKERS
 #                  tokio worker threads per TupleSky voter: a number, or
 #                  BASE/HEAD for a pair's two sides (a single run takes
@@ -495,6 +498,9 @@ for list in "$base_features" "$features"; do
       case $name in
         "" | *[!a-z-]*) echo "features must be names (or NAME@SECS) separated by commas, or BASE/HEAD of such lists, not $features_in" >&2; exit 2 ;;
       esac
+      if [ "$name" = featureless-genesis ] && [ "$entry" != "$name" ]; then
+        echo "features: featureless-genesis is how the domain starts, not a feature to activate under load: $entry" >&2; exit 2
+      fi
       if [ "$entry" != "$name" ]; then
         case ${entry#*@} in
           "" | *[!0-9]*) echo "features: $entry must be NAME@SECS with whole seconds, such as answer-on-release@60" >&2; exit 2 ;;
@@ -519,10 +525,23 @@ if [ -n "$voter_env" ]; then
   esac
   tuplesky_suffix+=", with $voter_env"
 fi
+# A list as the title says it: the features activated, after "featureless
+# genesis" where the list starts the domain without its genesis's.
+describe_features() {
+  local list=",$1," control=""
+  case $list in *,featureless-genesis,*) control=1 ;; esac
+  list=${list//,featureless-genesis,/,}
+  list=${list#,} list=${list%,}
+  if [ -n "$control" ]; then
+    echo "featureless genesis${list:+, $list active}"
+  else
+    echo "${list:-no features}${list:+ active}"
+  fi
+}
 if [ "$base_features" != "$features" ]; then
-  tuplesky_suffix+=", ${base_features:-no features} (base) / ${features:-no features} (head) active"
+  tuplesky_suffix+=", $(describe_features "$base_features") (base) / $(describe_features "$features") (head)"
 elif [ -n "$features" ]; then
-  tuplesky_suffix+=", $features active"
+  tuplesky_suffix+=", $(describe_features "$features")"
 fi
 
 key_count=${IN_KEY_COUNT:-${key_count:-}}
