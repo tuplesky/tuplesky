@@ -403,10 +403,16 @@ struct Knobs {
     /// the order `coordd`'s: there the fence comes before the change of
     /// role, so a deposed leader hears its refused batches; here
     /// [`Sim::fence`] runs after the conversion, and the follower the
-    /// leader became hears them (#314 review). Execution
-    /// groups are kept: `coordd` replans a refused application from the
-    /// frontier the domain reports, which the simulator's group stands
-    /// for already.
+    /// leader became hears them (#314 review). An execution group
+    /// queued behind a refused batch is lost with it, as `coordd` loses a
+    /// group whose batch was definitely not journaled, met where it lowers
+    /// (`Node::lower_once`) or by its applier (`GroupLost`), and restarts
+    /// from its journal: the node is restarted at the next step
+    /// ([`Sim::fence`], task-d124). `coordd`'s own fence path loses no
+    /// group, since it journals what it queued; the loss is here because
+    /// this fence is where the simulator refuses batches. Kept, as
+    /// it was, the group went durable over rows the journal never held,
+    /// which no `coordd` path does.
     ///
     /// A row run from the environment fences about half its seeds, by a
     /// fixed hash of the seed ([`Fence::BySeed`]), so every sweep job and
@@ -1132,6 +1138,9 @@ struct Sim {
     /// The node whose page with commands each voter last took, and the
     /// donors crashed serving it since it last caught up (row 24).
     donor_of: Vec<Option<u8>>,
+    /// Nodes a fence left with an execution group lost, restarted at the
+    /// top of the next step (task-d124).
+    restart_owed: BTreeSet<u8>,
     donors_lost: Vec<u32>,
     /// Oracle 7 (task-d90): the result each command was first released
     /// with, as the bytes of its response, taken when a voter executed it
@@ -1227,6 +1236,9 @@ struct Stats {
     queue_orders: u32,
     /// Batches a fence at a promise refused (`Knobs::fence`).
     fenced: u32,
+    /// Restarts at a fence that refused a batch with an execution group
+    /// queued behind it (task-d124).
+    fence_restarts: u32,
     /// Commands executed as nothing (task-d121), each counted once.
     nothing_executed: u32,
     /// Commands a selection that led decided as nothing (task-d121),
@@ -1488,6 +1500,7 @@ impl Sim {
             unanswered: vec![0; usize::from(n)],
             donor_of: vec![None; usize::from(n)],
             donors_lost: vec![0; usize::from(n)],
+            restart_owed: BTreeSet::new(),
             released: BTreeMap::new(),
             lagging: None,
             gate_seen: BTreeSet::new(),
@@ -2365,6 +2378,39 @@ impl Sim {
             return;
         }
         node.fenced = Some(promised);
+        // An execution group queued behind a batch the fence refuses is
+        // lost with it, as `coordd` loses a group whose batch is
+        // definitely not journaled: met where the node lowers
+        // (`Node::lower_once`) or by the applier (`GroupLost`), the node
+        // stops and the replica restarts from its journal. `coordd`'s
+        // fence path itself loses none, since it journals what it queued
+        // (`Voter::fence`). Kept, the group went durable over
+        // the refused row, and a restart reported the execution beside
+        // the older row it had replaced (task-d124: protocol_sim rows 19,
+        // 22 and 23, stopped as `IncompatibleAccepted`).
+        let mut behind_refused = false;
+        let group_lost = node.journal.iter().any(|e| match e {
+            Entry::Batch(b) => {
+                behind_refused |= node.stamps.get(b).is_some_and(|s| obsolete(s, &promised));
+                false
+            }
+            Entry::Group(_) => behind_refused,
+        });
+        if group_lost {
+            // Nothing queued completes from here: the restart, at the
+            // top of the next step, discards it with the journal. Not
+            // here, inside a step the caller goes on with.
+            node.journal.clear();
+            self.restart_owed.insert(i);
+            self.stats.fence_restarts += 1;
+            self.note(|| {
+                format!(
+                    "fenced node {i} at {}: an execution group lost",
+                    bn(&promised)
+                )
+            });
+            return;
+        }
         let mut refused = Vec::new();
         let stamps = &node.stamps;
         node.journal.retain(|e| match e {
@@ -3600,6 +3646,18 @@ impl Sim {
         self.check_promise(i);
     }
 
+    /// Restart every node a fence left with an execution group lost
+    /// (task-d124), as `coordd`'s replica restarts from its journal.
+    fn owed_restarts(&mut self) {
+        for i in core::mem::take(&mut self.restart_owed) {
+            if self.nodes[usize::from(i)].alive() {
+                self.crash(i);
+                self.restart(i);
+                self.note(|| format!("node {i} restarted: an execution group lost"));
+            }
+        }
+    }
+
     /// Restart node `i` from its durable rows, as `coordd` does.
     fn restart(&mut self, i: u8) {
         if self.destroyed.contains(&i) {
@@ -3888,6 +3946,7 @@ impl Sim {
         for step in 0..self.knobs.steps {
             self.step = step;
             self.due_admissions();
+            self.owed_restarts();
             if self.chance("admit", self.knobs.admit) {
                 self.admit_next();
             }
@@ -4620,6 +4679,7 @@ impl Sim {
         let mut last_moved = vec![0u32; usize::from(self.n)];
         for k in 0..HEAL_BUDGET {
             self.step = start + k;
+            self.owed_restarts();
             // `Knobs::holders_gone`: every live voter restarts again, and
             // each boot may campaign afresh.
             if self.gone_mark.is_some() && k > 0 && k % (HEAL_BUDGET / (GONE_BOOTS + 1)) == 0 {
@@ -4747,6 +4807,7 @@ impl Sim {
         let c = self.admit(self.admitted, 1, 0, &at);
         for k in 0..HEAL_BUDGET {
             self.step = from + k;
+            self.owed_restarts();
             self.heal_round(k);
             if at
                 .iter()
@@ -5490,6 +5551,7 @@ fn run_row(row: u8) {
                         totals.queue_failures += s.queue_failures;
                         totals.queue_orders += s.queue_orders;
                         totals.fenced += s.fenced;
+                        totals.fence_restarts += s.fence_restarts;
                         totals.restored_without_payload += s.restored_without_payload;
                         totals.cut_released += s.cut_released;
                         totals.cut_durable += s.cut_durable;
