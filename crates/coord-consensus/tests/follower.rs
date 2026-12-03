@@ -3923,3 +3923,32 @@ fn kept_payloads_are_taken_when_a_promise_row_fails_with_nothing_left_to_execute
     assert!(asked.is_empty(), "{asked:?}");
     assert_eq!(f.kept_relayed(), (0, 0));
 }
+
+/// The possible-fast rule's path check rests on one conflict key per
+/// domain (design Section 4.9, task-d123): requests on different logical
+/// keys still conflict, under `CONSERVATIVE_KEY` alone. A machine that
+/// derived finer keys would make the check unsound (the `known_gap_`
+/// model test in `tests/model.rs`), so this fails first, and the check
+/// must be re-derived per key before it is changed.
+#[test]
+fn every_command_a_follower_initializes_conflicts_under_the_one_conservative_key() {
+    let mut f = booted(1);
+    let (e1, c1) = admitted(1, 1, 1);
+    let (e2, c2) = admitted(2, 2, 1);
+    f.step(e1);
+    f.step(e2);
+    for c in [c1, c2] {
+        let record = f.table().record(&c).expect("initialized");
+        assert_eq!(record.keys, vec![CONSERVATIVE_KEY.to_vec()], "{c:?}");
+        assert!(
+            record
+                .paths
+                .iter()
+                .all(|(k, _)| k.as_slice() == CONSERVATIVE_KEY)
+        );
+    }
+    assert!(
+        f.table().record(&c2).unwrap().deps.contains(&c1),
+        "requests on two logical keys conflict"
+    );
+}
