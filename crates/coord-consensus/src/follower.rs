@@ -841,6 +841,9 @@ pub struct Follower {
     report_wait: bool,
     /// Waits counted by [`Follower::report_waits`].
     report_waits: u64,
+    /// Selections refused as `Behind` on a COMMIT entry's dependency
+    /// that they only re-propose ([`Follower::reproposed_commit_dependency_refusals`]).
+    reproposed_commit_dependency_refusals: u64,
     /// Whether this replica's forgetting floor is above genesis
     /// ([`Follower::set_floor_above_genesis`]): its campaigns then decide
     /// no new nothing (task-d121).
@@ -1444,6 +1447,7 @@ impl Follower {
             behind: None,
             report_wait: true,
             report_waits: 0,
+            reproposed_commit_dependency_refusals: 0,
             floor_above_genesis: false,
             nothing_decided: 0,
             nothing_kept_by_drop: 0,
@@ -1693,6 +1697,7 @@ impl Follower {
             behind: None,
             report_wait: true,
             report_waits: 0,
+            reproposed_commit_dependency_refusals: 0,
             floor_above_genesis: false,
             nothing_decided: 0,
             nothing_kept_by_drop: 0,
@@ -1846,6 +1851,17 @@ impl Follower {
     /// give up as `Behind` at once (task-d120): each wait counted once.
     pub const fn report_waits(&self) -> u64 {
         self.report_waits
+    }
+
+    /// Selections this replica's campaigns refused as `Behind` on a
+    /// dependency of a COMMIT entry that the selection only re-proposes
+    /// (task-d125): each refusal counted, the ones the campaign then
+    /// waits on among them. Proposed again, such a dependency would be
+    /// decided a second time. A count that keeps rising with no leader is
+    /// the stall the release notes list: no voter that executed it is
+    /// back.
+    pub const fn reproposed_commit_dependency_refusals(&self) -> u64 {
+        self.reproposed_commit_dependency_refusals
     }
 
     /// The bound on the wait for the unread reports passed (task-d120):
@@ -4366,6 +4382,15 @@ impl Follower {
     /// campaign selects again before it gives up.
     fn refuse_or_wait(&mut self, refusal: CampaignRefusal) -> Vec<Effect> {
         if let CampaignRefusal::Behind(missing) = refusal
+            && self
+                .campaign
+                .as_ref()
+                .and_then(Campaign::decision)
+                .is_some_and(|d| Self::reproposed_commit_dependency(d, &missing))
+        {
+            self.reproposed_commit_dependency_refusals += 1;
+        }
+        if let CampaignRefusal::Behind(missing) = refusal
             && let Some(c) = self.campaign.as_mut()
         {
             let first = !c.waited();
@@ -4474,22 +4499,58 @@ impl Follower {
     /// voter executed.
     ///
     /// Where task-d121's rule is on, a selection made once task-d120's
-    /// wait has passed carries such a dependency as a nothing re-proposal
-    /// instead, and finds no gap here: design Section 4.9 argues why no
-    /// ballot decided it. It doesn't where the order check dropped a
-    /// possible-fast candidate it couldn't rule out (condition 5), which
-    /// is the case above, so the give-up still keeps that decision.
+    /// wait has passed carries such a dependency of an entry below COMMIT
+    /// as a nothing re-proposal instead, and finds no gap here: design
+    /// Section 4.9 argues why no ballot decided it. It doesn't where the
+    /// order check dropped a possible-fast candidate it couldn't rule out
+    /// (condition 5), which is the case above, so the give-up still keeps
+    /// that decision. That argument does not hold for a dependency of a
+    /// COMMIT entry, which was decided with the entry: the rule never
+    /// decides one as nothing (`decide_nothing`, task-d125), so it reaches
+    /// this check and is refused here.
+    ///
+    /// Each link of an entry to a dependency `d` the selection does not
+    /// carry as an entry (task-d125):
+    /// - this replica committed or executed `d`: no gap, whatever the
+    ///   entry's phase. `d` keeps the dependencies it was decided with,
+    ///   and the leader does not propose it again;
+    /// - the entry is below COMMIT (an ACCEPT at or below the source):
+    ///   a re-proposal of `d` stands in for it (task-d33), since the
+    ///   entry is undecided too. Design Section 4.9 keeps one residual
+    ///   here: a `d` decided and forgotten by every reporter that held it
+    ///   committed, named only by such an uncommitted acceptance, is
+    ///   re-proposed and decided a second time;
+    /// - the entry is at COMMIT: a re-proposal does not stand in. The
+    ///   entry's dependencies were decided with it (`phase.rs`), so a `d`
+    ///   the selection only re-proposes was decided, and executed and
+    ///   forgotten by the reporters that held it: proposed again, it is
+    ///   decided a second time, under whatever dependencies this leader
+    ///   chains it after (seeds 19/3/507 and 19/3/2564). The selection is
+    ///   refused as `Behind` and counted
+    ///   ([`Follower::reproposed_commit_dependency_refusals`]); a voter
+    ///   that executed `d` carries it at COMMIT from its row.
     fn selection_gap(table: &CommandTable, decision: &SyncDecision) -> Option<CommandId> {
         decision
             .entries
             .values()
-            .flat_map(|e| e.deps.iter())
-            .find(|d| {
+            .flat_map(|e| e.deps.iter().map(move |d| (e.phase, d)))
+            .find(|(phase, d)| {
                 !decision.entries.contains_key(d)
-                    && !decision.reproposed.contains(d)
+                    && (*phase >= Phase::Commit || !decision.reproposed.contains(d))
                     && table.phase_of(d) < Some(Phase::Commit)
             })
-            .copied()
+            .map(|(_, d)| *d)
+    }
+
+    /// Whether `missing` is a dependency of a COMMIT entry of `decision`
+    /// that `decision` only re-proposes: the gap task-d125 adds.
+    fn reproposed_commit_dependency(decision: &SyncDecision, missing: &CommandId) -> bool {
+        decision.reproposed.contains(missing)
+            && !decision.entries.contains_key(missing)
+            && decision
+                .entries
+                .values()
+                .any(|e| e.phase >= Phase::Commit && e.deps.contains(missing))
     }
 
     /// What this replica's own campaign is waiting for before it can bind
@@ -9537,6 +9598,89 @@ mod tests {
         // whole first, it read all 2,000.
         assert_eq!(follower.selection_read.get(), limit as u64);
         assert_eq!(follower.missing_payload_count(5_000), 2_000);
+    }
+
+    /// task-d125 (seeds 19/3/507 and 19/3/2564): a re-proposal stands in
+    /// for a dependency of an ACCEPT entry (task-d33), never of a COMMIT
+    /// entry. The COMMIT entry's dependency was decided with it; proposed
+    /// again it is decided a second time, so the selection is refused as
+    /// `Behind`, whether the candidate holds it at PRE-ACCEPT or not at
+    /// all. A candidate that committed it binds.
+    #[test]
+    fn a_commit_entry_naming_a_reproposal_is_behind() {
+        let epoch = ConfigurationEpoch::new(1).unwrap();
+        let ballot = Ballot {
+            epoch,
+            number: 12,
+            leader: r(0),
+        };
+        let id = |n: u8| CommandId(Digest32([n; 32]));
+        let (x, y) = (id(1), id(2));
+        let held = |phase: Option<Phase>| {
+            CommandTable::restore(
+                None,
+                phase.map(|phase| {
+                    (
+                        x,
+                        crate::commands::CommandRecord {
+                            phase,
+                            deps: Vec::new(),
+                            keys: alloc::vec![alloc::vec![1]],
+                            payload: Some(Digest32([7; 32])),
+                            paths: Vec::new(),
+                            synced_seq: None,
+                            path: crate::graph::empty_path(),
+                        },
+                    )
+                }),
+            )
+        };
+        let selection = |phase: Phase| SyncDecision {
+            ballot,
+            source_ballot: Ballot {
+                number: 4,
+                ..ballot
+            },
+            entries: [(
+                y,
+                SyncEntry {
+                    command: y,
+                    phase,
+                    deps: alloc::vec![x],
+                    path: Digest32([3; 32]),
+                    paths: alloc::vec![(alloc::vec![2], Digest32([3; 32]))],
+                    seqnum: 2,
+                    admission: None,
+                },
+            )]
+            .into(),
+            reproposed: [x].into(),
+            counted: Default::default(),
+            nothing: Default::default(),
+        };
+        let refusal = |table: &CommandTable, phase: Phase| {
+            Follower::refusal(table, &BTreeMap::new(), &selection(phase), true)
+        };
+        for holding in [Some(Phase::PreAccept), Some(Phase::Accept), None] {
+            assert!(
+                matches!(refusal(&held(holding), Phase::Commit), Some(CampaignRefusal::Behind(m)) if m == x),
+                "COMMIT entry, x held at {holding:?}"
+            );
+            // The control: an ACCEPT entry's re-proposed dependency is
+            // carried by the re-proposal (task-d33).
+            assert!(
+                refusal(&held(holding), Phase::Accept).is_none(),
+                "ACCEPT entry, x held at {holding:?}"
+            );
+        }
+        // A candidate that committed x binds: x keeps the dependencies it
+        // was decided with, and the leader does not propose it again.
+        for holding in [Phase::Commit, Phase::Executed] {
+            assert!(
+                refusal(&held(Some(holding)), Phase::Commit).is_none(),
+                "{holding:?}"
+            );
+        }
     }
 
     /// task-d110 (audit item 1 on #98): the ledger sheds only what the

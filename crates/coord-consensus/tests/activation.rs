@@ -13693,3 +13693,245 @@ fn a_stray_acknowledgement_under_the_digest_does_not_keep_the_nothing_from_being
     refused.sort();
     assert_eq!(refused, vec![r(0), r(1), r(2)], "{:?}", c.frontend);
 }
+
+/// How the lagging voter (node 1) holds the forgotten decisions when the
+/// later candidate reads it, in review's capacity-4 schedule (#312,
+/// 7383619567).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Lagging {
+    /// It installs b4's Sync, which leaves them out.
+    Installs,
+    /// It never installs b4's Sync: its ACCEPTs stay below the source
+    /// ballot.
+    NeverInstalls,
+}
+
+/// Review's schedule for seed 19/3/507 (#312, 7383619567), at capacity 4.
+///
+/// Node 2 leads b1/2, and `x′` then `x` are decided by voters {2, 1}, then
+/// more commands `y1, y2, …` until node 2 has forgotten `x` (review asked
+/// for capacity + 1; `forgotten` also wants `x` out of node 2's last
+/// `capacity` retirements, which takes 7 here). Node 0 sees none of it.
+/// Node 1 is restored from its rows without its executions: it lost them,
+/// and holds `x′` and `x` at ACCEPT. b4 is selected by node 2 from {2, 0}
+/// and installed at 0 and, unless `lagging` says not, at 1. Node 0
+/// restarts, as in seed 507 (steps 1216 and 1293): the position b4's
+/// leader announced, which it would otherwise have to reach before
+/// campaigning (task-d10), is not durable. b12 is selected by node 0 from
+/// {0, 1}.
+///
+/// Returns the cluster as b12's campaign left it, the commands in the
+/// order node 2 executed them: `x′`, `x`, then `y1` to `y7`.
+fn forgotten_decisions_selected_again(
+    lagging: Lagging,
+    rules: coord_consensus::SelectionRules,
+) -> (Cluster, Vec<CommandId>) {
+    let capacity = 4usize;
+    let mut c = Cluster::with_capacity(507, capacity);
+    c.campaign(2, ballot(1, 2));
+    c.settle();
+    assert!(matches!(c.nodes[2].role, Some(Role::Leader(_))), "b1/2 won");
+    c.cut = vec![(2, 0), (0, 2), (1, 0), (0, 1)];
+    let x_prime = c.admit_at(1, 1, &[2]);
+    c.settle();
+    let x = c.admit_at(2, 2, &[2]);
+    c.settle();
+    let mut more = 0u64;
+    while !matches!(
+        c.nodes[2].role.as_ref(),
+        Some(Role::Leader(l)) if l.table().forgotten(&x)
+    ) {
+        more += 1;
+        assert!(more <= 64, "node 2 never forgot x");
+        c.admit_at(2 + more, (2 + more) as u8, &[2]);
+        c.settle();
+    }
+    assert_eq!(more, 7);
+    let Some(Role::Leader(l)) = c.nodes[2].role.as_ref() else {
+        unreachable!()
+    };
+    assert!(l.table().forgotten(&x_prime));
+    let decided = c.nodes[2].executed.clone();
+    assert_eq!(decided[..2], [x_prime, x]);
+    c.crash(1);
+    c.nodes[1].executed.clear();
+    c.revive(1, quorum(ballot(1, 2)));
+    for d in [x_prime, x] {
+        assert_eq!(
+            c.nodes[1].follower().table().phase_of(&d),
+            Some(Phase::Accept)
+        );
+    }
+    // b4 from {2, 0}: node 1's frames don't reach node 2.
+    c.crash(2);
+    c.revive(2, quorum(ballot(1, 2)));
+    c.cut = vec![(1, 2)];
+    if lagging == Lagging::NeverInstalls {
+        c.cut.push((2, 1));
+    }
+    let b4 = ballot(4, 2);
+    c.campaign(2, b4);
+    c.settle_resending(3);
+    assert!(matches!(c.nodes[2].role, Some(Role::Leader(_))), "b4 won");
+    let installed = |c: &Cluster, i: usize| {
+        sync_rows(&c.nodes[i].storage)
+            .iter()
+            .any(|d| d.ballot == b4)
+    };
+    assert!(installed(&c, 0));
+    assert_eq!(installed(&c, 1), lagging == Lagging::Installs);
+    // b12 from {0, 1}: node 2 is cut off.
+    c.cut = vec![(2, 0), (0, 2), (2, 1), (1, 2)];
+    c.crash(0);
+    c.revive(0, quorum(b4));
+    c.nodes[0].follower_mut().set_selection_rules(rules);
+    c.campaign(0, ballot(12, 0));
+    c.settle_resending(3);
+    (c, decided)
+}
+
+/// The campaign `i` runs at `b` once the runtime's bound on the report
+/// wait has passed: it waits on `y3`, the dependency of b4's `y4` at
+/// COMMIT, and is given up as `Behind` on it, with no Sync written.
+fn given_up_as_behind(c: &mut Cluster, i: usize, b: Ballot, y3: CommandId) {
+    assert_eq!(
+        c.nodes[i].follower().report_wait(),
+        Some((b, y3)),
+        "node {i}"
+    );
+    let effects = c.nodes[i].follower_mut().end_report_wait();
+    c.handle(i, effects);
+    c.settle_resending(3);
+    let rejections = c.nodes[i].follower_mut().take_rejections();
+    assert!(
+        rejections.contains(&FollowerRejection::Behind { missing: y3 }),
+        "{rejections:?}"
+    );
+    for n in 0..3 {
+        assert!(
+            sync_rows(&c.nodes[n].storage).iter().all(|d| d.ballot != b),
+            "node {n} holds a Sync at {b:?}"
+        );
+        assert!(c.nodes[n].role.is_none() || !executes_nothing(c, n, y3));
+    }
+}
+
+fn executes_nothing(c: &Cluster, n: usize, d: CommandId) -> bool {
+    match c.nodes[n].role.as_ref() {
+        Some(Role::Follower(f)) => f.table().decided_nothing(&d),
+        Some(Role::Leader(l)) => l.table().decided_nothing(&d),
+        None => false,
+    }
+}
+
+const RULES: [coord_consensus::SelectionRules; 2] = [
+    coord_consensus::SelectionRules {
+        leave_out_unheld: false,
+        decide_nothing: false,
+    },
+    DECIDE_NOTHING,
+];
+
+/// Review's machine test (#312, 7383619567), task-d125. On the carry b12
+/// was bound re-proposing `y3`, which b4 carries `y4` after at COMMIT:
+/// `y3` was decided, executed and forgotten by node 2, and proposed again
+/// it is decided a second time. With the guard the selection is refused
+/// as `Behind` on `y3`, with task-d121's rule on or off: the rule never
+/// decides a COMMIT entry's dependency as nothing.
+#[test]
+fn review_507_no_decided_command_is_reproposed() {
+    for rules in RULES {
+        let (mut c, decided) = forgotten_decisions_selected_again(Lagging::Installs, rules);
+        given_up_as_behind(&mut c, 0, ballot(12, 0), decided[4]);
+    }
+}
+
+/// Variant: node 1 never installs b4, and holds `x′` through `y7` at
+/// ACCEPT. On the carry b12 re-proposed `x′`, `x`, `y1`, `y2` and `y3`.
+/// The same refusal.
+#[test]
+fn review_507_no_decided_command_is_reproposed_without_the_install() {
+    for rules in RULES {
+        let (mut c, decided) = forgotten_decisions_selected_again(Lagging::NeverInstalls, rules);
+        given_up_as_behind(&mut c, 0, ballot(12, 0), decided[4]);
+    }
+}
+
+/// After the refusal node 2, which executed everything, is back, and
+/// leads b14 from {2, 1}; node 0 waits to be brought up (task-d05; this
+/// harness serves no catch-up, so it stays cut off). Node 1 holds `y3`
+/// only at PRE-ACCEPT (installed) or at an ACCEPT below the source (not
+/// installed). Node 2 binds, as it committed `y3`, carries it at COMMIT
+/// under the dependencies it decided it with, from its row (task-d77),
+/// and re-proposes nothing it decided; node 1 installs that Sync.
+#[test]
+fn review_507_the_executor_carries_the_decisions() {
+    for lagging in [Lagging::Installs, Lagging::NeverInstalls] {
+        let (mut c, decided) = forgotten_decisions_selected_again(lagging, RULES[0]);
+        let (y2, y3) = (decided[3], decided[4]);
+        given_up_as_behind(&mut c, 0, ballot(12, 0), y3);
+        c.cut = vec![(2, 0), (0, 2), (1, 0), (0, 1)];
+        c.crash(2);
+        c.revive(2, quorum(ballot(4, 2)));
+        let b14 = ballot(14, 2);
+        c.campaign(2, b14);
+        c.settle_resending(5);
+        assert!(matches!(c.nodes[2].role, Some(Role::Leader(_))), "b14 won");
+        let d = sync_rows(&c.nodes[2].storage)
+            .into_iter()
+            .find(|d| d.ballot == b14)
+            .unwrap();
+        let carried = &d.entries[&y3];
+        assert_eq!(
+            (carried.phase, carried.deps.clone()),
+            (Phase::Commit, vec![y2]),
+            "{lagging:?}: y3 after y2, at COMMIT"
+        );
+        assert!(
+            decided.iter().all(|c| !d.reproposed.contains(c)),
+            "{lagging:?}: b14 re-proposes a decided command"
+        );
+        // Node 1 holds the decision from the Sync it installed, among its
+        // pending COMMIT entries (task-d80): it lacks `y2`.
+        let installed = sync_rows(&c.nodes[1].storage)
+            .into_iter()
+            .find(|d| d.ballot == b14)
+            .expect("node 1 installed b14");
+        assert_eq!(installed.entries[&y3], *carried, "{lagging:?}: node 1");
+    }
+}
+
+/// The holders-gone run: node 2, the one voter that executed `y3`, is
+/// lost for good. Every campaign the others run is refused as `Behind`
+/// on it, with the rule on or off, and the domain stalls: the
+/// permanent-loss case the release notes list as a limit. Deciding `y3`
+/// as nothing, or re-proposing it, would decide it a second time.
+#[test]
+fn review_507_with_the_executor_gone_every_campaign_is_behind() {
+    for lagging in [Lagging::Installs, Lagging::NeverInstalls] {
+        for rules in RULES {
+            let (mut c, decided) = forgotten_decisions_selected_again(lagging, rules);
+            let y3 = decided[4];
+            given_up_as_behind(&mut c, 0, ballot(12, 0), y3);
+            c.crash(2);
+            c.cut.clear();
+            // Each restarts first, as node 0 did in seed 507: the position
+            // b4's leader announced is not durable (task-d10).
+            c.crash(1);
+            c.revive(1, quorum(ballot(4, 2)));
+            c.nodes[1].follower_mut().set_selection_rules(rules);
+            c.campaign(1, ballot(13, 1));
+            c.settle_resending(3);
+            given_up_as_behind(&mut c, 1, ballot(13, 1), y3);
+            c.crash(0);
+            c.revive(0, quorum(ballot(4, 2)));
+            c.nodes[0].follower_mut().set_selection_rules(rules);
+            c.campaign(0, ballot(15, 0));
+            c.settle_resending(3);
+            given_up_as_behind(&mut c, 0, ballot(15, 0), y3);
+            for n in [0usize, 1] {
+                assert!(c.nodes[n].executed.is_empty(), "{lagging:?}, node {n}");
+            }
+        }
+    }
+}

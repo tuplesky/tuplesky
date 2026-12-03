@@ -1087,6 +1087,9 @@ struct Sim {
     /// Each node's current follower machine's count of waits for the
     /// reports it hadn't read (task-d120), as last read.
     report_waits_seen: Vec<u64>,
+    /// The same for its selections refused on a COMMIT entry's
+    /// dependency they only re-propose (task-d125).
+    commit_dependency_refusals_seen: Vec<u64>,
     /// The ballot of the campaign each node's follower waits on the
     /// unread reports for, and the timer passes seen since it began.
     report_wait_timers: Vec<Option<(Ballot, u32)>>,
@@ -1337,6 +1340,9 @@ struct Stats {
     /// Campaigns that waited for the reports they hadn't read before
     /// giving up as `Behind` (task-d120), each counted once.
     report_waits: u32,
+    /// Selections refused as `Behind` on a COMMIT entry's dependency they
+    /// only re-propose (task-d125): each refusal, waits included.
+    commit_dependency_refusals: u32,
     /// Campaigns a follower rejected as `HalfInitialized`: an entry at
     /// ACCEPT whose payload no reporter holds (task-d121's payload shape).
     /// Only the rejections are counted. A selection that fails so while its
@@ -1478,6 +1484,7 @@ impl Sim {
             behind_counted: vec![None; usize::from(n)],
             behind_undecided_seen: vec![0; usize::from(n)],
             report_waits_seen: vec![0; usize::from(n)],
+            commit_dependency_refusals_seen: vec![0; usize::from(n)],
             report_wait_timers: vec![None; usize::from(n)],
             gave_up: Vec::new(),
             destroyed: BTreeSet::new(),
@@ -2022,6 +2029,7 @@ impl Sim {
                 self.behind_counted[usize::from(i)] = None;
                 self.behind_undecided_seen[usize::from(i)] = 0;
                 self.report_waits_seen[usize::from(i)] = 0;
+                self.commit_dependency_refusals_seen[usize::from(i)] = 0;
                 self.kept_by_drop_seen[usize::from(i)] = 0;
                 self.report_wait_timers[usize::from(i)] = None;
                 if let Some(t) = self.trace.as_mut() {
@@ -3432,6 +3440,11 @@ impl Sim {
                     self.stats.report_waits +=
                         u32::try_from(waits.saturating_sub(*seen)).unwrap_or(u32::MAX);
                     *seen = waits;
+                    let refusals = f.reproposed_commit_dependency_refusals();
+                    let seen = &mut self.commit_dependency_refusals_seen[usize::from(i)];
+                    self.stats.commit_dependency_refusals +=
+                        u32::try_from(refusals.saturating_sub(*seen)).unwrap_or(u32::MAX);
+                    *seen = refusals;
                     let kept = f.nothing_kept_by_drop();
                     let seen = &mut self.kept_by_drop_seen[usize::from(i)];
                     self.stats.nothing_kept_by_drop += kept.saturating_sub(*seen);
@@ -3733,6 +3746,7 @@ impl Sim {
         self.behind_counted[usize::from(i)] = None;
         self.behind_undecided_seen[usize::from(i)] = 0;
         self.report_waits_seen[usize::from(i)] = 0;
+        self.commit_dependency_refusals_seen[usize::from(i)] = 0;
         self.kept_by_drop_seen[usize::from(i)] = 0;
         self.report_wait_timers[usize::from(i)] = None;
         self.note(|| format!("restart node {i} at {}", bn(&active)));
@@ -5583,6 +5597,7 @@ fn run_row(row: u8) {
                         totals.behind_undecided += s.behind_undecided;
                         totals.behind_unexecuted_undecided += s.behind_unexecuted_undecided;
                         totals.report_waits += s.report_waits;
+                        totals.commit_dependency_refusals += s.commit_dependency_refusals;
                         totals.half_initialized += s.half_initialized;
                         totals.unreported_drops += s.unreported_drops;
                         totals.unreported_drop_runs += s.unreported_drop_runs;
@@ -6840,6 +6855,7 @@ fn seeds_from_the_environment() {
                 totals.behind_undecided += s.behind_undecided;
                 totals.behind_unexecuted_undecided += s.behind_unexecuted_undecided;
                 totals.report_waits += s.report_waits;
+                totals.commit_dependency_refusals += s.commit_dependency_refusals;
                 totals.half_initialized += s.half_initialized;
                 totals.unreported_drops += s.unreported_drops;
                 totals.unreported_drop_runs += s.unreported_drop_runs;
@@ -6867,8 +6883,8 @@ fn seeds_from_the_environment() {
     println!(
         "row {row} at {n} voters, seeds {}..{}: behind {} (on a command no voter executed {}; \
          with an undecided drop {}, of those on a command no voter executed {}), \
-         report waits {}, half-initialized {}, \
-         unreported drops {} in {} runs, bound past an unreported dependency held decided {}, \
+         report waits {}, refused on a COMMIT entry's re-proposed dependency {}, \
+         half-initialized {}, unreported drops {} in {} runs, bound past an unreported dependency held decided {}, \
          fenced {}, selected as nothing {} (carried {}), executed as nothing {}, \
          kept off the rule by a drop {}, failed {}",
         v[2],
@@ -6878,6 +6894,7 @@ fn seeds_from_the_environment() {
         totals.behind_undecided,
         totals.behind_unexecuted_undecided,
         totals.report_waits,
+        totals.commit_dependency_refusals,
         totals.half_initialized,
         totals.unreported_drops,
         totals.unreported_drop_runs,
