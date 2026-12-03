@@ -1330,3 +1330,32 @@ fn without_frames_a_proposal_leaves_as_it_is_made() {
     let sent = leader.sent_bytes();
     assert_eq!((sent.proposals, sent.frames, sent.payload_bytes), (2, 0, 0));
 }
+
+/// The possible-fast rule's path check rests on one conflict key per
+/// domain (design Section 4.9, task-d123): requests on different logical
+/// keys still conflict, under `CONSERVATIVE_KEY` alone. A machine that
+/// derived finer keys would make the check unsound (the `known_gap_`
+/// model test in `tests/model.rs`), so this fails first, and the check
+/// must be re-derived per key before it is changed.
+#[test]
+fn every_command_conflicts_under_the_one_conservative_key() {
+    let mut leader = booted();
+    let (e1, c1) = admitted(1, 1, 1);
+    let (e2, c2) = admitted(2, 2, 1);
+    leader.step(e1);
+    leader.step(e2);
+    for c in [c1, c2] {
+        let record = leader.table().record(&c).expect("initialized");
+        assert_eq!(record.keys, vec![CONSERVATIVE_KEY.to_vec()], "{c:?}");
+        assert!(
+            record
+                .paths
+                .iter()
+                .all(|(k, _)| k.as_slice() == CONSERVATIVE_KEY)
+        );
+    }
+    assert!(
+        leader.table().record(&c2).unwrap().deps.contains(&c1),
+        "requests on two logical keys conflict"
+    );
+}
