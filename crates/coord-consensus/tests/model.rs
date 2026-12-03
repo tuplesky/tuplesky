@@ -2390,8 +2390,9 @@ fn a_fast_decision_after_an_acceptance_whose_record_names_a_demoted_command_is_k
 }
 
 /// task-d123 review: an acceptance and the member's record of it that
-/// both carry the demoted path. The paths are equal, so the walk follows
-/// the acceptance's dependencies and x is kept; e, which only the
+/// both carry the demoted path. The walk follows the acceptance's
+/// dependencies, an order a ballot's leader gave (see `closure` in
+/// `recovery.rs`), and x is kept; e, which only the
 /// member's demoted record names, is re-proposed. With the acceptance
 /// under a path of its own, the member's record is walked, reaches e,
 /// and x is re-proposed after it.
