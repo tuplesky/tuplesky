@@ -2939,3 +2939,69 @@ fn without_the_rule_a_pre_acceptance_no_reporter_holds_a_payload_for_is_repropos
     .unwrap();
     assert!(decision.reproposed.contains(&f), "{decision:?}");
 }
+
+/// task-d125 (protocol_sim row 19, three voters, seeds 507 and 2564): the
+/// source ballot's Sync carried `y4` at COMMIT after `y3`, and left `y3`
+/// out: the voter that executed `y3` had forgotten it. A voter below the
+/// source holds `y3` only at PRE-ACCEPT. The selection re-proposes `y3`
+/// beside `y4` at COMMIT, the shape a candidate that did not commit `y3`
+/// refuses as `Behind` (`Follower::selection_gap`; the follower's unit
+/// test and the activation tests `review_507_*`). task-d121's rule does
+/// not decide `y3` as nothing, though no reporter holds its payload: it
+/// was decided with `y4`. A candidate that executed `y3` carries it at
+/// COMMIT from its row, as task-d77 does.
+#[test]
+fn a_commit_entrys_dependency_held_only_below_the_source_is_never_decided_again() {
+    let cfg = config(3, 2, &[2, 0], 2);
+    let (y2, y3, y4) = (cmd(1), cmd(2), cmd(3));
+    let below = ReportEntry {
+        payload_present: false,
+        ..pre_accept_with(y3, &[y2], 5)
+    };
+    let reports = vec![
+        report_for(1, ballot(2, 2), 0, vec![below]),
+        report_for(2, ballot(2, 2), 1, vec![entry(y4, Phase::Commit, &[y3])]),
+    ];
+    let rules = [
+        coord_consensus::SelectionRules::default(),
+        coord_consensus::SelectionRules {
+            leave_out_unheld: true,
+            decide_nothing: true,
+        },
+    ];
+    for rules in rules {
+        let decision = coord_consensus::select_ruled(
+            &cfg,
+            &reports,
+            |_, _| false,
+            |_| None,
+            &ExecutedAs(BTreeMap::new()),
+            rules,
+        )
+        .unwrap();
+        let kept = &decision.entries[&y4];
+        assert_eq!((kept.phase, kept.deps.clone()), (Phase::Commit, vec![y3]));
+        assert!(decision.reproposed.contains(&y3), "{rules:?}: {decision:?}");
+        assert!(!decision.nothing.contains(&y3), "{rules:?}: {decision:?}");
+        assert!(!decision.entries.contains_key(&y3), "{rules:?}");
+        // The candidate executed y3: carried at COMMIT under y2.
+        let decision = coord_consensus::select_ruled(
+            &cfg,
+            &reports,
+            |_, _| false,
+            |_| None,
+            &ExecutedAs(BTreeMap::from([(
+                y3,
+                ExecutedFacts::With(executed_row(y3, &[y2])),
+            )])),
+            rules,
+        )
+        .unwrap();
+        let carried = &decision.entries[&y3];
+        assert_eq!(
+            (carried.phase, carried.deps.clone()),
+            (Phase::Commit, vec![y2])
+        );
+        assert!(!decision.reproposed.contains(&y3), "{rules:?}");
+    }
+}

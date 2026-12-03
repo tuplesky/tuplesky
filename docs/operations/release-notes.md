@@ -113,6 +113,54 @@ limit.
   issue: the later leader goes on serving. Ending the wait on a later
   ballot is planned for beta.
 
+## Alpha: a decided command whose executors are all lost (task-d125)
+
+A command x can be decided, executed and then forgotten by the voters
+that executed it, while the other voters still hold it only as
+undecided. A later Sync can carry a command decided after x at
+COMMIT and leave x out. A candidate whose reporters hold x only that
+way refuses its own selection as `Behind`, and counts it
+(`reproposed_commit_dependency_refusals`). Proposing x again would
+decide it a second time, in another order, and voters could execute
+it twice.
+
+- **The domain can stay without a leader after the loss.** If every
+  voter holding x committed or executed is lost for good, every
+  campaign the others run is refused as `Behind` on x, with
+  task-d121's rule on or off: the domain cannot lead until a voter
+  holding x committed or executed returns; same family as the
+  holders-gone case. The rule never decides x as nothing: it was
+  decided with the command that names it.
+- **A trimmed row is the same loss.** A candidate that executed x
+  reads x's dependency row when a report names x. Once the trim floor
+  (task-d27) has removed that row, it refuses as
+  `ExecutedWithoutRow`, for good.
+- **Not covered: x named only by an uncommitted acceptance.** If
+  every reporter that held x committed has executed and forgotten it,
+  and the selection names x only from a command accepted at its source
+  ballot and committed nowhere, x is proposed again and decided a
+  second time. No simulator run has reached this shape. Design 4.9
+  states it as a residual.
+- **On the COMMIT link it is a stop, never a second decision.** The
+  voters left execute nothing out of order. The simulator found the
+  shape at protocol_sim row 19, three voters, seeds 507 and 2564, with
+  the executor still up.
+  `review_507_with_the_executor_gone_every_campaign_is_behind`
+  (`coord-consensus`'s activation tests) is the run with it gone.
+- **What an operator sees.** `coordd` logs the refusal on the voter
+  that campaigned, as `this voter's machine refused: Behind { missing:
+  … }`, with a count of how often it has repeated. That is the same
+  line as task-d05's give-up on a dependency no report holds, so the
+  log alone doesn't tell the two apart. The counter that does,
+  `reproposed_commit_dependency_refusals`, is in memory only and not
+  exported. Exporting it is a beta item.
+- **To retry, restart the stalled voter.** A voter that gave its
+  campaign up as `Behind` doesn't campaign again for the rest of its
+  boot. Once a voter holding x committed or executed is back, if the
+  others don't campaign again, restart the voter that gave up.
+
+Design [4.9](../design/tuplesky-design.md#s4-9) states the check.
+
 ## Alpha: clients are trusted (#312 finding 2)
 
 Alpha assumes trusted, authenticated clients. A bound client that stops
