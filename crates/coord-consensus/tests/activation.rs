@@ -13833,3 +13833,181 @@ fn known_gap_a_demoted_decided_command_is_reproposed_after_another_reproposal() 
     // The gap: decided after `p`, `x` is proposed after `u`.
     assert_eq!(proposed.get(&x.0), Some(&vec![u.0]), "{proposed:?}");
 }
+
+/// How the lagging voter (node 1) holds the forgotten decisions when the
+/// later candidate reads it, in review's capacity-4 schedule (#312,
+/// 7383619567).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Lagging {
+    /// It installs b4's Sync, which leaves them out.
+    Installs,
+    /// It never installs b4's Sync: its ACCEPTs stay below the source
+    /// ballot.
+    NeverInstalls,
+}
+
+/// Review's schedule for seed 19/3/507 (#312, 7383619567), at capacity 4.
+///
+/// Node 2 leads b1/2, and `x′` then `x` are decided by voters {2, 1}, then
+/// more commands `y1, y2, …` until node 2 has forgotten `x` (review asked
+/// for capacity + 1; `forgotten` also wants `x` out of node 2's last
+/// `capacity` retirements, which takes 7 here). Node 0 sees none of it.
+/// Node 1 is restored from its rows without its executions: it lost them,
+/// and holds `x′` and `x` at ACCEPT. b4 is selected by node 2 from {2, 0}
+/// and installed at 0 and, unless `lagging` says not, at 1. Node 0
+/// restarts, as in seed 507 (steps 1216 and 1293): the position b4's
+/// leader announced, which it would otherwise have to reach before
+/// campaigning (task-d10), is not durable. b12 is selected by node 0 from
+/// {0, 1}.
+///
+/// Returns the cluster, the b12 selection, the commands in the order node
+/// 2 executed them, and their names.
+fn forgotten_decisions_selected_again(
+    lagging: Lagging,
+) -> (Cluster, SyncDecision, Vec<CommandId>, Vec<String>) {
+    let capacity = 4usize;
+    let mut c = Cluster::with_capacity(507, capacity);
+    c.campaign(2, ballot(1, 2));
+    c.settle();
+    assert!(matches!(c.nodes[2].role, Some(Role::Leader(_))), "b1/2 won");
+    c.cut = vec![(2, 0), (0, 2), (1, 0), (0, 1)];
+    let x_prime = c.admit_at(1, 1, &[2]);
+    c.settle();
+    let x = c.admit_at(2, 2, &[2]);
+    c.settle();
+    let mut more = 0u64;
+    while !matches!(
+        c.nodes[2].role.as_ref(),
+        Some(Role::Leader(l)) if l.table().forgotten(&x)
+    ) {
+        more += 1;
+        assert!(more <= 64, "node 2 never forgot x");
+        c.admit_at(2 + more, (2 + more) as u8, &[2]);
+        c.settle();
+    }
+    assert_eq!(more, 7);
+    let Some(Role::Leader(l)) = c.nodes[2].role.as_ref() else {
+        unreachable!()
+    };
+    assert!(l.table().forgotten(&x_prime));
+    let decided = c.nodes[2].executed.clone();
+    assert_eq!(decided[..2], [x_prime, x]);
+    let names: Vec<String> = ["x′".to_string(), "x".to_string()]
+        .into_iter()
+        .chain((1..decided.len() - 1).map(|k| format!("y{k}")))
+        .collect();
+    c.crash(1);
+    c.nodes[1].executed.clear();
+    c.revive(1, quorum(ballot(1, 2)));
+    for d in [x_prime, x] {
+        assert_eq!(
+            c.nodes[1].follower().table().phase_of(&d),
+            Some(Phase::Accept)
+        );
+    }
+    // b4 from {2, 0}: node 1's frames don't reach node 2.
+    c.crash(2);
+    c.revive(2, quorum(ballot(1, 2)));
+    c.cut = vec![(1, 2)];
+    if lagging == Lagging::NeverInstalls {
+        c.cut.push((2, 1));
+    }
+    let b4 = ballot(4, 2);
+    c.campaign(2, b4);
+    c.settle_resending(3);
+    assert!(matches!(c.nodes[2].role, Some(Role::Leader(_))), "b4 won");
+    let installed = |c: &Cluster, i: usize| {
+        sync_rows(&c.nodes[i].storage)
+            .iter()
+            .any(|d| d.ballot == b4)
+    };
+    assert!(installed(&c, 0));
+    assert_eq!(installed(&c, 1), lagging == Lagging::Installs);
+    let name = |e: &CommandId| {
+        decided
+            .iter()
+            .position(|d| d == e)
+            .map_or("?".to_string(), |k| names[k].clone())
+    };
+    let b4_decision = sync_rows(&c.nodes[2].storage)
+        .into_iter()
+        .find(|d| d.ballot == b4)
+        .unwrap();
+    eprintln!(
+        "b4 carries {:?}",
+        b4_decision
+            .entries
+            .iter()
+            .map(|(k, e)| (
+                name(k),
+                e.phase,
+                e.deps.iter().map(name).collect::<Vec<_>>()
+            ))
+            .collect::<Vec<_>>()
+    );
+    eprintln!(
+        "node 1 holds {:?}",
+        decided
+            .iter()
+            .filter_map(|d| {
+                let r = c.nodes[1].follower().table().record(d)?;
+                Some((name(d), r.phase))
+            })
+            .collect::<Vec<_>>()
+    );
+    // b12 from {0, 1}: node 2 is cut off.
+    c.cut = vec![(2, 0), (0, 2), (2, 1), (1, 2)];
+    c.crash(0);
+    c.revive(0, quorum(b4));
+    let b12 = ballot(12, 0);
+    c.campaign(0, b12);
+    c.settle_resending(3);
+    let decision = sync_rows(&c.nodes[0].storage)
+        .into_iter()
+        .find(|d| d.ballot == b12)
+        .unwrap_or_else(|| {
+            let rejections = match c.nodes[0].role.as_mut().unwrap() {
+                Role::Follower(f) => format!("follower {:?}", f.take_rejections()),
+                Role::Leader(l) => format!("leader {:?}", l.take_rejections()),
+            };
+            panic!("b12 selected nothing: {rejections}")
+        });
+    eprintln!(
+        "b12 re-proposes {:?}",
+        decision.reproposed.iter().map(name).collect::<Vec<_>>()
+    );
+    (c, decision, decided, names)
+}
+
+/// Review's invariant on `x′` and `x`, and the same for every command
+/// node 2 executed: none is re-proposed.
+fn no_decided_command_is_reproposed(lagging: Lagging) {
+    let (_c, decision, decided, names) = forgotten_decisions_selected_again(lagging);
+    let again: Vec<&String> = decided
+        .iter()
+        .zip(&names)
+        .filter(|(d, _)| decision.reproposed.contains(d))
+        .map(|(_, n)| n)
+        .collect();
+    assert!(
+        !decision.reproposed.contains(&decided[0]) && !decision.reproposed.contains(&decided[1]),
+        "b12 re-proposes x′ or x: {again:?}"
+    );
+    assert!(again.is_empty(), "b12 re-proposes decided {again:?}");
+}
+
+/// Review's machine test (#312, 7383619567). Fails on the carry: node 1
+/// demotes `y3`, which b4 names as the dependency of the `y4` it carries,
+/// and b12 re-proposes it. Node 1 drops `x′`, `x`, `y1` and `y2` at the
+/// install instead, so review's own check on `x′` and `x` passes.
+#[test]
+fn review_507_no_decided_command_is_reproposed() {
+    no_decided_command_is_reproposed(Lagging::Installs);
+}
+
+/// Variant: node 1 never installs b4. Fails on the carry: b12
+/// re-proposes `x′`, `x`, `y1`, `y2` and `y3`.
+#[test]
+fn review_507_no_decided_command_is_reproposed_without_the_install() {
+    no_decided_command_is_reproposed(Lagging::NeverInstalls);
+}
