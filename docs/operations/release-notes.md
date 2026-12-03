@@ -9,9 +9,11 @@ These are the limits alpha ships with. Each has its own entry below.
 
 1. **A decided command whose committed holders are all lost for good.**
    The domain can't elect a leader until a voter holding that command
-   committed or executed comes back. On this path the voters left
-   decide nothing twice. See "a decided command whose executors are
-   all lost".
+   committed or executed comes back. On this path no command is
+   decided twice. Once such a voter is back, restart any voter that
+   gave its campaign up as `Behind`: it doesn't campaign again for the
+   rest of its boot. See "a decided command whose executors are all
+   lost".
 2. **The same command, named only by an acceptance committed nowhere.**
    If every voter that held it committed has executed and forgotten it,
    and only an acceptance at its source ballot still names it, a later
@@ -47,14 +49,25 @@ These are the limits alpha ships with. Each has its own entry below.
    off, and if every selection meets that case, no voter leads until the
    lost storage, or every voter, is restored. See "a command whose
    payload is lost with its holders".
+9. **Durability.** Acknowledged writes survive process crashes and modeled power loss (fsync semantics, tested with a fault-injecting filesystem). Not validated with real power cuts, lying storage devices or on-disk bit rot. Damage found at recovery is refused rather than repaired, and the node recovers from its peers. No background scrubbing.
+   See [Alpha: durability](#alpha-durability).
+10. **No rolling upgrade from a build before #320.** Stop every voter,
+    then start them all on the new build. See "a voter's policy is
+    bounded in staleness".
+
+<!-- The next line is the lead's addition; the owner is to confirm its wording. -->
+Alpha is not at performance parity with etcd. The owner ruled that the
+gap does not block alpha.
 
 Not in alpha: the multi-domain design (#102).
 
 ## Alpha: history grows without bound (#312 finding 7)
 
 Nothing in `coordd` reclaims executed history. Nothing is deleted, so
-nothing is lost, and each limit below is reached as a refusal or a
-restartable crash, not as wrong data.
+nothing is lost, and each limit below is reached as a refusal, a failed
+start or a stop, not as wrong data. A boot that runs out of memory
+fails the same way at each restart, since boot reads the whole history,
+and a full disk stops the voter.
 
 - **Disk.** Each command keeps one `execution_v1`, one `payload_v1` and
   one `decided_v1` row, plus one event row for each key it changes.
@@ -62,11 +75,15 @@ restartable crash, not as wrong data.
   deleted: retiring a prefix drops it from the journal's index only.
   The floor (task-d27) is off by default (`[floor] enabled = false`),
   and with it on, nothing below it is deleted yet.
-- **Memory.** About 27 B in the intake index's executed part and two
-  table entries for each command, plus 17 to 21 B for each key version.
+- **Memory.** For each command, an entry in the intake index's executed
+  part (19 to 39 B, by the map's fill) and its 32-byte identity in the
+  command table's executed history. For each key, about 210 B, and 17 to
+  21 B for each further version.
 - **Boot.** A restart reads the whole history: about 26 µs a command
-  (7.9 s at 297,637 commands), with a peak of about 5 KiB a command
-  (0.87 to 1.09 GiB at about 200,000 versions on the CI runner).
+  (7.9 s at 297,637 commands). Its memory peaks at about 5 KiB a key
+  version (0.87 to 1.09 GiB at about 200,000 key versions on the CI
+  runner); a local run at 132,500 commands peaked at about 4.7 KiB a
+  command.
 - **The floor.** With it on, a voter refuses to start once its common
   state passes 32 MiB, and says to set `[floor] enabled = false`.
 
