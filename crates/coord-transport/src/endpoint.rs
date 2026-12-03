@@ -1390,6 +1390,7 @@ pub struct Transport {
     shared: Arc<Shared>,
     events: [mpsc::Receiver<TransportEvent>; 4],
     lane_transport: [Arc<quinn::TransportConfig>; 4],
+    socket_buffers: crate::udp::SocketBuffers,
 }
 
 /// What opening a connection needs of a [`Transport`], and nothing else:
@@ -1751,6 +1752,10 @@ impl Transport {
             &collector,
         )?;
 
+        // Before quinn takes the socket: what it reads into is this
+        // buffer, sized once.
+        let socket_buffers =
+            crate::udp::size(&socket, limits.udp_receive_buffer, limits.udp_send_buffer);
         let runtime = quinn::default_runtime()
             .ok_or_else(|| TransportError::Tls("no async runtime for the endpoint".into()))?;
         let mut endpoint = quinn::Endpoint::new(
@@ -1808,7 +1813,16 @@ impl Transport {
             shared,
             events: [rx0, rx1, rx2, rx3],
             lane_transport,
+            socket_buffers,
         })
+    }
+
+    /// What the kernel gave this endpoint's UDP socket when it was
+    /// built, against what [`Limits::udp_receive_buffer`] and
+    /// [`Limits::udp_send_buffer`] asked for: for the runtime to log at
+    /// startup.
+    pub fn socket_buffers(&self) -> &crate::udp::SocketBuffers {
+        &self.socket_buffers
     }
 
     /// Present `chain` and `key` from now on, in both directions, without
