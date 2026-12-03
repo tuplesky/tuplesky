@@ -129,10 +129,22 @@ it twice.
   second time. No simulator run has reached this shape. Design 4.9
   states it as a residual.
 - **On the COMMIT link it is a stop, never a second decision.** The
-  voters left execute nothing out of order. The simulator found the shape at protocol_sim
-  row 19, three voters, seeds 507 and 2564, with the executor still up.
+  voters left execute nothing out of order. The simulator found the
+  shape at protocol_sim row 19, three voters, seeds 507 and 2564, with
+  the executor still up.
   `review_507_with_the_executor_gone_every_campaign_is_behind`
   (`coord-consensus`'s activation tests) is the run with it gone.
+- **What an operator sees.** `coordd` logs the refusal on the voter
+  that campaigned, as `this voter's machine refused: Behind { missing:
+  … }`, with a count of how often it has repeated. That is the same
+  line as task-d05's give-up on a dependency no report holds, so the
+  log alone doesn't tell the two apart. The counter that does,
+  `reproposed_commit_dependency_refusals`, is in memory only and not
+  exported. Exporting it is a beta item.
+- **To retry, restart the stalled voter.** A voter that gave its
+  campaign up as `Behind` doesn't campaign again for the rest of its
+  boot. Once a voter holding x committed or executed is back, if the
+  others don't campaign again, restart the voter that gave up.
 
 Design [4.9](../design/tuplesky-design.md#s4-9) states the check.
 
