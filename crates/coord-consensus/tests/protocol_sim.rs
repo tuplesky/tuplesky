@@ -1364,6 +1364,15 @@ struct Stats {
     /// path, and otherwise (task-d123).
     prefix_other_path: u64,
     prefix_same_path: u64,
+    /// Commands a selection re-proposed, or carried under other
+    /// dependencies, that an earlier selection decided, where the oracle
+    /// at selection time did not fail the run: a quorum of the selection's
+    /// configuration already held durable promise rows for a later ballot
+    /// of its epoch, so nothing it proposes can be accepted by a quorum
+    /// (`Sim::superseded`, seeds 20/5/755 and 20/3/704 on #312). A
+    /// command it decided anyway is still caught where it is learned or
+    /// executed.
+    superseded_binds: u64,
     /// `Knobs::holders_gone`: the command its mark is on, the voters it
     /// destroyed (a mask), whether any voter led from the mark on, the
     /// campaigns given up as `Behind` from it and of those the ones on
@@ -1996,6 +2005,18 @@ impl Sim {
 
     /// Change roles as `coordd`'s driver does (`Node::change_role`).
     fn convert(&mut self, i: u8) {
+        // Read before the node is borrowed: whether the selection this
+        // node bound, if it bound one, is superseded already. Every path
+        // that steps a follower ends here (`step_node_input`, `execute`,
+        // `campaign`, `timers`), and a node that won is converted here, so
+        // this is read in the step that bound it. No promise row changes
+        // between the bind and this read: `handle` only submits writes,
+        // and a write completes only in a `complete` step of the node
+        // that wrote it, one journal entry at a time.
+        let superseded = match &self.nodes[usize::from(i)].role {
+            Some(Role::Follower(f)) => f.won().is_some_and(|d| self.superseded(&d.ballot)),
+            _ => false,
+        };
         let node = &mut self.nodes[usize::from(i)];
         let effects = match node.role.take() {
             Some(Role::Leader(l)) if l.deposed() => {
@@ -2122,12 +2143,37 @@ impl Sim {
                 // at COMMIT from its rows, which the execution oracle reads.
                 // Found at selection time, a fast decision dropped by the
                 // path check fails here, before any voter executes it.
+                //
+                // Not a selection already superseded when it binds: one
+                // held past a later ballot that a quorum durably promised
+                // and that decided the command, by its payload wait
+                // (seeds 20/5/755 and 20/3/704, rule on) or by its own
+                // durable write (19/3/2427, traced rule off). It can't
+                // have what it proposes accepted by a quorum, and is
+                // counted instead (`Stats::superseded_binds`).
                 let executed: BTreeSet<CommandId> = node.executed.iter().copied().collect();
                 for (c, (deps, source)) in &self.decided {
                     if executed.contains(c) {
                         continue;
                     }
                     let held: Vec<CommandId> = deps.iter().copied().collect();
+                    let other_deps = decision
+                        .entries
+                        .get(c)
+                        .is_some_and(|e| e.deps.iter().copied().collect::<BTreeSet<_>>() != *deps);
+                    if superseded && (decision.reproposed.contains(c) || other_deps) {
+                        self.stats.superseded_binds += 1;
+                        if let Some(t) = self.trace.as_mut() {
+                            t.push_back(format!(
+                                "{:>5} node {i} bound {} superseded, with {} decided after [{}]",
+                                self.step,
+                                bn(&decision.ballot),
+                                short(c),
+                                shorts(&held)
+                            ));
+                        }
+                        continue;
+                    }
                     if decision.reproposed.contains(c) {
                         self.fail(&format!(
                             "node {i} bound {} re-proposing {}, decided after [{}] ({source})",
@@ -3412,6 +3458,29 @@ impl Sim {
             ));
         }
         self.nodes[usize::from(i)].durable_promise = Some(row.promised);
+    }
+
+    /// Whether a quorum of the configuration at `ballot` holds durable
+    /// promise rows for a later ballot of its epoch, by the protocol's
+    /// own order (`Ballot::compare_same_epoch`). A selection bound at
+    /// `ballot` then can't have what it proposes accepted by a quorum:
+    /// every quorum holds a voter that refuses it. A promise not yet
+    /// durable doesn't count (a crash takes it back), and neither does a
+    /// destroyed voter's.
+    fn superseded(&self, ballot: &Ballot) -> bool {
+        let config = quorum(*ballot, self.n);
+        let promised = (0..self.n)
+            .filter(|v| config.is_voter(&r(*v)))
+            // Destroying a voter (`Knobs::holders_gone`) leaves its storage
+            // in place, so it is left out here.
+            .filter(|v| !self.destroyed.contains(v))
+            .filter(|v| {
+                promise_row(&self.nodes[usize::from(*v)].storage).is_some_and(|row| {
+                    row.promised.compare_same_epoch(ballot) == Some(core::cmp::Ordering::Greater)
+                })
+            })
+            .count();
+        promised >= config.slow_size()
     }
 
     /// Oracle 4, and the rejections drained so they do not pile up.
@@ -7116,6 +7185,150 @@ fn a_marked_commands_release_of_the_marker_answers_only_with_the_refusal() {
     );
     assert!(!sim.refused_as_nothing.contains_key(&other));
     assert!(!sim.answered.contains(&other));
+}
+
+/// Seeds 20/5/755 and 20/3/704 (testing on #312, rule on): a selection
+/// bound from stale reports after a later ballot decided a command it
+/// re-proposes. Its payload wait held the bind past that
+/// decision, and a quorum had durably promised the later ballot by then,
+/// so the oracle at selection time counts it as superseded instead of
+/// failing the run. Both runs pass every other oracle: no command is
+/// learned or executed under a second dependency set. Without the rule
+/// each binds before the later ballot decides, and nothing is skipped.
+#[test]
+fn seeds_755_and_704_bind_a_superseded_selection_under_the_rule() {
+    let runs = [(5, 755, Fence::BySeed, true), (3, 704, Fence::Off, false)];
+    for (n, seed, fence, catch_up) in runs {
+        let knobs = |rule: bool| Knobs {
+            decide_nothing: Some(rule),
+            fence,
+            ..Knobs::row(20)
+        };
+        let ruled = run_knobs(n, knobs(true), seed, Some(catch_up)).unwrap();
+        assert!(ruled.superseded_binds > 0, "seed {seed}: {ruled:?}");
+        let off = run_knobs(n, knobs(false), seed, Some(catch_up)).unwrap();
+        assert_eq!(off.superseded_binds, 0, "seed {seed}: {off:?}");
+    }
+}
+
+/// Seeds 19/5/928 (every acknowledgement to a follower lost) and
+/// 23/5/558, without catch-up and without the rule (testing on #312): the
+/// same superseded bind, under either fence. Each fails the oracle at
+/// selection time on the carry before this check, and passes every other
+/// oracle with it.
+#[test]
+fn seeds_928_and_558_bind_a_superseded_selection_without_the_rule() {
+    let runs = [
+        (19, 928, 1_000_000),
+        (23, 558, Knobs::row(23).peer_ack_loss),
+    ];
+    for (row, seed, peer_ack_loss) in runs {
+        for fence in [Fence::Off, Fence::On] {
+            let knobs = Knobs {
+                decide_nothing: Some(false),
+                peer_ack_loss,
+                fence,
+                ..Knobs::row(row)
+            };
+            let stats = run_knobs(5, knobs, seed, Some(false)).unwrap();
+            assert!(
+                stats.superseded_binds > 0,
+                "seed {seed}, {fence:?}: {stats:?}"
+            );
+        }
+    }
+}
+
+/// Seed 19/3/2427 (half the acknowledgements to a follower lost, catch-up
+/// off, fence off; the 6,000-seed sweep of row 19 on #312): node 0 binds
+/// b14/0 from reports that predate b17/2's decision of a command it
+/// re-proposes. Its payload wait ends at step 1417, and its Sync reaches
+/// node 1 at step 1440, but its own write of the selection is durable only at
+/// step 1599, after b17/2 has decided the command (node 2 executes it at
+/// step 1591): the durable write, not the payload wait, holds the bind
+/// (traced with the rule off). Without this check the oracle fails it at selection time
+/// ("node 0 bound b14/0 re-proposing 8ffb, decided after [34c5,3a38]
+/// (executed by node 2 at 15)"), with the rule off and on. With it, the
+/// bind is counted as superseded and the run passes every other oracle
+/// and heals.
+#[test]
+fn seed_2427_binds_a_superseded_selection_with_the_rule_off_or_on() {
+    for rule in [false, true] {
+        let knobs = Knobs {
+            decide_nothing: Some(rule),
+            peer_ack_loss: 500_000,
+            fence: Fence::Off,
+            ..Knobs::row(19)
+        };
+        let stats = run_knobs(3, knobs, 2427, Some(false)).unwrap();
+        assert!(stats.superseded_binds > 0, "rule {rule}: {stats:?}");
+        assert!(stats.healed, "rule {rule}: {stats:?}");
+    }
+}
+
+/// `Sim::superseded` counts durable promise rows of a later ballot of
+/// the same epoch, and wants a quorum of them.
+#[test]
+fn a_selection_is_superseded_only_by_a_quorum_of_durable_later_promises() {
+    let promise = |sim: &mut Sim, v: u8, promised: Ballot, sequence: u64| {
+        let barrier = BarrierId {
+            node_generation: ReplicaIncarnation::new(9).unwrap(),
+            boot_id: BootId([0xee; 16]),
+            sequence,
+        };
+        let record = coord_consensus::PromiseRecordV1 {
+            promised,
+            synced: ballot(0, 0),
+        };
+        sim.nodes[usize::from(v)]
+            .storage
+            .submit(coord_core::effect::PersistBatch {
+                barrier,
+                base: None,
+                updates: vec![coord_consensus::promise_update(epoch(), &record).unwrap()],
+            });
+        barrier
+    };
+    let bound = ballot(4, 2);
+    let mut sim = Sim::new(3, Knobs::row(1), 1);
+    assert!(!sim.superseded(&bound));
+    let first = promise(&mut sim, 0, ballot(5, 0), 1);
+    sim.nodes[0].storage.complete(first);
+    assert!(!sim.superseded(&bound), "one voter of three");
+    let second = promise(&mut sim, 1, ballot(5, 0), 2);
+    assert!(!sim.superseded(&bound), "the second promise is not durable");
+    sim.nodes[1].storage.complete(second);
+    assert!(sim.superseded(&bound), "two of three, durable");
+    // A destroyed voter's promise row stays in its storage, and isn't
+    // counted.
+    sim.destroyed.insert(1);
+    assert!(!sim.superseded(&bound), "one of them destroyed");
+    let third = promise(&mut sim, 2, ballot(5, 0), 3);
+    sim.nodes[2].storage.complete(third);
+    assert!(sim.superseded(&bound), "two of three live, durable");
+    sim.destroyed.clear();
+    assert!(
+        !sim.superseded(&ballot(5, 0)),
+        "a promise of the bound ballot itself"
+    );
+    assert!(
+        !sim.superseded(&ballot(6, 1)),
+        "promises below the bound ballot"
+    );
+    // A promise of another epoch isn't ordered against the bound ballot.
+    let mut sim = Sim::new(3, Knobs::row(1), 1);
+    let first = promise(&mut sim, 0, ballot(5, 0), 1);
+    sim.nodes[0].storage.complete(first);
+    let later = Ballot {
+        epoch: ConfigurationEpoch::new(2).unwrap(),
+        ..ballot(9, 1)
+    };
+    let second = promise(&mut sim, 1, later, 2);
+    sim.nodes[1].storage.complete(second);
+    assert!(
+        !sim.superseded(&bound),
+        "one later promise of the bound epoch"
+    );
 }
 
 /// Seeds 880 and 9857 (row 10, three voters, task-d119's targeted
