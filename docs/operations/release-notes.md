@@ -99,6 +99,13 @@ limit.
   same activation record from the signed manifest at `init`, and no
   activation round runs. A domain whose genesis doesn't name the
   feature activates it live, as above.
+- **A campaign waiting for a payload doesn't stop for a later
+  ballot.** With the rule, a campaign that waits for a command's
+  payload before it binds keeps waiting after it has seen a later
+  ballot's leader, or its commits. It can then bind a ballot that can't
+  win, and ask voters for payloads it no longer needs. That is wasted
+  work and traffic, not a safety issue: the later leader goes on
+  serving. Ending the wait on a later ballot is planned for beta.
 
 ## Alpha: clients are trusted (#312 finding 2)
 
