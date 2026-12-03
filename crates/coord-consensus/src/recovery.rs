@@ -1112,9 +1112,19 @@ fn decide_nothing(
         .values()
         .flat_map(|e| e.deps.iter().copied())
         .collect();
+    // A dependency of an entry at COMMIT was decided with it: it is never
+    // decided as nothing, and a selection that can't carry it is refused
+    // as `Behind` (`Follower::selection_gap`, task-d125).
+    let committed_deps: BTreeSet<CommandId> = entries
+        .values()
+        .filter(|e| e.phase >= Phase::Commit)
+        .flat_map(|e| e.deps.iter().copied())
+        .collect();
     let as_reproposals: Vec<CommandId> = reproposed
         .iter()
-        .filter(|c| waited_on.contains(c) && !held_anywhere.contains(c))
+        .filter(|c| {
+            waited_on.contains(c) && !held_anywhere.contains(c) && !committed_deps.contains(c)
+        })
         .copied()
         .collect::<Vec<_>>()
         .into_iter()
@@ -1122,7 +1132,9 @@ fn decide_nothing(
         .collect();
     let gaps: Vec<CommandId> = waited_on
         .iter()
-        .filter(|d| !entries.contains_key(d) && !reproposed.contains(d))
+        .filter(|d| {
+            !entries.contains_key(d) && !reproposed.contains(d) && !committed_deps.contains(d)
+        })
         .copied()
         .collect::<Vec<_>>()
         .into_iter()
@@ -3264,6 +3276,69 @@ mod tests {
                 "{phase:?}"
             );
             assert_eq!(counts.decided_nothing.get(), u64::from(nothing));
+        }
+    }
+
+    /// task-d125: the rule never decides a COMMIT entry's dependency as
+    /// nothing, re-proposed (seed 19/3/507's shape) or a gap no report
+    /// holds. It was decided with the entry, so deciding it as nothing
+    /// would decide it twice; the selection is left as it is, and the
+    /// candidate refuses it as `Behind` (`Follower::selection_gap`). The
+    /// same dependency of an ACCEPT entry is decided as nothing: the
+    /// control.
+    #[test]
+    fn a_dependency_of_a_commit_entry_is_never_decided_as_nothing() {
+        let (x, y) = (id(5), id(9));
+        for (phase, nothing) in [
+            (Phase::Accept, true),
+            (Phase::Commit, false),
+            (Phase::Executed, false),
+        ] {
+            for reproposal in [true, false] {
+                let mut entries: BTreeMap<CommandId, SyncEntry> = [(
+                    y,
+                    SyncEntry {
+                        command: y,
+                        phase,
+                        deps: alloc::vec![x],
+                        path: Digest32([3; 32]),
+                        paths: alloc::vec![(alloc::vec![2], Digest32([3; 32]))],
+                        seqnum: 2,
+                        admission: None,
+                    },
+                )]
+                .into();
+                let before = entries.clone();
+                let mut reproposed: BTreeSet<CommandId> = BTreeSet::new();
+                if reproposal {
+                    reproposed.insert(x);
+                }
+                let mut decided = BTreeSet::new();
+                let counts = SelectionCounts::default();
+                // A report holds the entry's own payload: only `x` is in
+                // question.
+                decide_nothing(
+                    &mut entries,
+                    &mut reproposed,
+                    &mut decided,
+                    &[],
+                    &BTreeSet::from([y]),
+                    &|_: &CommandId, _| false,
+                    &|_: &CommandId| false,
+                    false,
+                    &counts,
+                )
+                .unwrap();
+                let shape = if reproposal { "re-proposal" } else { "gap" };
+                assert_eq!(decided.contains(&x), nothing, "{phase:?}, {shape}");
+                assert_eq!(
+                    reproposed.contains(&x),
+                    nothing || reproposal,
+                    "{phase:?}, {shape}"
+                );
+                assert_eq!(counts.decided_nothing.get(), u64::from(nothing));
+                assert_eq!(entries, before, "{phase:?}, {shape}");
+            }
         }
     }
 
