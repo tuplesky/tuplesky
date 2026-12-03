@@ -1346,6 +1346,12 @@ struct Stats {
     /// the run fails.
     bound_unreported: u64,
     bound_unreported_undecided: u64,
+    /// Possible-fast candidates selections dropped on the path check
+    /// alone, every selection made counted, summed over every follower
+    /// machine: through a member's record of an acceptance under another
+    /// path, and otherwise (task-d123).
+    prefix_other_path: u64,
+    prefix_same_path: u64,
     /// `Knobs::holders_gone`: the command its mark is on, the voters it
     /// destroyed (a mask), whether any voter led from the mark on, the
     /// campaigns given up as `Behind` from it and of those the ones on
@@ -2060,6 +2066,9 @@ impl Sim {
                 self.stats.unreported_drops += drops.undecided;
                 self.stats.bound_unreported += drops.bound_decided;
                 self.stats.bound_unreported_undecided += drops.bound_undecided;
+                let prefix = f.prefix_drops();
+                self.stats.prefix_other_path += prefix.other_path;
+                self.stats.prefix_same_path += prefix.same_path;
                 // What this selection decided as nothing, both kinds: a
                 // re-proposal proposed as nothing, and an adopted entry
                 // marked (Astra on #337). The campaign counts only its
@@ -2091,6 +2100,40 @@ impl Sim {
                     self.fail(&format!(
                         "node {i} won a selection that counted {fresh} nothings and names {named}"
                     ));
+                }
+                // Every command decided so far is carried under its one
+                // dependency set by each selection bound after it, and never
+                // re-proposed (task-d123's oracle at selection time). A
+                // selection can leave a command out: its reporters executed
+                // and forgot it. The candidate's own executions are carried
+                // at COMMIT from its rows, which the execution oracle reads.
+                // Found at selection time, a fast decision dropped by the
+                // path check fails here, before any voter executes it.
+                let executed: BTreeSet<CommandId> = node.executed.iter().copied().collect();
+                for (c, (deps, source)) in &self.decided {
+                    if executed.contains(c) {
+                        continue;
+                    }
+                    let held: Vec<CommandId> = deps.iter().copied().collect();
+                    if decision.reproposed.contains(c) {
+                        self.fail(&format!(
+                            "node {i} bound {} re-proposing {}, decided after [{}] ({source})",
+                            bn(&decision.ballot),
+                            short(c),
+                            shorts(&held)
+                        ));
+                    }
+                    if let Some(e) = decision.entries.get(c)
+                        && e.deps.iter().copied().collect::<BTreeSet<_>>() != *deps
+                    {
+                        self.fail(&format!(
+                            "node {i} bound {} carrying {} after [{}], decided after [{}] ({source})",
+                            bn(&decision.ballot),
+                            short(c),
+                            shorts(&e.deps),
+                            shorts(&held)
+                        ));
+                    }
                 }
                 self.stats.nothing_selected += u32::try_from(fresh).unwrap_or(u32::MAX);
                 self.stats.nothing_carried +=
@@ -3811,6 +3854,9 @@ impl Sim {
             self.stats.unreported_drops += drops.undecided;
             self.stats.bound_unreported += drops.bound_decided;
             self.stats.bound_unreported_undecided += drops.bound_undecided;
+            let prefix = f.prefix_drops();
+            self.stats.prefix_other_path += prefix.other_path;
+            self.stats.prefix_same_path += prefix.same_path;
         }
     }
 
@@ -5479,6 +5525,8 @@ fn run_row(row: u8) {
                         totals.unreported_drops += s.unreported_drops;
                         totals.unreported_drop_runs += s.unreported_drop_runs;
                         totals.bound_unreported += s.bound_unreported;
+                        totals.prefix_other_path += s.prefix_other_path;
+                        totals.prefix_same_path += s.prefix_same_path;
                     }
                     Err(e) => failures.push(e),
                 }

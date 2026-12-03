@@ -2337,6 +2337,261 @@ fn a_fast_decision_after_a_command_accepted_past_its_members_record_is_kept() {
     );
 }
 
+/// task-d123, the relayed-latest shape (#312 verdict, test 1): r1's
+/// record of f carries the path the leader accepted f under, with its
+/// own dependency z, a record a Sync demoted, which names u, a
+/// pre-acceptance no ballot decided. The order check drops u, which f,
+/// adopted and conflicting, is not before. Walked through r1's record
+/// of f, x's path check reached u through z and dropped x, which the
+/// leader decided fast after f. Through the acceptance, it reaches b.
+#[test]
+fn a_fast_decision_after_an_acceptance_whose_record_names_a_demoted_command_is_kept() {
+    let cfg = config(3, 2, &[2, 0], 1);
+    let (b, u, z, f, x) = (cmd(1), cmd(2), cmd(3), cmd(4), cmd(5));
+    let reports = vec![
+        report_for(
+            1,
+            ballot(1, 2),
+            0,
+            vec![
+                entry(b, Phase::Commit, &[]),
+                pre_accept_with(u, &[b], 4),
+                ReportEntry {
+                    path: coord_consensus::demoted_path(),
+                    paths: vec![(b"*".to_vec(), coord_consensus::demoted_path())],
+                    ..entry(z, Phase::PreAccept, &[u])
+                },
+                pre_accept_with(f, &[z], 6),
+                pre_accept_with(x, &[f], 7),
+            ],
+        ),
+        report_for(
+            2,
+            ballot(1, 2),
+            0,
+            vec![
+                entry(b, Phase::Commit, &[]),
+                ReportEntry {
+                    path: Digest32([6; 32]),
+                    paths: vec![(b"*".to_vec(), Digest32([6; 32]))],
+                    ..entry(f, Phase::Accept, &[b])
+                },
+            ],
+        ),
+    ];
+    let decision = select(&cfg, &reports).unwrap();
+    assert_eq!(
+        decision.entries.get(&x).map(|e| (e.phase, e.deps.clone())),
+        Some((Phase::Accept, vec![f])),
+        "reproposed {:?}",
+        decision.reproposed
+    );
+    assert!(decision.reproposed.contains(&u));
+}
+
+/// task-d123's still-drops control (#312 verdict, test 2): the seed 771
+/// shape, with g, a conflicting command the source leader accepted,
+/// that r1 never held and x's dependencies don't reach. The leader
+/// would have ordered g before x had g come first, and g names nothing
+/// of x, so no fast quorum decided x with these dependencies: the order
+/// check drops it, whatever the path check reads through f.
+#[test]
+fn a_candidate_behind_an_adopted_command_it_does_not_follow_is_still_reproposed() {
+    let cfg = config(3, 2, &[2, 0], 1);
+    let (b, e, f, x, g) = (cmd(1), cmd(2), cmd(3), cmd(4), cmd(5));
+    let accepted = |c: CommandId, path: u8| ReportEntry {
+        path: Digest32([path; 32]),
+        paths: vec![(b"*".to_vec(), Digest32([path; 32]))],
+        ..entry(c, Phase::Accept, &[b])
+    };
+    let reports = vec![
+        report_for(
+            1,
+            ballot(1, 2),
+            0,
+            vec![
+                entry(b, Phase::Commit, &[]),
+                pre_accept_with(e, &[b], 5),
+                pre_accept_with(f, &[e], 6),
+                pre_accept_with(x, &[f], 7),
+            ],
+        ),
+        report_for(
+            2,
+            ballot(1, 2),
+            0,
+            vec![entry(b, Phase::Commit, &[]), accepted(f, 6), accepted(g, 9)],
+        ),
+    ];
+    let decision = select(&cfg, &reports).unwrap();
+    assert_eq!(
+        decision.entries.get(&f).map(|e| (e.phase, e.deps.clone())),
+        Some((Phase::Accept, vec![b]))
+    );
+    assert!(
+        decision.reproposed.contains(&x),
+        "kept {:?}",
+        decision.entries.get(&x)
+    );
+}
+
+/// task-d123, the question-1 shape (#312 verdict, test 3): r1's record of
+/// f, under the path the leader accepted f with, names e, its own
+/// dependency, and the leader ordered e between f and x: x was decided
+/// fast after e. Following the acceptance, x's path check no longer
+/// reads e through f, and reaches it through x's own dependencies, as an
+/// entry the selection holds, a candidate it keeps, or a re-proposal x
+/// waits on. x is kept after e in each.
+#[test]
+fn a_fast_decision_after_a_command_the_member_named_before_the_acceptance_is_kept() {
+    let cfg = config(3, 2, &[2, 0], 1);
+    let (b, e, f, x) = (cmd(1), cmd(2), cmd(3), cmd(4));
+    let f_accepted = ReportEntry {
+        path: Digest32([6; 32]),
+        paths: vec![(b"*".to_vec(), Digest32([6; 32]))],
+        ..entry(f, Phase::Accept, &[b])
+    };
+    let member = |e_record: ReportEntry| {
+        report_for(
+            1,
+            ballot(1, 2),
+            0,
+            vec![
+                entry(b, Phase::Commit, &[]),
+                e_record,
+                pre_accept_with(f, &[e], 6),
+                pre_accept_with(x, &[e], 7),
+            ],
+        )
+    };
+    let kept_after_e = |reports: &[RecoveryReport], how: &str| {
+        let decision = select(&cfg, reports).unwrap();
+        assert_eq!(
+            decision.entries.get(&x).map(|e| (e.phase, e.deps.clone())),
+            Some((Phase::Accept, vec![e])),
+            "{how}: reproposed {:?}",
+            decision.reproposed
+        );
+        decision
+    };
+
+    // e an entry: the leader accepted it after f; r1 still holds its own
+    // pre-acceptance of e, from before f.
+    let as_entry = vec![
+        member(pre_accept_with(e, &[b], 4)),
+        report_for(
+            2,
+            ballot(1, 2),
+            0,
+            vec![
+                entry(b, Phase::Commit, &[]),
+                f_accepted.clone(),
+                ReportEntry {
+                    path: Digest32([5; 32]),
+                    paths: vec![(b"*".to_vec(), Digest32([5; 32]))],
+                    ..entry(e, Phase::Accept, &[f])
+                },
+            ],
+        ),
+    ];
+    let decision = kept_after_e(&as_entry, "entry");
+    assert_eq!(
+        decision.entries.get(&e).map(|e| (e.phase, e.deps.clone())),
+        Some((Phase::Accept, vec![f]))
+    );
+
+    // e a candidate: r1 took the leader's proposal of e after f.
+    let r2 = report_for(
+        2,
+        ballot(1, 2),
+        0,
+        vec![entry(b, Phase::Commit, &[]), f_accepted],
+    );
+    let as_candidate = vec![member(pre_accept_with(e, &[f], 5)), r2.clone()];
+    let decision = kept_after_e(&as_candidate, "candidate");
+    assert_eq!(
+        decision.entries.get(&e).map(|e| (e.phase, e.deps.clone())),
+        Some((Phase::Accept, vec![f]))
+    );
+
+    // e a re-proposal: r1 holds the leader's proposal of e after f without
+    // its payload, so it is no candidate; x waits on it.
+    let as_reproposal = vec![
+        member(ReportEntry {
+            payload_present: false,
+            ..pre_accept_with(e, &[f], 5)
+        }),
+        r2,
+    ];
+    let decision = kept_after_e(&as_reproposal, "re-proposal");
+    assert!(decision.reproposed.contains(&e));
+}
+
+/// task-d123's premise, one conflict key per domain (#312 verdict, test
+/// 7): a known gap, kept as it stands. Under a finer conflict predicate,
+/// x writes key a alone, and f both a and k. r1 pre-accepted o, on k
+/// alone, before f, so its record of f names o and carries a path that
+/// differs from the acceptance's on k, while its chain on a, the only
+/// key x's path digests, is the leader's: the leader decided x fast
+/// after f. The path check walks r1's record of f, under another path,
+/// to o, which the order check drops, and drops x after it. Every
+/// machine today runs one key (`CONSERVATIVE_KEY`), where a record under
+/// another path is the member's own order; with more keys the check
+/// must be re-derived per key. When it is, x is kept and this test
+/// changes with it.
+#[test]
+fn known_gap_a_fast_decision_after_an_acceptance_another_key_re_based_is_reproposed() {
+    let cfg = config(3, 2, &[2, 0], 1);
+    let (b, o, f, x) = (cmd(1), cmd(2), cmd(3), cmd(4));
+    let keyed =
+        |c: CommandId, phase: Phase, deps: &[CommandId], paths: &[(&[u8], u8)], path: u8| {
+            ReportEntry {
+                path: Digest32([path; 32]),
+                paths: paths
+                    .iter()
+                    .map(|(k, p)| (k.to_vec(), Digest32([*p; 32])))
+                    .collect(),
+                keys: paths.iter().map(|(k, _)| k.to_vec()).collect(),
+                ..entry(c, phase, deps)
+            }
+        };
+    let b_committed = keyed(b, Phase::Commit, &[], &[(b"a", 1), (b"k", 1)], 1);
+    let reports = vec![
+        report_for(
+            1,
+            ballot(1, 2),
+            0,
+            vec![
+                b_committed.clone(),
+                keyed(o, Phase::PreAccept, &[b], &[(b"k", 4)], 4),
+                keyed(f, Phase::PreAccept, &[o], &[(b"a", 6), (b"k", 8)], 8),
+                keyed(x, Phase::PreAccept, &[f], &[(b"a", 7)], 7),
+            ],
+        ),
+        report_for(
+            2,
+            ballot(1, 2),
+            0,
+            vec![
+                b_committed,
+                keyed(f, Phase::Accept, &[b], &[(b"a", 6), (b"k", 6)], 6),
+            ],
+        ),
+    ];
+    let decision = select(&cfg, &reports).unwrap();
+    assert_eq!(
+        decision.entries.get(&f).map(|e| (e.phase, e.deps.clone())),
+        Some((Phase::Accept, vec![b]))
+    );
+    assert!(decision.reproposed.contains(&o));
+    // The gap: x, decided fast, is re-proposed.
+    assert!(
+        decision.reproposed.contains(&x),
+        "kept {:?}",
+        decision.entries.get(&x)
+    );
+}
+
 /// task-d71 (protocol_sim row 14, three voters, seed 11, on task-d67's
 /// branch): c was decided fast after x, which follows d, and the member
 /// executed and retired d while it still holds a, which it executed
