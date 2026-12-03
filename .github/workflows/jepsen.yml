@@ -496,13 +496,12 @@ jobs:
         # again after the runs, below.
         run: tuplesky/scripts/ci/jepsen_cpu_quota.sh "$RUNNER_TEMP/cluster/nodes" start
       - name: Raise the UDP buffer limits
-        # coordd asks for 4 MiB socket buffers each way
-        # (coord_transport::SOCKET_BUFFER_BYTES), and the kernel grants
-        # at most net.core.rmem_max and wmem_max, which the node
-        # containers share with this runner. A runner below that (some
-        # have rmem_max at the 208 KiB default) gets it raised, as
-        # docs/operations/udp-buffers.md tells an operator to; one above
-        # it is left as it is. Read back in the step below.
+        # The kernel grants a UDP socket at most net.core.rmem_max and
+        # wmem_max, which the node containers share with this runner;
+        # coordd with #347 asks for 4 MiB each way, clamped to them. A
+        # runner below that (some have rmem_max at the 208 KiB default)
+        # gets them raised to 4 MiB; one above is left as it is. Read
+        # back in the step below.
         run: |
           for limit in rmem_max wmem_max; do
             if [ "$(cat /proc/sys/net/core/$limit)" -lt 4194304 ]; then

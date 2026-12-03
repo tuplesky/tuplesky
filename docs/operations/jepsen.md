@@ -836,12 +836,12 @@ It reads each node container's UDP the same way
 (`scripts/ci/jepsen_udp.sh`), since TupleSky's QUIC is UDP. After the
 cluster is up, the summary records each container's `net.core`
 `rmem_default`, `rmem_max`, `wmem_default` and `wmem_max`, with the
-runner's own. `coordd` asks for 4 MiB buffers each way, up to these
-limits, and a step before it raises the runner's `rmem_max` and
-`wmem_max` to 4 MiB where they are lower ([UDP socket
-buffers](udp-buffers.md)); each voter's log says what it was granted
-(`udp buffers`). A pair's base built before then asks for nothing and
-gets the defaults. After the runs, it records each container's UDP counters from its
+runner's own. A step before it raises the runner's `rmem_max` and
+`wmem_max` to 4 MiB where they are lower, since the kernel grants a
+socket no more than these. A `coordd` without #347's buffer sizing
+asks for nothing and gets the defaults; with it, each endpoint asks
+for 4 MiB each way, clamped to these limits, and its log says what it
+was granted. After the runs, it records each container's UDP counters from its
 own `/proc/net/snmp` and `snmp6` (IPv4 and IPv6 summed) less the start
 reading, so they cover every run in the job:
 

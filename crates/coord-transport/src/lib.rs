@@ -45,7 +45,6 @@ pub mod gate;
 pub mod identity;
 pub mod lane;
 pub mod sched;
-pub mod socket;
 
 pub use budget::{Budget, BudgetError, BudgetLimits};
 pub use config::{
@@ -64,7 +63,6 @@ pub use gate::{BIND_REFUSED, BIND_UNAVAILABLE, BindCheck, BindGate};
 pub use identity::{BindError, BoundIdentity, IdentityBinder, role_class};
 pub use lane::{Lane, LaneError, LaneLimits, lane_of_hello, role_lanes};
 pub use sched::{Datagrams, FairQueue, LaneStats, PeerTraffic, QueueError, Queued, WaitStats};
-pub use socket::{SOCKET_BUFFER_BYTES, SocketBuffers, size_buffers};
 
 /// Crate role marker used by the dependency-policy check.
 pub const CRATE_ROLE: &str = "production";

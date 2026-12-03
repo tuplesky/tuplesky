@@ -1353,33 +1353,6 @@ fn main() -> ExitCode {
     for (name, address) in listeners.addresses() {
         println!("listening {name}={address}");
     }
-    // The QUIC sockets ask for buffers a lane's burst fits in, before QUIC
-    // takes them, and say what the kernel granted: a host whose limit is
-    // below the ask drops datagrams under load that a bigger buffer would
-    // have held (coord_transport::socket).
-    for (name, socket) in [
-        ("api_quic", &listeners.api_quic),
-        ("peer_quic", &listeners.peer_quic),
-    ] {
-        let Some(socket) = socket else { continue };
-        match coord_transport::size_buffers(socket, coord_transport::SOCKET_BUFFER_BYTES) {
-            Ok(b) => {
-                println!(
-                    "udp buffers {name} asked={} recv={} send={}",
-                    b.asked, b.recv, b.send
-                );
-                if b.short() {
-                    eprintln!(
-                        "udp buffers {name}: the kernel granted less than asked; raise \
-                         net.core.rmem_max and net.core.wmem_max to at least {} \
-                         (docs/operations/udp-buffers.md)",
-                        b.asked
-                    );
-                }
-            }
-            Err(e) => eprintln!("udp buffers {name}: cannot size: {e}"),
-        }
-    }
 
     // Readiness is not liveness. The listeners are up and the frontend
     // can decide, but a voter is ready only on fresh quorum evidence,
