@@ -3,6 +3,95 @@
 What an operator should know about a build before running it. The
 newest entry comes first.
 
+## Alpha: known limits, in brief
+
+These are the limits alpha ships with. Each has its own entry below.
+
+1. **A decided command whose committed holders are all lost for good.**
+   The domain can't elect a leader until a voter holding that command
+   committed or executed comes back. On this path the voters left
+   decide nothing twice. See "a
+   decided command whose executors are all lost".
+2. **The same command, named only by an acceptance committed nowhere.**
+   If every voter that held it committed has executed and forgotten it,
+   and only an acceptance at its source ballot still names it, a later
+   leader can decide it a second time, in another order. No simulator
+   run has reached this shape. It is stated in the same entry.
+3. **A campaign doesn't stop for a later ballot before it binds.** It
+   waits for missing payloads and for its own durable write, with the
+   payload rule on or off, and can bind a ballot that can't win. That is
+   wasted work and traffic; the later leader goes on serving. See "a
+   command whose payload is lost with its holders".
+4. **A voter's frontend can answer from a policy up to about 5 s
+   stale.** A frontend cut off from the leader goes on answering from its
+   own policy until the allowance (`max_policy_staleness_millis`, 5 s by
+   default, the same for every voter) has passed since it last confirmed
+   it, so a revocation it hasn't seen can take that long to reach it. A
+   host resumed from suspend answers for what was left of one allowance.
+   Past it the frontend refuses binds and holds output. See "a voter's
+   policy is bounded in staleness".
+5. **Clients are trusted.** An authenticated client that stops reading
+   can stall the domain loop for about 10 s for each frame it blocks. An
+   abusive authenticated client is out of alpha's scope. Connections
+   without a client certificate are bounded before they bind. See
+   "clients are trusted".
+6. **History grows without bound.** Nothing reclaims executed history,
+   on disk, in memory or at boot. See "history grows without bound".
+7. **Restore every voter from the same backup.** A voter restored alone,
+   or from an older copy, or `init`ed beside restored voters, isn't
+   supported, and no check catches every such case. See "restore every
+   voter".
+8. **After a payload is lost with every voter that held it, the domain
+   can stay without a leader.** Where a selection's order check couldn't
+   read the order, the rule that decides such a command as nothing stays
+   off, and if every selection meets that case, no voter leads until the
+   lost storage, or every voter, is restored. See "a command whose
+   payload is lost with its holders".
+
+Not in alpha: the multi-domain design (#102).
+
+## Alpha: history grows without bound (#312 finding 7)
+
+Nothing in `coordd` reclaims executed history. Nothing is deleted, so
+nothing is lost, and each limit below is reached as a refusal or a
+restartable crash, not as wrong data.
+
+- **Disk.** Each command keeps one `execution_v1`, one `payload_v1` and
+  one `decided_v1` row, plus one event row for each key it changes.
+  Nothing compacts event rows, and the journal's files are never
+  deleted: retiring a prefix drops it from the journal's index only.
+  The floor (task-d27) is off by default (`[floor] enabled = false`),
+  and with it on, nothing below it is deleted yet.
+- **Memory.** About 27 B in the intake index's executed part and two
+  table entries for each command, plus 17 to 21 B for each key version.
+- **Boot.** A restart reads the whole history: about 26 µs a command
+  (7.9 s at 297,637 commands), with a peak of about 5 KiB a command
+  (0.87 to 1.09 GiB at about 200,000 versions on the CI runner).
+- **The floor.** With it on, a voter refuses to start once its common
+  state passes 32 MiB, and says to set `[floor] enabled = false`.
+
+Watch each voter's disk, and its memory at boot. Alpha has no way to
+reclaim history; task-d114, task-d116 and task-d27 are the plan's
+entries that close it.
+
+## Alpha: restore every voter from the same backup
+
+A domain is restored as a new cluster, every voter from the same backup,
+with the same fencing attestation, as the disaster-recovery runbook
+says. Alpha doesn't support any other way back:
+
+- **A voter `init`ed beside restored voters** starts below the backup's
+  boundary, and no peer can bring it past. It doesn't show from outside
+  the cluster; the runbook's step 5 says what shows on that voter.
+- **A voter restored alone from an older copy of its own store** carries
+  that store's identity, and no check finds it.
+- **A wiped voter** is caught only by a voter that recorded its store
+  identity before the wipe (see "a command whose payload is lost with
+  its holders").
+
+If one voter's storage is lost, replace the voter. Bringing it back as a
+learner under a new generation isn't built.
+
 ## Alpha: durability
 
 Acknowledged writes survive process crashes and modeled power loss (fsync semantics, tested with a fault-injecting filesystem). Not validated with real power cuts, lying storage devices or on-disk bit rot. Damage found at recovery is refused rather than repaired, and the node recovers from its peers. No background scrubbing.
