@@ -1653,7 +1653,22 @@ fn possible_fast_decisions(
     //
     // A record a Sync demoted is walked like any other: the prefix check
     // below passes the demoted command itself, and reads what its record
-    // names behind it.
+    // names behind it. The selection can also hold that command at ACCEPT
+    // under the demoted path, where a plain acceptance kept the path of
+    // the demoted record it was taken over. The arm above then follows the
+    // acceptance's dependencies, not the record's, and that is the
+    // intended reading:
+    // - A demoted record is "a pre-acceptance of an earlier ballot, and no
+    //   order the source ballot's leader gave" (the prefix check's
+    //   comment below), which is why that check does not walk through it.
+    // - An acceptance's dependencies are an order a ballot's leader gave,
+    //   whatever path it kept, since a ballot proposes a command once
+    //   (Section 4.8, condition 3).
+    // - Read through the acceptance, the walk can only keep more. A wrong
+    //   keep is caught by the order and cycle checks the candidate still
+    //   passes; a wrong drop is not.
+    // Pinned by
+    // `an_acceptance_and_a_record_both_demoted_are_read_through_the_acceptance`.
     let closure = |m: usize, c: &CommandId| -> BTreeSet<CommandId> {
         let mut seen = BTreeSet::new();
         let mut stack: Vec<CommandId> = record(m, c).map(|e| e.deps.clone()).unwrap_or_default();
