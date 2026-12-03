@@ -3571,6 +3571,12 @@ impl Leader {
                     self.ledger.durable(barrier, *journal_seq);
                 }
                 StorageEvent::Failed { .. } => {
+                    // A known blind spot of task-d124's check: a leader's
+                    // failed batch does not note an execution over its rows
+                    // (`CommandTable::row_failed`), and a leader's durable
+                    // batch does not clear a note made as a follower
+                    // (`CommandTable::row_written`). Only the follower's
+                    // arms feed the table's check.
                     rejected_rows = self.ledger.failed_rows(barrier);
                     // An adoption that waited on the failed batch as an
                     // earlier one was dropped with it; its own batch may

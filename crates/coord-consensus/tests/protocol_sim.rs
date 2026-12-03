@@ -404,10 +404,13 @@ struct Knobs {
     /// role, so a deposed leader hears its refused batches; here
     /// [`Sim::fence`] runs after the conversion, and the follower the
     /// leader became hears them (#314 review). An execution group
-    /// queued behind a refused batch is lost with it, as `coordd`'s
-    /// runtime loses a group whose batch was definitely not journaled
-    /// and restarts from its journal (`GroupLost`): the node is
-    /// restarted at the next step ([`Sim::fence`], task-d124). Kept, as
+    /// queued behind a refused batch is lost with it, as `coordd` loses a
+    /// group whose batch was definitely not journaled, met where it lowers
+    /// (`Node::lower_once`) or by its applier (`GroupLost`), and restarts
+    /// from its journal: the node is restarted at the next step
+    /// ([`Sim::fence`], task-d124). `coordd`'s own fence path loses no
+    /// group, since it journals what it queued; the loss is here because
+    /// this fence is where the simulator refuses batches. Kept, as
     /// it was, the group went durable over rows the journal never held,
     /// which no `coordd` path does.
     ///
@@ -2376,10 +2379,12 @@ impl Sim {
         }
         node.fenced = Some(promised);
         // An execution group queued behind a batch the fence refuses is
-        // lost with it, as `coordd`'s journal drops its queue behind a
-        // definite failure: the node's runtime stops on an execution
-        // group definitely not journaled (`GroupLost`) and the replica
-        // restarts from its journal. Kept, the group went durable over
+        // lost with it, as `coordd` loses a group whose batch is
+        // definitely not journaled: met where the node lowers
+        // (`Node::lower_once`) or by the applier (`GroupLost`), the node
+        // stops and the replica restarts from its journal. `coordd`'s
+        // fence path itself loses none, since it journals what it queued
+        // (`Voter::fence`). Kept, the group went durable over
         // the refused row, and a restart reported the execution beside
         // the older row it had replaced (task-d124: protocol_sim rows 19,
         // 22 and 23, stopped as `IncompatibleAccepted`).

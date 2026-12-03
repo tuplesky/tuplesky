@@ -8260,24 +8260,32 @@ impl Follower {
                     // not hold: noted for the table's check that it never
                     // goes durable (task-d124). The record need not be in
                     // the table any more, once executed (protocol_sim row
-                    // 22, five voters, seed 391).
+                    // 22, five voters, seed 391). The rows are read only
+                    // with debug assertions, where the check is kept.
                     let staged = self.ledger.staged_commands(&barrier);
-                    let newest: Vec<_> = staged
-                        .iter()
-                        .map(|c| self.ledger.newest(c).cloned())
-                        .collect();
+                    let newest: Vec<_> = if cfg!(debug_assertions) {
+                        staged
+                            .iter()
+                            .map(|c| self.ledger.newest(c).cloned())
+                            .collect()
+                    } else {
+                        Vec::new()
+                    };
                     self.ledger.failed(barrier);
-                    for (c, was) in staged.into_iter().zip(newest) {
-                        let now = self.ledger.newest(&c);
-                        let same = match (&was, now) {
-                            (Some(a), Some(b)) => {
-                                a.payload == b.payload && crate::vote::same_set(&a.deps, &b.deps)
+                    for (k, c) in staged.into_iter().enumerate() {
+                        if let Some(was) = newest.get(k) {
+                            let now = self.ledger.newest(&c);
+                            let same = match (was, now) {
+                                (Some(a), Some(b)) => {
+                                    a.payload == b.payload
+                                        && crate::vote::same_set(&a.deps, &b.deps)
+                                }
+                                (None, None) => true,
+                                _ => false,
+                            };
+                            if !same {
+                                self.table.row_failed(c);
                             }
-                            (None, None) => true,
-                            _ => false,
-                        };
-                        if !same {
-                            self.table.row_failed(c);
                         }
                         if !self.row_current(&c) {
                             self.unwritten.insert(c);
