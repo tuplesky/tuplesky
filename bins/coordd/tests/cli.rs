@@ -2215,6 +2215,16 @@ async fn a_request_is_served_end_to_end_by_the_voter_in_this_process() {
         revision.is_some(),
         "a mutation that executed produced no revision: {response:?}"
     );
+
+    // At startup the api endpoint said what the kernel gave its UDP
+    // socket, against what it asked for.
+    let said = daemon.said();
+    assert!(
+        said.lines()
+            .any(|line| line.starts_with("api endpoint: udp receive buffer ")
+                && line.contains("; send buffer ")),
+        "no startup line for the api endpoint's UDP buffers:\n{said}"
+    );
 }
 
 /// The cost a daemon reports outlives the daemon (task-d45).
