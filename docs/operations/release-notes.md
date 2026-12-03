@@ -55,7 +55,6 @@ These are the limits alpha ships with. Each has its own entry below.
     then start them all on the new build. See "a voter's policy is
     bounded in staleness".
 
-<!-- The next line is the lead's addition; the owner is to confirm its wording. -->
 Alpha is not at performance parity with etcd. The owner ruled that the
 gap does not block alpha.
 
