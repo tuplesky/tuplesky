@@ -7201,6 +7201,34 @@ fn seeds_755_and_704_bind_a_superseded_selection_under_the_rule() {
     }
 }
 
+/// Seeds 19/5/928 (every acknowledgement to a follower lost) and
+/// 23/5/558, without catch-up and without the rule (testing on #312): the
+/// same superseded bind, under either fence. Each fails the oracle at
+/// selection time on the carry before this check, and passes every other
+/// oracle with it.
+#[test]
+fn seeds_928_and_558_bind_a_superseded_selection_without_the_rule() {
+    let runs = [
+        (19, 928, 1_000_000),
+        (23, 558, Knobs::row(23).peer_ack_loss),
+    ];
+    for (row, seed, peer_ack_loss) in runs {
+        for fence in [Fence::Off, Fence::On] {
+            let knobs = Knobs {
+                decide_nothing: Some(false),
+                peer_ack_loss,
+                fence,
+                ..Knobs::row(row)
+            };
+            let stats = run_knobs(5, knobs, seed, Some(false)).unwrap();
+            assert!(
+                stats.superseded_binds > 0,
+                "seed {seed}, {fence:?}: {stats:?}"
+            );
+        }
+    }
+}
+
 /// `Sim::superseded` counts durable promise rows of a later ballot of
 /// the same epoch, and wants a quorum of them.
 #[test]
