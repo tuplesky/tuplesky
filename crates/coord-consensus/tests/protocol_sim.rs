@@ -180,6 +180,93 @@ fn quorum(b: Ballot, n: u8) -> BallotConfiguration {
     BallotConfiguration::c2_default(epoch(), b, (0..n).map(r).collect()).unwrap()
 }
 
+/// Whether a run fences each voter's store at its promises
+/// ([`Knobs::fence`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Fence {
+    On,
+    Off,
+    /// On for the seeds [`fenced_seed`] picks, about half of them: a row
+    /// run from the environment, with `PROTOCOL_SIM_FENCE` unset.
+    BySeed,
+}
+
+impl Fence {
+    /// The fence `PROTOCOL_SIM_FENCE` asks for: `0` none, `1` every
+    /// seed, unset or empty half the seeds by their hash. Any other value
+    /// is refused, so a misspelt leg can't run fenced under a fence-off
+    /// name.
+    fn from_env(value: Option<&str>) -> Self {
+        match value {
+            None | Some("") => Self::BySeed,
+            Some("0") => Self::Off,
+            Some("1") => Self::On,
+            Some(other) => panic!("PROTOCOL_SIM_FENCE is {other:?}: it must be 0, 1 or unset"),
+        }
+    }
+
+    /// Whether a run of `seed` is fenced.
+    fn on(self, seed: u64) -> bool {
+        match self {
+            Self::On => true,
+            Self::Off => false,
+            Self::BySeed => fenced_seed(seed),
+        }
+    }
+}
+
+impl From<bool> for Fence {
+    fn from(on: bool) -> Self {
+        if on { Self::On } else { Self::Off }
+    }
+}
+
+/// Whether [`Fence::BySeed`] fences `seed`: the low bit of splitmix64's
+/// finalizer over the seed, fixed so a failing seed replays with the
+/// fence it ran with. It depends on the seed alone, not on the row or
+/// the size, so `PROTOCOL_SIM_ONE` replays it the same way.
+fn fenced_seed(seed: u64) -> bool {
+    let mut z = seed.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^= z >> 31;
+    z & 1 == 1
+}
+
+/// The hash is fixed, fences about half the seeds, and leaves seed 1853
+/// fenced, so the default sweep doesn't reach row 21's seed 1853
+/// unfenced and #313's T2 leg needs `PROTOCOL_SIM_FENCE=0`.
+/// `PROTOCOL_SIM_FENCE` takes `0`, `1` or nothing, and refuses the rest.
+#[test]
+fn the_fence_by_seed_is_fixed_and_fences_about_half() {
+    let fenced: Vec<u64> = (0..16).filter(|s| fenced_seed(*s)).collect();
+    assert_eq!(fenced, [0, 1, 3, 7, 11, 12, 13, 15]);
+    assert_eq!((0..1000).filter(|s| fenced_seed(*s)).count(), 496);
+    assert!(fenced_seed(1853));
+    assert!(Fence::BySeed.on(0) && !Fence::BySeed.on(2));
+    assert!(Fence::On.on(2) && !Fence::Off.on(0));
+
+    assert_eq!(Fence::from_env(None), Fence::BySeed);
+    assert_eq!(Fence::from_env(Some("")), Fence::BySeed);
+    assert_eq!(Fence::from_env(Some("0")), Fence::Off);
+    assert_eq!(Fence::from_env(Some("1")), Fence::On);
+    let refused = quietly(|| Fence::from_env(Some("off"))).unwrap_err();
+    assert!(panic_text(&*refused).contains("PROTOCOL_SIM_FENCE is \"off\""));
+
+    // A run resolves its fence once, from its seed.
+    let knobs = Knobs {
+        fence: Fence::BySeed,
+        ..Knobs::row(21)
+    };
+    assert_eq!(Sim::new(3, knobs, 0).knobs.fence, Fence::On);
+    assert_eq!(Sim::new(3, knobs, 2).knobs.fence, Fence::Off);
+    let knobs = Knobs {
+        fence: Fence::Off,
+        ..Knobs::row(21)
+    };
+    assert_eq!(Sim::new(3, knobs, 0).knobs.fence, Fence::Off);
+}
+
 /// The knobs of one scenario. Rates are per million draws.
 #[derive(Clone, Copy, Debug)]
 struct Knobs {
@@ -320,7 +407,12 @@ struct Knobs {
     /// groups are kept: `coordd` replans a refused application from the
     /// frontier the domain reports, which the simulator's group stands
     /// for already.
-    fence: bool,
+    ///
+    /// A row run from the environment fences about half its seeds, by a
+    /// fixed hash of the seed ([`Fence::BySeed`]), so every sweep job and
+    /// CI run reaches both schedules (#313's T2). `PROTOCOL_SIM_FENCE=0`
+    /// fences none and `=1` every one.
+    fence: Fence,
     /// Chance per step a follower is crashed while a batch writes the
     /// payload row of a command whose dependency row is durable there
     /// without one (task-d90, point 4): restored, the record holds the
@@ -465,7 +557,7 @@ impl Knobs {
         capacity: CAPACITY,
         payload_fail: 0,
         fail_queue: false,
-        fence: true,
+        fence: Fence::On,
         payload_crash: 0,
         drop_payload_rows: false,
         gate_crash: 0,
@@ -1278,7 +1370,9 @@ fn fold(hash: u64, bytes: &[u8]) -> u64 {
 }
 
 impl Sim {
-    fn new(n: u8, knobs: Knobs, seed: u64) -> Self {
+    fn new(n: u8, mut knobs: Knobs, seed: u64) -> Self {
+        // The run's fence, decided once: a trace and a failure say it.
+        knobs.fence = knobs.fence.on(seed).into();
         let mut master = [0u8; 32];
         master[..8].copy_from_slice(&seed.to_be_bytes());
         master[8] = n;
@@ -2217,7 +2311,7 @@ impl Sim {
     /// leader became takes the refusals, and no row runs a leader's retry
     /// across a deposition.
     fn fence(&mut self, i: u8) {
-        if !self.knobs.fence {
+        if self.knobs.fence != Fence::On {
             return;
         }
         let node = &mut self.nodes[usize::from(i)];
@@ -5254,10 +5348,10 @@ fn row_knobs(row: u8) -> Knobs {
         Ok("1") => knobs.fail_queue = true,
         _ => {}
     }
-    // `PROTOCOL_SIM_FENCE=0` leaves a voter's store unfenced at a promise.
-    if std::env::var("PROTOCOL_SIM_FENCE").as_deref() == Ok("0") {
-        knobs.fence = false;
-    }
+    // `PROTOCOL_SIM_FENCE`: `0` leaves every voter's store unfenced at a
+    // promise, `1` fences it in every run, and unset fences about half the
+    // seeds (`Fence::BySeed`).
+    knobs.fence = Fence::from_env(std::env::var("PROTOCOL_SIM_FENCE").ok().as_deref());
     knobs
 }
 
@@ -5399,10 +5493,11 @@ fn run_row(row: u8) {
         totals.executed > 0 && totals.campaigns > 0,
         "row {row} ran idle: {totals:?}"
     );
-    // With the fence on (`Knobs::fence`), some promise refused a batch
-    // queued under a ballot left behind: the fence was reached, not only
-    // configured (#314 review).
-    if row_knobs(row).fence {
+    // With the fence on (`Knobs::fence`) in some run, some promise refused
+    // a batch queued under a ballot left behind: the fence was reached, not
+    // only configured (#314 review). Fenced by seed, about half the runs
+    // are.
+    if row_knobs(row).fence != Fence::Off {
         assert!(
             totals.fenced > 0,
             "row {row} fenced no batch at a promise: {totals:?}"
@@ -5717,11 +5812,11 @@ fn the_two_campaign_stops_heal_when_another_donor_serves_the_record() {
     // Both were found before the simulator fenced a store at a promise.
     let mut row_12 = kept_knobs(12, false, None, None);
     row_12.forget_rows = 300_000;
-    row_12.fence = false;
+    row_12.fence = Fence::Off;
     let mut row_1 = kept_knobs(1, false, None, None);
     row_1.forget_rows = 300_000;
     row_1.answer_on_release = 500_000;
-    row_1.fence = false;
+    row_1.fence = Fence::Off;
     let outcomes = [
         ("row 12, seed 22", run_knobs(3, row_12, 22, Some(true))),
         (
@@ -6492,7 +6587,7 @@ impl Kept {
         if let Some(crash) = self.crash {
             knobs.crash = crash;
         }
-        knobs.fence = self.fence;
+        knobs.fence = self.fence.into();
         run_knobs(self.voters, knobs, self.seed, self.catch_up)
     }
 }
