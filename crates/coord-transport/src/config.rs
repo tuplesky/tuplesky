@@ -120,6 +120,16 @@ pub struct Limits {
     /// The round trip a connection assumes until it has measured one.
     /// `None` keeps quinn's 333 ms (RFC 9002, Section 6.2.2).
     pub initial_rtt: Option<Duration>,
+    /// The UDP receive buffer this endpoint's socket asks the kernel for,
+    /// in bytes (`SO_RCVBUF`), clamped to the host's cap
+    /// (`net.core.rmem_max` on Linux), and not asked where the socket
+    /// already reports what the request would give (Linux reports twice
+    /// what it is given); `None` leaves the socket's own. What was granted is
+    /// [`crate::Transport::socket_buffers`] ([`crate::udp`]).
+    pub udp_receive_buffer: Option<usize>,
+    /// The UDP send buffer, as [`Limits::udp_receive_buffer`]
+    /// (`SO_SNDBUF`, `net.core.wmem_max`).
+    pub udp_send_buffer: Option<usize>,
 }
 
 /// The acknowledgement cadence an endpoint asks of its peers, through
@@ -290,6 +300,12 @@ pub enum Congestion {
     NewReno,
 }
 
+/// The UDP buffer an endpoint asks for each way by default: 4 MiB,
+/// twenty times the 208 KiB Linux gives a socket by default, at which a
+/// Jepsen run saw each node drop about 200 to 350 datagrams
+/// ([`crate::udp`]). The host's cap still applies.
+pub const UDP_BUFFER: usize = 4 << 20;
+
 impl Default for Limits {
     fn default() -> Self {
         Limits {
@@ -313,6 +329,8 @@ impl Default for Limits {
             reordering: Reordering::QUIC,
             congestion: Congestion::Cubic,
             initial_rtt: None,
+            udp_receive_buffer: Some(UDP_BUFFER),
+            udp_send_buffer: Some(UDP_BUFFER),
         }
     }
 }

@@ -6838,8 +6838,17 @@ fn endpoint(
             ),
         }
     }
-    Transport::with_socket(socket, identity, std::sync::Arc::new(binder), limits)
-        .map_err(|e| TransportError::Endpoint(format!("{e:?}")))
+    let transport = Transport::with_socket(socket, identity, std::sync::Arc::new(binder), limits)
+        .map_err(|e| TransportError::Endpoint(format!("{e:?}")))?;
+    // What the kernel gave the socket, against what was asked: a host
+    // whose `net.core.rmem_max` is still the default caps the receive
+    // buffer near 208 KiB, where a loaded node drops datagrams.
+    let plane = match role {
+        coord_types::wire_v1::PeerRole::Voter => "peer",
+        _ => "api",
+    };
+    eprintln!("{plane} endpoint: {}", transport.socket_buffers());
+    Ok(transport)
 }
 
 /// An acknowledgement cadence written `<threshold>`, which keeps the
