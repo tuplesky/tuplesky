@@ -2006,7 +2006,13 @@ impl Sim {
     /// Change roles as `coordd`'s driver does (`Node::change_role`).
     fn convert(&mut self, i: u8) {
         // Read before the node is borrowed: whether the selection this
-        // node bound, if it bound one, is superseded already.
+        // node bound, if it bound one, is superseded already. Every path
+        // that steps a follower ends here (`step_node_input`, `execute`,
+        // `campaign`, `timers`), and a node that won is converted here, so
+        // this is read in the step that bound it. No promise row changes
+        // between the bind and this read: `handle` only submits writes,
+        // and a write completes only in a `complete` step of the node
+        // that wrote it, one journal entry at a time.
         let superseded = match &self.nodes[usize::from(i)].role {
             Some(Role::Follower(f)) => f.won().is_some_and(|d| self.superseded(&d.ballot)),
             _ => false,
@@ -2139,11 +2145,12 @@ impl Sim {
                 // path check fails here, before any voter executes it.
                 //
                 // Not a selection already superseded when it binds: one
-                // whose payload wait (task-d120) outlasted a later ballot
-                // that a quorum durably promised, and then decided the
-                // command (seeds 20/5/755 and 20/3/704). It can't have
-                // what it proposes accepted by a quorum, and is counted
-                // instead (`Stats::superseded_binds`).
+                // held past a later ballot that a quorum durably promised
+                // and that decided the command, by its payload wait
+                // (seeds 20/5/755 and 20/3/704, rule on) or by its own
+                // durable write (19/3/2427, traced rule off). It can't
+                // have what it proposes accepted by a quorum, and is
+                // counted instead (`Stats::superseded_binds`).
                 let executed: BTreeSet<CommandId> = node.executed.iter().copied().collect();
                 for (c, (deps, source)) in &self.decided {
                     if executed.contains(c) {
@@ -3464,6 +3471,9 @@ impl Sim {
         let config = quorum(*ballot, self.n);
         let promised = (0..self.n)
             .filter(|v| config.is_voter(&r(*v)))
+            // Destroying a voter (`Knobs::holders_gone`) leaves its storage
+            // in place, so it is left out here.
+            .filter(|v| !self.destroyed.contains(v))
             .filter(|v| {
                 promise_row(&self.nodes[usize::from(*v)].storage).is_some_and(|row| {
                     row.promised.compare_same_epoch(ballot) == Some(core::cmp::Ordering::Greater)
@@ -7179,7 +7189,7 @@ fn a_marked_commands_release_of_the_marker_answers_only_with_the_refusal() {
 
 /// Seeds 20/5/755 and 20/3/704 (testing on #312, rule on): a selection
 /// bound from stale reports after a later ballot decided a command it
-/// re-proposes. Its payload wait (task-d120) held the bind past that
+/// re-proposes. Its payload wait held the bind past that
 /// decision, and a quorum had durably promised the later ballot by then,
 /// so the oracle at selection time counts it as superseded instead of
 /// failing the run. Both runs pass every other oracle: no command is
@@ -7232,7 +7242,11 @@ fn seeds_928_and_558_bind_a_superseded_selection_without_the_rule() {
 /// Seed 19/3/2427 (half the acknowledgements to a follower lost, catch-up
 /// off, fence off; the 6,000-seed sweep of row 19 on #312): node 0 binds
 /// b14/0 from reports that predate b17/2's decision of a command it
-/// re-proposes. Without this check the oracle fails it at selection time
+/// re-proposes. Its payload wait ends at step 1417, and its Sync reaches
+/// node 1 at step 1440, but its own write of the selection is durable only at
+/// step 1599, after b17/2 has decided the command (node 2 executes it at
+/// step 1591): the durable write, not the payload wait, holds the bind
+/// (traced with the rule off). Without this check the oracle fails it at selection time
 /// ("node 0 bound b14/0 re-proposing 8ffb, decided after [34c5,3a38]
 /// (executed by node 2 at 15)"), with the rule off and on. With it, the
 /// bind is counted as superseded and the run passes every other oracle
@@ -7285,6 +7299,14 @@ fn a_selection_is_superseded_only_by_a_quorum_of_durable_later_promises() {
     assert!(!sim.superseded(&bound), "the second promise is not durable");
     sim.nodes[1].storage.complete(second);
     assert!(sim.superseded(&bound), "two of three, durable");
+    // A destroyed voter's promise row stays in its storage, and isn't
+    // counted.
+    sim.destroyed.insert(1);
+    assert!(!sim.superseded(&bound), "one of them destroyed");
+    let third = promise(&mut sim, 2, ballot(5, 0), 3);
+    sim.nodes[2].storage.complete(third);
+    assert!(sim.superseded(&bound), "two of three live, durable");
+    sim.destroyed.clear();
     assert!(
         !sim.superseded(&ballot(5, 0)),
         "a promise of the bound ballot itself"
