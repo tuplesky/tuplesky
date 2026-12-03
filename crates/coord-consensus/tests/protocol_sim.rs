@@ -6546,6 +6546,11 @@ struct Kept {
     /// found without it, and runs as it was found.
     #[serde(default)]
     fence: bool,
+    /// Whether it found it with task-d121's rule on
+    /// (`Knobs::decide_nothing`); absent, as the environment says
+    /// (`PROTOCOL_SIM_DECIDE_NOTHING`).
+    #[serde(default)]
+    decide_nothing: Option<bool>,
     /// What it found, for the reader.
     #[allow(dead_code)]
     found: String,
@@ -6588,6 +6593,9 @@ impl Kept {
             knobs.crash = crash;
         }
         knobs.fence = self.fence.into();
+        if self.decide_nothing.is_some() {
+            knobs.decide_nothing = self.decide_nothing;
+        }
         run_knobs(self.voters, knobs, self.seed, self.catch_up)
     }
 }

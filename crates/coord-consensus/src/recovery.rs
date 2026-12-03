@@ -1601,16 +1601,38 @@ fn possible_fast_decisions(
     // voters, seed 720, with half the acknowledgements to followers lost
     // and catch-up on). `executed_closure` reads the same record the same
     // way for the order check (task-d71).
+    //
+    // Through an acceptance the selection holds, the walk follows the
+    // selection's dependencies where the member's record of it carries
+    // the entry's path (task-d123). The entry is the source leader's
+    // acceptance, and a member that took the leader's path for the command
+    // can still hold its own pre-acceptance of it, under local
+    // dependencies the acceptance did not take (task-d34): the path is the
+    // order evidence, those dependencies are not. Walked through, that
+    // record reached a candidate the order check dropped, and dropped `c`
+    // after it, which a fast quorum had learned: `c` was re-proposed under
+    // other dependencies (protocol_sim row 5, three voters, seed 771, with
+    // every acknowledgement to followers lost; row 21, three voters, seed
+    // 469, with three in four lost, catch-up off; both with task-d121's
+    // rule on). A record under another path is still the member's own
+    // order, and still read.
     let closure = |m: usize, c: &CommandId| -> BTreeSet<CommandId> {
         let mut seen = BTreeSet::new();
         let mut stack: Vec<CommandId> = record(m, c).map(|e| e.deps.clone()).unwrap_or_default();
         while let Some(d) = stack.pop() {
             tick();
-            if seen.insert(d)
-                && entries.get(&d).is_none_or(|e| e.phase != Phase::Commit)
-                && let Some(e) = record(m, &d)
-            {
-                stack.extend(e.deps.iter().copied());
+            if !seen.insert(d) {
+                continue;
+            }
+            let Some(e) = record(m, &d) else {
+                continue;
+            };
+            match entries.get(&d) {
+                Some(selected) if selected.phase == Phase::Commit => {}
+                Some(selected) if selected.path == e.path => {
+                    stack.extend(selected.deps.iter().copied());
+                }
+                _ => stack.extend(e.deps.iter().copied()),
             }
         }
         seen
