@@ -1041,6 +1041,9 @@ pub struct Follower {
     /// What its campaigns' selections dropped behind a command no report
     /// holds (task-d119).
     unreported_drops: UnreportedDrops,
+    /// What its campaigns' selections dropped on the path check alone
+    /// (task-d123).
+    prefix_drops: PrefixDrops,
     /// Durable adoptions with a sequence number of their ballot, by that
     /// number: what [`Follower::commit_through_leader`] reads instead of
     /// every accepted command (lever 2, step 1). An entry names its
@@ -1154,6 +1157,22 @@ pub struct UnreportedDrops {
     /// selections task-d121's condition 5 keeps the rule off (its C0
     /// measurement).
     pub behind_undecided: u64,
+}
+
+/// Possible-fast candidates a follower's campaigns' selections dropped on
+/// the path check alone (task-d123; see [`Follower::prefix_drops`]):
+/// ordered after every adopted command and closing no cycle, but with a
+/// command the member's records put before them that the selection
+/// neither holds, keeps nor waits on. Every selection made counts, bound
+/// or not.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PrefixDrops {
+    /// Those whose member's walk read its own record of a command the
+    /// selection holds at ACCEPT under another path: the reading the
+    /// one-conflict-key premise rests on (design Section 4.9).
+    pub other_path: u64,
+    /// The rest.
+    pub same_path: u64,
 }
 
 /// What a follower is taking while it learns once for many inputs
@@ -1356,6 +1375,7 @@ impl Follower {
             learn_scope: None,
             learn_passes: LearnPasses::default(),
             unreported_drops: UnreportedDrops::default(),
+            prefix_drops: PrefixDrops::default(),
             frontier_ready: BTreeSet::new(),
             kept: BTreeMap::new(),
             kept_order: BTreeSet::new(),
@@ -1726,6 +1746,7 @@ impl Follower {
             learn_scope: None,
             learn_passes: LearnPasses::default(),
             unreported_drops: UnreportedDrops::default(),
+            prefix_drops: PrefixDrops::default(),
             frontier_ready: BTreeSet::new(),
             kept: BTreeMap::new(),
             kept_order: BTreeSet::new(),
@@ -2191,6 +2212,9 @@ impl Follower {
                 .try_select_decided(crate::recovery::MAX_REPORT_ENTRIES, supplied, decided)
                 .map(|d| d.is_some());
             self.unreported_drops.undecided += campaign.take_unreported_undecided();
+            let (other_path, same_path) = campaign.take_prefix_drops();
+            self.prefix_drops.other_path += other_path;
+            self.prefix_drops.same_path += same_path;
             self.nothing_kept_by_drop += campaign.take_kept_by_drop();
             // The rule decides no new nothing above a floor.
             debug_assert!(
@@ -2639,6 +2663,12 @@ impl Follower {
     /// command no report holds (task-d119).
     pub const fn unreported_drops(&self) -> UnreportedDrops {
         self.unreported_drops
+    }
+
+    /// What this follower's campaigns' selections dropped on the path
+    /// check alone (task-d123).
+    pub const fn prefix_drops(&self) -> PrefixDrops {
+        self.prefix_drops
     }
 
     /// Proposal frames this follower took (task-d102).

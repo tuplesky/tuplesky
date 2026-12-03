@@ -95,6 +95,10 @@ pub struct Campaign {
     /// no report holds and the candidate doesn't hold decided, every
     /// selection made counted, since last taken (task-d119).
     unreported_undecided: u64,
+    /// Possible-fast candidates its selections dropped on the path check
+    /// alone, through another path's record and otherwise, every
+    /// selection made counted, since last taken (task-d123).
+    prefix_drops: (u64, u64),
     /// Whether the selection it holds dropped a possible-fast candidate
     /// whose dependencies reach a command no report holds (task-d119).
     selected_past_unreported: bool,
@@ -149,6 +153,7 @@ impl Campaign {
             rows_wanted: Vec::new(),
             rules: crate::recovery::SelectionRules::default(),
             unreported_undecided: 0,
+            prefix_drops: (0, 0),
             selected_past_unreported: false,
             selected_past_undecided: false,
             report_wait: None,
@@ -463,6 +468,14 @@ impl Campaign {
     /// counted, kept or not (task-d119).
     pub fn take_unreported_undecided(&mut self) -> u64 {
         core::mem::take(&mut self.unreported_undecided)
+    }
+
+    /// Possible-fast candidates this campaign's selections dropped on the
+    /// path check alone since the last call, as (through a member's record
+    /// of an acceptance under another path, otherwise): every selection
+    /// made counted, kept or not (task-d123).
+    pub fn take_prefix_drops(&mut self) -> (u64, u64) {
+        core::mem::take(&mut self.prefix_drops)
     }
 
     /// Whether the selection this campaign holds dropped a possible-fast
@@ -851,6 +864,8 @@ impl Campaign {
                 &counts,
             );
             self.unreported_undecided += counts.unreported_undecided.get();
+            self.prefix_drops.0 += counts.prefix_other_path.get();
+            self.prefix_drops.1 += counts.prefix_same_path.get();
             self.kept_by_drop += counts.kept_by_drop.get();
             match selected {
                 Ok(decision) => {

@@ -582,6 +582,15 @@ pub(crate) struct SelectionCounts {
     /// because the order check counted a drop in `unreported_undecided`
     /// (task-d121's condition 5).
     pub(crate) kept_by_drop: Cell<u64>,
+    /// Possible-fast candidates the order check dropped on the path check
+    /// alone (`prefix_decided`), ordered after every adopted command and
+    /// closing no cycle (task-d123): those whose member's walk read its own
+    /// record of a command the selection holds at ACCEPT under another
+    /// path, and the rest. The first is what the one-key premise leaves
+    /// to the member's order.
+    pub(crate) prefix_other_path: Cell<u64>,
+    /// The rest of those: the walk read no such record.
+    pub(crate) prefix_same_path: Cell<u64>,
 }
 
 /// [`select_ruled`], adding to `counts` (task-d108, task-d119), and
@@ -1601,19 +1610,84 @@ fn possible_fast_decisions(
     // voters, seed 720, with half the acknowledgements to followers lost
     // and catch-up on). `executed_closure` reads the same record the same
     // way for the order check (task-d71).
+    //
+    // Through a command the selection holds at ACCEPT, the walk follows
+    // the acceptance's dependencies where the member's record of the
+    // command carries the acceptance's path (task-d123). The walk reads
+    // the member's records as evidence of the chain `c`'s path digests,
+    // not of their dependency sets: a path digests a key's synchronized
+    // digest chained with command identities, never dependencies, and a
+    // member can hold the leader's path for a command under dependencies
+    // of its own (task-d34). The acceptance is the leader's order, since a
+    // ballot proposes a command once (Section 4.8, condition 3). With the
+    // same path, the member's chain through the command is the leader's,
+    // and what its record adds names the key's latest command as the
+    // member then held it, kept on a command set aside or never appended.
+    // The leader orders such a command after this one or never (Section
+    // 4.7), and where before `c`, `c`'s own dependencies reach it through
+    // the selection (`awaited`). Walked through, the record reached a
+    // candidate the order check dropped, and dropped `c` after it, which
+    // a fast quorum had learned: `c` was re-proposed under other
+    // dependencies (protocol_sim row 5, three voters, seed 771, with every
+    // acknowledgement to followers lost; row 21, three voters, seed 469,
+    // with three in four lost, catch-up off; both found with task-d121's
+    // rule on, and both selections the same with it off). A record under
+    // another path is the member's own order there, and is still walked.
+    //
+    // This rests on one conflict key per domain, which every machine
+    // runs (`CONSERVATIVE_KEY`). Under a finer conflict predicate a
+    // record's path can differ on a key `c` does not share, and the check
+    // must be re-derived per key (`known_gap_` in `tests/model.rs`).
+    //
+    // A record a Sync demoted is walked like any other: the prefix check
+    // below passes the demoted command itself, and reads what its record
+    // names behind it.
     let closure = |m: usize, c: &CommandId| -> BTreeSet<CommandId> {
         let mut seen = BTreeSet::new();
         let mut stack: Vec<CommandId> = record(m, c).map(|e| e.deps.clone()).unwrap_or_default();
         while let Some(d) = stack.pop() {
             tick();
-            if seen.insert(d)
-                && entries.get(&d).is_none_or(|e| e.phase != Phase::Commit)
-                && let Some(e) = record(m, &d)
-            {
-                stack.extend(e.deps.iter().copied());
+            if !seen.insert(d) {
+                continue;
+            }
+            let Some(e) = record(m, &d) else {
+                continue;
+            };
+            match entries.get(&d) {
+                Some(selected) if selected.phase == Phase::Commit => {}
+                Some(selected) if selected.path == e.path => {
+                    stack.extend(selected.deps.iter().copied());
+                }
+                _ => stack.extend(e.deps.iter().copied()),
             }
         }
         seen
+    };
+    // Whether `closure` from `c` reads the member's own record of a
+    // command the selection holds at ACCEPT under another path: the
+    // record it still walks by the member's dependencies. Read only for a
+    // candidate dropped on the path check alone, for the counts.
+    let through_other_path = |m: usize, c: &CommandId| -> bool {
+        let mut seen = BTreeSet::new();
+        let mut stack: Vec<CommandId> = record(m, c).map(|e| e.deps.clone()).unwrap_or_default();
+        while let Some(d) = stack.pop() {
+            tick();
+            if !seen.insert(d) {
+                continue;
+            }
+            let Some(e) = record(m, &d) else {
+                continue;
+            };
+            match entries.get(&d) {
+                Some(selected) if selected.phase == Phase::Commit => {}
+                Some(selected) if selected.path == e.path => {
+                    stack.extend(selected.deps.iter().copied());
+                }
+                Some(_) => return true,
+                None => stack.extend(e.deps.iter().copied()),
+            }
+        }
+        false
     };
     // The same closure, followed through what the selection holds by the
     // dependencies the selection gives it. It is what the member's order
@@ -1881,6 +1955,8 @@ fn possible_fast_decisions(
     loop {
         let keys: Vec<CommandId> = candidates.keys().copied().collect();
         let mut failing: BTreeSet<CommandId> = BTreeSet::new();
+        // Failing on the path check alone, this pass (task-d123's counts).
+        let mut prefix_only: BTreeSet<CommandId> = BTreeSet::new();
         // Labelled on the first candidate that waits on a re-proposal.
         let mut lasts: Option<BTreeMap<CommandId, CommandId>> = None;
         for c in keys {
@@ -2134,6 +2210,9 @@ fn possible_fast_decisions(
             }
             if !ordered_after_adopted || !prefix_decided || closes_cycle {
                 failing.insert(c);
+                if ordered_after_adopted && !closes_cycle {
+                    prefix_only.insert(c);
+                }
             }
         }
         if failing.is_empty() {
@@ -2199,7 +2278,9 @@ fn possible_fast_decisions(
                     // counted the leader's record of `c`, and the leader
                     // ordered `d` by its own re-proposal of it, so what the
                     // demoted record names was never part of that decision.
-                    // The prefix check above reads it as absent too.
+                    // The prefix check above passes the demoted command
+                    // itself, while `closure` still walks what its record
+                    // names behind it.
                     if r.path != crate::graph::demoted_path() {
                         stack.extend(r.deps.iter().copied());
                     }
@@ -2211,6 +2292,11 @@ fn possible_fast_decisions(
             let add = |cell: &Cell<u64>, yes: bool| cell.set(cell.get() + u64::from(yes));
             add(&counts.unreported, unreported);
             add(&counts.unreported_undecided, undecided);
+            if prefix_only.contains(&c) {
+                let other = through_other_path(first, &c);
+                add(&counts.prefix_other_path, other);
+                add(&counts.prefix_same_path, !other);
+            }
             candidates.remove(&c);
         }
     }
@@ -2274,6 +2360,105 @@ mod tests {
             payload_present: true,
             admission: None,
         }
+    }
+
+    /// task-d123 under task-d121's rule (#312 verdict, test 8): the seed
+    /// 771 shape and the relayed-latest shape decide no nothing, and keep
+    /// the fast decision with no drop counted behind a command no report
+    /// holds. Where the acceptance names a command no report holds, the
+    /// rule decides that command as nothing, and the fast decision after
+    /// the acceptance is still kept: before task-d123 the walk dropped it
+    /// through the member's record, counted the drop behind that command,
+    /// and condition 5 kept the rule off.
+    #[test]
+    fn a_fast_decision_after_an_acceptance_is_kept_under_the_rule() {
+        let star = || alloc::vec![b"*".to_vec()];
+        let record = |n: u64, phase: Phase, deps: &[u64], path: Digest32| ReportEntry {
+            command: id(n),
+            phase,
+            deps: deps.iter().map(|d| id(*d)).collect(),
+            path,
+            paths: alloc::vec![(b"*".to_vec(), path)],
+            seqnum: 0,
+            keys: star(),
+            payload_present: true,
+            admission: None,
+        };
+        let p = |b: u8| Digest32([b; 32]);
+        let (b, u, z, f, x, g) = (1, 2, 3, 4, 5, 9);
+        let config = BallotConfiguration::c2_default(
+            ConfigurationEpoch::new(1).unwrap(),
+            ballot(1, 2),
+            (0..3).map(r).collect(),
+        )
+        .unwrap();
+        let rules = SelectionRules {
+            leave_out_unheld: true,
+            decide_nothing: true,
+        };
+        let run = |member: Vec<ReportEntry>, f_deps: &[u64]| {
+            let reports = alloc::vec![
+                RecoveryReport {
+                    replica: r(1),
+                    ballot: ballot(1, 2),
+                    committed_ballot: ballot(0, 0),
+                    entries: member,
+                },
+                RecoveryReport {
+                    replica: r(2),
+                    ballot: ballot(1, 2),
+                    committed_ballot: ballot(0, 0),
+                    entries: alloc::vec![
+                        record(b, Phase::Commit, &[], p(1)),
+                        record(f, Phase::Accept, f_deps, p(6)),
+                    ],
+                },
+            ];
+            let counts = SelectionCounts::default();
+            let decision = select_counted(
+                &config,
+                &reports,
+                |_, _| false,
+                |_| None,
+                &|_: &CommandId| false,
+                rules,
+                true,
+                &counts,
+            )
+            .unwrap();
+            assert_eq!(
+                decision
+                    .entries
+                    .get(&id(x))
+                    .map(|e| (e.phase, e.deps.clone())),
+                Some((Phase::Accept, alloc::vec![id(f)])),
+                "reproposed {:?}",
+                decision.reproposed
+            );
+            assert_eq!(counts.kept_by_drop.get(), 0);
+            assert_eq!(counts.unreported_undecided.get(), 0);
+            decision.nothing
+        };
+        // Seed 771's shape: r1's record of f names u, a candidate the
+        // order check drops.
+        let seed = alloc::vec![
+            record(b, Phase::Commit, &[], p(1)),
+            record(u, Phase::PreAccept, &[b], p(4)),
+            record(f, Phase::PreAccept, &[u], p(6)),
+            record(x, Phase::PreAccept, &[f], p(7)),
+        ];
+        assert!(run(seed.clone(), &[b]).is_empty());
+        // The relayed-latest shape: through z, a record a Sync demoted.
+        let relayed = alloc::vec![
+            record(b, Phase::Commit, &[], p(1)),
+            record(u, Phase::PreAccept, &[b], p(4)),
+            record(z, Phase::PreAccept, &[u], crate::graph::demoted_path()),
+            record(f, Phase::PreAccept, &[z], p(6)),
+            record(x, Phase::PreAccept, &[f], p(7)),
+        ];
+        assert!(run(relayed, &[b]).is_empty());
+        // The acceptance names g, which no report holds.
+        assert_eq!(run(seed, &[b, g]), BTreeSet::from([id(g)]));
     }
 
     /// The takeover the review measured (#98): three voters reporting the
