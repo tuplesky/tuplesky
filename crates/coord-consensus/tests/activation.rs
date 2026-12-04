@@ -13935,3 +13935,173 @@ fn review_507_with_the_executor_gone_every_campaign_is_behind() {
         }
     }
 }
+
+/// task-d123's machine test (#312 verdict 7372818224, test 4): the seed
+/// 771 shape (protocol_sim row 5, three voters, with every
+/// acknowledgement to followers lost), driven through the real `Leader`
+/// and `Follower`s. Node 0 leads b0 with node 1 in its fast set; node 2
+/// is the third voter. Commands `h`, `b`, `e`, `f` and `x` share a key.
+/// - The leader orders `h`, then `b`. Node 1 gets `b`'s payload first, and
+///   adopts `h` before `b`: `b` is set aside in its log, as 07ef was at
+///   node 2 in seed 771.
+/// - `e` reaches node 1 only, which pre-accepts it after `h`. No leader
+///   ever proposes it.
+/// - Node 1 then adopts `b`, which its log holds set aside: `e` is set
+///   aside too, and node 1 is on the leader's path again, while `e` stays
+///   its latest command (07ef's late proposal and 929d in seed 771).
+/// - The leader proposes `f` after `b`. Node 1, which never gets that
+///   proposal, pre-accepts `f` after `e` under the leader's path, so `f`
+///   is learned slow, by node 2's adoption.
+/// - The leader proposes `x` after `f`, and node 1's fast acknowledgement
+///   agrees: the leader learns `x` fast.
+///
+/// With node 0 lost, nodes 1 and 2 report the model test's shape
+/// (`a_fast_decision_after_a_command_accepted_past_its_members_record_is_kept`),
+/// and node 2's selection keeps `x` after `f`, with `f` at ACCEPT after
+/// `b`, and re-proposes `e`, with task-d121's rule on or off. Without
+/// task-d123's arm in the path check's walk, the walk reads node 1's
+/// record of `f` through to `e`, which the order check drops, and
+/// node 2's selection re-proposes `x`.
+#[test]
+fn task_d123_a_fast_decision_after_an_acceptance_past_the_members_record_is_kept() {
+    for rules in RULES {
+        let mut c = Cluster::new(771);
+        c.no_execute = vec![0, 1, 2];
+        c.drop_committed = vec![(0, 1)];
+        c.drop_proposals = vec![(0, 1)];
+        let h = c.admit_at(1, 7, &[0, 2]);
+        c.settle();
+        let b = c.admit(2, 7);
+        c.settle();
+        c.admit_at(1, 7, &[1]);
+        c.settle();
+        c.drop_proposals.clear();
+        // The re-send timer, until it sends node 1 both proposals.
+        let proposal_of = |frame: &[u8]| match ProtocolMessage::decode(frame) {
+            Ok(ProtocolMessage::Proposal(p)) => Some(p.command),
+            _ => None,
+        };
+        for _ in 0..16 {
+            if c.nodes[1]
+                .inbox
+                .iter()
+                .filter_map(|(_, fr)| proposal_of(fr))
+                .count()
+                >= 2
+            {
+                break;
+            }
+            c.resend();
+        }
+        let mut held: VecDeque<(ReplicaId, Vec<u8>)> = core::mem::take(&mut c.nodes[1].inbox);
+        let at = held
+            .iter()
+            .position(|(_, fr)| proposal_of(fr) == Some(h))
+            .expect("h re-sent to node 1");
+        let (from, frame) = held.remove(at).unwrap();
+        assert!(
+            held.iter().any(|(_, fr)| proposal_of(fr) == Some(b)),
+            "b re-sent"
+        );
+        c.deliver(1, from, frame);
+        c.settle();
+        let e = c.admit_at(3, 7, &[1]);
+        c.settle();
+        c.nodes[1].inbox.extend(held);
+        c.settle();
+        let phase_at_1 = |c: &Cluster, cmd: &CommandId| {
+            c.nodes[1]
+                .follower()
+                .report(ballot(1, 2))
+                .entries
+                .iter()
+                .find(|en| en.command == *cmd)
+                .map(|en| en.phase)
+        };
+        assert_eq!(phase_at_1(&c, &h), Some(Phase::Accept));
+        assert_eq!(phase_at_1(&c, &b), Some(Phase::Accept));
+        // From here node 1 gets no proposal, and no voter a commit
+        // frontier.
+        c.drop_proposals = vec![(0, 1)];
+        c.drop_committed = vec![(0, 1), (0, 2)];
+        let f = c.admit(4, 7);
+        c.settle();
+        c.cut = vec![(0, 2)];
+        let x = c.admit_at(5, 7, &[0, 1]);
+        c.settle();
+        let leader = leader_of(&c, 0);
+        let learned = |cmd: &CommandId| leader.votes(cmd).and_then(|v| v.learned());
+        let f_path = leader.proposal(&f).expect("f proposed").path;
+        assert_eq!(leader.proposal(&f).unwrap().deps, vec![b]);
+        assert_eq!(
+            learned(&f),
+            Some(coord_consensus::Learned::Slow { deps: vec![b] }),
+            "f"
+        );
+        assert_eq!(
+            learned(&x),
+            Some(coord_consensus::Learned::Fast { deps: vec![f] }),
+            "x: {:?}",
+            leader.votes(&x)
+        );
+        assert!(leader.proposal(&e).is_none(), "no leader proposes e");
+        let x_path = leader.proposal(&x).unwrap().path;
+
+        // Node 0 is lost. What nodes 1 and 2 report is the model test's
+        // shape.
+        c.crash(0);
+        c.cut.clear();
+        let b1 = ballot(1, 2);
+        let record = |i: usize, cmd: &CommandId| {
+            c.nodes[i]
+                .follower()
+                .report(b1)
+                .entries
+                .into_iter()
+                .find(|en| en.command == *cmd)
+                .map(|en| (en.phase, en.deps, en.path))
+        };
+        assert!(matches!(record(1, &e), Some((Phase::PreAccept, _, _))));
+        assert_eq!(record(1, &f), Some((Phase::PreAccept, vec![e], f_path)));
+        assert_eq!(record(1, &x), Some((Phase::PreAccept, vec![f], x_path)));
+        assert_eq!(record(2, &f), Some((Phase::Accept, vec![b], f_path)));
+        assert_eq!(record(2, &e), None);
+        assert_eq!(record(2, &x), None);
+        let reports: Vec<RecoveryReport> = [1usize, 2]
+            .iter()
+            .map(|&i| c.nodes[i].follower().report(b1))
+            .collect();
+
+        // Node 2's campaign keeps `x` after `f`.
+        for i in [1usize, 2] {
+            c.nodes[i].follower_mut().set_selection_rules(rules);
+        }
+        c.campaign(2, b1);
+        c.settle_resending(3);
+        assert!(
+            matches!(c.nodes[2].role, Some(Role::Leader(_))),
+            "{rules:?}: b1 won"
+        );
+        let d = sync_rows(&c.nodes[2].storage)
+            .into_iter()
+            .find(|d| d.ballot == b1)
+            .expect("b1's selection");
+        assert_eq!(
+            d.entries.get(&f).map(|en| (en.phase, en.deps.clone())),
+            Some((Phase::Accept, vec![b])),
+            "{rules:?}"
+        );
+        assert_eq!(
+            d.entries.get(&x).map(|en| en.deps.clone()),
+            Some(vec![f]),
+            "{rules:?}: x re-proposed: {:?}",
+            d.reproposed
+        );
+        assert!(!d.reproposed.contains(&x), "{rules:?}");
+        assert!(d.reproposed.contains(&e), "{rules:?}: {:?}", d.reproposed);
+        // The selection the model test makes from the same reports.
+        let pure = select(&quorum(b1), &reports).unwrap();
+        assert_eq!(pure.entries[&x].deps, vec![f]);
+        assert!(pure.reproposed.contains(&e));
+    }
+}

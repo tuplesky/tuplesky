@@ -3005,3 +3005,222 @@ fn a_commit_entrys_dependency_held_only_below_the_source_is_never_decided_again(
         assert!(!decision.reproposed.contains(&y3), "{rules:?}");
     }
 }
+
+/// A voter's recovery report read off its table, as `Follower::report`
+/// reads its ledger: every initialized record, with its phase,
+/// dependencies and path evidence.
+fn table_report(
+    replica: u8,
+    new_ballot: Ballot,
+    table: &coord_consensus::CommandTable,
+) -> RecoveryReport {
+    let entries = table
+        .records()
+        .filter(|(_, rec)| rec.payload.is_some())
+        .map(|(c, rec)| ReportEntry {
+            command: *c,
+            phase: rec.phase,
+            deps: rec.deps.clone(),
+            path: rec.path,
+            paths: rec.paths.clone(),
+            seqnum: rec.synced_seq.unwrap_or(0),
+            keys: rec.keys.clone(),
+            payload_present: true,
+            admission: rec.payload,
+        })
+        .collect();
+    report_for(replica, new_ballot, 0, entries)
+}
+
+/// Every order of every subset of `items`.
+fn arrangements<T: Clone>(items: &[T]) -> Vec<Vec<T>> {
+    let mut out = vec![Vec::new()];
+    for i in 0..items.len() {
+        let mut rest = items.to_vec();
+        let head = rest.remove(i);
+        for mut tail in arrangements(&rest) {
+            tail.insert(0, head.clone());
+            out.push(tail);
+        }
+    }
+    out
+}
+
+/// task-d123's bounded model (#312 verdict 7372818224, test 6), through
+/// the real `CommandTable`. Three voters: r0 led b0 with r1 in its fast
+/// set and is lost; r2 campaigns for b1 on r1's and r2's reports. Three
+/// commands share one key.
+/// - r0 proposes any order of any subset of them.
+/// - r1 takes, in any order, any subset of the payloads (a pre-acceptance,
+///   whose fast acknowledgement is the record's dependencies and path as
+///   initialized) and of r0's proposals (adopted once its dependencies
+///   are accepted here; one that arrives before its payload is relayed,
+///   task-d102).
+/// - r2 adopts any prefix of r0's order.
+///
+/// A command is decided where r0 learned it: fast, from r1's fast
+/// acknowledgement with r0's dependencies and path, or slow, from an
+/// adoption at r1 or r2. Every selection made from such reports keeps
+/// every decided command with r0's dependencies. Some of these states are
+/// task-d123's: a fast decision kept through a command r2 holds accepted
+/// whose record at r1 has r0's path and other dependencies. Without
+/// task-d123's arm in the path check's walk, the first such state fails:
+/// r0 orders c0, c1, c2; r1 takes c2's proposal, relayed, then c0's and
+/// c1's payloads, so it pre-accepts c0 after c2 under r0's path, and c1
+/// after c0, which r0 learns fast; r2 adopts c0. c1 is re-proposed.
+///
+/// Bounded at three commands (16,192 selections): four are past a unit
+/// test's budget, at about 3 million member schedules and 14 million
+/// selections before the duplicate payloads are pruned.
+#[test]
+fn task_d123_every_decision_a_bounded_member_log_allows_is_kept() {
+    use coord_consensus::{CommandTable, RelayRoom};
+    #[derive(Clone, Copy, Debug)]
+    enum Ev {
+        Payload(usize),
+        Proposal(usize),
+    }
+    let key = coord_consensus::CONSERVATIVE_KEY.to_vec();
+    let payload = coord_core::capability::admission_digest(None, 0);
+    let b0 = ballot(0, 0);
+    let b1 = ballot(1, 2);
+    let cfg = config(3, 2, &[2, 0], 1);
+    let cmds = [cmd(1), cmd(2), cmd(3)];
+    let set = |deps: &[CommandId]| deps.iter().copied().collect::<BTreeSet<_>>();
+    let (mut checked, mut refused, mut fast_only, mut through_acceptance) =
+        (0u64, 0u64, 0u64, 0u64);
+    for order in arrangements(&[0usize, 1, 2]) {
+        // r0's proposals: (seqnum, dependencies, paths, path).
+        let mut leader = CommandTable::new();
+        let mut proposed = BTreeMap::new();
+        for (seq, &i) in order.iter().enumerate() {
+            let init = leader
+                .initialize(cmds[i], payload, vec![key.clone()])
+                .unwrap();
+            leader.synchronize_own(cmds[i], b0, seq as u64);
+            proposed.insert(i, (seq as u64, init.deps, init.paths, init.path));
+        }
+        let events: Vec<Ev> = (0..cmds.len())
+            .map(Ev::Payload)
+            .chain(order.iter().map(|&i| Ev::Proposal(i)))
+            .collect();
+        'member: for schedule in arrangements(&events) {
+            let mut member = CommandTable::new();
+            let mut held = BTreeSet::new();
+            let mut acks: BTreeMap<usize, (Vec<CommandId>, Digest32)> = BTreeMap::new();
+            for ev in &schedule {
+                match *ev {
+                    Ev::Payload(i) => {
+                        // A relayed command's payload is already here.
+                        if member.is_initialized(&cmds[i]) {
+                            continue 'member;
+                        }
+                        let init = member
+                            .initialize(cmds[i], payload, vec![key.clone()])
+                            .unwrap();
+                        acks.insert(i, (init.deps, init.path));
+                    }
+                    Ev::Proposal(i) => {
+                        if !member.is_initialized(&cmds[i]) {
+                            member
+                                .initialize_relayed(
+                                    cmds[i],
+                                    payload,
+                                    vec![key.clone()],
+                                    RelayRoom::Admission,
+                                )
+                                .unwrap();
+                        }
+                        held.insert(i);
+                    }
+                }
+                // Adopt what is held once its dependencies are accepted
+                // here, as the follower's `advance_pending` does.
+                while let Some(i) = held
+                    .iter()
+                    .copied()
+                    .find(|i| member.accepts(&cmds[*i], &proposed[i].1))
+                {
+                    held.remove(&i);
+                    let (seq, deps, paths, path) = &proposed[&i];
+                    member.record_leader_path(cmds[i], *seq, Some(b0), paths);
+                    member
+                        .adopt(cmds[i], deps.clone(), Some(paths), *path)
+                        .unwrap();
+                }
+            }
+            for adopted_at_r2 in 0..=order.len() {
+                let mut third = CommandTable::new();
+                for &i in &order[..adopted_at_r2] {
+                    let (seq, deps, paths, path) = &proposed[&i];
+                    third
+                        .initialize_relayed(
+                            cmds[i],
+                            payload,
+                            vec![key.clone()],
+                            RelayRoom::Admission,
+                        )
+                        .unwrap();
+                    third.record_leader_path(cmds[i], *seq, Some(b0), paths);
+                    third
+                        .adopt(cmds[i], deps.clone(), Some(paths), *path)
+                        .unwrap();
+                }
+                let reports = vec![table_report(1, b1, &member), table_report(2, b1, &third)];
+                let decision = match select(&cfg, &reports) {
+                    Ok(d) => d,
+                    Err(_) => {
+                        refused += 1;
+                        continue;
+                    }
+                };
+                checked += 1;
+                for (pos, &i) in order.iter().enumerate() {
+                    let (_, deps, _, path) = &proposed[&i];
+                    let fast = acks
+                        .get(&i)
+                        .is_some_and(|(d, p)| set(d) == set(deps) && p == path);
+                    let slow =
+                        pos < adopted_at_r2 || member.phase_of(&cmds[i]) == Some(Phase::Accept);
+                    if !fast && !slow {
+                        continue;
+                    }
+                    let kept = decision.entries.get(&cmds[i]).map(|e| set(&e.deps));
+                    assert_eq!(
+                        kept,
+                        Some(set(deps)),
+                        "decided {i} (fast {fast}, slow {slow}) not kept: order {order:?}, \
+                         r1 {schedule:?}, r2 adopted {adopted_at_r2}, reproposed {:?}",
+                        decision.reproposed
+                    );
+                    if slow {
+                        continue;
+                    }
+                    fast_only += 1;
+                    // Kept through a command r2 holds accepted whose record
+                    // at r1 is under r0's path with other dependencies.
+                    if deps.iter().any(|d| {
+                        let at_r1 = member.record(d);
+                        let j = cmds.iter().position(|c| c == d).unwrap();
+                        let (_, d_deps, _, d_path) = &proposed[&j];
+                        let pos_d = order.iter().position(|k| *k == j).unwrap();
+                        pos_d < adopted_at_r2
+                            && at_r1.is_some_and(|r| {
+                                r.phase == Phase::PreAccept
+                                    && r.path == *d_path
+                                    && set(&r.deps) != set(d_deps)
+                            })
+                    }) {
+                        through_acceptance += 1;
+                    }
+                }
+            }
+        }
+    }
+    eprintln!(
+        "selections {checked}, refused {refused}, fast-only decisions kept {fast_only}, \
+         through an acceptance past the member's record {through_acceptance}"
+    );
+    assert!(checked > 10_000, "{checked}");
+    assert!(through_acceptance > 0);
+}
