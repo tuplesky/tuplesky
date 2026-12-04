@@ -60,6 +60,9 @@ name: protocol-sim-sweep
 on:
   workflow_dispatch:
     inputs:
+      ref:
+        description: "Branch, tag or commit to sweep"
+        default: "claude/batch-carry-d90-d99"
       seeds:
         description: "Seeds per row and size"
         default: "1000"
@@ -81,15 +84,14 @@ on:
     # Weekly (Sundays 04:41 UTC), apart from CI's Monday run.
     - cron: "41 4 * * 0"
   # GitHub takes `schedule` and `workflow_dispatch` only from the default
-  # branch, so these two start the copy on `main` (#304), which checks out
-  # a `ref` input (the carry branch by default, and on the schedule)
-  # since `main` holds no code. Keep the jobs of the two copies the same,
-  # apart from that checkout's `ref`. In this copy a pull request reaches
-  # the sweep through the `run-sweep` label: putting it on runs the sweep
-  # once on the pull request's merge commit, at the defaults below, and
-  # taking it off and putting it back runs it again and cancels the older
-  # run. The `run-sweep-rule-on` label does the same with the rule on.
-  # Both labels must exist in the repository before one can be put on.
+  # branch, so these two start the copy on `main`. While `main` holds no
+  # code (#304), they check out the `ref` input: the carry branch by
+  # default, and on the schedule. A pull request reaches the sweep through
+  # the `run-sweep` label: putting it on runs the sweep once on the pull
+  # request's merge commit, at the defaults below, and taking it off and
+  # putting it back runs it again and cancels the older run. The
+  # `run-sweep-rule-on` label does the same with the rule on. Both labels
+  # must exist in the repository before one can be put on.
   pull_request:
     types: [labeled]
 
@@ -100,9 +102,10 @@ permissions:
 # started, and a second `run-sweep-rule-on` label the one that started.
 # Any other label starts a run whose jobs are all skipped (each job's
 # `if`), in a group of its own, so it cancels nothing. Scheduled and
-# dispatched runs wait for each other rather than cancel.
+# dispatched runs of one ref, with the rule on or off, wait for each other
+# rather than cancel.
 concurrency:
-  group: protocol-sim-sweep-${{ github.event.pull_request.number || github.ref }}-${{ github.event.label.name || 'run' }}${{ inputs.fence_off && '-fence-off' || '' }}
+  group: protocol-sim-sweep-${{ github.event.pull_request.number || inputs.ref || 'claude/batch-carry-d90-d99' }}-${{ github.event.label.name || format('rule-{0}', (inputs.decide_nothing) && 'on' || 'off') }}${{ inputs.fence_off && '-fence-off' || '' }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
@@ -133,6 +136,9 @@ jobs:
       - id: checkout
         uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
         with:
+          # A dispatch checks out its `ref` input, and the schedule the
+          # carry branch; a labeled pull request, its merge commit (empty).
+          ref: ${{ inputs.ref || (github.event_name == 'schedule' && 'claude/batch-carry-d90-d99') || '' }}
           persist-credentials: false
       - name: The commit the matrix checks out, and the rule's variable
         env:
