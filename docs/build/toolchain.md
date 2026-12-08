@@ -49,7 +49,7 @@ claimed as qualification (Section 22.2).
 | anyhow | =1.0.104 | default | binaries/tooling only |
 | clap | =4.6.6 | std, derive, help, usage, error-context | tooling and binaries |
 | toml | =1.1.6 | parse, serde | strict configuration |
-| serde_json | =1.0.151 | default | tooling, replay bundles |
+| serde_json | =1.0.157 | default | tooling, replay bundles |
 | rand_chacha / rand_core | =0.10.0 | no default | deterministic tests only; forbidden in `core` crates |
 | proptest | =1.11.0 | std | dev-dependency only |
 | loom | =0.7.2 | default | linked only under `cfg(loom)` (never set in production builds); the policy filters metadata by platform |
