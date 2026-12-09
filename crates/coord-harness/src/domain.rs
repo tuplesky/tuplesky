@@ -238,8 +238,9 @@ impl Provisioned {
     /// The features the domain's signed genesis turns on at `init`: what
     /// every voter ran with from its first command, for a description
     /// from before `featureless_genesis` was written as much as after.
-    /// Empty is a features-off domain; alpha's names
-    /// `release-at-execution` and `decided-nothing`.
+    /// Empty is a features-off domain; the harness's names
+    /// `early-proposal`, `release-at-execution`, `answer-on-release`,
+    /// `batched-round` and `decided-nothing`.
     pub fn genesis_features(
         &self,
     ) -> std::io::Result<std::collections::BTreeSet<coord_types::formats::Feature>> {
@@ -776,13 +777,17 @@ pub fn provision(plan: &Plan) -> std::io::Result<Provisioned> {
     // public half is written, beside the manifest, where every node's
     // configuration names it.
     //
-    // Alpha's domain starts with task-d121's rule on: the manifest names
+    // A domain starts with task-d121's rule on: the manifest names
     // `release-at-execution` and `decided-nothing`, and every voter
     // records both active at `init`. Neither can be switched on once a
     // payload is lost with every holder, since activating one needs
-    // every voter. A manifest that names features carries the version
-    // that means it does. A featureless genesis, the features-off
-    // control's, is the version-1 manifest written before.
+    // every voter. It also starts with the batching features on
+    // (`early-proposal`, `answer-on-release`, `batched-round`): alpha
+    // shipped them for an operator to activate, and a domain without
+    // them pays about 1.6 times the servers' CPU an operation at the
+    // bar's load ([`GENESIS_FEATURES`]). A manifest that names features
+    // carries the version that means it does. A featureless genesis, the
+    // features-off control's, is the version-1 manifest written before.
     let mut manifest = serde_json::json!({
         "cluster": hex(&cluster.0),
         "domain": hex(&domain.0),
@@ -794,11 +799,7 @@ pub fn provision(plan: &Plan) -> std::io::Result<Provisioned> {
         "protocol_version": 1,
     });
     if !plan.featureless_genesis {
-        let features = [
-            coord_types::formats::Feature::ReleaseAtExecution,
-            coord_types::formats::Feature::DecidedNothing,
-        ]
-        .map(coord_types::formats::Feature::name);
+        let features = GENESIS_FEATURES.map(coord_types::formats::Feature::name);
         manifest["protocol_version"] = coord_membership::genesis::FEATURES_PROTOCOL_VERSION.into();
         manifest["features"] = features.into();
     }
@@ -1266,3 +1267,14 @@ fn provision_edge(
         foreign_ca: foreign_root,
     })
 }
+
+/// The features a provisioned domain's genesis names, in the order a live
+/// activation would take them: each after the one it rests on
+/// (`Feature::requires`).
+pub const GENESIS_FEATURES: [coord_types::formats::Feature; 5] = [
+    coord_types::formats::Feature::EarlyProposal,
+    coord_types::formats::Feature::ReleaseAtExecution,
+    coord_types::formats::Feature::AnswerOnRelease,
+    coord_types::formats::Feature::BatchedRound,
+    coord_types::formats::Feature::DecidedNothing,
+];

@@ -3,6 +3,26 @@
 What an operator should know about a build before running it. The
 newest entry comes first.
 
+## After alpha-rc1: the batching features on from genesis
+
+A domain `coord-harness` provisions now starts with `early-proposal`,
+`answer-on-release` and `batched-round` active, beside
+`release-at-execution` and `decided-nothing`. In alpha-rc1 an operator
+had to activate the first three through `coordctl feature`.
+
+- **Why.** Without them a domain spends about 1.6 times the servers'
+  CPU an operation at 30 and 120 clients, and completes about two
+  thirds as many operations (the PR that made this change has the runs).
+- **A domain provisioned before this change** keeps what its genesis
+  named. Activate the three live, in this order, while every voter is
+  up: `coordctl feature --socket "$sock" activate early-proposal`, then
+  `answer-on-release`, then `batched-round` (`batched-round` is refused
+  until `answer-on-release` is active).
+- **Mixed builds.** A voter whose build doesn't support a feature its
+  domain's genesis names refuses to start, as for any genesis feature.
+- **The features-off control** (`coord-harness provision
+  --featureless-genesis`) still names none.
+
 ## Alpha: known limits, in brief
 
 These are the limits alpha ships with. Each has its own entry below.
@@ -167,8 +187,8 @@ Design [4.9](../design/tuplesky-design.md#s4-9) states the rule and this
 limit.
 
 - **Turning it on.** The rule is a feature, on in a domain where both
-  `release-at-execution` and `decided-nothing` are active. Alpha's
-  domains, as `coord-harness` provisions them, have it on from genesis.
+  `release-at-execution` and `decided-nothing` are active. Domains
+  `coord-harness` provisions have it on from genesis.
   There are two ways:
   - its genesis manifest names both (its `features`);
   - a running domain activates them live while every voter is up,
