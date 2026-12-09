@@ -16,7 +16,7 @@ use coord_checkpoint::restore::{
     Artifact, BackupManifestV1, FencingAttestationV1, RestorePlan, Restored, plan_restore,
     restore_shared,
 };
-use coord_store_api::engine::{LocalEngine, SnapshotSource};
+use coord_store_api::engine::{LocalEngine, OrderedRead};
 use coord_types::ids::{ClusterId, ConfigurationEpoch};
 
 /// Name of the backup manifest inside a backup directory. JSON, because
@@ -85,8 +85,12 @@ fn chunk_name(ordinal: u32) -> String {
 /// the write, neither the old one nor a complete new one -- and a
 /// backup is exactly the thing that must not be unavailable at the
 /// moment it is wanted.
-pub fn take<E: LocalEngine>(
-    engine: &E,
+///
+/// `view` is a snapshot the domain's read gate handed out: under the
+/// journaled store the retry window is in the recovery map, not the
+/// projection (task-d117, step 3), and only a gated view reads it there.
+pub fn take<V: OrderedRead>(
+    view: &V,
     origin: CheckpointOrigin,
     out: &Path,
     taken_at: u64,
@@ -96,14 +100,8 @@ pub fn take<E: LocalEngine>(
             path: out.display().to_string(),
         });
     }
-    let checkpoint = {
-        let view = engine
-            .reader()
-            .snapshot()
-            .map_err(|e| BackupError::Export(e.to_string()))?;
-        export_shared(&view, origin, &ExportLimits::default())
-            .map_err(|e| BackupError::Export(format!("{e}")))?
-    };
+    let checkpoint = export_shared(view, origin, &ExportLimits::default())
+        .map_err(|e| BackupError::Export(format!("{e}")))?;
     std::fs::create_dir_all(out).map_err(|e| file(out, &e))?;
     for chunk in &checkpoint.chunks {
         let path = out.join(chunk_name(chunk.ordinal));

@@ -180,9 +180,9 @@ pub struct LocalCheckpointV1 {
 }
 
 impl LocalCheckpointV1 {
-    /// What the attach rebuilds the recovery map from (task-d117, step 2;
-    /// design Section 17.17, point 6): the image's protocol rows and
-    /// pending payloads, at the stamp it was pinned at, which is the
+    /// What the attach rebuilds the recovery map from (task-d117, steps 2
+    /// and 3; design Section 17.17, point 6): the image's protocol rows,
+    /// pending payloads and retry window, at the stamp it was pinned at, which is the
     /// sequence it represents.
     pub fn recovery_image(&self) -> Result<RecoveryImage, LocalError> {
         let manifest = &self.manifest;
@@ -779,9 +779,9 @@ pub fn install_local<E: coord_store_api::engine::LocalEngine>(
                     collection: row.collection,
                 },
             )?;
-            // The protocol rows and pending payloads are the recovery
-            // map's, which the attach rebuilds from the image: the
-            // projection holds none (task-d117, step 2).
+            // The protocol rows, pending payloads and retry window are
+            // the recovery map's, which the attach rebuilds from the
+            // image: the projection holds none (task-d117, steps 2, 3).
             if diverted(collection.id()) {
                 continue;
             }

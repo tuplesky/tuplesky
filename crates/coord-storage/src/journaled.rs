@@ -1484,7 +1484,7 @@ impl<J: JournalEngine, E: LocalEngine> JournaledStore<J, E> {
         domain: DomainId,
         shard: ShardId,
         mut engine: E,
-        image: RecoveryImage,
+        mut image: RecoveryImage,
     ) -> Result<StorageStreamId, JournaledError> {
         let baseline = image.represented();
         if image.map.stamp() != baseline.get() {
@@ -1548,6 +1548,18 @@ impl<J: JournalEngine, E: LocalEngine> JournaledStore<J, E> {
         let frontiers = Frontiers::recovered(durable, applied.materialized, baseline)?;
         let gate = Arc::new(Frontier::default());
         let snapshot = reader.snapshot()?;
+        // A restore (task-59) fills a projection at the initial stamp with
+        // the backup's retry window, the one writer of those rows into a
+        // journaled store's projection (task-d117, step 3). With no image
+        // published, they are the map at the initial stamp, and the
+        // journal above it is their redo; once an image is, the image's
+        // map holds them, and the projection's copies are read by nothing.
+        if baseline.get() == 0 {
+            let restored = restored_window(&snapshot)?;
+            if !restored.is_empty() {
+                image.map = RecoveryMap::from_rows(0, restored)?;
+            }
+        }
         // The index by command of the intake-keyed rows (task-d113), at the
         // image's stamp: its intake part from the image's rows, its
         // executed part from the projection's executed rows through the
@@ -1563,6 +1575,7 @@ impl<J: JournalEngine, E: LocalEngine> JournaledStore<J, E> {
         // The projection holds no protocol row or pending payload under
         // this layout (task-d117, step 2): one that does was written
         // before it, and is refused before anything is replayed into it.
+        // Retry rows are a restore's, above.
         refuse_protocol_rows(&snapshot)?;
         let intake_entries = intake.len();
         gate.install_index(intake);
@@ -4296,27 +4309,54 @@ impl<J: JournalEngine, E: LocalEngine> JournaledStore<J, E> {
     }
 }
 
-/// Refuse a projection that holds a row of a collection the recovery map
-/// keeps (protocol rows, pending payloads, the retry window): one written
-/// before task-d117's steps 2 and 3 kept them there, where this layout
-/// keeps them in the recovery map. A store that records its format is
+/// Refuse a projection that holds a protocol row or a pending payload: one
+/// written before task-d117's step 2 kept them there, where this layout
+/// keeps them in the recovery map. Its retry rows are not refused: a
+/// restore writes them, and [`restored_window`] reads them. A store that records its format is
 /// refused by it first ([`IntakeIndex::build_through`] runs before this);
 /// this catches the in-memory model, which records none.
 fn refuse_protocol_rows<V: OrderedRead>(view: &V) -> Result<(), JournaledError> {
-    for collection in crate::recovery_map::diverted_collections() {
+    for collection in [Collection::ProtocolV1, Collection::PendingPayloadV1] {
         let page = view.scan_page(collection.id(), &ScanRequest::all(1, 1 << 24))?;
         if !page.rows.is_empty() {
             return Err(JournaledError::Engine(EngineError::new(
                 ErrorClass::Unsupported,
                 format!(
                     "the projection holds {} rows: a store of the layout before task-d117's \
-                     steps 2 and 3, which keep them in memory, is not converted",
+                     step 2, which keeps them in memory, is not converted",
                     collection.name()
                 ),
             )));
         }
     }
     Ok(())
+}
+
+/// A row of the recovery map: its collection, key and value.
+type MapRow = (CollectionId, Vec<u8>, Vec<u8>);
+
+/// The projection's rows of the retry window: what a restore wrote into
+/// it at the initial stamp (task-d117, step 3). Bounded by the backup's
+/// retained results, task-d26's.
+fn restored_window<V: OrderedRead>(view: &V) -> Result<Vec<MapRow>, JournaledError> {
+    let mut rows = Vec::new();
+    for collection in [Collection::RetryV1, Collection::RetryFloorV1] {
+        let mut request = ScanRequest::all(1024, 1 << 24);
+        loop {
+            let page = view.scan_page(collection.id(), &request)?;
+            let last = page.rows.last().map(|row| row.key.clone());
+            rows.extend(
+                page.rows
+                    .into_iter()
+                    .map(|row| (collection.id(), row.key, row.value)),
+            );
+            match last {
+                Some(last) if !page.exhausted => request.resume_after = Some(last),
+                _ => break,
+            }
+        }
+    }
+    Ok(rows)
 }
 
 /// Take a lent engine back with its commit's outcome (task-d52).

@@ -215,7 +215,8 @@ pub fn lower_record<W: WriteTxn>(
 /// A row this commit has written is read from here; any other from the
 /// transaction, which holds none of this commit's rows yet.
 ///
-/// Under the journaled store the protocol rows and the pending payloads go
+/// Under the journaled store the recovery map's rows (protocol rows,
+/// pending payloads, the retry window) go
 /// to the recovery map instead (task-d117, step 2;
 /// [`crate::recovery_map`]): they are kept as the commit's
 /// [`RecoveryDelta`], read from there, and left out of
@@ -242,11 +243,11 @@ enum Mode {
     /// Every row to the projection: the reference store's layout.
     #[default]
     Projection,
-    /// The protocol rows and pending payloads to the recovery map, the
-    /// rest to the projection.
+    /// The recovery map's rows (protocol rows, pending payloads, the retry
+    /// window) to the recovery map, the rest to the projection.
     Diverting,
-    /// The protocol rows and pending payloads to the recovery map, and
-    /// nothing else: the records between the local image and the
+    /// The recovery map's rows (protocol rows, pending payloads, the retry
+    /// window) to the recovery map, and nothing else: the records between the local image and the
     /// projection's stamp, whose other rows the projection holds already
     /// (Section 17.17, boot step 5).
     MemoryOnly,
@@ -274,8 +275,8 @@ impl Lowered {
         Lowered::default()
     }
 
-    /// Nothing lowered yet: the protocol rows and pending payloads to the
-    /// recovery map at `base`, the rest to the projection.
+    /// Nothing lowered yet: the recovery map's rows to the recovery map at
+    /// `base`, the rest to the projection.
     pub fn diverting(base: u64) -> Self {
         Lowered {
             mode: Mode::Diverting,
@@ -284,8 +285,8 @@ impl Lowered {
         }
     }
 
-    /// Nothing lowered yet: the protocol rows and pending payloads to the
-    /// recovery map at `base`, and nothing to the projection or the key
+    /// Nothing lowered yet: the recovery map's rows to the recovery map at
+    /// `base`, and nothing to the projection or the key
     /// index, which hold the records' other rows already.
     pub fn memory_only(base: u64) -> Self {
         Lowered {

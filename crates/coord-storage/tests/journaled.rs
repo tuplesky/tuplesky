@@ -2635,3 +2635,67 @@ fn the_retry_window_is_kept_in_the_map_and_rebuilt_at_attach() {
     next.attach(A, shard(), engine).unwrap();
     check(&next, "after the attach");
 }
+
+/// A restore (task-59) writes the backup's retry window into the
+/// projection at the initial stamp, the one writer of those rows into a
+/// journaled store's projection (task-d117, step 3). With no image
+/// published, the attach takes them as the map at the initial stamp, and
+/// every later boot replays the journal onto them again.
+#[test]
+fn a_restored_retry_window_is_the_map_at_the_initial_stamp() {
+    use coord_store_api::engine::{LocalEngine, OrderedRead, WriteTxn};
+    use coord_store_api::registry::Collection;
+    let retry = Collection::RetryV1.id();
+    let mut engine = ModelEngine::new();
+    let mut tx = engine.begin_write().unwrap();
+    tx.put(retry, b"restored-1", b"one").unwrap();
+    tx.put(retry, b"restored-2", b"two").unwrap();
+    tx.commit_durable().unwrap();
+    let mut store = JournaledStore::open(
+        ModelJournal::new(),
+        CLUSTER,
+        REPLICA,
+        inc(),
+        BOOT,
+        JournalLimits::default(),
+    )
+    .unwrap();
+    store.attach(A, shard(), engine).unwrap();
+    let read = |store: &JournaledStore<ModelJournal, ModelEngine>, key: &[u8]| {
+        let gated = store.reader(A).unwrap().snapshot().unwrap();
+        gated.view().get(retry, key).unwrap()
+    };
+    assert_eq!(read(&store, b"restored-1"), Some(b"one".to_vec()));
+    // A later command retires one of them, through the journal.
+    let mut world = World {
+        store,
+        barriers: BarrierAllocator::new(inc(), BOOT),
+    };
+    world.protocol(A, ballot(1), promise(1));
+    let mut updates = workload_updates(1);
+    updates.push(StoreUpdate {
+        collection: retry,
+        key: b"restored-1".to_vec(),
+        value: None,
+    });
+    world.application(A, 1, position(1), updates);
+    world.store.flush().unwrap();
+    assert_eq!(read(&world.store, b"restored-1"), None);
+    assert_eq!(read(&world.store, b"restored-2"), Some(b"two".to_vec()));
+    // The next boot takes the restored rows again and replays the
+    // retirement onto them.
+    let (journal, mut engines) = world.store.into_parts();
+    let engine = engines.pop().expect("one domain").1;
+    let mut next = JournaledStore::open(
+        journal,
+        CLUSTER,
+        REPLICA,
+        inc(),
+        BootId([0x8a; 16]),
+        JournalLimits::default(),
+    )
+    .unwrap();
+    next.attach(A, shard(), engine).unwrap();
+    assert_eq!(read(&next, b"restored-1"), None);
+    assert_eq!(read(&next, b"restored-2"), Some(b"two".to_vec()));
+}

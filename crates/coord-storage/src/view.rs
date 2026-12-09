@@ -10,9 +10,15 @@ use crate::intake::{IndexDelta, IntakeIndex};
 use crate::kv_index::KvIndex;
 use crate::recovery_map::{RecoveryMap, WithRecovery};
 
-/// How many times [`GatedReader::recovery_snapshot`] pins a snapshot
-/// before it gives up on the map ever matching it.
+/// How many times [`GatedReader::snapshot`] pins a snapshot before it
+/// gives up on finding the map's version at its stamp.
 const RECOVERY_PIN_ATTEMPTS: usize = 64;
+
+/// How many of the recovery map's latest versions the gate keeps beside
+/// the current one, so a snapshot pinned a few commits before the map was
+/// read still finds its own (task-d117, step 3). Each is a pointer a
+/// table.
+const RECOVERY_VERSIONS: usize = 8;
 use crate::lowering::DurableMeta;
 
 /// Why a view was not handed out.
@@ -54,14 +60,18 @@ pub struct Frontier {
     /// The key index of the retained event rows (task-d105). It moves
     /// with the intake index: one delta carries both.
     kv: RwLock<KvIndex>,
-    /// The recovery map (task-d117, step 2): the live protocol state the
-    /// journaled store keeps in memory, at the index's stamp. One delta
+    /// The recovery map (task-d117, steps 2 and 3): the live protocol
+    /// state and the retry window the journaled store keeps in memory, at
+    /// the index's stamp. One delta
     /// carries it with the index.
     recovery: RwLock<RecoveryMap>,
     /// Whether the map stands in for the projection's rows of its
     /// collections: set by the journaled store's attach. The reference
     /// store keeps its rows, and its map only follows the stamp.
     diverting: AtomicBool,
+    /// The map's versions before the current one, newest first, at most
+    /// [`RECOVERY_VERSIONS`].
+    versions: std::sync::Mutex<std::collections::VecDeque<RecoveryMap>>,
 }
 
 impl Frontier {
@@ -99,6 +109,7 @@ impl Frontier {
         self.index_mut().clear();
         self.kv_mut().clear();
         self.recovery_mut().clear();
+        self.versions().clear();
     }
 
     /// Install the index an open built from the projection.
@@ -114,13 +125,21 @@ impl Frontier {
         // The reference store keeps its rows: its deltas carry no changes
         // to the map, which stays empty and only follows the stamp.
         let recovery = std::mem::take(&mut delta.recovery);
-        self.recovery_mut()
-            .publish(recovery, stamp.journal_seq().get());
+        {
+            let mut map = self.recovery_mut();
+            if self.diverting() {
+                let mut versions = self.versions();
+                versions.push_front(map.clone());
+                versions.truncate(RECOVERY_VERSIONS);
+            }
+            map.publish(recovery, stamp.journal_seq().get());
+        }
         self.index_mut().publish(delta, stamp.journal_seq().get());
     }
 
     /// Install the recovery map an attach rebuilt (task-d117, step 2).
     pub(crate) fn install_recovery(&self, map: RecoveryMap) {
+        self.versions().clear();
         *self.recovery_mut() = map;
         self.diverting.store(true, Ordering::Release);
     }
@@ -136,6 +155,26 @@ impl Frontier {
         self.recovery
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn versions(&self) -> std::sync::MutexGuard<'_, std::collections::VecDeque<RecoveryMap>> {
+        self.versions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// The map's version at `stamp`: the current one, or one of the few
+    /// before it.
+    fn recovery_at(&self, stamp: u64) -> Option<RecoveryMap> {
+        let current = self.recovery();
+        if current.stamp() == stamp {
+            return Some(current.clone());
+        }
+        drop(current);
+        self.versions()
+            .iter()
+            .find(|version| version.stamp() == stamp)
+            .cloned()
     }
 
     fn recovery_mut(&self) -> std::sync::RwLockWriteGuard<'_, RecoveryMap> {
@@ -350,8 +389,10 @@ impl<R: SnapshotSource> GatedReader<R> {
                     gate,
                 ));
             }
-            let map = self.frontier.recovery().clone();
-            if map.stamp() == gated.store_seq().journal_seq().get() {
+            if let Some(map) = self
+                .frontier
+                .recovery_at(gated.store_seq().journal_seq().get())
+            {
                 let (view, meta, gate) = gated.into_parts();
                 return Ok(GatedView::with_gate(
                     WithRecovery::new(view, map),

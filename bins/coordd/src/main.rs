@@ -929,15 +929,20 @@ fn main() -> ExitCode {
                     cluster: placed.membership.cluster(),
                     domain: placed.membership.domain(),
                 };
-                let Some(engine) = storage
-                    .domain
-                    .store()
-                    .projection(placed.membership.domain())
-                else {
-                    eprintln!("this node has no projection of its own domain to back up");
-                    return ExitCode::from(2);
+                // Through the read gate: the retry window is in the
+                // recovery map, which a raw snapshot of the projection
+                // does not read (task-d117, step 3).
+                let gated = {
+                    use coord_storage::Persistence;
+                    match storage.domain.reader().snapshot() {
+                        Ok(gated) => gated,
+                        Err(e) => {
+                            eprintln!("this node's domain could not be read to back up: {e:?}");
+                            return ExitCode::from(2);
+                        }
+                    }
                 };
-                match backup::take(engine, origin, out, now_seconds()) {
+                match backup::take(gated.view(), origin, out, now_seconds()) {
                     Ok(manifest) => {
                         report_backup(&manifest);
                         println!("backup written {}", backup::describe(out).display());
