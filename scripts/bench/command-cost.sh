@@ -43,6 +43,12 @@
 #                written into every voter's [limits] and stated in each
 #                reading's label (default 1000, the daemon's own default,
 #                set explicitly so a reading says what it ran under)
+#   FEATURELESS  1 (the default) provisions each domain from a genesis
+#                that names no feature (`--featureless-genesis`), the
+#                conditions the baseline was recorded under (9b02d3b,
+#                before any genesis named one); 0 takes the harness's
+#                default genesis, the five features on, which the
+#                baseline doesn't describe
 #   ACTIVATE     replicated features to activate once each domain is up,
 #                through `coordctl feature` (scripts/bench/activate.sh,
 #                task-d99), e.g. `early-proposal`   (default none)
@@ -66,6 +72,7 @@ WARMUP=${WARMUP:-100}
 MIX=${MIX:-put=15,get=55,contended=20,txn=5}
 STATE_ROOT=${STATE_ROOT:-/dev/shm}
 ACTIVATE=${ACTIVATE:-}
+FEATURELESS=${FEATURELESS:-1}
 INTERVAL=1
 # The admission rate every frontend runs under, set rather than left to
 # the daemon's default: the busiest frontend admits up to about 1,000 new
@@ -88,7 +95,9 @@ domain_up() {
   local dir=$1
   rm -rf "$dir"; mkdir -p "$dir"
   DOMAIN_DIR=$dir
-  "$HARNESS" provision --dir "$dir" --voters 3 --edge-port 0 > "$dir/provision.log" 2>&1 || {
+  local genesis=()
+  [ "$FEATURELESS" = 1 ] && genesis=(--featureless-genesis)
+  "$HARNESS" provision --dir "$dir" --voters 3 --edge-port 0 "${genesis[@]}" > "$dir/provision.log" 2>&1 || {
     note "command-cost.sh: provisioning $dir failed"; return 1; }
   # A snapshot every second, so the last one a voter prints is taken
   # after the load ended and counts all of it.

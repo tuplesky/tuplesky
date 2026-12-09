@@ -217,7 +217,7 @@ pub struct Provisioned {
     /// so a features-off run is labelled as one. Every description
     /// written since task-d121's C5c carries it, `true` or `false`. One
     /// from before carries none, and its genesis named no feature either,
-    /// so `None` is not alpha's: [`Provisioned::genesis_features`] reads
+    /// so `None` is not the default genesis: [`Provisioned::genesis_features`] reads
     /// the answer from the signed genesis, whichever wrote it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub featureless_genesis: Option<bool>,
@@ -290,8 +290,9 @@ pub struct Plan {
     pub max_admitted_per_second: Option<u32>,
     /// Write a genesis that names no feature, at protocol version 1, as
     /// this harness did before task-d121's C5c: a features-off control
-    /// (the qualification's T3), where `release-at-execution` and the
-    /// rule stay off. Alpha's domains never set it.
+    /// (the qualification's T3), where `release-at-execution`, the rule
+    /// and the batching features (`early-proposal`, `answer-on-release`,
+    /// `batched-round`) all stay off. The default genesis never sets it.
     pub featureless_genesis: bool,
 }
 

@@ -15,9 +15,14 @@ had to activate the first three through `coordctl feature`.
   thirds as many operations (the PR that made this change has the runs).
 - **A domain provisioned before this change** keeps what its genesis
   named. Activate the three live, in this order, while every voter is
-  up: `coordctl feature --socket "$sock" activate early-proposal`, then
-  `answer-on-release`, then `batched-round` (`batched-round` is refused
-  until `answer-on-release` is active).
+  up, through the leader's admin socket (`$sock`; a follower refuses and
+  names the leader): `coordctl feature --socket "$sock" activate
+  early-proposal`, then `answer-on-release`, then `batched-round`. Before
+  each next one, wait until `coordctl feature --socket "$sock" status`
+  shows every voter holding the last: `batched-round` is refused until
+  every voter holds `answer-on-release`, and an activation asked while
+  another is in progress is refused as busy.
+  `scripts/bench/activate.sh` does these steps for a harness domain.
 - **Mixed builds.** A voter whose build doesn't support a feature its
   domain's genesis names refuses to start, as for any genesis feature.
 - **The features-off control** (`coord-harness provision

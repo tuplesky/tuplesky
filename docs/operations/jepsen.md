@@ -429,8 +429,10 @@ The harness's genesis names `early-proposal`, `release-at-execution`,
 `answer-on-release`, `batched-round` and `decided-nothing`; alpha-rc1's
 named only `release-at-execution` and `decided-nothing`, and a build
 before task-d121 names none. Asking `features` to activate one the
-genesis already named is answered as already active. Once every voter says `voters submittable`,
-and before any activation, the nemesis and the workload, each voter's
+genesis already named is answered as already active, so a cell that
+reads a live activation starts from `featureless-genesis`. Once every
+voter says `voters submittable`, and before any activation, the nemesis
+and the workload, each voter's
 `coordctl feature status` must show exactly the features that genesis
 names, as the harness wrote it into the run directory. Otherwise the test
 fails at setup. Each voter's status then comes with its log
