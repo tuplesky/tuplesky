@@ -1,0 +1,83 @@
+{
+  "schema": "shared_checkpoint_v1",
+  "format": 2,
+  "root_context": "tuplesky coord.v1 2026-09 shared-checkpoint-root",
+  "chunk_context": "tuplesky coord.v1 2026-09 shared-checkpoint-chunk",
+  "kinds": [
+    [
+      "Manifest",
+      1536
+    ],
+    [
+      "Chunk",
+      1537
+    ]
+  ],
+  "root_hex": "26c23f6dacef66a7d038d1ac6fda11f603e0d0a90dad4e9bf9aba080fc7fa2fa",
+  "chunk_digests_hex": [
+    "7a5292cb950e85b5f27267a5c642b3d4e112995a465f620bd27fdb35fece1822"
+  ],
+  "collections": [
+    [
+      2,
+      1,
+      19
+    ],
+    [
+      3,
+      3,
+      51
+    ],
+    [
+      5,
+      3,
+      234
+    ],
+    [
+      7,
+      2,
+      60
+    ],
+    [
+      9,
+      2,
+      96
+    ],
+    [
+      10,
+      1,
+      28
+    ],
+    [
+      11,
+      1,
+      44
+    ],
+    [
+      12,
+      1,
+      98
+    ],
+    [
+      13,
+      2,
+      93
+    ],
+    [
+      14,
+      1,
+      37
+    ],
+    [
+      15,
+      1,
+      113
+    ],
+    [
+      16,
+      1,
+      37
+    ]
+  ],
+  "manifest_hex": "02010101010101010101010101010101010202020202020202020202020202020201030302010c0201130303330503ea0107023c0902600a011c0b012c0c01620d025d0e01250f0171100125010013c907020565706f6368102003030303030303030303030303030303040404040404040404040404040404047a5292cb950e85b5f27267a5c642b3d4e112995a465f620bd27fdb35fece182226c23f6dacef66a7d038d1ac6fda11f603e0d0a90dad4e9bf9aba080fc7fa2fa"
+}
