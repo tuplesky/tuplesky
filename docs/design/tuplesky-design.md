@@ -1745,7 +1745,7 @@ Use Rust 2024 and initial declared minimum 1.90 matching the selected redb. task
 | QUIC | quinn 0.11.11; quinn-proto 0.11.17 | Production runtime and matched protocol simulator; use resolved quinn-udp |
 | TLS | rustls 0.23.44, AWS-LC | Explicit provider, ordinary certificate validation and TupleSky identity |
 | Async shell | tokio 1.53.1 | Outside pure core; bounded I/O/tasks |
-| Encoding | postcard 1.1.3; serde 1.0.229; bytes 1.12.1 | Frozen bounded schemas, not ordered-key encoding |
+| Encoding | postcard 1.1.3; serde 1.0.230; bytes 1.12.1 | Frozen bounded schemas, not ordered-key encoding |
 | Digests | blake3 1.8.7 | Domain-separated command/checkpoint identity, not token/password cryptography |
 | OIDC/OAuth | openidconnect 4.1.0; oauth2 5.0.0 | Upstream client flows; not a ready-made service authorization server |
 | HTTPS client | reqwest 0.12.28 | Deliberate compatibility with selected OAuth stack; no implicit redirects/proxies |
@@ -1783,7 +1783,7 @@ quinn-proto = { version = "=0.11.17", default-features = false, features = ["rus
 rustls = { version = "=0.23.44", default-features = false, features = ["std", "aws_lc_rs"] }
 tokio = { version = "=1.53.1", default-features = false, features = ["rt-multi-thread", "macros", "net", "time", "sync", "signal", "io-util"] }
 postcard = { version = "=1.1.3", default-features = false, features = ["alloc"] }
-serde = { version = "=1.0.229", default-features = false, features = ["derive", "alloc"] }
+serde = { version = "=1.0.230", default-features = false, features = ["derive", "alloc"] }
 bytes = "=1.12.1"
 blake3 = "=1.8.7"
 openidconnect = { version = "=4.1.0", default-features = false }
