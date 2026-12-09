@@ -21,6 +21,7 @@ coord-consensus.workspace = true
 serde = { workspace = true, features = ["std"] }
 postcard.workspace = true
 blake3.workspace = true
+imbl.workspace = true
 
 [dev-dependencies]
 coord-journal-api.workspace = true

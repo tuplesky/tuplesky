@@ -18,7 +18,7 @@ use coord_journal_api::frontier::CheckpointPointerV1;
 use coord_journal_api::stream::ShardId;
 use coord_storage::journaled::{
     CommitHold, DomainStatus, DurableCadence, JournalLimits, JournaledError, JournaledStore,
-    ProjectionProfile, Submission, TransitionKind,
+    ProjectionProfile, RecoveryImage, Submission, TransitionKind,
 };
 use coord_storage::{AskCause, HoldEnds, ManualMaterializer};
 use coord_store_api::engine::LocalEngine;
@@ -148,6 +148,12 @@ impl World {
         self.store.projection_durable(A).unwrap()
     }
 
+    /// The recovery image of the projection as it stands: what the image
+    /// [`World::pointer`] names carries (task-d117, step 2).
+    fn image(&self) -> RecoveryImage {
+        self.store.recovery_image(A).expect("nothing lent")
+    }
+
     /// A pointer for a checkpoint that represents the projection as it
     /// stands.
     fn pointer(&self) -> CheckpointPointerV1 {
@@ -181,8 +187,9 @@ fn reference_kv(count: u64) -> Vec<(u16, Vec<u8>, Vec<u8>)> {
 fn crash_and_attach(
     world: World,
     profile: ProjectionProfile,
-    baseline: LocalJournalSeq,
+    image: RecoveryImage,
 ) -> Result<JournaledStore<ModelJournal, ModelEngine>, JournaledError> {
+    let baseline = image.represented();
     let (journal, mut engines) = world.store.into_parts();
     let (_, mut engine) = engines.pop().expect("one domain");
     engine.crash_and_reopen();
@@ -191,7 +198,7 @@ fn crash_and_attach(
         next.replay_projection(cadence).unwrap();
     }
     next.validate_projection(A, &engine, baseline).unwrap();
-    next.attach_with_baseline(A, shard(), engine, baseline)?;
+    next.attach_with_image(A, shard(), engine, image)?;
     Ok(next)
 }
 
@@ -230,7 +237,7 @@ fn working_commits_lost_by_a_crash_are_replayed_from_the_journal_before_the_doma
     assert!(world.projection_durable() < world.materialized());
     assert!(world.projection_durable() <= attached);
 
-    let next = crash_and_attach(world, profile, LocalJournalSeq::ZERO).unwrap();
+    let next = crash_and_attach(world, profile, RecoveryImage::initial()).unwrap();
     assert_recovered(&next, 6);
 }
 
@@ -296,7 +303,7 @@ fn sync_projections_makes_every_working_commit_durable_so_a_crash_loses_none() {
     assert_eq!(world.engine().working_commits(), 0);
     assert_eq!(world.projection_durable(), world.materialized());
     assert_eq!(kv_only(world.engine().durable_rows()), reference_kv(4));
-    let next = crash_and_attach(world, profile, LocalJournalSeq::ZERO).unwrap();
+    let next = crash_and_attach(world, profile, RecoveryImage::initial()).unwrap();
     assert_recovered(&next, 4);
 }
 
@@ -307,6 +314,7 @@ fn a_checkpoint_publication_makes_the_projection_durable_before_the_prefix_is_re
     world.commit_each(5);
     assert!(world.projection_durable() < world.materialized());
     let pointer = world.pointer();
+    let image = world.image();
     world.store.publish_checkpoint(A, &pointer).unwrap();
     // `C <= M_durable`: the crash below rolls the projection back no
     // further than the checkpoint.
@@ -315,7 +323,7 @@ fn a_checkpoint_publication_makes_the_projection_durable_before_the_prefix_is_re
     // replayed from above the retired prefix.
     world.commit_each(3);
     assert!(world.engine().working_commits() > 0);
-    let next = crash_and_attach(world, profile, pointer.represented).unwrap();
+    let next = crash_and_attach(world, profile, image).unwrap();
     assert_recovered(&next, 8);
 }
 
@@ -325,6 +333,7 @@ fn a_projection_behind_the_published_baseline_is_refused_as_invalid() {
     let mut world = World::new(profile);
     world.commit_each(3);
     let pointer = world.pointer();
+    let image = world.image();
     world.store.publish_checkpoint(A, &pointer).unwrap();
     // An empty projection in place of the one the crash left: it would
     // have to replay through the retired prefix.
@@ -337,7 +346,7 @@ fn a_projection_behind_the_published_baseline_is_refused_as_invalid() {
         Err(JournaledError::ProjectionInvalid(_))
     ));
     let refused = next
-        .attach_with_baseline(A, shard(), empty, pointer.represented)
+        .attach_with_image(A, shard(), empty, image)
         .unwrap_err();
     assert!(
         matches!(refused, JournaledError::ProjectionInvalid(_)),
@@ -512,7 +521,7 @@ fn an_idle_domain_is_synced_once_its_request_meets_no_commit() {
     assert!(!world.store.projection_volatile(A));
     assert_eq!(world.projection_durable(), world.materialized());
     assert_eq!(kv_only(world.engine().durable_rows()), reference_kv(6));
-    let next = crash_and_attach(world, profile, LocalJournalSeq::ZERO).unwrap();
+    let next = crash_and_attach(world, profile, RecoveryImage::initial()).unwrap();
     assert_recovered(&next, 6);
 }
 
@@ -565,7 +574,7 @@ fn the_attach_reports_what_it_replayed() {
     let left = world.projection_durable();
     let head = world.store.frontiers(A).unwrap().durable();
     assert!(left < head);
-    let next = crash_and_attach(world, profile, LocalJournalSeq::ZERO).unwrap();
+    let next = crash_and_attach(world, profile, RecoveryImage::initial()).unwrap();
     let replayed = next.replayed(A).expect("attached");
     assert_eq!((replayed.from, replayed.through), (left, head));
     assert_eq!(replayed.records(), head.get() - left.get());
@@ -573,7 +582,7 @@ fn the_attach_reports_what_it_replayed() {
     let mut world = World::new(profile);
     world.commit_each(3);
     world.store.sync_projections().unwrap();
-    let next = crash_and_attach(world, profile, LocalJournalSeq::ZERO).unwrap();
+    let next = crash_and_attach(world, profile, RecoveryImage::initial()).unwrap();
     assert_eq!(next.replayed(A).expect("attached").records(), 0);
     assert_eq!(next.replayed(DomainId([0xb2; 16])), None);
 }
@@ -603,6 +612,7 @@ fn a_publication_already_durable_at_its_checkpoint_forces_no_sync() {
     world.commit_each(3);
     world.store.sync_projections().unwrap();
     let pointer = world.pointer();
+    let image = world.image();
     assert_eq!(world.projection_durable(), pointer.represented);
     // Working commits after the pin, as the domain keeps committing
     // while the image is written.
@@ -616,7 +626,7 @@ fn a_publication_already_durable_at_its_checkpoint_forces_no_sync() {
         world.projection_durable() < world.materialized(),
         "the working commits after the pin stay working"
     );
-    let next = crash_and_attach(world, profile, pointer.represented).unwrap();
+    let next = crash_and_attach(world, profile, image).unwrap();
     assert_recovered(&next, 5);
 }
 
@@ -895,7 +905,7 @@ fn the_hold_is_the_pipelined_replay_profile_s_alone() {
 fn records_held_at_a_crash_are_replayed_from_the_journal() {
     let profile = ProjectionProfile::Replay(never());
     let (mut world, handle) = held(hold(100, std::time::Duration::from_secs(3600)));
-    let durable = world.projection_durable();
+    let _durable = world.projection_durable();
     journal_and_hand_off(&mut world, 2);
     world.store.request_projection_commit();
     world.store.hand_off().unwrap();
@@ -906,7 +916,7 @@ fn records_held_at_a_crash_are_replayed_from_the_journal() {
     assert!(!world.store.lent(A));
     assert_eq!(world.store.unmaterialized(A), 2);
     drop(handle);
-    let next = crash_and_attach(world, profile, durable).unwrap();
+    let next = crash_and_attach(world, profile, RecoveryImage::initial()).unwrap();
     assert_recovered(&next, 4);
 }
 

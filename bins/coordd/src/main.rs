@@ -2015,19 +2015,23 @@ fn boot_line(
     total: std::time::Duration,
 ) -> String {
     let ms = |d: std::time::Duration| d.as_secs_f64() * 1000.0;
-    let (intake, entries, keys, versions, replay) = replayed.map_or((0.0, 0, 0.0, 0, 0.0), |r| {
-        (
-            ms(r.intake_index),
-            r.intake_entries,
-            ms(r.key_index),
-            r.key_versions,
-            ms(r.took),
-        )
-    });
+    let (intake, entries, keys, versions, recovery, rows, replay) =
+        replayed.map_or((0.0, 0, 0.0, 0, 0.0, 0, 0.0), |r| {
+            (
+                ms(r.intake_index),
+                r.intake_entries,
+                ms(r.key_index),
+                r.key_versions,
+                ms(r.recovery_replay),
+                r.recovery_rows,
+                ms(r.took),
+            )
+        });
     format!(
         "boot journal_open_ms={:.1} projection_open_ms={:.1} baseline_ms={:.1} guard_scan_ms={:.1} \
 attach_ms={:.1} intake_index_ms={intake:.1} intake_entries={entries} key_index_ms={keys:.1} \
-key_versions={versions} replay_ms={replay:.1} voter_ms={:.1} total_ms={:.1}",
+key_versions={versions} recovery_replay_ms={recovery:.1} recovery_rows={rows} \
+replay_ms={replay:.1} voter_ms={:.1} total_ms={:.1}",
         ms(phases.journal_open),
         ms(phases.projection_open),
         ms(phases.baseline),

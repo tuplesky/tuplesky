@@ -66,6 +66,28 @@ fn open(journal: ModelJournal, engine: ModelEngine) -> Domain {
     JournaledDomain::new(store, DOMAIN, ballot()).expect("attached")
 }
 
+/// A domain attached at a local image's stamp, its recovery map rebuilt
+/// from the image (task-d117, step 2).
+fn open_at(
+    journal: ModelJournal,
+    engine: ModelEngine,
+    image: coord_storage::journaled::RecoveryImage,
+) -> Domain {
+    let mut store = JournaledStore::open(
+        journal,
+        CLUSTER,
+        REPLICA,
+        inc(),
+        BOOT,
+        JournalLimits::default(),
+    )
+    .unwrap();
+    store
+        .attach_with_image(DOMAIN, ShardId::new(0).unwrap(), engine, image)
+        .unwrap();
+    JournaledDomain::new(store, DOMAIN, ballot()).expect("attached")
+}
+
 /// A protocol transition, flushed and materialized.
 fn protocol(domain: &mut Domain, barriers: &mut BarrierAllocator, key: &[u8], value: &[u8]) {
     let barrier = barriers.allocate();
@@ -113,7 +135,7 @@ fn files(root: &Path) -> Vec<(String, Vec<u8>)> {
 fn image_now(domain: &Domain, images: &LocalCheckpointStore) -> CheckpointPointerV1 {
     let store = domain.store();
     let represented = store.frontiers(DOMAIN).unwrap().materialized();
-    let gated = store.reader(DOMAIN).unwrap().snapshot().unwrap();
+    let gated = store.reader(DOMAIN).unwrap().recovery_snapshot().unwrap();
     let checkpoint = export_local(
         gated.view(),
         store.origin(DOMAIN).unwrap(),
@@ -240,7 +262,11 @@ fn a_crash_before_the_pointer_leaves_the_previous_baseline() {
         &coord_checkpoint::local::InstallLocalLimits::default(),
     )
     .expect("installed");
-    let mut domain = open(journal, fresh);
+    let mut domain = open_at(
+        journal,
+        fresh,
+        checkpoint.recovery_image().expect("pinned at C"),
+    );
     protocol(&mut domain, &mut barriers, b"vote-c2", b"accepted");
     let next = domain
         .publish_local(&images, &LocalLimits::default())

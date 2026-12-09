@@ -47,13 +47,18 @@ use std::time::{Duration, Instant};
 use coord_journal_api::JournalEngine;
 use coord_journal_api::RecordOrigin;
 use coord_journal_api::frontier::CheckpointPointerV1;
+use coord_journal_api::stream::{ShardId, StorageStreamId};
 use coord_storage::JournaledDomain;
-use coord_storage::journaled::{JournaledError, PublishPhases, Published};
+use coord_storage::journaled::{
+    JournaledError, JournaledStore, PublishPhases, Published, RecoveryImage,
+};
+use coord_storage::recovery_map::WithRecovery;
 use coord_storage::view::{GatedView, ViewError};
 use coord_store_api::engine::{
     CollectionId, EngineError, ErrorClass, LocalEngine, OrderedRead, RowPage, ScanRequest,
     SnapshotSource,
 };
+use coord_types::ids::DomainId;
 use coord_types::ids::LocalJournalSeq;
 
 use crate::local::{LocalError, LocalLimits, export_local};
@@ -358,6 +363,33 @@ pub trait LocalBaseline {
     }
 }
 
+/// Attach `domain` as a node boots it (task-d117, step 2): at the baseline
+/// its journal selects, with the recovery map rebuilt from the image that
+/// baseline names in `images` and the journal above it. With no baseline,
+/// the whole journal is the redo.
+///
+/// The projection is attached as it is: one behind the baseline is
+/// refused as invalid, and reinstalling it from the image is the caller's.
+pub fn attach_at_baseline<J: JournalEngine, E: LocalEngine>(
+    store: &mut JournaledStore<J, E>,
+    images: &LocalCheckpointStore,
+    domain: DomainId,
+    shard: ShardId,
+    engine: E,
+) -> Result<StorageStreamId, BaselineError> {
+    let image = match store.recovery_baseline(domain)? {
+        Some(pointer) => {
+            let image = images.load(&pointer)?.recovery_image()?;
+            if image.represented() != pointer.represented {
+                return Err(BaselineError::Export(LocalError::NotAtItsPin));
+            }
+            image
+        }
+        None => RecoveryImage::initial(),
+    };
+    Ok(store.attach_with_image(domain, shard, engine, image)?)
+}
+
 /// Step 5: remove the images `publication` supersedes, and record what
 /// it removed and how long that took.
 ///
@@ -380,7 +412,7 @@ impl<J: JournalEngine, E: LocalEngine> LocalBaseline for JournaledDomain<J, E>
 where
     <E::Reader as SnapshotSource>::View: Send + 'static,
 {
-    type View = <E::Reader as SnapshotSource>::View;
+    type View = WithRecovery<<E::Reader as SnapshotSource>::View>;
 
     fn unreclaimed(&self) -> u64 {
         self.store().frontiers(self.domain()).map_or(0, |f| {
@@ -407,22 +439,26 @@ where
         // owes is an obligation this node has taken on and does not yet
         // hold, and an image claiming it would be a baseline missing
         // what its own pointer promised.
-        let represented = frontiers.materialized();
-        if represented <= frontiers.checkpoint() {
+        if frontiers.materialized() <= frontiers.checkpoint() {
             return Ok(None);
         }
         let origin = store.origin(domain).ok_or(BaselineError::Unattached)?;
         // The snapshot is pinned after the frontier is read, and one
-        // `&mut` owns both, so it covers at least `represented`. Being
-        // ahead of it is harmless -- the pointer retires through what
-        // it claims, never through what the image happens to contain.
-        // What is committed after the pin is not in the snapshot, so the
-        // image may be produced on another thread while it is.
+        // `&mut` owns both, so it covers at least `M` as read. A
+        // materializer on its own thread may have committed since, so it
+        // can be ahead. The image represents exactly the snapshot's stamp
+        // (task-d117, step 2): it carries the recovery map at that stamp,
+        // which the next attach lays the records after it over, so the
+        // pointer has to name the stamp the map is at, not one below it.
+        // The snapshot's stamp is materialized, so it is durable in the
+        // journal. What is committed after the pin is not in the snapshot,
+        // so the image may be produced on another thread while it is.
         let started = Instant::now();
         let view = store
             .reader(domain)
             .ok_or(BaselineError::Unattached)?
-            .snapshot()?;
+            .recovery_snapshot()?;
+        let represented = view.meta().stamp.journal_seq();
         Ok(Some(Pinned {
             view,
             origin,

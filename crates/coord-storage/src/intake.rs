@@ -439,6 +439,19 @@ impl IntakeIndex {
     /// row keyed by command, which is what the format before this one
     /// wrote.
     pub fn build<V: OrderedRead>(view: &V, stamp: u64) -> Result<Self, EngineError> {
+        Self::build_through(view, stamp, None)
+    }
+
+    /// [`IntakeIndex::build`], with the executed part holding only the
+    /// executed rows at or below `executed_through`: the index at a local
+    /// image's stamp, built over a projection that may be ahead of it
+    /// (task-d117, step 2). Executed rows are only ever added above the
+    /// frontier, so those are the rows the projection held at the image.
+    pub fn build_through<V: OrderedRead>(
+        view: &V,
+        stamp: u64,
+        executed_through: Option<ExecutionPosition>,
+    ) -> Result<Self, EngineError> {
         let recorded = view.get(Collection::MetaV1.id(), meta_fields::FORMAT_VERSION)?;
         if let Some(recorded) = &recorded
             && recorded.as_slice() != format_version_bytes()
@@ -448,7 +461,8 @@ impl IntakeIndex {
                 format!(
                     "store format {} is not this build's ({}): a store of another layout \
                      is not converted (task-d113 keyed the dependency rows by intake order; \
-                     task-d105 writes no history rows)",
+                     task-d105 writes no history rows; task-d117 keeps the protocol rows in \
+                     memory)",
                     describe(recorded),
                     STORE_FORMAT_VERSION
                 ),
@@ -491,6 +505,9 @@ impl IntakeIndex {
         })?;
         scan_all(view, Collection::ExecutionV1, |key, value| {
             let position = position_of(key)?;
+            if executed_through.is_some_and(|through| position > through) {
+                return Ok(());
+            }
             let record = decode_execution(value)?;
             index
                 .executed
@@ -672,6 +689,9 @@ pub struct IndexDelta {
     /// The same commit's changes to the key index (task-d105), which
     /// moves with this one.
     pub(crate) kv: crate::kv_index::KvDelta,
+    /// The same commit's changes to the recovery map (task-d117, step 2),
+    /// which moves with this one.
+    pub(crate) recovery: crate::recovery_map::RecoveryDelta,
     executed_added: BTreeSet<(u64, u64)>,
     executed_removed: BTreeSet<(u64, u64)>,
     /// The stamp of the index it was made over, which
@@ -686,6 +706,7 @@ impl IndexDelta {
             && self.executed_added.is_empty()
             && self.executed_removed.is_empty()
             && self.kv.is_empty()
+            && self.recovery.is_empty()
     }
 
     fn execute(&mut self, e: (u64, u64)) {

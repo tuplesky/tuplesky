@@ -30,7 +30,8 @@ use coord_journal_api::frontier::CheckpointPointerV1;
 use coord_journal_api::record::RecordBody;
 use coord_journal_api::stream::ShardId;
 use coord_storage::journaled::{
-    DurableCadence, JournalLimits, JournaledError, JournaledStore, Submission, TransitionKind,
+    DurableCadence, JournalLimits, JournaledError, JournaledStore, RecoveryImage, Submission,
+    TransitionKind,
 };
 use coord_storage::{JournaledDomain, ManualAppendHandle, ManualAppender};
 use coord_store_api::registry::Collection;
@@ -74,6 +75,16 @@ fn open(journal: ModelJournal, engine: ModelEngine) -> Domain {
     let mut store = store(journal);
     store
         .attach(DOMAIN, ShardId::new(0).unwrap(), engine)
+        .unwrap();
+    JournaledDomain::new(store, DOMAIN, ballot()).expect("attached")
+}
+
+/// A domain attached at a local image's stamp, its recovery map rebuilt
+/// from the image (task-d117, step 2).
+fn open_at(journal: ModelJournal, engine: ModelEngine, image: RecoveryImage) -> Domain {
+    let mut store = store(journal);
+    store
+        .attach_with_image(DOMAIN, ShardId::new(0).unwrap(), engine, image)
         .unwrap();
     JournaledDomain::new(store, DOMAIN, ballot()).expect("attached")
 }
@@ -148,7 +159,11 @@ fn recover(
         &InstallLocalLimits::default(),
     )
     .expect("installed");
-    open(journal, engine)
+    open_at(
+        journal,
+        engine,
+        checkpoint.recovery_image().expect("pinned at C"),
+    )
 }
 
 /// A domain with a first publication, made on this thread, and one more

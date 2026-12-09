@@ -8,6 +8,11 @@ use coord_store_api::seq::StoreSeq;
 
 use crate::intake::{IndexDelta, IntakeIndex};
 use crate::kv_index::KvIndex;
+use crate::recovery_map::{RecoveryMap, WithRecovery};
+
+/// How many times [`GatedReader::recovery_snapshot`] pins a snapshot
+/// before it gives up on the map ever matching it.
+const RECOVERY_PIN_ATTEMPTS: usize = 64;
 use crate::lowering::DurableMeta;
 
 /// Why a view was not handed out.
@@ -49,6 +54,10 @@ pub struct Frontier {
     /// The key index of the retained event rows (task-d105). It moves
     /// with the intake index: one delta carries both.
     kv: RwLock<KvIndex>,
+    /// The recovery map (task-d117, step 2): the live protocol state the
+    /// journaled store keeps in memory, at the index's stamp. One delta
+    /// carries it with the index.
+    recovery: RwLock<RecoveryMap>,
 }
 
 impl Frontier {
@@ -85,6 +94,7 @@ impl Frontier {
         self.quarantined.store(true, Ordering::Release);
         self.index_mut().clear();
         self.kv_mut().clear();
+        self.recovery_mut().clear();
     }
 
     /// Install the index an open built from the projection.
@@ -97,7 +107,30 @@ impl Frontier {
     pub(crate) fn publish_index(&self, mut delta: IndexDelta, stamp: StoreSeq) {
         let kv = std::mem::take(&mut delta.kv);
         self.kv_mut().publish(kv);
+        // The reference store keeps its rows: its deltas carry no changes
+        // to the map, which stays empty and only follows the stamp.
+        let recovery = std::mem::take(&mut delta.recovery);
+        self.recovery_mut()
+            .publish(recovery, stamp.journal_seq().get());
         self.index_mut().publish(delta, stamp.journal_seq().get());
+    }
+
+    /// Install the recovery map an attach rebuilt (task-d117, step 2).
+    pub(crate) fn install_recovery(&self, map: RecoveryMap) {
+        *self.recovery_mut() = map;
+    }
+
+    /// The recovery map as published (task-d117, step 2).
+    pub fn recovery(&self) -> RwLockReadGuard<'_, RecoveryMap> {
+        self.recovery
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn recovery_mut(&self) -> std::sync::RwLockWriteGuard<'_, RecoveryMap> {
+        self.recovery
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     /// Install the key index an open built from the projection
@@ -280,6 +313,42 @@ impl<R: SnapshotSource> GatedReader<R> {
             meta,
             Some(self.frontier.clone()),
         ))
+    }
+
+    /// Pin a snapshot as [`GatedReader::snapshot`] does, with the
+    /// recovery map as published at its stamp laid in for the protocol
+    /// rows and pending payloads (task-d117, step 2): what a reader of
+    /// those rows under the journaled store pins, the local image's export
+    /// and the recovery cut.
+    ///
+    /// The map is published before the gate moves, so it is never behind
+    /// a snapshot the gate hands out. It is ahead only when a commit
+    /// published between the pin and the map's lock, and the pin is then
+    /// taken again.
+    pub fn recovery_snapshot(&self) -> Result<GatedView<WithRecovery<R::View>>, ViewError> {
+        for _ in 0..RECOVERY_PIN_ATTEMPTS {
+            let gated = self.snapshot()?;
+            let map = self.frontier.recovery().clone();
+            if map.stamp() == gated.store_seq().journal_seq().get() {
+                let (view, meta, gate) = gated.into_parts();
+                return Ok(GatedView::with_gate(
+                    WithRecovery::new(view, map),
+                    meta,
+                    gate,
+                ));
+            }
+        }
+        Err(ViewError::Engine(EngineError::new(
+            coord_store_api::engine::ErrorClass::Busy,
+            "the projection moved on under every attempt to pin it with the recovery map",
+        )))
+    }
+
+    /// A copy of the recovery map as published (task-d117, step 2): for
+    /// checking it against what a replay rebuilds, and for diagnostics.
+    /// Readers pin it with a snapshot ([`GatedReader::recovery_snapshot`]).
+    pub fn recovery_map(&self) -> RecoveryMap {
+        self.frontier.recovery().clone()
     }
 
     /// A copy of the index by command as published (task-d113): for

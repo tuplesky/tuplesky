@@ -177,7 +177,12 @@ impl Collection {
 /// `4`: `kv_history_v1` is not written. A key's versions are its event
 /// rows in `events_v1`, found through a key index held in memory
 /// (task-d105). A store holding a history row is of format 3 or before.
-pub const STORE_FORMAT_VERSION: u32 = 4;
+///
+/// `5` (task-d117, step 2): the journaled store writes no `protocol_v1` row
+/// and no `pending_payload_v1` row to its projection. They are kept in an
+/// in-memory recovery map, carried by the local image and rebuilt from it
+/// and the journal above it. The reference store keeps its rows in either.
+pub const STORE_FORMAT_VERSION: u32 = 5;
 
 /// ASCII field names used as keys inside `meta_v1`.
 pub mod meta_fields {

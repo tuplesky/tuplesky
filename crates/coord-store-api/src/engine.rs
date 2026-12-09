@@ -198,6 +198,23 @@ pub trait OrderedRead {
     ) -> Result<RowPage, EngineError>;
 }
 
+/// A shared reference reads as what it refers to: a reader that lays
+/// something over a view (the recovery map, task-d117) borrows the view
+/// rather than owning it.
+impl<T: OrderedRead + ?Sized> OrderedRead for &T {
+    fn get(&self, collection: CollectionId, key: &[u8]) -> Result<Option<Vec<u8>>, EngineError> {
+        (**self).get(collection, key)
+    }
+
+    fn scan_page(
+        &self,
+        collection: CollectionId,
+        request: &ScanRequest,
+    ) -> Result<RowPage, EngineError> {
+        (**self).scan_page(collection, request)
+    }
+}
+
 /// The unique write transaction. Not `Send`: it lives inside one worker job
 /// and never crosses an await.
 pub trait WriteTxn: OrderedRead + Sized {
