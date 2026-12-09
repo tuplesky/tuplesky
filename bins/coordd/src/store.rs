@@ -764,6 +764,25 @@ impl Opened {
             None => None,
         };
         let represented = baseline.map_or(LocalJournalSeq::ZERO, |pointer| pointer.represented);
+        // The recovery map at `C` (task-d117, step 2): the image's protocol
+        // rows and pending payloads, which the attach lays `(C, J]` over.
+        let recovery = match &image {
+            Some(image) => image.recovery_image().map_err(|e| StoreError::Refused {
+                root: show(&checkpoint_root),
+                reason: format!("the local image's recovery rows could not be read: {e}"),
+            })?,
+            None => coord_storage::journaled::RecoveryImage::initial(),
+        };
+        if recovery.represented() != represented {
+            return Err(StoreError::Refused {
+                root: show(&checkpoint_root),
+                reason: format!(
+                    "the local image is pinned at {} and its pointer represents {}",
+                    recovery.represented().get(),
+                    represented.get()
+                ),
+            });
+        }
         phases.baseline = reading.elapsed();
         let generation = if store.projection_profile() == ProjectionProfile::Strict {
             refuse_if_invalid(&store, domain_id, generation, represented)?
@@ -791,7 +810,7 @@ impl Opened {
         // on every restart of a node that had once crossed its threshold.
         let attaching = std::time::Instant::now();
         store
-            .attach_with_baseline(domain_id, shard, engine, represented)
+            .attach_with_image(domain_id, shard, engine, recovery)
             .map_err(|e| StoreError::Refused {
                 root: show(&directory),
                 reason: format!("the projection could not be attached to the journal: {e:?}"),

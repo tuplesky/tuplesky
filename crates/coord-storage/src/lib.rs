@@ -112,6 +112,7 @@ pub mod persistence;
 pub mod pipeline;
 pub mod policy;
 pub mod protocol;
+pub mod recovery_map;
 pub mod retry;
 pub mod speculate;
 pub mod sync;

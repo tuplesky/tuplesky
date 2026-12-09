@@ -27,6 +27,7 @@ use coord_storage::journaled::{
     DomainStatus, JournalLimits, JournaledStore, Submission, TransitionKind,
 };
 use coord_storage::protocol::{RecoveredProtocol, catch_up_entry, read_protocol};
+use coord_storage::recovery_map::WithRecovery;
 use coord_storage::views::ViewBudget;
 use coord_storage::{GroupLimits, StoreWorker};
 use coord_store_api::engine::{LocalEngine, OrderedRead, ScanRequest, SnapshotSource, WriteTxn};
@@ -145,10 +146,41 @@ fn rows<V: OrderedRead>(view: &V, collection: Collection) -> Vec<(Vec<u8>, Vec<u
     out
 }
 
-/// The dependency and proposal rows a projection holds, as (key, value).
-fn intake_rows<R: SnapshotSource>(raw: &R) -> Vec<(Vec<u8>, Vec<u8>)> {
-    let view = raw.snapshot().unwrap();
-    rows(&view, Collection::ProtocolV1)
+/// A store's rows: its projection's, and under the journaled store the
+/// protocol rows and pending payloads from its recovery map as published
+/// (task-d117, step 2).
+enum Rows {
+    Projection(<Raw as SnapshotSource>::View),
+    WithMap(WithRecovery<<Raw as SnapshotSource>::View>),
+}
+
+impl OrderedRead for Rows {
+    fn get(
+        &self,
+        collection: coord_core::effect::CollectionId,
+        key: &[u8],
+    ) -> Result<Option<Vec<u8>>, coord_store_api::engine::EngineError> {
+        match self {
+            Rows::Projection(view) => view.get(collection, key),
+            Rows::WithMap(view) => view.get(collection, key),
+        }
+    }
+
+    fn scan_page(
+        &self,
+        collection: coord_core::effect::CollectionId,
+        request: &ScanRequest,
+    ) -> Result<coord_store_api::engine::RowPage, coord_store_api::engine::EngineError> {
+        match self {
+            Rows::Projection(view) => view.scan_page(collection, request),
+            Rows::WithMap(view) => view.scan_page(collection, request),
+        }
+    }
+}
+
+/// The dependency and proposal rows a store holds, as (key, value).
+fn intake_rows<V: OrderedRead>(view: &V) -> Vec<(Vec<u8>, Vec<u8>)> {
+    rows(view, Collection::ProtocolV1)
         .into_iter()
         .filter(|(k, _)| matches!(intake::parse(k), ProtocolKey::Intake { .. }))
         .collect()
@@ -353,6 +385,19 @@ impl Store {
         }
     }
 
+    /// The store's rows, under no gate: the projection's, with the
+    /// journaled store's recovery map as published (task-d117, step 2).
+    fn rows(&self) -> Rows {
+        let view = self.raw().snapshot().unwrap();
+        match self {
+            Store::Journaled { store, .. } => Rows::WithMap(WithRecovery::new(
+                view,
+                store.as_ref().unwrap().reader(A).unwrap().recovery_map(),
+            )),
+            Store::Worker { .. } => Rows::Projection(view),
+        }
+    }
+
     /// A raw reader of the projection, under no gate.
     fn raw(&self) -> Raw {
         match self {
@@ -375,7 +420,7 @@ impl Store {
     fn assert_index_is_the_rows(&self, what: &str) {
         let reader = self.reader();
         let published = reader.intake_index();
-        let snapshot = self.raw().snapshot().unwrap();
+        let snapshot = self.rows();
         let rebuilt = IntakeIndex::build(&snapshot, published.stamp()).unwrap();
         assert_eq!(published, rebuilt, "{what}: the index is not the rows'");
     }
@@ -594,7 +639,7 @@ fn under_load(mut store: Store, seed: u64, steps: usize) {
     // command's row is gone before its new one comes. An executed
     // command's moved to `decided_v1` at its execution (task-d113, step 2,
     // the bound), so the intake part holds only the others.
-    let dependency_rows = intake_rows(&store.raw())
+    let dependency_rows = intake_rows(&store.rows())
         .into_iter()
         .filter(|(k, _)| k.get(8) == Some(&DEPENDENCY_TAG))
         .count();
@@ -604,7 +649,7 @@ fn under_load(mut store: Store, seed: u64, steps: usize) {
         .filter(|c| model.executed.contains_key(c))
         .count();
     assert_eq!(dependency_rows, model.deps.len() - executed_records);
-    let decided = rows(&store.raw().snapshot().unwrap(), Collection::DecidedV1).len();
+    let decided = rows(&store.rows(), Collection::DecidedV1).len();
     assert_eq!(decided, executed_records, "each executed record moved once");
     assert!(
         executed_records > 0,
@@ -646,7 +691,7 @@ fn two_taken_in() -> (Store, CommandId, CommandId) {
 #[test]
 fn an_accept_rewrite_stays_in_place_under_its_intake_key() {
     let (mut store, c1, c2) = two_taken_in();
-    let before = intake_rows(&store.raw());
+    let before = intake_rows(&store.rows());
     // Records 3 and 4 took the two commands in, each row first in its
     // record.
     let at = |seq| IntakeOrder { seq, ordinal: 0 };
@@ -666,7 +711,7 @@ fn an_accept_rewrite_stays_in_place_under_its_intake_key() {
         dependency_update(epoch(), &c1, &accepted).unwrap(),
     ]);
     store.materialize();
-    let after = intake_rows(&store.raw());
+    let after = intake_rows(&store.rows());
     let c1_rows: Vec<_> = after
         .iter()
         .filter(|(k, _)| matches!(intake::parse(k), ProtocolKey::Intake { command, .. } if command == c1))
@@ -706,7 +751,7 @@ fn the_leaders_proposal_row_is_keyed_by_intake_order_too() {
     ]);
     store.materialize();
     let e = epoch().to_be_bytes();
-    let keys: Vec<_> = intake_rows(&store.raw())
+    let keys: Vec<_> = intake_rows(&store.rows())
         .into_iter()
         .map(|(k, _)| k)
         .collect();
@@ -718,7 +763,7 @@ fn the_leaders_proposal_row_is_keyed_by_intake_order_too() {
         ]
     );
     // Nothing is left under the key the machine names it by.
-    let raw = store.raw().snapshot().unwrap();
+    let raw = store.rows();
     assert!(
         raw.get(Collection::ProtocolV1.id(), &dependency_key(epoch(), &c))
             .unwrap()
@@ -764,7 +809,7 @@ fn a_recovery_cut_over_an_unmaterialized_dependency_delete_does_not_read_the_row
     );
     store.materialize();
     assert_eq!(store.recovered(), summary);
-    assert_eq!(intake_rows(&store.raw()).len(), 1);
+    assert_eq!(intake_rows(&store.rows()).len(), 1);
 }
 
 #[test]
@@ -812,7 +857,7 @@ fn a_commit_whose_outcome_is_not_known_settled_either_way_leaves_the_index_as_th
         ]);
         store.materialize();
         store.assert_index_is_the_rows(&what);
-        let rows = intake_rows(&store.raw());
+        let rows = intake_rows(&store.rows());
         assert_eq!(rows.len(), 2, "{what}: {rows:?}");
     }
 }
@@ -889,7 +934,7 @@ fn loaded(materialize_every: usize) -> (Store, Vec<RawRow>) {
         }
     }
     store.materialize();
-    let rows = intake_rows(&store.raw());
+    let rows = intake_rows(&store.rows());
     (store, rows)
 }
 
@@ -926,7 +971,7 @@ fn a_replay_of_the_journal_suffix_writes_the_same_keys_as_the_first_lowering() {
         }
         // The suffix is replayed by the attach.
         store.restart();
-        let replayed = intake_rows(&store.raw());
+        let replayed = intake_rows(&store.rows());
         assert_eq!(replayed, first, "materialized every {every}: other keys");
         store.assert_index_is_the_rows("after the replay");
     }
@@ -946,7 +991,10 @@ fn a_replay_of_the_journal_suffix_writes_the_same_keys_as_the_first_lowering() {
     )
     .unwrap();
     fresh.attach(A, shard(), ModelEngine::new()).unwrap();
-    assert_eq!(intake_rows(&fresh.projection(A).unwrap().reader()), first);
+    assert_eq!(
+        intake_rows(fresh.reader(A).unwrap().recovery_snapshot().unwrap().view()),
+        first
+    );
 }
 
 #[test]
@@ -970,7 +1018,7 @@ fn a_store_of_the_other_layout_is_refused_with_the_reason() {
         assert!(
             refused
                 .diagnostic
-                .contains(&format!("store format {format} is not this build's (4)")),
+                .contains(&format!("store format {format} is not this build's (5)")),
             "{refused:?}"
         );
     }
@@ -1006,13 +1054,14 @@ fn a_store_of_the_other_layout_is_refused_with_the_reason() {
         JournalLimits::default(),
     )
     .unwrap();
+    // The journaled store keeps no protocol row in its projection at all
+    // (task-d117, step 2), and refuses one that holds any before reading
+    // its keys.
     let refused = store
         .attach(A, shard(), old())
         .expect_err("refused at attach");
     assert!(
-        refused
-            .to_string()
-            .contains("dependency rows keyed by command"),
+        refused.to_string().contains("holds protocol_v1 rows"),
         "{refused}"
     );
     // Recording nothing, with an executed row keyed by command: the format
@@ -1191,7 +1240,7 @@ fn deleting_the_first_of_two_executed_commands_that_share_a_prefix_keeps_the_sec
         // Rule (a): a payload put of an executed command writes nothing.
         store.protocol(vec![payload_update(&second, &payload_of(2)).unwrap()]);
         store.materialize();
-        let raw = store.raw().snapshot().unwrap();
+        let raw = store.rows();
         assert!(
             rows(&raw, Collection::PendingPayloadV1).is_empty(),
             "rule (a)"
@@ -1223,7 +1272,7 @@ fn a_command_touched_again_after_its_row_was_trimmed_by_intake_key_has_none() {
             ]);
         }
         store.materialize();
-        let [trimmed] = keys_of(&intake_rows(&store.raw()), c1)
+        let [trimmed] = keys_of(&intake_rows(&store.rows()), c1)
             .try_into()
             .expect("one row");
         // The trim step: c1's row, named by its intake key.
@@ -1237,15 +1286,15 @@ fn a_command_touched_again_after_its_row_was_trimmed_by_intake_key_has_none() {
         let accepted = record(Phase::Accept, &[c2]);
         store.protocol(vec![dependency_update(epoch(), &c1, &accepted).unwrap()]);
         store.materialize();
-        let [now] = keys_of(&intake_rows(&store.raw()), c1)
+        let [now] = keys_of(&intake_rows(&store.rows()), c1)
             .try_into()
             .expect("one row");
         assert!(now > trimmed, "a later intake key, not the trimmed one");
         store.assert_index_is_the_rows("after the put");
         store.protocol(vec![dependency_delete(epoch(), &c1)]);
         store.materialize();
-        assert!(keys_of(&intake_rows(&store.raw()), c1).is_empty());
-        assert_eq!(keys_of(&intake_rows(&store.raw()), c2).len(), 1);
+        assert!(keys_of(&intake_rows(&store.rows()), c1).is_empty());
+        assert_eq!(keys_of(&intake_rows(&store.rows()), c2).len(), 1);
         store.assert_index_is_the_rows("after the delete");
     }
 }
@@ -1341,7 +1390,7 @@ fn a_cut_whose_snapshot_is_one_commit_ahead_of_the_take_back_lays_its_rows_where
     store.hand_off().unwrap();
     assert!(handle.run());
     store.drain().unwrap();
-    let gated = store.reader(A).unwrap().snapshot().unwrap();
+    let gated = store.reader(A).unwrap().recovery_snapshot().unwrap();
     assert_eq!(
         read_protocol(gated.view(), epoch(), ViewBudget::default())
             .unwrap()

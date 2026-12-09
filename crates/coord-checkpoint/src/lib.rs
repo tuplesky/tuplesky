@@ -101,7 +101,7 @@ pub use handoff::{
 };
 pub use maintain::{
     BaselineError, LocalBaseline, Phases, Pinned, Publication, QueuedPointer, Written,
-    reclaim_local,
+    attach_at_baseline, reclaim_local,
 };
 pub use store::{LocalCheckpointStore, SharedImageStore, StoreError};
 

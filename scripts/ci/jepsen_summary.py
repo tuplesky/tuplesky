@@ -127,6 +127,7 @@ BOOT_FIELDS = (
     ("guard_scan_ms", "Guard scan"),
     ("intake_index_ms", "Intake index"),
     ("key_index_ms", "Key index"),
+    ("recovery_replay_ms", "Recovery replay"),
     ("replay_ms", "Replay"),
     ("attach_ms", "Attach in all"),
     ("voter_ms", "Voter"),

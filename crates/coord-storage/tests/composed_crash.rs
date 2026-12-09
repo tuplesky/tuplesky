@@ -149,7 +149,9 @@ fn rows<J: coord_journal_api::engine::JournalEngine, E: LocalEngine>(
     store: &JournaledStore<J, E>,
     domain: DomainId,
 ) -> Rows {
-    let gated = store.reader(domain).unwrap().snapshot().unwrap();
+    // The protocol rows and pending payloads from the recovery map
+    // (task-d117, step 2).
+    let gated = store.reader(domain).unwrap().recovery_snapshot().unwrap();
     let mut out = Vec::new();
     for collection in Collection::ALL {
         let mut resume = None;

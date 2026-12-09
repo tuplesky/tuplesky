@@ -1849,7 +1849,7 @@ Common schema owns stable logical collection IDs, canonical values and reviewed 
 
 Protocol state cannot be reduced to a Raft-like last_applied: application snapshots do not recreate unresolved dependency/vote obligations. Physical placement is adapter-private; logical schema/index maintenance is common.
 
-*Proposed by task-d117's design step ([Section 17.17](#s17-17)), not built:* the per-command protocol rows (`protocol_v1`'s dependency and proposal rows, `pending_payload_v1`), the retry rows (`retry_v1`, `retry_floor_v1`) and executed history (`execution_v1`, `payload_v1`, `decided_v1`) leave the projection. Its first code step is built: `meta_v1` is written once a commit (point 5). Each of its code steps amends this table as it lands.
+*Proposed by task-d117's design step ([Section 17.17](#s17-17)):* the per-command protocol rows (`protocol_v1`'s dependency and proposal rows, `pending_payload_v1`), the retry rows (`retry_v1`, `retry_floor_v1`) and executed history (`execution_v1`, `payload_v1`, `decided_v1`) leave the projection. Its first two code steps are built: `meta_v1` is written once a commit (point 5), and the journaled store's projection holds no `protocol_v1` or `pending_payload_v1` row at all (store format 5): they are kept in the recovery map in memory, carried by the local image and rebuilt from it and the journal above it (point 2). The reference store keeps its rows. Each of its code steps amends this table as it lands.
 
 *Amended by task-d113's design step: the payload, dependency and executed rows keyed by order.* This is a design step; nothing below is built. The table above keeps today's keys until the code step lands.
 
@@ -2597,7 +2597,7 @@ Bound backlog, retained bytes, per-domain transitions, memory indexes, rewrite a
 | SharedCheckpointV1 | Agreed common state/floor and catch-up lineage, not unrelated local promises/obligations |
 | Observer snapshot | Declared capability's common state/history and finalized cursor; may not even be full MVCC |
 
-*Under task-d117's design step ([Section 17.17](#s17-17)), not built:* the local image carries the recovery map, the retry window and the history tail beside the application state, and names the history segments below its boundary; the shared image carries the retry window and the history digest in place of `payload_v1` and `execution_v1`.
+*Under task-d117's design step ([Section 17.17](#s17-17)):* the local image carries the recovery map, the retry window and the history tail beside the application state, and names the history segments below its boundary; the shared image carries the retry window and the history digest in place of `payload_v1` and `execution_v1`. **Built for the recovery map** (step 2): the image carries it as its rows of `protocol_v1` and `pending_payload_v1`, as before, so its format does not change, and it represents exactly the stamp it was pinned at, which is the map's.
 
 Local checkpoints are same-engine lifecycle artifacts, not migration interfaces. Restoring a common/observer image cannot reset an existing voter's obligations. Logical encodings aid verification but imply no conversion command.
 
@@ -2655,7 +2655,7 @@ Previously durable-prefix damage is not normal torn tail. Pin/test engine recove
 <a id="s17-17"></a>
 ### 17.17 Protocol state in the journal only
 
-*Added by task-d117's design step: proposal 2 of [the batching rule](tuplesky-batching-rule.md#41-proposal-2-protocol-state-in-the-journal-only-lever-7).* This is a design step; nothing below is built. Sections 17.1, 17.3.4 and 17.16 keep today's text until each code step lands, and each step amends them as it lands.
+*Added by task-d117's design step: proposal 2 of [the batching rule](tuplesky-batching-rule.md#41-proposal-2-protocol-state-in-the-journal-only-lever-7).* Code steps 1 and 2 are built (points 5 and 2); steps 3 and 4 are not. Sections 17.1, 17.3.4 and 17.16 keep today's text until each code step lands, and each step amends them as it lands.
 
 **Why.** The owner's rule: "Journal and store are for recovery. Storing command state individually, paying a storage round trip per command, is not batching." The audit against it (#185, [6835865051](https://github.com/tuplesky/tuplesky/pull/185#issuecomment-6835865051)) counted about 14 rows a command at a follower, 2 of them application rows. Every other row is a copy of what the journal already holds, written so that a restart, a donor or a resolve can read it.
 
@@ -2734,6 +2734,13 @@ About 11.8 of a follower's 13.9 rows a command leave, 85%. What stays is 2 appli
   - Nothing on the loop reads it while the domain runs: a campaign's report comes from the machine's ledger, which reads no rows (task-d77).
 - **CPU (inferred):** an insert or removal in a persistent map for each protocol update, about 0.3 to 0.5 µs, at about 8 updates a command: 2 to 4 µs a command a voter, against the redb rows' share of the materializer.
 - **Not taken:** a plain map copied at each pin. It would cost a copy of the whole map, 6 MB and up, a publication on the materializer's thread, and the pin would have to wait for the materializer to reach a commit boundary.
+- **Built** by the second code step (`coord-storage/src/recovery_map.rs`), with these choices and one part left:
+  - **The map** is `imbl::OrdMap` (MPL-2.0), one for `protocol_v1` and one for `pending_payload_v1`, keyed and valued by shared byte slices, so a node a version shares is copied by pointer. It lives on the read gate beside the index.
+  - **The lowering** keeps a commit's protocol rows and pending payloads as the commit's changes to the map (`Lowered::diverting`), reads them back from there over the map, and leaves them out of the rows it writes. The changes ride in the index's delta, so they are published with the commit, held with `pending_meta` on an uncertain commit, and dropped with a refused one, as the index's are. A quarantine clears the map.
+  - **Every reader of the two collections** reads them through a view that lays the map over the projection (`WithRecovery`). `GatedReader::recovery_snapshot` pins a snapshot with the map as published at its stamp, and pins again if a commit published between the two. The recovery cut and the local image's pin read through it; `read_protocol`, the intake index's build and the image's export are unchanged.
+  - **The local image** carries the map as its rows of the two collections, so `LocalRecoveryCheckpointV1`'s format does not change. Its pointer now represents exactly the stamp of the snapshot it was pinned at, which is the map's: before, it represented `M` as read, and the snapshot could be a commit ahead. A pointer queued for a stamp a materializer's commit reached before the store took it back waits for the take-back. An install leaves the map's rows out of the projection.
+  - **Boot** (`attach_with_image`): the index is built at `C`, its intake part from the image's rows and its executed part from the executed rows through the image's frontier; `(C, M]` is lowered into the map and the index alone (`Lowered::memory_only`), and `(M, J]` as the replay always was. The records from the image must lead to the projection's stamp, or the attach refuses the projection. The boot line reports `recovery_replay_ms` and `recovery_rows`. A projection holding a protocol row is refused before anything is replayed into it.
+  - **Not yet: at most two Syncs.** Since task-d121 a follower's recovery reads the counted stores of every durable Sync (`durable_counted` in `Follower::recover_with_syncs`), not only the two this point names. Dropping the others needs that checked first, so the map keeps every Sync, as the rows did: what grows with leader changes is now in memory and in each image, as it was on disk.
 
 **3. Executed history: a buffer, then segments.**
 - **What executed history is:** for each position, the execution record (command, revision, result digest), the payload, and this node's decided record (the dependency row moved at execution, node-private, with its epoch). Today they are `execution_v1`, `payload_v1` and `decided_v1`.
@@ -2892,7 +2899,7 @@ About 11.8 of a follower's 13.9 rows a command leave, 85%. What stays is 2 appli
 
 **10. The order of the code steps.** One PR each, each with its own pair (the counting build's bytes by table, and the materializer's µs a command at each voter) and its crash tests:
 1. **`meta_v1` once a commit.** No format change. Built.
-2. **Live protocol state in the recovery map,** with the image's recovery section and the recovery replay. Node-private only: no image shared, no common hash changed. It needs task-j05's composed matrix on the carry first.
+2. **Live protocol state in the recovery map,** with the image's recovery section and the recovery replay. Node-private only: no image shared, no common hash changed. It needs task-j05's composed matrix on the carry first. Built, except the bound of two Syncs (point 2).
 3. **The retry window,** with the request beside each result. It changes the common hash's `retry_v1` and both images. It goes before step 4, so that step 4 owes resolve nothing.
 4. **Executed history in segments,** with the history digest in the floor's root.
 

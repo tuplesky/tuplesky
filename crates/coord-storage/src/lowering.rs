@@ -11,6 +11,7 @@ use coord_types::identity::{Digest32, HashDomain};
 use coord_types::ids::{ConfigurationEpoch, ExecutionPosition};
 
 use crate::intake::{Assigned, Assigner};
+use crate::recovery_map::{RecoveryDelta, diverted};
 use serde::{Deserialize, Serialize};
 
 /// Digest of one batch bound to its guard context.
@@ -213,6 +214,13 @@ pub fn lower_record<W: WriteTxn>(
 ///
 /// A row this commit has written is read from here; any other from the
 /// transaction, which holds none of this commit's rows yet.
+///
+/// Under the journaled store the protocol rows and the pending payloads go
+/// to the recovery map instead (task-d117, step 2;
+/// [`crate::recovery_map`]): they are kept as the commit's
+/// [`RecoveryDelta`], read from there, and left out of
+/// [`Lowered::updates`]. The base it lowers over then reads them from the
+/// map ([`crate::recovery_map::WithRecovery`]).
 #[derive(Debug, Default)]
 pub struct Lowered {
     writes: Vec<StoreUpdate>,
@@ -221,6 +229,27 @@ pub struct Lowered {
     /// nothing; a commit touches a handful of collections, found by a
     /// scan.
     at: Vec<(CollectionId, HashMap<Vec<u8>, usize>)>,
+    /// Where the rows go.
+    mode: Mode,
+    /// The commit's changes to the recovery map, unless every row goes to
+    /// the projection.
+    recovery: RecoveryDelta,
+}
+
+/// Where a [`Lowered`]'s rows go.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Mode {
+    /// Every row to the projection: the reference store's layout.
+    #[default]
+    Projection,
+    /// The protocol rows and pending payloads to the recovery map, the
+    /// rest to the projection.
+    Diverting,
+    /// The protocol rows and pending payloads to the recovery map, and
+    /// nothing else: the records between the local image and the
+    /// projection's stamp, whose other rows the projection holds already
+    /// (Section 17.17, boot step 5).
+    MemoryOnly,
 }
 
 /// Rows a collection's index is sized for when a commit first writes to
@@ -240,9 +269,36 @@ fn written(
 }
 
 impl Lowered {
-    /// Nothing lowered yet.
+    /// Nothing lowered yet: every row to the projection.
     pub fn new() -> Self {
         Lowered::default()
+    }
+
+    /// Nothing lowered yet: the protocol rows and pending payloads to the
+    /// recovery map at `base`, the rest to the projection.
+    pub fn diverting(base: u64) -> Self {
+        Lowered {
+            mode: Mode::Diverting,
+            recovery: RecoveryDelta::over(base),
+            ..Lowered::default()
+        }
+    }
+
+    /// Nothing lowered yet: the protocol rows and pending payloads to the
+    /// recovery map at `base`, and nothing to the projection or the key
+    /// index, which hold the records' other rows already.
+    pub fn memory_only(base: u64) -> Self {
+        Lowered {
+            mode: Mode::MemoryOnly,
+            recovery: RecoveryDelta::over(base),
+            ..Lowered::default()
+        }
+    }
+
+    /// The changes to the recovery map lowered so far, taken.
+    pub fn take_recovery(&mut self) -> RecoveryDelta {
+        let base = RecoveryDelta::over(0);
+        std::mem::replace(&mut self.recovery, base)
     }
 
     /// Lower the record at `seq` as [`lower_record`] does, reading `base`
@@ -257,16 +313,36 @@ impl Lowered {
         for (i, update) in updates.iter().enumerate() {
             let ordinal = u32::try_from(i)
                 .map_err(|_| EngineError::new(ErrorClass::Limit, "a record of too many updates"))?;
-            let (writes, at) = (&self.writes, &self.at);
+            let (writes, at, recovery) = (&self.writes, &self.at, &self.recovery);
+            let to_map = self.mode != Mode::Projection;
             // A row this commit has written is read from here, any other
             // from `base`: the key index's old value (task-d105) and the
             // assignment's reads alike.
-            let overlay = |collection: CollectionId, key: &[u8]| match written(at, collection, key)
-            {
-                Some(i) => Ok(writes[i].value.clone()),
-                None => base.get(collection, key),
+            let overlay = |collection: CollectionId, key: &[u8]| {
+                if to_map && diverted(collection) {
+                    return match recovery.row(collection, key) {
+                        Some(value) => Ok(value.map(<[u8]>::to_vec)),
+                        None => base.get(collection, key),
+                    };
+                }
+                match written(at, collection, key) {
+                    Some(i) => Ok(writes[i].value.clone()),
+                    None => base.get(collection, key),
+                }
             };
-            assigner.observe_kv(update, |key| overlay(update.collection, key))?;
+            if self.mode != Mode::MemoryOnly {
+                assigner.observe_kv(update, |key| overlay(update.collection, key))?;
+            } else if update.collection == Collection::ExecutedV1.id() && update.value.is_none() {
+                // Memory-only, the executed rows are read at `M`, after
+                // every record lowered here: a command un-executed between
+                // would read as never executed to the records before it
+                // (#d117 review). No writer deletes an executed row, so
+                // a record that does is refused rather than guessed at.
+                return Err(EngineError::new(
+                    ErrorClass::Corrupt,
+                    "a record between the local image and the projection un-executes a command",
+                ));
+            }
             let assigned = assigner.assign(seq, ordinal, update, overlay)?;
             match assigned {
                 Assigned::AsIs => self.keep(update.clone()),
@@ -297,6 +373,15 @@ impl Lowered {
     /// the commit leaves the same rows; the key index saw every one of
     /// them as it was assigned, before it got here.
     fn keep(&mut self, update: StoreUpdate) {
+        match self.mode {
+            Mode::Projection => {}
+            Mode::Diverting | Mode::MemoryOnly if diverted(update.collection) => {
+                self.recovery.keep(update);
+                return;
+            }
+            Mode::Diverting => {}
+            Mode::MemoryOnly => return,
+        }
         let place = self.writes.len();
         let rows = match self.at.iter().position(|(c, _)| *c == update.collection) {
             Some(i) => &mut self.at[i].1,

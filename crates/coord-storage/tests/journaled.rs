@@ -257,7 +257,7 @@ fn journal_durability_and_materialization_are_separate_facts_and_visibility_foll
 
     // The record is durable in the journal and still invisible: the gated
     // view proves the materialized frontier, not the journal's.
-    let gated = world.store.reader(A).unwrap().snapshot().unwrap();
+    let gated = world.store.reader(A).unwrap().recovery_snapshot().unwrap();
     assert_eq!(
         coord_storage::protocol::read_promise(gated.view(), epoch()).unwrap(),
         None
@@ -275,7 +275,7 @@ fn journal_durability_and_materialization_are_separate_facts_and_visibility_foll
             journal_seq: seq(3),
         }]
     );
-    let gated = world.store.reader(A).unwrap().snapshot().unwrap();
+    let gated = world.store.reader(A).unwrap().recovery_snapshot().unwrap();
     assert_eq!(
         coord_storage::protocol::read_promise(gated.view(), epoch())
             .unwrap()
@@ -547,7 +547,7 @@ fn a_recovery_cut_held_behind_materialization_still_summarizes_every_voting_obli
     assert_eq!(world.store.frontiers(A).unwrap().durable(), seq(4));
 
     // The projection alone omits the obligation.
-    let gated = world.store.reader(A).unwrap().snapshot().unwrap();
+    let gated = world.store.reader(A).unwrap().recovery_snapshot().unwrap();
     let materialized = read_protocol(gated.view(), epoch(), ViewBudget::default()).unwrap();
     assert!(materialized.records.is_empty());
     assert_eq!(materialized.promise.unwrap().promised, ballot(7));
@@ -566,7 +566,7 @@ fn a_recovery_cut_held_behind_materialization_still_summarizes_every_voting_obli
     // Materializing the suffix produces exactly the same summary: the cut
     // anticipated the state, it did not invent any.
     world.store.materialize().unwrap();
-    let gated = world.store.reader(A).unwrap().snapshot().unwrap();
+    let gated = world.store.reader(A).unwrap().recovery_snapshot().unwrap();
     assert_eq!(
         read_protocol(gated.view(), epoch(), ViewBudget::default()).unwrap(),
         summary
@@ -836,7 +836,7 @@ fn replay_restores_the_exact_state_results_and_events_from_the_records_alone() {
 fn the_journaled_stores_open_builds_the_key_index_from_the_projection() {
     for materialize_inline in [true, false] {
         let next = workload_store(materialize_inline);
-        let view = next.reader(A).unwrap().snapshot().unwrap();
+        let view = next.reader(A).unwrap().recovery_snapshot().unwrap();
         let live = view
             .with_kv_index(coord_storage::kv_index::KvIndex::clone)
             .unwrap();
@@ -1384,6 +1384,7 @@ fn a_projection_ahead_of_the_journal_is_refused_rather_than_repaired() {
 /// ending boot saw it.
 fn end_a_boot_with_a_baseline() -> (
     CheckpointPointerV1,
+    coord_storage::journaled::RecoveryImage,
     ModelJournal,
     ModelEngine,
     LocalJournalSeq,
@@ -1403,6 +1404,7 @@ fn end_a_boot_with_a_baseline() -> (
         manifest_digest: Digest32([0x5a; 32]),
         checkpoint_id: Digest32([0x5b; 32]),
     };
+    let image = world.store.recovery_image(A).expect("taken back");
     world.store.publish_checkpoint(A, &pointer).unwrap();
     for step in 4..=6u64 {
         world.protocol(A, ballot(step), promise(step));
@@ -1411,12 +1413,12 @@ fn end_a_boot_with_a_baseline() -> (
     let durable = world.store.frontiers(A).unwrap().durable();
     let (journal, mut engines) = world.store.into_parts();
     let engine = engines.pop().expect("one domain").1;
-    (pointer, journal, engine, durable)
+    (pointer, image, journal, engine, durable)
 }
 
 #[test]
 fn attaching_with_the_recovered_baseline_counts_only_the_records_past_it() {
-    let (pointer, journal, engine, durable) = end_a_boot_with_a_baseline();
+    let (pointer, image, journal, engine, durable) = end_a_boot_with_a_baseline();
     let mut next = JournaledStore::open(
         journal,
         CLUSTER,
@@ -1431,8 +1433,8 @@ fn attaching_with_the_recovered_baseline_counts_only_the_records_past_it() {
         .unwrap()
         .expect("the published pointer selects");
     assert_eq!(baseline, pointer);
-    next.attach_with_baseline(A, shard(), engine, baseline.represented)
-        .unwrap();
+    assert_eq!(image.represented(), baseline.represented);
+    next.attach_with_image(A, shard(), engine, image).unwrap();
     let recovered = next.frontiers(A).unwrap();
     assert_eq!(next.status(A), Some(DomainStatus::Ready));
     assert_eq!(
@@ -1455,7 +1457,7 @@ fn attaching_with_the_recovered_baseline_counts_only_the_records_past_it() {
 /// not cross it.
 #[test]
 fn a_baseline_past_the_projection_is_refused_at_attach() {
-    let (_pointer, journal, engine, durable) = end_a_boot_with_a_baseline();
+    let (_pointer, _image, journal, engine, durable) = end_a_boot_with_a_baseline();
     let mut next = JournaledStore::open(
         journal,
         CLUSTER,
@@ -1466,10 +1468,23 @@ fn a_baseline_past_the_projection_is_refused_at_attach() {
     )
     .unwrap();
     assert!(matches!(
-        next.attach_with_baseline(A, shard(), engine, seq(durable.get() + 10)),
+        next.attach_with_image(A, shard(), engine, image_at(seq(durable.get() + 10))),
         Err(JournaledError::Frontier(_))
     ));
     assert_eq!(next.frontiers(A), None, "nothing was attached");
+}
+
+/// A recovery image at `at` holding nothing: what a pointer of a test's
+/// own names, where the image itself is beside the point.
+fn image_at(at: LocalJournalSeq) -> coord_storage::journaled::RecoveryImage {
+    coord_storage::journaled::RecoveryImage {
+        stamp: coord_store_api::envelope::AppliedStamp::new(
+            coord_store_api::seq::StoreSeq::from_journal(at),
+            Digest32([0; 32]),
+        ),
+        frontier: coord_storage::lowering::ExecutionFrontier::INITIAL,
+        map: coord_storage::recovery_map::RecoveryMap::at(at.get()),
+    }
 }
 
 /// Steps of the atomic-initialization exploration.
@@ -1533,7 +1548,7 @@ fn run_schedule(
                 if world.store.queued(A) > 0 || world.store.unmaterialized(A) > 0 {
                     continue;
                 }
-                let gated = world.store.reader(A).unwrap().snapshot().unwrap();
+                let gated = world.store.reader(A).unwrap().recovery_snapshot().unwrap();
                 if let Some(payload) = half.remove(&i) {
                     drop(gated);
                     world.protocol(A, ballot(1), vec![payload]);
@@ -1570,7 +1585,7 @@ fn run_schedule(
                 world.store.materialize().unwrap();
             }
         }
-        let gated = world.store.reader(A).unwrap().snapshot().unwrap();
+        let gated = world.store.reader(A).unwrap().recovery_snapshot().unwrap();
         match read_protocol(gated.view(), epoch(), ViewBudget::default()) {
             Ok(recovered) => {
                 for (id, _) in &recovered.records {
@@ -1722,7 +1737,7 @@ fn the_pipeline_never_reports_a_store_sequence_that_is_not_the_materialized_reco
         applied.store_seq().journal_seq(),
         world.store.frontiers(A).unwrap().materialized()
     );
-    let gated = world.store.reader(A).unwrap().snapshot().unwrap();
+    let gated = world.store.reader(A).unwrap().recovery_snapshot().unwrap();
     assert_eq!(gated.meta().stamp.journal_seq(), seq(3));
     assert_eq!(gated.meta().stamp.last_batch_digest(), applied.last_digest);
 }
@@ -2043,7 +2058,7 @@ fn a_seal_is_recovered_from_its_row_and_the_cut_sees_it_before_the_projection() 
     world.store.append_pending().unwrap();
 
     // Durable, unmaterialized: the projection has not seen the fence.
-    let gated = world.store.reader(A).unwrap().snapshot().unwrap();
+    let gated = world.store.reader(A).unwrap().recovery_snapshot().unwrap();
     assert_eq!(
         read_protocol(gated.view(), epoch(), ViewBudget::default())
             .unwrap()
@@ -2061,7 +2076,7 @@ fn a_seal_is_recovered_from_its_row_and_the_cut_sees_it_before_the_projection() 
 
     // And materializing the suffix produces the same answer.
     world.store.materialize().unwrap();
-    let gated = world.store.reader(A).unwrap().snapshot().unwrap();
+    let gated = world.store.reader(A).unwrap().recovery_snapshot().unwrap();
     let recovered = read_protocol(gated.view(), epoch(), ViewBudget::default()).unwrap();
     assert_eq!(recovered.seal, Some(record));
     assert_eq!(
@@ -2365,7 +2380,7 @@ fn the_materializers_commits_keep_the_published_key_index_as_the_projection_has_
         world.application(A, step, position(step), updates);
     };
     let published = |world: &World| {
-        let view = world.store.reader(A).unwrap().snapshot().unwrap();
+        let view = world.store.reader(A).unwrap().recovery_snapshot().unwrap();
         let live = view
             .with_kv_index(coord_storage::kv_index::KvIndex::clone)
             .unwrap();
@@ -2469,7 +2484,7 @@ fn a_commit_writes_each_meta_key_once_with_its_last_value() {
         if how != Run::Replayed {
             // The key index the commits kept is the one their rows build:
             // it saw every revision and floor the meta rows carried.
-            let view = world.store.reader(A).unwrap().snapshot().unwrap();
+            let view = world.store.reader(A).unwrap().recovery_snapshot().unwrap();
             let live = view
                 .with_kv_index(coord_storage::kv_index::KvIndex::clone)
                 .unwrap();
@@ -2499,7 +2514,7 @@ fn a_commit_writes_each_meta_key_once_with_its_last_value() {
         store.attach(A, shard(), engine).unwrap();
         let frontiers = store.frontiers(A).unwrap();
         assert_eq!(frontiers.materialized(), frontiers.durable(), "{how:?}");
-        let view = store.reader(A).unwrap().snapshot().unwrap();
+        let view = store.reader(A).unwrap().recovery_snapshot().unwrap();
         let live = view
             .with_kv_index(coord_storage::kv_index::KvIndex::clone)
             .unwrap();

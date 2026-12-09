@@ -17,7 +17,8 @@ use coord_journal_api::stream::ShardId;
 use coord_journal_raft_engine::{JournalIdentity, JournalOptions, RaftEngineJournal};
 use coord_redb_faultkit::{FaultBackend, FaultPlan, Tail};
 use coord_storage::journaled::{
-    DomainStatus, DurableCadence, JournalLimits, JournaledStore, Submission, TransitionKind,
+    DomainStatus, DurableCadence, JournalLimits, JournaledStore, RecoveryImage, Submission,
+    TransitionKind,
 };
 use coord_storage_redb::RedbEngine;
 use coord_store_api::engine::{OrderedRead, ScanRequest};
@@ -120,7 +121,9 @@ fn rows<E: coord_store_api::engine::LocalEngine>(
     store: &JournaledStore<RaftEngineJournal, E>,
     domain: DomainId,
 ) -> Vec<(u16, Vec<u8>, Vec<u8>)> {
-    let gated = store.reader(domain).unwrap().snapshot().unwrap();
+    // The protocol rows and pending payloads from the recovery map
+    // (task-d117, step 2).
+    let gated = store.reader(domain).unwrap().recovery_snapshot().unwrap();
     let mut out = Vec::new();
     for collection in Collection::ALL {
         let mut resume = None;
@@ -780,7 +783,8 @@ fn a_crash_anywhere_around_a_publication_under_the_replay_profile_continues_the_
     // The workload, and what the projection held at each journal head it
     // passed through.
     let workload = |store: &mut JournaledStore<RaftEngineJournal, RedbEngine>,
-                    seen: &mut BTreeMap<u64, Rows>| {
+                    seen: &mut BTreeMap<u64, Rows>,
+                    images: &mut BTreeMap<u64, RecoveryImage>| {
         let mut barriers = BarrierAllocator::new(inc(), FIRST_BOOT);
         let mut note = |store: &JournaledStore<RaftEngineJournal, RedbEngine>| {
             let materialized = store.frontiers(A).unwrap().materialized().get();
@@ -799,6 +803,11 @@ fn a_crash_anywhere_around_a_publication_under_the_replay_profile_continues_the_
             manifest_digest: Digest32([0x5a; 32]),
             checkpoint_id: Digest32([0x5b; 32]),
         };
+        // The image the pointer names: what the recovery map is rebuilt
+        // from (task-d117, step 2). The workload is the same on every run,
+        // so the probe's is every run's.
+        let image = store.recovery_image(A).expect("nothing lent");
+        images.insert(pointer.represented.get(), image);
         if store.publish_checkpoint(A, &pointer).is_err() {
             return;
         }
@@ -835,12 +844,13 @@ fn a_crash_anywhere_around_a_publication_under_the_replay_profile_continues_the_
             });
         }
         let mut seen = BTreeMap::new();
-        workload(&mut store, &mut seen);
+        let mut images = BTreeMap::new();
+        workload(&mut store, &mut seen, &mut images);
         drop(store);
-        (setup, shared, seen)
+        (setup, shared, seen, images)
     };
     let probe_dir = tempfile::tempdir().unwrap();
-    let (setup, probe, reference) = measure(&probe_dir.path().join("journal"), None);
+    let (setup, probe, reference, images) = measure(&probe_dir.path().join("journal"), None);
     let workload_ops = probe.ops() - setup;
     assert_eq!(reference.len(), 5, "four steps and a publication");
 
@@ -849,7 +859,7 @@ fn a_crash_anywhere_around_a_publication_under_the_replay_profile_continues_the_
         for tail in [Tail::None, Tail::All, Tail::Seeded(k)] {
             let dir = tempfile::tempdir().unwrap();
             let journal_dir = dir.path().join("journal");
-            let (_, shared, crashed_seen) = measure(&journal_dir, Some((k, tail)));
+            let (_, shared, crashed_seen, _) = measure(&journal_dir, Some((k, tail)));
             assert!(shared.is_frozen(), "k={k}: the crash happened");
             let image = shared.crash_image(tail);
             let journal = RaftEngineJournal::open_existing(
@@ -886,7 +896,12 @@ fn a_crash_anywhere_around_a_publication_under_the_replay_profile_continues_the_
                 .unwrap_or_else(|e| {
                     panic!("k={k} tail={tail:?}: the projection does not continue the journal from {baseline:?}: {e}")
                 });
-            next.attach_with_baseline(A, shard(), engine, baseline)
+            let image = if baseline > LocalJournalSeq::ZERO {
+                images[&baseline.get()].clone()
+            } else {
+                RecoveryImage::initial()
+            };
+            next.attach_with_image(A, shard(), engine, image)
                 .unwrap_or_else(|e| panic!("k={k} tail={tail:?}: {e:?}"));
             let recovered = next.frontiers(A).unwrap();
             assert_eq!(recovered.materialized(), recovered.durable());

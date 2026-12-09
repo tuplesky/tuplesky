@@ -87,13 +87,11 @@ use std::num::NonZeroU32;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use coord_core::effect::{ApplyBase, BarrierId, BootId, PersistBatch, StoreUpdate};
+use coord_core::effect::{ApplyBase, BarrierId, BootId, CollectionId, PersistBatch, StoreUpdate};
 use coord_core::event::{StorageError, StorageEvent};
 use coord_journal_api::engine::{JournalEngine, ReadBudget};
 use coord_journal_api::failure::{JournalError, JournalFailure};
-use coord_journal_api::frontier::{
-    AppliedFrontier, CheckpointPointerV1, FrontierError, Frontiers, select_recovery_pointer,
-};
+use coord_journal_api::frontier::{AppliedFrontier, CheckpointPointerV1, FrontierError, Frontiers};
 use coord_journal_api::group::{GroupEntry, GroupError, GroupLimits, GroupReceipt, GroupWrite};
 use coord_journal_api::head::{HeadError, HeadState, Reconciled, StreamHead, WrittenBytes};
 use coord_journal_api::record::{
@@ -104,7 +102,10 @@ use coord_journal_api::record::{
 use coord_journal_api::stream::{
     ShardId, StorageStreamId, StreamAllocator, StreamError, StreamKey, StreamMappingV1,
 };
-use coord_store_api::engine::{CommitFailure, EngineError, LocalEngine, SnapshotSource, WriteTxn};
+use coord_store_api::engine::{
+    CommitFailure, EngineError, ErrorClass, LocalEngine, OrderedRead, ScanRequest, SnapshotSource,
+    WriteTxn,
+};
 use coord_store_api::envelope::AppliedStamp;
 use coord_store_api::registry::Collection;
 use coord_store_api::seq::StoreSeq;
@@ -117,6 +118,7 @@ use coord_types::ids::{
 use crate::cut::{CutOverlay, RecoveryCut};
 use crate::intake::{Assigner, IndexDelta, IntakeIndex};
 use crate::lowering::{DurableMeta, ExecutionFrontier, Lowered, batch_bytes};
+use crate::recovery_map::{RecoveryMap, WithRecovery};
 use crate::view::{Frontier, GatedReader};
 
 /// Durability profile implemented here (design Section 17.3.4): journal
@@ -830,12 +832,69 @@ pub struct Replayed {
     pub key_index: Duration,
     /// Versions in the key index.
     pub key_versions: usize,
+    /// Where the recovery map was rebuilt from: the local image's stamp
+    /// (`C`), or zero with no image (task-d117, step 2).
+    pub recovery_from: LocalJournalSeq,
+    /// How long lowering the records between the image and the
+    /// projection's stamp, `(C, M]`, into the recovery map took. It grows
+    /// with the publication's cadence, not with history.
+    pub recovery_replay: Duration,
+    /// Rows in the recovery map once the attach is done.
+    pub recovery_rows: usize,
 }
 
 impl Replayed {
     /// Records replayed.
     pub fn records(&self) -> u64 {
         self.through.get().saturating_sub(self.from.get())
+    }
+}
+
+/// What an attach rebuilds a domain's recovery map from (task-d117, step
+/// 2; design Section 17.17, point 6): the local image at `C`, its protocol
+/// rows and pending payloads, which the attach lays the records `(C, J]`
+/// over.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RecoveryImage {
+    /// The image's stamp: `C`, and the digest of the record at it. Its
+    /// pointer represents exactly this sequence.
+    pub stamp: AppliedStamp,
+    /// The execution frontier at `C`.
+    pub frontier: ExecutionFrontier,
+    /// The recovery map at `C`.
+    pub map: RecoveryMap,
+}
+
+impl RecoveryImage {
+    /// A stream with no published image: the empty map before the
+    /// stream's first record, which the whole journal is the redo of.
+    pub fn initial() -> Self {
+        let meta = DurableMeta::initial();
+        RecoveryImage {
+            stamp: meta.stamp,
+            frontier: meta.frontier,
+            map: RecoveryMap::at(0),
+        }
+    }
+
+    /// The image of a local checkpoint pinned at `meta`, holding `rows` of
+    /// the two collections.
+    pub fn of_rows<I, K, V>(meta: DurableMeta, rows: I) -> Result<Self, EngineError>
+    where
+        I: IntoIterator<Item = (CollectionId, K, V)>,
+        K: AsRef<[u8]>,
+        V: AsRef<[u8]>,
+    {
+        Ok(RecoveryImage {
+            stamp: meta.stamp,
+            frontier: meta.frontier,
+            map: RecoveryMap::from_rows(meta.stamp.journal_seq().get(), rows)?,
+        })
+    }
+
+    /// `C`: the sequence the image represents.
+    pub fn represented(&self) -> LocalJournalSeq {
+        self.stamp.journal_seq()
     }
 }
 
@@ -1390,20 +1449,26 @@ impl<J: JournalEngine, E: LocalEngine> JournaledStore<J, E> {
     ///
     /// The stream is taken to have no baseline: `C` starts at zero. A
     /// caller that read a published pointer first attaches with
-    /// [`JournaledStore::attach_with_baseline`] instead.
+    /// [`JournaledStore::attach_with_image`] instead.
     pub fn attach(
         &mut self,
         domain: DomainId,
         shard: ShardId,
         engine: E,
     ) -> Result<StorageStreamId, JournaledError> {
-        self.attach_with_baseline(domain, shard, engine, LocalJournalSeq::ZERO)
+        self.attach_with_image(domain, shard, engine, RecoveryImage::initial())
     }
 
     /// [`JournaledStore::attach`] for a stream whose recovery baseline is
-    /// already known: `baseline` is the represented sequence of the
-    /// pointer [`JournaledStore::recovery_baseline`] selected, and `C`
-    /// starts there.
+    /// already known: `image` is the local image of the pointer
+    /// [`JournaledStore::recovery_baseline`] selected, and `C` starts at
+    /// its stamp.
+    ///
+    /// The recovery map (task-d117, step 2) is rebuilt from the image's
+    /// protocol rows and pending payloads, with the records `(C, M]`
+    /// lowered into it alone, since their other rows are in the projection
+    /// already, and `(M, J]` into both, as the replay always did (design
+    /// Section 17.17, boot step 5).
     ///
     /// The baseline is a fact of the stream and it has to survive the
     /// boot with the other two frontiers. Recovered at zero, `J - C`
@@ -1414,13 +1479,19 @@ impl<J: JournalEngine, E: LocalEngine> JournaledStore<J, E> {
     /// applied (`C > M`) is refused like any other inconsistent
     /// frontier: the prefix through `C` may already be gone, and a
     /// replay from `M` could not cross it.
-    pub fn attach_with_baseline(
+    pub fn attach_with_image(
         &mut self,
         domain: DomainId,
         shard: ShardId,
         mut engine: E,
-        baseline: LocalJournalSeq,
+        image: RecoveryImage,
     ) -> Result<StorageStreamId, JournaledError> {
+        let baseline = image.represented();
+        if image.map.stamp() != baseline.get() {
+            return Err(JournaledError::Quarantined(
+                "a recovery image whose map is not at its own stamp",
+            ));
+        }
         if self.domains.contains_key(&domain) {
             return Err(JournaledError::AlreadyAttached);
         }
@@ -1476,12 +1547,23 @@ impl<J: JournalEngine, E: LocalEngine> JournaledStore<J, E> {
         }
         let frontiers = Frontiers::recovered(durable, applied.materialized, baseline)?;
         let gate = Arc::new(Frontier::default());
-        // The index by command of the intake-keyed rows (task-d113), from
-        // the rows themselves; a store of another layout is refused here,
-        // before anything is replayed into it.
         let snapshot = reader.snapshot()?;
+        // The index by command of the intake-keyed rows (task-d113), at the
+        // image's stamp: its intake part from the image's rows, its
+        // executed part from the projection's executed rows through the
+        // image's frontier. The replay of `(C, M]` below brings both to
+        // the projection's stamp. A store of another layout is refused
+        // here, before anything is replayed into it.
         let building = Instant::now();
-        let intake = IntakeIndex::build(&snapshot, applied.materialized.get())?;
+        let intake = IntakeIndex::build_through(
+            &WithRecovery::new(&snapshot, &image.map),
+            baseline.get(),
+            Some(image.frontier.execution_position),
+        )?;
+        // The projection holds no protocol row or pending payload under
+        // this layout (task-d117, step 2): one that does was written
+        // before it, and is refused before anything is replayed into it.
+        refuse_protocol_rows(&snapshot)?;
         let intake_entries = intake.len();
         gate.install_index(intake);
         let intake_index = building.elapsed();
@@ -1524,6 +1606,9 @@ impl<J: JournalEngine, E: LocalEngine> JournaledStore<J, E> {
                 intake_entries,
                 key_index,
                 key_versions,
+                recovery_from: baseline,
+                recovery_replay: Duration::ZERO,
+                recovery_rows: 0,
             },
             checkpoint: None,
             held_since: None,
@@ -1532,12 +1617,21 @@ impl<J: JournalEngine, E: LocalEngine> JournaledStore<J, E> {
             ask_cause: AskCause::Other,
         };
         let started = Instant::now();
+        Self::replay_recovery(
+            self.journal.as_ref().expect(HELD),
+            &mut state,
+            image,
+            self.limits,
+        )?;
+        state.replayed.recovery_replay = started.elapsed();
+        let started = Instant::now();
         Self::replay(
             self.journal.as_ref().expect(HELD),
             &mut state,
             self.limits,
             self.profile,
         )?;
+        state.replayed.recovery_rows = state.gate.recovery().len();
         state.replayed.through = state.frontiers.materialized();
         state.replayed.took = started.elapsed();
         // Replay moved the projection forward, so the application
@@ -1622,6 +1716,98 @@ impl<J: JournalEngine, E: LocalEngine> JournaledStore<J, E> {
             .as_mut()
             .expect(HELD)
             .persist_mapping(self.allocator.high_water(), mapping)?;
+        Ok(())
+    }
+
+    /// Lower the records `(C, M]` into the recovery map and the index alone
+    /// (task-d117, step 2; design Section 17.17, boot step 5): `image` is
+    /// the map at `C`, and the projection holds the records' other rows
+    /// already. The map and the index start at `C` and end at `M`, where
+    /// the replay of `(M, J]` takes them on.
+    ///
+    /// The records are lowered over the projection at `M`. The assignment
+    /// reads it only for executed rows, at positions its executed part
+    /// names, which the replay brings from the image's frontier to the
+    /// projection's: so those rows are there, and a row the lowering would
+    /// write to it is dropped, not read back.
+    fn replay_recovery(
+        journal: &J,
+        domain: &mut Domain<E>,
+        image: RecoveryImage,
+        limits: JournalLimits,
+    ) -> Result<(), JournaledError> {
+        let target = domain.frontiers.materialized();
+        let from = image.represented();
+        domain.gate.install_recovery(image.map);
+        if from >= target {
+            // The image is the projection's own state: `C == M`. (`C > M`
+            // was refused before the domain was built.)
+            if image.stamp.last_batch_digest() != domain.head_digest {
+                return Err(JournaledError::ProjectionInvalid(
+                    "the projection's applied stamp is not the local image's",
+                ));
+            }
+            return Ok(());
+        }
+        let mut expect = RecordExpectation {
+            origin: domain.origin,
+            seq: from
+                .checked_next()
+                .map_err(|_| JournaledError::Record(RecordError::Malformed))?,
+            predecessor: image.stamp.last_batch_digest(),
+        };
+        let snapshot = domain.reader.snapshot()?;
+        let mut accepted = ReplicaIncarnation::ZERO;
+        let mut at = from;
+        let mut last = image.stamp.last_batch_digest();
+        while at < target {
+            let page = journal.read_suffix(domain.origin.stream, at, limits.read)?;
+            if page.records.is_empty() {
+                return Err(
+                    domain.quarantine("journal reports no records below its own durable head")
+                );
+            }
+            let index = domain.gate.index();
+            let recovery = domain.gate.recovery();
+            let mut assigner = Assigner::new(&index);
+            let mut lowered = Lowered::memory_only(recovery.stamp());
+            let base = WithRecovery::new(&snapshot, &*recovery);
+            for record in page.records {
+                if record.seq() > target {
+                    break;
+                }
+                // As the replay below: a record of an earlier generation
+                // of this replica is its own history, never a later one.
+                let written_at = record.origin().incarnation;
+                if written_at >= accepted && written_at <= domain.origin.incarnation {
+                    expect.origin.incarnation = written_at;
+                }
+                record.verify(&expect)?;
+                accepted = written_at;
+                expect = expect.after(&record)?;
+                lowered.lower_record(
+                    &base,
+                    &mut assigner,
+                    record.seq().get(),
+                    record.body().updates(),
+                )?;
+                at = record.seq();
+                last = record.digest();
+            }
+            let mut delta = assigner.into_delta();
+            delta.recovery = lowered.take_recovery();
+            drop(recovery);
+            drop(index);
+            domain.gate.publish_index(delta, StoreSeq::from_journal(at));
+        }
+        // The records from the image lead to the projection's stamp, or
+        // the two are not one history.
+        if last != domain.head_digest {
+            return Err(JournaledError::ProjectionInvalid(
+                "the projection's applied stamp is not the record the local image's suffix \
+                 reaches",
+            ));
+        }
         Ok(())
     }
 
@@ -1993,7 +2179,11 @@ impl<J: JournalEngine, E: LocalEngine> JournaledStore<J, E> {
     /// the store writes, and the prefix it represents to be retired once
     /// that append is synced.
     ///
-    /// Nothing is written here and nothing is waited for. The pointer
+    /// Nothing is written here, and nothing is waited for but the
+    /// take-back of a projection commit already made: an image represents
+    /// its snapshot's stamp (task-d117, step 2), which a commit the
+    /// materializer published may have reached before this thread took it
+    /// back ([`JournaledStore::take_back_through`]). The pointer
     /// rides the next group as the last record of the domain's entry, or
     /// as an entry of its own when nothing else is queued, so its append
     /// is ordered behind whatever is in flight, as any group is. With an
@@ -2014,6 +2204,7 @@ impl<J: JournalEngine, E: LocalEngine> JournaledStore<J, E> {
         pointer: &CheckpointPointerV1,
     ) -> Result<(), JournaledError> {
         let profile = self.profile;
+        self.take_back_through(domain, pointer.represented)?;
         let state = self
             .domains
             .get_mut(&domain)
@@ -2176,7 +2367,7 @@ impl<J: JournalEngine, E: LocalEngine> JournaledStore<J, E> {
     /// that digest. Otherwise it is
     /// [`JournaledError::ProjectionInvalid`], and under the replay-backed
     /// profile the caller discards it and installs the baseline's image.
-    /// [`JournaledStore::attach_with_baseline`] refuses the same
+    /// [`JournaledStore::attach_with_image`] refuses the same
     /// projection; this is for a caller that still holds what it would
     /// reinstall into. A stream this boot has no mapping for is not
     /// checked, nor is the stamp of a projection that has applied
@@ -2275,7 +2466,10 @@ impl<J: JournalEngine, E: LocalEngine> JournaledStore<J, E> {
     /// to this coordinator's incarnation and left the root stamped with
     /// `incarnation`, so the stream is looked up under either key. Its
     /// pointers were published under `incarnation` either way, and are
-    /// selected against that origin (#212 review).
+    /// selected against that origin (#212 review). A pointer an earlier
+    /// incarnation of the same stream published is selected too
+    /// (task-d117, step 2): after an adoption it is still the newest image
+    /// of the stream's records until this incarnation publishes one.
     pub fn recovery_baseline_of(
         &self,
         domain: DomainId,
@@ -2321,7 +2515,39 @@ impl<J: JournalEngine, E: LocalEngine> JournaledStore<J, E> {
                 break;
             }
         }
-        Ok(select_recovery_pointer(&origin, found.iter()).copied())
+        // A stream an authorized replacement carried forward (task-58)
+        // keeps what its earlier incarnations published: their images
+        // are this stream's own records, applied in order, and a prefix
+        // one of them retired is gone whichever incarnation now owns the
+        // stream. Since the recovery map is rebuilt from the image at `C`
+        // (task-d117, step 2), the attach needs that image, so the newest
+        // pointer of this stream at or below `incarnation` is the
+        // baseline; one of a later incarnation is never this node's.
+        let ours = found.iter().filter(|p| {
+            let o = &p.origin;
+            o.cluster == origin.cluster
+                && o.domain == origin.domain
+                && o.replica == origin.replica
+                && o.stream == origin.stream
+                && o.incarnation <= origin.incarnation
+        });
+        Ok(ours.max_by_key(|p| p.represented).copied())
+    }
+
+    /// `domain`'s recovery image as it stands (task-d117, step 2): the
+    /// recovery map at the projection's stamp, with that stamp and the
+    /// execution frontier. What a local image carries, for a caller that
+    /// publishes a pointer to state it keeps some other way. `None` while
+    /// a commit lent out has moved the map past what the store has taken
+    /// back, or for a domain not attached.
+    pub fn recovery_image(&self, domain: DomainId) -> Option<RecoveryImage> {
+        let state = self.domains.get(&domain)?;
+        let map = state.gate.recovery().clone();
+        (map.stamp() == state.meta.stamp.journal_seq().get()).then(|| RecoveryImage {
+            stamp: state.meta.stamp,
+            frontier: state.meta.frontier,
+            map,
+        })
     }
 
     /// Streams attached, in domain order.
@@ -3414,7 +3640,7 @@ impl<J: JournalEngine, E: LocalEngine> JournaledStore<J, E> {
     pub fn recovery_cut(
         &self,
         domain: DomainId,
-    ) -> Result<RecoveryCut<<E::Reader as SnapshotSource>::View>, CutError> {
+    ) -> Result<RecoveryCut<WithRecovery<<E::Reader as SnapshotSource>::View>>, CutError> {
         let state = self.domains.get(&domain).ok_or(CutError::UnknownDomain)?;
         match state.head.state() {
             HeadState::Idle => {}
@@ -3442,8 +3668,15 @@ impl<J: JournalEngine, E: LocalEngine> JournaledStore<J, E> {
         // of the take-back. Only a commit that publishes between the
         // snapshot and the index's lock leaves the index ahead of it; the
         // cut is then taken again over the newer snapshot.
+        // The snapshot reads the protocol rows and pending payloads from
+        // the recovery map at its stamp (task-d117, step 2).
         for _ in 0..CUT_ATTEMPTS {
-            let snapshot = reader.snapshot().map_err(CutError::View)?;
+            // A pin the map kept moving under is one more attempt here.
+            let snapshot = match reader.recovery_snapshot() {
+                Ok(snapshot) => snapshot,
+                Err(crate::view::ViewError::Engine(e)) if e.class == ErrorClass::Busy => continue,
+                Err(e) => return Err(CutError::View(e)),
+            };
             let records = self.cut_suffix(state, &snapshot, durable)?;
             let index = state.gate.index();
             if index.stamp() != snapshot.meta().stamp.journal_seq().get() {
@@ -3475,10 +3708,10 @@ impl<J: JournalEngine, E: LocalEngine> JournaledStore<J, E> {
 
     /// The records durable through `durable` and past `snapshot`'s stamp,
     /// verified, in journal order.
-    fn cut_suffix(
+    fn cut_suffix<V: OrderedRead>(
         &self,
         state: &Domain<E>,
-        snapshot: &crate::view::GatedView<<E::Reader as SnapshotSource>::View>,
+        snapshot: &crate::view::GatedView<V>,
         durable: LocalJournalSeq,
     ) -> Result<Vec<JournalRecordV1>, CutError> {
         let mut seq = snapshot.meta().stamp.journal_seq();
@@ -3999,6 +4232,35 @@ impl<J: JournalEngine, E: LocalEngine> JournaledStore<J, E> {
         Ok(report)
     }
 
+    /// Take back the materializer's finished commits until `M` of
+    /// `domain` is at `through` (task-d117, step 2). For a stamp a commit
+    /// already published, as a pinned image's is: that commit is made,
+    /// so the wait is for its outcome to reach this thread, not for a
+    /// write. The append out is left out, unlike [`JournaledStore::drain`]:
+    /// a materialized record was taken back from the appender before its
+    /// commit was lent. What the take-back reports is deferred to the next
+    /// report, as a drain's is.
+    fn take_back_through(
+        &mut self,
+        domain: DomainId,
+        through: LocalJournalSeq,
+    ) -> Result<(), JournaledError> {
+        while self
+            .domains
+            .get(&domain)
+            .is_some_and(|state| through > state.frontiers.materialized())
+        {
+            let Some(done) = self.materializer.as_mut().and_then(|m| m.take()) else {
+                break;
+            };
+            let report = take_back(&mut self.domains, done)?;
+            self.cost.charge(&report);
+            self.deferred_events.extend(report.events);
+            self.deferred_uncertain |= report.indeterminate;
+        }
+        Ok(())
+    }
+
     /// Wait for every commit the materializer has out and take each back
     /// (task-d52). Afterwards no engine is lent, and what was journaled
     /// meanwhile is still pending. An append the [`Appender`] has out is
@@ -4032,6 +4294,28 @@ impl<J: JournalEngine, E: LocalEngine> JournaledStore<J, E> {
         }
         Ok(())
     }
+}
+
+/// Refuse a projection that holds a protocol row or a pending payload: one
+/// written before task-d117's step 2 kept them there, where this layout
+/// keeps them in the recovery map. A store that records its format is
+/// refused by it first ([`IntakeIndex::build_through`] runs before this);
+/// this catches the in-memory model, which records none.
+fn refuse_protocol_rows<V: OrderedRead>(view: &V) -> Result<(), JournaledError> {
+    for collection in [Collection::ProtocolV1, Collection::PendingPayloadV1] {
+        let page = view.scan_page(collection.id(), &ScanRequest::all(1, 1 << 24))?;
+        if !page.rows.is_empty() {
+            return Err(JournaledError::Engine(EngineError::new(
+                ErrorClass::Unsupported,
+                format!(
+                    "the projection holds {} rows: a store of the layout before task-d117's \
+                     step 2, which keeps them in memory, is not converted",
+                    collection.name()
+                ),
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// Take a lent engine back with its commit's outcome (task-d52).
@@ -4114,7 +4398,7 @@ fn take_back<E: LocalEngine>(
                 return Err(state
                     .quarantine("a projection commit in doubt beside another outcome in doubt"));
             }
-            state.pending_meta = Some((meta, taken, delta));
+            state.pending_meta = Some((meta, taken, *delta));
             state.status = DomainStatus::MaterializationUncertain;
             report.indeterminate = true;
         }
@@ -4163,7 +4447,11 @@ fn project<E: LocalEngine>(
     let mut tx = engine.begin_write()?;
     let index = gate.index();
     let mut assigner = Assigner::new(&index);
-    let mut lowered = Lowered::new();
+    // The protocol rows and pending payloads go to the recovery map, read
+    // and staged under the gate's lock as the index is (task-d117, step 2):
+    // only this thread publishes either, after the commit.
+    let recovery = gate.recovery();
+    let mut lowered = Lowered::diverting(recovery.stamp());
     // Guards read the durable accepted state inside this very
     // transaction, never a cached copy.
     match DurableMeta::read(&tx) {
@@ -4199,7 +4487,7 @@ fn project<E: LocalEngine>(
             // Intake order is the record's journal sequence, the one the
             // stamp takes below.
             lowered.lower_record(
-                &tx,
+                &WithRecovery::new(&tx, &*recovery),
                 &mut assigner,
                 record.seq().get(),
                 record.body().updates(),
@@ -4217,7 +4505,9 @@ fn project<E: LocalEngine>(
             tx.apply_updates(lowered.updates())?;
         }
     }
-    let delta = assigner.into_delta();
+    let mut delta = assigner.into_delta();
+    delta.recovery = lowered.take_recovery();
+    drop(recovery);
     drop(index);
     if failure.is_some() {
         drop(tx);
@@ -4407,7 +4697,7 @@ impl<E: LocalEngine> MaterializeJob<E> {
             Ok(Some(Ok(()))) => Outcome::Committed(meta),
             Ok(Some(Err(CommitFailure::DefinitelyNotCommitted(_)))) => Outcome::NotCommitted,
             Ok(Some(Err(CommitFailure::Indeterminate(_)))) => {
-                Outcome::Indeterminate(meta, held.unwrap_or_default())
+                Outcome::Indeterminate(meta, Box::new(held.unwrap_or_default()))
             }
         };
         MaterializeDone {
@@ -4456,7 +4746,7 @@ enum Outcome {
     Committed(DurableMeta),
     NotCommitted,
     /// The metadata the commit wrote, and its changes to the index.
-    Indeterminate(DurableMeta, IndexDelta),
+    Indeterminate(DurableMeta, Box<IndexDelta>),
     Refused(&'static str),
     Failed(JournaledError),
 }

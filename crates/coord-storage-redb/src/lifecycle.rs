@@ -1478,6 +1478,15 @@ fn read_selected_for(
     // The selected generation must hold no protocol obligations: promises and
     // votes are never replaced or reset by an install. An offline migration
     // says `Carried` and copies them forward itself (task-60).
+    //
+    // A journaled store's projection (store format 5, task-d117 step 2)
+    // holds none to find: its promises and votes are in the journal, and
+    // those below a retired prefix in the local image's recovery map, and
+    // a staging replaces neither. Such a store reaches a generation only
+    // through `JournaledStore::attach_with_image`, which rebuilds the map
+    // from that image and the journal and refuses to start below the
+    // retired prefix; so this check guards a projection that keeps its
+    // obligations itself, and passes vacuously for a journaled one.
     if obligations == Obligations::Carried {
         return Ok(Some(manifest));
     }

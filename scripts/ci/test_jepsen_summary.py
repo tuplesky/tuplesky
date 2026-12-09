@@ -676,7 +676,8 @@ class BootTests(unittest.TestCase):
 
     BOOT = (
         "boot journal_open_ms=120.5 projection_open_ms=3.0 baseline_ms=40.2 guard_scan_ms=1.5 attach_ms=900.0 "
-        "intake_index_ms=210.0 intake_entries=4096 key_index_ms=480.5 key_versions=150000 replay_ms=12.0 "
+        "intake_index_ms=210.0 intake_entries=4096 key_index_ms=480.5 key_versions=150000 "
+        "recovery_replay_ms=8.5 recovery_rows=2000 replay_ms=12.0 "
         "voter_ms=60.0 total_ms=1125.2"
     )
 
@@ -692,9 +693,9 @@ class BootTests(unittest.TestCase):
         self.assertEqual(boots[1].phases["key_versions"], 150000)
         text = self.summarize(log)
         self.assertIn("**Boot phases** (#245", text)
-        self.assertIn("| n1 | 1 | - | - | - | - | - | - | - | - | - | - | - | - |", text)
+        self.assertIn("| n1 | 1 | - | - | - | - | - | - | - | - | - | - | - | - | - |", text)
         self.assertIn(
-            "| n1 | 2 | 120.5 | 3.0 | 40.2 | 1.5 | 210.0 | 480.5 | 12.0 | 900.0 | 60.0 | 1125.2 | 150000 | 4096 |", text
+            "| n1 | 2 | 120.5 | 3.0 | 40.2 | 1.5 | 210.0 | 480.5 | 8.5 | 12.0 | 900.0 | 60.0 | 1125.2 | 150000 | 4096 |", text
         )
 
 

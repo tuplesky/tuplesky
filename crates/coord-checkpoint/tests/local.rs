@@ -23,6 +23,7 @@ use coord_journal_api::frontier::{
 use coord_journal_api::record::RecordOrigin;
 use coord_journal_api::stream::StorageStreamId;
 use coord_storage::lowering::{DurableMeta, ExecutionFrontier};
+use coord_storage::recovery_map::WithRecovery;
 use coord_store_api::engine::{LocalEngine, OrderedRead, ScanRequest, SnapshotSource, WriteTxn};
 use coord_store_api::envelope::AppliedStamp;
 use coord_store_api::registry::{Collection, meta_fields};
@@ -413,13 +414,24 @@ fn an_installed_image_is_the_storage_that_was_pinned() {
         &InstallLocalLimits::default(),
     )
     .expect("installed");
-    assert_eq!(rows_written, checkpoint.manifest.rows());
+    // The protocol rows and pending payloads are the recovery map's, which
+    // the attach rebuilds from the image: the projection takes the rest
+    // (task-d117, step 2).
+    let image = checkpoint.recovery_image().expect("pinned at C");
+    assert_eq!(
+        rows_written,
+        checkpoint.manifest.rows() - image.map.len() as u64
+    );
 
-    // The promise and the unresolved vote are there.
+    // The promise is the map's, and the unresolved vote the projection's.
+    assert_eq!(
+        image.map.row(Collection::ProtocolV1.id(), b"promise"),
+        Some(&b"ballot-7"[..])
+    );
     let view = target.reader().snapshot().unwrap();
     assert_eq!(
         view.get(Collection::ProtocolV1.id(), b"promise").unwrap(),
-        Some(b"ballot-7".to_vec())
+        None
     );
     assert_eq!(
         view.get(Collection::PayloadV1.id(), b"command-unexecuted")
@@ -444,9 +456,9 @@ fn an_installed_image_is_the_storage_that_was_pinned() {
     assert_eq!(meta.frontier, pinned_meta().frontier);
     drop(view);
 
-    // Re-exporting the installed generation reproduces the image
-    // exactly: same rows, same summaries, same root.
-    let view = target.reader().snapshot().unwrap();
+    // Re-exporting the installed generation with the image's map
+    // reproduces the image exactly: same rows, same summaries, same root.
+    let view = WithRecovery::new(target.reader().snapshot().unwrap(), image.map);
     let again = export_local(&view, origin(3), seq(41), &LocalLimits::default()).expect("exported");
     assert_eq!(again.manifest.root, checkpoint.manifest.root);
     assert_eq!(again, checkpoint);

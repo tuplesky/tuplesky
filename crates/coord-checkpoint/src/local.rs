@@ -34,10 +34,14 @@
 
 use std::fmt;
 
+use coord_core::effect::CollectionId;
 use coord_journal_api::frontier::LOCAL_CHECKPOINT_FORMAT_V1;
 use coord_journal_api::record::RecordOrigin;
-use coord_storage::lowering::DurableMeta;
+use coord_storage::journaled::RecoveryImage;
+use coord_storage::lowering::{DurableMeta, ExecutionFrontier};
+use coord_storage::recovery_map::diverted;
 use coord_store_api::engine::{EngineError, OrderedRead, ScanRequest};
+use coord_store_api::envelope::AppliedStamp;
 use coord_store_api::registry::Collection;
 use coord_store_api::seq::StoreSeq;
 use coord_types::identity::{Digest32, HashDomain};
@@ -175,6 +179,33 @@ pub struct LocalCheckpointV1 {
     pub chunks: Vec<ChunkV1>,
 }
 
+impl LocalCheckpointV1 {
+    /// What the attach rebuilds the recovery map from (task-d117, step 2;
+    /// design Section 17.17, point 6): the image's protocol rows and
+    /// pending payloads, at the stamp it was pinned at, which is the
+    /// sequence it represents.
+    pub fn recovery_image(&self) -> Result<RecoveryImage, LocalError> {
+        let manifest = &self.manifest;
+        if manifest.represented != manifest.pin.applied.journal_seq() {
+            return Err(LocalError::NotAtItsPin);
+        }
+        let meta = DurableMeta {
+            stamp: AppliedStamp::new(manifest.pin.applied, manifest.pin.stamp_digest),
+            frontier: ExecutionFrontier {
+                configuration: manifest.pin.configuration,
+                execution_position: manifest.pin.execution_position,
+            },
+        };
+        let rows = self
+            .chunks
+            .iter()
+            .flat_map(|chunk| chunk.rows.iter())
+            .map(|row| (CollectionId(row.collection), &row.key, &row.value))
+            .filter(|(collection, _, _)| diverted(*collection));
+        Ok(RecoveryImage::of_rows(meta, rows)?)
+    }
+}
+
 /// Bounds of one local export.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct LocalLimits {
@@ -243,6 +274,11 @@ pub enum LocalError {
     /// one that is not in the registry is present. A local checkpoint is
     /// complete or it is not a local checkpoint.
     Incomplete,
+    /// The image represents a sequence other than the stamp it was pinned
+    /// at: its recovery map is at the stamp, and the records after the
+    /// sequence it represents would be laid over the map twice or not at
+    /// all (task-d117, step 2).
+    NotAtItsPin,
 }
 
 impl fmt::Display for LocalError {
@@ -642,13 +678,20 @@ fn identity_row_admitted(key: &[u8], staged: &[u8], image: Option<&[u8]>) -> boo
 /// Write a verified local image into an empty generation, restoring this
 /// incarnation's storage as it was at the represented sequence.
 ///
-/// Unlike [`crate::install::install_shared`] this writes *everything*,
-/// identity and `protocol_v1` included, because it is the same node's
-/// own state and not a donor's: a promise it made, a vote it has not
-/// resolved and the stamp it was pinned at are precisely what must come
-/// back. The stamp comes back with the rest, so the generation is
-/// already at `C` and the ordinary attach replays `(C, J]` onto it
-/// without anything here having to know about the journal.
+/// Unlike [`crate::install::install_shared`] this writes the node's own
+/// identity and the stamp it was pinned at, because it is the same node's
+/// own state and not a donor's. Its promises and unresolved votes
+/// (`protocol_v1`, and `pending_payload_v1`) are not written: since
+/// task-d117's step 2 they live in the recovery map, not the projection,
+/// and come back only through an attach with this image's
+/// [`LocalCheckpointV1::recovery_image`]
+/// (`JournaledStore::attach_with_image`). An attach without it starts the
+/// map empty at zero and is refused against a retired prefix. The stamp
+/// comes back with the rest, so the generation is already at `C` and that
+/// attach replays `(C, J]` onto it.
+///
+/// The count returned is of the rows written: the manifest's rows less
+/// the two collections the map holds.
 ///
 /// `origin` is this node's, and an image of another incarnation is
 /// refused: a local checkpoint is not a migration interface, and
@@ -735,6 +778,12 @@ pub fn install_local<E: coord_store_api::engine::LocalEngine>(
                     collection: row.collection,
                 },
             )?;
+            // The protocol rows and pending payloads are the recovery
+            // map's, which the attach rebuilds from the image: the
+            // projection holds none (task-d117, step 2).
+            if diverted(collection.id()) {
+                continue;
+            }
             txn.put(collection.id(), &row.key, &row.value)?;
             rows += 1;
             pending_rows += 1;
