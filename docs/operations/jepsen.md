@@ -425,9 +425,14 @@ both activate.
 Every run, with or without `features`, checks what the voters start with
 (jepsen.tuplesky's genesis check, task-d121). The domain's signed genesis
 names the replicated features active at every voter from its first boot.
-Alpha's genesis names `release-at-execution` and `decided-nothing`, and a
-build before it names none. Once every voter says `voters submittable`,
-and before any activation, the nemesis and the workload, each voter's
+The harness's genesis names `early-proposal`, `release-at-execution`,
+`answer-on-release`, `batched-round` and `decided-nothing`; alpha-rc1's
+named only `release-at-execution` and `decided-nothing`, and a build
+before task-d121 names none. Asking `features` to activate one the
+genesis already named is answered as already active, so a cell that
+reads a live activation starts from `featureless-genesis`. Once every
+voter says `voters submittable`, and before any activation, the nemesis
+and the workload, each voter's
 `coordctl feature status` must show exactly the features that genesis
 names, as the harness wrote it into the run directory. Otherwise the test
 fails at setup. Each voter's status then comes with its log

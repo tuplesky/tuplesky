@@ -104,9 +104,10 @@ struct Provisioning {
     /// one.
     #[arg(long)]
     max_admitted_per_second: Option<u32>,
-    /// Write a genesis that names no feature, so `release-at-execution`
-    /// and task-d121's rule stay off: a features-off control, never
-    /// alpha's domain (`COORD_HARNESS_FEATURELESS_GENESIS=true`).
+    /// Write a genesis that names no feature, so `release-at-execution`,
+    /// task-d121's rule and the batching features (`early-proposal`,
+    /// `answer-on-release`, `batched-round`) stay off: a features-off
+    /// control, never the default (`COORD_HARNESS_FEATURELESS_GENESIS=true`).
     #[arg(long)]
     featureless_genesis: bool,
 }

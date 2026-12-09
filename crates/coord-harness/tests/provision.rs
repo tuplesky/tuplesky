@@ -83,13 +83,15 @@ fn genesis_commits_the_key_every_node_presents() {
     }
 }
 
-/// Alpha's genesis names task-d121's rule (`release-at-execution` and
-/// `decided-nothing`), under the version a manifest naming features
-/// carries, and verifies with them: every voter records both active at
-/// `init`, since neither can be switched on once a payload is lost with
-/// every holder.
+/// The genesis names task-d121's rule (`release-at-execution` and
+/// `decided-nothing`) and the batching features (`early-proposal`,
+/// `answer-on-release`, `batched-round`), under the version a manifest
+/// naming features carries, and verifies with them: every voter records
+/// each active at `init`. The rule can't be switched on once a payload is
+/// lost with every holder, and without the batching features a domain
+/// pays about 1.6 times the servers' CPU an operation.
 #[test]
-fn the_genesis_turns_the_rule_on() {
+fn the_genesis_turns_the_rule_and_the_batching_features_on() {
     use coord_types::formats::Feature;
 
     let (_dir, out) = provisioned(3);
@@ -103,9 +105,24 @@ fn the_genesis_turns_the_rule_on() {
         manifest
             .genesis_features()
             .expect("features this build supports"),
-        [Feature::ReleaseAtExecution, Feature::DecidedNothing]
+        [
+            Feature::EarlyProposal,
+            Feature::ReleaseAtExecution,
+            Feature::AnswerOnRelease,
+            Feature::BatchedRound,
+            Feature::DecidedNothing,
+        ]
+        .into_iter()
+        .collect()
+    );
+    assert_eq!(
+        coord_harness::GENESIS_FEATURES
             .into_iter()
-            .collect()
+            .collect::<std::collections::BTreeSet<_>>(),
+        manifest
+            .genesis_features()
+            .expect("features this build supports"),
+        "the description's list is the one the genesis names"
     );
 }
 
@@ -121,10 +138,15 @@ fn the_genesis_turns_the_rule_on() {
 fn a_featureless_genesis_names_no_feature_and_says_so() {
     use coord_types::formats::Feature;
 
-    let alpha: std::collections::BTreeSet<Feature> =
-        [Feature::ReleaseAtExecution, Feature::DecidedNothing]
-            .into_iter()
-            .collect();
+    let named: std::collections::BTreeSet<Feature> = [
+        Feature::EarlyProposal,
+        Feature::ReleaseAtExecution,
+        Feature::AnswerOnRelease,
+        Feature::BatchedRound,
+        Feature::DecidedNothing,
+    ]
+    .into_iter()
+    .collect();
     let dir = tempfile::tempdir().expect("a run directory");
     let out = provision(&Plan {
         featureless_genesis: true,
@@ -150,7 +172,7 @@ fn a_featureless_genesis_names_no_feature_and_says_so() {
     let (alpha_dir, _) = provisioned(3);
     let read = Provisioned::read(alpha_dir.path()).expect("the description");
     assert_eq!(read.featureless_genesis, Some(false));
-    assert_eq!(read.genesis_features().expect("the signed genesis"), alpha);
+    assert_eq!(read.genesis_features().expect("the signed genesis"), named);
 
     // A description from before C5c: its genesis was the version-1 one
     // naming no feature, as the featureless one is, and it carries no
@@ -200,14 +222,14 @@ fn a_featureless_genesis_names_no_feature_and_says_so() {
         )
     };
     let none = std::collections::BTreeSet::new();
-    assert_eq!(run(&[], &[]).0, Some(alpha.clone()));
+    assert_eq!(run(&[], &[]).0, Some(named.clone()));
     assert_eq!(run(&["--featureless-genesis"], &[]).0, Some(none.clone()));
     let on = [("COORD_HARNESS_FEATURELESS_GENESIS", "true")];
     assert_eq!(run(&[], &on).0, Some(none));
     let off = [("COORD_HARNESS_FEATURELESS_GENESIS", "false")];
-    assert_eq!(run(&[], &off).0, Some(alpha.clone()));
+    assert_eq!(run(&[], &off).0, Some(named.clone()));
     let empty = [("COORD_HARNESS_FEATURELESS_GENESIS", "")];
-    assert_eq!(run(&[], &empty).0, Some(alpha));
+    assert_eq!(run(&[], &empty).0, Some(named));
     let (refused, stderr) = run(&[], &[("COORD_HARNESS_FEATURELESS_GENESIS", "1")]);
     assert_eq!(refused, None);
     assert!(

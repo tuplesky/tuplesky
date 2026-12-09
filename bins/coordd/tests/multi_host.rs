@@ -277,11 +277,12 @@ async fn a_voter_started_after_the_first_write_serves_reads() {
         "the late voter's policy never turned fresh:\n{}",
         voters[2].said()
     );
-    // Alpha's genesis turns task-d121's rule on: every voter holds both
-    // features active from `init`, the late one included.
+    // The harness's genesis turns task-d121's rule and the batching
+    // features on: every voter holds each of them active from `init`,
+    // the late one included.
     for (i, voter) in voters.iter().enumerate() {
         let active = voter.active_features();
-        for feature in ["release-at-execution", "decided-nothing"] {
+        for feature in coord_harness::GENESIS_FEATURES.map(coord_types::formats::Feature::name) {
             assert!(
                 active.split(',').any(|f| f == feature),
                 "voter {} holds {active}, without {feature}",
