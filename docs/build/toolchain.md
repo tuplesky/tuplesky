@@ -36,7 +36,7 @@ claimed as qualification (Section 22.2).
 
 | Crate | Pin | Features | Notes |
 |---|---|---|---|
-| serde | =1.0.229 | derive, alloc (no default) | |
+| serde | =1.0.230 | derive, alloc (no default) | |
 | postcard | =1.1.3 | alloc (no default) | wire and journal codecs |
 | bytes | =1.12.1 | default | |
 | blake3 | =1.8.7 | default | domain-separated identity hashing |
