@@ -378,13 +378,12 @@ pub fn attach_at_baseline<J: JournalEngine, E: LocalEngine>(
     engine: E,
 ) -> Result<StorageStreamId, BaselineError> {
     let image = match store.recovery_baseline(domain)? {
-        Some(pointer) => {
-            let image = images.load(&pointer)?.recovery_image()?;
-            if image.represented() != pointer.represented {
-                return Err(BaselineError::Export(LocalError::NotAtItsPin));
-            }
-            image
-        }
+        // `load` checks the image against its pointer; one not pinned at
+        // what it represents is an invalid image, as `load` reports one.
+        Some(pointer) => images
+            .load(&pointer)?
+            .recovery_image()
+            .map_err(|e| BaselineError::Image(StoreError::Invalid(e)))?,
         None => RecoveryImage::initial(),
     };
     Ok(store.attach_with_image(domain, shard, engine, image)?)

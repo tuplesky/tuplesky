@@ -1548,10 +1548,6 @@ impl<J: JournalEngine, E: LocalEngine> JournaledStore<J, E> {
         let frontiers = Frontiers::recovered(durable, applied.materialized, baseline)?;
         let gate = Arc::new(Frontier::default());
         let snapshot = reader.snapshot()?;
-        // The projection holds no protocol row or pending payload under
-        // this layout (task-d117, step 2): one that does was written
-        // before it, and is refused before anything is replayed into it.
-        refuse_protocol_rows(&snapshot)?;
         // The index by command of the intake-keyed rows (task-d113), at the
         // image's stamp: its intake part from the image's rows, its
         // executed part from the projection's executed rows through the
@@ -1564,6 +1560,10 @@ impl<J: JournalEngine, E: LocalEngine> JournaledStore<J, E> {
             baseline.get(),
             Some(image.frontier.execution_position),
         )?;
+        // The projection holds no protocol row or pending payload under
+        // this layout (task-d117, step 2): one that does was written
+        // before it, and is refused before anything is replayed into it.
+        refuse_protocol_rows(&snapshot)?;
         let intake_entries = intake.len();
         gate.install_index(intake);
         let intake_index = building.elapsed();
@@ -1719,9 +1719,6 @@ impl<J: JournalEngine, E: LocalEngine> JournaledStore<J, E> {
         Ok(())
     }
 
-    /// Replay `(M, J]` into the projection, verifying the chain first. The
-    /// replayed records complete no barrier: they belong to whatever boot
-    /// wrote them, and old send callbacks are never replayed.
     /// Lower the records `(C, M]` into the recovery map and the index alone
     /// (task-d117, step 2; design Section 17.17, boot step 5): `image` is
     /// the map at `C`, and the projection holds the records' other rows
@@ -1814,6 +1811,9 @@ impl<J: JournalEngine, E: LocalEngine> JournaledStore<J, E> {
         Ok(())
     }
 
+    /// Replay `(M, J]` into the projection, verifying the chain first. The
+    /// replayed records complete no barrier: they belong to whatever boot
+    /// wrote them, and old send callbacks are never replayed.
     fn replay(
         journal: &J,
         domain: &mut Domain<E>,
@@ -2179,7 +2179,11 @@ impl<J: JournalEngine, E: LocalEngine> JournaledStore<J, E> {
     /// the store writes, and the prefix it represents to be retired once
     /// that append is synced.
     ///
-    /// Nothing is written here and nothing is waited for. The pointer
+    /// Nothing is written here, and nothing is waited for but the
+    /// take-back of a projection commit already made: an image represents
+    /// its snapshot's stamp (task-d117, step 2), which a commit the
+    /// materializer published may have reached before this thread took it
+    /// back ([`JournaledStore::take_back_through`]). The pointer
     /// rides the next group as the last record of the domain's entry, or
     /// as an entry of its own when nothing else is queued, so its append
     /// is ordered behind whatever is in flight, as any group is. With an
@@ -2200,19 +2204,7 @@ impl<J: JournalEngine, E: LocalEngine> JournaledStore<J, E> {
         pointer: &CheckpointPointerV1,
     ) -> Result<(), JournaledError> {
         let profile = self.profile;
-        // An image represents its snapshot's stamp (task-d117, step 2),
-        // which a commit a materializer has out may have reached before the
-        // store took it back. It is taken back first, as
-        // `publish_checkpoint` takes it back, so `M` is past the image.
-        if self
-            .domains
-            .get(&domain)
-            .is_some_and(|state| pointer.represented > state.frontiers.materialized())
-        {
-            let drained = self.drain()?;
-            self.deferred_events.extend(drained.events);
-            self.deferred_uncertain |= drained.indeterminate;
-        }
+        self.take_back_through(domain, pointer.represented)?;
         let state = self
             .domains
             .get_mut(&domain)
@@ -3679,7 +3671,12 @@ impl<J: JournalEngine, E: LocalEngine> JournaledStore<J, E> {
         // The snapshot reads the protocol rows and pending payloads from
         // the recovery map at its stamp (task-d117, step 2).
         for _ in 0..CUT_ATTEMPTS {
-            let snapshot = reader.recovery_snapshot().map_err(CutError::View)?;
+            // A pin the map kept moving under is one more attempt here.
+            let snapshot = match reader.recovery_snapshot() {
+                Ok(snapshot) => snapshot,
+                Err(crate::view::ViewError::Engine(e)) if e.class == ErrorClass::Busy => continue,
+                Err(e) => return Err(CutError::View(e)),
+            };
             let records = self.cut_suffix(state, &snapshot, durable)?;
             let index = state.gate.index();
             if index.stamp() != snapshot.meta().stamp.journal_seq().get() {
@@ -4235,6 +4232,35 @@ impl<J: JournalEngine, E: LocalEngine> JournaledStore<J, E> {
         Ok(report)
     }
 
+    /// Take back the materializer's finished commits until `M` of
+    /// `domain` is at `through` (task-d117, step 2). For a stamp a commit
+    /// already published, as a pinned image's is: that commit is made,
+    /// so the wait is for its outcome to reach this thread, not for a
+    /// write. The append out is left out, unlike [`JournaledStore::drain`]:
+    /// a materialized record was taken back from the appender before its
+    /// commit was lent. What the take-back reports is deferred to the next
+    /// report, as a drain's is.
+    fn take_back_through(
+        &mut self,
+        domain: DomainId,
+        through: LocalJournalSeq,
+    ) -> Result<(), JournaledError> {
+        while self
+            .domains
+            .get(&domain)
+            .is_some_and(|state| through > state.frontiers.materialized())
+        {
+            let Some(done) = self.materializer.as_mut().and_then(|m| m.take()) else {
+                break;
+            };
+            let report = take_back(&mut self.domains, done)?;
+            self.cost.charge(&report);
+            self.deferred_events.extend(report.events);
+            self.deferred_uncertain |= report.indeterminate;
+        }
+        Ok(())
+    }
+
     /// Wait for every commit the materializer has out and take each back
     /// (task-d52). Afterwards no engine is lent, and what was journaled
     /// meanwhile is still pending. An append the [`Appender`] has out is
@@ -4271,9 +4297,10 @@ impl<J: JournalEngine, E: LocalEngine> JournaledStore<J, E> {
 }
 
 /// Refuse a projection that holds a protocol row or a pending payload: one
-/// written before task-d117's step 2 kept them in the recovery map. A
-/// store that records its format is refused by it first; this catches the
-/// in-memory model, which records none.
+/// written before task-d117's step 2 kept them there, where this layout
+/// keeps them in the recovery map. A store that records its format is
+/// refused by it first ([`IntakeIndex::build_through`] runs before this);
+/// this catches the in-memory model, which records none.
 fn refuse_protocol_rows<V: OrderedRead>(view: &V) -> Result<(), JournaledError> {
     for collection in [Collection::ProtocolV1, Collection::PendingPayloadV1] {
         let page = view.scan_page(collection.id(), &ScanRequest::all(1, 1 << 24))?;

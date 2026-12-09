@@ -337,6 +337,9 @@ impl<R: SnapshotSource> GatedReader<R> {
                     gate,
                 ));
             }
+            // A commit publishes between its snapshot and its map in
+            // moments; give the materializer the core to finish it.
+            std::thread::yield_now();
         }
         Err(ViewError::Engine(EngineError::new(
             coord_store_api::engine::ErrorClass::Busy,

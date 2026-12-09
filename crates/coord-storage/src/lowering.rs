@@ -332,6 +332,16 @@ impl Lowered {
             };
             if self.mode != Mode::MemoryOnly {
                 assigner.observe_kv(update, |key| overlay(update.collection, key))?;
+            } else if update.collection == Collection::ExecutedV1.id() && update.value.is_none() {
+                // Memory-only, the executed rows are read at `M`, after
+                // every record lowered here: a command un-executed between
+                // would read as never executed to the records before it
+                // (#d117 review). No writer deletes an executed row, so
+                // a record that does is refused rather than guessed at.
+                return Err(EngineError::new(
+                    ErrorClass::Corrupt,
+                    "a record between the local image and the projection un-executes a command",
+                ));
             }
             let assigned = assigner.assign(seq, ordinal, update, overlay)?;
             match assigned {
