@@ -878,7 +878,7 @@ impl RecoveryImage {
     }
 
     /// The image of a local checkpoint pinned at `meta`, holding `rows` of
-    /// the two collections.
+    /// the map's collections.
     pub fn of_rows<I, K, V>(meta: DurableMeta, rows: I) -> Result<Self, EngineError>
     where
         I: IntoIterator<Item = (CollectionId, K, V)>,
@@ -4296,20 +4296,21 @@ impl<J: JournalEngine, E: LocalEngine> JournaledStore<J, E> {
     }
 }
 
-/// Refuse a projection that holds a protocol row or a pending payload: one
-/// written before task-d117's step 2 kept them there, where this layout
+/// Refuse a projection that holds a row of a collection the recovery map
+/// keeps (protocol rows, pending payloads, the retry window): one written
+/// before task-d117's steps 2 and 3 kept them there, where this layout
 /// keeps them in the recovery map. A store that records its format is
 /// refused by it first ([`IntakeIndex::build_through`] runs before this);
 /// this catches the in-memory model, which records none.
 fn refuse_protocol_rows<V: OrderedRead>(view: &V) -> Result<(), JournaledError> {
-    for collection in [Collection::ProtocolV1, Collection::PendingPayloadV1] {
+    for collection in crate::recovery_map::diverted_collections() {
         let page = view.scan_page(collection.id(), &ScanRequest::all(1, 1 << 24))?;
         if !page.rows.is_empty() {
             return Err(JournaledError::Engine(EngineError::new(
                 ErrorClass::Unsupported,
                 format!(
                     "the projection holds {} rows: a store of the layout before task-d117's \
-                     step 2, which keeps them in memory, is not converted",
+                     steps 2 and 3, which keep them in memory, is not converted",
                     collection.name()
                 ),
             )));

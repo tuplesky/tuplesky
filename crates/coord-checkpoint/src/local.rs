@@ -681,8 +681,9 @@ fn identity_row_admitted(key: &[u8], staged: &[u8], image: Option<&[u8]>) -> boo
 /// Unlike [`crate::install::install_shared`] this writes the node's own
 /// identity and the stamp it was pinned at, because it is the same node's
 /// own state and not a donor's. Its promises and unresolved votes
-/// (`protocol_v1`, and `pending_payload_v1`) are not written: since
-/// task-d117's step 2 they live in the recovery map, not the projection,
+/// (`protocol_v1`, and `pending_payload_v1`) and its retry window
+/// (`retry_v1`, `retry_floor_v1`) are not written: since task-d117's
+/// steps 2 and 3 they live in the recovery map, not the projection,
 /// and come back only through an attach with this image's
 /// [`LocalCheckpointV1::recovery_image`]
 /// (`JournaledStore::attach_with_image`). An attach without it starts the
@@ -691,7 +692,7 @@ fn identity_row_admitted(key: &[u8], staged: &[u8], image: Option<&[u8]>) -> boo
 /// attach replays `(C, J]` onto it.
 ///
 /// The count returned is of the rows written: the manifest's rows less
-/// the two collections the map holds.
+/// the collections the map holds.
 ///
 /// `origin` is this node's, and an image of another incarnation is
 /// refused: a local checkpoint is not a migration interface, and

@@ -302,8 +302,10 @@ enum Publication {
     Through(KvRevision),
 }
 
-/// A snapshot of the projection `P` keeps.
-type Snapshot<P> = <<P as Persistence>::Reader as SnapshotSource>::View;
+/// A snapshot of the projection `P` keeps, with the recovery map laid in
+/// for the rows the journaled store keeps there (task-d117).
+type Snapshot<P> =
+    crate::recovery_map::WithRecovery<<<P as Persistence>::Reader as SnapshotSource>::View>;
 
 /// What a command is planned against: the projection's snapshot, with a
 /// group's own unmaterialized writes over it.

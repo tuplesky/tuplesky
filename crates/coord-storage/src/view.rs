@@ -1,6 +1,6 @@
 //! The durable-view gate.
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, RwLock, RwLockReadGuard};
 
 use coord_store_api::engine::{EngineError, OrderedRead, SnapshotSource};
@@ -58,6 +58,10 @@ pub struct Frontier {
     /// journaled store keeps in memory, at the index's stamp. One delta
     /// carries it with the index.
     recovery: RwLock<RecoveryMap>,
+    /// Whether the map stands in for the projection's rows of its
+    /// collections: set by the journaled store's attach. The reference
+    /// store keeps its rows, and its map only follows the stamp.
+    diverting: AtomicBool,
 }
 
 impl Frontier {
@@ -118,6 +122,13 @@ impl Frontier {
     /// Install the recovery map an attach rebuilt (task-d117, step 2).
     pub(crate) fn install_recovery(&self, map: RecoveryMap) {
         *self.recovery_mut() = map;
+        self.diverting.store(true, Ordering::Release);
+    }
+
+    /// Whether the recovery map stands in for the projection's rows of
+    /// its collections (the journaled store).
+    pub fn diverting(&self) -> bool {
+        self.diverting.load(Ordering::Acquire)
     }
 
     /// The recovery map as published (task-d117, step 2).
@@ -280,8 +291,9 @@ impl<R: SnapshotSource> GatedReader<R> {
         self.frontier.index_executed_len()
     }
 
-    /// Pin a snapshot and verify its stamp against the completed frontier.
-    pub fn snapshot(&self) -> Result<GatedView<R::View>, ViewError> {
+    /// Pin a snapshot and verify its stamp against the completed frontier,
+    /// without the recovery map: the projection's rows alone.
+    pub fn projection_snapshot(&self) -> Result<GatedView<R::View>, ViewError> {
         if self.frontier.is_quarantined() {
             return Err(ViewError::Quarantined);
         }
@@ -315,19 +327,29 @@ impl<R: SnapshotSource> GatedReader<R> {
         ))
     }
 
-    /// Pin a snapshot as [`GatedReader::snapshot`] does, with the
-    /// recovery map as published at its stamp laid in for the protocol
-    /// rows and pending payloads (task-d117, step 2): what a reader of
-    /// those rows under the journaled store pins, the local image's export
-    /// and the recovery cut.
+    /// Pin a snapshot and verify its stamp against the completed
+    /// frontier, with the recovery map as published at its stamp laid in
+    /// for the collections the journaled store keeps there (task-d117,
+    /// steps 2 and 3): the protocol rows, the pending payloads and the
+    /// retry window. Every reader of a projection reads through it, so
+    /// each reads those rows where the store keeps them. Under the
+    /// reference store, which keeps its rows, the view is the snapshot's.
     ///
     /// The map is published before the gate moves, so it is never behind
     /// a snapshot the gate hands out. It is ahead only when a commit
     /// published between the pin and the map's lock, and the pin is then
     /// taken again.
-    pub fn recovery_snapshot(&self) -> Result<GatedView<WithRecovery<R::View>>, ViewError> {
+    pub fn snapshot(&self) -> Result<GatedView<WithRecovery<R::View>>, ViewError> {
         for _ in 0..RECOVERY_PIN_ATTEMPTS {
-            let gated = self.snapshot()?;
+            let gated = self.projection_snapshot()?;
+            if !self.frontier.diverting() {
+                let (view, meta, gate) = gated.into_parts();
+                return Ok(GatedView::with_gate(
+                    WithRecovery::passthrough(view, RecoveryMap::default()),
+                    meta,
+                    gate,
+                ));
+            }
             let map = self.frontier.recovery().clone();
             if map.stamp() == gated.store_seq().journal_seq().get() {
                 let (view, meta, gate) = gated.into_parts();
@@ -345,6 +367,11 @@ impl<R: SnapshotSource> GatedReader<R> {
             coord_store_api::engine::ErrorClass::Busy,
             "the projection moved on under every attempt to pin it with the recovery map",
         )))
+    }
+
+    /// [`GatedReader::snapshot`], by the name step 2 gave it.
+    pub fn recovery_snapshot(&self) -> Result<GatedView<WithRecovery<R::View>>, ViewError> {
+        self.snapshot()
     }
 
     /// A copy of the recovery map as published (task-d117, step 2): for

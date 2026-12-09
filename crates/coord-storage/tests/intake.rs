@@ -1018,7 +1018,7 @@ fn a_store_of_the_other_layout_is_refused_with_the_reason() {
         assert!(
             refused
                 .diagnostic
-                .contains(&format!("store format {format} is not this build's (5)")),
+                .contains(&format!("store format {format} is not this build's (6)")),
             "{refused:?}"
         );
     }
