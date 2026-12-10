@@ -96,7 +96,7 @@ on:
         options: [strict, replay]
         default: strict
       checkpoint-after-records:
-        description: "Journal records each TupleSky voter holds past its last local checkpoint before publishing the next (task-d55); 0 never publishes; empty for the profile's default (4096 under strict; 65536 and 30 s under replay, task-d51)"
+        description: "Journal records each TupleSky voter holds past its last local checkpoint before publishing the next (task-d55); 0 never publishes; empty for the profile's default (65536 under strict; 65536 and 30 s under replay, task-d51)"
         default: ""
       voter-workers:
         description: "Tokio worker threads per TupleSky voter (TOKIO_WORKER_THREADS, through jepsen.tuplesky's --voter-workers): 2, the job's standard (five voters on a 4-CPU runner), or default for tokio's one per runner core, which each co-located voter takes; BASE/HEAD, such as 2/1, for a pair's two sides (a single run takes HEAD)"

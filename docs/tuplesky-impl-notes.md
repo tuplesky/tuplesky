@@ -9736,8 +9736,9 @@ and the closed loop's tail was those stalls.
   published (`BaselineError::Superseded`); the next publication's
   reclaim removes it. A reinstall from this node's own image keeps the
   origin, replays to the same state, and happens at attach.
-- **The cadence.** Unset, `checkpoint_after_records` is 4,096 under the
-  strict profile and 65,536 under the replay profile, and the new
+- **The cadence.** Unset, `checkpoint_after_records` is 65,536 under
+  both profiles (strict's was 4,096 until its replay time at 65,536 was
+  measured, below), and the new
   `checkpoint_after_seconds` is none under strict and 30 under replay.
   Where both apply, both have to have passed. A configuration that
   names either keeps it.

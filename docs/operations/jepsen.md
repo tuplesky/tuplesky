@@ -228,9 +228,10 @@ etcd's and SwiftPaxos's jobs ignore the input.
 The `checkpoint-after-records` input sets how far each TupleSky voter's
 journal runs past its last local checkpoint before it publishes the next
 (task-d55): empty keeps the profile's default, and 0 never publishes. The
-default is 4,096 records under `strict`; under `replay` it is 65,536
+default is 65,536 records under `strict`; under `replay` it is 65,536
 records and 30 s since the last publication, whichever comes later
-(task-d51; before task-d51, 4,096 for both). The
+(task-d51; before task-d51, 4,096 for both, and `strict` kept 4,096 until
+its replay time at 65,536 was measured). The
 scenario step exports it as `COORD_HARNESS_CHECKPOINT_AFTER_RECORDS`, which
 `coord-harness provision` reads the same way as the profile; it needs a
 carry with the harness of task-d55, and a carry without it keeps the

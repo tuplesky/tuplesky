@@ -2810,7 +2810,7 @@ About 11.8 of a follower's 13.9 rows a command leave, 85%. What stays is 2 appli
   - executed history at or below `C` is in segments or the image's tail;
   - no reader of history reads the journal.
 
-  So the journal's length stays bounded by the publication's cadence (4,096 records under `strict`; 65,536 records and 30 s under `replay`) and the tolerance of `J − C` (Section 17.16.3), as today.
+  So the journal's length stays bounded by the publication's cadence (65,536 records under `strict`; 65,536 records and 30 s under `replay`) and the tolerance of `J − C` (Section 17.16.3), as today.
 - **Under `strict` the projection no longer recovers alone.** Its application rows are durable at every commit, as now. The recovery state is in the image at `C` and the journal above it. So under both profiles boot reads the image and replays `(C, J]` into memory.
 - **The image is smaller.** Today `export_local` copies every collection, executed history included, at every publication. After step 4 it copies the application state, the recovery section, the retry window and at most about two segments of history. That saves checkpoint-thread work that grows with history; it isn't sized here.
 - **Segments are reclaimed at the floor** (task-d27): a segment wholly below the forgetting floor goes whole. Until `coordd` runs task-d27, nothing reclaims them, as nothing trims executed rows today.
@@ -2844,7 +2844,7 @@ About 11.8 of a follower's 13.9 rows a command leave, 85%. What stays is 2 appli
 5. **The recovery replay:** `(C, J]` is lowered into the recovery map, the retry window and the buffer. `(M, J]` is lowered into the projection's application rows too, as today, where `M` is the projection's stamp. The records `(C, M]` are lowered into memory only, since their application rows are already in the projection.
 6. `read_protocol` reads the recovery map, the buffer and the segments, and the voter starts.
 
-**Its cost (inferred):** the recovery replay lowers into memory, a few µs a record. Under `strict` that is at most 4,096 records, about 10 to 30 ms. Under `replay` it is at most 65,536 records, about 0.2 to 0.4 s, or what `J − C` reached after a failed publication. Against that, the open no longer scans `protocol_v1` (task-d113's intake index: about 0.9 s at 10⁶ rows) or `execution_v1`. The boot line gains the phases: `recovery_section`, `recovery_replay` and `segments`. Acceptance reads them at 10⁵ and 10⁶ commands. The owner accepts "(reasonable) recovery time for maximum throughput"; this is a bounded addition, not one that grows with history.
+**Its cost (inferred):** the recovery replay lowers into memory, a few µs a record. Under either profile it is at most 65,536 records (strict's cadence was 4,096 until task-d51 raised it), about 0.2 to 0.4 s, or what `J − C` reached after a failed publication; the runner's strict faults runs at 65,536 measured at most 0.66 s. Against that, the open no longer scans `protocol_v1` (task-d113's intake index: about 0.9 s at 10⁶ rows) or `execution_v1`. The boot line gains the phases: `recovery_section`, `recovery_replay` and `segments`. Acceptance reads them at 10⁵ and 10⁶ commands. The owner accepts "(reasonable) recovery time for maximum throughput"; this is a bounded addition, not one that grows with history.
 
 **8. The crash matrix and fault runs it re-earns.**
 
