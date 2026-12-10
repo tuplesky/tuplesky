@@ -38,14 +38,15 @@
 //! published that image, so not finding it is damage, not absence.
 
 use std::fmt;
-use std::fs::{self, File};
-use std::io::{self, Read, Write};
+use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use coord_journal_api::frontier::{CheckpointPointerV1, LOCAL_CHECKPOINT_FORMAT_V1};
 use coord_journal_api::record::RecordOrigin;
 use coord_types::identity::Digest32;
 
+use crate::fs::{ImageFs, RealFs};
 use crate::local::{
     LocalCheckpointV1, LocalError, LocalManifestV1, verify_local, verify_local_each,
 };
@@ -118,23 +119,9 @@ impl From<ArtifactError> for StoreError {
     }
 }
 
-/// Sync one directory's own metadata, so a rename or creation inside it
-/// survives. Opening a directory for reading is enough on the platforms
-/// this build supports.
-fn sync_dir(path: &Path) -> io::Result<()> {
-    File::open(path)?.sync_all()
-}
-
-/// Write `bytes` to `path` and sync the file itself.
-fn write_synced(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    let mut file = File::create(path)?;
-    file.write_all(bytes)?;
-    file.sync_all()
-}
-
-fn read_bounded(path: &Path, bound: usize) -> Result<Vec<u8>, StoreError> {
-    let mut file = match File::open(path) {
-        Ok(f) => f,
+fn read_bounded(fs: &dyn ImageFs, path: &Path, bound: usize) -> Result<Vec<u8>, StoreError> {
+    let bytes = match fs.read_bounded(path, bound as u64) {
+        Ok(bytes) => bytes,
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
             return Err(StoreError::Quarantine {
                 reason: "a file the manifest names is missing",
@@ -142,18 +129,47 @@ fn read_bounded(path: &Path, bound: usize) -> Result<Vec<u8>, StoreError> {
         }
         Err(e) => return Err(StoreError::Io(e)),
     };
-    let mut bytes = Vec::new();
-    // One byte over the bound is read deliberately: a file that is too
-    // long is damage to report, not a prefix to accept.
-    Read::by_ref(&mut file)
-        .take(bound as u64 + 1)
-        .read_to_end(&mut bytes)?;
+    // The seam reads one byte over the bound deliberately: a file that
+    // is too long is damage to report, not a prefix to accept.
     if bytes.len() > bound {
         return Err(StoreError::Quarantine {
             reason: "a file the manifest names is longer than the artifact allows",
         });
     }
     Ok(bytes)
+}
+
+/// Open (creating) `root` on `fs`, syncing its creation.
+///
+/// Every directory `create_dir_all` makes has its entry synced into its
+/// parent, up to the first one that existed: syncing `root`'s parent
+/// alone left a created grandparent's entry unsynced, so a crash could
+/// lose the whole directory and every image in it (task-j05 step 4's
+/// matrix found it, as #210 found it in the journal adapter).
+fn open_root(fs: &dyn ImageFs, root: &Path) -> Result<(), StoreError> {
+    let mut created = Vec::new();
+    let mut at = root;
+    while !fs.exists(at) {
+        created.push(at.to_path_buf());
+        match at.parent() {
+            Some(parent) if !parent.as_os_str().is_empty() => at = parent,
+            _ => break,
+        }
+    }
+    fs.create_dir_all(root)?;
+    let parent_of = |dir: &Path| match dir.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent.to_path_buf(),
+        _ => PathBuf::from("."),
+    };
+    // Outermost first: an entry is synced once the directory holding it
+    // is itself reachable.
+    for dir in created.iter().rev() {
+        fs.sync_dir(&parent_of(dir))?;
+    }
+    if created.is_empty() {
+        fs.sync_dir(&parent_of(root))?;
+    }
+    Ok(())
 }
 
 fn chunk_name(ordinal: u32) -> String {
@@ -164,17 +180,22 @@ fn chunk_name(ordinal: u32) -> String {
 #[derive(Clone, Debug)]
 pub struct LocalCheckpointStore {
     root: PathBuf,
+    fs: Arc<dyn ImageFs>,
 }
 
 impl LocalCheckpointStore {
     /// Open (creating) the directory `root`, syncing its creation.
     pub fn open(root: &Path) -> Result<Self, StoreError> {
-        fs::create_dir_all(root)?;
-        if let Some(parent) = root.parent() {
-            sync_dir(parent)?;
-        }
+        Self::open_on(root, Arc::new(RealFs))
+    }
+
+    /// [`LocalCheckpointStore::open`] on the file system `fs`: a crash
+    /// test's seam (task-j05, step 4).
+    pub fn open_on(root: &Path, fs: Arc<dyn ImageFs>) -> Result<Self, StoreError> {
+        open_root(fs.as_ref(), root)?;
         Ok(LocalCheckpointStore {
             root: root.to_path_buf(),
+            fs,
         })
     }
 
@@ -206,32 +227,34 @@ impl LocalCheckpointStore {
         let pending = self.root.join(format!("{PENDING}{}", hex(&checkpoint_id)));
         // A leftover pending directory of an interrupted attempt is not
         // evidence of anything; it is replaced.
-        if pending.exists() {
-            fs::remove_dir_all(&pending)?;
+        if self.fs.exists(&pending) {
+            self.fs.remove_dir_all(&pending)?;
         }
-        fs::create_dir(&pending)?;
+        self.fs.create_dir(&pending)?;
         // Each chunk is written from the bytes its verification encoded,
         // so a chunk is encoded once here (task-d92). The image is not
         // known to verify until the walk returns, and until then it is
         // only a pending directory, which nothing reads.
         let written = verify_local_each(checkpoint, |chunk, encoded| {
-            write_synced(&pending.join(chunk_name(chunk.ordinal)), encoded).map_err(StoreError::Io)
+            self.fs
+                .write_synced(&pending.join(chunk_name(chunk.ordinal)), encoded)
+                .map_err(StoreError::Io)
         });
         if let Err(e) = written {
-            let _ = fs::remove_dir_all(&pending);
+            let _ = self.fs.remove_dir_all(&pending);
             return Err(e);
         }
-        write_synced(&pending.join(MANIFEST), &manifest)?;
+        self.fs.write_synced(&pending.join(MANIFEST), &manifest)?;
         // Every file is durable before the directory is: a directory
         // that appears with a file whose bytes are not there yet is
         // exactly the "complete image" that is not one.
-        sync_dir(&pending)?;
+        self.fs.sync_dir(&pending)?;
         let image = self.image_dir(&checkpoint_id);
-        if image.exists() {
-            fs::remove_dir_all(&image)?;
+        if self.fs.exists(&image) {
+            self.fs.remove_dir_all(&image)?;
         }
-        fs::rename(&pending, &image)?;
-        sync_dir(&self.root)?;
+        self.fs.rename(&pending, &image)?;
+        self.fs.sync_dir(&self.root)?;
         Ok(CheckpointPointerV1 {
             origin: checkpoint.manifest.origin,
             represented: checkpoint.manifest.represented,
@@ -254,12 +277,12 @@ impl LocalCheckpointStore {
             });
         }
         let dir = self.image_dir(&pointer.checkpoint_id);
-        if !dir.is_dir() {
+        if !self.fs.is_dir(&dir) {
             return Err(StoreError::Quarantine {
                 reason: "the image the selected pointer names is not present",
             });
         }
-        let encoded = read_bounded(&dir.join(MANIFEST), MAX_MANIFEST_BYTES)?;
+        let encoded = read_bounded(self.fs.as_ref(), &dir.join(MANIFEST), MAX_MANIFEST_BYTES)?;
         let digest = crate::local::manifest_digest(&encoded);
         if digest != pointer.manifest_digest {
             return Err(StoreError::Quarantine {
@@ -277,7 +300,11 @@ impl LocalCheckpointStore {
         }
         let mut chunks = Vec::with_capacity(manifest.chunks.len());
         for descriptor in &manifest.chunks {
-            let bytes = read_bounded(&dir.join(chunk_name(descriptor.ordinal)), MAX_CHUNK_BYTES)?;
+            let bytes = read_bounded(
+                self.fs.as_ref(),
+                &dir.join(chunk_name(descriptor.ordinal)),
+                MAX_CHUNK_BYTES,
+            )?;
             chunks.push(ChunkV1::decode(&bytes)?);
         }
         let checkpoint = LocalCheckpointV1 { manifest, chunks };
@@ -295,22 +322,20 @@ impl LocalCheckpointStore {
     pub fn reclaim(&self, keep: &CheckpointPointerV1) -> Result<usize, StoreError> {
         let survivor = hex(&keep.checkpoint_id);
         let mut removed = 0;
-        for entry in fs::read_dir(&self.root)? {
-            let entry = entry?;
-            let name = entry.file_name();
-            let Some(name) = name.to_str() else { continue };
-            if name == survivor || !entry.file_type()?.is_dir() {
+        for entry in self.fs.read_dir(&self.root)? {
+            let name = entry.name.as_str();
+            if name == survivor || !entry.is_dir {
                 continue;
             }
             if !name.starts_with(PENDING) && !is_image_name(name) {
                 // Not this store's to delete.
                 continue;
             }
-            fs::remove_dir_all(entry.path())?;
+            self.fs.remove_dir_all(&self.root.join(name))?;
             removed += 1;
         }
         if removed > 0 {
-            sync_dir(&self.root)?;
+            self.fs.sync_dir(&self.root)?;
         }
         Ok(removed)
     }
@@ -322,11 +347,9 @@ impl LocalCheckpointStore {
     /// space, and so a test can say which directories a crash left.
     pub fn images(&self) -> Result<Vec<Digest32>, StoreError> {
         let mut out = Vec::new();
-        for entry in fs::read_dir(&self.root)? {
-            let entry = entry?;
-            let name = entry.file_name();
-            let Some(name) = name.to_str() else { continue };
-            if !entry.file_type()?.is_dir() || !is_image_name(name) {
+        for entry in self.fs.read_dir(&self.root)? {
+            let name = entry.name.as_str();
+            if !entry.is_dir || !is_image_name(name) {
                 continue;
             }
             if let Some(id) = unhex(name) {
@@ -353,17 +376,21 @@ impl LocalCheckpointStore {
 #[derive(Clone, Debug)]
 pub struct SharedImageStore {
     root: PathBuf,
+    fs: Arc<dyn ImageFs>,
 }
 
 impl SharedImageStore {
     /// Open (creating) the directory `root`, syncing its creation.
     pub fn open(root: &Path) -> Result<Self, StoreError> {
-        fs::create_dir_all(root)?;
-        if let Some(parent) = root.parent() {
-            sync_dir(parent)?;
-        }
+        Self::open_on(root, Arc::new(RealFs))
+    }
+
+    /// [`SharedImageStore::open`] on the file system `fs`.
+    pub fn open_on(root: &Path, fs: Arc<dyn ImageFs>) -> Result<Self, StoreError> {
+        open_root(fs.as_ref(), root)?;
         Ok(SharedImageStore {
             root: root.to_path_buf(),
+            fs,
         })
     }
 
@@ -396,27 +423,28 @@ impl SharedImageStore {
             .sum::<u64>()
             .saturating_add(manifest.len() as u64);
         let image = self.root.join(hex(&root));
-        if image.exists() {
+        if self.fs.exists(&image) {
             return Ok(bytes);
         }
         let pending = self.root.join(format!("{PENDING}{}", hex(&root)));
-        if pending.exists() {
-            fs::remove_dir_all(&pending)?;
+        if self.fs.exists(&pending) {
+            self.fs.remove_dir_all(&pending)?;
         }
-        fs::create_dir(&pending)?;
+        self.fs.create_dir(&pending)?;
         for (chunk, encoded) in checkpoint.chunks.iter().zip(&chunks) {
-            write_synced(&pending.join(chunk_name(chunk.ordinal)), encoded)?;
+            self.fs
+                .write_synced(&pending.join(chunk_name(chunk.ordinal)), encoded)?;
         }
-        write_synced(&pending.join(MANIFEST), &manifest)?;
-        sync_dir(&pending)?;
-        fs::rename(&pending, &image)?;
-        sync_dir(&self.root)?;
+        self.fs.write_synced(&pending.join(MANIFEST), &manifest)?;
+        self.fs.sync_dir(&pending)?;
+        self.fs.rename(&pending, &image)?;
+        self.fs.sync_dir(&self.root)?;
         Ok(bytes)
     }
 
     /// Whether a complete image with `root` is kept here.
     pub fn holds(&self, root: &Digest32) -> bool {
-        self.root.join(hex(root)).is_dir()
+        self.fs.is_dir(&self.root.join(hex(root)))
     }
 
     /// Read back the image kept under `root` and verify it: every chunk
@@ -428,16 +456,20 @@ impl SharedImageStore {
     /// absence to start over from.
     pub fn verify(&self, root: &Digest32) -> Result<(), StoreError> {
         let dir = self.root.join(hex(root));
-        if !dir.is_dir() {
+        if !self.fs.is_dir(&dir) {
             return Err(StoreError::Quarantine {
                 reason: "the shared image a floor promise names is not present",
             });
         }
-        let manifest =
-            SharedManifestV1::decode(&read_bounded(&dir.join(MANIFEST), MAX_MANIFEST_BYTES)?)?;
+        let manifest = SharedManifestV1::decode(&read_bounded(
+            self.fs.as_ref(),
+            &dir.join(MANIFEST),
+            MAX_MANIFEST_BYTES,
+        )?)?;
         let mut chunks = Vec::with_capacity(manifest.chunks.len());
         for descriptor in &manifest.chunks {
             chunks.push(read_bounded(
+                self.fs.as_ref(),
                 &dir.join(chunk_name(descriptor.ordinal)),
                 MAX_CHUNK_BYTES,
             )?);
@@ -460,21 +492,19 @@ impl SharedImageStore {
     pub fn reclaim(&self, keep: &[Digest32]) -> Result<usize, StoreError> {
         let survivors: Vec<String> = keep.iter().map(hex).collect();
         let mut removed = 0;
-        for entry in fs::read_dir(&self.root)? {
-            let entry = entry?;
-            let name = entry.file_name();
-            let Some(name) = name.to_str() else { continue };
-            if survivors.iter().any(|s| s == name) || !entry.file_type()?.is_dir() {
+        for entry in self.fs.read_dir(&self.root)? {
+            let name = entry.name.as_str();
+            if survivors.iter().any(|s| s == name) || !entry.is_dir {
                 continue;
             }
             if !name.starts_with(PENDING) && !is_image_name(name) {
                 continue;
             }
-            fs::remove_dir_all(entry.path())?;
+            self.fs.remove_dir_all(&self.root.join(name))?;
             removed += 1;
         }
         if removed > 0 {
-            sync_dir(&self.root)?;
+            self.fs.sync_dir(&self.root)?;
         }
         Ok(removed)
     }

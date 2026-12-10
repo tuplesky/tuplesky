@@ -1,0 +1,751 @@
+//! task-j05 step 4: checkpoint and pointer publication on a fault seam.
+//!
+//! A node's real `JournaledStore` over the pinned raft-engine journal on
+//! the journal fault kit, a redb projection on the redb fault kit, and its
+//! local checkpoint images on the checkpoint fault kit
+//! (`coord-checkpoint-faultkit`, through [`LocalCheckpointStore::open_on`]),
+//! the three kits on one power line. The workload journals and
+//! materializes [`STEPS`] steps and publishes a local baseline after
+//! [`PUBLISH_AFTER`] of them, through the running node's own cycle
+//! ([`LocalBaseline::publish_local`]): the pin, the image's files, its
+//! directory's sync, its rename and the root's sync; the pointer's append
+//! and sync; the journal's purge through the baseline; and the reclaim of
+//! the image it supersedes. A crash is scheduled at every counted
+//! operation of every device while a publication runs, under `strict`
+//! and under `replay` (task-j06), and the next boot must:
+//!
+//! - **select a baseline that loads:** the boot runs as `coordd`'s does
+//!   (`attach_at_baseline`, and under `replay` a projection that does not
+//!   continue the journal reinstalled from the selected image), and no
+//!   crash leaves a durable pointer naming an image that is missing,
+//!   short or corrupt;
+//! - **keep every acknowledged publication:** a publication that returned
+//!   before the crash has its pointer, or a later one, selected;
+//! - **recover a state the workload passed through, holding every
+//!   acknowledged step:** the recovered rows are exactly those the same
+//!   workload, unfaulted, held after some step `n`, with `n` at least
+//!   every step whose journal group the device synced (read from the
+//!   journal kit's log) and every step whose flush returned, and at most
+//!   the last step submitted. The reference rows are the unfaulted run's,
+//!   not a replay of the crashed journal: the purge retires the prefix
+//!   such a replay would need.
+//!
+//! **The negative controls:** a checkpoint device that lies about one
+//! sync -- a chunk's, the manifest's, the pending directory's or the
+//! root's -- reporting it done and persisting nothing, with the workload
+//! then run to its end and the power cut, must be caught by the same
+//! checks for some sync: a pointer made durable over an image that is not.
+//! Three of the nine syncs are caught, the last image's chunk, manifest
+//! and pending directory. The rest are masked, as they should be: the
+//! first image is superseded before the power is cut, and the last
+//! image's rename is made durable again by the reclaim's sync of the root.
+//!
+//! **What it found:** the store's open synced only the root's parent, so
+//! a crash after opening a root whose grandparent it had created lost the
+//! whole directory, and a later boot quarantined on the missing image.
+//! The open now syncs every directory it creates into its parent.
+//!
+//! **What it does not cover** (the report's uncontrolled operations):
+//! - the checkpoint kit takes a removal of a tree as one operation, and
+//!   renames only within one directory (its crate's documentation);
+//! - the journal and projection steps outside a publication are
+//!   step 3's matrix (`coord-storage/tests/composed_crash.rs`), and are not
+//!   crashed again here;
+//! - the "source switch" in the plan's list is the selection moving from
+//!   one image to the next, which is the pointer's append here: the
+//!   observer's source switch (design Section 6.7.3) has no publication
+//!   of its own to crash.
+
+use std::num::NonZeroU32;
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use coord_checkpoint::local::{InstallLocalLimits, LocalLimits, install_local};
+use coord_checkpoint::store::LocalCheckpointStore;
+use coord_checkpoint::{LocalBaseline, attach_at_baseline};
+use coord_checkpoint_faultkit as ckit;
+use coord_core::effect::{BootId, PersistBatch, StoreUpdate};
+use coord_core::outbox::BarrierAllocator;
+use coord_journal_api::stream::ShardId;
+use coord_journal_faultkit as jkit;
+use coord_journal_raft_engine::{JournalIdentity, JournalOptions, RaftEngineJournal};
+use coord_redb_faultkit as rkit;
+use coord_storage::JournaledDomain;
+use coord_storage::journaled::{
+    DomainStatus, DurableCadence, JournalLimits, JournaledError, JournaledStore, Submission,
+    TransitionKind,
+};
+use coord_storage_redb::RedbEngine;
+use coord_store_api::engine::{LocalEngine, OrderedRead, ScanRequest};
+use coord_store_api::registry::Collection;
+use coord_types::CommandId;
+use coord_types::identity::Digest32;
+use coord_types::ids::*;
+
+const CLUSTER: ClusterId = ClusterId([0x41; 16]);
+const REPLICA: ReplicaId = ReplicaId([0x42; 16]);
+const A: DomainId = DomainId([0xa1; 16]);
+const FIRST_BOOT: BootId = BootId([0x01; 16]);
+const NEXT_BOOT: BootId = BootId([0x02; 16]);
+const CACHE: usize = 4 << 20;
+/// Steps the workload journals and materializes, one flush each.
+const STEPS: u64 = 5;
+/// The steps after which a baseline is published: the second publication
+/// supersedes the first, so its reclaim and its purge have something to
+/// remove.
+const PUBLISH_AFTER: [u64; 2] = [2, 4];
+
+fn images_root() -> PathBuf {
+    PathBuf::from("/node/checkpoints")
+}
+
+fn inc() -> ReplicaIncarnation {
+    ReplicaIncarnation::new(1).unwrap()
+}
+
+fn identity() -> JournalIdentity {
+    JournalIdentity {
+        cluster: CLUSTER,
+        replica: REPLICA,
+    }
+}
+
+fn shard() -> ShardId {
+    ShardId::new(0).unwrap()
+}
+
+fn ballot() -> Ballot {
+    Ballot {
+        epoch: ConfigurationEpoch::ZERO,
+        number: 1,
+        leader: REPLICA,
+    }
+}
+
+fn replay() -> DurableCadence {
+    DurableCadence {
+        commits: NonZeroU32::new(3).unwrap(),
+        records: NonZeroU32::new(u32::MAX).unwrap(),
+    }
+}
+
+type Rows = Vec<(u16, Vec<u8>, Vec<u8>)>;
+
+fn protocol_key(step: u64) -> Vec<u8> {
+    step.to_be_bytes().to_vec()
+}
+
+fn kv_key(step: u64) -> Vec<u8> {
+    format!("key-{step}").into_bytes()
+}
+
+fn event_key(step: u64) -> Vec<u8> {
+    coord_storage::codecs::event_key(KvRevision::new(step).unwrap(), 0)
+}
+
+fn event_value(step: u64) -> Vec<u8> {
+    let at = KvRevision::new(step).unwrap();
+    coord_storage::codecs::encode_event(&coord_storage::codecs::EventRecordV1 {
+        kind: coord_state::KvEventKind::Put,
+        namespace: NamespaceId([0; 16]),
+        key: kv_key(step),
+        entry: Some(coord_state::KvEntry {
+            value: b"value".to_vec(),
+            create_revision: at,
+            mod_revision: at,
+            version: 1,
+            lease: None,
+            lease_generation: None,
+        }),
+        prev: None,
+    })
+    .unwrap()
+}
+
+fn command(step: u64) -> CommandId {
+    CommandId(Digest32([step as u8; 32]))
+}
+
+fn update(collection: Collection, key: Vec<u8>, value: Vec<u8>) -> StoreUpdate {
+    StoreUpdate {
+        collection: collection.id(),
+        key,
+        value: Some(value),
+    }
+}
+
+/// Every row the steps write, through the recovery map (task-d117), in
+/// collection and key order. The stamp's and the baseline's own rows
+/// (`meta_v1`, `checkpoint_v1`) are left out: they say where the node is,
+/// not what it holds, and differ with where a boot started.
+fn rows<J: coord_journal_api::engine::JournalEngine, E: LocalEngine>(
+    store: &JournaledStore<J, E>,
+) -> Rows {
+    let gated = store.reader(A).unwrap().recovery_snapshot().unwrap();
+    let mut out = Vec::new();
+    for collection in Collection::ALL {
+        if matches!(collection, Collection::MetaV1 | Collection::CheckpointV1) {
+            continue;
+        }
+        let mut resume = None;
+        loop {
+            let page = gated
+                .view()
+                .scan_page(
+                    collection.id(),
+                    &ScanRequest {
+                        resume_after: resume.clone(),
+                        ..ScanRequest::all(256, 1 << 20)
+                    },
+                )
+                .unwrap();
+            for row in &page.rows {
+                out.push((collection.id().0, row.key.clone(), row.value.clone()));
+            }
+            match page.rows.last() {
+                Some(last) if !page.exhausted => resume = Some(last.key.clone()),
+                _ => break,
+            }
+        }
+    }
+    out
+}
+
+/// Which device a crash is scheduled on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Device {
+    Journal,
+    Projection,
+    Images,
+}
+
+const DEVICES: [Device; 3] = [Device::Journal, Device::Projection, Device::Images];
+
+/// What is faulted in one run.
+#[derive(Clone, Copy, Debug)]
+enum Fault {
+    /// Crash after this counted operation of this device.
+    Crash(Device, u64),
+    /// The checkpoint device lies about the sync with this ordinal, and
+    /// the power is cut once the workload ends.
+    LieOnImages(u64),
+}
+
+/// What one boot of the workload saw.
+#[derive(Debug, Default)]
+struct Boot {
+    /// Each device's counted operations once the domain was attached.
+    setup: [u64; 3],
+    /// Each publication's window of each device's operations, from the
+    /// end of the setup: `(first, last)`, both inclusive.
+    windows: Vec<[(u64, u64); 3]>,
+    /// Each device's counted operations from the end of the setup to the
+    /// end of the workload.
+    total: [u64; 3],
+    /// Steps whose flush returned before the crash.
+    acked: u64,
+    /// Steps submitted, acknowledged or not.
+    attempted: u64,
+    /// Where each step began in the journal kit's operation log.
+    step_starts: Vec<usize>,
+    /// Steps whose journal group the device synced before the crash.
+    durable: u64,
+    /// The sequence the last publication that returned before the crash
+    /// represents.
+    published: Option<u64>,
+    /// The rows after each acknowledged step (the unfaulted run's
+    /// reference).
+    after: Vec<Rows>,
+}
+
+/// The leading steps whose journal writes a completed sync of the same
+/// log file follows in the kit's operation log (as step 3's matrix).
+fn durable_steps(starts: &[usize], log: &[jkit::Op]) -> u64 {
+    let mut durable = 0;
+    for (i, &start) in starts.iter().enumerate() {
+        let end = starts.get(i + 1).copied().unwrap_or(log.len());
+        let last_write = (start..end).rev().find_map(|at| match &log[at] {
+            jkit::Op::Write { file, .. } if file.ends_with(".raftlog") => Some((at, file)),
+            _ => None,
+        });
+        let synced = last_write.is_some_and(|(at, written)| {
+            log[at + 1..]
+                .iter()
+                .any(|op| matches!(op, jkit::Op::Sync { file } if file == written))
+        });
+        if !synced {
+            break;
+        }
+        durable += 1;
+    }
+    durable
+}
+
+type Store = JournaledStore<RaftEngineJournal<jkit::FaultFs>, RedbEngine>;
+
+/// Submit one step's protocol transition and application outcome;
+/// whether both were taken.
+fn submit_step(store: &mut Store, barriers: &mut BarrierAllocator, step: u64) -> bool {
+    let protocol = store.submit(Submission {
+        domain: A,
+        ballot: Ballot {
+            epoch: ConfigurationEpoch::ZERO,
+            number: step,
+            leader: REPLICA,
+        },
+        kind: TransitionKind::Protocol,
+        batch: PersistBatch {
+            barrier: barriers.allocate(),
+            base: None,
+            updates: vec![update(
+                Collection::ProtocolV1,
+                protocol_key(step),
+                vec![step as u8; 24],
+            )],
+        },
+    });
+    let Some(base) = store.application_base(A) else {
+        return false;
+    };
+    let application = store.submit(Submission {
+        domain: A,
+        ballot: Ballot {
+            epoch: base.configuration,
+            number: step,
+            leader: REPLICA,
+        },
+        kind: TransitionKind::Application {
+            position: ExecutionPosition::new(step).unwrap(),
+            revision: Some(KvRevision::new(step).unwrap()),
+            result_digest: Digest32([step as u8; 32]),
+        },
+        batch: PersistBatch {
+            barrier: barriers.allocate(),
+            base: Some(base),
+            updates: vec![
+                update(Collection::KvCurrentV1, kv_key(step), b"value".to_vec()),
+                update(Collection::EventsV1, event_key(step), event_value(step)),
+                update(
+                    Collection::PayloadV1,
+                    command(step).as_bytes().to_vec(),
+                    vec![step as u8; 16],
+                ),
+                coord_storage::retry::executed_update(
+                    &command(step),
+                    ExecutionPosition::new(step).unwrap(),
+                    None,
+                    Digest32([step as u8; 32]),
+                )
+                .unwrap(),
+            ],
+        },
+    });
+    protocol.is_ok() && application.is_ok()
+}
+
+/// The three kits of one run.
+struct Kits {
+    journal: Arc<jkit::Shared>,
+    projection: Arc<rkit::Shared>,
+    images: Arc<ckit::Shared>,
+}
+
+impl Kits {
+    fn ops(&self) -> [u64; 3] {
+        [self.journal.ops(), self.projection.ops(), self.images.ops()]
+    }
+}
+
+/// Journal and materialize [`STEPS`] steps, one flush each, publishing a
+/// baseline after each of [`PUBLISH_AFTER`], until the first failure or
+/// the crash.
+fn workload(
+    journal_dir: &Path,
+    replay: Option<DurableCadence>,
+    fault: Option<Fault>,
+) -> (Boot, Kits) {
+    let power = Arc::new(AtomicBool::new(false));
+    let (fs, journal) = jkit::FaultFs::with_power(jkit::FaultPlan::default(), power.clone());
+    let (backend, projection) =
+        rkit::FaultBackend::with_power(Vec::new(), rkit::FaultPlan::default(), power.clone());
+    let (image_fs, images) = ckit::FaultFs::with_power(ckit::FaultPlan::default(), power.clone());
+    let kits = Kits {
+        journal,
+        projection,
+        images,
+    };
+    let mut boot = Boot::default();
+    let ran = catch_unwind(AssertUnwindSafe(|| {
+        let journal = RaftEngineJournal::create_with_file_system(
+            journal_dir,
+            identity(),
+            &JournalOptions::default(),
+            fs,
+        )
+        .unwrap();
+        let engine = RedbEngine::create_on_backend(backend, CACHE).unwrap();
+        let mut store = JournaledStore::open(
+            journal,
+            CLUSTER,
+            REPLICA,
+            inc(),
+            FIRST_BOOT,
+            JournalLimits::default(),
+        )
+        .unwrap();
+        if let Some(cadence) = replay {
+            store.replay_projection(cadence).unwrap();
+        }
+        store.attach(A, shard(), engine).unwrap();
+        let checkpoints = LocalCheckpointStore::open_on(&images_root(), image_fs).unwrap();
+        let mut domain = JournaledDomain::new(store, A, ballot()).unwrap();
+        boot.setup = kits.ops();
+        match fault {
+            Some(Fault::Crash(Device::Journal, k)) => kits.journal.set_plan(jkit::FaultPlan {
+                crash_after: Some(boot.setup[0] + k),
+                ..jkit::FaultPlan::default()
+            }),
+            Some(Fault::Crash(Device::Projection, k)) => {
+                kits.projection.set_plan(rkit::FaultPlan {
+                    crash_after: Some(boot.setup[1] + k),
+                    ..rkit::FaultPlan::default()
+                })
+            }
+            Some(Fault::Crash(Device::Images, k)) => kits.images.set_plan(ckit::FaultPlan {
+                crash_after: Some(boot.setup[2] + k),
+                ..ckit::FaultPlan::default()
+            }),
+            Some(Fault::LieOnImages(k)) => kits.images.set_plan(ckit::FaultPlan {
+                lie_on_sync_at: Some(boot.setup[2] + k),
+                lie_on_dir_sync_at: Some(boot.setup[2] + k),
+                ..ckit::FaultPlan::default()
+            }),
+            None => {}
+        }
+        let mut barriers = BarrierAllocator::new(inc(), FIRST_BOOT);
+        for step in 1..=STEPS {
+            boot.attempted = step;
+            boot.step_starts.push(kits.journal.log().len());
+            if !submit_step(domain.store_mut(), &mut barriers, step) {
+                break;
+            }
+            let flushed = domain.store_mut().flush();
+            // An acknowledgement observed after the crash was never given.
+            if flushed.is_err() || power.load(Ordering::SeqCst) {
+                break;
+            }
+            boot.acked = step;
+            if fault.is_none() {
+                boot.after.push(rows(domain.store()));
+            }
+            if PUBLISH_AFTER.contains(&step) {
+                let before = kits.ops();
+                let published = domain.publish_local(&checkpoints, &LocalLimits::default());
+                let after = kits.ops();
+                boot.windows.push(std::array::from_fn(|d| {
+                    (before[d] - boot.setup[d] + 1, after[d] - boot.setup[d])
+                }));
+                if power.load(Ordering::SeqCst) {
+                    break;
+                }
+                let publication = published
+                    .expect("an unfaulted publication completes")
+                    .expect("there is something to represent");
+                boot.published = Some(publication.represented.get());
+            }
+        }
+        let end = kits.ops();
+        boot.total = std::array::from_fn(|d| end[d] - boot.setup[d]);
+        if matches!(fault, Some(Fault::LieOnImages(_))) {
+            power.store(true, Ordering::SeqCst);
+        }
+        drop(domain);
+    }));
+    // A panic past the setup is the store's reaction to a device that
+    // failed under it, and ends the boot; without a crash it is a bug.
+    if let Err(panic) = ran {
+        assert!(
+            power.load(Ordering::SeqCst),
+            "the boot panicked without a crash"
+        );
+        drop(panic);
+    }
+    boot.durable = durable_steps(&boot.step_starts, &kits.journal.log());
+    (boot, kits)
+}
+
+/// The next boot, as `coordd`'s: the journal recovers, the baseline it
+/// selects is loaded from the crashed images, a replay-backed projection
+/// that does not continue the journal is replaced by the image, and the
+/// domain attaches at the baseline. The rows it serves, and the baseline
+/// it selected; an error is a boot that refused.
+fn recover(
+    journal_dir: &Path,
+    projection: Vec<u8>,
+    images: Arc<ckit::FaultFs>,
+    replay: Option<DurableCadence>,
+) -> Result<Recovered, String> {
+    let journal =
+        RaftEngineJournal::open_existing(journal_dir, identity(), &JournalOptions::default())
+            .map_err(|e| format!("the journal: {e:?}"))?;
+    let fresh = || {
+        let (backend, _) = rkit::FaultBackend::new(Vec::new(), rkit::FaultPlan::default());
+        RedbEngine::create_on_backend(backend, CACHE).unwrap()
+    };
+    let mut engine = if projection.is_empty() {
+        fresh()
+    } else {
+        let (backend, _) = rkit::FaultBackend::new(projection, rkit::FaultPlan::default());
+        RedbEngine::from_backend(backend, CACHE).map_err(|e| format!("the projection: {e:?}"))?
+    };
+    let mut store = JournaledStore::open(
+        journal,
+        CLUSTER,
+        REPLICA,
+        inc(),
+        NEXT_BOOT,
+        JournalLimits::default(),
+    )
+    .map_err(|e| format!("the store: {e:?}"))?;
+    if let Some(cadence) = replay {
+        store.replay_projection(cadence).unwrap();
+    }
+    let checkpoints = LocalCheckpointStore::open_on(&images_root(), images)
+        .map_err(|e| format!("the images: {e}"))?;
+    let baseline = store
+        .recovery_baseline(A)
+        .map_err(|e| format!("the baseline: {e:?}"))?;
+    let mut reinstalled = false;
+    if replay.is_some()
+        && let Some(pointer) = &baseline
+    {
+        match store.validate_projection(A, &engine, pointer.represented) {
+            Ok(()) => {}
+            Err(JournaledError::ProjectionInvalid(_)) => {
+                let image = checkpoints
+                    .load(pointer)
+                    .map_err(|e| format!("the image to reinstall: {e}"))?;
+                engine = fresh();
+                install_local(
+                    &mut engine,
+                    &image,
+                    &pointer.origin,
+                    &InstallLocalLimits::default(),
+                )
+                .map_err(|e| format!("the reinstall: {e:?}"))?;
+                reinstalled = true;
+            }
+            Err(e) => return Err(format!("the validation: {e:?}")),
+        }
+    }
+    attach_at_baseline(&mut store, &checkpoints, A, shard(), engine)
+        .map_err(|e| format!("the attach: {e}"))?;
+    let recovered = store.frontiers(A).unwrap();
+    if recovered.materialized() != recovered.durable()
+        || store.status(A) != Some(DomainStatus::Ready)
+    {
+        return Err("the domain did not come back ready".into());
+    }
+    Ok(Recovered {
+        rows: rows(&store),
+        selected: baseline.map(|p| p.represented.get()),
+        reinstalled,
+    })
+}
+
+/// What the next boot served.
+#[derive(Debug)]
+struct Recovered {
+    rows: Rows,
+    /// The sequence the selected baseline represents.
+    selected: Option<u64>,
+    /// Whether the projection was replaced by the selected image.
+    reinstalled: bool,
+}
+
+/// The checks every crash must pass, as a result: `Err` names the first
+/// that failed.
+fn check(
+    reference: &[Rows],
+    boot: &Boot,
+    recovered: &Result<Recovered, String>,
+) -> Result<(), String> {
+    let Recovered { rows, selected, .. } = recovered.as_ref().map_err(Clone::clone)?;
+    let selected = *selected;
+    if let Some(published) = boot.published
+        && selected.is_none_or(|s| s < published)
+    {
+        return Err(format!(
+            "the publication at {published} returned and the boot selected {selected:?}"
+        ));
+    }
+    let held = (0..=STEPS)
+        .find(|&n| {
+            let expected: &[_] = if n == 0 {
+                &[]
+            } else {
+                &reference[n as usize - 1]
+            };
+            rows.as_slice() == expected
+        })
+        .ok_or("the recovered rows are no state the workload passed through")?;
+    let floor = boot.acked.max(boot.durable);
+    if held < floor || held > boot.attempted {
+        return Err(format!(
+            "recovered after step {held}; acknowledged {floor}, attempted {}",
+            boot.attempted
+        ));
+    }
+    Ok(())
+}
+
+/// The workload unfaulted: its reference rows, and the publications'
+/// windows of each device's operations.
+fn probe(replay: Option<DurableCadence>) -> Boot {
+    let dir = tempfile::tempdir().unwrap();
+    let (boot, _) = workload(&dir.path().join("journal"), replay, None);
+    assert_eq!(boot.acked, STEPS, "the workload runs to the end unfaulted");
+    assert_eq!(boot.windows.len(), PUBLISH_AFTER.len());
+    assert!(boot.published.is_some());
+    boot
+}
+
+fn publication_matrix(replay: Option<DurableCadence>) {
+    let reference = probe(replay);
+    let mut points: Vec<(Device, u64)> = Vec::new();
+    for window in &reference.windows {
+        for (d, device) in DEVICES.iter().enumerate() {
+            let (first, last) = window[d];
+            points.extend((first..=last).map(|k| (*device, k)));
+        }
+    }
+    // Under `replay` a publication writes nothing to the projection: its
+    // working commits do no I/O, and its durable ones fall in the steps.
+    // So the projection is crashed at each of its operations from the
+    // first publication on: a crash there must never leave it behind a
+    // baseline published since (the forced durable commit before a
+    // pointer retires a prefix), and if one did, the boot reinstalls it
+    // from the image, as `coordd`'s does, and the count says so.
+    if replay.is_some() {
+        let (first, _) = reference.windows[0][1];
+        points.extend((first..=reference.total[1]).map(|k| (Device::Projection, k)));
+    }
+    for device in DEVICES {
+        assert!(
+            points.iter().any(|(d, _)| *d == device),
+            "{device:?} is crashed nowhere: {:?}",
+            reference.windows
+        );
+    }
+    let (mut cases, mut newer_selected, mut reinstalled) = (0, 0, 0);
+    let mut per_device = [0u64; 3];
+    for &(device, k) in &points {
+        for (jt, rt, ct) in [
+            (jkit::Tail::None, rkit::Tail::None, ckit::Tail::None),
+            (jkit::Tail::All, rkit::Tail::All, ckit::Tail::All),
+            (
+                jkit::Tail::SeededSectors(k),
+                rkit::Tail::Seeded(k),
+                ckit::Tail::Seeded(k),
+            ),
+        ] {
+            let case = format!("{device:?} crash at {k}, {ct:?}");
+            let dir = tempfile::tempdir().unwrap();
+            let journal_dir = dir.path().join("journal");
+            let (boot, kits) = workload(&journal_dir, replay, Some(Fault::Crash(device, k)));
+            assert!(
+                kits.journal.is_frozen() && kits.images.is_frozen(),
+                "{case}: one crash halts every device"
+            );
+            kits.journal.materialize(jt).unwrap();
+            let projection = kits.projection.crash_image(rt);
+            let (images, _) = kits.images.crash_image(ct);
+            let recovered = recover(&journal_dir, projection, images, replay);
+            if let Ok(r) = &recovered {
+                if r.selected.is_some() && r.selected > boot.published {
+                    newer_selected += 1;
+                }
+                if r.reinstalled {
+                    reinstalled += 1;
+                }
+            }
+            if let Err(why) = check(&reference.after, &boot, &recovered) {
+                panic!("{case}: {why} ({boot:?})");
+            }
+            cases += 1;
+            per_device[DEVICES.iter().position(|d| *d == device).unwrap()] += 1;
+        }
+    }
+    eprintln!(
+        "publication matrix ({}): {cases} crashes, by device (journal, projection, images) \
+         {per_device:?}; {newer_selected} selected a pointer whose publication never returned, \
+         {reinstalled} reinstalled the projection from the image",
+        if replay.is_some() { "replay" } else { "strict" },
+    );
+    // The matrix reaches the case the order exists for: a crash after the
+    // pointer is durable and before the publication returned.
+    assert!(
+        newer_selected > 0,
+        "no crash left a durable pointer its publication never reported"
+    );
+}
+
+/// The strict profile.
+#[test]
+fn a_crash_at_every_step_of_a_publication_leaves_a_baseline_that_loads() {
+    publication_matrix(None);
+}
+
+/// The replay-backed profile: the projection's commits are working
+/// commits, so a crash can leave it behind the baseline, and the boot
+/// reinstalls the selected image.
+#[test]
+fn a_crash_at_every_step_of_a_publication_under_replay_leaves_a_baseline_that_loads() {
+    publication_matrix(Some(replay()));
+}
+
+/// The checks have teeth: a checkpoint device that lies about a sync
+/// lets a pointer become durable over an image that is not, and some
+/// such lie is caught as a boot that refuses or a state that is wrong.
+#[test]
+fn a_sync_the_image_device_lied_about_is_caught() {
+    for replay in [None, Some(replay())] {
+        let reference = probe(replay);
+        let syncs: Vec<u64> = {
+            let dir = tempfile::tempdir().unwrap();
+            let (boot, kits) = workload(&dir.path().join("journal"), replay, None);
+            kits.images
+                .log()
+                .iter()
+                .filter(|op| !matches!(op, ckit::Op::Rejected | ckit::Op::Failed))
+                .enumerate()
+                .filter(|(_, op)| matches!(op, ckit::Op::Sync { .. } | ckit::Op::DirSync { .. }))
+                .map(|(i, _)| i as u64 + 1)
+                .filter(|&n| n > boot.setup[2])
+                .map(|n| n - boot.setup[2])
+                .collect()
+        };
+        assert!(!syncs.is_empty());
+        let mut caught = 0;
+        for &k in &syncs {
+            let dir = tempfile::tempdir().unwrap();
+            let journal_dir = dir.path().join("journal");
+            let (boot, kits) = workload(&journal_dir, replay, Some(Fault::LieOnImages(k)));
+            kits.journal.materialize(jkit::Tail::None).unwrap();
+            let projection = kits.projection.crash_image(rkit::Tail::None);
+            let (images, _) = kits.images.crash_image(ckit::Tail::None);
+            let recovered = recover(&journal_dir, projection, images, replay);
+            if check(&reference.after, &boot, &recovered).is_err() {
+                caught += 1;
+            }
+        }
+        eprintln!(
+            "lying image syncs ({}): caught {caught} of {}",
+            if replay.is_some() { "replay" } else { "strict" },
+            syncs.len()
+        );
+        assert!(caught > 0, "no lie about an image's sync was caught");
+    }
+}
