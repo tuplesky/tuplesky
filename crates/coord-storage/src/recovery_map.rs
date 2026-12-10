@@ -1,14 +1,18 @@
-//! The recovery map: live protocol state in memory (task-d117, step 2;
-//! design Section 17.17, point 2).
+//! The recovery map: live protocol state and the retry window in memory
+//! (task-d117, steps 2 and 3; design Section 17.17, points 2 and 4).
 //!
 //! The journaled store's lowering no longer writes a command's protocol
 //! rows to the projection: the dependency and proposal rows, the
 //! promises, Syncs and seals (`protocol_v1`), and the payloads not yet
-//! executed (`pending_payload_v1`). They are copies of what the journal
-//! holds, kept so that a restart can read them, and each cost a row write
-//! a command in the materializer's commit. They are kept here instead,
-//! keyed exactly as the rows were, so every reader that read them through
-//! [`OrderedRead`] reads them the same way ([`WithRecovery`]).
+//! executed (`pending_payload_v1`). Nor, since step 3, the retry window:
+//! each retained result (`retry_v1`) and each client's floor
+//! (`retry_floor_v1`). They are copies of what the journal holds, kept so
+//! that a restart, a retry or a resolve can read them, and each cost a row
+//! write in the materializer's commit. They are kept here instead, keyed
+//! exactly as the rows were, so every reader that read them through
+//! [`OrderedRead`] reads them the same way ([`WithRecovery`]): every
+//! snapshot the gate hands out pins the map as published at its stamp
+//! (`GatedReader::snapshot`).
 //!
 //! * **Kept as the intake index is** (Section 17.1, rules (d) and (e)): a
 //!   commit's changes are staged with the commit ([`RecoveryDelta`]),
@@ -18,16 +22,20 @@
 //!   back says. A quarantine drops the map, and the next open rebuilds it.
 //! * **A persistent ordered map** ([`imbl::OrdMap`]): each version shares
 //!   what didn't change with the one before, so a reader that pins a
-//!   version (the local image's pin, the recovery cut) takes it whole for
-//!   the cost of a pointer, and the lowering's next changes copy only the
-//!   nodes they touch.
+//!   version (a view, the local image's pin, the recovery cut) takes it
+//!   whole for the cost of a pointer, and the lowering's next changes copy
+//!   only the nodes they touch. That is how the retry window is
+//!   versioned for views (point 4): a view reads the version published at
+//!   its stamp, and a version no view pins is dropped with its last
+//!   reference.
 //! * **Durable in the local image and the journal above it.** The local
-//!   image at `C` carries the map at `C` as the rows of its two
-//!   collections, and the attach rebuilds it from them and the records
-//!   `(C, J]` (Section 17.17, point 6).
+//!   image at `C` carries the map at `C` as the rows of its collections,
+//!   and the attach rebuilds it from them and the records `(C, J]`
+//!   (Section 17.17, point 6). The shared image carries the retry window
+//!   as its rows, as before.
 //!
 //! The reference store ([`crate::worker::StoreWorker`]) has no journal to
-//! recover from, so it keeps its rows.
+//! recover from, so it keeps its rows, and its views read them there.
 
 use std::borrow::Borrow;
 use std::collections::BTreeMap;
@@ -41,10 +49,30 @@ use coord_store_api::engine::{
 use coord_store_api::registry::Collection;
 use imbl::OrdMap;
 
+/// The collections the journaled store keeps in the recovery map rather
+/// than in the projection, in the order of their ids: the live protocol
+/// state (step 2) and the retry window (step 3).
+const DIVERTED: [Collection; 4] = [
+    Collection::ProtocolV1,
+    Collection::RetryV1,
+    Collection::RetryFloorV1,
+    Collection::PendingPayloadV1,
+];
+
+/// The map's table for `collection`, if it keeps one.
+fn slot(collection: CollectionId) -> Option<usize> {
+    DIVERTED.iter().position(|c| c.id() == collection)
+}
+
 /// Whether the journaled store keeps `collection` in the recovery map
 /// rather than in the projection.
 pub fn diverted(collection: CollectionId) -> bool {
-    collection == Collection::ProtocolV1.id() || collection == Collection::PendingPayloadV1.id()
+    slot(collection).is_some()
+}
+
+/// The collections the map keeps, in the order of their ids.
+pub fn diverted_collections() -> impl Iterator<Item = Collection> {
+    DIVERTED.into_iter()
 }
 
 type Bytes = Arc<[u8]>;
@@ -56,8 +84,8 @@ type Table = OrdMap<Bytes, Bytes>;
 /// every node until one of them changes.
 #[derive(Clone, Debug, Default)]
 pub struct RecoveryMap {
-    protocol: Table,
-    pending: Table,
+    /// One table a collection, as [`DIVERTED`] orders them.
+    tables: [Table; 4],
     /// Key and value bytes held (diagnostic).
     bytes: usize,
     /// The journal sequence of the last commit published into it.
@@ -66,9 +94,7 @@ pub struct RecoveryMap {
 
 impl PartialEq for RecoveryMap {
     fn eq(&self, other: &Self) -> bool {
-        self.stamp == other.stamp
-            && self.protocol == other.protocol
-            && self.pending == other.pending
+        self.stamp == other.stamp && self.tables == other.tables
     }
 }
 
@@ -83,7 +109,7 @@ impl RecoveryMap {
         }
     }
 
-    /// The map `rows` make at `stamp`: a local image's rows of the two
+    /// The map `rows` make at `stamp`: a local image's rows of the map's
     /// collections. A row of any other collection is refused.
     pub fn from_rows<I, K, V>(stamp: u64, rows: I) -> Result<Self, EngineError>
     where
@@ -109,9 +135,14 @@ impl RecoveryMap {
         self.stamp
     }
 
-    /// Rows held, over both collections.
+    /// Rows held, over every collection.
     pub fn len(&self) -> usize {
-        self.protocol.len() + self.pending.len()
+        self.tables.iter().map(OrdMap::len).sum()
+    }
+
+    /// Rows held of `collection` (diagnostic).
+    pub fn len_of(&self, collection: Collection) -> usize {
+        self.table(collection.id()).map_or(0, OrdMap::len)
     }
 
     /// Whether it holds no row.
@@ -125,23 +156,11 @@ impl RecoveryMap {
     }
 
     fn table(&self, collection: CollectionId) -> Option<&Table> {
-        if collection == Collection::ProtocolV1.id() {
-            Some(&self.protocol)
-        } else if collection == Collection::PendingPayloadV1.id() {
-            Some(&self.pending)
-        } else {
-            None
-        }
+        slot(collection).map(|i| &self.tables[i])
     }
 
     fn table_mut(&mut self, collection: CollectionId) -> Option<&mut Table> {
-        if collection == Collection::ProtocolV1.id() {
-            Some(&mut self.protocol)
-        } else if collection == Collection::PendingPayloadV1.id() {
-            Some(&mut self.pending)
-        } else {
-            None
-        }
+        slot(collection).map(|i| &mut self.tables[i])
     }
 
     /// The row under `key`, if it holds one.
@@ -193,12 +212,13 @@ impl RecoveryMap {
 
     /// Every row, by collection then key: what the local image carries.
     pub fn rows(&self) -> impl Iterator<Item = (CollectionId, &[u8], &[u8])> + '_ {
-        let protocol = Collection::ProtocolV1.id();
-        let pending = Collection::PendingPayloadV1.id();
-        self.protocol
+        DIVERTED
             .iter()
-            .map(move |(k, v)| (protocol, &**k, &**v))
-            .chain(self.pending.iter().map(move |(k, v)| (pending, &**k, &**v)))
+            .zip(&self.tables)
+            .flat_map(|(collection, table)| {
+                let id = collection.id();
+                table.iter().map(move |(k, v)| (id, &**k, &**v))
+            })
     }
 
     /// One page of `collection`'s rows, under the engines' paging contract:
@@ -368,8 +388,8 @@ impl RecoveryDelta {
     }
 }
 
-/// A view with the recovery map laid in for its two collections: what
-/// every reader of protocol rows reads under the journaled store.
+/// A view with the recovery map laid in for its collections: what every
+/// reader of a projection reads under the journaled store.
 ///
 /// `M` is the map: owned (a version pinned with a snapshot) or borrowed
 /// (the lowering's, under the gate's lock).
@@ -377,12 +397,35 @@ impl RecoveryDelta {
 pub struct WithRecovery<V, M = RecoveryMap> {
     view: V,
     map: M,
+    /// Whether the map stands in for the view's rows of its collections:
+    /// the journaled store's views. The reference store keeps its rows,
+    /// and its views read them from the view.
+    diverting: bool,
 }
 
 impl<V, M: Borrow<RecoveryMap>> WithRecovery<V, M> {
-    /// `view`, with `map` in place of its rows of the two collections.
+    /// `view`, with `map` in place of its rows of the map's collections.
     pub const fn new(view: V, map: M) -> Self {
-        WithRecovery { view, map }
+        WithRecovery {
+            view,
+            map,
+            diverting: true,
+        }
+    }
+
+    /// `view` as it is: a store that keeps every row in its projection
+    /// (the reference store), whose map is empty.
+    pub const fn passthrough(view: V, map: M) -> Self {
+        WithRecovery {
+            view,
+            map,
+            diverting: false,
+        }
+    }
+
+    /// Whether the map stands in for the view's rows of its collections.
+    pub const fn diverting(&self) -> bool {
+        self.diverting
     }
 
     /// The view under the map.
@@ -403,7 +446,7 @@ impl<V, M: Borrow<RecoveryMap>> WithRecovery<V, M> {
 
 impl<V: OrderedRead, M: Borrow<RecoveryMap>> OrderedRead for WithRecovery<V, M> {
     fn get(&self, collection: CollectionId, key: &[u8]) -> Result<Option<Vec<u8>>, EngineError> {
-        if diverted(collection) {
+        if self.diverting && diverted(collection) {
             self.map.borrow().get(collection, key)
         } else {
             self.view.get(collection, key)
@@ -415,7 +458,7 @@ impl<V: OrderedRead, M: Borrow<RecoveryMap>> OrderedRead for WithRecovery<V, M> 
         collection: CollectionId,
         request: &ScanRequest,
     ) -> Result<RowPage, EngineError> {
-        if diverted(collection) {
+        if self.diverting && diverted(collection) {
             self.map.borrow().scan_page(collection, request)
         } else {
             self.view.scan_page(collection, request)

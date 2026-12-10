@@ -182,7 +182,11 @@ impl Collection {
 /// and no `pending_payload_v1` row to its projection. They are kept in an
 /// in-memory recovery map, carried by the local image and rebuilt from it
 /// and the journal above it. The reference store keeps its rows in either.
-pub const STORE_FORMAT_VERSION: u32 = 5;
+///
+/// `6` (task-d117, step 3): nor any `retry_v1` or `retry_floor_v1` row.
+/// The retry window is kept in the same recovery map, carried by both
+/// images and rebuilt as the protocol rows are.
+pub const STORE_FORMAT_VERSION: u32 = 6;
 
 /// ASCII field names used as keys inside `meta_v1`.
 pub mod meta_fields {

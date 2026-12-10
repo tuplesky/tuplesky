@@ -180,9 +180,9 @@ pub struct LocalCheckpointV1 {
 }
 
 impl LocalCheckpointV1 {
-    /// What the attach rebuilds the recovery map from (task-d117, step 2;
-    /// design Section 17.17, point 6): the image's protocol rows and
-    /// pending payloads, at the stamp it was pinned at, which is the
+    /// What the attach rebuilds the recovery map from (task-d117, steps 2
+    /// and 3; design Section 17.17, point 6): the image's protocol rows,
+    /// pending payloads and retry window, at the stamp it was pinned at, which is the
     /// sequence it represents.
     pub fn recovery_image(&self) -> Result<RecoveryImage, LocalError> {
         let manifest = &self.manifest;
@@ -681,8 +681,9 @@ fn identity_row_admitted(key: &[u8], staged: &[u8], image: Option<&[u8]>) -> boo
 /// Unlike [`crate::install::install_shared`] this writes the node's own
 /// identity and the stamp it was pinned at, because it is the same node's
 /// own state and not a donor's. Its promises and unresolved votes
-/// (`protocol_v1`, and `pending_payload_v1`) are not written: since
-/// task-d117's step 2 they live in the recovery map, not the projection,
+/// (`protocol_v1`, and `pending_payload_v1`) and its retry window
+/// (`retry_v1`, `retry_floor_v1`) are not written: since task-d117's
+/// steps 2 and 3 they live in the recovery map, not the projection,
 /// and come back only through an attach with this image's
 /// [`LocalCheckpointV1::recovery_image`]
 /// (`JournaledStore::attach_with_image`). An attach without it starts the
@@ -691,7 +692,7 @@ fn identity_row_admitted(key: &[u8], staged: &[u8], image: Option<&[u8]>) -> boo
 /// attach replays `(C, J]` onto it.
 ///
 /// The count returned is of the rows written: the manifest's rows less
-/// the two collections the map holds.
+/// the collections the map holds.
 ///
 /// `origin` is this node's, and an image of another incarnation is
 /// refused: a local checkpoint is not a migration interface, and
@@ -778,9 +779,9 @@ pub fn install_local<E: coord_store_api::engine::LocalEngine>(
                     collection: row.collection,
                 },
             )?;
-            // The protocol rows and pending payloads are the recovery
-            // map's, which the attach rebuilds from the image: the
-            // projection holds none (task-d117, step 2).
+            // The protocol rows, pending payloads and retry window are
+            // the recovery map's, which the attach rebuilds from the
+            // image: the projection holds none (task-d117, steps 2, 3).
             if diverted(collection.id()) {
                 continue;
             }
