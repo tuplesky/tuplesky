@@ -242,7 +242,7 @@ Every implementation PR splitting out of this TIP must pass:
 
 **Disposition (Dec 10).** The plan's TIP-0001 amendment records each answer:
 1. Strict goes to `65,536` records (`task-d51`, #367), gated on its replay time measured on the runner. No `checkpoint_max_seconds` knob is added now.
-2. Strict `CommitHold` is not taken while replay becomes the default. §17.3.4 stays as it is (`task-d86`).
+2. Strict `CommitHold` is taken as `task-d86`'s next step, because its code is replay's hold with the profile checks lifted. §17.3.4 is amended first.
 3. `worker_threads` stays at Tokio's default in the binary, and co-located deployments set `1` (`task-d91`).
 4. Persistent peer streams are `task-d129`, kept only on their own runner pair.
 5. Tuned `redb` (B1) is the storage path. Option A and `coord-storage-fjall` are deferred.
