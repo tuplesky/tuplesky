@@ -998,6 +998,7 @@ dependencies = [
  "coord-store-api",
  "coord-store-testkit",
  "coord-types",
+ "imbl",
  "postcard",
  "redb",
  "serde",

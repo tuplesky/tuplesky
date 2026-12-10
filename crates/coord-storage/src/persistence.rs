@@ -512,7 +512,7 @@ impl<J: coord_journal_api::JournalEngine, E: coord_store_api::engine::LocalEngin
 impl<J: coord_journal_api::JournalEngine, E: coord_store_api::engine::LocalEngine> Persistence
     for JournaledDomain<J, E>
 {
-    type Reader = E::Reader;
+    type Reader = crate::view::JournaledReader<E::Reader>;
 
     fn boot(&self) -> BootId {
         self.store.boot()
@@ -526,7 +526,7 @@ impl<J: coord_journal_api::JournalEngine, E: coord_store_api::engine::LocalEngin
 
     fn reader(&self) -> GatedReader<Self::Reader> {
         self.store
-            .reader(self.domain)
+            .recovery_gated_reader(self.domain)
             .expect("the domain is attached: checked at construction")
     }
 

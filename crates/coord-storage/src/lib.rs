@@ -143,7 +143,7 @@ pub use pipeline::{
 };
 pub use retry::{Admission, Resolution, RetryBinding};
 pub use speculate::{Overlay, SpeculationLimits, SpeculationRefused, speculable, speculate};
-pub use view::{GatedReader, GatedView, ViewError};
+pub use view::{GatedReader, GatedView, JournaledReader, MaybeRecoveryView, ViewError};
 pub use views::{
     ActiveLeasePage, StoredEvent, ViewBudget, ViewBuildError, active_leases, active_leases_page,
     build_authorized_view, build_internal_view, build_read_view, build_view_under, events_at,

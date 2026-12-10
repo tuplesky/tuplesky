@@ -1130,6 +1130,7 @@ pub struct Domain<P: Persistence> {
     /// and when the first was (task-d115, lever 8).
     answering: Vec<(Responder, Vec<u8>)>,
     answering_since: Option<std::time::Instant>,
+    answer_tx: Option<tokio::sync::mpsc::UnboundedSender<Vec<(Responder, Vec<u8>)>>>,
     /// Dials out after the first ones, one task each (task-d03). A dial is
     /// mostly waiting -- an absent voter costs a whole handshake timeout
     /// -- so it runs beside the loop rather than inside it, and ends with
@@ -1968,6 +1969,60 @@ fn spawn_reclaim(
 /// longest seen on the Jepsen runner was 2.5 s, at 365,000 records.
 const EXPORT_DEADLINE: std::time::Duration = std::time::Duration::from_secs(60);
 
+fn handoff_worker_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("COORD_POC")
+            .ok()
+            .is_some_and(|v| v.split(',').any(|t| t.trim() == "handoff_worker"))
+    })
+}
+
+async fn drive_answers(
+    mut rx: tokio::sync::mpsc::UnboundedReceiver<Vec<(Responder, Vec<u8>)>>,
+) {
+    let mut in_flight: Vec<std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>> =
+        Vec::new();
+    let mut rx_open = true;
+    std::future::poll_fn(|cx| {
+        let mut i = 0;
+        while i < in_flight.len() {
+            if in_flight[i].as_mut().poll(cx).is_ready() {
+                in_flight.swap_remove(i);
+            } else {
+                i += 1;
+            }
+        }
+        if rx_open {
+            loop {
+                match rx.poll_recv(cx) {
+                    std::task::Poll::Ready(Some(batch)) => {
+                        for (responder, frame) in batch {
+                            let mut fut = Box::pin(async move {
+                                let _ = responder.respond(frame).await;
+                            });
+                            if fut.as_mut().poll(cx).is_pending() {
+                                in_flight.push(fut);
+                            }
+                        }
+                    }
+                    std::task::Poll::Ready(None) => {
+                        rx_open = false;
+                        break;
+                    }
+                    std::task::Poll::Pending => break,
+                }
+            }
+        }
+        if !rx_open && in_flight.is_empty() {
+            std::task::Poll::Ready(())
+        } else {
+            std::task::Poll::Pending
+        }
+    })
+    .await;
+}
+
 impl<P: Persistence + LocalBaseline> Domain<P> {
     /// Compose `frontend` over `backing`.
     pub fn new(frontend: Frontend, mut backing: Backing<P>, budgets: Budgets) -> Self {
@@ -2049,6 +2104,7 @@ impl<P: Persistence + LocalBaseline> Domain<P> {
             links_checked: None,
             answering: Vec::new(),
             answering_since: None,
+            answer_tx: None,
         }
     }
 
@@ -2723,6 +2779,21 @@ impl<P: Persistence + LocalBaseline> Domain<P> {
         clock: impl Fn() -> u64 + Clone + Send + Sync + 'static,
         hold: &coord_transport::WakeHold,
     ) {
+        if handoff_worker_enabled() {
+            let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+            self.answer_tx = Some(tx);
+            tokio::spawn(drive_answers(rx));
+        }
+        self.serve_loop(transport, clock, hold).await;
+        self.answer_tx = None;
+    }
+
+    async fn serve_loop(
+        &mut self,
+        transport: &mut Transport,
+        clock: impl Fn() -> u64 + Clone + Send + Sync + 'static,
+        hold: &coord_transport::WakeHold,
+    ) {
         // Reach the other voters. The first dials are the re-dial
         // schedule's, due at once, and go out on the loop's first pass
         // as tasks of their own (task-d03): serving does not wait for
@@ -3086,6 +3157,12 @@ impl<P: Persistence + LocalBaseline> Domain<P> {
             return woken > 0;
         }
         let answers = std::mem::take(&mut self.answering);
+        if let Some(tx) = &self.answer_tx {
+            if tx.send(answers).is_ok() {
+                return true;
+            }
+            return woken > 0;
+        }
         tokio::spawn(async move {
             for (responder, frame) in answers {
                 tokio::spawn(async move {

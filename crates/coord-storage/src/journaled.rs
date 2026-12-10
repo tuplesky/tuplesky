@@ -2602,6 +2602,20 @@ impl<J: JournalEngine, E: LocalEngine> JournaledStore<J, E> {
             .map(|d| GatedReader::new(d.reader.clone(), d.gate.clone()))
     }
 
+    /// Gated reader that transparently overlays `RecoveryMap` when PoC
+    /// `d117s3` diverts additional tables from the projection.
+    pub fn recovery_gated_reader(
+        &self,
+        domain: DomainId,
+    ) -> Option<GatedReader<crate::view::JournaledReader<E::Reader>>> {
+        self.domains.get(&domain).map(|d| {
+            GatedReader::new(
+                crate::view::JournaledReader::new(d.reader.clone(), d.gate.clone()),
+                d.gate.clone(),
+            )
+        })
+    }
+
     /// Queued transitions of a domain, and its checkpoint pointer when
     /// nothing else is queued and the next group may carry it
     /// (task-d66): what a lowering would journal.
@@ -3906,6 +3920,11 @@ impl<J: JournalEngine, E: LocalEngine> JournaledStore<J, E> {
         Ok(())
     }
 
+    /// PoC helper enabling batched projection commit hold under `strict`.
+    pub fn hold_projection_commits_strict_poc(&mut self, hold: CommitHold) {
+        self.hold = Some(hold);
+    }
+
     /// The commit hold, if one is set (task-d86).
     pub fn commit_hold(&self) -> Option<CommitHold> {
         self.hold
@@ -3979,9 +3998,10 @@ impl<J: JournalEngine, E: LocalEngine> JournaledStore<J, E> {
     /// The hold, where it applies: a replay-backed projection with a
     /// materializer.
     fn held_hold(&self) -> Option<CommitHold> {
-        match self.profile {
-            ProjectionProfile::Replay(_) if self.materializer.is_some() => self.hold,
-            _ => None,
+        if self.materializer.is_some() {
+            self.hold
+        } else {
+            None
         }
     }
 
@@ -4137,10 +4157,7 @@ impl<J: JournalEngine, E: LocalEngine> JournaledStore<J, E> {
         // left the thread.
         let mut refused = Vec::new();
         let profile = self.profile;
-        let hold = match profile {
-            ProjectionProfile::Replay(_) => self.hold,
-            ProjectionProfile::Strict => None,
-        };
+        let hold = self.hold;
         let now = Instant::now();
         while let Some(done) = materializer.try_take() {
             let domain = done.domain();

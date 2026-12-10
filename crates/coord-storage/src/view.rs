@@ -3,17 +3,20 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock, RwLockReadGuard};
 
-use coord_store_api::engine::{EngineError, OrderedRead, SnapshotSource};
+use coord_core::effect::CollectionId;
+use coord_store_api::engine::{
+    EngineError, ErrorClass, OrderedRead, RowPage, ScanRequest, SnapshotSource,
+};
 use coord_store_api::seq::StoreSeq;
 
 use crate::intake::{IndexDelta, IntakeIndex};
 use crate::kv_index::KvIndex;
+use crate::lowering::DurableMeta;
 use crate::recovery_map::{RecoveryMap, WithRecovery};
 
 /// How many times [`GatedReader::recovery_snapshot`] pins a snapshot
 /// before it gives up on the map ever matching it.
 const RECOVERY_PIN_ATTEMPTS: usize = 64;
-use crate::lowering::DurableMeta;
 
 /// Why a view was not handed out.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -370,6 +373,99 @@ impl<R: SnapshotSource> GatedReader<R> {
     /// show what that one did (task-d58).
     pub fn completed(&self) -> u64 {
         self.frontier.completed()
+    }
+}
+
+/// Snapshot view returned by [`JournaledReader`], optionally overlaying
+/// diverted collections from the domain's [`RecoveryMap`] when PoC `d117s3`
+/// is enabled.
+pub enum MaybeRecoveryView<V> {
+    /// Unmodified engine snapshot view.
+    Plain(V),
+    /// Engine snapshot overlaid with [`RecoveryMap`].
+    With(WithRecovery<V>),
+}
+
+impl<V> std::fmt::Debug for MaybeRecoveryView<V> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Plain(_) => f.debug_tuple("Plain").field(&"..").finish(),
+            Self::With(_) => f.debug_tuple("With").field(&"..").finish(),
+        }
+    }
+}
+
+impl<V: OrderedRead> OrderedRead for MaybeRecoveryView<V> {
+    fn get(&self, collection: CollectionId, key: &[u8]) -> Result<Option<Vec<u8>>, EngineError> {
+        match self {
+            Self::Plain(v) => v.get(collection, key),
+            Self::With(w) => w.get(collection, key),
+        }
+    }
+
+    fn scan_page(
+        &self,
+        collection: CollectionId,
+        request: &ScanRequest,
+    ) -> Result<RowPage, EngineError> {
+        match self {
+            Self::Plain(v) => v.scan_page(collection, request),
+            Self::With(w) => w.scan_page(collection, request),
+        }
+    }
+}
+
+/// Domain reader that pins the projection view and overlays [`RecoveryMap`]
+/// when `COORD_POC=d117s3` is enabled.
+#[derive(Clone)]
+pub struct JournaledReader<R> {
+    inner: R,
+    frontier: Arc<Frontier>,
+}
+
+impl<R> std::fmt::Debug for JournaledReader<R> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("JournaledReader").finish_non_exhaustive()
+    }
+}
+
+impl<R> JournaledReader<R> {
+    /// Wrap `inner` with the shared `frontier` gate.
+    pub(crate) fn new(inner: R, frontier: Arc<Frontier>) -> Self {
+        Self { inner, frontier }
+    }
+}
+
+impl<R: SnapshotSource> SnapshotSource for JournaledReader<R> {
+    type View = MaybeRecoveryView<R::View>;
+
+    fn snapshot(&self) -> Result<Self::View, EngineError> {
+        if !crate::recovery_map::d117s3_enabled() {
+            return Ok(MaybeRecoveryView::Plain(self.inner.snapshot()?));
+        }
+        for _ in 0..RECOVERY_PIN_ATTEMPTS {
+            let view = self.inner.snapshot()?;
+            let meta = DurableMeta::read(&view)?;
+            let stamp = meta.stamp.store_seq().journal_seq().get();
+            let mut completed = self.frontier.completed();
+            while stamp > completed && self.frontier.committing() == stamp {
+                std::thread::yield_now();
+                completed = self.frontier.completed();
+            }
+            completed = self.frontier.completed();
+            if stamp > completed {
+                return Ok(MaybeRecoveryView::Plain(view));
+            }
+            let map = self.frontier.recovery().clone();
+            if map.stamp() == stamp {
+                return Ok(MaybeRecoveryView::With(WithRecovery::new(view, map)));
+            }
+            std::thread::yield_now();
+        }
+        Err(EngineError::new(
+            ErrorClass::Busy,
+            "the projection moved on under every attempt to pin it with the recovery map",
+        ))
     }
 }
 

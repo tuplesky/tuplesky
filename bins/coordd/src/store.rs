@@ -42,6 +42,12 @@ use coord_types::ids::{
     Ballot, ClusterId, DomainId, LocalJournalSeq, ReplicaId, ReplicaIncarnation,
 };
 
+fn poc_flag(name: &str) -> bool {
+    std::env::var("COORD_POC")
+        .ok()
+        .is_some_and(|v| v.split(',').any(|t| t.trim() == name))
+}
+
 /// What this node's projection is being opened for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Intent {
@@ -550,6 +556,11 @@ pub fn open_storage_with(
                     reason: format!("{e}"),
                 })?;
         }
+    } else if poc_flag("hold32_5") {
+        store.hold_projection_commits_strict_poc(CommitHold {
+            records: NonZeroU32::new(32).expect("checked nonzero"),
+            wait: std::time::Duration::from_millis(5),
+        });
     }
 
     let checkpoint_root = root_path(&config.state_directory, &config.state.checkpoints);
@@ -784,9 +795,10 @@ impl Opened {
             });
         }
         phases.baseline = reading.elapsed();
-        let generation = if store.projection_profile() == ProjectionProfile::Strict {
-            refuse_if_invalid(&store, domain_id, generation, represented)?
-        } else {
+        let generation =
+            if store.projection_profile() == ProjectionProfile::Strict && !poc_flag("mem") {
+                refuse_if_invalid(&store, domain_id, generation, represented)?
+            } else {
             reinstall_if_invalid(
                 &store,
                 &journal_root,
@@ -1116,7 +1128,7 @@ fn reinstall_unreadable(
         root: show(root),
         reason,
     };
-    if store.projection_profile() == ProjectionProfile::Strict {
+    if store.projection_profile() == ProjectionProfile::Strict && !poc_flag("mem") {
         return Err(refused(format!("{error:?}")));
     }
     // The stream the root is stamped with: before an authorized

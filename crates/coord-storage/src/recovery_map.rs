@@ -41,10 +41,27 @@ use coord_store_api::engine::{
 use coord_store_api::registry::Collection;
 use imbl::OrdMap;
 
+/// Whether PoC `d117s3` diverts `RetryV1` and `RetryFloorV1` into the recovery map.
+pub(crate) fn d117s3_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("COORD_POC")
+            .ok()
+            .is_some_and(|v| v.split(',').any(|t| t.trim() == "d117s3"))
+            || std::env::var("COORD_KNOCK_D117S3")
+                .ok()
+                .is_some_and(|v| v == "imbl")
+    })
+}
+
 /// Whether the journaled store keeps `collection` in the recovery map
 /// rather than in the projection.
 pub fn diverted(collection: CollectionId) -> bool {
-    collection == Collection::ProtocolV1.id() || collection == Collection::PendingPayloadV1.id()
+    collection == Collection::ProtocolV1.id()
+        || collection == Collection::PendingPayloadV1.id()
+        || (d117s3_enabled()
+            && (collection == Collection::RetryV1.id()
+                || collection == Collection::RetryFloorV1.id()))
 }
 
 type Bytes = Arc<[u8]>;
@@ -58,6 +75,8 @@ type Table = OrdMap<Bytes, Bytes>;
 pub struct RecoveryMap {
     protocol: Table,
     pending: Table,
+    retry: Table,
+    retry_floor: Table,
     /// Key and value bytes held (diagnostic).
     bytes: usize,
     /// The journal sequence of the last commit published into it.
@@ -69,6 +88,8 @@ impl PartialEq for RecoveryMap {
         self.stamp == other.stamp
             && self.protocol == other.protocol
             && self.pending == other.pending
+            && self.retry == other.retry
+            && self.retry_floor == other.retry_floor
     }
 }
 
@@ -109,9 +130,9 @@ impl RecoveryMap {
         self.stamp
     }
 
-    /// Rows held, over both collections.
+    /// Rows held, over diverted collections.
     pub fn len(&self) -> usize {
-        self.protocol.len() + self.pending.len()
+        self.protocol.len() + self.pending.len() + self.retry.len() + self.retry_floor.len()
     }
 
     /// Whether it holds no row.
@@ -129,6 +150,10 @@ impl RecoveryMap {
             Some(&self.protocol)
         } else if collection == Collection::PendingPayloadV1.id() {
             Some(&self.pending)
+        } else if d117s3_enabled() && collection == Collection::RetryV1.id() {
+            Some(&self.retry)
+        } else if d117s3_enabled() && collection == Collection::RetryFloorV1.id() {
+            Some(&self.retry_floor)
         } else {
             None
         }
@@ -139,6 +164,10 @@ impl RecoveryMap {
             Some(&mut self.protocol)
         } else if collection == Collection::PendingPayloadV1.id() {
             Some(&mut self.pending)
+        } else if d117s3_enabled() && collection == Collection::RetryV1.id() {
+            Some(&mut self.retry)
+        } else if d117s3_enabled() && collection == Collection::RetryFloorV1.id() {
+            Some(&mut self.retry_floor)
         } else {
             None
         }
@@ -195,10 +224,18 @@ impl RecoveryMap {
     pub fn rows(&self) -> impl Iterator<Item = (CollectionId, &[u8], &[u8])> + '_ {
         let protocol = Collection::ProtocolV1.id();
         let pending = Collection::PendingPayloadV1.id();
+        let retry = Collection::RetryV1.id();
+        let retry_floor = Collection::RetryFloorV1.id();
         self.protocol
             .iter()
             .map(move |(k, v)| (protocol, &**k, &**v))
             .chain(self.pending.iter().map(move |(k, v)| (pending, &**k, &**v)))
+            .chain(self.retry.iter().map(move |(k, v)| (retry, &**k, &**v)))
+            .chain(
+                self.retry_floor
+                    .iter()
+                    .map(move |(k, v)| (retry_floor, &**k, &**v)),
+            )
     }
 
     /// One page of `collection`'s rows, under the engines' paging contract:

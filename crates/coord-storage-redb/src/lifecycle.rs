@@ -715,6 +715,16 @@ fn manifest_for(identity: &StoreIdentity, generation: u64) -> StoreManifestV1 {
     }
 }
 
+/// Whether PoC `mem` keeps active projection state in memory after attach.
+pub(crate) fn mem_engine_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("COORD_POC")
+            .ok()
+            .is_some_and(|v| v.split(',').any(|t| t.trim() == "mem"))
+    })
+}
+
 /// Create the database of a generation directory with every registered
 /// table and the identity record in one durable transaction.
 fn initialize_database(
@@ -727,8 +737,13 @@ fn initialize_database(
     if db_path.exists() {
         return Err(OpenError::AlreadyInitialized);
     }
+    let cache_bytes = if mem_engine_enabled() {
+        1024 * 1024
+    } else {
+        options.cache_bytes
+    };
     let db = redb::Database::builder()
-        .set_cache_size(options.cache_bytes)
+        .set_cache_size(cache_bytes)
         .create(&db_path)
         .map_err(|e| OpenError::Database(e.to_string()))?;
     {
@@ -909,9 +924,14 @@ fn open_verified_database(
     }
     let rolled_back = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let seen = rolled_back.clone();
+    let cache_bytes = if mem_engine_enabled() {
+        1024 * 1024
+    } else {
+        options.cache_bytes
+    };
     let db = unwinding("open", || {
         redb::Database::builder()
-            .set_cache_size(options.cache_bytes)
+            .set_cache_size(cache_bytes)
             .set_check_integrity_on_open(true)
             .set_repair_callback(move |session| {
                 if rollback_reported(session.progress()) {

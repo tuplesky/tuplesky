@@ -1026,8 +1026,18 @@ impl Config {
     /// commit and the journal is the record, so an image every 30 s at
     /// the most is enough, and 65,536 records at the least.
     pub fn checkpoint_cadence(&self) -> (u64, Option<core::time::Duration>) {
+        fn poc_ckpt65k() -> bool {
+            static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            *ON.get_or_init(|| {
+                std::env::var("COORD_POC")
+                    .ok()
+                    .is_some_and(|v| v.split(',').any(|t| t.trim() == "ckpt65k"))
+            })
+        }
         let replays = self.journal.replays_projection();
-        let records = self.limits.checkpoint_after_records.unwrap_or(if replays {
+        let records = self.limits.checkpoint_after_records.unwrap_or(if poc_ckpt65k() {
+            65_536
+        } else if replays {
             DEFAULT_REPLAY_CHECKPOINT_AFTER_RECORDS
         } else {
             DEFAULT_CHECKPOINT_AFTER_RECORDS

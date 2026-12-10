@@ -209,6 +209,11 @@ impl FrameStream {
         }
     }
 
+    /// Whether no partial frame bytes are currently buffered.
+    pub fn is_idle(&self) -> bool {
+        self.reader.pending() == 0
+    }
+
     /// The next frame within `deadline`, holding its whole length of
     /// `budget` while it is read; `None` once the stream ends between
     /// frames. A stream that ends inside a frame is truncated.

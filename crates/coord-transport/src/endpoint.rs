@@ -2411,11 +2411,22 @@ impl Transport {
     }
 }
 
+fn persistent_peer_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("COORD_POC")
+            .ok()
+            .is_some_and(|v| v.split(',').any(|t| t.trim() == "persistent_peer"))
+    })
+}
+
 /// One lane's sender: fair across groups, bounded by the destination and
 /// node budgets and the open limit, measuring queue and credit waits.
 async fn sender_loop(shared: Arc<Shared>, link: Arc<Link>, peer: Arc<Peer>) {
     let lane = peer.lane;
     let idx = lane.index();
+    let persistent = persistent_peer_enabled() && peer.class == Class::Peer && peer.batched;
+    let mut persistent_send = None;
     // How much one stream carries (task-d61): what is queued, up to the
     // configured frames and bytes, where the link grants it; one frame
     // elsewhere. The bytes never exceed what either budget can hold, so
@@ -2468,7 +2479,6 @@ async fn sender_loop(shared: Arc<Shared>, link: Arc<Link>, peer: Arc<Peer>) {
         let Ok(node_permit) = shared.node_budget.acquire(lane, bytes).await else {
             continue;
         };
-        let open_permit = link.opens.acquire().await;
         // A batch is lost whole: a refused stream loses every frame in
         // it, and they are counted as frames lost, so a saturated peer
         // does not read as a quiet one.
@@ -2480,6 +2490,44 @@ async fn sender_loop(shared: Arc<Shared>, link: Arc<Link>, peer: Arc<Peer>) {
                 Traffic::add(&shared.traffic.sent_lost_streams, 1);
             }
         };
+        let mut chunks: Vec<bytes::Bytes> = batch
+            .into_iter()
+            .map(|q| bytes::Bytes::from(q.frame))
+            .collect();
+        if persistent {
+            if persistent_send.is_none() {
+                let open_permit = link.opens.acquire().await;
+                let opened = timeout(shared.limits.frame_timeout, peer.conn.open_uni()).await;
+                let Ok(Ok(send)) = opened else {
+                    lost();
+                    continue;
+                };
+                Traffic::add(&shared.traffic.sent_streams, 1);
+                persistent_send = Some((send, open_permit));
+            }
+            {
+                let mut state = link.lanes[idx].lock().unwrap();
+                state.stats.credit_wait.record(picked.elapsed());
+                state.stats.frames += frames;
+                state.stats.bytes += bytes as u64;
+            }
+            Traffic::add(&shared.traffic.sent_frames, frames);
+            Traffic::add(&shared.traffic.sent_bytes, bytes as u64);
+            let Some((send, _open_permit)) = persistent_send.as_mut() else {
+                unreachable!()
+            };
+            let written =
+                timeout(shared.limits.frame_timeout, send.write_all_chunks(&mut chunks)).await;
+            if !matches!(written, Ok(Ok(()))) {
+                persistent_send = None;
+                lost();
+                continue;
+            }
+            drop(dest_permit);
+            drop(node_permit);
+            continue;
+        }
+        let open_permit = link.opens.acquire().await;
         // An API lane advertises no unidirectional streams and its peer
         // consumes bidirectional ones, so opening a uni stream there
         // would wait for credit that never comes and lose the frame.
@@ -2516,10 +2564,6 @@ async fn sender_loop(shared: Arc<Shared>, link: Arc<Link>, peer: Arc<Peer>) {
         // would otherwise leave the write pending forever and stall this
         // lane's sender behind it. One write for the batch: the frames
         // go to QUIC as they are, without being copied together.
-        let mut chunks: Vec<bytes::Bytes> = batch
-            .into_iter()
-            .map(|q| bytes::Bytes::from(q.frame))
-            .collect();
         let written = timeout(shared.limits.frame_timeout, async {
             send.write_all_chunks(&mut chunks).await.is_ok() && send.finish().is_ok()
         })
@@ -3121,13 +3165,14 @@ async fn read_uni(
         }
         return;
     }
+    let persistent = persistent_peer_enabled();
     let mut stream = FrameStream::new(recv);
     let mut read = 0usize;
     loop {
         match stream.next_frame(shared.limits.frame_timeout, budget).await {
             Ok(Some(frame)) => {
                 read += 1;
-                if read > MAX_FRAMES_PER_STREAM {
+                if !persistent && read > MAX_FRAMES_PER_STREAM {
                     close_on(
                         &peer,
                         CloseReason::Malformed(format!(
@@ -3147,6 +3192,9 @@ async fn read_uni(
                 return;
             }
             Ok(None) | Err(FrameError::Stream(_)) => return,
+            Err(FrameError::Timeout) if persistent && read > 0 && stream.is_idle() => {
+                continue;
+            }
             Err(e) => {
                 close_on(&peer, frame_reason(e));
                 return;
