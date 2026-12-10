@@ -626,9 +626,12 @@ dependencies = [
 name = "coord-checkpoint"
 version = "0.1.0"
 dependencies = [
+ "coord-checkpoint-faultkit",
  "coord-consensus",
  "coord-core",
  "coord-journal-api",
+ "coord-journal-faultkit",
+ "coord-journal-raft-engine",
  "coord-redb-faultkit",
  "coord-state",
  "coord-storage",
@@ -640,6 +643,15 @@ dependencies = [
  "serde",
  "serde_json",
  "tempfile",
+]
+
+[[package]]
+name = "coord-checkpoint-faultkit"
+version = "0.1.0"
+dependencies = [
+ "coord-checkpoint",
+ "rand_chacha 0.10.0",
+ "rand_core 0.10.0",
 ]
 
 [[package]]

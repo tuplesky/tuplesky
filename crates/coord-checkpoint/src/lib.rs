@@ -66,6 +66,7 @@
 pub mod export;
 pub mod feature;
 pub mod floor;
+pub mod fs;
 pub mod handoff;
 pub mod install;
 pub mod local;
@@ -94,6 +95,7 @@ pub use floor::{
     ActivatedFloorV1, CheckpointReadinessV1, RecoveryObligation, RecoveryReport, activate_floor,
     publish_activation, read_readiness, record_readiness, recovery_obligation,
 };
+pub use fs::{ImageFs, RealFs};
 pub use handoff::{
     HandoffActivationV1, LocalEvidence, TerminalCertificateV1, TerminalInstallV1, TerminalStateV1,
     activate_successor, publish_certificate, publish_handoff_activation, published_certificate,
