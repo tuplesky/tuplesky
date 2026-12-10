@@ -81,12 +81,152 @@ impl ServedReport {
     }
 }
 
+/// Flat contiguous slab combining durable records and their last written
+/// journal sequence, indexed by `DigestMap<CommandId, u32>`.
+#[derive(Clone, Debug)]
+struct LedgerSlab {
+    index: crate::digest::DigestMap<CommandId, u32>,
+    slots: Vec<Option<(CommandId, Option<CommandRecord>, Option<LocalJournalSeq>)>>,
+    free: Vec<u32>,
+    record_count: usize,
+}
+
+impl Default for LedgerSlab {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl LedgerSlab {
+    fn new() -> Self {
+        Self {
+            index: crate::digest::map(),
+            slots: Vec::new(),
+            free: Vec::new(),
+            record_count: 0,
+        }
+    }
+
+    fn alloc(&mut self, entry: (CommandId, Option<CommandRecord>, Option<LocalJournalSeq>)) -> u32 {
+        if let Some(slot) = self.free.pop() {
+            self.slots[slot as usize] = Some(entry);
+            slot
+        } else {
+            let slot = self.slots.len() as u32;
+            self.slots.push(Some(entry));
+            slot
+        }
+    }
+
+    fn get(&self, command: &CommandId) -> Option<&CommandRecord> {
+        let &slot = self.index.get(command)?;
+        self.slots[slot as usize]
+            .as_ref()
+            .and_then(|(_, r, _)| r.as_ref())
+    }
+
+    fn contains_key(&self, command: &CommandId) -> bool {
+        self.get(command).is_some()
+    }
+
+    fn len(&self) -> usize {
+        self.record_count
+    }
+
+    fn is_empty(&self) -> bool {
+        self.record_count == 0
+    }
+
+    fn iter(&self) -> impl Iterator<Item = (&CommandId, &CommandRecord)> {
+        self.slots
+            .iter()
+            .flatten()
+            .filter_map(|(c, r, _)| r.as_ref().map(|r| (c, r)))
+    }
+
+    fn insert_record(&mut self, command: CommandId, record: CommandRecord) {
+        if let Some(&slot) = self.index.get(&command) {
+            let entry = self.slots[slot as usize].as_mut().expect("indexed");
+            if entry.1.is_none() {
+                self.record_count += 1;
+            }
+            entry.1 = Some(record);
+        } else {
+            let slot = self.alloc((command, Some(record), None));
+            self.index.insert(command, slot);
+            self.record_count += 1;
+        }
+    }
+
+    fn apply_durable(
+        &mut self,
+        command: CommandId,
+        journal_seq: LocalJournalSeq,
+        record: Option<CommandRecord>,
+    ) {
+        if let Some(&slot) = self.index.get(&command) {
+            let entry = self.slots[slot as usize].as_mut().expect("indexed");
+            if entry.2.is_some_and(|seen| seen > journal_seq) {
+                return;
+            }
+            entry.2 = Some(journal_seq);
+            match (entry.1.is_some(), record.is_some()) {
+                (false, true) => self.record_count += 1,
+                (true, false) => self.record_count -= 1,
+                _ => {}
+            }
+            entry.1 = record;
+        } else {
+            let has_rec = record.is_some();
+            let slot = self.alloc((command, record, Some(journal_seq)));
+            self.index.insert(command, slot);
+            if has_rec {
+                self.record_count += 1;
+            }
+        }
+    }
+
+    fn remove_both(&mut self, command: &CommandId) {
+        if let Some(slot) = self.index.remove(command) {
+            if let Some((_, rec, _)) = self.slots[slot as usize].take() {
+                if rec.is_some() {
+                    self.record_count -= 1;
+                }
+            }
+            self.free.push(slot);
+        }
+    }
+
+    fn retain(&mut self, keep: impl Fn(&CommandId) -> bool) {
+        for idx in 0..self.slots.len() {
+            let drop_it = self.slots[idx]
+                .as_ref()
+                .is_some_and(|(c, _, _)| !keep(c));
+            if drop_it {
+                if let Some((c, rec, _)) = self.slots[idx].take() {
+                    self.index.remove(&c);
+                    if rec.is_some() {
+                        self.record_count -= 1;
+                    }
+                    self.free.push(idx as u32);
+                }
+            }
+        }
+    }
+}
+
+impl Extend<(CommandId, CommandRecord)> for LedgerSlab {
+    fn extend<T: IntoIterator<Item = (CommandId, CommandRecord)>>(&mut self, iter: T) {
+        for (c, r) in iter {
+            self.insert_record(c, r);
+        }
+    }
+}
+
 /// Command records as they are durable, tracked by the actor itself.
 #[derive(Clone, Debug, Default)]
 pub struct DurableLedger {
-    records: BTreeMap<CommandId, CommandRecord>,
-    /// Journal sequence each durable record was written at.
-    sequences: BTreeMap<CommandId, LocalJournalSeq>,
+    records: LedgerSlab,
     /// Records a batch in flight writes, by its barrier: usually one, and
     /// several for a Sync that demotes what it leaves out (task-d11).
     staged: BTreeMap<BarrierId, Vec<(CommandId, CommandRecord)>>,
@@ -139,10 +279,9 @@ pub struct DurableLedger {
 
 impl DurableLedger {
     /// Empty ledger.
-    pub const fn new() -> Self {
+    pub fn new() -> Self {
         DurableLedger {
-            records: BTreeMap::new(),
-            sequences: BTreeMap::new(),
+            records: LedgerSlab::new(),
             staged: BTreeMap::new(),
             removals: BTreeMap::new(),
             swept_at: 0,
@@ -158,9 +297,10 @@ impl DurableLedger {
 
     /// A ledger seeded from durable rows (after a crash).
     pub fn restore(rows: impl IntoIterator<Item = (CommandId, CommandRecord)>) -> Self {
+        let mut records = LedgerSlab::new();
+        records.extend(rows);
         DurableLedger {
-            records: rows.into_iter().collect(),
-            sequences: BTreeMap::new(),
+            records,
             staged: BTreeMap::new(),
             removals: BTreeMap::new(),
             swept_at: 0,
@@ -193,26 +333,13 @@ impl DurableLedger {
         journal_seq: LocalJournalSeq,
     ) -> Option<CommandId> {
         for command in self.removals.remove(&barrier).unwrap_or_default() {
-            match self.sequences.get(&command) {
-                Some(seen) if *seen > journal_seq => {}
-                _ => {
-                    self.sequences.insert(command, journal_seq);
-                    self.records.remove(&command);
-                }
-            }
+            self.records.apply_durable(command, journal_seq, None);
         }
         let staged = self.staged.remove(&barrier)?;
         let first = staged.first().map(|(c, _)| *c);
         for (command, record) in staged {
-            match self.sequences.get(&command) {
-                // Strictly older completions are ignored; distinct batches
-                // never share a journal sequence.
-                Some(seen) if *seen > journal_seq => {}
-                _ => {
-                    self.sequences.insert(command, journal_seq);
-                    self.records.insert(command, record);
-                }
-            }
+            self.records
+                .apply_durable(command, journal_seq, Some(record));
         }
         first
     }
@@ -304,8 +431,7 @@ impl DurableLedger {
     /// batches are untouched: what is not durable yet is not the ledger's
     /// to forget.
     pub fn retain(&mut self, keep: impl Fn(&CommandId) -> bool) {
-        self.records.retain(|c, _| keep(c));
-        self.sequences.retain(|c, _| keep(c));
+        self.records.retain(&keep);
         self.owed.retain(|c| keep(c));
         self.bare_bindings.retain(|c, _| keep(c));
     }
@@ -394,8 +520,7 @@ impl DurableLedger {
     /// [`DurableLedger::retain`] would: and the retry key bound to it
     /// with no payload here, if any, for the owner to unbind.
     pub fn forget(&mut self, command: &CommandId) -> Option<RetryKey> {
-        self.records.remove(command);
-        self.sequences.remove(command);
+        self.records.remove_both(command);
         self.bare_bindings.remove(command)
     }
 
@@ -487,26 +612,28 @@ impl DurableLedger {
         ballot: Ballot,
         committed_ballot: Ballot,
     ) -> RecoveryReport {
+        let mut entries: Vec<ReportEntry> = self
+            .records
+            .iter()
+            .filter(|(_, r)| r.payload.is_some())
+            .map(|(c, r)| ReportEntry {
+                command: *c,
+                phase: r.phase,
+                deps: r.deps.clone(),
+                path: r.path,
+                paths: r.paths.clone(),
+                seqnum: r.synced_seq.unwrap_or(0),
+                keys: r.keys.clone(),
+                payload_present: true,
+                admission: r.payload,
+            })
+            .collect();
+        entries.sort_by_key(|e| e.command);
         RecoveryReport {
             replica,
             ballot,
             committed_ballot,
-            entries: self
-                .records
-                .iter()
-                .filter(|(_, r)| r.payload.is_some())
-                .map(|(c, r)| ReportEntry {
-                    command: *c,
-                    phase: r.phase,
-                    deps: r.deps.clone(),
-                    path: r.path,
-                    paths: r.paths.clone(),
-                    seqnum: r.synced_seq.unwrap_or(0),
-                    keys: r.keys.clone(),
-                    payload_present: true,
-                    admission: r.payload,
-                })
-                .collect(),
+            entries,
         }
     }
 }

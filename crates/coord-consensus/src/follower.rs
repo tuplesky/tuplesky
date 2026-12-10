@@ -2970,12 +2970,13 @@ impl Follower {
                 .filter(|(b, _)| *b == decision.ballot)
                 .map(|(_, cut)| cut.clone())
                 .unwrap_or_default();
-            let released: Vec<CommandId> = self
+            let mut released: Vec<CommandId> = self
                 .table
                 .undecided()
                 .filter(|c| cut.contains(c) && !named.contains(c))
                 .copied()
                 .collect();
+            released.sort();
             for command in &released {
                 // A record whose batch is still in flight too: written
                 // after this deletion was decided, it became durable
@@ -3000,7 +3001,7 @@ impl Follower {
             // this ballot by a majority that left out its leader (task-d74,
             // found by the protocol simulator once acknowledgements went to
             // the leader only). A carried entry is installed over it.
-            let demoted: Vec<(CommandId, CommandRecord)> = self
+            let mut demoted: Vec<(CommandId, CommandRecord)> = self
                 .table
                 .records()
                 .filter(|(c, r)| {
@@ -3020,6 +3021,7 @@ impl Follower {
                     (*c, r)
                 })
                 .collect();
+            demoted.sort_by_key(|(c, _)| *c);
             for (command, demoted) in &demoted {
                 // With its payload row where none is durable or being
                 // written: a record whose own batch failed is demoted
@@ -3222,6 +3224,7 @@ impl Follower {
             }
         }
         decision.entries.extend(carried);
+        held.sort();
         (decision, Carried { pending, held })
     }
 
