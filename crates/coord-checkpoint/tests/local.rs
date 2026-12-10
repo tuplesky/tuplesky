@@ -275,6 +275,37 @@ fn a_written_image_loads_exactly_and_a_directory_selects_nothing() {
     assert_eq!(store.load(&pointer).expect("loads"), checkpoint);
 }
 
+/// A rewrite of an image already in place whose comparison cannot read
+/// the new copy fails and leaves the published image as it is: a read
+/// error is not a difference, and the image a durable pointer may name is
+/// never removed for one (#366 review).
+#[test]
+fn a_rewrite_that_cannot_compare_keeps_the_published_image() {
+    use coord_checkpoint_faultkit as ckit;
+    let (fs, kit) = ckit::FaultFs::new(ckit::FaultPlan::default());
+    let root = Path::new("/node/checkpoints");
+    let store = LocalCheckpointStore::open_on(root, fs).expect("store");
+    let checkpoint = exported(&engine());
+    let pointer = store.write(&checkpoint).expect("written");
+    let pending = root.join(format!(".pending-{}", hex(&pointer.checkpoint_id)));
+    kit.fail_reads_under(&pending);
+    match store.write(&checkpoint) {
+        Err(StoreError::Io(_)) => {}
+        other => panic!("expected the comparison's read error, got {other:?}"),
+    }
+    assert_eq!(store.load(&pointer).expect("still loads"), checkpoint);
+    let (after, _) = kit.crash_image(ckit::Tail::None);
+    let reopened = LocalCheckpointStore::open_on(root, after).expect("store");
+    assert_eq!(
+        reopened.load(&pointer).expect("loads after a crash"),
+        checkpoint
+    );
+}
+
+fn hex(digest: &Digest32) -> String {
+    digest.0.iter().map(|b| format!("{b:02x}")).collect()
+}
+
 /// A pointer that names an image format from before the raise is refused
 /// where its image is loaded, as a quarantine naming the format: the
 /// journal that holds it opens, and the baseline it selects stops the

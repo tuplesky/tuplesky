@@ -365,6 +365,11 @@ pub struct Shared {
     frozen: Arc<AtomicBool>,
     log: Mutex<Vec<Op>>,
     tree: Mutex<Tree>,
+    /// Directories whose sync is refused as this process may not read
+    /// them.
+    unreadable: Mutex<Vec<std::path::PathBuf>>,
+    /// Paths under which every read fails with `EIO`.
+    failing_reads: Mutex<Vec<std::path::PathBuf>>,
 }
 
 /// What a counted operation is to do once begun.
@@ -394,6 +399,17 @@ impl Shared {
     /// Crash now: the device halts.
     pub fn crash(&self) {
         self.frozen.store(true, Ordering::SeqCst);
+    }
+
+    /// Refuse a sync of the directory `path` with `PermissionDenied`, as
+    /// for an ancestor this process may search and not read.
+    pub fn unreadable(&self, path: &Path) {
+        self.unreadable.lock().unwrap().push(path.to_path_buf());
+    }
+
+    /// Fail every read of a file under `path` with `EIO`.
+    pub fn fail_reads_under(&self, path: &Path) {
+        self.failing_reads.lock().unwrap().push(path.to_path_buf());
     }
 
     /// Replace the plan (ordinals keep counting).
@@ -660,6 +676,16 @@ impl ImageFs for FaultFs {
             .unwrap()
             .lookup(path)
             .ok_or_else(not_found)?;
+        if self
+            .shared
+            .unreadable
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|p| p == path)
+        {
+            return Err(io::Error::from(io::ErrorKind::PermissionDenied));
+        }
         let Begun::Run(n) = self.shared.begin()? else {
             return Ok(());
         };
@@ -741,6 +767,16 @@ impl ImageFs for FaultFs {
     }
 
     fn read_bounded(&self, path: &Path, bound: u64) -> io::Result<Vec<u8>> {
+        if self
+            .shared
+            .failing_reads
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|p| path.starts_with(p))
+        {
+            return Err(io::Error::from_raw_os_error(EIO));
+        }
         let tree = self.shared.tree.lock().unwrap();
         let ino = tree.lookup(path).ok_or_else(not_found)?;
         let Node::File { volatile, .. } = &tree.nodes[ino] else {
@@ -893,5 +929,28 @@ mod store_tests {
         LocalCheckpointStore::open_on(&root, fs).unwrap();
         let (after, _) = kit.crash_image(Tail::None);
         assert!(after.is_dir(&root));
+    }
+
+    /// An ancestor this process may only search ends the open's walk
+    /// rather than failing it (#366 review), and what is below it is still
+    /// synced.
+    #[test]
+    fn an_unreadable_ancestor_ends_the_walk_and_not_the_open() {
+        let (fs, kit) = FaultFs::new(FaultPlan::default());
+        fs.create_dir(&PathBuf::from("/srv")).unwrap();
+        fs.sync_dir(&PathBuf::from("/")).unwrap();
+        kit.unreadable(&PathBuf::from("/srv"));
+        let root = PathBuf::from("/srv/node/checkpoints");
+        LocalCheckpointStore::open_on(&root, fs.clone()).expect("opens");
+        LocalCheckpointStore::open_on(&root, fs).expect("opens again");
+        let synced: Vec<String> = kit
+            .log()
+            .into_iter()
+            .filter_map(|op| match op {
+                Op::DirSync { path } => Some(path),
+                _ => None,
+            })
+            .collect();
+        assert!(synced.iter().any(|p| p == "/srv/node"), "{synced:?}");
     }
 }

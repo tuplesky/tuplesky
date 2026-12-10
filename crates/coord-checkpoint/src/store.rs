@@ -140,7 +140,8 @@ fn read_bounded(fs: &dyn ImageFs, path: &Path, bound: usize) -> Result<Vec<u8>, 
 }
 
 /// Open (creating) `root` on `fs`, and sync every directory of its path
-/// into its parent.
+/// into its parent, innermost first, up to the first ancestor this
+/// process may not read.
 ///
 /// Syncing only the root's parent left a created grandparent's entry
 /// unsynced, so a crash could lose the whole directory and every image
@@ -148,55 +149,64 @@ fn read_bounded(fs: &dyn ImageFs, path: &Path, bound: usize) -> Result<Vec<u8>, 
 /// journal adapter). Syncing only what this call created would not do
 /// either: an open stopped after `create_dir_all` and before the syncs
 /// leaves the directories there, and the next open would create none of
-/// them (step 4's review). So every open syncs the whole path, outermost
-/// first; a directory sync with nothing to write is cheap, and opens are
-/// rare.
+/// them (step 4's review). So every open syncs the path; a directory
+/// sync with nothing to write is cheap, and opens are rare.
+///
+/// The walk stops at an ancestor it may not open for reading (#366
+/// review): a service can own its state directory beneath one it may
+/// only search. Nothing this process created is above such a directory,
+/// since a directory it made it can read, so the entries it is
+/// responsible for are all below it.
 fn open_root(fs: &dyn ImageFs, root: &Path) -> Result<(), StoreError> {
     fs.create_dir_all(root)?;
-    let mut parents = Vec::new();
     let mut at = root;
     loop {
-        match at.parent() {
-            Some(parent) if !parent.as_os_str().is_empty() => {
-                parents.push(parent.to_path_buf());
-                at = parent;
-            }
-            Some(_) => {
-                parents.push(PathBuf::from("."));
-                break;
-            }
+        let parent = match at.parent() {
+            Some(parent) if !parent.as_os_str().is_empty() => parent,
+            Some(_) => Path::new("."),
             None => break,
+        };
+        match fs.sync_dir(parent) {
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::PermissionDenied => break,
+            Err(e) => return Err(e.into()),
         }
-    }
-    for parent in parents.iter().rev() {
-        fs.sync_dir(parent)?;
+        if parent == Path::new(".") {
+            break;
+        }
+        at = parent;
     }
     Ok(())
 }
 
-/// Whether the image directories `a` and `b` hold the same files with
-/// the same bytes: a rewrite of an image already in place that may keep
-/// it.
-fn same_image(fs: &dyn ImageFs, a: &Path, b: &Path) -> Result<bool, StoreError> {
+/// Whether the image directories `pending` (just written) and `image`
+/// (already in place) hold the same files with the same bytes: a rewrite
+/// of an image that may keep it in place.
+///
+/// A file missing from `image` is a difference, since that is damage the
+/// rewrite repairs. Any other error reading either copy is returned, not
+/// taken as a difference (#366 review): a read that failed, of the new
+/// copy above all, says nothing about the published one, and taking it
+/// for a difference would remove an image a durable pointer may name.
+fn same_image(fs: &dyn ImageFs, pending: &Path, image: &Path) -> Result<bool, StoreError> {
     let names = |dir: &Path| -> Result<Vec<String>, StoreError> {
         let mut out: Vec<String> = fs.read_dir(dir)?.into_iter().map(|e| e.name).collect();
         out.sort();
         Ok(out)
     };
-    let (left, right) = (names(a)?, names(b)?);
+    let (left, right) = (names(pending)?, names(image)?);
     if left != right {
         return Ok(false);
     }
+    let bound = MAX_CHUNK_BYTES.max(MAX_MANIFEST_BYTES) as u64;
     for name in &left {
-        let bound = MAX_CHUNK_BYTES.max(MAX_MANIFEST_BYTES) as u64;
-        let (x, y) = match (
-            fs.read_bounded(&a.join(name), bound),
-            fs.read_bounded(&b.join(name), bound),
-        ) {
-            (Ok(x), Ok(y)) => (x, y),
-            _ => return Ok(false),
+        let new = fs.read_bounded(&pending.join(name), bound)?;
+        let old = match fs.read_bounded(&image.join(name), bound) {
+            Ok(old) => old,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+            Err(e) => return Err(e.into()),
         };
-        if x != y {
+        if new != old {
             return Ok(false);
         }
     }
