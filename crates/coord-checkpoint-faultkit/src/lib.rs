@@ -13,7 +13,8 @@
 //!   entries with the whole log applied.
 //!
 //! Every mutating operation is counted. [`ImageFs::write_synced`] counts
-//! three, its creation, its write and its file sync, so a crash can fall
+//! three, its creation (or its truncation in place, of a file already
+//! there), its write and its file sync, so a crash can fall
 //! between them, as a crash can between the three system calls `std::fs`
 //! makes. [`ImageFs::create_dir_all`] counts one a directory it creates.
 //! Reads are never counted or faulted, and are allowed after a crash.
@@ -38,7 +39,8 @@
 //!   metadata gives; changes in different directories survive
 //!   independently;
 //! * a file keeps its durable bytes, its volatile bytes, or, seeded, a
-//!   torn prefix of its volatile bytes.
+//!   torn prefix of its volatile bytes (for a file truncated in place and
+//!   rewritten, the prefix may be empty).
 //!
 //! # What this does not control
 //!
@@ -432,6 +434,18 @@ impl Shared {
         FaultFs::from_tree(into)
     }
 
+    /// Whether the device is halted, logging the operation as rejected
+    /// if so. Checked before a mutating operation resolves its path, so a
+    /// halted device answers success for a path it never created, as a
+    /// dead process would never have asked.
+    fn halted(&self) -> bool {
+        if self.is_frozen() {
+            self.log.lock().unwrap().push(Op::Rejected);
+            return true;
+        }
+        false
+    }
+
     /// Begin a counted operation.
     fn begin(&self) -> io::Result<Begun> {
         if self.is_frozen() {
@@ -503,6 +517,9 @@ impl FaultFs {
     }
 
     fn mkdir(&self, path: &Path) -> io::Result<()> {
+        if self.shared.halted() {
+            return Ok(());
+        }
         let (parent, name) = self.shared.tree.lock().unwrap().parent(path)?;
         if self.exists(path) {
             return Err(io::Error::from(io::ErrorKind::AlreadyExists));
@@ -548,6 +565,9 @@ impl ImageFs for FaultFs {
     }
 
     fn remove_dir_all(&self, path: &Path) -> io::Result<()> {
+        if self.shared.halted() {
+            return Ok(());
+        }
         let (parent, name) = self.shared.tree.lock().unwrap().parent(path)?;
         if !self.is_dir(path) {
             return Err(not_found());
@@ -565,6 +585,9 @@ impl ImageFs for FaultFs {
     }
 
     fn write_synced(&self, path: &Path, bytes: &[u8]) -> io::Result<()> {
+        if self.shared.halted() {
+            return Ok(());
+        }
         let (parent, name) = self.shared.tree.lock().unwrap().parent(path)?;
         if self.is_dir(path) {
             return Err(io::Error::from(io::ErrorKind::IsADirectory));
@@ -573,14 +596,28 @@ impl ImageFs for FaultFs {
         let Begun::Run(n) = self.shared.begin()? else {
             return Ok(());
         };
+        // `File::create` truncates a file already there in place: its
+        // durable bytes stay until the sync, and a crash before it can
+        // leave them, nothing, or a torn prefix of the new bytes. A new
+        // file is a new entry, durable once its directory is synced.
         let ino = {
             let mut tree = self.shared.tree.lock().unwrap();
-            let ino = tree.add(Node::File {
-                volatile: Vec::new(),
-                durable: Vec::new(),
-            });
-            tree.change(parent, Change::Insert(name, ino));
-            ino
+            match tree.lookup(path) {
+                Some(ino) => {
+                    if let Node::File { volatile, .. } = &mut tree.nodes[ino] {
+                        volatile.clear();
+                    }
+                    ino
+                }
+                None => {
+                    let ino = tree.add(Node::File {
+                        volatile: Vec::new(),
+                        durable: Vec::new(),
+                    });
+                    tree.change(parent, Change::Insert(name, ino));
+                    ino
+                }
+            }
         };
         self.shared.end(n, Op::Create { path: show(path) });
         // The write.
@@ -613,6 +650,9 @@ impl ImageFs for FaultFs {
     }
 
     fn sync_dir(&self, path: &Path) -> io::Result<()> {
+        if self.shared.halted() {
+            return Ok(());
+        }
         let ino = self
             .shared
             .tree
@@ -639,6 +679,9 @@ impl ImageFs for FaultFs {
     }
 
     fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {
+        if self.shared.halted() {
+            return Ok(());
+        }
         let (parent, from_name) = self.shared.tree.lock().unwrap().parent(from)?;
         let (to_parent, to_name) = self.shared.tree.lock().unwrap().parent(to)?;
         if parent != to_parent {

@@ -43,7 +43,7 @@
 //! **What it found:** the store's open synced only the root's parent, so
 //! a crash after opening a root whose grandparent it had created lost the
 //! whole directory, and a later boot quarantined on the missing image.
-//! The open now syncs every directory it creates into its parent.
+//! The open now syncs every directory of the root's path into its parent.
 //!
 //! **What it does not cover** (the report's uncontrolled operations):
 //! - the checkpoint kit takes a removal of a tree as one operation, and
@@ -365,6 +365,7 @@ fn workload(
     journal_dir: &Path,
     replay: Option<DurableCadence>,
     fault: Option<Fault>,
+    reference: Option<&Boot>,
 ) -> (Boot, Kits) {
     let power = Arc::new(AtomicBool::new(false));
     let (fs, journal) = jkit::FaultFs::with_power(jkit::FaultPlan::default(), power.clone());
@@ -447,13 +448,24 @@ fn workload(
                 boot.windows.push(std::array::from_fn(|d| {
                     (before[d] - boot.setup[d] + 1, after[d] - boot.setup[d])
                 }));
+                // A publication is acknowledged once its journal part ran
+                // whole: the pointer's sync is then done, whether or not
+                // the crash fell in the reclaim after it (step 4's
+                // review). The unfaulted run says how long that part is.
+                let journal_whole = !power.load(Ordering::SeqCst)
+                    || reference.is_some_and(|r| {
+                        let (first, last) = r.windows[boot.windows.len() - 1][0];
+                        after[0] - before[0] == last + 1 - first
+                    });
+                if journal_whole && let Ok(Some(publication)) = &published {
+                    boot.published = Some(publication.represented.get());
+                }
                 if power.load(Ordering::SeqCst) {
                     break;
                 }
-                let publication = published
+                published
                     .expect("an unfaulted publication completes")
                     .expect("there is something to represent");
-                boot.published = Some(publication.represented.get());
             }
         }
         let end = kits.ops();
@@ -605,7 +617,7 @@ fn check(
 /// windows of each device's operations.
 fn probe(replay: Option<DurableCadence>) -> Boot {
     let dir = tempfile::tempdir().unwrap();
-    let (boot, _) = workload(&dir.path().join("journal"), replay, None);
+    let (boot, _) = workload(&dir.path().join("journal"), replay, None, None);
     assert_eq!(boot.acked, STEPS, "the workload runs to the end unfaulted");
     assert_eq!(boot.windows.len(), PUBLISH_AFTER.len());
     assert!(boot.published.is_some());
@@ -654,7 +666,12 @@ fn publication_matrix(replay: Option<DurableCadence>) {
             let case = format!("{device:?} crash at {k}, {ct:?}");
             let dir = tempfile::tempdir().unwrap();
             let journal_dir = dir.path().join("journal");
-            let (boot, kits) = workload(&journal_dir, replay, Some(Fault::Crash(device, k)));
+            let (boot, kits) = workload(
+                &journal_dir,
+                replay,
+                Some(Fault::Crash(device, k)),
+                Some(&reference),
+            );
             assert!(
                 kits.journal.is_frozen() && kits.images.is_frozen(),
                 "{case}: one crash halts every device"
@@ -715,7 +732,7 @@ fn a_sync_the_image_device_lied_about_is_caught() {
         let reference = probe(replay);
         let syncs: Vec<u64> = {
             let dir = tempfile::tempdir().unwrap();
-            let (boot, kits) = workload(&dir.path().join("journal"), replay, None);
+            let (boot, kits) = workload(&dir.path().join("journal"), replay, None, None);
             kits.images
                 .log()
                 .iter()
@@ -732,7 +749,12 @@ fn a_sync_the_image_device_lied_about_is_caught() {
         for &k in &syncs {
             let dir = tempfile::tempdir().unwrap();
             let journal_dir = dir.path().join("journal");
-            let (boot, kits) = workload(&journal_dir, replay, Some(Fault::LieOnImages(k)));
+            let (boot, kits) = workload(
+                &journal_dir,
+                replay,
+                Some(Fault::LieOnImages(k)),
+                Some(&reference),
+            );
             kits.journal.materialize(jkit::Tail::None).unwrap();
             let projection = kits.projection.crash_image(rkit::Tail::None);
             let (images, _) = kits.images.crash_image(ckit::Tail::None);

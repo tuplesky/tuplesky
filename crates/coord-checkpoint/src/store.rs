@@ -139,37 +139,68 @@ fn read_bounded(fs: &dyn ImageFs, path: &Path, bound: usize) -> Result<Vec<u8>, 
     Ok(bytes)
 }
 
-/// Open (creating) `root` on `fs`, syncing its creation.
+/// Open (creating) `root` on `fs`, and sync every directory of its path
+/// into its parent.
 ///
-/// Every directory `create_dir_all` makes has its entry synced into its
-/// parent, up to the first one that existed: syncing `root`'s parent
-/// alone left a created grandparent's entry unsynced, so a crash could
-/// lose the whole directory and every image in it (task-j05 step 4's
-/// matrix found it, as #210 found it in the journal adapter).
+/// Syncing only the root's parent left a created grandparent's entry
+/// unsynced, so a crash could lose the whole directory and every image
+/// in it (task-j05 step 4's matrix found it, as #210 found it in the
+/// journal adapter). Syncing only what this call created would not do
+/// either: an open stopped after `create_dir_all` and before the syncs
+/// leaves the directories there, and the next open would create none of
+/// them (step 4's review). So every open syncs the whole path, outermost
+/// first; a directory sync with nothing to write is cheap, and opens are
+/// rare.
 fn open_root(fs: &dyn ImageFs, root: &Path) -> Result<(), StoreError> {
-    let mut created = Vec::new();
+    fs.create_dir_all(root)?;
+    let mut parents = Vec::new();
     let mut at = root;
-    while !fs.exists(at) {
-        created.push(at.to_path_buf());
+    loop {
         match at.parent() {
-            Some(parent) if !parent.as_os_str().is_empty() => at = parent,
-            _ => break,
+            Some(parent) if !parent.as_os_str().is_empty() => {
+                parents.push(parent.to_path_buf());
+                at = parent;
+            }
+            Some(_) => {
+                parents.push(PathBuf::from("."));
+                break;
+            }
+            None => break,
         }
     }
-    fs.create_dir_all(root)?;
-    let parent_of = |dir: &Path| match dir.parent() {
-        Some(parent) if !parent.as_os_str().is_empty() => parent.to_path_buf(),
-        _ => PathBuf::from("."),
-    };
-    // Outermost first: an entry is synced once the directory holding it
-    // is itself reachable.
-    for dir in created.iter().rev() {
-        fs.sync_dir(&parent_of(dir))?;
-    }
-    if created.is_empty() {
-        fs.sync_dir(&parent_of(root))?;
+    for parent in parents.iter().rev() {
+        fs.sync_dir(parent)?;
     }
     Ok(())
+}
+
+/// Whether the image directories `a` and `b` hold the same files with
+/// the same bytes: a rewrite of an image already in place that may keep
+/// it.
+fn same_image(fs: &dyn ImageFs, a: &Path, b: &Path) -> Result<bool, StoreError> {
+    let names = |dir: &Path| -> Result<Vec<String>, StoreError> {
+        let mut out: Vec<String> = fs.read_dir(dir)?.into_iter().map(|e| e.name).collect();
+        out.sort();
+        Ok(out)
+    };
+    let (left, right) = (names(a)?, names(b)?);
+    if left != right {
+        return Ok(false);
+    }
+    for name in &left {
+        let bound = MAX_CHUNK_BYTES.max(MAX_MANIFEST_BYTES) as u64;
+        let (x, y) = match (
+            fs.read_bounded(&a.join(name), bound),
+            fs.read_bounded(&b.join(name), bound),
+        ) {
+            (Ok(x), Ok(y)) => (x, y),
+            _ => return Ok(false),
+        };
+        if x != y {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 fn chunk_name(ordinal: u32) -> String {
@@ -251,10 +282,25 @@ impl LocalCheckpointStore {
         self.fs.sync_dir(&pending)?;
         let image = self.image_dir(&checkpoint_id);
         if self.fs.exists(&image) {
+            // A durable pointer may already name the image in place, so
+            // it is not taken away for the same bytes (step 4's review):
+            // between its removal and the rename nothing would be there.
+            // Only one that differs, which is damage, is replaced.
+            if same_image(self.fs.as_ref(), &pending, &image)? {
+                self.fs.remove_dir_all(&pending)?;
+                self.fs.sync_dir(&self.root)?;
+                return self.pointer(checkpoint);
+            }
             self.fs.remove_dir_all(&image)?;
         }
         self.fs.rename(&pending, &image)?;
         self.fs.sync_dir(&self.root)?;
+        self.pointer(checkpoint)
+    }
+
+    /// The pointer that selects `checkpoint`'s image.
+    fn pointer(&self, checkpoint: &LocalCheckpointV1) -> Result<CheckpointPointerV1, StoreError> {
+        let checkpoint_id = checkpoint.manifest.root;
         Ok(CheckpointPointerV1 {
             origin: checkpoint.manifest.origin,
             represented: checkpoint.manifest.represented,
@@ -424,6 +470,10 @@ impl SharedImageStore {
             .saturating_add(manifest.len() as u64);
         let image = self.root.join(hex(&root));
         if self.fs.exists(&image) {
+            // An earlier keep may have stopped between its rename and the
+            // root's sync, so the entry is synced before the image is
+            // promised about (step 4's review).
+            self.fs.sync_dir(&self.root)?;
             return Ok(bytes);
         }
         let pending = self.root.join(format!("{PENDING}{}", hex(&root)));
