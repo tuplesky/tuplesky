@@ -2548,3 +2548,154 @@ fn a_commit_writes_each_meta_key_once_with_its_last_value() {
     // The three keys once each, and the stamp and the frontier.
     assert_eq!(meta_writes, 3 + 2, "meta rows written by the one commit");
 }
+
+/// The retry window (task-d117, step 3): a journaled store writes no
+/// `retry_v1` or `retry_floor_v1` row to its projection. Every view the
+/// gate hands out reads them from the recovery map at its stamp, and the
+/// next boot rebuilds them from the journal.
+#[test]
+fn the_retry_window_is_kept_in_the_map_and_rebuilt_at_attach() {
+    use coord_core::effect::CollectionId;
+    use coord_store_api::engine::{LocalEngine, OrderedRead, ScanRequest, SnapshotSource};
+    use coord_store_api::registry::Collection;
+    let retry = Collection::RetryV1.id();
+    let floor = Collection::RetryFloorV1.id();
+    let mut world = World::new();
+    world.protocol(A, ballot(1), promise(1));
+    world.store.flush().unwrap();
+    for step in 1..=3u64 {
+        let mut updates = workload_updates(step);
+        updates.push(StoreUpdate {
+            collection: retry,
+            key: vec![b'r', step as u8],
+            value: Some(vec![step as u8; 8]),
+        });
+        updates.push(StoreUpdate {
+            collection: floor,
+            key: b"client".to_vec(),
+            value: Some(vec![step as u8; 4]),
+        });
+        // The second step's result is retired by the third.
+        if step == 3 {
+            updates.push(StoreUpdate {
+                collection: retry,
+                key: vec![b'r', 2],
+                value: None,
+            });
+        }
+        world.application(A, step, position(step), updates);
+        world.store.flush().unwrap();
+    }
+    let rows = |view: &dyn Fn(CollectionId) -> Vec<(Vec<u8>, Vec<u8>)>| (view(retry), view(floor));
+    let expected = (
+        vec![(vec![b'r', 1], vec![1; 8]), (vec![b'r', 3], vec![3; 8])],
+        vec![(b"client".to_vec(), vec![3; 4])],
+    );
+    let check = |store: &JournaledStore<ModelJournal, ModelEngine>, what: &str| {
+        let raw = store.projection(A).unwrap().reader().snapshot().unwrap();
+        for collection in [retry, floor] {
+            let page = raw
+                .scan_page(collection, &ScanRequest::all(100, 1 << 20))
+                .unwrap();
+            assert!(
+                page.rows.is_empty(),
+                "{what}: the projection holds {collection:?}"
+            );
+        }
+        let gated = store.reader(A).unwrap().snapshot().unwrap();
+        let scan = |collection| {
+            gated
+                .view()
+                .scan_page(collection, &ScanRequest::all(100, 1 << 20))
+                .unwrap()
+                .rows
+                .into_iter()
+                .map(|row| (row.key, row.value))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(rows(&scan), expected, "{what}: the view's retry window");
+        assert_eq!(
+            gated.view().get(retry, &[b'r', 3]).unwrap(),
+            Some(vec![3; 8]),
+            "{what}"
+        );
+    };
+    check(&world.store, "while it runs");
+    let (journal, mut engines) = world.store.into_parts();
+    let engine = engines.pop().expect("one domain").1;
+    let mut next = JournaledStore::open(
+        journal,
+        CLUSTER,
+        REPLICA,
+        inc(),
+        BootId([0x89; 16]),
+        JournalLimits::default(),
+    )
+    .unwrap();
+    next.attach(A, shard(), engine).unwrap();
+    check(&next, "after the attach");
+}
+
+/// A restore (task-59) writes the backup's retry window into the
+/// projection at the initial stamp, the one writer of those rows into a
+/// journaled store's projection (task-d117, step 3). With no image
+/// published, the attach takes them as the map at the initial stamp, and
+/// every later boot replays the journal onto them again.
+#[test]
+fn a_restored_retry_window_is_the_map_at_the_initial_stamp() {
+    use coord_store_api::engine::{LocalEngine, OrderedRead, WriteTxn};
+    use coord_store_api::registry::Collection;
+    let retry = Collection::RetryV1.id();
+    let mut engine = ModelEngine::new();
+    let mut tx = engine.begin_write().unwrap();
+    tx.put(retry, b"restored-1", b"one").unwrap();
+    tx.put(retry, b"restored-2", b"two").unwrap();
+    tx.commit_durable().unwrap();
+    let mut store = JournaledStore::open(
+        ModelJournal::new(),
+        CLUSTER,
+        REPLICA,
+        inc(),
+        BOOT,
+        JournalLimits::default(),
+    )
+    .unwrap();
+    store.attach(A, shard(), engine).unwrap();
+    let read = |store: &JournaledStore<ModelJournal, ModelEngine>, key: &[u8]| {
+        let gated = store.reader(A).unwrap().snapshot().unwrap();
+        gated.view().get(retry, key).unwrap()
+    };
+    assert_eq!(read(&store, b"restored-1"), Some(b"one".to_vec()));
+    // A later command retires one of them, through the journal.
+    let mut world = World {
+        store,
+        barriers: BarrierAllocator::new(inc(), BOOT),
+    };
+    world.protocol(A, ballot(1), promise(1));
+    let mut updates = workload_updates(1);
+    updates.push(StoreUpdate {
+        collection: retry,
+        key: b"restored-1".to_vec(),
+        value: None,
+    });
+    world.application(A, 1, position(1), updates);
+    world.store.flush().unwrap();
+    assert_eq!(read(&world.store, b"restored-1"), None);
+    assert_eq!(read(&world.store, b"restored-2"), Some(b"two".to_vec()));
+    // The next boot takes the restored rows again and replays the
+    // retirement onto them.
+    let (journal, mut engines) = world.store.into_parts();
+    let engine = engines.pop().expect("one domain").1;
+    let mut next = JournaledStore::open(
+        journal,
+        CLUSTER,
+        REPLICA,
+        inc(),
+        BootId([0x8a; 16]),
+        JournalLimits::default(),
+    )
+    .unwrap();
+    next.attach(A, shard(), engine).unwrap();
+    assert_eq!(read(&next, b"restored-1"), None);
+    assert_eq!(read(&next, b"restored-2"), Some(b"two".to_vec()));
+}
