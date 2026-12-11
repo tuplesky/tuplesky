@@ -4256,11 +4256,10 @@ async fn a_journal_sync_that_fails_stops_the_service(name: &str, profile: &str) 
             daemon.said()
         );
     }
-    // The marked put: its journal group's sync is the one that fails.
-    // Accepted: no answer, a lost connection, or an outcome the service
-    // leaves unresolved. Any established outcome, success or error, would
-    // tell the caller the command executed (wire-v1), and nothing that
-    // waited on this sync may say so.
+    // The marked put: its journal group's sync is the one that fails. It
+    // must have no terminal reply while that sync is uncertain: accepted
+    // are no answer, a lost connection, or an outcome the service leaves
+    // unresolved (`Pending`, `Unknown`).
     let marked = before + 1;
     let answer = try_ask(
         &caller.connection,
