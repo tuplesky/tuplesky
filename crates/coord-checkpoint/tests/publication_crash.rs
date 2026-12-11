@@ -30,6 +30,23 @@
 //!   not a replay of the crashed journal: the purge retires the prefix
 //!   such a replay would need.
 //!
+//! **With the live projection lost** (task-j05 step 3's open case, the
+//! gate task-j06 sets for `replay` as a default). At every crash point,
+//! under each tail, the next boot also runs with the projection replaced
+//! by an empty one, a stale one of the same history (durable at step 1,
+//! behind every baseline: [`stale_fixture`]), and bytes redb cannot open,
+//! each over its own copy of the crashed journal and images. The boot
+//! checks the projection as `coordd`'s does, and must do exactly what its
+//! profile owes given the baseline the crash's own boot selected
+//! ([`owed`]): under `replay`, reinstall a selected baseline, or with
+//! none replay an empty or stale projection forward and refuse an
+//! unreadable one; under `strict`, refuse a projection that does not
+//! continue the journal or cannot be opened, and replay forward one that
+//! does. Whatever it serves passes the same checks as the crash image's
+//! boot. A projection whose stamp names a record the
+//! journal does not hold is not among these: the owner's call on it is
+//! open (step 3).
+//!
 //! **The negative controls:** a checkpoint device that lies about one
 //! sync -- a chunk's, the manifest's, the pending directory's or the
 //! root's -- reporting it done and persisting nothing, with the workload
@@ -78,7 +95,7 @@ use coord_storage::journaled::{
     TransitionKind,
 };
 use coord_storage_redb::RedbEngine;
-use coord_store_api::engine::{LocalEngine, OrderedRead, ScanRequest};
+use coord_store_api::engine::{LocalEngine, OrderedRead, ScanRequest, SnapshotSource};
 use coord_store_api::registry::Collection;
 use coord_types::CommandId;
 use coord_types::identity::Digest32;
@@ -488,11 +505,79 @@ fn workload(
     (boot, kits)
 }
 
+/// A projection of the workload's own history, durable at step 1 and
+/// behind every baseline the workload publishes: the workload's setup and
+/// first step, unfaulted, on devices of their own, with the projection's
+/// working commits made durable before its image is taken (#375 review:
+/// under `replay` the durable image after step 1's flush did not hold it
+/// yet). Checked before it is used: it reopens, holds step 1's row, and
+/// none of step 2's.
+fn stale_fixture(replay: Option<DurableCadence>) -> Vec<u8> {
+    let dir = tempfile::tempdir().unwrap();
+    let (fs, _) = jkit::FaultFs::new(jkit::FaultPlan::default());
+    let (backend, projection) = rkit::FaultBackend::new(Vec::new(), rkit::FaultPlan::default());
+    let (image_fs, _) = ckit::FaultFs::new(ckit::FaultPlan::default());
+    let journal = RaftEngineJournal::create_with_file_system(
+        &dir.path().join("journal"),
+        identity(),
+        &JournalOptions::default(),
+        fs,
+    )
+    .unwrap();
+    let engine = RedbEngine::create_on_backend(backend, CACHE).unwrap();
+    let mut store = JournaledStore::open(
+        journal,
+        CLUSTER,
+        REPLICA,
+        inc(),
+        FIRST_BOOT,
+        JournalLimits::default(),
+    )
+    .unwrap();
+    if let Some(cadence) = replay {
+        store.replay_projection(cadence).unwrap();
+    }
+    store.attach(A, shard(), engine).unwrap();
+    let _checkpoints = LocalCheckpointStore::open_on(&images_root(), image_fs).unwrap();
+    let mut domain = JournaledDomain::new(store, A, ballot()).unwrap();
+    let mut barriers = BarrierAllocator::new(inc(), FIRST_BOOT);
+    assert!(submit_step(domain.store_mut(), &mut barriers, 1));
+    domain.store_mut().flush().unwrap();
+    domain.store_mut().sync_projections().unwrap();
+    let image = projection.durable();
+    drop(domain);
+
+    let (backend, _) = rkit::FaultBackend::new(image.clone(), rkit::FaultPlan::default());
+    let reopened = RedbEngine::from_backend(backend, CACHE).expect("the fixture reopens");
+    let view = reopened.reader().snapshot().unwrap();
+    let kv = Collection::KvCurrentV1.id();
+    assert!(
+        view.get(kv, &kv_key(1)).unwrap().is_some(),
+        "the stale fixture holds step 1"
+    );
+    assert!(
+        view.get(kv, &kv_key(2)).unwrap().is_none(),
+        "the stale fixture is behind step 2"
+    );
+    image
+}
+
 /// The next boot, as `coordd`'s: the journal recovers, the baseline it
-/// selects is loaded from the crashed images, a replay-backed projection
-/// that does not continue the journal is replaced by the image, and the
-/// domain attaches at the baseline. The rows it serves, and the baseline
-/// it selected; an error is a boot that refused.
+/// selects is loaded from the crashed images, the projection is checked
+/// against the journal before anything is attached, and the domain
+/// attaches at the baseline. The rows it serves, and the baseline it
+/// selected; an error is a boot that refused.
+///
+/// The check is `coordd`'s (`refuse_if_invalid`, `reinstall_if_invalid`
+/// in its `store.rs`): under `strict` a projection that does not continue
+/// the journal is refused, and under `replay` it is discarded and the
+/// selected baseline's image installed in its place, or refused when
+/// there is no baseline. A projection redb cannot open is refused under
+/// `strict` and handled as one that does not continue the journal under
+/// `replay`. `coordd` tells an unreadable database apart by redb's own
+/// error over the generation's file (`OpenError::DatabaseUnreadable`,
+/// tested in `coord-storage-redb`); here the image is in memory, so any
+/// failure or panic of the open stands for it.
 fn recover(
     journal_dir: &Path,
     projection: Vec<u8>,
@@ -506,11 +591,15 @@ fn recover(
         let (backend, _) = rkit::FaultBackend::new(Vec::new(), rkit::FaultPlan::default());
         RedbEngine::create_on_backend(backend, CACHE).unwrap()
     };
-    let mut engine = if projection.is_empty() {
-        fresh()
+    let opened = if projection.is_empty() {
+        Ok(fresh())
     } else {
-        let (backend, _) = rkit::FaultBackend::new(projection, rkit::FaultPlan::default());
-        RedbEngine::from_backend(backend, CACHE).map_err(|e| format!("the projection: {e:?}"))?
+        catch_unwind(AssertUnwindSafe(|| {
+            let (backend, _) = rkit::FaultBackend::new(projection, rkit::FaultPlan::default());
+            RedbEngine::from_backend(backend, CACHE)
+        }))
+        .map_err(|_| "redb panicked opening it".to_owned())
+        .and_then(|opened| opened.map_err(|e| format!("{e:?}")))
     };
     let mut store = JournaledStore::open(
         journal,
@@ -529,29 +618,41 @@ fn recover(
     let baseline = store
         .recovery_baseline(A)
         .map_err(|e| format!("the baseline: {e:?}"))?;
-    let mut reinstalled = false;
-    if replay.is_some()
-        && let Some(pointer) = &baseline
-    {
-        match store.validate_projection(A, &engine, pointer.represented) {
-            Ok(()) => {}
-            Err(JournaledError::ProjectionInvalid(_)) => {
-                let image = checkpoints
-                    .load(pointer)
-                    .map_err(|e| format!("the image to reinstall: {e}"))?;
-                engine = fresh();
-                install_local(
-                    &mut engine,
-                    &image,
-                    &pointer.origin,
-                    &InstallLocalLimits::default(),
-                )
-                .map_err(|e| format!("the reinstall: {e:?}"))?;
-                reinstalled = true;
-            }
+    let represented = baseline.map_or(LocalJournalSeq::ZERO, |p| p.represented);
+    let invalid = match opened {
+        Ok(engine) => match store.validate_projection(A, &engine, represented) {
+            Ok(()) => Ok(engine),
+            Err(JournaledError::ProjectionInvalid(why)) => Err(why.to_owned()),
             Err(e) => return Err(format!("the validation: {e:?}")),
+        },
+        Err(why) if replay.is_some() => Err(format!("unreadable: {why}")),
+        Err(why) => return Err(format!("the projection: {why}")),
+    };
+    let mut reinstalled = false;
+    let engine = match invalid {
+        Ok(engine) => engine,
+        Err(why) if replay.is_none() => {
+            return Err(format!("{REFUSED_STRICT} ({why})"));
         }
-    }
+        Err(why) => {
+            let Some(pointer) = &baseline else {
+                return Err(format!("{REFUSED_NO_BASELINE} ({why})"));
+            };
+            let image = checkpoints
+                .load(pointer)
+                .map_err(|e| format!("the image to reinstall: {e}"))?;
+            let mut engine = fresh();
+            install_local(
+                &mut engine,
+                &image,
+                &pointer.origin,
+                &InstallLocalLimits::default(),
+            )
+            .map_err(|e| format!("the reinstall: {e:?}"))?;
+            reinstalled = true;
+            engine
+        }
+    };
     attach_at_baseline(&mut store, &checkpoints, A, shard(), engine)
         .map_err(|e| format!("the attach: {e}"))?;
     let recovered = store.frontiers(A).unwrap();
@@ -565,6 +666,97 @@ fn recover(
         selected: baseline.map(|p| p.represented.get()),
         reinstalled,
     })
+}
+
+/// The refusal of a projection that does not continue the journal, under
+/// `strict`.
+const REFUSED_STRICT: &str = "strict does not reinstall the projection";
+/// The refusal of one under `replay` with no baseline to install.
+const REFUSED_NO_BASELINE: &str = "no baseline to reinstall the projection from";
+
+/// The live projection, lost at the crash in one of the ways task-j05
+/// step 3's `replay` case names (the next boot sees it in place of the
+/// crash image).
+#[derive(Clone, Copy, Debug)]
+enum Loss {
+    /// A fresh database: the projection holds nothing.
+    Empty,
+    /// The same history's projection after the first step, behind every
+    /// baseline the workload publishes.
+    Stale,
+    /// Bytes redb cannot open, the crash image's length.
+    Unreadable,
+}
+
+const LOSSES: [Loss; 3] = [Loss::Empty, Loss::Stale, Loss::Unreadable];
+
+impl Loss {
+    fn image(self, crashed: &[u8], stale: &[u8]) -> Vec<u8> {
+        match self {
+            Loss::Empty => Vec::new(),
+            Loss::Stale => stale.to_vec(),
+            Loss::Unreadable => vec![0x5a; crashed.len().max(64 << 10)],
+        }
+    }
+}
+
+/// What a boot over a lost projection owes, given the baseline the same
+/// crash's own boot selected (the selection reads the journal alone, so
+/// it is the same whatever the projection): under `replay` a lost
+/// projection is reinstalled from a selected baseline, and with none an
+/// empty or stale one is replayed forward and an unreadable one refused;
+/// under `strict` one that does not continue the journal (empty or stale
+/// behind a selected baseline) is refused, as is one redb cannot open,
+/// and an empty or stale one with no baseline is replayed forward.
+#[derive(Debug, PartialEq, Eq)]
+enum Owed {
+    Reinstall,
+    Replay,
+    Refuse(&'static str),
+}
+
+fn owed(loss: Loss, replay: bool, selected: bool) -> Owed {
+    match (replay, selected, loss) {
+        (true, true, _) => Owed::Reinstall,
+        (true, false, Loss::Unreadable) => Owed::Refuse(REFUSED_NO_BASELINE),
+        (true, false, _) => Owed::Replay,
+        (false, _, Loss::Unreadable) => Owed::Refuse("the projection:"),
+        (false, true, _) => Owed::Refuse(REFUSED_STRICT),
+        (false, false, _) => Owed::Replay,
+    }
+}
+
+/// Whether a boot over a lost projection did exactly what it owes; one
+/// that serves must also pass [`check`].
+fn check_loss(
+    reference: &Boot,
+    boot: &Boot,
+    owed: &Owed,
+    recovered: &Result<Recovered, String>,
+) -> Result<(), String> {
+    match (owed, recovered) {
+        (Owed::Reinstall, Ok(r)) if r.reinstalled => check(&reference.after, boot, recovered),
+        (Owed::Replay, Ok(r)) if !r.reinstalled => check(&reference.after, boot, recovered),
+        (Owed::Refuse(why), Err(said)) if said.starts_with(why) => Ok(()),
+        (owed, Ok(r)) => Err(format!(
+            "owed {owed:?}, served with reinstalled = {}",
+            r.reinstalled
+        )),
+        (owed, Err(said)) => Err(format!("owed {owed:?}, refused: {said}")),
+    }
+}
+
+fn copy_tree(from: &Path, to: &Path) {
+    std::fs::create_dir_all(to).unwrap();
+    for entry in std::fs::read_dir(from).unwrap() {
+        let entry = entry.unwrap();
+        let target = to.join(entry.file_name());
+        if entry.file_type().unwrap().is_dir() {
+            copy_tree(&entry.path(), &target);
+        } else {
+            std::fs::copy(entry.path(), target).unwrap();
+        }
+    }
 }
 
 /// What the next boot served.
@@ -626,6 +818,7 @@ fn probe(replay: Option<DurableCadence>) -> Boot {
 
 fn publication_matrix(replay: Option<DurableCadence>) {
     let reference = probe(replay);
+    let stale = stale_fixture(replay);
     let mut points: Vec<(Device, u64)> = Vec::new();
     for window in &reference.windows {
         for (d, device) in DEVICES.iter().enumerate() {
@@ -652,6 +845,7 @@ fn publication_matrix(replay: Option<DurableCadence>) {
         );
     }
     let (mut cases, mut newer_selected, mut reinstalled) = (0, 0, 0);
+    let (mut lost_reinstalled, mut lost_served, mut lost_refused) = (0, 0, 0);
     let mut per_device = [0u64; 3];
     for &(device, k) in &points {
         for (jt, rt, ct) in [
@@ -678,8 +872,31 @@ fn publication_matrix(replay: Option<DurableCadence>) {
             );
             kits.journal.materialize(jt).unwrap();
             let projection = kits.projection.crash_image(rt);
+            // Every boot runs over its own copy of the crashed journal,
+            // so `journal_dir` stays as the crash left it.
+            let original = dir.path().join("original");
+            copy_tree(&journal_dir, &original);
             let (images, _) = kits.images.crash_image(ct);
-            let recovered = recover(&journal_dir, projection, images, replay);
+            let recovered = recover(&original, projection.clone(), images, replay);
+            if let Err(why) = check(&reference.after, &boot, &recovered) {
+                panic!("{case}: {why} ({boot:?})");
+            }
+            let selected = recovered.as_ref().is_ok_and(|r| r.selected.is_some());
+            for loss in LOSSES {
+                let journal = dir.path().join(format!("{loss:?}"));
+                copy_tree(&journal_dir, &journal);
+                let (images, _) = kits.images.crash_image(ct);
+                let lost = recover(&journal, loss.image(&projection, &stale), images, replay);
+                let owed = owed(loss, replay.is_some(), selected);
+                if let Err(why) = check_loss(&reference, &boot, &owed, &lost) {
+                    panic!("{case}, the projection lost ({loss:?}): {why} ({boot:?})");
+                }
+                match owed {
+                    Owed::Reinstall => lost_reinstalled += 1,
+                    Owed::Replay => lost_served += 1,
+                    Owed::Refuse(_) => lost_refused += 1,
+                }
+            }
             if let Ok(r) = &recovered {
                 if r.selected.is_some() && r.selected > boot.published {
                     newer_selected += 1;
@@ -687,9 +904,6 @@ fn publication_matrix(replay: Option<DurableCadence>) {
                 if r.reinstalled {
                     reinstalled += 1;
                 }
-            }
-            if let Err(why) = check(&reference.after, &boot, &recovered) {
-                panic!("{case}: {why} ({boot:?})");
             }
             cases += 1;
             per_device[DEVICES.iter().position(|d| *d == device).unwrap()] += 1;
@@ -701,6 +915,17 @@ fn publication_matrix(replay: Option<DurableCadence>) {
          {reinstalled} reinstalled the projection from the image",
         if replay.is_some() { "replay" } else { "strict" },
     );
+    eprintln!(
+        "  with the projection lost ({LOSSES:?}) at each, as owed: {lost_reinstalled} \
+         reinstalled from the baseline, {lost_served} replayed forward, {lost_refused} refused",
+    );
+    // Each outcome a lost projection is owed is reached at some crash:
+    // before any pointer is durable and after one is.
+    if replay.is_some() {
+        assert!(lost_reinstalled > 0, "no lost projection was reinstalled");
+    }
+    assert!(lost_served > 0, "no lost projection was replayed forward");
+    assert!(lost_refused > 0, "no lost projection was refused");
     // The matrix reaches the case the order exists for: a crash after the
     // pointer is durable and before the publication returned.
     assert!(
