@@ -2319,6 +2319,87 @@ namespace = "5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e"
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// task-j05 step 3's open case: an authorized replacement whose
+    /// projection is behind the baseline its predecessor published. The
+    /// baseline is the predecessor's (incarnation 1), the replacement
+    /// starts at incarnation 2 with the adoption pending, and the
+    /// projection is readable but behind that baseline. Each profile gets
+    /// its own fixture, so each start finds the journal and the manifest
+    /// both still at incarnation 1 (#374 review).
+    ///
+    /// The start adopts the stream first, then selects the newest pointer
+    /// of the stream at or below its incarnation -- the predecessor's
+    /// (task-d117 step 2) -- and only then checks the projection against
+    /// it. Under `strict` the check refuses it. Under `replay` the
+    /// predecessor's baseline is reinstalled in its place, and the next
+    /// start, before this incarnation publishes anything, selects that
+    /// baseline again and serves, rather than checking into the retired
+    /// prefix. (An unreadable projection takes another path: its
+    /// reinstall is staged at the open, before the adoption.)
+    #[test]
+    fn a_replacement_behind_its_predecessors_baseline_is_reinstalled_only_under_the_replay_profile()
+    {
+        // The predecessor publishes at incarnation 1, then its projection
+        // is put back behind that baseline.
+        let dir = workspace("reinstall-predecessor-strict");
+        let strict = config(&dir);
+        let (_, represented) = a_projection_behind_its_baseline(&strict, &dir, 1);
+        assert!(represented > 0);
+        let opened = serve(&strict, 2).expect("serve");
+        assert!(opened.adoption.is_some(), "no adoption was pending");
+        match opened.attach() {
+            Err(StoreError::Refused { reason, .. }) => assert!(
+                reason.contains("does not continue the journal")
+                    && reason.contains("the strict profile does not reinstall it"),
+                "strict refused for another reason: {reason}"
+            ),
+            Err(other) => panic!("strict refused for another reason: {other}"),
+            Ok(_) => panic!("the strict profile attached a projection behind its baseline"),
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let dir = workspace("reinstall-predecessor-replay");
+        let mut config = config(&dir);
+        config.journal.profile = coord_daemon::config::JOURNAL_REPLAY_PROFILE.to_owned();
+        let (durable, represented) = a_projection_behind_its_baseline(&config, &dir, 1);
+        assert!(represented > 0);
+        let opened = serve(&config, 2).expect("serve");
+        assert!(opened.adoption.is_some(), "no adoption was pending");
+        let storage = opened
+            .attach()
+            .expect("the replacement reinstalls its predecessor's baseline");
+        let frontiers = storage.domain.store().frontiers(DOMAIN).expect("frontiers");
+        assert_eq!(frontiers.materialized(), frontiers.durable());
+        assert_eq!(frontiers.checkpoint().get(), represented);
+        assert!(frontiers.durable().get() > durable);
+        assert_eq!(
+            storage.baseline.map(|p| p.represented.get()),
+            Some(represented)
+        );
+        drop(storage);
+        assert_eq!(
+            coord_storage_redb::lifecycle::selected_manifest(
+                &config.state.root_path(&config.state_directory)
+            )
+            .expect("manifest")
+            .incarnation,
+            incarnation(2)
+        );
+
+        // After the adoption: the baseline is still the predecessor's.
+        let storage = serve(&config, 2)
+            .and_then(Opened::attach)
+            .expect("the adopted node starts on its predecessor's baseline");
+        assert_eq!(
+            storage.baseline.map(|p| p.represented.get()),
+            Some(represented)
+        );
+        let frontiers = storage.domain.store().frontiers(DOMAIN).expect("frontiers");
+        assert_eq!(frontiers.materialized(), frontiers.durable());
+        drop(storage);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// task-j06: a reinstall stopped after its generation is activated
     /// and before the attach has replayed anything onto it. The next
     /// start finds the image's projection at the baseline, which
