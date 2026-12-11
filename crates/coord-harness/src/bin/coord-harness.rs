@@ -64,8 +64,8 @@ struct Provisioning {
     /// other off-loopback address.
     #[arg(long, value_parser = Address::parse)]
     issuer_listen: Option<Address>,
-    /// The journal profile every voter runs: `strict` (the default) or
-    /// `replay`, the replay-backed projection of task-j06. Without the
+    /// The journal profile every voter runs: `replay` (the default), the
+    /// replay-backed projection of task-j06, or `strict`. Without the
     /// flag, `COORD_HARNESS_JOURNAL_PROFILE` is read, so a driver that
     /// runs this harness from its own environment (Jepsen's control
     /// node) can select it without passing anything through.
@@ -136,10 +136,10 @@ impl Provisioning {
         let profile = match self.journal_profile {
             Some(profile) => profile,
             None => match std::env::var("COORD_HARNESS_JOURNAL_PROFILE") {
-                Ok(text) if text.is_empty() => JournalProfile::Strict,
+                Ok(text) if text.is_empty() => JournalProfile::default(),
                 Ok(text) => JournalProfile::parse(&text)
                     .map_err(|e| format!("COORD_HARNESS_JOURNAL_PROFILE: {e}"))?,
-                Err(std::env::VarError::NotPresent) => JournalProfile::Strict,
+                Err(std::env::VarError::NotPresent) => JournalProfile::default(),
                 Err(e) => return Err(format!("COORD_HARNESS_JOURNAL_PROFILE: {e}")),
             },
         };

@@ -356,6 +356,7 @@ root = "state"
 [journal]
 root = "journal"
 shards = 1
+profile = "journaled-replay-v1"
 
 [identity]
 trust_bundle = "{node}/roots.pem"
@@ -427,7 +428,8 @@ const LOOPBACK_FILES: &[&str] = &[
 ];
 
 /// Provisioning without a host list writes what it always wrote
-/// (task-d04).
+/// (task-d04), with one line added since: the journal profile, written
+/// whichever it is once replay became the default (task-j06).
 ///
 /// Keys and free ports are fresh on every run, so "byte for byte" is
 /// byte for byte around them: the same files and no others, each node's
@@ -488,7 +490,9 @@ fn provisioning_without_hosts_writes_what_it_always_wrote() {
     // The description has the fields it had, and no new ones but
     // `featureless_genesis`, which every description written since
     // task-d121's C5c carries: without it, one from before (whose genesis
-    // named no feature) would read as alpha's.
+    // named no feature) would read as alpha's; and `journal_profile`,
+    // written whichever profile since replay became the default
+    // (task-j06): one without it ran strict.
     let description: serde_json::Value =
         serde_json::from_slice(&std::fs::read(root.join("harness.json")).expect("read"))
             .expect("json");
@@ -510,6 +514,7 @@ fn provisioning_without_hosts_writes_what_it_always_wrote() {
             "featureless_genesis",
             "issuer",
             "issuer_claim",
+            "journal_profile",
             "manifest",
             "namespace",
             "principal",
@@ -985,11 +990,10 @@ fn decode_pem(pem: &str) -> Vec<u8> {
     out
 }
 
-/// task-j06: the journal profile is part of what is provisioned. The
-/// strict default writes the `[journal]` this harness has always written;
-/// the replay profile and its cadence are written into every voter's,
-/// and the description records the profile so a run is labelled by what
-/// it ran. A cadence without the replay profile, and a cadence of zero,
+/// task-j06: the journal profile is part of what is provisioned. Either
+/// profile is written into every voter's `[journal]`, the default
+/// (replay) included, with replay's cadence where given, and the
+/// description records the profile so a run is labelled by what it ran. A cadence without the replay profile, and a cadence of zero,
 /// are refused before anything is written.
 #[test]
 fn the_journal_profile_is_written_into_every_voter_and_recorded() {
@@ -1004,11 +1008,29 @@ fn the_journal_profile_is_written_into_every_voter_and_recorded() {
 
     let dir = tempfile::tempdir().expect("a run directory");
     let out = provision(&Plan::loopback(dir.path().to_path_buf(), 3, 0)).expect("provisioned");
+    // The default is the daemon's, replay, and is written all the same.
+    assert_eq!(out.journal_profile, JournalProfile::Replay);
+    for node in &out.voters {
+        assert_eq!(
+            journal_section(&node.config),
+            "[journal]\nroot = \"journal\"\nshards = 1\nprofile = \"journaled-replay-v1\"\n"
+        );
+    }
+
+    let dir = tempfile::tempdir().expect("a run directory");
+    let out = provision(&Plan {
+        journal: JournalPlan {
+            profile: JournalProfile::Strict,
+            ..JournalPlan::default()
+        },
+        ..Plan::loopback(dir.path().to_path_buf(), 3, 0)
+    })
+    .expect("provisioned");
     assert_eq!(out.journal_profile, JournalProfile::Strict);
     for node in &out.voters {
         assert_eq!(
             journal_section(&node.config),
-            "[journal]\nroot = \"journal\"\nshards = 1\n"
+            "[journal]\nroot = \"journal\"\nshards = 1\nprofile = \"journaled-strict-v1\"\n"
         );
     }
 
@@ -1043,10 +1065,12 @@ fn the_journal_profile_is_written_into_every_voter_and_recorded() {
 
     for journal in [
         JournalPlan {
+            profile: JournalProfile::Strict,
             projection_durable_ms: Some(50),
             ..JournalPlan::default()
         },
         JournalPlan {
+            profile: JournalProfile::Strict,
             projection_commit_ms: Some(5),
             ..JournalPlan::default()
         },
@@ -1070,9 +1094,9 @@ fn the_journal_profile_is_written_into_every_voter_and_recorded() {
         assert!(!dir.path().join("harness.json").exists());
     }
 
-    // A strict description does not name the profile, as one written
-    // before it was recorded did not, and reads back strict; a replay
-    // one names it.
+    // Every description names its profile now. One written while strict
+    // was the default named only a replay run, so one without the name
+    // reads back strict.
     let description = |dir: &std::path::Path| -> serde_json::Value {
         serde_json::from_slice(&std::fs::read(dir.join("harness.json")).expect("read"))
             .expect("json")
@@ -1085,7 +1109,17 @@ fn the_journal_profile_is_written_into_every_voter_and_recorded() {
     assert_eq!(description(&replayed)["journal_profile"], "replay");
     let dir = tempfile::tempdir().expect("a run directory");
     provision(&Plan::loopback(dir.path().to_path_buf(), 1, 0)).expect("provisioned");
-    assert!(description(dir.path()).get("journal_profile").is_none());
+    assert_eq!(description(dir.path())["journal_profile"], "replay");
+    let mut older = description(dir.path());
+    older
+        .as_object_mut()
+        .expect("an object")
+        .remove("journal_profile");
+    std::fs::write(
+        dir.path().join("harness.json"),
+        serde_json::to_vec(&older).expect("json"),
+    )
+    .expect("write");
     assert_eq!(
         Provisioned::read(dir.path())
             .expect("the description")
@@ -1127,10 +1161,18 @@ fn the_binary_takes_the_profile_from_its_flag_or_its_environment() {
         (output.status.success(), config)
     };
     let replay = "profile = \"journaled-replay-v1\"";
+    let strict = "profile = \"journaled-strict-v1\"";
 
     let (ok, config) = run(&[], &[]);
     assert!(ok);
-    assert!(!config.expect("config").contains("profile ="));
+    assert!(
+        config.expect("config").contains(replay),
+        "the default is replay"
+    );
+
+    let (ok, config) = run(&[], &[("COORD_HARNESS_JOURNAL_PROFILE", "strict")]);
+    assert!(ok);
+    assert!(config.expect("config").contains(strict));
 
     let (ok, config) = run(&["--journal-profile", "replay"], &[]);
     assert!(ok);
@@ -1153,7 +1195,7 @@ fn the_binary_takes_the_profile_from_its_flag_or_its_environment() {
         &[("COORD_HARNESS_JOURNAL_PROFILE", "replay")],
     );
     assert!(ok);
-    assert!(!config.expect("config").contains("profile ="));
+    assert!(config.expect("config").contains(strict));
 
     // A cadence variable that does not parse is refused, flag or not.
     let (ok, config) = run(

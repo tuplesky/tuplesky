@@ -9452,8 +9452,9 @@ throughput, and the disk rows' p50 sat about 26 ms above tmpfs. A write
 waits through three syncs: the leader's journal, the follower's journal
 and the projection's commit. The replay-backed profile takes the third
 one off the write's path. It is named (`journal.profile =
-"journaled-replay-v1"`) and off by default; strict stays the default
-until task-j05's composed matrix.
+"journaled-replay-v1"`), and was off by default until task-j05's
+composed matrix met task-j06's gate. Since then (Dec 11) it is the
+default, and strict is selected by naming `journaled-strict-v1`.
 
 - **A capability, not a mode.** `WriteTxn::commit_working` sits beside
   `commit_durable`, whose contract is unchanged; its default is

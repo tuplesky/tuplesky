@@ -595,7 +595,10 @@ namespace = "5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e"
 /// The trigger is a local setting precisely so that it can be one: no
 /// replicated result depends on when a node images its own storage, so
 /// a test may ask for the cycle to happen now instead of waiting out
-/// the four thousand records the default tolerates.
+/// the 65,536 records the default tolerates. It also takes off the
+/// least time between publications (`checkpoint_after_seconds = 0`),
+/// which is 30 s under the replay profile, so the trigger is by records
+/// alone under either profile.
 fn checkpoint_after(config: &Path, after: u64) {
     let mut text = std::fs::read_to_string(config).expect("read config");
     text.push_str(&format!(
@@ -604,7 +607,8 @@ fn checkpoint_after(config: &Path, after: u64) {
          max_response_bytes = 8388608\n\
          max_outstanding_per_session = 256\n\
          max_live_subscriptions = 4096\n\
-         checkpoint_after_records = {after}\n"
+         checkpoint_after_records = {after}\n\
+         checkpoint_after_seconds = 0\n"
     ));
     std::fs::write(config, text).expect("write config");
 }
@@ -3470,10 +3474,9 @@ async fn a_genesis_refused_start_leaves_an_unreadable_projection_selected() {
         ),
     )
     .expect("write");
+    // By records alone: the replay profile's 30 s between publications
+    // is lifted there.
     checkpoint_after(&path, 1);
-    // The replay profile's 30 s between publications, lifted.
-    let text = std::fs::read_to_string(&path).expect("read");
-    std::fs::write(&path, format!("{text}checkpoint_after_seconds = 0\n")).expect("write");
     let init = run(&path, &["init"]);
     assert_eq!(init.code, Some(0), "{}{}", init.out, init.err);
     // A write, and the checkpoint a reinstall starts from.
@@ -4386,6 +4389,96 @@ async fn a_journal_sync_that_fails_stops_the_service_and_loses_no_answer_under_r
     a_journal_sync_that_fails_stops_the_service("syncfail-replay", "journaled-replay-v1").await;
 }
 
+/// task-j06: a node keeps every answer when its journal profile changes
+/// between starts, in either direction, the default (replay) included.
+///
+/// The profile is recorded nowhere durable, and the attach replays the
+/// journal above the projection's stamp under either. So a node that
+/// served under strict, is killed and starts under replay, keeps what it
+/// answered; and one killed under replay, whose projection holds nothing
+/// durable since its last durable commit, starts under strict and replays
+/// what that run left working. Each run is ended by SIGKILL.
+#[cfg(debug_assertions)] // A single voter is refused in a release build.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_node_keeps_every_answer_when_its_journal_profile_changes_between_starts() {
+    let dir = workspace("profile-switch");
+    let ca = credentials(&dir, 1, coord_types::wire_v1::PeerRole::Voter);
+    genesis_of(&dir, 1, Some(&ca.node_spki));
+    let ring = sts_keys(&dir);
+    let path = config_only(&dir);
+    let template = std::fs::read_to_string(&path).expect("read");
+    assert!(!template.contains("profile ="), "{template}");
+    // `None` leaves the profile unnamed: the default, replay.
+    let write_profile = |profile: Option<&str>| {
+        let text = match profile {
+            Some(profile) => template.replace(
+                "[journal]\nroot",
+                &format!("[journal]\nprofile = \"{profile}\"\nroot"),
+            ),
+            None => template.clone(),
+        };
+        std::fs::write(&path, text).expect("write");
+    };
+    write_profile(Some("journaled-strict-v1"));
+    assert_eq!(run(&path, &["init"]).code, Some(0));
+
+    const PER_RUN: u64 = 20;
+    let runs = [
+        Some("journaled-strict-v1"),
+        None,
+        Some("journaled-strict-v1"),
+        Some("journaled-replay-v1"),
+        None,
+    ];
+    let mut written = 0u64;
+    for (run_no, profile) in runs.into_iter().enumerate() {
+        write_profile(profile);
+        let daemon = start(&path);
+        leads_again(&daemon);
+        let caller = Caller::bind(&daemon, &ca, &ring, [0x50 + run_no as u8; 16]).await;
+        let mut id = 0u64;
+        // Every put answered by an earlier run, under whichever profile.
+        for i in 1..=written {
+            id += 1;
+            let key = format!("k{i}");
+            let answer = ask(&caller.connection, &caller.range(id, key.as_bytes()))
+                .await
+                .unwrap_or_else(|| {
+                    panic!("run {run_no} ({profile:?}) answered\n{}", daemon.said())
+                });
+            assert_eq!(
+                read_value(&answer).as_deref(),
+                Some(format!("v{i}").as_bytes()),
+                "run {run_no} ({profile:?}) lost put {i}\n{}",
+                daemon.said()
+            );
+        }
+        for i in written + 1..=written + PER_RUN {
+            id += 1;
+            let key = format!("k{i}");
+            let value = format!("v{i}");
+            let answer = ask(
+                &caller.connection,
+                &caller.put(id, key.as_bytes(), value.as_bytes()),
+            )
+            .await
+            .unwrap_or_else(|| panic!("run {run_no} ({profile:?}) answered\n{}", daemon.said()));
+            assert!(
+                matches!(
+                    response_of(&answer).outcome,
+                    coord_types::wire_v1::OutcomeV1::Ok { .. }
+                ),
+                "run {run_no} ({profile:?}) refused put {i}\n{}",
+                daemon.said()
+            );
+        }
+        written += PER_RUN;
+        // Ended by SIGKILL, with no shutdown.
+        drop(caller);
+        drop(daemon);
+    }
+}
+
 /// A running node publishes its own recovery baseline, reclaims the
 /// journal prefix it represents, and comes back on it.
 ///
@@ -4404,13 +4497,22 @@ async fn a_journal_sync_that_fails_stops_the_service_and_loses_no_answer_under_r
 /// evidence for that is the same invocation being answered the same
 /// way by a process that started from the image plus what the journal
 /// still holds.
-#[tokio::test(flavor = "multi_thread")]
-async fn a_node_publishes_its_own_baseline_and_comes_back_on_it() {
-    let dir = workspace("baseline");
+///
+/// It runs under each profile, named, so neither depends on which one is
+/// the default.
+async fn a_node_publishes_its_own_baseline_and_comes_back_on_it(name: &str, profile: &str) {
+    let dir = workspace(name);
     let ca = credentials(&dir, 1, coord_types::wire_v1::PeerRole::Voter);
     genesis_of(&dir, 1, Some(&ca.node_spki));
     let ring = sts_keys(&dir);
     let path = config_only(&dir);
+    let text = std::fs::read_to_string(&path).expect("read");
+    let text = text.replace(
+        "[journal]\nroot",
+        &format!("[journal]\nprofile = \"{profile}\"\nroot"),
+    );
+    assert!(text.contains(profile), "{text}");
+    std::fs::write(&path, text).expect("write");
     checkpoint_after(&path, 1);
     assert_eq!(run(&path, &["init"]).code, Some(0));
 
@@ -4536,6 +4638,24 @@ async fn a_node_publishes_its_own_baseline_and_comes_back_on_it() {
         again.outcome, first.outcome,
         "the node answered differently once its journal prefix was reclaimed"
     );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_node_publishes_its_own_baseline_and_comes_back_on_it_under_strict() {
+    a_node_publishes_its_own_baseline_and_comes_back_on_it(
+        "baseline-strict",
+        "journaled-strict-v1",
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_node_publishes_its_own_baseline_and_comes_back_on_it_under_replay() {
+    a_node_publishes_its_own_baseline_and_comes_back_on_it(
+        "baseline-replay",
+        "journaled-replay-v1",
+    )
+    .await;
 }
 
 /// `coordd inspect` says what this node's credential is, and starts
@@ -8583,7 +8703,8 @@ async fn voters_killed_mid_write_keep_every_answer(
     };
     let cluster = three_voters(&dir);
     for config in &cluster.configs {
-        // Publications often enough that the kills land around them.
+        // Publications often enough that the kills land around them,
+        // by records alone under either profile.
         checkpoint_after(config, 64);
         // The profile is written in either case, so neither run depends
         // on which profile is the default.
@@ -8593,12 +8714,6 @@ async fn voters_killed_mid_write_keep_every_answer(
             &format!("[journal]\nprofile = \"{profile}\"\nroot"),
         );
         assert!(text.contains(profile), "{text}");
-        let text = if profile == "journaled-replay-v1" {
-            // Replay's 30 s between publications, lifted.
-            format!("{text}checkpoint_after_seconds = 0\n")
-        } else {
-            text
-        };
         std::fs::write(config, text).expect("write");
         assert_eq!(run(config, &["init"]).code, Some(0));
     }
