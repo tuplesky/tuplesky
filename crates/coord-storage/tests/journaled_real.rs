@@ -311,43 +311,53 @@ fn history(dir: &Path, tag: u8, steps: u64, materialized: u64) -> Vec<u8> {
     shared.crash_image(Tail::None)
 }
 
-/// task-j05 step 7's projection-cut error on the real engines: a
-/// projection that is not this journal's -- another history of the same
-/// shape, at a sequence the journal holds -- is refused at attach and by
-/// `validate_projection`, never replayed onto. The negative control
-/// `negative-control-skip-replay-validation` replays it.
-#[test]
-fn a_projection_of_another_history_is_refused_over_the_real_journal() {
+/// task-j05 step 7's projection-cut error on the real engines: a store over
+/// this journal and, beside it, the projection of another history -- the
+/// same shape, at a sequence the journal holds -- that it must refuse.
+fn ours_beside_theirs() -> (
+    tempfile::TempDir,
+    JournaledStore<RaftEngineJournal, RedbEngine>,
+    RedbEngine,
+) {
     let dir = tempfile::tempdir().unwrap();
     let ours = dir.path().join("ours");
     let theirs = dir.path().join("theirs");
     history(&ours, 0x0a, 5, 0);
     let image = history(&theirs, 0x0b, 5, 3);
-    let open = |image: Vec<u8>| {
-        let journal =
-            RaftEngineJournal::open_existing(&ours, identity(), &JournalOptions::default())
-                .unwrap();
-        let (backend, _) = FaultBackend::new(image, FaultPlan::default());
-        let engine = RedbEngine::from_backend(backend, CACHE).unwrap();
-        let store = JournaledStore::open(
-            journal,
-            CLUSTER,
-            REPLICA,
-            inc(),
-            NEXT_BOOT,
-            JournalLimits::default(),
-        )
-        .unwrap();
-        (store, engine)
-    };
-    let (store, engine) = open(image.clone());
+    let journal =
+        RaftEngineJournal::open_existing(&ours, identity(), &JournalOptions::default()).unwrap();
+    let (backend, _) = FaultBackend::new(image, FaultPlan::default());
+    let engine = RedbEngine::from_backend(backend, CACHE).unwrap();
+    let store = JournaledStore::open(
+        journal,
+        CLUSTER,
+        REPLICA,
+        inc(),
+        NEXT_BOOT,
+        JournalLimits::default(),
+    )
+    .unwrap();
+    (dir, store, engine)
+}
+
+/// [`ours_beside_theirs`]: `validate_projection` refuses it. The negative
+/// control `negative-control-skip-replay-validation` accepts it.
+#[test]
+fn a_projection_of_another_history_is_refused_by_validation_over_the_real_journal() {
+    let (_dir, store, engine) = ours_beside_theirs();
     let validated = store.validate_projection(A, &engine, LocalJournalSeq::ZERO);
     assert!(
         matches!(validated, Err(JournaledError::ProjectionInvalid(_))),
-        "the other history's projection is not this journal's: {validated:?}"
+        "validation refuses another history's projection: {validated:?}"
     );
-    drop(store);
-    let (mut store, engine) = open(image);
+}
+
+/// [`ours_beside_theirs`]: attach refuses it rather than replay onto it.
+/// The negative control `negative-control-skip-replay-validation`
+/// replays onto it.
+#[test]
+fn a_projection_of_another_history_is_refused_at_attach_over_the_real_journal() {
+    let (_dir, mut store, engine) = ours_beside_theirs();
     let attached = store.attach(A, shard(), engine);
     assert!(
         matches!(attached, Err(JournaledError::ProjectionInvalid(_))),

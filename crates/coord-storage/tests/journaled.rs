@@ -465,7 +465,8 @@ fn an_ambiguous_append_is_reconciled_from_the_actual_durable_head_and_never_blin
                 vec![StorageEvent::Failed {
                     barrier_id: barrier,
                     error: StorageError::DefinitelyNotCommitted,
-                }]
+                }],
+                "an append that did not happen fails its barrier"
             );
             assert_eq!(world.store.frontiers(A).unwrap().durable(), seq(2));
         }
@@ -2309,13 +2310,20 @@ fn an_uncertain_entry_of_several_records_reconciles_all_or_none() {
             .iter()
             .filter_map(StorageEvent::barrier)
             .collect();
-        assert_eq!(settled, barriers, "applied = {applied}");
+        assert_eq!(
+            settled, barriers,
+            "every barrier settled, applied = {applied}"
+        );
         let durable = report
             .events
             .iter()
             .filter(|e| matches!(e, StorageEvent::JournalDurable { .. }))
             .count();
-        assert_eq!(durable, if applied { 3 } else { 0 }, "applied = {applied}");
+        assert_eq!(
+            durable,
+            if applied { 3 } else { 0 },
+            "durable facts for an entry that applied = {applied}"
+        );
         assert_eq!(world.store.status(A), Some(DomainStatus::Ready));
         assert_eq!(
             world.store.frontiers(A).unwrap().durable(),

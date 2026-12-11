@@ -585,9 +585,16 @@ fn under_the_replay_profile_the_pointer_waits_for_the_next_durable_projection_co
     assert!(domain.store().projection_durable(DOMAIN).unwrap() < represented);
 
     // Not durable yet: no group carries it.
-    assert_eq!(domain.store().queued(DOMAIN), 0);
+    assert_eq!(
+        domain.store().queued(DOMAIN),
+        0,
+        "a pointer past the projection's durable stamp is not ready for a group"
+    );
     let report = domain.store_mut().append().unwrap();
-    assert_eq!(report.journaled, 0);
+    assert_eq!(
+        report.journaled, 0,
+        "no group carries a pointer past the projection's durable stamp"
+    );
     assert!(domain.take_local(&queued).is_none());
 
     // The next commit is the durable one, and the group after it

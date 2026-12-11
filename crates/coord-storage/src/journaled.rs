@@ -3588,11 +3588,10 @@ impl<J: JournalEngine, E: LocalEngine> JournaledStore<J, E> {
                         "uncertain head without the records it wrote",
                     ));
                 };
-                // The negative control (task-j05 step 7, never in a
-                // release): the batch's own completion is taken at
-                // reconcile in place of the head the journal recovered,
-                // as a late callback would claim it.
-                #[cfg(feature = "negative-control-late-completion")]
+                // A negative control (task-j05 step 7, never in a
+                // release): the batch's own last sequence is taken at
+                // reconcile in place of the head the journal recovered.
+                #[cfg(feature = "negative-control-reconcile-from-completion")]
                 let recovered = {
                     let _ = recovered;
                     last.seq()

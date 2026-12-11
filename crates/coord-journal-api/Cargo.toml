@@ -11,6 +11,12 @@ publish.workspace = true
 [package.metadata.tuplesky]
 role = "core"
 
+[features]
+# task-j05 step 7's negative control of the stream head: a completion
+# that arrives after `reconcile` settled its batch is accepted. Never in a
+# release: the crate refuses to build with it there.
+negative-control-late-completion-after-reconcile = []
+
 [dependencies]
 coord-types.workspace = true
 coord-core.workspace = true

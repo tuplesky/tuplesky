@@ -97,6 +97,20 @@
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
+// task-j05 step 7's negative controls each remove a guard so the suite can
+// show it catches the removal; a release build refuses them.
+#[cfg(all(
+    not(debug_assertions),
+    any(
+        feature = "negative-control-commit-before-journal-sync",
+        feature = "negative-control-reconcile-from-completion",
+        feature = "negative-control-late-completion-after-reconcile",
+        feature = "negative-control-pointer-before-durable-stamp",
+        feature = "negative-control-skip-replay-validation",
+    )
+))]
+compile_error!("negative-control features are for tests only; a release build refuses them");
+
 pub mod apply;
 pub mod authorizations;
 pub mod codecs;

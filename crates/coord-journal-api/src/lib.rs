@@ -38,6 +38,14 @@
 #![forbid(unsafe_code)]
 #![no_std]
 #![warn(missing_docs)]
+
+// task-j05 step 7's negative control removes a guard so the suite can show
+// it catches the removal; a release build refuses it.
+#[cfg(all(
+    not(debug_assertions),
+    feature = "negative-control-late-completion-after-reconcile"
+))]
+compile_error!("negative-control features are for tests only; a release build refuses them");
 extern crate alloc;
 
 pub mod engine;
