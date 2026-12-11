@@ -1,6 +1,6 @@
 # TIP-0001: Single-Domain Throughput, Tail-Latency, and Memory Optimization
 
-**Status:** Draft — Proposed for Review  
+**Status:** Accepted (merged in #365); tasks in [`tuplesky-prs-plan.md`](design/tuplesky-prs-plan.md#gate-checklist-and-deferred-work) (TIP-0001 amendment)  
 **Tracking issue:** [tuplesky/tuplesky#364](https://github.com/tuplesky/tuplesky/issues/364)  
 **Related PR:** [tuplesky/tuplesky#363](https://github.com/tuplesky/tuplesky/pull/363) (`task-d117` step 3, merged at `7d13b1b3`)  
 **Benchmark baseline:** `main` (`b233be1a`)  
@@ -239,6 +239,16 @@ Every implementation PR splitting out of this TIP must pass:
 ---
 
 ## 7. Open Decisions for Maintainer Review
+
+**Disposition (Dec 10).** The plan's TIP-0001 amendment records each answer:
+1. Strict goes to `65,536` records (`task-d51`, #367), gated on its replay time measured on the runner. No `checkpoint_max_seconds` knob is added now.
+2. Strict `CommitHold` is taken as `task-d86`'s next step, because its code is replay's hold with the profile checks lifted. §17.3.4 is amended first.
+3. `worker_threads` stays at Tokio's default in the binary, and co-located deployments set `1` (`task-d91`).
+4. Persistent peer streams are `task-d129`, kept only on their own runner pair.
+5. Tuned `redb` (B1) is the storage path. Option A and `coord-storage-fjall` are deferred.
+
+The questions as they were put:
+
 
 1. **Phase 1a checkpoint recovery SLA & low-rate disk bound:** Accept `65,536` records as the `strict` default ([`task-d51`](design/tuplesky-prs-plan.md#task-d51) scale), or pick an intermediate default (`16,384` / `32,768`), and decide whether to add a separate `OR`-semantics `checkpoint_max_seconds` knob to cap journal disk growth on low-rate domains without conflating it with `checkpoint_after_seconds`'s `AND`-semantics minimum interval.
 2. **Design amendment for `strict` `CommitHold` (`P1c`):** Approve amending [Section 17.3.4](design/tuplesky-design.md#s17-3-4) so `strict` enables `CommitHold` (`32` records / `5 ms`) while preserving `sync=true` durability on every projection commit and `request_projection_commit` bypass on reads/barriers.
