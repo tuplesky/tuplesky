@@ -85,6 +85,7 @@ use coord_checkpoint::{LocalBaseline, attach_at_baseline};
 use coord_checkpoint_faultkit as ckit;
 use coord_core::effect::{BootId, PersistBatch, StoreUpdate};
 use coord_core::outbox::BarrierAllocator;
+use coord_journal_api::AppliedFrontier;
 use coord_journal_api::stream::ShardId;
 use coord_journal_faultkit as jkit;
 use coord_journal_raft_engine::{JournalIdentity, JournalOptions, RaftEngineJournal};
@@ -94,6 +95,7 @@ use coord_storage::journaled::{
     DomainStatus, DurableCadence, JournalLimits, JournaledError, JournaledStore, Submission,
     TransitionKind,
 };
+use coord_storage::lowering::DurableMeta;
 use coord_storage_redb::RedbEngine;
 use coord_store_api::engine::{LocalEngine, OrderedRead, ScanRequest, SnapshotSource};
 use coord_store_api::registry::Collection;
@@ -508,14 +510,16 @@ fn workload(
     (boot, kits)
 }
 
-/// A projection of the workload's own history, durable at step 1 and
-/// behind every baseline the workload publishes: the workload's setup and
-/// first step, unfaulted, on devices of their own, with the projection's
-/// working commits made durable before its image is taken (#375 review:
-/// under `replay` the durable image after step 1's flush did not hold it
-/// yet). Checked before it is used: it reopens, holds step 1's row, and
-/// none of step 2's.
-fn stale_fixture(replay: Option<DurableCadence>, first_boot: BootId) -> Vec<u8> {
+/// A projection of a history of the workload's shape (its own, or
+/// another's under another first boot id), durable at step `through`:
+/// the workload's setup and steps through it, unfaulted, on devices of
+/// their own, with the projection's working commits made durable before
+/// its image is taken (#375 review: under `replay` the durable image after
+/// a step's flush did not hold it yet). Checked before it is used: it
+/// reopens, holds step `through`'s row, and none of the next step's. With
+/// it, the sequence its stamp names, which is the workload's at the same
+/// step, as the records have the same shape.
+fn fixture(replay: Option<DurableCadence>, first_boot: BootId, through: u64) -> (Vec<u8>, u64) {
     let dir = tempfile::tempdir().unwrap();
     let (fs, _) = jkit::FaultFs::new(jkit::FaultPlan::default());
     let (backend, projection) = rkit::FaultBackend::new(Vec::new(), rkit::FaultPlan::default());
@@ -544,9 +548,12 @@ fn stale_fixture(replay: Option<DurableCadence>, first_boot: BootId) -> Vec<u8> 
     let _checkpoints = LocalCheckpointStore::open_on(&images_root(), image_fs).unwrap();
     let mut domain = JournaledDomain::new(store, A, ballot()).unwrap();
     let mut barriers = BarrierAllocator::new(inc(), first_boot);
-    assert!(submit_step(domain.store_mut(), &mut barriers, 1));
-    domain.store_mut().flush().unwrap();
+    for step in 1..=through {
+        assert!(submit_step(domain.store_mut(), &mut barriers, step));
+        domain.store_mut().flush().unwrap();
+    }
     domain.store_mut().sync_projections().unwrap();
+    let at = domain.store().frontiers(A).unwrap().materialized().get();
     let image = projection.durable();
     drop(domain);
 
@@ -555,14 +562,21 @@ fn stale_fixture(replay: Option<DurableCadence>, first_boot: BootId) -> Vec<u8> 
     let view = reopened.reader().snapshot().unwrap();
     let kv = Collection::KvCurrentV1.id();
     assert!(
-        view.get(kv, &kv_key(1)).unwrap().is_some(),
-        "the stale fixture holds step 1"
+        view.get(kv, &kv_key(through)).unwrap().is_some(),
+        "the fixture holds step {through}"
     );
     assert!(
-        view.get(kv, &kv_key(2)).unwrap().is_none(),
-        "the stale fixture is behind step 2"
+        view.get(kv, &kv_key(through + 1)).unwrap().is_none(),
+        "the fixture is behind step {}",
+        through + 1
     );
-    image
+    let meta = DurableMeta::read(&view).unwrap();
+    assert_eq!(
+        AppliedFrontier::from_stamp(&meta.stamp).materialized.get(),
+        at,
+        "the fixture's durable stamp is where its run stopped"
+    );
+    (image, at)
 }
 
 /// The next boot, as `coordd`'s: the journal recovers, the baseline it
@@ -682,6 +696,10 @@ const REFUSED_STRICT: &str = "strict does not reinstall the projection";
 /// The refusal of a stamp naming a record the journal does not hold,
 /// under `replay`.
 const REFUSED_FOREIGN: &str = "replay does not reinstall over a record the journal lacks";
+/// The refusal under `strict` of a stamp naming a record the journal does
+/// not hold: the same refusal, with the reason validation gives
+/// (`NOT_THE_JOURNALS_RECORD`, checked to match where the matrix starts).
+const REFUSED_STRICT_FOREIGN: &str = "strict does not reinstall the projection (the projection's applied stamp is not the journal's record";
 /// The refusal of one under `replay` with no baseline to install.
 const REFUSED_NO_BASELINE: &str = "no baseline to reinstall the projection from";
 
@@ -701,14 +719,32 @@ enum Loss {
     /// (its first boot had another id, so every record's digest differs):
     /// its stamp names a record the journal does not hold.
     Foreign,
+    /// Another history's projection durable at the step the first
+    /// publication follows, so its stamp is at that baseline's sequence
+    /// (#376 review): at a baseline the stamp is still compared, with the
+    /// next record's predecessor digest, and refused; below one it reads
+    /// as behind.
+    ForeignAtBaseline,
 }
 
-const LOSSES: [Loss; 4] = [Loss::Empty, Loss::Stale, Loss::Unreadable, Loss::Foreign];
+const LOSSES: [Loss; 5] = [
+    Loss::Empty,
+    Loss::Stale,
+    Loss::Unreadable,
+    Loss::Foreign,
+    Loss::ForeignAtBaseline,
+];
 
 /// The projections the losses put in place of the crash image.
 struct Fixtures {
     stale: Vec<u8>,
     foreign: Vec<u8>,
+    /// The sequence `foreign`'s stamp names: step 1's.
+    foreign_at: u64,
+    foreign_at_baseline: Vec<u8>,
+    /// The sequence `foreign_at_baseline`'s stamp names: the first
+    /// publication's.
+    at_baseline: u64,
 }
 
 impl Loss {
@@ -717,6 +753,7 @@ impl Loss {
             Loss::Empty => Vec::new(),
             Loss::Stale => fixtures.stale.clone(),
             Loss::Foreign => fixtures.foreign.clone(),
+            Loss::ForeignAtBaseline => fixtures.foreign_at_baseline.clone(),
             Loss::Unreadable => vec![0x5a; crashed.len().max(64 << 10)],
         }
     }
@@ -724,12 +761,13 @@ impl Loss {
 
 /// What a boot over a lost projection owes, given the baseline the same
 /// crash's own boot selected (the selection reads the journal alone, so
-/// it is the same whatever the projection): under `replay` a lost
-/// projection is reinstalled from a selected baseline, and with none an
-/// empty or stale one is replayed forward and an unreadable one refused;
-/// under `strict` one that does not continue the journal (empty or stale
-/// behind a selected baseline) is refused, as is one redb cannot open,
-/// and an empty or stale one with no baseline is replayed forward.
+/// it is the same whatever the projection), by the sequence it
+/// represents: under `replay` a lost projection is reinstalled from a
+/// selected baseline, and with none an empty or stale one is replayed
+/// forward and an unreadable one refused; under `strict` one that does not
+/// continue the journal (empty or stale behind a selected baseline) is
+/// refused, as is one redb cannot open, and an empty or stale one with no
+/// baseline is replayed forward.
 #[derive(Debug, PartialEq, Eq)]
 enum Owed {
     Reinstall,
@@ -737,16 +775,30 @@ enum Owed {
     Refuse(&'static str),
 }
 
-///
-/// A foreign stamp at or below a selected baseline names a retired record,
-/// which nothing can compare, so it reads as behind the baseline and is
-/// reinstalled under `replay`; with no baseline its record is there to
-/// compare, and both profiles refuse it.
-fn owed(loss: Loss, replay: bool, selected: bool) -> Owed {
-    match (replay, selected, loss) {
+/// Another history's stamp is compared wherever the journal still holds
+/// the record after it: above a selected baseline, at one (the record
+/// after `C` is retained and carries `C`'s digest as its predecessor), and
+/// with none. Both profiles refuse it there. Strictly below a selected
+/// baseline it reads as behind the baseline, whether or not the prefix is
+/// retired yet (publication and retirement are separate durable steps), so
+/// `replay` reinstalls it and `strict` refuses it as behind (#376 review).
+fn owed(loss: Loss, replay: bool, selected: Option<u64>, fixtures: &Fixtures) -> Owed {
+    let stamp = match loss {
+        Loss::Foreign => Some(fixtures.foreign_at),
+        Loss::ForeignAtBaseline => Some(fixtures.at_baseline),
+        _ => None,
+    };
+    if let Some(stamp) = stamp
+        && selected.is_none_or(|c| c <= stamp)
+    {
+        return Owed::Refuse(if replay {
+            REFUSED_FOREIGN
+        } else {
+            REFUSED_STRICT_FOREIGN
+        });
+    }
+    match (replay, selected.is_some(), loss) {
         (true, true, _) => Owed::Reinstall,
-        (true, false, Loss::Foreign) => Owed::Refuse(REFUSED_FOREIGN),
-        (false, false, Loss::Foreign) => Owed::Refuse(REFUSED_STRICT),
         (true, false, Loss::Unreadable) => Owed::Refuse(REFUSED_NO_BASELINE),
         (true, false, _) => Owed::Replay,
         (false, _, Loss::Unreadable) => Owed::Refuse("the projection:"),
@@ -847,10 +899,23 @@ fn probe(replay: Option<DurableCadence>) -> Boot {
 
 fn publication_matrix(replay: Option<DurableCadence>) {
     let reference = probe(replay);
+    assert!(
+        REFUSED_STRICT_FOREIGN.ends_with(coord_storage::journaled::NOT_THE_JOURNALS_RECORD),
+        "{REFUSED_STRICT_FOREIGN}"
+    );
+    let (stale, _) = fixture(replay, FIRST_BOOT, 1);
+    let (foreign, foreign_at) = fixture(replay, OTHER_HISTORY, 1);
+    let (foreign_at_baseline, at_baseline) = fixture(replay, OTHER_HISTORY, PUBLISH_AFTER[0]);
     let fixtures = Fixtures {
-        stale: stale_fixture(replay, FIRST_BOOT),
-        foreign: stale_fixture(replay, OTHER_HISTORY),
+        stale,
+        foreign,
+        foreign_at,
+        foreign_at_baseline,
+        at_baseline,
     };
+    // Each boot over the foreign stamp at the baseline, by how its stamp
+    // stands to the selected baseline: equal, behind, and with none.
+    let mut at_baseline = [0u64; 3];
     let mut points: Vec<(Device, u64)> = Vec::new();
     for window in &reference.windows {
         for (d, device) in DEVICES.iter().enumerate() {
@@ -917,13 +982,20 @@ fn publication_matrix(replay: Option<DurableCadence>) {
             if let Err(why) = check(&reference.after, &boot, &recovered) {
                 panic!("{case}: {why} ({boot:?})");
             }
-            let selected = recovered.as_ref().is_ok_and(|r| r.selected.is_some());
+            let selected = recovered.as_ref().ok().and_then(|r| r.selected);
             for loss in LOSSES {
                 let journal = dir.path().join(format!("{loss:?}"));
                 copy_tree(&journal_dir, &journal);
                 let (images, _) = kits.images.crash_image(ct);
                 let lost = recover(&journal, loss.image(&projection, &fixtures), images, replay);
-                let owed = owed(loss, replay.is_some(), selected);
+                let owed = owed(loss, replay.is_some(), selected, &fixtures);
+                if loss == Loss::ForeignAtBaseline {
+                    at_baseline[match selected {
+                        Some(c) if c == fixtures.at_baseline => 0,
+                        Some(_) => 1,
+                        None => 2,
+                    }] += 1;
+                }
                 if let Err(why) = check_loss(&reference, &boot, &owed, &lost) {
                     if !mishandled.iter().any(|(l, _)| *l == loss) {
                         mishandled.push((
@@ -976,6 +1048,15 @@ fn publication_matrix(replay: Option<DurableCadence>) {
         assert!(lost_reinstalled > 0, "no lost projection was reinstalled");
     }
     assert!(lost_served > 0, "no lost projection was replayed forward");
+    eprintln!(
+        "  another history's stamp at the first baseline's sequence: {} boots selected that \
+         baseline (refused), {} a later one (behind it), {} none (refused)",
+        at_baseline[0], at_baseline[1], at_baseline[2]
+    );
+    assert!(
+        at_baseline.iter().all(|n| *n > 0),
+        "the stamp at the baseline was not met at, past and without a baseline: {at_baseline:?}"
+    );
     assert!(lost_refused > 0, "no lost projection was refused");
     // The matrix reaches the case the order exists for: a crash after the
     // pointer is durable and before the publication returned.

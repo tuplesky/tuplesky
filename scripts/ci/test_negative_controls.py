@@ -78,23 +78,55 @@ class DiagnosticCheck(unittest.TestCase):
             env["FAKE_PANIC"] = panic
             return run("skip-replay-validation", env=env)
 
+    # The publication matrix's two diagnostics, as its one run prints them
+    # (#376 review: each is checked on its own).
+    EMPTY = (
+        "case, the projection lost (Empty): owed Reinstall, refused: the attach: "
+        "the pointer was refused: the projection does not continue the journal: "
+        "the projection is behind the published baseline"
+    )
+    EMPTY_UNRELATED = (
+        "case, the projection lost (Empty): owed Reinstall, refused: "
+        "the journal: unrelated I/O failure"
+    )
+    FOREIGN = (
+        'case, the projection lost (Foreign): owed Refuse("replay does not reinstall '
+        'over a record the journal lacks"), served with reinstalled = false'
+    )
+    FOREIGN_UNRELATED = (
+        'case, the projection lost (Foreign): owed Refuse("replay does not reinstall '
+        'over a record the journal lacks"), refused: the journal: unrelated I/O failure'
+    )
+
+    def assert_not_caught(self, result, missing):
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertNotIn(f"caught  skip-replay-validation: {PUBLICATION}", result.stdout)
+        errors = [
+            line
+            for line in result.stdout.splitlines()
+            if line.startswith(f"ERROR   skip-replay-validation: {PUBLICATION} did not fail with")
+        ]
+        self.assertEqual(len(errors), 1, result.stdout)
+        self.assertIn(missing, errors[0])
+
+    def test_both_refusals_are_a_catch(self):
+        result = self.run_with_panic(self.EMPTY + "\n" + self.FOREIGN)
+        self.assertIn(f"caught  skip-replay-validation: {PUBLICATION}", result.stdout)
+
     def test_an_unrelated_refusal_of_the_lost_projection_is_not_a_catch(self):
         # A boot that refused for another reason, such as the copied
-        # journal failing to open, is the fixture's failure (#375 review).
-        result = self.run_with_panic(
-            "case, the projection lost (Empty): owed Reinstall, refused: "
-            "the journal: unrelated I/O failure"
-        )
-        self.assertNotEqual(result.returncode, 0, result.stdout)
-        self.assertIn(f"ERROR   skip-replay-validation: {PUBLICATION} did not fail with", result.stdout)
+        # journal failing to open, is the fixture's failure (#375 review),
+        # though the foreign case is caught in the same run.
+        result = self.run_with_panic(self.EMPTY_UNRELATED + "\n" + self.FOREIGN)
+        self.assert_not_caught(result, "(Empty)")
 
-    def test_the_behind_baseline_refusal_is_a_catch(self):
-        result = self.run_with_panic(
-            "case, the projection lost (Empty): owed Reinstall, refused: the attach: "
-            "the pointer was refused: the projection does not continue the journal: "
-            "the projection is behind the published baseline"
-        )
-        self.assertIn(f"caught  skip-replay-validation: {PUBLICATION}", result.stdout)
+    def test_the_foreign_projection_refused_for_another_reason_is_not_a_catch(self):
+        result = self.run_with_panic(self.EMPTY + "\n" + self.FOREIGN_UNRELATED)
+        self.assert_not_caught(result, "(Foreign)")
+
+    def test_either_refusal_alone_is_not_a_catch(self):
+        self.assert_not_caught(self.run_with_panic(self.EMPTY), "(Foreign)")
+        self.assert_not_caught(self.run_with_panic(self.FOREIGN), "(Empty)")
 
 
 if __name__ == "__main__":

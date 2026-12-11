@@ -18,7 +18,8 @@ set -euo pipefail
 cd "$(dirname "$0")/../.."
 
 # control | package | test target (`lib` for unit tests) | test that must
-# fail | text its failure must print
+# fail | text its failure must print (several, separated by `&&`, must
+# all be printed by the one run; each one missing is its own error)
 CASES=(
   # The projection commit before the journal sync: a crash between the two
   # leaves a projection past the journal, which recovery refuses.
@@ -47,12 +48,12 @@ CASES=(
   "skip-replay-validation|coord-storage|replay_profile|a_projection_whose_stamp_is_not_the_journals_record_is_refused_as_invalid|next.validate_projection(A, &engine, LocalJournalSeq::ZERO)"
   "skip-replay-validation|coord-storage|replay_profile|a_projection_behind_the_published_baseline_is_refused_as_invalid|next.validate_projection(A, &empty, pointer.represented)"
   # Composed with the publication matrix (task-j05 step 3's open cases),
-  # which names the first mishandled crash of each kind of loss: a
-  # projection lost at a crash is no longer reinstalled, and the attach
-  # refuses it behind the baseline where replay owes a reinstall; and a
-  # projection of another history, which replay owes a refusal, is served.
-  "skip-replay-validation|coord-checkpoint|publication_crash|a_crash_at_every_step_of_a_publication_under_replay_leaves_a_baseline_that_loads|the projection lost (Empty): owed Reinstall, refused: the attach: the pointer was refused: the projection does not continue the journal: the projection is behind the published baseline"
-  "skip-replay-validation|coord-checkpoint|publication_crash|a_crash_at_every_step_of_a_publication_under_replay_leaves_a_baseline_that_loads|the projection lost (Foreign): owed Refuse(\"replay does not reinstall over a record the journal lacks\"), served"
+  # which names the first mishandled crash of each kind of loss, in one
+  # run: a projection lost at a crash is no longer reinstalled, and the
+  # attach refuses it behind the baseline where replay owes a reinstall;
+  # and a projection of another history, which replay owes a refusal, is
+  # served.
+  "skip-replay-validation|coord-checkpoint|publication_crash|a_crash_at_every_step_of_a_publication_under_replay_leaves_a_baseline_that_loads|the projection lost (Empty): owed Reinstall, refused: the attach: the pointer was refused: the projection does not continue the journal: the projection is behind the published baseline&&the projection lost (Foreign): owed Refuse(\"replay does not reinstall over a record the journal lacks\"), served"
 )
 
 wanted=("$@")
@@ -113,15 +114,34 @@ for case in "${CASES[@]}"; do
       echo "ERROR   $control: $package/$target::$test is not a test"
     fi
     missed=$((missed + 1))
-  elif grep -qxF -- "    $test" "$log" && grep -qF -- "$diagnostic" "$log"; then
-    echo "caught  $control: $package/$target::$test"
-    caught=$((caught + 1))
   else
-    # It failed, but not as that test with that diagnostic: a build
-    # error, a missing test or a fixture's failure is not a catch.
-    echo "ERROR   $control: $package/$target::$test did not fail with: $diagnostic"
-    tail -n 40 "$log"
-    missed=$((missed + 1))
+    diagnostics=()
+    rest=$diagnostic
+    while [[ $rest == *"&&"* ]]; do
+      diagnostics+=("${rest%%&&*}")
+      rest=${rest#*&&}
+    done
+    diagnostics+=("$rest")
+    absent=()
+    if grep -qxF -- "    $test" "$log"; then
+      for d in "${diagnostics[@]}"; do
+        grep -qF -- "$d" "$log" || absent+=("$d")
+      done
+    else
+      absent=("${diagnostics[@]}")
+    fi
+    if [ ${#absent[@]} -eq 0 ]; then
+      echo "caught  $control: $package/$target::$test"
+      caught=$((caught + 1))
+    else
+      # It failed, but not as that test with each diagnostic: a build
+      # error, a missing test or a fixture's failure is not a catch.
+      for d in "${absent[@]}"; do
+        echo "ERROR   $control: $package/$target::$test did not fail with: $d"
+      done
+      tail -n 40 "$log"
+      missed=$((missed + 1))
+    fi
   fi
   rm -f "$log"
 done

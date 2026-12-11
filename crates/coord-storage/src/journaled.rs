@@ -1780,9 +1780,11 @@ impl<J: JournalEngine, E: LocalEngine> JournaledStore<J, E> {
             if image.stamp.last_batch_digest() != domain.head_digest
                 && !cfg!(feature = "negative-control-skip-replay-validation")
             {
-                return Err(JournaledError::ProjectionInvalid(
-                    "the projection's applied stamp is not the local image's",
-                ));
+                // The image is the journal's history through `C`, so a
+                // stamp at `C` that is not the image's names a record the
+                // journal does not hold, as `validate_projection` says
+                // (#376 review: one classification on both paths).
+                return Err(JournaledError::ProjectionInvalid(NOT_THE_JOURNALS_RECORD));
             }
             return Ok(());
         }
@@ -1840,13 +1842,12 @@ impl<J: JournalEngine, E: LocalEngine> JournaledStore<J, E> {
             domain.gate.publish_index(delta, StoreSeq::from_journal(at));
         }
         // The records from the image lead to the projection's stamp, or
-        // the two are not one history.
+        // the two are not one history: the stamp names a record the
+        // journal does not hold, the reason `validate_projection` gives
+        // (#376 review: one classification on both paths).
         if last != domain.head_digest && !cfg!(feature = "negative-control-skip-replay-validation")
         {
-            return Err(JournaledError::ProjectionInvalid(
-                "the projection's applied stamp is not the record the local image's suffix \
-                 reaches",
-            ));
+            return Err(JournaledError::ProjectionInvalid(NOT_THE_JOURNALS_RECORD));
         }
         Ok(())
     }
