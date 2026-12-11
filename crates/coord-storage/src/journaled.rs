@@ -380,9 +380,15 @@ pub enum JournaledError {
     /// The projection found at attach does not continue the journal: it
     /// is behind the published baseline, or its applied stamp is not the
     /// record the journal holds at that sequence. Nothing was attached.
-    /// Under the replay-backed profile the caller discards it and
-    /// installs the baseline's image instead (task-j06, Section 17.16.4);
-    /// the journal itself is not in question.
+    ///
+    /// What a caller under the replay-backed profile does with it depends
+    /// on which (task-j06, Section 17.16.4, task-j05 step 3): one behind
+    /// the baseline (and an empty or unreadable one) it discards and
+    /// installs the baseline's image over; one for which
+    /// [`JournaledError::names_a_record_the_journal_lacks`] holds it
+    /// refuses and keeps, since no crash leaves one and a reinstall would
+    /// overwrite the evidence of a journal that lost synced records or of
+    /// a file from elsewhere. `coordd` does both.
     ProjectionInvalid(&'static str),
     /// The engine has no working-state capability
     /// ([`LocalEngine::WORKING_STATE`]), so the replay-backed profile
@@ -2409,8 +2415,13 @@ impl<J: JournalEngine, E: LocalEngine> JournaledStore<J, E> {
     /// after it names the stamp's digest as its predecessor, or, where the
     /// projection is at the journal's head, the record at the stamp has
     /// that digest. Otherwise it is
-    /// [`JournaledError::ProjectionInvalid`], and under the replay-backed
-    /// profile the caller discards it and installs the baseline's image.
+    /// [`JournaledError::ProjectionInvalid`]. Under the replay-backed
+    /// profile the caller discards one behind the baseline and installs
+    /// the baseline's image, but refuses one for which
+    /// [`JournaledError::names_a_record_the_journal_lacks`] holds, and
+    /// keeps it: reinstalling would overwrite the evidence (task-j05
+    /// step 3; `coordd`'s `reinstall_if_invalid`). A stamp exactly at the
+    /// baseline is compared, not read as behind.
     /// [`JournaledStore::attach_with_image`] refuses the same
     /// projection; this is for a caller that still holds what it would
     /// reinstall into. A stream this boot has no mapping for is not

@@ -30,22 +30,27 @@
 //!   not a replay of the crashed journal: the purge retires the prefix
 //!   such a replay would need.
 //!
-//! **With the live projection lost** (task-j05 step 3's open case, the
-//! gate task-j06 sets for `replay` as a default). At every crash point,
-//! under each tail, the next boot also runs with the projection replaced
-//! by an empty one, a stale one of the same history (durable at step 1,
-//! behind every baseline: [`stale_fixture`]), and bytes redb cannot open,
-//! each over its own copy of the crashed journal and images. The boot
-//! checks the projection as `coordd`'s does, and must do exactly what its
-//! profile owes given the baseline the crash's own boot selected
-//! ([`owed`]): under `replay`, reinstall a selected baseline, or with
-//! none replay an empty or stale projection forward and refuse an
-//! unreadable one; under `strict`, refuse a projection that does not
-//! continue the journal or cannot be opened, and replay forward one that
-//! does. Whatever it serves passes the same checks as the crash image's
-//! boot. A projection whose stamp names a record the
-//! journal does not hold is not among these: the owner's call on it is
-//! open (step 3).
+//! **With the live projection lost** (task-j05 step 3's case, the gate
+//! task-j06 sets for `replay` as a default). At every crash point, under
+//! each tail, the next boot also runs with the projection replaced in
+//! each of the ways [`Loss`] names, each over its own copy of the crashed
+//! journal and images: an empty one; a stale one of the same history
+//! (durable at step 1, behind every baseline); bytes redb cannot open;
+//! and another history's of the same shape, durable at step 1 and, a
+//! second one, at the first publication's sequence (the fixtures are
+//! [`fixture`]'s). The boot checks the projection as `coordd`'s does, and
+//! must do exactly what its profile owes given the sequence of the
+//! baseline the crash's own boot selected ([`owed`]): under `replay`,
+//! reinstall a selected baseline, or with none replay an empty or stale
+//! projection forward and refuse an unreadable one; under `strict`,
+//! refuse a projection that does not continue the journal or cannot be
+//! opened, and replay forward one that does. Another history's stamp is
+//! refused by both profiles wherever it is compared, at or above the
+//! selected baseline or with none (the owner's call, step 3), and is
+//! behind a baseline past it, which `replay` reinstalls and `strict`
+//! refuses. The one at the publication's sequence must meet all three
+//! in each profile. Whatever a boot serves passes the same checks as the
+//! crash image's boot.
 //!
 //! **The negative controls:** a checkpoint device that lies about one
 //! sync -- a chunk's, the manifest's, the pending directory's or the
