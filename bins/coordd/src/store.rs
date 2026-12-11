@@ -261,50 +261,45 @@ fn show(path: &Path) -> String {
 /// 5's sync failpoint, armed only by a test (`journal_file_system`).
 pub type Journal = RaftEngineJournal<coord_journal_raft_engine::FailpointFs>;
 
-/// The environment variable that arms the journal's sync failpoint: every
-/// sync of the journal after that many fails, and the process stops on it
-/// (task-j05 step 5). A test's knob, as `COORDD_TEST_CONNECTION_AGE_MS`,
-/// and compiled out of a release build the same way: there the failpoint
-/// is never armed.
+/// The environment variable that arms the journal's sync failpoint: once
+/// the journal has written these bytes, every sync of it fails, and the
+/// process stops on it (task-j05 step 5). A test puts them in one
+/// request's key, so the sync that fails is that request's. A test's
+/// knob, as `COORDD_TEST_CONNECTION_AGE_MS`, and compiled out of a release
+/// build the same way: there the failpoint is never armed.
 #[cfg_attr(not(debug_assertions), allow(dead_code))]
-pub const FAIL_JOURNAL_SYNC_AFTER: &str = "COORDD_TEST_FAIL_JOURNAL_SYNC_AFTER";
+pub const FAIL_JOURNAL_SYNC_AFTER_WRITE_OF: &str = "COORDD_TEST_FAIL_JOURNAL_SYNC_AFTER_WRITE_OF";
 
 /// The journal's file system for this process, made once: every journal
-/// this process opens shares one failpoint, so a count of syncs is the
-/// process's and not one open's.
+/// this process opens shares one failpoint.
 fn journal_file_system() -> std::sync::Arc<coord_journal_raft_engine::FailpointFs> {
     static FS: std::sync::OnceLock<std::sync::Arc<coord_journal_raft_engine::FailpointFs>> =
         std::sync::OnceLock::new();
     std::sync::Arc::clone(FS.get_or_init(|| {
         std::sync::Arc::new(coord_journal_raft_engine::FailpointFs::new(
-            fail_journal_sync_after(),
+            journal_sync_failure_marker(),
         ))
     }))
 }
 
-/// How many journal syncs succeed before the rest fail, if a test armed
-/// the failpoint.
+/// The marker whose write fails the journal's syncs, if a test armed it.
 #[cfg(debug_assertions)]
-fn fail_journal_sync_after() -> Option<u64> {
-    let value = std::env::var(FAIL_JOURNAL_SYNC_AFTER).ok()?;
-    match value.parse::<u64>() {
-        Ok(n) => {
-            eprintln!("the journal's syncs fail after {n} ({FAIL_JOURNAL_SYNC_AFTER})");
-            Some(n)
-        }
-        Err(_) => {
-            eprintln!(
-                "{FAIL_JOURNAL_SYNC_AFTER}={value:?} is not a count; the journal's syncs \
-                 do not fail"
-            );
-            None
-        }
+fn journal_sync_failure_marker() -> Option<Vec<u8>> {
+    let value = std::env::var(FAIL_JOURNAL_SYNC_AFTER_WRITE_OF).ok()?;
+    if value.is_empty() {
+        eprintln!("{FAIL_JOURNAL_SYNC_AFTER_WRITE_OF} is empty; the journal's syncs do not fail");
+        return None;
     }
+    eprintln!(
+        "the journal's syncs fail once it has written {value:?} \
+         ({FAIL_JOURNAL_SYNC_AFTER_WRITE_OF})"
+    );
+    Some(value.into_bytes())
 }
 
 /// A release build never arms the failpoint.
 #[cfg(not(debug_assertions))]
-fn fail_journal_sync_after() -> Option<u64> {
+fn journal_sync_failure_marker() -> Option<Vec<u8>> {
     None
 }
 

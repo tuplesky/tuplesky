@@ -4194,63 +4194,86 @@ fn response_of_frame(frame: &coord_types::wire_v1::Frame) -> coord_types::wire_v
     }
 }
 
-/// task-j05 step 5: a journal sync that fails stops the service. With the
-/// journal's sync failpoint armed, the voter serves until a sync fails;
-/// then the process ends with the reason and serves nothing more. At the
+/// task-j05 step 5: a journal sync that fails stops the service.
+///
+/// The journal's failpoint is armed with a marker that only one put's key
+/// carries, so the sync that fails is the one that put's journal group
+/// waited on. The puts before it are answered; the marked one never is,
+/// and the process ends with the reason and serves nothing more. At the
 /// pinned engine it ends by aborting, in the appender thread, on a second
-/// panic during the first's unwind. A
-/// restart without the failpoint reopens the journal, and every put that
-/// was answered is there; the one in flight at the failure is either
-/// there, replayed, or absent, and was never answered. A process's death
+/// panic during the first's unwind. A restart without the failpoint
+/// reopens the journal, and every put that was answered is there; the
+/// marked one is either there, replayed, or absent. A process's death
 /// keeps the bytes the failed sync did not persist (the kernel holds
 /// them), so here it is always there; the absent case is step 6's, on a
 /// file system that drops what was not synced.
-#[cfg(debug_assertions)] // The failpoint is compiled out of a release build.
-#[tokio::test(flavor = "multi_thread")]
-async fn a_journal_sync_that_fails_stops_the_service_and_loses_no_answer() {
-    let dir = workspace("syncfail");
+#[cfg(debug_assertions)]
+async fn a_journal_sync_that_fails_stops_the_service(name: &str, replay: bool) {
+    let dir = workspace(name);
     let ca = credentials(&dir, 1, coord_types::wire_v1::PeerRole::Voter);
     genesis_of(&dir, 1, Some(&ca.node_spki));
     let ring = sts_keys(&dir);
     let path = config_only(&dir);
+    if replay {
+        let text = std::fs::read_to_string(&path).expect("read");
+        let text = text.replace(
+            "[journal]\nroot",
+            "[journal]\nprofile = \"journaled-replay-v1\"\nroot",
+        );
+        assert!(text.contains("journaled-replay-v1"), "{text}");
+        std::fs::write(&path, text).expect("write");
+    }
     assert_eq!(run(&path, &["init"]).code, Some(0));
 
-    let after = std::env::var("SYNCFAIL_AFTER").unwrap_or_else(|_| "60".to_owned());
+    let before: u64 = std::env::var("SYNCFAIL_BEFORE")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(40);
+    let marker = "syncfail-marker-6a05";
     let mut daemon = start_with(
         &path,
-        &[("COORDD_TEST_FAIL_JOURNAL_SYNC_AFTER", after.as_str())],
+        &[("COORDD_TEST_FAIL_JOURNAL_SYNC_AFTER_WRITE_OF", marker)],
     );
     let caller = Caller::bind(&daemon, &ca, &ring, [0x44; 16]).await;
-    let mut answered = 0u64;
-    let mut asked = 0u64;
-    for i in 1..=500u64 {
-        asked = i;
+    for i in 1..=before {
         let key = format!("k{i}");
-        match try_ask(&caller.connection, &caller.put(i, key.as_bytes(), b"v")).await {
-            Ok(Some(answer)) => {
-                assert!(
-                    matches!(
-                        response_of(&answer).outcome,
-                        coord_types::wire_v1::OutcomeV1::Ok { .. }
-                    ),
-                    "put {i} was refused\n{}",
+        let answer = try_ask(&caller.connection, &caller.put(i, key.as_bytes(), b"v"))
+            .await
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| {
+                panic!(
+                    "put {i}, before the marked one, was not answered\n{}",
                     daemon.said()
-                );
-                answered = i;
-            }
-            Ok(None) | Err(_) => break,
-        }
+                )
+            });
+        assert!(
+            matches!(
+                response_of(&answer).outcome,
+                coord_types::wire_v1::OutcomeV1::Ok { .. }
+            ),
+            "put {i} was refused\n{}",
+            daemon.said()
+        );
     }
-    assert!(
-        answered > 0,
-        "no put was answered before the failure\n{}",
-        daemon.said()
-    );
-    assert!(
-        answered < 500,
-        "the failpoint never fired\n{}",
-        daemon.said()
-    );
+    // The marked put: its journal group's sync is the one that fails, so
+    // it must never be answered as done.
+    let marked = before + 1;
+    let answer = try_ask(
+        &caller.connection,
+        &caller.put(marked, marker.as_bytes(), b"v"),
+    )
+    .await;
+    if let Ok(Some(answer)) = &answer {
+        assert!(
+            !matches!(
+                response_of(answer).outcome,
+                coord_types::wire_v1::OutcomeV1::Ok { .. }
+            ),
+            "the put whose sync failed was answered as done\n{}",
+            daemon.said()
+        );
+    }
 
     // The process ends, with the reason.
     let deadline = std::time::Instant::now() + Duration::from_secs(30);
@@ -4269,11 +4292,15 @@ async fn a_journal_sync_that_fails_stops_the_service_and_loses_no_answer() {
         !status.success(),
         "it ended as if nothing failed: {status:?}"
     );
-    let said = daemon.said();
+    // Its stderr is read on another thread: wait for the reason to have
+    // arrived rather than read it the moment the process is gone.
     assert!(
-        said.contains(coord_journal_raft_engine::INJECTED_SYNC_FAILURE),
-        "the reason is not in what it said\n{said}"
+        daemon.waits_until(10, |said| said
+            .contains(coord_journal_raft_engine::INJECTED_SYNC_FAILURE)),
+        "the reason is not in what it said\n{}",
+        daemon.said()
     );
+    let said = daemon.said();
     // At the pinned engine the appender thread's panic is not unwound to
     // the domain thread: a destructor syncs again during the unwind and
     // panics, and the process aborts there. So the process ends at the
@@ -4287,11 +4314,12 @@ async fn a_journal_sync_that_fails_stops_the_service_and_loses_no_answer() {
     drop(caller);
     drop(daemon);
 
-    // A restart reopens the journal, and every answered put is there.
+    // A restart reopens the journal, under the same profile, and every
+    // answered put is there.
     let daemon = start(&path);
     leads_again(&daemon);
     let caller = Caller::bind(&daemon, &ca, &ring, [0x45; 16]).await;
-    for i in 1..=answered {
+    for i in 1..=before {
         let key = format!("k{i}");
         let answer = ask(&caller.connection, &caller.range(i, key.as_bytes()))
             .await
@@ -4303,27 +4331,35 @@ async fn a_journal_sync_that_fails_stops_the_service_and_loses_no_answer() {
             daemon.said()
         );
     }
-    // The put in flight at the failure: there or not, never half.
-    let key = format!("k{asked}");
-    let answer = ask(
-        &caller.connection,
-        &caller.range(answered + 1, key.as_bytes()),
-    )
-    .await
-    .unwrap_or_else(|| panic!("the restarted daemon answered\n{}", daemon.said()));
+    // The marked put: there or not, never half.
+    let answer = ask(&caller.connection, &caller.range(marked, marker.as_bytes()))
+        .await
+        .unwrap_or_else(|| panic!("the restarted daemon answered\n{}", daemon.said()));
     let in_flight = read_value(&answer);
     assert!(
         in_flight.is_none() || in_flight.as_deref() == Some(&b"v"[..]),
         "{in_flight:?}"
     );
     eprintln!(
-        "sync failpoint after {after}: {answered} answered, put {asked} in flight was {}",
+        "{name}: {before} answered, the marked put was {}",
         if in_flight.is_some() {
             "replayed"
         } else {
             "absent"
         }
     );
+}
+
+#[cfg(debug_assertions)] // The failpoint is compiled out of a release build.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_journal_sync_that_fails_stops_the_service_and_loses_no_answer_under_strict() {
+    a_journal_sync_that_fails_stops_the_service("syncfail-strict", false).await;
+}
+
+#[cfg(debug_assertions)] // The failpoint is compiled out of a release build.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_journal_sync_that_fails_stops_the_service_and_loses_no_answer_under_replay() {
+    a_journal_sync_that_fails_stops_the_service("syncfail-replay", true).await;
 }
 
 /// A running node publishes its own recovery baseline, reclaims the

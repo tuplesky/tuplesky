@@ -2,22 +2,26 @@
 //! step 5).
 //!
 //! [`FailpointFs`] is the real file system, `DefaultFileSystem`, with one
-//! failpoint: once armed with a count, every sync of a log file after that
-//! many fails with an I/O error and persists nothing. The pinned engine
-//! panics on a failed sync inside a write, which is the fail-stop step 5
-//! qualifies: the appender's panic ends the domain thread and the process
-//! with the reason, a restart reopens the journal rather than reuse the
-//! handle, and the uncertain record is either in the reopened journal and
-//! replayed, or absent and never acknowledged.
+//! failpoint: armed with a marker, it watches the bytes written to the
+//! journal's log files, and once a write has carried the marker, every
+//! sync after it fails with an I/O error and persists nothing. A test puts
+//! the marker in one request, so the sync that fails is the one that
+//! request's journal group waited on, whatever else the journal wrote.
+//! The pinned engine panics on a failed sync inside a write, which is the
+//! fail-stop step 5 qualifies: the appender's panic ends the domain thread
+//! and the process with the reason, a restart reopens the journal rather
+//! than reuse the handle, and the marked request is either in the
+//! reopened journal and replayed, or absent, and was never acknowledged.
 //!
 //! Unarmed it is the real file system and nothing else: each call goes
-//! straight to `DefaultFileSystem`, with one relaxed load before a sync.
-//! A node arms it only from a test's environment (`coordd` reads
-//! `COORDD_TEST_FAIL_JOURNAL_SYNC_AFTER`), as `coordd`'s other test knobs.
+//! straight to `DefaultFileSystem`, after one branch on whether a marker
+//! was set. A node arms it only from a test's environment (`coordd` reads
+//! `COORDD_TEST_FAIL_JOURNAL_SYNC_AFTER_WRITE_OF`), as `coordd`'s other
+//! test knobs.
 
 use std::path::Path;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use raft_engine::env::{DefaultFileSystem, FileSystem, Handle, Permission};
 
@@ -27,11 +31,14 @@ use crate::journal::DirSync;
 /// names the failpoint.
 pub const INJECTED_SYNC_FAILURE: &str = "injected journal sync failure (task-j05 step 5)";
 
-/// What every handle of one [`FailpointFs`] shares.
+/// What every handle and writer of one [`FailpointFs`] shares.
 #[derive(Debug, Default)]
 struct Armed {
-    /// Syncs still allowed before they fail; `u64::MAX` when unarmed.
-    left: AtomicU64,
+    /// The bytes whose write arms the failure; none when unarmed.
+    marker: Option<Vec<u8>>,
+    /// Whether a write has carried the marker: every sync from then on
+    /// fails.
+    tripped: AtomicBool,
 }
 
 /// The real file system, with a failpoint on syncs (module docs).
@@ -55,13 +62,14 @@ impl Default for FailpointFs {
 }
 
 impl FailpointFs {
-    /// The real file system; with `fail_after`, every sync after that
-    /// many fails.
-    pub fn new(fail_after: Option<u64>) -> Self {
+    /// The real file system; with `marker`, every sync after a write that
+    /// carried those bytes fails. An empty marker arms nothing.
+    pub fn new(marker: Option<Vec<u8>>) -> Self {
         FailpointFs {
             inner: DefaultFileSystem,
             armed: Arc::new(Armed {
-                left: AtomicU64::new(fail_after.unwrap_or(u64::MAX)),
+                marker: marker.filter(|m| !m.is_empty()),
+                tripped: AtomicBool::new(false),
             }),
         }
     }
@@ -83,19 +91,51 @@ impl Handle for FailpointHandle {
     }
 
     fn sync(&self) -> std::io::Result<()> {
-        let left = self.armed.left.load(Ordering::Relaxed);
-        if left != u64::MAX {
-            // Armed: take one, or fail once none are left. A failed sync
-            // persists nothing past what earlier syncs did.
-            let taken = self
-                .armed
-                .left
-                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1));
-            if taken.is_err() {
-                return Err(std::io::Error::other(INJECTED_SYNC_FAILURE));
-            }
+        // A failed sync persists nothing past what earlier syncs did.
+        if self.armed.marker.is_some() && self.armed.tripped.load(Ordering::SeqCst) {
+            return Err(std::io::Error::other(INJECTED_SYNC_FAILURE));
         }
         self.inner.sync()
+    }
+}
+
+/// A writer of a [`FailpointFs`]: the real one, watching for the marker.
+pub struct FailpointWriter {
+    inner: <DefaultFileSystem as FileSystem>::Writer,
+    armed: Arc<Armed>,
+}
+
+impl std::io::Write for FailpointWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let written = self.inner.write(buf)?;
+        if let Some(marker) = &self.armed.marker
+            && buf[..written]
+                .windows(marker.len())
+                .any(|w| w == marker.as_slice())
+        {
+            self.armed.tripped.store(true, Ordering::SeqCst);
+        }
+        Ok(written)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+impl std::io::Seek for FailpointWriter {
+    fn seek(&mut self, pos: std::io::SeekFrom) -> std::io::Result<u64> {
+        self.inner.seek(pos)
+    }
+}
+
+impl raft_engine::env::WriteExt for FailpointWriter {
+    fn truncate(&mut self, offset: usize) -> std::io::Result<()> {
+        self.inner.truncate(offset)
+    }
+
+    fn allocate(&mut self, offset: usize, size: usize) -> std::io::Result<()> {
+        self.inner.allocate(offset, size)
     }
 }
 
@@ -104,7 +144,7 @@ impl DirSync for FailpointFs {}
 impl FileSystem for FailpointFs {
     type Handle = FailpointHandle;
     type Reader = <DefaultFileSystem as FileSystem>::Reader;
-    type Writer = <DefaultFileSystem as FileSystem>::Writer;
+    type Writer = FailpointWriter;
 
     fn create<P: AsRef<Path>>(&self, path: P) -> std::io::Result<Self::Handle> {
         Ok(FailpointHandle {
@@ -133,6 +173,9 @@ impl FileSystem for FailpointFs {
     }
 
     fn new_writer(&self, handle: Arc<Self::Handle>) -> std::io::Result<Self::Writer> {
-        self.inner.new_writer(handle.inner.clone())
+        Ok(FailpointWriter {
+            inner: self.inner.new_writer(handle.inner.clone())?,
+            armed: self.armed.clone(),
+        })
     }
 }
