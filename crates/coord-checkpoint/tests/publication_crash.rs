@@ -106,6 +106,9 @@ const REPLICA: ReplicaId = ReplicaId([0x42; 16]);
 const A: DomainId = DomainId([0xa1; 16]);
 const FIRST_BOOT: BootId = BootId([0x01; 16]);
 const NEXT_BOOT: BootId = BootId([0x02; 16]);
+/// The first boot of another history, for a projection that is not this
+/// journal's.
+const OTHER_HISTORY: BootId = BootId([0x03; 16]);
 const CACHE: usize = 4 << 20;
 /// Steps the workload journals and materializes, one flush each.
 const STEPS: u64 = 5;
@@ -512,7 +515,7 @@ fn workload(
 /// under `replay` the durable image after step 1's flush did not hold it
 /// yet). Checked before it is used: it reopens, holds step 1's row, and
 /// none of step 2's.
-fn stale_fixture(replay: Option<DurableCadence>) -> Vec<u8> {
+fn stale_fixture(replay: Option<DurableCadence>, first_boot: BootId) -> Vec<u8> {
     let dir = tempfile::tempdir().unwrap();
     let (fs, _) = jkit::FaultFs::new(jkit::FaultPlan::default());
     let (backend, projection) = rkit::FaultBackend::new(Vec::new(), rkit::FaultPlan::default());
@@ -530,7 +533,7 @@ fn stale_fixture(replay: Option<DurableCadence>) -> Vec<u8> {
         CLUSTER,
         REPLICA,
         inc(),
-        FIRST_BOOT,
+        first_boot,
         JournalLimits::default(),
     )
     .unwrap();
@@ -540,7 +543,7 @@ fn stale_fixture(replay: Option<DurableCadence>) -> Vec<u8> {
     store.attach(A, shard(), engine).unwrap();
     let _checkpoints = LocalCheckpointStore::open_on(&images_root(), image_fs).unwrap();
     let mut domain = JournaledDomain::new(store, A, ballot()).unwrap();
-    let mut barriers = BarrierAllocator::new(inc(), FIRST_BOOT);
+    let mut barriers = BarrierAllocator::new(inc(), first_boot);
     assert!(submit_step(domain.store_mut(), &mut barriers, 1));
     domain.store_mut().flush().unwrap();
     domain.store_mut().sync_projections().unwrap();
@@ -622,6 +625,11 @@ fn recover(
     let invalid = match opened {
         Ok(engine) => match store.validate_projection(A, &engine, represented) {
             Ok(()) => Ok(engine),
+            // No profile reinstalls over a stamp naming a record the
+            // journal does not hold (task-j05 step 3, the owner's call).
+            Err(e) if replay.is_some() && e.names_a_record_the_journal_lacks() => {
+                return Err(format!("{REFUSED_FOREIGN} ({e})"));
+            }
             Err(JournaledError::ProjectionInvalid(why)) => Err(why.to_owned()),
             Err(e) => return Err(format!("the validation: {e:?}")),
         },
@@ -671,6 +679,9 @@ fn recover(
 /// The refusal of a projection that does not continue the journal, under
 /// `strict`.
 const REFUSED_STRICT: &str = "strict does not reinstall the projection";
+/// The refusal of a stamp naming a record the journal does not hold,
+/// under `replay`.
+const REFUSED_FOREIGN: &str = "replay does not reinstall over a record the journal lacks";
 /// The refusal of one under `replay` with no baseline to install.
 const REFUSED_NO_BASELINE: &str = "no baseline to reinstall the projection from";
 
@@ -686,15 +697,26 @@ enum Loss {
     Stale,
     /// Bytes redb cannot open, the crash image's length.
     Unreadable,
+    /// Another history's projection of the same shape, durable at step 1
+    /// (its first boot had another id, so every record's digest differs):
+    /// its stamp names a record the journal does not hold.
+    Foreign,
 }
 
-const LOSSES: [Loss; 3] = [Loss::Empty, Loss::Stale, Loss::Unreadable];
+const LOSSES: [Loss; 4] = [Loss::Empty, Loss::Stale, Loss::Unreadable, Loss::Foreign];
+
+/// The projections the losses put in place of the crash image.
+struct Fixtures {
+    stale: Vec<u8>,
+    foreign: Vec<u8>,
+}
 
 impl Loss {
-    fn image(self, crashed: &[u8], stale: &[u8]) -> Vec<u8> {
+    fn image(self, crashed: &[u8], fixtures: &Fixtures) -> Vec<u8> {
         match self {
             Loss::Empty => Vec::new(),
-            Loss::Stale => stale.to_vec(),
+            Loss::Stale => fixtures.stale.clone(),
+            Loss::Foreign => fixtures.foreign.clone(),
             Loss::Unreadable => vec![0x5a; crashed.len().max(64 << 10)],
         }
     }
@@ -715,9 +737,16 @@ enum Owed {
     Refuse(&'static str),
 }
 
+///
+/// A foreign stamp at or below a selected baseline names a retired record,
+/// which nothing can compare, so it reads as behind the baseline and is
+/// reinstalled under `replay`; with no baseline its record is there to
+/// compare, and both profiles refuse it.
 fn owed(loss: Loss, replay: bool, selected: bool) -> Owed {
     match (replay, selected, loss) {
         (true, true, _) => Owed::Reinstall,
+        (true, false, Loss::Foreign) => Owed::Refuse(REFUSED_FOREIGN),
+        (false, false, Loss::Foreign) => Owed::Refuse(REFUSED_STRICT),
         (true, false, Loss::Unreadable) => Owed::Refuse(REFUSED_NO_BASELINE),
         (true, false, _) => Owed::Replay,
         (false, _, Loss::Unreadable) => Owed::Refuse("the projection:"),
@@ -818,7 +847,10 @@ fn probe(replay: Option<DurableCadence>) -> Boot {
 
 fn publication_matrix(replay: Option<DurableCadence>) {
     let reference = probe(replay);
-    let stale = stale_fixture(replay);
+    let fixtures = Fixtures {
+        stale: stale_fixture(replay, FIRST_BOOT),
+        foreign: stale_fixture(replay, OTHER_HISTORY),
+    };
     let mut points: Vec<(Device, u64)> = Vec::new();
     for window in &reference.windows {
         for (d, device) in DEVICES.iter().enumerate() {
@@ -886,7 +918,7 @@ fn publication_matrix(replay: Option<DurableCadence>) {
                 let journal = dir.path().join(format!("{loss:?}"));
                 copy_tree(&journal_dir, &journal);
                 let (images, _) = kits.images.crash_image(ct);
-                let lost = recover(&journal, loss.image(&projection, &stale), images, replay);
+                let lost = recover(&journal, loss.image(&projection, &fixtures), images, replay);
                 let owed = owed(loss, replay.is_some(), selected);
                 if let Err(why) = check_loss(&reference, &boot, &owed, &lost) {
                     panic!("{case}, the projection lost ({loss:?}): {why} ({boot:?})");

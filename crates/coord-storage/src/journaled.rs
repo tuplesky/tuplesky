@@ -396,6 +396,25 @@ pub enum JournaledError {
     HoldUnderStrict,
 }
 
+/// Why a projection whose applied stamp names a record the journal does
+/// not hold at that sequence is [`JournaledError::ProjectionInvalid`].
+/// No declared crash leaves one: the projection applies only records whose
+/// journal sync completed, and recovery keeps every synced record. So it
+/// is the mark of a journal that lost synced records and grew again, or of
+/// a file from elsewhere, and both profiles refuse it rather than
+/// reinstall over it (task-j05 step 3, the owner's call).
+pub const NOT_THE_JOURNALS_RECORD: &str =
+    "the projection's applied stamp is not the journal's record";
+
+impl JournaledError {
+    /// Whether this is a projection whose stamp names a record the journal
+    /// does not hold ([`NOT_THE_JOURNALS_RECORD`]), which no profile
+    /// reinstalls.
+    pub fn names_a_record_the_journal_lacks(&self) -> bool {
+        matches!(self, JournaledError::ProjectionInvalid(why) if *why == NOT_THE_JOURNALS_RECORD)
+    }
+}
+
 impl fmt::Display for JournaledError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -1897,9 +1916,7 @@ impl<J: JournalEngine, E: LocalEngine> JournaledStore<J, E> {
                     // projection that does not continue the journal, not
                     // a journal that is broken (task-j06).
                     if first && record.predecessor() != domain.head_digest {
-                        return Err(JournaledError::ProjectionInvalid(
-                            "the projection's applied stamp is not the journal's record",
-                        ));
+                        return Err(JournaledError::ProjectionInvalid(NOT_THE_JOURNALS_RECORD));
                     }
                     return Err(e.into());
                 }
@@ -2430,9 +2447,7 @@ impl<J: JournalEngine, E: LocalEngine> JournaledStore<J, E> {
             // projection, which attach refuses as the journal's fault.
             return Ok(());
         }
-        let mismatch = Err(JournaledError::ProjectionInvalid(
-            "the projection's applied stamp is not the journal's record",
-        ));
+        let mismatch = Err(JournaledError::ProjectionInvalid(NOT_THE_JOURNALS_RECORD));
         if materialized < durable {
             let page = journal.read_suffix(stream, materialized, self.limits.read)?;
             match page.records.first() {

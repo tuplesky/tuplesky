@@ -1127,11 +1127,14 @@ fn refuse_if_invalid(
 /// every forced durable commit -- before a checkpoint pointer retires a
 /// prefix -- is what keeps that commit at the baseline or past it, so the
 /// ordinary case is a projection behind the journal that the attach
-/// replays forward. One that is behind the baseline, or whose stamp is
-/// not the record the journal holds at it, cannot be: the image is this
-/// node's own state at the baseline, and the attach then replays
-/// `(C, J]` onto it. Without a baseline there is nothing to install, and
-/// the node refuses to serve rather than guess.
+/// replays forward. One that is behind the baseline, or empty, or that
+/// redb cannot read, cannot be: the image is this node's own state at the
+/// baseline, and the attach then replays `(C, J]` onto it. Without a
+/// baseline there is nothing to install, and the node refuses to serve
+/// rather than guess. One whose stamp names a record the journal does not
+/// hold is refused, as under the strict profile: no crash leaves it, so
+/// it is damage to the journal or a file from elsewhere, which a
+/// reinstall would hide (task-j05 step 3, the owner's call).
 #[expect(
     clippy::too_many_arguments,
     reason = "the store, the generation, the baseline and the checks the reinstall runs"
@@ -1156,6 +1159,18 @@ fn reinstall_if_invalid(
     };
     let why = match store.validate_projection(domain_id, generation.engine(), represented) {
         Ok(()) => return Ok(generation),
+        // A stamp naming a record the journal does not hold is no crash's
+        // doing: the journal lost synced records and grew again, or the
+        // file is from elsewhere. Reinstalling would hide that, so this
+        // profile refuses it as the strict one does (task-j05 step 3).
+        Err(e) if e.names_a_record_the_journal_lacks() => {
+            return Err(refused(format!(
+                "the projection does not continue the journal ({}); its stamp names a \
+                 record the journal does not hold, which no crash leaves, so it is not \
+                 reinstalled",
+                coord_storage::journaled::NOT_THE_JOURNALS_RECORD
+            )));
+        }
         Err(JournaledError::ProjectionInvalid(why)) => why,
         Err(e) => {
             return Err(refused(format!(
@@ -2565,8 +2580,10 @@ namespace = "5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e"
     /// task-j05 step 3: a projection lost in any of the ways `replay`'s
     /// case names -- empty, behind the baseline, stamped with a record the
     /// journal does not hold, or a file redb cannot open -- stops a strict
-    /// node, and a replay-backed node discards it, installs its baseline
-    /// and replays the journal onto it, serving at the journal's head.
+    /// node. A replay-backed node discards an empty, stale or unreadable
+    /// one, installs its baseline and replays the journal onto it, serving
+    /// at the journal's head; one stamped with a record the journal does
+    /// not hold it refuses, as strict does (the owner's call).
     #[test]
     fn a_lost_projection_is_reinstalled_under_replay_and_refused_under_strict() {
         for loss in [
@@ -2591,6 +2608,25 @@ namespace = "5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e"
             );
 
             config.journal.profile = coord_daemon::config::JOURNAL_REPLAY_PROFILE.to_owned();
+            if matches!(loss, Loss::Foreign) {
+                // No crash leaves a stamp naming a record the journal does
+                // not hold, so replay refuses it as strict does (task-j05
+                // step 3, the owner's call), on every start.
+                for start in 0..2 {
+                    match serve(&config, 1).and_then(Opened::attach) {
+                        Err(StoreError::Refused { reason, .. }) => assert!(
+                            reason.contains("names a record the journal does not hold")
+                                && reason.contains("not reinstalled"),
+                            "start {start}: replay refused a foreign stamp for another \
+                             reason: {reason}"
+                        ),
+                        Err(other) => panic!("start {start}: refused for another reason: {other}"),
+                        Ok(_) => panic!("start {start}: replay reinstalled over a foreign stamp"),
+                    }
+                }
+                let _ = std::fs::remove_dir_all(&dir);
+                continue;
+            }
             let storage = serve(&config, 1)
                 .and_then(Opened::attach)
                 .unwrap_or_else(|e| panic!("{loss:?}: not reinstalled: {e}"));
