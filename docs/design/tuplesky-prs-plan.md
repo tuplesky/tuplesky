@@ -1487,7 +1487,7 @@ The steps:
      - the pointer published before the projection's durable stamp;
      - the replay validation skipped.
 
-   **Built here.** Each guard's removal is a `coord-storage` feature, `negative-control-*` (the stream head's is `coord-journal-api`'s, which `coord-storage` forwards). Each crate refuses to compile one in a release build. `scripts/ci/negative_controls.sh` (CI job `negative controls`) builds each control and requires every test it names to fail with the diagnostic named beside it, so a test that fails in its fixture is an error and not a catch. It then checks that a release build of each control is refused. Each named test passes in the ordinary Test step.
+   **Built here.** Each guard's removal is a `coord-storage` feature, `negative-control-*` (the stream head's is `coord-journal-api`'s, which `coord-storage` forwards). Each crate refuses to compile one without debug assertions, which is every build of the checked-in release profile; a profile that turns debug assertions on is not covered. `scripts/ci/negative_controls.sh` (CI job `negative controls`) builds each control and requires every test it names to fail with the diagnostic named beside it, so a test that fails in its fixture is an error and not a catch. It then checks that a build of each control under the checked-in release profile is refused. Each named test passes in the ordinary Test step.
 
    | Control | What is removed | Caught by | Evidence |
    |---|---|---|---|

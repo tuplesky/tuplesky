@@ -98,7 +98,9 @@
 #![warn(missing_docs)]
 
 // task-j05 step 7's negative controls each remove a guard so the suite can
-// show it catches the removal; a release build refuses them.
+// show it catches the removal. A build without debug assertions refuses
+// them: every build of the workspace's release profile, though not a
+// profile that turns them on.
 #[cfg(all(
     not(debug_assertions),
     any(

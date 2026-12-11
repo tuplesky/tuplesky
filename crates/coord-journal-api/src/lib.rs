@@ -40,7 +40,9 @@
 #![warn(missing_docs)]
 
 // task-j05 step 7's negative control removes a guard so the suite can show
-// it catches the removal; a release build refuses it.
+// it catches the removal. A build without debug assertions refuses it:
+// every build of the workspace's release profile, though not a profile
+// that turns them on.
 #[cfg(all(
     not(debug_assertions),
     feature = "negative-control-late-completion-after-reconcile"

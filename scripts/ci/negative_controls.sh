@@ -49,6 +49,21 @@ CASES=(
 )
 
 wanted=("$@")
+# Every name asked for must be a control: a typo or a former name would
+# otherwise be skipped, and the run pass on the rest.
+known=" "
+for case in "${CASES[@]}"; do
+  [[ "$known" == *" ${case%%|*} "* ]] || known+="${case%%|*} "
+done
+unknown=0
+for name in "${wanted[@]}"; do
+  if [[ "$known" != *" $name "* ]]; then
+    echo "ERROR   $name is not a control; the controls are:$known"
+    unknown=$((unknown + 1))
+  fi
+done
+[ "$unknown" -eq 0 ] || exit 1
+
 selected() {
   [ ${#wanted[@]} -eq 0 ] && return 0
   local c
