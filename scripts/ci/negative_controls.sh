@@ -46,10 +46,13 @@ CASES=(
   "skip-replay-validation|coord-storage|journaled_real|a_projection_of_another_history_is_refused_at_attach_over_the_real_journal|attach replays nothing onto another history's projection"
   "skip-replay-validation|coord-storage|replay_profile|a_projection_whose_stamp_is_not_the_journals_record_is_refused_as_invalid|next.validate_projection(A, &engine, LocalJournalSeq::ZERO)"
   "skip-replay-validation|coord-storage|replay_profile|a_projection_behind_the_published_baseline_is_refused_as_invalid|next.validate_projection(A, &empty, pointer.represented)"
-  # Composed with the publication matrix (task-j05 step 3's open case): a
+  # Composed with the publication matrix (task-j05 step 3's open cases),
+  # which names the first mishandled crash of each kind of loss: a
   # projection lost at a crash is no longer reinstalled, and the attach
-  # refuses it behind the baseline where replay owes a reinstall.
+  # refuses it behind the baseline where replay owes a reinstall; and a
+  # projection of another history, which replay owes a refusal, is served.
   "skip-replay-validation|coord-checkpoint|publication_crash|a_crash_at_every_step_of_a_publication_under_replay_leaves_a_baseline_that_loads|the projection lost (Empty): owed Reinstall, refused: the attach: the pointer was refused: the projection does not continue the journal: the projection is behind the published baseline"
+  "skip-replay-validation|coord-checkpoint|publication_crash|a_crash_at_every_step_of_a_publication_under_replay_leaves_a_baseline_that_loads|the projection lost (Foreign): owed Refuse(\"replay does not reinstall over a record the journal lacks\"), served"
 )
 
 wanted=("$@")

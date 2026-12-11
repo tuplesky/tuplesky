@@ -688,7 +688,7 @@ const REFUSED_NO_BASELINE: &str = "no baseline to reinstall the projection from"
 /// The live projection, lost at the crash in one of the ways task-j05
 /// step 3's `replay` case names (the next boot sees it in place of the
 /// crash image).
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Loss {
     /// A fresh database: the projection holds nothing.
     Empty,
@@ -879,6 +879,10 @@ fn publication_matrix(replay: Option<DurableCadence>) {
     let (mut cases, mut newer_selected, mut reinstalled) = (0, 0, 0);
     let (mut lost_reinstalled, mut lost_served, mut lost_refused) = (0, 0, 0);
     let mut per_device = [0u64; 3];
+    // A lost projection that is not handled as owed is recorded, first
+    // per kind of loss, and the matrix goes on: so one run names every
+    // kind a broken guard mishandles, not only the first crash's.
+    let mut mishandled: Vec<(Loss, String)> = Vec::new();
     for &(device, k) in &points {
         for (jt, rt, ct) in [
             (jkit::Tail::None, rkit::Tail::None, ckit::Tail::None),
@@ -921,7 +925,13 @@ fn publication_matrix(replay: Option<DurableCadence>) {
                 let lost = recover(&journal, loss.image(&projection, &fixtures), images, replay);
                 let owed = owed(loss, replay.is_some(), selected);
                 if let Err(why) = check_loss(&reference, &boot, &owed, &lost) {
-                    panic!("{case}, the projection lost ({loss:?}): {why} ({boot:?})");
+                    if !mishandled.iter().any(|(l, _)| *l == loss) {
+                        mishandled.push((
+                            loss,
+                            format!("{case}, the projection lost ({loss:?}): {why} ({boot:?})"),
+                        ));
+                    }
+                    continue;
                 }
                 match owed {
                     Owed::Reinstall => lost_reinstalled += 1,
@@ -941,6 +951,15 @@ fn publication_matrix(replay: Option<DurableCadence>) {
             per_device[DEVICES.iter().position(|d| *d == device).unwrap()] += 1;
         }
     }
+    assert!(
+        mishandled.is_empty(),
+        "a lost projection was not handled as owed:\n{}",
+        mishandled
+            .iter()
+            .map(|(_, why)| why.as_str())
+            .collect::<Vec<_>>()
+            .join("\n")
+    );
     eprintln!(
         "publication matrix ({}): {cases} crashes, by device (journal, projection, images) \
          {per_device:?}; {newer_selected} selected a pointer whose publication never returned, \
