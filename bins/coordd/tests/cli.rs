@@ -8386,6 +8386,25 @@ async fn the_runtime_runs_the_configured_number_of_workers() {
 // Subprocess death under the oracles (task-j05 step 6).
 // ---------------------------------------------------------------------
 
+/// Whether `said` holds the line `coordd` prints as its kill point fires
+/// (`store.rs`, `reached`): a whole line, so the line announcing the
+/// armed point at startup, which contains the same words, is not taken
+/// for it.
+fn kill_fired(said: &str, site: &str, at: u64) -> bool {
+    let line = format!("killed before {site} {at} (COORDD_TEST_KILL_AT)");
+    said.lines().any(|l| l == line)
+}
+
+#[test]
+fn a_kill_counts_only_by_the_line_printed_as_it_fires() {
+    let announced = "this process is killed before journal-sync 1 (COORDD_TEST_KILL_AT)\n";
+    assert!(!kill_fired(announced, "journal-sync", 1));
+    let fired = format!("{announced}killed before journal-sync 1 (COORDD_TEST_KILL_AT)\n");
+    assert!(kill_fired(&fired, "journal-sync", 1));
+    assert!(!kill_fired(&fired, "journal-sync", 10));
+    assert!(!kill_fired(&fired, "journal-write", 1));
+}
+
 /// The kill points [`coordd`'s `COORDD_TEST_KILL_AT`] takes, each with the
 /// range a seeded kill picks its operation from: wide enough to land
 /// before, inside and after a publication at the test's cadence.
@@ -8709,10 +8728,10 @@ async fn voters_killed_mid_write_keep_every_answer(name: &str, profile: &str) {
                 "voter {} ended some other way: {status:?}\n{said}",
                 victim + 1
             );
-            // Its stderr is read on another thread: wait for the line.
-            let line = format!("killed before {site} {at} ");
+            // Its stderr is read on another thread: wait for the line
+            // the hook prints as it fires, not the one announcing it.
             assert!(
-                armed.waits_until(10, |said| said.contains(&line)),
+                armed.waits_until(10, |said| kill_fired(said, site, at)),
                 "{}",
                 armed.said()
             );
