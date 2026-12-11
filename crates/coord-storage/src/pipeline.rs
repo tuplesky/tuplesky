@@ -212,6 +212,13 @@ impl<E: LocalEngine> ThreadMaterializer<E> {
     pub fn waits(&self) -> Arc<Waits> {
         Arc::clone(&self.waits)
     }
+
+    /// The materializer thread ended with a commit out: panic with the
+    /// thread's own reason, as [`ThreadAppender`] does.
+    fn ended(&mut self) -> ! {
+        let reason = thread_ended(&mut self.thread);
+        panic!("the materializer thread ended with a commit out: {reason}")
+    }
 }
 
 impl<E: LocalEngine> Materializer<E> for ThreadMaterializer<E> {
@@ -234,9 +241,7 @@ impl<E: LocalEngine> Materializer<E> for ThreadMaterializer<E> {
                 Some(done)
             }
             Err(TryRecvError::Empty) => None,
-            Err(TryRecvError::Disconnected) => {
-                panic!("the materializer thread ended with a commit out")
-            }
+            Err(TryRecvError::Disconnected) => self.ended(),
         }
     }
 
@@ -244,8 +249,9 @@ impl<E: LocalEngine> Materializer<E> for ThreadMaterializer<E> {
         if self.out == 0 {
             return None;
         }
-        let done = take_counting(&self.done, &self.waits)
-            .expect("the materializer thread ended with a commit out");
+        let Ok(done) = take_counting(&self.done, &self.waits) else {
+            self.ended()
+        };
         self.out -= 1;
         Some(done)
     }
@@ -265,6 +271,20 @@ impl<E: LocalEngine> Drop for ThreadMaterializer<E> {
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
         }
+    }
+}
+
+/// Join a worker thread that ended while work was out and say why: its
+/// panic message, or that it ended without one (task-j05 step 5).
+fn thread_ended(thread: &mut Option<JoinHandle<()>>) -> String {
+    match thread.take().map(JoinHandle::join) {
+        Some(Err(payload)) => payload
+            .downcast_ref::<String>()
+            .cloned()
+            .or_else(|| payload.downcast_ref::<&str>().map(|s| (*s).to_owned()))
+            .unwrap_or_else(|| "a panic without a message".to_owned()),
+        Some(Ok(())) => "it returned without a panic".to_owned(),
+        None => "already joined; its reason was reported then".to_owned(),
     }
 }
 
@@ -420,6 +440,18 @@ impl<J: JournalEngine + Send + 'static> ThreadAppender<J> {
     }
 }
 
+impl<J: JournalEngine + Send + 'static> ThreadAppender<J> {
+    /// The appender thread ended with an append out: the journal is gone
+    /// with it, and so is anything this store could do. Panic with the
+    /// thread's own reason (task-j05 step 5): a sync the journal could not
+    /// make panics there, and the domain thread's panic, which ends the
+    /// process, says why.
+    fn ended(&mut self) -> ! {
+        let reason = thread_ended(&mut self.thread);
+        panic!("the appender thread ended with an append out: {reason}")
+    }
+}
+
 impl<J: JournalEngine + Send + 'static> Appender<J> for ThreadAppender<J> {
     fn submit(&mut self, job: AppendJob<J>) {
         let jobs = self.jobs.as_ref().expect("open until dropped");
@@ -440,9 +472,7 @@ impl<J: JournalEngine + Send + 'static> Appender<J> for ThreadAppender<J> {
                 Some(done)
             }
             Err(TryRecvError::Empty) => None,
-            Err(TryRecvError::Disconnected) => {
-                panic!("the appender thread ended with an append out")
-            }
+            Err(TryRecvError::Disconnected) => self.ended(),
         }
     }
 
@@ -450,8 +480,9 @@ impl<J: JournalEngine + Send + 'static> Appender<J> for ThreadAppender<J> {
         if self.out == 0 {
             return None;
         }
-        let done = take_counting(&self.done, &self.waits)
-            .expect("the appender thread ended with an append out");
+        let Ok(done) = take_counting(&self.done, &self.waits) else {
+            self.ended()
+        };
         self.out -= 1;
         Some(done)
     }
