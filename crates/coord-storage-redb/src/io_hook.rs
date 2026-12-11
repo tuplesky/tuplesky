@@ -49,13 +49,20 @@ pub(crate) fn open_file(
     path: &std::path::Path,
     create: bool,
 ) -> Result<redb::Database, redb::DatabaseError> {
-    let Some(hook) = HOOK.get() else {
-        return if create {
-            builder.create(path)
-        } else {
-            builder.open(path)
-        };
-    };
+    match HOOK.get() {
+        Some(hook) => open_hooked(builder, path, create, hook),
+        None if create => builder.create(path),
+        None => builder.open(path),
+    }
+}
+
+/// [`open_file`] under `hook`.
+fn open_hooked(
+    builder: &redb::Builder,
+    path: &std::path::Path,
+    create: bool,
+    hook: &ProjectionIoHook,
+) -> Result<redb::Database, redb::DatabaseError> {
     let file = File::options()
         .read(true)
         .write(true)
@@ -63,8 +70,16 @@ pub(crate) fn open_file(
         .truncate(false)
         .open(path)?;
     // `create_with_backend` opens a file that holds a database as it is,
-    // and initializes only an empty one: the opens here have checked that
-    // the file is not empty (an open never initializes).
+    // and initializes an empty one. An open never initializes: an empty
+    // file is refused here, as redb's own `open` and this crate's
+    // `RedbEngine::from_backend` refuse it, whichever caller checked.
+    if !create && file.metadata()?.len() == 0 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "empty database file; opening never initializes",
+        )
+        .into());
+    }
     builder.create_with_backend(HookedBackend::new(file, hook.clone())?)
 }
 
@@ -150,5 +165,28 @@ impl StorageBackend for HookedBackend {
 
     fn query_lock_range(&self, start: Bound<u64>, end: Bound<u64>) -> Result<bool, BackendError> {
         self.inner.query_lock_range(start, end)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// An open under a hook refuses an empty file and leaves it empty:
+    /// redb's `create_with_backend` would have initialized it. (Tested on
+    /// the hooked open itself, without setting the process's hook, which
+    /// would hook every other test in this binary.)
+    #[test]
+    fn a_hooked_open_never_initializes_an_empty_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("empty.redb");
+        File::create(&path).unwrap();
+        let hook: ProjectionIoHook = Arc::new(|_| {});
+        let refused = open_hooked(&redb::Database::builder(), &path, false, &hook);
+        assert!(refused.is_err(), "an empty file was opened");
+        assert_eq!(std::fs::metadata(&path).unwrap().len(), 0, "it was written");
+        // A create on the same empty file initializes it, as redb's own does.
+        drop(open_hooked(&redb::Database::builder(), &path, true, &hook).unwrap());
+        assert!(std::fs::metadata(&path).unwrap().len() > 0);
     }
 }

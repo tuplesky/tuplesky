@@ -8530,14 +8530,19 @@ fn get_op(key: &[u8]) -> coord_types::logical_v1::CanonicalOperation {
 /// Voters killed with `SIGKILL` at seeded points among the journal's and
 /// the projection's writes lose no answered put (task-j05 step 6).
 ///
-/// Three voters on real files. Each round restarts one voter (in turn)
-/// with a kill point, `SITE:N` (the sites of [`KILL_SITES`] in turn, `N`
-/// seeded), and puts through
-/// another until the armed voter has killed itself; then restarts it
-/// without one, and asks again the last put answered before the kill and
-/// the first one after, under their own retry identities. At the end:
-/// - every pair of voters, alone, reads every answered put: each answer
-///   is durable at every quorum, not only at the one that answered;
+/// Three voters on real files, each with its profile written into its
+/// config. Each round restarts one voter (in turn) with a kill point,
+/// `SITE:N` (the sites of [`KILL_SITES`] in turn, `N` seeded), and puts
+/// through another until the armed voter has killed itself; then restarts
+/// it without one, and asks again the last put answered before the kill
+/// and one after, under their own retry identities. A site that no seeded
+/// round's kill confirmed gets a round at its first operation, and the run
+/// fails unless every site's kill point fired: a disconnected hook would
+/// otherwise pass as plain kills. At the end:
+/// - every pair of voters, alone and each pair from its own copy of the
+///   stopped cluster, reads every answered put at its revision: each
+///   answer is durable at every quorum, not only at the one that
+///   answered;
 /// - `coord-oracle` checks the whole history, which includes the
 ///   retries: each retry must be answered as the first answer was, and
 ///   the reads must find each put at its revision.
@@ -8596,13 +8601,35 @@ async fn voters_killed_mid_write_keep_every_answer(name: &str, profile: &str) {
     let mut sequence = 0u64;
     let session = [0x6a; 16];
 
-    for round in 0..rounds {
+    // The seeded rounds: each site in turn, the operation the seed's.
+    // After them, a round at the first operation of any site no seeded
+    // round confirmed, so every run kills at every site at least once.
+    let mut plan: std::collections::VecDeque<(&str, u64)> = (0..rounds)
+        .map(|round| {
+            let (site, range) = KILL_SITES[round % KILL_SITES.len()];
+            (site, 1 + rng.below(range))
+        })
+        .collect();
+    let mut confirmed = std::collections::BTreeSet::new();
+    let mut covering = false;
+    let mut round = 0usize;
+    loop {
+        let Some((site, at)) = plan.pop_front() else {
+            if covering {
+                break;
+            }
+            covering = true;
+            plan.extend(
+                KILL_SITES
+                    .iter()
+                    .filter(|(site, _)| !confirmed.contains(site))
+                    .map(|(site, _)| (*site, 1)),
+            );
+            continue;
+        };
         let victim = round % 3;
         let via = (victim + 1) % 3;
-        // Each site in turn, so eight rounds kill each voter at each site
-        // at least once in twelve; the operation is the seed's.
-        let (site, range) = KILL_SITES[round % KILL_SITES.len()];
-        let at = 1 + rng.below(range);
+        round += 1;
         let point = format!("{site}:{at}");
         eprintln!("round {round}: voter {} killed before {point}", victim + 1);
 
@@ -8653,6 +8680,15 @@ async fn voters_killed_mid_write_keep_every_answer(name: &str, profile: &str) {
                 answered.push((sequence, key, value, response));
             }
         }
+        // The last put may have been the one the kill point stopped: look
+        // again, briefly, before calling the point unreached.
+        if died.is_none() {
+            let deadline = std::time::Instant::now() + Duration::from_secs(2);
+            while died.is_none() && std::time::Instant::now() < deadline {
+                died = armed.child.try_wait().expect("wait");
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        }
         let status = match died {
             Some(status) => status,
             None => {
@@ -8673,7 +8709,14 @@ async fn voters_killed_mid_write_keep_every_answer(name: &str, profile: &str) {
                 "voter {} ended some other way: {status:?}\n{said}",
                 victim + 1
             );
-            assert!(said.contains("killed before"), "{said}");
+            // Its stderr is read on another thread: wait for the line.
+            let line = format!("killed before {site} {at} ");
+            assert!(
+                armed.waits_until(10, |said| said.contains(&line)),
+                "{}",
+                armed.said()
+            );
+            confirmed.insert(site);
         }
         drop(armed);
 
@@ -8713,12 +8756,37 @@ async fn voters_killed_mid_write_keep_every_answer(name: &str, profile: &str) {
         }
     }
 
-    // Every quorum holds every answer.
+    // A missing hook must not pass as a plain kill.
+    let sites: std::collections::BTreeSet<&str> = KILL_SITES.iter().map(|(s, _)| *s).collect();
+    assert_eq!(confirmed, sites, "sites whose kill point never fired");
+
+    // Every quorum holds every answer. Each pair starts from its own copy
+    // of the stopped cluster: a pair that ran first could otherwise repair
+    // a voter that a later pair relies on.
     drop(running);
-    // The readers' session: its sequences run on across the pairs, each
-    // read acknowledging the ones before it.
-    let mut read_sequence = 0u64;
-    for (a, b) in [(0usize, 1usize), (1, 2), (0, 2)] {
+    let node_dir = |i: usize| cluster.configs[i].parent().expect("node dir").to_path_buf();
+    let stopped = dir.join("stopped");
+    std::fs::create_dir_all(&stopped).expect("stopped");
+    for i in 0..3 {
+        let copied = Command::new("cp")
+            .arg("-a")
+            .arg(node_dir(i))
+            .arg(stopped.join(format!("n{}", i + 1)))
+            .status()
+            .expect("cp");
+        assert!(copied.success());
+    }
+    for (pair_index, (a, b)) in [(0usize, 1usize), (1, 2), (0, 2)].into_iter().enumerate() {
+        for i in [a, b] {
+            std::fs::remove_dir_all(node_dir(i)).expect("remove");
+            let copied = Command::new("cp")
+                .arg("-a")
+                .arg(stopped.join(format!("n{}", i + 1)))
+                .arg(node_dir(i))
+                .status()
+                .expect("cp");
+            assert!(copied.success());
+        }
         let pair = [start(&cluster.configs[a]), start(&cluster.configs[b])];
         for node in &pair {
             assert!(
@@ -8727,7 +8795,10 @@ async fn voters_killed_mid_write_keep_every_answer(name: &str, profile: &str) {
                 node.said()
             );
         }
-        let reader = Caller::bind(&pair[0], &cluster.ca, &cluster.ring, [0x6b; 16]).await;
+        // A fresh reader session for each pair.
+        let session = [0x6b + u8::try_from(pair_index).expect("three pairs"); 16];
+        let reader = Caller::bind(&pair[0], &cluster.ca, &cluster.ring, session).await;
+        let mut read_sequence = 0u64;
         for (_, key, value, put) in &answered {
             read_sequence += 1;
             let frame = reader.range_acking(read_sequence, key, read_sequence - 1);
