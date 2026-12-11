@@ -1,0 +1,92 @@
+#!/usr/bin/env bash
+# task-j05 step 6, the power-loss variant: coordd's voters killed
+# mid-write, each voter on its own LazyFS mount, whose unsynced writes are
+# dropped after every kill (bins/coordd/tests/cli.rs,
+# voters_killed_mid_write_on_lazyfs_keep_every_answer_under_*).
+#
+# Builds LazyFS (github.com/dsrhaslab/lazyfs) at a pinned commit, mounts
+# three instances, keeps a reader on each one's completion FIFO, and runs
+# the two ignored tests against them. Needs FUSE 3 and sudo for apt and
+# /etc/fuse.conf (a GitHub runner has both).
+#
+# Usage: scripts/ci/lazyfs_kill.sh
+#   KILL_SEED, KILL_ROUNDS pass through to the tests.
+set -euo pipefail
+
+LAZYFS_REPO=https://github.com/dsrhaslab/lazyfs
+LAZYFS_COMMIT=3edad01aa936b81fed9bd64e47e725fc5ef6c977
+
+repo=$(cd "$(dirname "$0")/../.." && pwd)
+work=${RUNNER_TEMP:-/tmp}/lazyfs-kill
+root=$work/mounts
+rm -rf "$work"
+mkdir -p "$work" "$root"
+
+"$repo/scripts/ci/apt_install.sh" fuse3 libfuse3-dev cmake g++ pkg-config
+
+git clone --quiet "$LAZYFS_REPO" "$work/src"
+git -C "$work/src" checkout --quiet "$LAZYFS_COMMIT"
+(cd "$work/src/libs/libpcache" && ./build.sh)
+(cd "$work/src/lazyfs" && ./build.sh)
+lazyfs=$work/src/lazyfs/build/lazyfs
+[ -x "$lazyfs" ] || { echo "no LazyFS binary at $lazyfs" >&2; exit 1; }
+
+grep -q '^user_allow_other' /etc/fuse.conf 2>/dev/null ||
+  echo user_allow_other | sudo tee -a /etc/fuse.conf >/dev/null
+
+pids=()
+cleanup() {
+  for n in 1 2 3; do
+    fusermount3 -u "$root/n$n" 2>/dev/null || true
+  done
+  for pid in "${pids[@]}"; do kill "$pid" 2>/dev/null || true; done
+  for n in 1 2 3; do
+    echo "--- LazyFS n$n log (tail) ---"
+    tail -n 20 "$work/lazyfs-n$n.log" 2>/dev/null || true
+  done
+}
+trap cleanup EXIT
+
+for n in 1 2 3; do
+  mkdir -p "$root/n$n" "$work/backing$n"
+  mkfifo "$root/n$n.fifo" "$root/n$n.done"
+  # LazyFS opens its completion FIFO for writing before it reads any
+  # command, and a reader that went away would leave it writing to a
+  # closed pipe: one reader per mount, for the whole run.
+  cat "$root/n$n.done" >"$root/n$n.done.log" &
+  pids+=($!)
+  cat >"$work/n$n.toml" <<TOML
+[faults]
+fifo_path="$root/n$n.fifo"
+fifo_path_completed="$root/n$n.done"
+[cache]
+apply_eviction=false
+[cache.simple]
+custom_size="1gb"
+blocks_per_page=1
+[filesystem]
+log_all_operations=false
+logfile="$work/lazyfs-n$n.log"
+TOML
+  "$lazyfs" "$root/n$n" --config-path "$work/n$n.toml" \
+    -o allow_other -o modules=subdir -o "subdir=$work/backing$n" -f \
+    >"$work/lazyfs-n$n.out" 2>&1 &
+  pids+=($!)
+done
+
+for n in 1 2 3; do
+  for _ in $(seq 1 100); do
+    mountpoint -q "$root/n$n" && break
+    sleep 0.1
+  done
+  mountpoint -q "$root/n$n" || {
+    echo "LazyFS n$n did not mount" >&2
+    cat "$work/lazyfs-n$n.out" >&2
+    exit 1
+  }
+done
+echo "three LazyFS mounts under $root"
+
+cd "$repo"
+COORDD_TEST_LAZYFS=$root cargo test --locked -p coordd --test cli \
+  voters_killed_mid_write_on_lazyfs -- --ignored --test-threads=1 --nocapture

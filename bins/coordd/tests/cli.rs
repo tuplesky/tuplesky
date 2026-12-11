@@ -8567,11 +8567,20 @@ fn get_op(key: &[u8]) -> coord_types::logical_v1::CanonicalOperation {
 ///   the reads must find each put at its revision.
 ///
 /// None of this compares rows with a reference replay. A kill keeps what
-/// the process wrote and did not sync, since the kernel holds it; the
-/// variant that drops it is LazyFS's.
+/// the process wrote and did not sync, since the kernel holds it. Given
+/// `lazyfs`, each voter's directory is its own LazyFS mount, and what the
+/// victim did not sync is dropped after each kill, and every voter's when
+/// the cluster stops: the power-loss variant.
 #[cfg(debug_assertions)]
-async fn voters_killed_mid_write_keep_every_answer(name: &str, profile: &str) {
-    let dir = workspace(name);
+async fn voters_killed_mid_write_keep_every_answer(
+    name: &str,
+    profile: &str,
+    lazyfs: Option<&LazyFs>,
+) {
+    let dir = match lazyfs {
+        Some(lazyfs) => lazyfs.emptied(),
+        None => workspace(name),
+    };
     let cluster = three_voters(&dir);
     for config in &cluster.configs {
         // Publications often enough that the kills land around them.
@@ -8738,6 +8747,11 @@ async fn voters_killed_mid_write_keep_every_answer(name: &str, profile: &str) {
             confirmed.insert(site);
         }
         drop(armed);
+        // The power-loss variant: what the victim wrote and did not sync
+        // is gone, as at a power cut, before it starts again.
+        if let Some(lazyfs) = lazyfs {
+            lazyfs.clear_cache(victim + 1);
+        }
 
         // Back without a kill point; it catches up with the others.
         let back = start(&cluster.configs[victim]);
@@ -8783,28 +8797,21 @@ async fn voters_killed_mid_write_keep_every_answer(name: &str, profile: &str) {
     // of the stopped cluster: a pair that ran first could otherwise repair
     // a voter that a later pair relies on.
     drop(running);
+    if let Some(lazyfs) = lazyfs {
+        // The stopped cluster is a cluster that lost power: no voter keeps
+        // what it did not sync.
+        for n in 1..=3 {
+            lazyfs.clear_cache(n);
+        }
+    }
     let node_dir = |i: usize| cluster.configs[i].parent().expect("node dir").to_path_buf();
     let stopped = dir.join("stopped");
-    std::fs::create_dir_all(&stopped).expect("stopped");
     for i in 0..3 {
-        let copied = Command::new("cp")
-            .arg("-a")
-            .arg(node_dir(i))
-            .arg(stopped.join(format!("n{}", i + 1)))
-            .status()
-            .expect("cp");
-        assert!(copied.success());
+        copy_contents(&node_dir(i), &stopped.join(format!("n{}", i + 1)));
     }
     for (pair_index, (a, b)) in [(0usize, 1usize), (1, 2), (0, 2)].into_iter().enumerate() {
         for i in [a, b] {
-            std::fs::remove_dir_all(node_dir(i)).expect("remove");
-            let copied = Command::new("cp")
-                .arg("-a")
-                .arg(stopped.join(format!("n{}", i + 1)))
-                .arg(node_dir(i))
-                .status()
-                .expect("cp");
-            assert!(copied.success());
+            copy_contents(&stopped.join(format!("n{}", i + 1)), &node_dir(i));
         }
         let pair = [start(&cluster.configs[a]), start(&cluster.configs[b])];
         for node in &pair {
@@ -8861,11 +8868,142 @@ async fn voters_killed_mid_write_keep_every_answer(name: &str, profile: &str) {
 #[cfg(debug_assertions)] // The kill points are compiled out of a release build.
 #[tokio::test(flavor = "multi_thread")]
 async fn voters_killed_mid_write_keep_every_answer_under_strict() {
-    voters_killed_mid_write_keep_every_answer("kill-strict", "journaled-strict-v1").await;
+    voters_killed_mid_write_keep_every_answer("kill-strict", "journaled-strict-v1", None).await;
 }
 
 #[cfg(debug_assertions)] // The kill points are compiled out of a release build.
 #[tokio::test(flavor = "multi_thread")]
 async fn voters_killed_mid_write_keep_every_answer_under_replay() {
-    voters_killed_mid_write_keep_every_answer("kill-replay", "journaled-replay-v1").await;
+    voters_killed_mid_write_keep_every_answer("kill-replay", "journaled-replay-v1", None).await;
+}
+
+/// The power-loss variant (task-j05 step 6): the same rounds with each
+/// voter on its own LazyFS mount, whose unsynced writes are dropped when
+/// the voter is killed. Needs the mounts `scripts/ci/lazyfs_kill.sh`
+/// makes, named by `COORDD_TEST_LAZYFS`.
+#[cfg(debug_assertions)]
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs three LazyFS mounts (scripts/ci/lazyfs_kill.sh, COORDD_TEST_LAZYFS)"]
+async fn voters_killed_mid_write_on_lazyfs_keep_every_answer_under_strict() {
+    let lazyfs = LazyFs::from_env();
+    voters_killed_mid_write_keep_every_answer(
+        "kill-lazyfs-strict",
+        "journaled-strict-v1",
+        Some(&lazyfs),
+    )
+    .await;
+}
+
+/// [`voters_killed_mid_write_on_lazyfs_keep_every_answer_under_strict`],
+/// under the replay-backed profile.
+#[cfg(debug_assertions)]
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs three LazyFS mounts (scripts/ci/lazyfs_kill.sh, COORDD_TEST_LAZYFS)"]
+async fn voters_killed_mid_write_on_lazyfs_keep_every_answer_under_replay() {
+    let lazyfs = LazyFs::from_env();
+    voters_killed_mid_write_keep_every_answer(
+        "kill-lazyfs-replay",
+        "journaled-replay-v1",
+        Some(&lazyfs),
+    )
+    .await;
+}
+
+/// Three LazyFS mounts, one per voter (task-j05 step 6's power-loss
+/// variant), under the directory `COORDD_TEST_LAZYFS` names:
+/// - `n1`, `n2`, `n3`: the mounts, each a voter's directory;
+/// - `n1.fifo` ...: each mount's fault FIFO;
+/// - `n1.done.log` ...: what a reader the script keeps on each mount's
+///   completion FIFO has read, one `finished::clear-cache` a clear.
+#[cfg(debug_assertions)]
+struct LazyFs {
+    root: PathBuf,
+}
+
+#[cfg(debug_assertions)]
+impl LazyFs {
+    fn from_env() -> Self {
+        let root = std::env::var_os("COORDD_TEST_LAZYFS")
+            .map(PathBuf::from)
+            .expect("COORDD_TEST_LAZYFS names the directory of three LazyFS mounts");
+        for n in 1..=3 {
+            let mount = root.join(format!("n{n}"));
+            let mounted = Command::new("mountpoint")
+                .arg("-q")
+                .arg(&mount)
+                .status()
+                .expect("mountpoint");
+            assert!(mounted.success(), "{} is not a mount", mount.display());
+        }
+        LazyFs { root }
+    }
+
+    /// The cluster's directory, with each mount emptied of an earlier
+    /// run's files and the stopped copies gone.
+    fn emptied(&self) -> PathBuf {
+        for n in 1..=3 {
+            empty_dir(&self.root.join(format!("n{n}")));
+        }
+        let _ = std::fs::remove_dir_all(self.root.join("stopped"));
+        self.root.clone()
+    }
+
+    /// Drop every write voter `n`'s mount holds unsynced, and wait until
+    /// LazyFS says it has.
+    fn clear_cache(&self, n: usize) {
+        let done = self.root.join(format!("n{n}.done.log"));
+        let finished = || {
+            std::fs::read_to_string(&done)
+                .unwrap_or_default()
+                .lines()
+                .filter(|l| *l == "finished::clear-cache")
+                .count()
+        };
+        let before = finished();
+        {
+            use std::io::Write as _;
+            let mut fifo = std::fs::OpenOptions::new()
+                .write(true)
+                .open(self.root.join(format!("n{n}.fifo")))
+                .expect("the fault FIFO");
+            fifo.write_all(b"lazyfs::clear-cache\n")
+                .expect("the clear-cache command");
+        }
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        while finished() == before {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "LazyFS did not finish clearing n{n}'s cache"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        eprintln!("n{n}: unsynced writes dropped");
+    }
+}
+
+/// Remove everything inside `dir`, leaving `dir` itself, which may be a
+/// mount point.
+fn empty_dir(dir: &Path) {
+    for entry in std::fs::read_dir(dir).expect("read dir") {
+        let path = entry.expect("entry").path();
+        if path.is_dir() && !path.is_symlink() {
+            std::fs::remove_dir_all(&path).expect("remove");
+        } else {
+            std::fs::remove_file(&path).expect("remove");
+        }
+    }
+}
+
+/// Make `to` hold exactly what `from` holds. `to` is emptied, not
+/// replaced, since it may be a mount point.
+fn copy_contents(from: &Path, to: &Path) {
+    std::fs::create_dir_all(to).expect("create");
+    empty_dir(to);
+    let copied = Command::new("cp")
+        .arg("-a")
+        .arg(from.join("."))
+        .arg(to)
+        .status()
+        .expect("cp");
+    assert!(copied.success());
 }
