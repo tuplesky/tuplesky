@@ -169,6 +169,11 @@ pub struct StreamHead {
     stream: StorageStreamId,
     durable: LocalJournalSeq,
     state: HeadState,
+    /// The negative control's memory (task-j05 step 7, never in a
+    /// release): the batch `reconcile` last settled, whose late completion
+    /// the control accepts.
+    #[cfg(feature = "negative-control-late-completion-after-reconcile")]
+    settled: Option<PendingBatch>,
 }
 
 impl StreamHead {
@@ -180,6 +185,8 @@ impl StreamHead {
             stream,
             durable,
             state: HeadState::Idle,
+            #[cfg(feature = "negative-control-late-completion-after-reconcile")]
+            settled: None,
         }
     }
 
@@ -237,6 +244,13 @@ impl StreamHead {
     fn take_pending(&mut self, barrier: BarrierId) -> Result<PendingBatch, HeadError> {
         match self.state {
             HeadState::Pending(p) if p.barrier == barrier => Ok(p),
+            // The negative control (task-j05 step 7): a completion of the
+            // batch `reconcile` already settled is taken as if it were
+            // still outstanding.
+            #[cfg(feature = "negative-control-late-completion-after-reconcile")]
+            HeadState::Idle if self.settled.is_some_and(|p| p.barrier == barrier) => {
+                Ok(self.settled.take().expect("matched"))
+            }
             _ => Err(HeadError::NotOutstanding),
         }
     }
@@ -275,6 +289,10 @@ impl StreamHead {
             HeadState::Uncertain(p) => p,
             _ => return Err(HeadError::NotUncertain),
         };
+        #[cfg(feature = "negative-control-late-completion-after-reconcile")]
+        {
+            self.settled = Some(p);
+        }
         if recovered == self.durable {
             self.state = HeadState::Idle;
             Ok(Reconciled::Absent(p))
@@ -370,6 +388,29 @@ mod tests {
         assert!(matches!(h.reconcile(seq(12)), Ok(Reconciled::Present(_))));
         assert_eq!(h.durable(), seq(12));
         assert_eq!(h.reconcile(seq(12)), Err(HeadError::NotUncertain));
+    }
+
+    /// A completion that arrives after `reconcile` settled its batch is
+    /// refused, and moves nothing: the batch is no longer outstanding,
+    /// whichever way it was settled (Section 17.16.2: never an old
+    /// completion token). The negative control
+    /// `negative-control-late-completion-after-reconcile` accepts it.
+    #[test]
+    fn a_completion_after_reconcile_settled_its_batch_is_refused() {
+        for present in [false, true] {
+            let mut h = head();
+            h.reserve(barrier(1), NonZeroU32::new(2).unwrap()).unwrap();
+            h.fail_indeterminate(barrier(1)).unwrap();
+            h.reconcile(seq(if present { 12 } else { 10 })).unwrap();
+            let durable = h.durable();
+            assert_eq!(
+                h.complete_durable(barrier(1)),
+                Err(HeadError::NotOutstanding),
+                "a late completion after reconcile is refused (present = {present})"
+            );
+            assert_eq!(h.durable(), durable, "a late completion moves nothing");
+            assert_eq!(h.state(), HeadState::Idle);
+        }
     }
 
     #[test]

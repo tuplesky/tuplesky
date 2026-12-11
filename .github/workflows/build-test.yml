@@ -103,6 +103,28 @@ jobs:
           PROTOCOL_SIM_DECIDE_NOTHING: "1"
         run: cargo test --locked -p coord-consensus --test protocol_sim
 
+  negative-controls:
+    # task-j05 step 7: each guard of the journal-first boundary removed in
+    # turn (a `coord-storage` feature each), and the tests that must catch
+    # it run against that build. A job of its own because each control
+    # rebuilds `coord-storage` and the test targets it names.
+    name: negative controls
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
+        with:
+          persist-credentials: false
+      - name: Install the exact Rust toolchain from rust-toolchain.toml
+        run: |
+          rustup show active-toolchain || rustup toolchain install
+          cargo --version && rustc --version
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        with:
+          key: negative-controls
+      - name: Every guard removed is caught
+        run: scripts/ci/negative_controls.sh
+
   command-cost:
     # What one command costs every voter of a three-voter domain --
     # journal syncs and domain-loop busy time per executed command --

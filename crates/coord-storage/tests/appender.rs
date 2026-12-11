@@ -327,7 +327,11 @@ fn an_indeterminate_append(applied: bool) {
         assert_eq!(world.durable().get(), before.get() + 2);
         assert_eq!(world.store.queued(A), 1, "the one behind it is still owed");
     } else {
-        assert_eq!(failed(&report.events).len(), 3);
+        assert_eq!(
+            failed(&report.events).len(),
+            3,
+            "an append that did not happen fails every barrier it held"
+        );
         assert_eq!(world.durable(), before);
         assert_eq!(world.store.queued(A), 0);
     }

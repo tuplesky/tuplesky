@@ -23,6 +23,20 @@ postcard.workspace = true
 blake3.workspace = true
 imbl.workspace = true
 
+[features]
+# Negative controls (task-j05 step 7): each removes one guard of the
+# journal-first boundary, so the suite can show it catches the removal.
+# Never in a release: the crate refuses to build with one there.
+# `scripts/ci/negative_controls.sh` builds each and expects the tests it
+# names to fail.
+negative-control-commit-before-journal-sync = []
+negative-control-reconcile-from-completion = []
+negative-control-late-completion-after-reconcile = [
+  "coord-journal-api/negative-control-late-completion-after-reconcile",
+]
+negative-control-pointer-before-durable-stamp = []
+negative-control-skip-replay-validation = []
+
 [dev-dependencies]
 coord-journal-api.workspace = true
 coord-store-testkit.workspace = true
