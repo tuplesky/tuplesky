@@ -38,9 +38,12 @@ pub struct Limits {
     pub max_live_subscriptions: usize,
     /// Journal records a domain may hold beyond its published
     /// checkpoint before the next one is published and the prefix
-    /// reclaimed. Zero never publishes. Unset, 4,096 under the strict
-    /// profile and 65,536 under the replay profile (task-d51); see
-    /// [`Config::checkpoint_cadence`].
+    /// reclaimed. Zero never publishes. Unset, 65,536 under either
+    /// profile (task-d51; strict's was 4,096 until its replay time at
+    /// 65,536 was measured); see [`Config::checkpoint_cadence`]. It is
+    /// when a publication is due, not a bound on the journal: replay's
+    /// minimum interval can hold the next past it, and a failed
+    /// publication keeps the previous image until its retry.
     ///
     /// A local setting, and only a local one: what it decides is when
     /// this node spends I/O on its own redo, and no replicated result
@@ -112,8 +115,12 @@ pub struct Limits {
 }
 
 /// The checkpoint interval in records a strict configuration that names
-/// none gets.
-pub const DEFAULT_CHECKPOINT_AFTER_RECORDS: u64 = 4096;
+/// none gets (task-d51): the replay profile's, since boot replays `(C, J]`
+/// under both profiles. At 4,096 the image's export, a copy of the whole
+/// projection, was 60 to 84% of strict's CPU over replay on the CI
+/// runners (#364); at 65,536 the runner's strict faults runs replayed a
+/// restart's tail in at most 0.66 s (runs 48654093373 and 48654132184).
+pub const DEFAULT_CHECKPOINT_AFTER_RECORDS: u64 = 65_536;
 /// The checkpoint interval in records a replay configuration that names
 /// none gets (task-d51). One publication in two minutes at this interval
 /// cost the Jepsen runner's six-node row nothing visible against none at
@@ -1437,7 +1444,7 @@ allow_insecure_loopback = {allow}
     fn the_checkpoint_cadence_follows_the_profile_unless_named() {
         use core::time::Duration;
         let strict = with_renewal(false);
-        assert_eq!(strict.checkpoint_cadence(), (4096, None));
+        assert_eq!(strict.checkpoint_cadence(), (65_536, None));
 
         let mut replay = with_renewal(false);
         replay.journal.profile = super::JOURNAL_REPLAY_PROFILE.to_owned();
