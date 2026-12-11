@@ -240,21 +240,28 @@ fn durable_steps(starts: &[usize], log: &[jkit::Op]) -> u64 {
     let mut durable = 0;
     for (i, &start) in starts.iter().enumerate() {
         let end = starts.get(i + 1).copied().unwrap_or(log.len());
-        let last_write = (start..end).rev().find_map(|at| match &log[at] {
-            jkit::Op::Write { file, .. } if file.ends_with(".raftlog") => Some((at, file)),
-            _ => None,
-        });
-        let synced = last_write.is_some_and(|(at, written)| {
-            log[at + 1..]
-                .iter()
-                .any(|op| matches!(op, jkit::Op::Sync { file } if file == written))
-        });
-        if !synced {
+        if last_write_synced(log, start..end) != Some(true) {
             break;
         }
         durable += 1;
     }
     durable
+}
+
+/// The last log-file write among `log[within]`: `None` if there is none,
+/// otherwise whether a sync of the same file follows it anywhere later in
+/// `log` (#375 review: one lookup for both counts, so they treat a
+/// rotation alike).
+fn last_write_synced(log: &[jkit::Op], within: std::ops::Range<usize>) -> Option<bool> {
+    let (at, written) = within.rev().find_map(|at| match &log[at] {
+        jkit::Op::Write { file, .. } if file.ends_with(".raftlog") => Some((at, file)),
+        _ => None,
+    })?;
+    Some(
+        log[at + 1..]
+            .iter()
+            .any(|op| matches!(op, jkit::Op::Sync { file } if file == written)),
+    )
 }
 
 /// Journal and materialize [`STEPS`] steps, one flush each, until the
@@ -806,9 +813,10 @@ fn pipelined_workload(
             // with no sync of that file after (#375 review: the journal's
             // unsynced count sums every file it tracks).
             let step_3 = *run.boot.step_starts.last().unwrap();
+            let log = journal_kit.log();
             run.both_dirty = power.load(Ordering::SeqCst)
                 && projection_kit.unsynced() > 0
-                && written_unsynced(&journal_kit.log()[step_3..]);
+                && last_write_synced(&log, step_3..log.len()) == Some(false);
             projection_kit.release();
             assert!(committing.join().unwrap(), "step 2's commit ran");
         });
@@ -839,20 +847,6 @@ impl Drop for Release<'_> {
     fn drop(&mut self) {
         self.0.release();
     }
-}
-
-/// Whether the last log-file write in `log` has no sync of the same file
-/// after it: the group it carried was written and is not durable.
-fn written_unsynced(log: &[jkit::Op]) -> bool {
-    let last_write = log.iter().enumerate().rev().find_map(|(at, op)| match op {
-        jkit::Op::Write { file, .. } if file.ends_with(".raftlog") => Some((at, file)),
-        _ => None,
-    });
-    last_write.is_some_and(|(at, written)| {
-        !log[at + 1..]
-            .iter()
-            .any(|op| matches!(op, jkit::Op::Sync { file } if file == written))
-    })
 }
 
 /// Both devices dirty at once: every hold point of step 2's commit
