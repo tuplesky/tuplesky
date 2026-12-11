@@ -266,6 +266,7 @@ pub type Journal = RaftEngineJournal<coord_journal_raft_engine::FailpointFs>;
 /// (task-j05 step 5). A test's knob, as `COORDD_TEST_CONNECTION_AGE_MS`,
 /// and compiled out of a release build the same way: there the failpoint
 /// is never armed.
+#[cfg_attr(not(debug_assertions), allow(dead_code))]
 pub const FAIL_JOURNAL_SYNC_AFTER: &str = "COORDD_TEST_FAIL_JOURNAL_SYNC_AFTER";
 
 /// The journal's file system for this process, made once: every journal
