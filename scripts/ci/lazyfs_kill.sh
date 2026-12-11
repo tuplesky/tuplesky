@@ -90,21 +90,31 @@ echo "three LazyFS mounts under $root"
 
 cd "$repo"
 # Both profiles must run and pass: a filter that matched one, or none,
-# would let the job pass on what is left.
+# would let the job pass on what is left. The filter's inventory must be
+# exactly the two tests, and the run must pass both. (With --nocapture
+# each test's own output splits its "test ... ok" line, so the count is
+# read from the summary.)
+filter=voters_killed_mid_write_on_lazyfs
 expected=(
-  voters_killed_mid_write_on_lazyfs_keep_every_answer_under_strict
   voters_killed_mid_write_on_lazyfs_keep_every_answer_under_replay
+  voters_killed_mid_write_on_lazyfs_keep_every_answer_under_strict
 )
+listed=$(cargo test --locked -q -p coordd --test cli "$filter" -- --ignored --list 2>/dev/null |
+  sed -n 's/: test$//p' | sort)
+if [ "$listed" != "$(printf '%s\n' "${expected[@]}")" ]; then
+  echo "the filter selects, among ignored tests:" >&2
+  echo "${listed:-(none)}" >&2
+  echo "expected exactly: ${expected[*]}" >&2
+  exit 1
+fi
 log=$work/tests.log
 status=0
 COORDD_TEST_LAZYFS=$root cargo test --locked -p coordd --test cli \
-  voters_killed_mid_write_on_lazyfs -- --ignored --test-threads=1 --nocapture \
+  "$filter" -- --ignored --test-threads=1 --nocapture \
   2>&1 | tee "$log" || status=$?
 [ "$status" -eq 0 ] || exit "$status"
-for test in "${expected[@]}"; do
-  grep -qxF "test $test ... ok" "$log" || {
-    echo "$test did not run and pass" >&2
-    exit 1
-  }
-done
+grep -q "^test result: ok\. 2 passed; 0 failed" "$log" || {
+  echo "the run did not pass both profiles' tests" >&2
+  exit 1
+}
 echo "both profiles passed on LazyFS"
