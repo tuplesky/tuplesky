@@ -1487,6 +1487,19 @@ The steps:
      - the pointer published before the projection's durable stamp;
      - the replay validation skipped.
 
+   **Built here.** Each guard's removal is a `coord-storage` feature, `negative-control-*`, never in a release, and `scripts/ci/negative_controls.sh` (CI job `negative controls`) builds each and requires every test it names to fail. Each named test passes in the ordinary Test step.
+
+   | Control | What is removed | Caught by | Evidence |
+   |---|---|---|---|
+   | `commit-before-journal-sync` | `flush` takes the sealed records as durable and commits them to the projection before the group is written and synced; `JournalDurable` still waits for the write. Only the calling thread's `flush` changes; the pipelined appender is not mutated. | `composed_crash` under both profiles, and `publication_crash` under replay: a crash between the two devices leaves the projection past the journal, and attach refuses it. | physical: pinned raft-engine and redb on the fault kits |
+   | `late-completion` | `reconcile` takes the uncertain batch's own completion in place of the head the journal recovered. | `journaled` (an ambiguous append, an uncertain entry of several records) and `appender` (an indeterminate append that did not happen): an append that never happened is reported durable. | model journal only (see below) |
+   | `pointer-before-durable-stamp` | Under `replay`, `publish_checkpoint` no longer syncs the projection first, and a queued pointer is sealed whatever the projection's durable stamp. | `journaled_real`'s crash around a publication under replay (a crash after the pointer rolls the projection below the retired prefix), `replay_profile`, and `pointer_job`. | physical, and model |
+   | `skip-replay-validation` | The chain check at replay (each record's predecessor and digest), the image's stamp checks, and `validate_projection`. | New `journaled_real` test: a projection of another history of the same shape, over the real journal, is refused by `validate_projection` and by attach; with the control, both accept it. Also `replay_profile`'s stamp and baseline cases. | physical, and model |
+
+   - **Why the late completion is model-only.** On the pinned journal an append whose outcome is unknown cannot reach `reconcile` in-process: a failed sync panics (step 5), and a failed write fail-stops the journal, whose `durable_head` then refuses. Recovery there reopens the journal and derives its head from the valid records, which steps 5 and 6 exercise across a restart.
+   - **The first bullet** is partly met here. The projection-cut error is injected on the real engines (the test above). WAL errors are steps 1, 3 and 5's, and the ordering error is the first control's crash. Same-boot late callbacks on the real engines are not reachable, for the reason above.
+   - **Platform:** Linux x86_64, ext4, debug builds. The crash tests' schedules are the fault kits' counted operations; nothing else is scheduled.
+
 The report from each step separates model evidence from physical evidence, and names the platform, the filesystem and every uncontrolled operation or schedule.
 
 **What gates what** (#209 review).

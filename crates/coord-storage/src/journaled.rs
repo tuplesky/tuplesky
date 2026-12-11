@@ -967,8 +967,11 @@ impl<E: LocalEngine> Domain<E> {
         {
             return None;
         }
+        // Its negative control (task-j05 step 7) seals the pointer
+        // whatever the projection's durable stamp says.
         if matches!(profile, ProjectionProfile::Replay(_))
             && self.projection_durable < queued.pointer.represented
+            && !cfg!(feature = "negative-control-pointer-before-durable-stamp")
         {
             return None;
         }
@@ -1755,7 +1758,9 @@ impl<J: JournalEngine, E: LocalEngine> JournaledStore<J, E> {
         if from >= target {
             // The image is the projection's own state: `C == M`. (`C > M`
             // was refused before the domain was built.)
-            if image.stamp.last_batch_digest() != domain.head_digest {
+            if image.stamp.last_batch_digest() != domain.head_digest
+                && !cfg!(feature = "negative-control-skip-replay-validation")
+            {
                 return Err(JournaledError::ProjectionInvalid(
                     "the projection's applied stamp is not the local image's",
                 ));
@@ -1795,7 +1800,9 @@ impl<J: JournalEngine, E: LocalEngine> JournaledStore<J, E> {
                 if written_at >= accepted && written_at <= domain.origin.incarnation {
                     expect.origin.incarnation = written_at;
                 }
-                record.verify(&expect)?;
+                if !cfg!(feature = "negative-control-skip-replay-validation") {
+                    record.verify(&expect)?;
+                }
                 accepted = written_at;
                 expect = expect.after(&record)?;
                 lowered.lower_record(
@@ -1815,7 +1822,8 @@ impl<J: JournalEngine, E: LocalEngine> JournaledStore<J, E> {
         }
         // The records from the image lead to the projection's stamp, or
         // the two are not one history.
-        if last != domain.head_digest {
+        if last != domain.head_digest && !cfg!(feature = "negative-control-skip-replay-validation")
+        {
             return Err(JournaledError::ProjectionInvalid(
                 "the projection's applied stamp is not the record the local image's suffix \
                  reaches",
@@ -1878,7 +1886,11 @@ impl<J: JournalEngine, E: LocalEngine> JournaledStore<J, E> {
                 if written_at >= accepted && written_at <= domain.origin.incarnation {
                     expect.origin.incarnation = written_at;
                 }
-                if let Err(e) = record.verify(&expect) {
+                // The negative control (task-j05 step 7, never in a
+                // release) replays without verifying the chain.
+                if let Err(e) = record.verify(&expect)
+                    && !cfg!(feature = "negative-control-skip-replay-validation")
+                {
                     // The first record above the projection names, as its
                     // predecessor, the record the projection's stamp
                     // claims to have applied last. A mismatch there is a
@@ -2088,6 +2100,7 @@ impl<J: JournalEngine, E: LocalEngine> JournaledStore<J, E> {
         // cadence has usually made durable since.
         if matches!(self.profile, ProjectionProfile::Replay(_))
             && state.projection_durable < pointer.represented
+            && !cfg!(feature = "negative-control-pointer-before-durable-stamp")
         {
             let started = Instant::now();
             let lap = Lap::start(clock);
@@ -2391,6 +2404,9 @@ impl<J: JournalEngine, E: LocalEngine> JournaledStore<J, E> {
         engine: &E,
         baseline: LocalJournalSeq,
     ) -> Result<(), JournaledError> {
+        if cfg!(feature = "negative-control-skip-replay-validation") {
+            return Ok(());
+        }
         let key = StreamKey {
             cluster: self.cluster,
             domain,
@@ -2848,6 +2864,54 @@ impl<J: JournalEngine, E: LocalEngine> JournaledStore<J, E> {
         Ok(())
     }
 
+    /// The negative control of the journal-first order (task-j05 step 7,
+    /// never in a release), in place of [`JournaledStore::flush`]'s
+    /// append: the sealed records are taken as durable and committed to
+    /// the projection before their group is written and synced. Their
+    /// `JournalDurable` facts are still reported only once the write
+    /// returns, so the order of the two devices is the one thing removed.
+    #[cfg(feature = "negative-control-commit-before-journal-sync")]
+    fn commit_before_journal_sync(&mut self) -> Result<FlushReport, JournaledError> {
+        let mut report = FlushReport::default();
+        match self.commit_before_journal_sync_into(&mut report) {
+            Ok(()) => Ok(report),
+            Err(e) => {
+                self.hold_back(report);
+                Err(e)
+            }
+        }
+    }
+
+    #[cfg(feature = "negative-control-commit-before-journal-sync")]
+    fn commit_before_journal_sync_into(
+        &mut self,
+        report: &mut FlushReport,
+    ) -> Result<(), JournaledError> {
+        self.await_append_into(report)?;
+        let Some((group, sealed, retires)) = self.seal_group()? else {
+            return Ok(());
+        };
+        let assumed = GroupWritten {
+            result: Ok(GroupReceipt {
+                written: WrittenBytes(0),
+                completions: Vec::new(),
+            }),
+            appended: Duration::ZERO,
+            retired: Vec::new(),
+        };
+        let ahead = self.complete_group(sealed, assumed)?;
+        let committed = self.materialize()?;
+        let written = write_group(self.journal.as_mut().expect(HELD), &group, &retires);
+        if written.result.is_err() {
+            return Err(JournaledError::Quarantined(
+                "a group failed after its records were committed to the projection",
+            ));
+        }
+        report.absorb(ahead);
+        report.absorb(committed);
+        Ok(())
+    }
+
     /// Hand what `report` took back to the next report, charged, when the
     /// call that gathered it fails after: an append taken back was synced
     /// whatever came after it, and its barriers completed or failed then.
@@ -3230,7 +3294,10 @@ impl<J: JournalEngine, E: LocalEngine> JournaledStore<J, E> {
     /// One journal-first step: journal the ready transitions, then
     /// materialize whatever became durable.
     pub fn flush(&mut self) -> Result<FlushReport, JournaledError> {
+        #[cfg(not(feature = "negative-control-commit-before-journal-sync"))]
         let mut report = self.append_pending()?;
+        #[cfg(feature = "negative-control-commit-before-journal-sync")]
+        let mut report = self.commit_before_journal_sync()?;
         match self.materialize() {
             Ok(materialized) => {
                 report.absorb(materialized);
@@ -3520,6 +3587,15 @@ impl<J: JournalEngine, E: LocalEngine> JournaledStore<J, E> {
                     return Err(JournaledError::Quarantined(
                         "uncertain head without the records it wrote",
                     ));
+                };
+                // The negative control (task-j05 step 7, never in a
+                // release): the batch's own completion is taken at
+                // reconcile in place of the head the journal recovered,
+                // as a late callback would claim it.
+                #[cfg(feature = "negative-control-late-completion")]
+                let recovered = {
+                    let _ = recovered;
+                    last.seq()
                 };
                 match state.head.reconcile(recovered) {
                     Ok(Reconciled::Present(_)) => {

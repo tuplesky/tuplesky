@@ -17,8 +17,8 @@ use coord_journal_api::stream::ShardId;
 use coord_journal_raft_engine::{JournalIdentity, JournalOptions, RaftEngineJournal};
 use coord_redb_faultkit::{FaultBackend, FaultPlan, Tail};
 use coord_storage::journaled::{
-    DomainStatus, DurableCadence, JournalLimits, JournaledStore, RecoveryImage, Submission,
-    TransitionKind,
+    DomainStatus, DurableCadence, JournalLimits, JournaledError, JournaledStore, RecoveryImage,
+    Submission, TransitionKind,
 };
 use coord_storage_redb::RedbEngine;
 use coord_store_api::engine::{OrderedRead, ScanRequest};
@@ -251,6 +251,108 @@ fn run(dir: &Path, materialize_inline: bool) -> Vec<(u16, Vec<u8>, Vec<u8>)> {
     assert_eq!(recovered.materialized(), recovered.durable());
     assert_eq!(next.status(A), Some(DomainStatus::Ready));
     rows(&next, A)
+}
+
+/// One history of `steps` steps, written by a store over a real journal in
+/// `dir` and a redb projection, with the projection's durable bytes
+/// returned. Steps up to `materialized` are flushed into the projection;
+/// the rest are only journaled. `tag` sets what each step writes, so two
+/// tags make two histories of the same shape and sequences.
+fn history(dir: &Path, tag: u8, steps: u64, materialized: u64) -> Vec<u8> {
+    let journal = RaftEngineJournal::create(dir, identity(), &JournalOptions::default()).unwrap();
+    let (backend, shared) = FaultBackend::new(Vec::new(), FaultPlan::default());
+    let engine = RedbEngine::create_on_backend(backend, CACHE).unwrap();
+    let mut store = JournaledStore::open(
+        journal,
+        CLUSTER,
+        REPLICA,
+        inc(),
+        FIRST_BOOT,
+        JournalLimits::default(),
+    )
+    .unwrap();
+    store.attach(A, shard(), engine).unwrap();
+    let mut barriers = BarrierAllocator::new(inc(), FIRST_BOOT);
+    for step in 1..=steps {
+        let base = store.application_base(A).unwrap();
+        store
+            .submit(Submission {
+                domain: A,
+                ballot: Ballot {
+                    epoch: base.configuration,
+                    number: step,
+                    leader: REPLICA,
+                },
+                kind: TransitionKind::Application {
+                    position: ExecutionPosition::new(step).unwrap(),
+                    revision: Some(KvRevision::new(step).unwrap()),
+                    result_digest: Digest32([tag; 32]),
+                },
+                batch: PersistBatch {
+                    barrier: barriers.allocate(),
+                    base: Some(base),
+                    updates: [
+                        vec![kv(format!("key-{step}").as_bytes(), &[tag]), event(step)],
+                        executed(step as u8, step).to_vec(),
+                    ]
+                    .concat(),
+                },
+            })
+            .unwrap();
+        if step <= materialized {
+            store.flush().unwrap();
+        } else {
+            store.append_pending().unwrap();
+        }
+    }
+    let (journal, engines) = store.into_parts();
+    drop(journal);
+    drop(engines);
+    shared.crash_image(Tail::None)
+}
+
+/// task-j05 step 7's projection-cut error on the real engines: a
+/// projection that is not this journal's -- another history of the same
+/// shape, at a sequence the journal holds -- is refused at attach and by
+/// `validate_projection`, never replayed onto. The negative control
+/// `negative-control-skip-replay-validation` replays it.
+#[test]
+fn a_projection_of_another_history_is_refused_over_the_real_journal() {
+    let dir = tempfile::tempdir().unwrap();
+    let ours = dir.path().join("ours");
+    let theirs = dir.path().join("theirs");
+    history(&ours, 0x0a, 5, 0);
+    let image = history(&theirs, 0x0b, 5, 3);
+    let open = |image: Vec<u8>| {
+        let journal =
+            RaftEngineJournal::open_existing(&ours, identity(), &JournalOptions::default())
+                .unwrap();
+        let (backend, _) = FaultBackend::new(image, FaultPlan::default());
+        let engine = RedbEngine::from_backend(backend, CACHE).unwrap();
+        let store = JournaledStore::open(
+            journal,
+            CLUSTER,
+            REPLICA,
+            inc(),
+            NEXT_BOOT,
+            JournalLimits::default(),
+        )
+        .unwrap();
+        (store, engine)
+    };
+    let (store, engine) = open(image.clone());
+    let validated = store.validate_projection(A, &engine, LocalJournalSeq::ZERO);
+    assert!(
+        matches!(validated, Err(JournaledError::ProjectionInvalid(_))),
+        "the other history's projection is not this journal's: {validated:?}"
+    );
+    drop(store);
+    let (mut store, engine) = open(image);
+    let attached = store.attach(A, shard(), engine);
+    assert!(
+        matches!(attached, Err(JournaledError::ProjectionInvalid(_))),
+        "attach replays nothing onto another history's projection: {attached:?}"
+    );
 }
 
 #[test]
