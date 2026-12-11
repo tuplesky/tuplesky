@@ -26,7 +26,8 @@
 
 use std::io;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::Duration;
 
 use rand_chacha::ChaCha12Rng;
 use rand_core::{Rng, SeedableRng};
@@ -71,6 +72,13 @@ pub struct FaultPlan {
     pub crash_after: Option<u64>,
     /// Tail policy for crashes and failed syncs.
     pub tail: Tail,
+    /// Hold this operation before it takes effect, until the test calls
+    /// [`Shared::release`]: the writer's thread waits there with what it
+    /// wrote before it unsynced, so another device can be crashed with
+    /// this one dirty (task-j05 step 3, both devices dirty at once). If
+    /// the power is cut while it waits, the operation is rejected as any
+    /// operation after a crash is.
+    pub park_before: Option<u64>,
 }
 
 /// One recorded operation.
@@ -129,12 +137,41 @@ pub struct Shared {
     frozen: Arc<AtomicBool>,
     log: Mutex<Vec<Op>>,
     plan: Mutex<FaultPlan>,
+    park: Mutex<Park>,
+    parked: Condvar,
+}
+
+/// Where a writer held by [`FaultPlan::park_before`] stands.
+#[derive(Debug, Default)]
+struct Park {
+    /// The ordinal it is held at, once it reached it.
+    at: Option<u64>,
+    released: bool,
 }
 
 impl Shared {
     /// Number of counted operations so far.
     pub fn ops(&self) -> u64 {
         self.ops.load(Ordering::SeqCst)
+    }
+
+    /// Wait up to `timeout` for a writer to reach
+    /// [`FaultPlan::park_before`]; the ordinal it is held at, or `None` if
+    /// none got there.
+    pub fn wait_parked(&self, timeout: Duration) -> Option<u64> {
+        let park = self.park.lock().unwrap();
+        let (park, _) = self
+            .parked
+            .wait_timeout_while(park, timeout, |p| p.at.is_none() && !p.released)
+            .unwrap();
+        park.at
+    }
+
+    /// Let a writer held by [`FaultPlan::park_before`] go on, and any that
+    /// reaches it later pass.
+    pub fn release(&self) {
+        self.park.lock().unwrap().released = true;
+        self.parked.notify_all();
     }
 
     /// Whether the backend is frozen (crashed).
@@ -302,6 +339,24 @@ impl FaultBackend {
             return Err(Self::frozen_err());
         }
         let n = self.shared.ops.fetch_add(1, Ordering::SeqCst) + 1;
+        let plan = *self.shared.plan.lock().unwrap();
+        if plan.park_before == Some(n) {
+            let mut park = self.shared.park.lock().unwrap();
+            if !park.released {
+                park.at = Some(n);
+                self.shared.parked.notify_all();
+                drop(
+                    self.shared
+                        .parked
+                        .wait_while(park, |p| !p.released)
+                        .unwrap(),
+                );
+            }
+            if self.shared.frozen.load(Ordering::SeqCst) {
+                self.shared.log.lock().unwrap().push(Op::Rejected);
+                return Err(Self::frozen_err());
+            }
+        }
         self.shared.log.lock().unwrap().push(op);
         Ok(n)
     }

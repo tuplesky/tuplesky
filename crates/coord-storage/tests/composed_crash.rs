@@ -25,15 +25,24 @@
 //! created is the initialization path's.
 //!
 //! **What it covers, and what it does not** (#212 review):
-//! - The workload calls the synchronous `flush`: each step's journal group
-//!   is written and synced, then materialized, before the next step. So at
-//!   every journal crash point the projection has nothing unsynced, and at
-//!   every projection crash point the journal's log is synced. Each crash
-//!   leaves one device dirty and the other clean; no crash has an unsynced
-//!   journal tail and an uncommitted projection at once. `coordd` runs the
-//!   appender and the materializer as a pipeline, and a workload driven
-//!   that way, with steps in flight before a sync completes, is what would
-//!   reach that state. It is task-j05's remaining work.
+//! - The first workload calls the synchronous `flush`: each step's
+//!   journal group is written and synced, then materialized, before the
+//!   next step. So at every journal crash point the projection has
+//!   nothing unsynced, and at every projection crash point the journal's
+//!   log is synced. Each crash leaves one device dirty and the other
+//!   clean.
+//! - **Both devices dirty at once** (task-j05 step 3's remaining case).
+//!   The second workload ([`pipelined_workload`]) drives the store as
+//!   `coordd` does, with the appends and the commits lent out: step 2's
+//!   durable commit runs on a thread of its own and is held before each
+//!   of its projection operations in turn, with what it wrote before
+//!   that unsynced, while step 3's group is appended on the test's
+//!   thread and crashed at each of its operations. The hold is the redb
+//!   kit's `park_before`; the schedule is the test's, not the threads'.
+//!   Most such crashes leave both devices with unsynced operations, and
+//!   the tests count them and assert some do. The append's span is the
+//!   group's write and its sync, so the crash falls between them or after
+//!   the sync.
 //! - Under `replay` the projection's working commits do no I/O; it writes
 //!   at its durable commits, which here fall in one step and at the close.
 //! - One small log (no rotation, no checkpoint), and four steps. The
@@ -655,4 +664,250 @@ fn a_sync_the_journal_lied_about_is_caught_though_no_flush_returned() {
     );
     assert!(unreturned > 0, "every lie was followed by a returned flush");
     assert!(caught > 0, "no lie was caught");
+}
+
+/// What one pipelined boot saw ([`pipelined_workload`]).
+#[derive(Debug, Default)]
+struct PipelinedBoot {
+    boot: Boot,
+    /// The projection's counted operations in step 2's commit and the
+    /// journal's in step 3's append, unfaulted (the probe's).
+    spans: (u64, u64),
+    /// Whether the commit's writer reached its hold.
+    parked: bool,
+    /// Whether both devices held unsynced operations when the power was
+    /// cut.
+    both_dirty: bool,
+}
+
+/// The workload driven as `coordd` drives the store (task-j05 step 3's
+/// remaining case, both devices dirty at once): the journal's appends
+/// and the projection's commits are lent out, so a step's commit runs
+/// while the next step's group is written.
+///
+/// Step 1 is journaled and materialized with the synchronous `flush`.
+/// Then the store is pipelined, with the manual appender and
+/// materializer: step 2's group is appended and taken back, and its
+/// commit (durable: under `replay` one is asked for) handed off; step 3's
+/// group is lent to the appender. The commit runs on a thread of its own
+/// and is held before its `park`th projection operation, with what it
+/// wrote before that unsynced; the append runs on this thread with a
+/// crash after its `crash`th journal operation. The crash halts both
+/// devices, the commit is let go and fails, and the boot ends.
+///
+/// With neither, the run is the probe: the commit runs whole, then the
+/// append, both are taken back, and the spans are counted.
+fn pipelined_workload(
+    journal_dir: &Path,
+    replay: Option<DurableCadence>,
+    park: Option<u64>,
+    crash: Option<u64>,
+) -> (PipelinedBoot, Arc<jkit::Shared>, Arc<rkit::Shared>) {
+    use coord_storage::pipeline::{ManualAppender, ManualMaterializer};
+    let power = Arc::new(AtomicBool::new(false));
+    let (fs, journal_kit) = jkit::FaultFs::with_power(jkit::FaultPlan::default(), power.clone());
+    let (backend, projection_kit) =
+        rkit::FaultBackend::with_power(Vec::new(), rkit::FaultPlan::default(), power.clone());
+    let mut run = PipelinedBoot::default();
+    let ran = catch_unwind(AssertUnwindSafe(|| {
+        let journal = RaftEngineJournal::create_with_file_system(
+            journal_dir,
+            identity(),
+            &JournalOptions::default(),
+            fs,
+        )
+        .unwrap();
+        let engine = RedbEngine::create_on_backend(backend, CACHE).unwrap();
+        let mut store = JournaledStore::open(
+            journal,
+            CLUSTER,
+            REPLICA,
+            inc(),
+            FIRST_BOOT,
+            JournalLimits::default(),
+        )
+        .unwrap();
+        if let Some(cadence) = replay {
+            store.replay_projection(cadence).unwrap();
+        }
+        store.attach(A, shard(), engine).unwrap();
+        let boot = &mut run.boot;
+        boot.setup = (journal_kit.ops(), projection_kit.ops());
+        let mut barriers = BarrierAllocator::new(inc(), FIRST_BOOT);
+
+        // Step 1, synchronously.
+        boot.attempted = 1;
+        boot.step_starts.push(journal_kit.log().len());
+        assert!(submit_step(&mut store, &mut barriers, 1));
+        store.flush().unwrap();
+        boot.acked = 1;
+
+        let (appender, appends) = ManualAppender::new();
+        store.pipeline_journal(Box::new(appender)).unwrap();
+        let (materializer, commits) = ManualMaterializer::new();
+        store.pipeline(Box::new(materializer)).unwrap();
+
+        // Step 2: journaled and taken back, its commit handed off.
+        boot.attempted = 2;
+        boot.step_starts.push(journal_kit.log().len());
+        assert!(submit_step(&mut store, &mut barriers, 2));
+        store.append().unwrap();
+        assert!(appends.run(), "step 2's group was lent");
+        store.take_back_append().unwrap();
+        boot.acked = 2;
+        if replay.is_some() {
+            store.request_durable_projection();
+        }
+        store.hand_off().unwrap();
+        assert_eq!(commits.waiting(), 1, "step 2's commit was handed off");
+
+        // Step 3: lent to the appender, not started.
+        boot.attempted = 3;
+        boot.step_starts.push(journal_kit.log().len());
+        assert!(submit_step(&mut store, &mut barriers, 3));
+        store.append().unwrap();
+        assert!(appends.waiting(), "step 3's group was lent");
+
+        let marks = (journal_kit.ops(), projection_kit.ops());
+        if let Some(j) = park {
+            projection_kit.set_plan(rkit::FaultPlan {
+                park_before: Some(marks.1 + j),
+                ..rkit::FaultPlan::default()
+            });
+        }
+        if let Some(k) = crash {
+            journal_kit.set_plan(jkit::FaultPlan {
+                crash_after: Some(marks.0 + k),
+                ..jkit::FaultPlan::default()
+            });
+        }
+        std::thread::scope(|scope| {
+            let committing = scope.spawn(|| commits.run());
+            if park.is_some() {
+                run.parked = projection_kit
+                    .wait_parked(std::time::Duration::from_secs(30))
+                    .is_some();
+            } else {
+                // The probe: the commit first, whole.
+                while !committing.is_finished() {
+                    std::thread::yield_now();
+                }
+            }
+            assert!(appends.run(), "step 3's append ran");
+            run.both_dirty = power.load(Ordering::SeqCst)
+                && journal_kit.unsynced() > 0
+                && projection_kit.unsynced() > 0;
+            projection_kit.release();
+            assert!(committing.join().unwrap(), "step 2's commit ran");
+        });
+        if park.is_none() && crash.is_none() {
+            run.spans = (projection_kit.ops() - marks.1, journal_kit.ops() - marks.0);
+            store.take_back_append().unwrap();
+            store.drain().unwrap();
+            run.boot.acked = 3;
+        }
+        let (journal, engines) = store.into_parts();
+        drop(journal);
+        drop(engines);
+    }));
+    if ran.is_err() {
+        assert!(
+            power.load(Ordering::SeqCst),
+            "the boot panicked without a crash"
+        );
+    }
+    run.boot.durable = durable_steps(&run.boot.step_starts, &journal_kit.log());
+    (run, journal_kit, projection_kit)
+}
+
+/// Both devices dirty at once: every hold point of step 2's commit
+/// against every crash point of step 3's append, under each tail.
+fn pipelined_matrix(replay: Option<DurableCadence>) {
+    let probe = tempfile::tempdir().unwrap();
+    let (unfaulted, _, _) = pipelined_workload(&probe.path().join("journal"), replay, None, None);
+    assert_eq!(
+        unfaulted.boot.acked, 3,
+        "the workload runs to the end unfaulted"
+    );
+    let (commit_ops, append_ops) = unfaulted.spans;
+    assert!(
+        commit_ops > 1 && append_ops > 1,
+        "the commit spans {commit_ops} operations and the append {append_ops}"
+    );
+    let (mut cases, mut both_dirty, mut lost_unacked) = (0, 0, 0);
+    for j in 1..=commit_ops {
+        for k in 1..=append_ops {
+            for tail in [
+                (jkit::Tail::None, rkit::Tail::None),
+                (jkit::Tail::All, rkit::Tail::All),
+                (
+                    jkit::Tail::SeededSectors(j * 1000 + k),
+                    rkit::Tail::Seeded(j * 1000 + k),
+                ),
+            ] {
+                let case = format!(
+                    "commit held at {j} of {commit_ops}, append crash at {k} of {append_ops}, {:?}",
+                    tail.0
+                );
+                let dir = tempfile::tempdir().unwrap();
+                let journal_dir = dir.path().join("journal");
+                let (run, journal_kit, projection_kit) =
+                    pipelined_workload(&journal_dir, replay, Some(j), Some(k));
+                assert!(run.parked, "{case}: the commit never reached its hold");
+                assert!(
+                    journal_kit.is_frozen() && projection_kit.is_frozen(),
+                    "{case}: one crash halts both devices"
+                );
+                journal_kit.materialize(tail.0).unwrap();
+                let image = projection_kit.crash_image(tail.1);
+                let reference_dir = dir.path().join("reference");
+                copy_tree(&journal_dir, &reference_dir);
+                let recovered = recover(&journal_dir, image, replay);
+                let replayed = recover(&reference_dir, Vec::new(), replay);
+                assert_eq!(
+                    recovered, replayed,
+                    "{case}: the recovered projection is the journal's state"
+                );
+                check_steps(&recovered, &run.boot, &case);
+                cases += 1;
+                if run.both_dirty {
+                    both_dirty += 1;
+                }
+                let kept = recovered
+                    .iter()
+                    .filter(|(c, ..)| *c == Collection::KvCurrentV1.id().0)
+                    .count() as u64;
+                if kept < run.boot.attempted {
+                    lost_unacked += 1;
+                }
+            }
+        }
+    }
+    eprintln!(
+        "pipelined matrix ({}): {cases} crashes (commit held at each of {commit_ops} \
+         operations, append crashed at each of {append_ops}); {both_dirty} with both devices \
+         dirty at the crash, {lost_unacked} lost step 3",
+        if replay.is_some() { "replay" } else { "strict" },
+    );
+    assert!(both_dirty > 0, "no crash left both devices dirty");
+    assert!(lost_unacked > 0, "no crash lost the step in flight");
+}
+
+/// Both devices dirty at once, under the strict profile: step 2's
+/// durable commit is held part-written while step 3's group is written,
+/// and the crash falls in that group's append.
+#[test]
+fn a_crash_with_a_commit_and_the_next_group_both_in_flight_recovers_every_acknowledged_step() {
+    pipelined_matrix(None);
+}
+
+/// The same under the replay-backed profile, with step 2's commit a
+/// durable one.
+#[test]
+fn a_crash_with_a_commit_and_the_next_group_both_in_flight_under_replay_recovers_every_acknowledged_step()
+ {
+    pipelined_matrix(Some(DurableCadence {
+        commits: NonZeroU32::new(3).unwrap(),
+        records: NonZeroU32::new(u32::MAX).unwrap(),
+    }));
 }
