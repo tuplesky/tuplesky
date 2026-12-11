@@ -4208,21 +4208,21 @@ fn response_of_frame(frame: &coord_types::wire_v1::Frame) -> coord_types::wire_v
 /// them), so here it is always there; the absent case is step 6's, on a
 /// file system that drops what was not synced.
 #[cfg(debug_assertions)]
-async fn a_journal_sync_that_fails_stops_the_service(name: &str, replay: bool) {
+async fn a_journal_sync_that_fails_stops_the_service(name: &str, profile: &str) {
     let dir = workspace(name);
     let ca = credentials(&dir, 1, coord_types::wire_v1::PeerRole::Voter);
     genesis_of(&dir, 1, Some(&ca.node_spki));
     let ring = sts_keys(&dir);
     let path = config_only(&dir);
-    if replay {
-        let text = std::fs::read_to_string(&path).expect("read");
-        let text = text.replace(
-            "[journal]\nroot",
-            "[journal]\nprofile = \"journaled-replay-v1\"\nroot",
-        );
-        assert!(text.contains("journaled-replay-v1"), "{text}");
-        std::fs::write(&path, text).expect("write");
-    }
+    // The profile is written in either case, so neither run depends on
+    // which profile is the default.
+    let text = std::fs::read_to_string(&path).expect("read");
+    let text = text.replace(
+        "[journal]\nroot",
+        &format!("[journal]\nprofile = \"{profile}\"\nroot"),
+    );
+    assert!(text.contains(profile), "{text}");
+    std::fs::write(&path, text).expect("write");
     assert_eq!(run(&path, &["init"]).code, Some(0));
 
     let before: u64 = std::env::var("SYNCFAIL_BEFORE")
@@ -4256,8 +4256,11 @@ async fn a_journal_sync_that_fails_stops_the_service(name: &str, replay: bool) {
             daemon.said()
         );
     }
-    // The marked put: its journal group's sync is the one that fails, so
-    // it must never be answered as done.
+    // The marked put: its journal group's sync is the one that fails.
+    // Accepted: no answer, a lost connection, or an outcome the service
+    // leaves unresolved. Any established outcome, success or error, would
+    // tell the caller the command executed (wire-v1), and nothing that
+    // waited on this sync may say so.
     let marked = before + 1;
     let answer = try_ask(
         &caller.connection,
@@ -4265,12 +4268,13 @@ async fn a_journal_sync_that_fails_stops_the_service(name: &str, replay: bool) {
     )
     .await;
     if let Ok(Some(answer)) = &answer {
+        let outcome = response_of(answer).outcome;
         assert!(
-            !matches!(
-                response_of(answer).outcome,
-                coord_types::wire_v1::OutcomeV1::Ok { .. }
+            matches!(
+                outcome,
+                coord_types::wire_v1::OutcomeV1::Pending | coord_types::wire_v1::OutcomeV1::Unknown
             ),
-            "the put whose sync failed was answered as done\n{}",
+            "the put whose sync failed was answered {outcome:?}\n{}",
             daemon.said()
         );
     }
@@ -4292,24 +4296,22 @@ async fn a_journal_sync_that_fails_stops_the_service(name: &str, replay: bool) {
         !status.success(),
         "it ended as if nothing failed: {status:?}"
     );
-    // Its stderr is read on another thread: wait for the reason to have
-    // arrived rather than read it the moment the process is gone.
-    assert!(
-        daemon.waits_until(10, |said| said
-            .contains(coord_journal_raft_engine::INJECTED_SYNC_FAILURE)),
-        "the reason is not in what it said\n{}",
-        daemon.said()
-    );
-    let said = daemon.said();
+    // Its stderr is read on another thread: wait for the whole reason to
+    // have arrived rather than read it the moment the process is gone.
     // At the pinned engine the appender thread's panic is not unwound to
     // the domain thread: a destructor syncs again during the unwind and
-    // panics, and the process aborts there. So the process ends at the
-    // failed sync itself, and the reason it gives is the engine's panic.
+    // panics, and the process aborts there (SIGABRT), at the failed sync
+    // itself, with the engine's panic as the reason. Where the panic does
+    // unwind, the domain thread's own line carries the appender's reason.
     use std::os::unix::process::ExitStatusExt as _;
+    let aborted = status.signal() == Some(6);
     assert!(
-        status.signal() == Some(6) // SIGABRT
-            || said.contains("the appender thread ended with an append out:"),
-        "it ended some other way: {status:?}\n{said}"
+        daemon.waits_until(10, |said| said
+            .contains(coord_journal_raft_engine::INJECTED_SYNC_FAILURE)
+            && (aborted
+                || said.contains("the appender thread ended with an append out:"))),
+        "it ended some other way: {status:?}\n{}",
+        daemon.said()
     );
     drop(caller);
     drop(daemon);
@@ -4353,13 +4355,13 @@ async fn a_journal_sync_that_fails_stops_the_service(name: &str, replay: bool) {
 #[cfg(debug_assertions)] // The failpoint is compiled out of a release build.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_journal_sync_that_fails_stops_the_service_and_loses_no_answer_under_strict() {
-    a_journal_sync_that_fails_stops_the_service("syncfail-strict", false).await;
+    a_journal_sync_that_fails_stops_the_service("syncfail-strict", "journaled-strict-v1").await;
 }
 
 #[cfg(debug_assertions)] // The failpoint is compiled out of a release build.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_journal_sync_that_fails_stops_the_service_and_loses_no_answer_under_replay() {
-    a_journal_sync_that_fails_stops_the_service("syncfail-replay", true).await;
+    a_journal_sync_that_fails_stops_the_service("syncfail-replay", "journaled-replay-v1").await;
 }
 
 /// A running node publishes its own recovery baseline, reclaims the
