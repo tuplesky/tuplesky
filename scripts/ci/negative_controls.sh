@@ -49,16 +49,23 @@ CASES=(
 )
 
 wanted=("$@")
-# Every name asked for must be a control: a typo or a former name would
-# otherwise be skipped, and the run pass on the rest.
-known=" "
+# Every name asked for must be a control, compared whole: a typo, a
+# former name or two names in one argument would otherwise be skipped,
+# and the run pass on the rest.
+known=()
 for case in "${CASES[@]}"; do
-  [[ "$known" == *" ${case%%|*} "* ]] || known+="${case%%|*} "
+  name=${case%%|*}
+  [[ " ${known[*]} " == *" $name "* ]] || known+=("$name")
 done
+is_control() {
+  local c
+  for c in "${known[@]}"; do [ "$c" = "$1" ] && return 0; done
+  return 1
+}
 unknown=0
 for name in "${wanted[@]}"; do
-  if [[ "$known" != *" $name "* ]]; then
-    echo "ERROR   $name is not a control; the controls are:$known"
+  if ! is_control "$name"; then
+    echo "ERROR   '$name' is not a control; the controls are: ${known[*]}"
     unknown=$((unknown + 1))
   fi
 done
