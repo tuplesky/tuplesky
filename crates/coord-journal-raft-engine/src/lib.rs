@@ -38,7 +38,7 @@ pub mod journal;
 pub mod metadata;
 
 pub use codec::{RecordCodec, RecordExt};
-pub use failpoint::{FailpointFs, INJECTED_SYNC_FAILURE};
+pub use failpoint::{FailpointFs, INJECTED_SYNC_FAILURE, JournalIo, JournalIoHook};
 pub use guard::{SECTOR_BYTES, TailGuard, TailRefused, tail_refusal};
 pub use journal::{
     DirSync, JournalIdentity, JournalOptions, OpenError, RaftEngineJournal, RecoveryPolicy,

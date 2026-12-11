@@ -727,9 +727,9 @@ fn initialize_database(
     if db_path.exists() {
         return Err(OpenError::AlreadyInitialized);
     }
-    let db = redb::Database::builder()
-        .set_cache_size(options.cache_bytes)
-        .create(&db_path)
+    let mut builder = redb::Database::builder();
+    builder.set_cache_size(options.cache_bytes);
+    let db = crate::io_hook::open_file(&builder, &db_path, true)
         .map_err(|e| OpenError::Database(e.to_string()))?;
     {
         let mut txn = db
@@ -910,21 +910,23 @@ fn open_verified_database(
     let rolled_back = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let seen = rolled_back.clone();
     let db = unwinding("open", || {
-        redb::Database::builder()
+        let mut builder = redb::Database::builder();
+        builder
             .set_cache_size(options.cache_bytes)
             .set_check_integrity_on_open(true)
             .set_repair_callback(move |session| {
                 if rollback_reported(session.progress()) {
                     seen.store(true, std::sync::atomic::Ordering::Relaxed);
                 }
-            })
-            .open(db_path)
-            .map_err(|e| match OpenError::from_database(e) {
+            });
+        crate::io_hook::open_file(&builder, db_path, false).map_err(|e| {
+            match OpenError::from_database(e) {
                 OpenError::DatabaseUnreadable(m) => {
                     OpenError::DatabaseUnreadable(format!("integrity: {m}"))
                 }
                 other => other,
-            })
+            }
+        })
     })?;
     let read = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         #[cfg(test)]

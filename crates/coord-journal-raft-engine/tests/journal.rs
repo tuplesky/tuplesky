@@ -1221,3 +1221,49 @@ fn a_carried_stream_opens_before_its_new_generation_has_written() {
     assert_eq!(mappings, vec![carried]);
     assert_eq!(read_all(&reopened, streams[0].id).len(), 2);
 }
+
+// ---------------------------------------------------------------------------
+// The failpoint file system's hook (task-j05 step 6)
+// ---------------------------------------------------------------------------
+
+/// The hook sees each write and each sync of the journal's files before
+/// it reaches the kernel, and a durable append makes at least one of
+/// each: a test that kills the process from the hook can land before
+/// either.
+#[test]
+fn the_failpoint_hook_sees_every_write_and_sync() {
+    use coord_journal_raft_engine::{FailpointFs, JournalIo};
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    let writes = Arc::new(AtomicU64::new(0));
+    let syncs = Arc::new(AtomicU64::new(0));
+    let (w, s) = (Arc::clone(&writes), Arc::clone(&syncs));
+    let fs = FailpointFs::new(None).with_hook(Arc::new(move |io| match io {
+        JournalIo::Write => {
+            w.fetch_add(1, Ordering::SeqCst);
+        }
+        JournalIo::Sync => {
+            s.fetch_add(1, Ordering::SeqCst);
+        }
+    }));
+    let dir = tempfile::tempdir().unwrap();
+    let (mut journal, _allocator, streams) = create(&dir.path().join("j"), Arc::new(fs), &[1]);
+    let (writes_before, syncs_before) =
+        (writes.load(Ordering::SeqCst), syncs.load(Ordering::SeqCst));
+    journal
+        .append_group(&group(vec![(
+            barrier(1),
+            streams[0].id,
+            vec![genesis(streams[0].origin)],
+        )]))
+        .unwrap();
+    assert!(
+        writes.load(Ordering::SeqCst) > writes_before,
+        "the append wrote nothing the hook saw"
+    );
+    assert!(
+        syncs.load(Ordering::SeqCst) > syncs_before,
+        "the append synced nothing the hook saw"
+    );
+    assert_eq!(read_all(&journal, streams[0].id).len(), 1);
+}

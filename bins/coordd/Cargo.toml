@@ -60,6 +60,7 @@ rustls.workspace = true
 mimalloc.workspace = true
 
 [dev-dependencies]
+coord-oracle.workspace = true
 coord-sdk.workspace = true
 coord-state.workspace = true
 postcard.workspace = true
