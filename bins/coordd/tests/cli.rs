@@ -8602,6 +8602,14 @@ async fn voters_killed_mid_write_keep_every_answer(
         std::fs::write(config, text).expect("write");
         assert_eq!(run(config, &["init"]).code, Some(0));
     }
+    if lazyfs.is_some() {
+        // What the operator wrote before the first start -- configuration,
+        // keys, certificates -- is on disk before any power is lost, as on
+        // a real node; only what the voters write after is the test's.
+        for config in &cluster.configs {
+            sync_tree(config.parent().expect("node dir"));
+        }
+    }
     let seed: u64 = std::env::var("KILL_SEED")
         .ok()
         .and_then(|v| v.parse().ok())
@@ -8979,6 +8987,23 @@ impl LazyFs {
         }
         eprintln!("n{n}: unsynced writes dropped");
     }
+}
+
+/// Sync every file and directory under `dir`, and `dir` itself.
+fn sync_tree(dir: &Path) {
+    for entry in std::fs::read_dir(dir).expect("read dir") {
+        let path = entry.expect("entry").path();
+        if path.is_dir() && !path.is_symlink() {
+            sync_tree(&path);
+        } else if path.is_file() {
+            std::fs::File::open(&path)
+                .and_then(|f| f.sync_all())
+                .unwrap_or_else(|e| panic!("sync {}: {e}", path.display()));
+        }
+    }
+    std::fs::File::open(dir)
+        .and_then(|d| d.sync_all())
+        .unwrap_or_else(|e| panic!("sync {}: {e}", dir.display()));
 }
 
 /// Remove everything inside `dir`, leaving `dir` itself, which may be a
