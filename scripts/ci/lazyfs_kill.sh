@@ -19,7 +19,17 @@ LAZYFS_COMMIT=3edad01aa936b81fed9bd64e47e725fc5ef6c977
 repo=$(cd "$(dirname "$0")/../.." && pwd)
 # A directory of this invocation's own: another run on the same machine
 # keeps its mounts and backing files.
+# Its path is resolved (pwd -P) and kept free of the characters the
+# kernel's mount table escapes, so the table can be read for it below.
 work=$(mktemp -d "${RUNNER_TEMP:-/tmp}/lazyfs-kill.XXXXXX")
+work=$(cd "$work" && pwd -P)
+case $work in
+  *[[:space:]\\]*)
+    echo "refusing a work directory the mount table would escape: $work" >&2
+    rmdir "$work"
+    exit 1
+    ;;
+esac
 root=$work/mounts
 mkdir -p "$root"
 
@@ -37,17 +47,26 @@ cleanup() {
     fi
   done
   for n in 1 2 3; do
-    mountpoint -q "$root/n$n" 2>/dev/null && fusermount3 -u "$root/n$n" 2>/dev/null || true
+    fusermount3 -u "$root/n$n" 2>/dev/null || true
   done
   for pid in "${pids[@]}"; do kill "$pid" 2>/dev/null || true; done
   for pid in "${pids[@]}"; do wait "$pid" 2>/dev/null || true; done
-  local mounted=0
-  for n in 1 2 3; do
-    if mountpoint -q "$root/n$n" 2>/dev/null; then
-      echo "$root/n$n is still mounted" >&2
+  # Whether a mount remains is read from the kernel's mount table, not
+  # from stat: a FUSE mount whose daemon is gone answers stat with
+  # ENOTCONN, which `mountpoint` reports as not mounted. Any mount at or
+  # under the run's directory keeps it, and so does a table that cannot
+  # be read.
+  local mounted=0 left
+  if left=$(awk -v w="$work" '$5 == w || index($5, w "/") == 1 { print $5 }' /proc/self/mountinfo); then
+    if [ -n "$left" ]; then
+      echo "still mounted:" >&2
+      echo "$left" >&2
       mounted=1
     fi
-  done
+  else
+    echo "could not read the mount table" >&2
+    mounted=1
+  fi
   if [ "$mounted" -eq 0 ]; then
     rm -rf "$work"
   else
