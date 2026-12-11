@@ -2323,25 +2323,31 @@ namespace = "5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e"
     /// projection is behind the baseline its predecessor published. The
     /// baseline is the predecessor's (incarnation 1), the replacement
     /// starts at incarnation 2 with the adoption pending, and the
-    /// projection is readable but behind that baseline. Under `strict`
-    /// the start refuses it. Under `replay` the predecessor's baseline is
-    /// found and reinstalled, the adoption proceeds on it, and the next
-    /// start -- after the adoption, before this incarnation publishes
-    /// anything -- still selects the predecessor's baseline and serves
-    /// (task-d117 step 2 selects a pointer of an earlier incarnation of
-    /// the same stream), rather than checking into the retired prefix.
+    /// projection is readable but behind that baseline. Each profile gets
+    /// its own fixture, so each start finds the journal and the manifest
+    /// both still at incarnation 1 (#374 review).
+    ///
+    /// The start adopts the stream first, then selects the newest pointer
+    /// of the stream at or below its incarnation -- the predecessor's
+    /// (task-d117 step 2) -- and only then checks the projection against
+    /// it. Under `strict` the check refuses it. Under `replay` the
+    /// predecessor's baseline is reinstalled in its place, and the next
+    /// start, before this incarnation publishes anything, selects that
+    /// baseline again and serves, rather than checking into the retired
+    /// prefix. (An unreadable projection takes another path: its
+    /// reinstall is staged at the open, before the adoption.)
     #[test]
     fn a_replacement_behind_its_predecessors_baseline_is_reinstalled_only_under_the_replay_profile()
     {
-        let dir = workspace("reinstall-predecessor");
-        let mut config = config(&dir);
         // The predecessor publishes at incarnation 1, then its projection
         // is put back behind that baseline.
-        let (durable, represented) = a_projection_behind_its_baseline(&config, &dir, 1);
+        let dir = workspace("reinstall-predecessor-strict");
+        let strict = config(&dir);
+        let (_, represented) = a_projection_behind_its_baseline(&strict, &dir, 1);
         assert!(represented > 0);
-        copy_tree(&dir.join("state"), &dir.join("state-behind"));
-
-        match serve(&config, 2).and_then(Opened::attach) {
+        let opened = serve(&strict, 2).expect("serve");
+        assert!(opened.adoption.is_some(), "no adoption was pending");
+        match opened.attach() {
             Err(StoreError::Refused { reason, .. }) => assert!(
                 reason.contains("does not continue the journal")
                     && reason.contains("the strict profile does not reinstall it"),
@@ -2350,12 +2356,13 @@ namespace = "5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e"
             Err(other) => panic!("strict refused for another reason: {other}"),
             Ok(_) => panic!("the strict profile attached a projection behind its baseline"),
         }
-        // Whatever the strict attempt touched, the replay start sees the
-        // same projection behind the same baseline.
-        std::fs::remove_dir_all(dir.join("state")).expect("remove");
-        std::fs::rename(dir.join("state-behind"), dir.join("state")).expect("put back");
+        let _ = std::fs::remove_dir_all(&dir);
 
+        let dir = workspace("reinstall-predecessor-replay");
+        let mut config = config(&dir);
         config.journal.profile = coord_daemon::config::JOURNAL_REPLAY_PROFILE.to_owned();
+        let (durable, represented) = a_projection_behind_its_baseline(&config, &dir, 1);
+        assert!(represented > 0);
         let opened = serve(&config, 2).expect("serve");
         assert!(opened.adoption.is_some(), "no adoption was pending");
         let storage = opened
