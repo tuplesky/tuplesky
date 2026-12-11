@@ -17,10 +17,11 @@ LAZYFS_REPO=https://github.com/dsrhaslab/lazyfs
 LAZYFS_COMMIT=3edad01aa936b81fed9bd64e47e725fc5ef6c977
 
 repo=$(cd "$(dirname "$0")/../.." && pwd)
-work=${RUNNER_TEMP:-/tmp}/lazyfs-kill
+# A directory of this invocation's own: another run on the same machine
+# keeps its mounts and backing files.
+work=$(mktemp -d "${RUNNER_TEMP:-/tmp}/lazyfs-kill.XXXXXX")
 root=$work/mounts
-rm -rf "$work"
-mkdir -p "$work" "$root"
+mkdir -p "$root"
 
 "$repo/scripts/ci/apt_install.sh" fuse3 libfuse3-dev cmake g++ pkg-config
 
@@ -88,5 +89,22 @@ done
 echo "three LazyFS mounts under $root"
 
 cd "$repo"
+# Both profiles must run and pass: a filter that matched one, or none,
+# would let the job pass on what is left.
+expected=(
+  voters_killed_mid_write_on_lazyfs_keep_every_answer_under_strict
+  voters_killed_mid_write_on_lazyfs_keep_every_answer_under_replay
+)
+log=$work/tests.log
+status=0
 COORDD_TEST_LAZYFS=$root cargo test --locked -p coordd --test cli \
-  voters_killed_mid_write_on_lazyfs -- --ignored --test-threads=1 --nocapture
+  voters_killed_mid_write_on_lazyfs -- --ignored --test-threads=1 --nocapture \
+  2>&1 | tee "$log" || status=$?
+[ "$status" -eq 0 ] || exit "$status"
+for test in "${expected[@]}"; do
+  grep -qxF "test $test ... ok" "$log" || {
+    echo "$test did not run and pass" >&2
+    exit 1
+  }
+done
+echo "both profiles passed on LazyFS"

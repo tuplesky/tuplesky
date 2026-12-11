@@ -8957,28 +8957,56 @@ impl LazyFs {
     }
 
     /// Drop every write voter `n`'s mount holds unsynced, and wait until
-    /// LazyFS says it has.
+    /// LazyFS says it has: one more `finished::clear-cache` than before
+    /// the command was sent. One deadline covers opening the fault FIFO,
+    /// sending the command and the acknowledgement, so a LazyFS that
+    /// stopped reading names the voter rather than hanging the test.
     fn clear_cache(&self, n: usize) {
+        use std::io::Write as _;
+        use std::os::unix::fs::OpenOptionsExt as _;
+        // Linux's O_NONBLOCK (the same on x86_64 and aarch64): an open
+        // for writing then fails at once, rather than blocking, while the
+        // FIFO has no reader.
+        const O_NONBLOCK: i32 = 0o4000;
         let done = self.root.join(format!("n{n}.done.log"));
-        let finished = || {
+        let finished = || -> usize {
             std::fs::read_to_string(&done)
-                .unwrap_or_default()
+                .unwrap_or_else(|e| panic!("n{n}'s completion log {}: {e}", done.display()))
                 .lines()
                 .filter(|l| *l == "finished::clear-cache")
                 .count()
         };
-        let before = finished();
-        {
-            use std::io::Write as _;
-            let mut fifo = std::fs::OpenOptions::new()
-                .write(true)
-                .open(self.root.join(format!("n{n}.fifo")))
-                .expect("the fault FIFO");
-            fifo.write_all(b"lazyfs::clear-cache\n")
-                .expect("the clear-cache command");
-        }
         let deadline = std::time::Instant::now() + Duration::from_secs(30);
-        while finished() == before {
+        let before = finished();
+        let fifo_path = self.root.join(format!("n{n}.fifo"));
+        let mut fifo = loop {
+            match std::fs::OpenOptions::new()
+                .write(true)
+                .custom_flags(O_NONBLOCK)
+                .open(&fifo_path)
+            {
+                Ok(fifo) => break fifo,
+                Err(e) => {
+                    assert!(
+                        std::time::Instant::now() < deadline,
+                        "n{n}'s LazyFS is not reading its fault FIFO: {e}"
+                    );
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+            }
+        };
+        fifo.write_all(b"lazyfs::clear-cache\n")
+            .unwrap_or_else(|e| panic!("n{n}'s clear-cache command: {e}"));
+        drop(fifo);
+        loop {
+            let now = finished();
+            assert!(
+                now >= before,
+                "n{n}'s completion log went back from {before} to {now}"
+            );
+            if now > before {
+                break;
+            }
             assert!(
                 std::time::Instant::now() < deadline,
                 "LazyFS did not finish clearing n{n}'s cache"
