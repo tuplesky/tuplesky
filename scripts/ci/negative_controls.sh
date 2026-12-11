@@ -49,7 +49,7 @@ CASES=(
   # Composed with the publication matrix (task-j05 step 3's open case): a
   # projection lost at a crash is no longer reinstalled, and the attach
   # refuses it behind the baseline where replay owes a reinstall.
-  "skip-replay-validation|coord-checkpoint|publication_crash|a_crash_at_every_step_of_a_publication_under_replay_leaves_a_baseline_that_loads|the projection lost (Empty): replay refused a Empty projection"
+  "skip-replay-validation|coord-checkpoint|publication_crash|a_crash_at_every_step_of_a_publication_under_replay_leaves_a_baseline_that_loads|the projection lost (Empty): owed Reinstall, refused"
 )
 
 wanted=("$@")

@@ -39,8 +39,10 @@
 //!   that unsynced, while step 3's group is appended on the test's
 //!   thread and crashed at each of its operations. The hold is the redb
 //!   kit's `park_before`; the schedule is the test's, not the threads'.
-//!   Most such crashes leave both devices with unsynced operations, and
-//!   the tests count them and assert some do. The append's span is the
+//!   The crashes after the group's write and before its sync leave both
+//!   devices dirty: the projection with unsynced operations, and step
+//!   3's group written to its log file with no sync of that file after.
+//!   The tests count them and assert some do. The append's span is the
 //!   group's write and its sync, so the crash falls between them or after
 //!   the sync.
 //! - Under `replay` the projection's working commits do no I/O; it writes
@@ -782,6 +784,11 @@ fn pipelined_workload(
             });
         }
         std::thread::scope(|scope| {
+            // However this closure ends, the held commit is let go before
+            // the scope joins it (#375 review): a panic in the append
+            // would otherwise leave it waiting for a release that never
+            // comes.
+            let _release = Release(&projection_kit);
             let committing = scope.spawn(|| commits.run());
             if park.is_some() {
                 run.parked = projection_kit
@@ -794,9 +801,14 @@ fn pipelined_workload(
                 }
             }
             assert!(appends.run(), "step 3's append ran");
+            // Both dirty: the projection holds unsynced operations (it has
+            // one file), and step 3's own group was written to its log file
+            // with no sync of that file after (#375 review: the journal's
+            // unsynced count sums every file it tracks).
+            let step_3 = *run.boot.step_starts.last().unwrap();
             run.both_dirty = power.load(Ordering::SeqCst)
-                && journal_kit.unsynced() > 0
-                && projection_kit.unsynced() > 0;
+                && projection_kit.unsynced() > 0
+                && written_unsynced(&journal_kit.log()[step_3..]);
             projection_kit.release();
             assert!(committing.join().unwrap(), "step 2's commit ran");
         });
@@ -818,6 +830,29 @@ fn pipelined_workload(
     }
     run.boot.durable = durable_steps(&run.boot.step_starts, &journal_kit.log());
     (run, journal_kit, projection_kit)
+}
+
+/// Lets a commit held by the redb kit's `park_before` go on when dropped.
+struct Release<'a>(&'a rkit::Shared);
+
+impl Drop for Release<'_> {
+    fn drop(&mut self) {
+        self.0.release();
+    }
+}
+
+/// Whether the last log-file write in `log` has no sync of the same file
+/// after it: the group it carried was written and is not durable.
+fn written_unsynced(log: &[jkit::Op]) -> bool {
+    let last_write = log.iter().enumerate().rev().find_map(|(at, op)| match op {
+        jkit::Op::Write { file, .. } if file.ends_with(".raftlog") => Some((at, file)),
+        _ => None,
+    });
+    last_write.is_some_and(|(at, written)| {
+        !log[at + 1..]
+            .iter()
+            .any(|op| matches!(op, jkit::Op::Sync { file } if file == written))
+    })
 }
 
 /// Both devices dirty at once: every hold point of step 2's commit
