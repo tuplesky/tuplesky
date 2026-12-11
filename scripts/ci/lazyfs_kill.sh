@@ -23,6 +23,40 @@ work=$(mktemp -d "${RUNNER_TEMP:-/tmp}/lazyfs-kill.XXXXXX")
 root=$work/mounts
 mkdir -p "$root"
 
+# From here on, whatever ends the run, its directory goes with it: the
+# logs are printed, this run's processes stopped and reaped, its mounts
+# taken down, and only then the directory removed. A mount that will not
+# come down keeps the directory, and its path is said.
+pids=()
+cleanup() {
+  local status=$?
+  for n in 1 2 3; do
+    if [ -f "$work/lazyfs-n$n.log" ]; then
+      echo "--- LazyFS n$n log (tail) ---"
+      tail -n 20 "$work/lazyfs-n$n.log" || true
+    fi
+  done
+  for n in 1 2 3; do
+    mountpoint -q "$root/n$n" 2>/dev/null && fusermount3 -u "$root/n$n" 2>/dev/null || true
+  done
+  for pid in "${pids[@]}"; do kill "$pid" 2>/dev/null || true; done
+  for pid in "${pids[@]}"; do wait "$pid" 2>/dev/null || true; done
+  local mounted=0
+  for n in 1 2 3; do
+    if mountpoint -q "$root/n$n" 2>/dev/null; then
+      echo "$root/n$n is still mounted" >&2
+      mounted=1
+    fi
+  done
+  if [ "$mounted" -eq 0 ]; then
+    rm -rf "$work"
+  else
+    echo "kept $work: a mount under it did not come down" >&2
+  fi
+  exit "$status"
+}
+trap cleanup EXIT
+
 "$repo/scripts/ci/apt_install.sh" fuse3 libfuse3-dev cmake g++ pkg-config
 
 git clone --quiet "$LAZYFS_REPO" "$work/src"
@@ -34,19 +68,6 @@ lazyfs=$work/src/lazyfs/build/lazyfs
 
 grep -q '^user_allow_other' /etc/fuse.conf 2>/dev/null ||
   echo user_allow_other | sudo tee -a /etc/fuse.conf >/dev/null
-
-pids=()
-cleanup() {
-  for n in 1 2 3; do
-    fusermount3 -u "$root/n$n" 2>/dev/null || true
-  done
-  for pid in "${pids[@]}"; do kill "$pid" 2>/dev/null || true; done
-  for n in 1 2 3; do
-    echo "--- LazyFS n$n log (tail) ---"
-    tail -n 20 "$work/lazyfs-n$n.log" 2>/dev/null || true
-  done
-}
-trap cleanup EXIT
 
 for n in 1 2 3; do
   mkdir -p "$root/n$n" "$work/backing$n"

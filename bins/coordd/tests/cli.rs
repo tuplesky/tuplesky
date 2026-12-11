@@ -8964,10 +8964,9 @@ impl LazyFs {
     fn clear_cache(&self, n: usize) {
         use std::io::Write as _;
         use std::os::unix::fs::OpenOptionsExt as _;
-        // Linux's O_NONBLOCK (the same on x86_64 and aarch64): an open
-        // for writing then fails at once, rather than blocking, while the
-        // FIFO has no reader.
-        const O_NONBLOCK: i32 = 0o4000;
+        // Nonblocking: an open for writing then fails at once, rather
+        // than blocking, while the FIFO has no reader.
+        let nonblock = i32::try_from(rustix::fs::OFlags::NONBLOCK.bits()).expect("a flag");
         let done = self.root.join(format!("n{n}.done.log"));
         let finished = || -> usize {
             std::fs::read_to_string(&done)
@@ -8982,7 +8981,7 @@ impl LazyFs {
         let mut fifo = loop {
             match std::fs::OpenOptions::new()
                 .write(true)
-                .custom_flags(O_NONBLOCK)
+                .custom_flags(nonblock)
                 .open(&fifo_path)
             {
                 Ok(fifo) => break fifo,
