@@ -276,9 +276,18 @@ fn journal_file_system() -> std::sync::Arc<coord_journal_raft_engine::FailpointF
     static FS: std::sync::OnceLock<std::sync::Arc<coord_journal_raft_engine::FailpointFs>> =
         std::sync::OnceLock::new();
     std::sync::Arc::clone(FS.get_or_init(|| {
-        std::sync::Arc::new(coord_journal_raft_engine::FailpointFs::new(
-            journal_sync_failure_marker(),
-        ))
+        let fs = coord_journal_raft_engine::FailpointFs::new(journal_sync_failure_marker());
+        std::sync::Arc::new(match kill_point() {
+            Some(point) if point.site.is_journal() => fs.with_hook(std::sync::Arc::new(
+                |io: coord_journal_raft_engine::JournalIo| {
+                    reached(match io {
+                        coord_journal_raft_engine::JournalIo::Write => KillSite::JournalWrite,
+                        coord_journal_raft_engine::JournalIo::Sync => KillSite::JournalSync,
+                    })
+                },
+            )),
+            _ => fs,
+        })
     }))
 }
 
@@ -301,6 +310,140 @@ fn journal_sync_failure_marker() -> Option<Vec<u8>> {
 #[cfg(not(debug_assertions))]
 fn journal_sync_failure_marker() -> Option<Vec<u8>> {
     None
+}
+
+/// The environment variable that arms a kill point: `SITE:N`, where the
+/// process kills itself with `SIGKILL` just before the `N`th operation of
+/// `SITE` reaches the kernel (task-j05 step 6). `SITE` is `journal-write`,
+/// `journal-sync`, `projection-write` (a write or a length change of the
+/// projection's file) or `projection-sync`. A test's knob, compiled out
+/// of a release build as [`FAIL_JOURNAL_SYNC_AFTER_WRITE_OF`] is.
+pub const KILL_AT: &str = "COORDD_TEST_KILL_AT";
+
+/// Where a kill point counts (see [`KILL_AT`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KillSite {
+    /// A write of a journal file.
+    JournalWrite,
+    /// A sync of a journal file.
+    JournalSync,
+    /// A write or a length change of the projection's file.
+    ProjectionWrite,
+    /// A sync of the projection's file.
+    ProjectionSync,
+}
+
+impl KillSite {
+    fn is_journal(self) -> bool {
+        matches!(self, KillSite::JournalWrite | KillSite::JournalSync)
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            KillSite::JournalWrite => "journal-write",
+            KillSite::JournalSync => "journal-sync",
+            KillSite::ProjectionWrite => "projection-write",
+            KillSite::ProjectionSync => "projection-sync",
+        }
+    }
+}
+
+/// An armed kill point: the site, the operation it kills before, and how
+/// many of the site's operations this process has made.
+#[derive(Debug)]
+struct KillPoint {
+    site: KillSite,
+    at: u64,
+    seen: std::sync::atomic::AtomicU64,
+}
+
+/// This process's kill point, if a test armed one.
+fn kill_point() -> Option<&'static KillPoint> {
+    static POINT: std::sync::OnceLock<Option<KillPoint>> = std::sync::OnceLock::new();
+    POINT.get_or_init(armed_kill_point).as_ref()
+}
+
+#[cfg(debug_assertions)]
+fn armed_kill_point() -> Option<KillPoint> {
+    let value = std::env::var(KILL_AT).ok()?;
+    let parsed = value.split_once(':').and_then(|(site, at)| {
+        let site = [
+            KillSite::JournalWrite,
+            KillSite::JournalSync,
+            KillSite::ProjectionWrite,
+            KillSite::ProjectionSync,
+        ]
+        .into_iter()
+        .find(|s| s.name() == site)?;
+        let at = at.parse::<u64>().ok().filter(|n| *n > 0)?;
+        Some((site, at))
+    });
+    match parsed {
+        Some((site, at)) => {
+            eprintln!(
+                "this process is killed before {} {at} ({KILL_AT})",
+                site.name()
+            );
+            Some(KillPoint {
+                site,
+                at,
+                seen: std::sync::atomic::AtomicU64::new(0),
+            })
+        }
+        None => {
+            eprintln!("{KILL_AT}={value:?} is not SITE:N; no kill point is armed");
+            None
+        }
+    }
+}
+
+/// A release build never arms a kill point.
+#[cfg(not(debug_assertions))]
+fn armed_kill_point() -> Option<KillPoint> {
+    None
+}
+
+/// Count an operation of `site`, and kill this process if it is the
+/// armed one.
+fn reached(site: KillSite) {
+    let Some(point) = kill_point() else { return };
+    if point.site != site {
+        return;
+    }
+    let n = point.seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+    if n == point.at {
+        eprintln!("killed before {} {n} ({KILL_AT})", site.name());
+        // SIGKILL, from outside: nothing of this process runs on, no
+        // destructor, no flush, as at any other kill.
+        let _ = std::process::Command::new("kill")
+            .args(["-KILL", &std::process::id().to_string()])
+            .status();
+        // The signal is delivered before `kill` returns; this thread
+        // never gets past here in the meantime.
+        loop {
+            std::thread::park();
+        }
+    }
+}
+
+/// Install the projection's half of the kill point, if one is armed:
+/// every generation this process opens after this runs under it.
+fn arm_projection_kill_point() {
+    if let Some(point) = kill_point()
+        && !point.site.is_journal()
+    {
+        let _ = coord_storage_redb::io_hook::set_io_hook(std::sync::Arc::new(
+            |io: coord_storage_redb::io_hook::ProjectionIo| {
+                reached(match io {
+                    coord_storage_redb::io_hook::ProjectionIo::Write
+                    | coord_storage_redb::io_hook::ProjectionIo::SetLen => {
+                        KillSite::ProjectionWrite
+                    }
+                    coord_storage_redb::io_hook::ProjectionIo::Sync => KillSite::ProjectionSync,
+                })
+            },
+        ));
+    }
 }
 
 /// This node's persistence: the journal is the record, `redb` the
@@ -450,6 +593,7 @@ pub fn open_storage_with(
     incarnation: ReplicaIncarnation,
     before_attach: impl FnOnce(&mut RedbEngine) -> Result<(), StoreError>,
 ) -> Result<Opened, StoreError> {
+    arm_projection_kill_point();
     let journal_root = root_path(&config.state_directory, &config.journal.root);
     let identity = JournalIdentity { cluster, replica };
     let options = JournalOptions::default();

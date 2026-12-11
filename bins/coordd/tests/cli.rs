@@ -1634,6 +1634,19 @@ fn leads_again(daemon: &Running) {
 /// Start `coordd` with `env` added to its environment and leave it
 /// serving.
 fn start_with(config: &Path, env: &[(&str, &str)]) -> Running {
+    launch(config, env, true)
+}
+
+/// [`start_with`] for a daemon that may end before it serves, such as one
+/// killed at a kill point during its boot (task-j05 step 6): one that
+/// ended is handed back as it is, with no api listener.
+#[cfg(debug_assertions)]
+fn start_may_end(config: &Path, env: &[(&str, &str)]) -> Running {
+    launch(config, env, false)
+}
+
+/// Start `coordd`; with `must_serve`, fail unless it comes to serve.
+fn launch(config: &Path, env: &[(&str, &str)], must_serve: bool) -> Running {
     use std::io::{BufRead, BufReader};
 
     let mut child = Command::new(binary())
@@ -1684,15 +1697,15 @@ fn start_with(config: &Path, env: &[(&str, &str)]) -> Running {
             held.push('\n');
         }
     });
-    let api = rx
-        .recv_timeout(Duration::from_secs(30))
-        .ok()
-        .flatten()
-        .unwrap_or_else(|| {
-            let _ = child.kill();
-            let said = said.lock().expect("not poisoned").clone();
-            panic!("coordd did not report a serving api listener within 30s:\n{said}")
-        });
+    let api = match rx.recv_timeout(Duration::from_secs(30)) {
+        Ok(None) if !must_serve => Some(std::net::SocketAddr::from(([0, 0, 0, 0], 0))),
+        other => other.ok().flatten(),
+    }
+    .unwrap_or_else(|| {
+        let _ = child.kill();
+        let said = said.lock().expect("not poisoned").clone();
+        panic!("coordd did not report a serving api listener within 30s:\n{said}")
+    });
     Running {
         child,
         api,
@@ -1886,6 +1899,11 @@ impl Caller {
 
     /// One `Put`, as a client would send it.
     fn put(&self, sequence: u64, key: &[u8], value: &[u8]) -> Vec<u8> {
+        self.put_acking(sequence, key, value, 0)
+    }
+
+    /// A put that acknowledges every result through `ack_through`.
+    fn put_acking(&self, sequence: u64, key: &[u8], value: &[u8], ack_through: u64) -> Vec<u8> {
         let mut logical = coord_types::logical_v1::LogicalRequest::new(
             coord_types::ids::NamespaceId([0x5e; 16]),
             coord_types::logical_v1::CanonicalOperation::Put(coord_types::logical_v1::PutOp {
@@ -1897,8 +1915,13 @@ impl Caller {
         );
         logical.canonicalize();
         coord_types::wire_v1::MessageV1::Request(
-            coord_types::wire_v1::RequestV1::new(self.invocation(sequence), &logical, 0, 0)
-                .expect("bounded"),
+            coord_types::wire_v1::RequestV1::new(
+                self.invocation(sequence),
+                &logical,
+                0,
+                ack_through,
+            )
+            .expect("bounded"),
         )
         .encode()
         .expect("bounded")
@@ -8357,4 +8380,492 @@ async fn the_runtime_runs_the_configured_number_of_workers() {
         .and_then(|n| n.parse().ok())
         .unwrap_or_else(|| std::thread::available_parallelism().map_or(1, |n| n.get()));
     assert_eq!(workers(&running[2]), default);
+}
+
+// ---------------------------------------------------------------------
+// Subprocess death under the oracles (task-j05 step 6).
+// ---------------------------------------------------------------------
+
+/// Whether `said` holds the line `coordd` prints as its kill point fires
+/// (`store.rs`, `reached`): a whole line, so the line announcing the
+/// armed point at startup, which contains the same words, is not taken
+/// for it.
+fn kill_fired(said: &str, site: &str, at: u64) -> bool {
+    let line = format!("killed before {site} {at} (COORDD_TEST_KILL_AT)");
+    said.lines().any(|l| l == line)
+}
+
+#[test]
+fn a_kill_counts_only_by_the_line_printed_as_it_fires() {
+    let announced = "this process is killed before journal-sync 1 (COORDD_TEST_KILL_AT)\n";
+    assert!(!kill_fired(announced, "journal-sync", 1));
+    let fired = format!("{announced}killed before journal-sync 1 (COORDD_TEST_KILL_AT)\n");
+    assert!(kill_fired(&fired, "journal-sync", 1));
+    assert!(!kill_fired(&fired, "journal-sync", 10));
+    assert!(!kill_fired(&fired, "journal-write", 1));
+}
+
+/// The kill points [`coordd`'s `COORDD_TEST_KILL_AT`] takes, each with the
+/// range a seeded kill picks its operation from: wide enough to land
+/// before, inside and after a publication at the test's cadence.
+#[cfg(debug_assertions)]
+const KILL_SITES: [(&str, u64); 4] = [
+    ("journal-write", 120),
+    ("journal-sync", 80),
+    ("projection-write", 120),
+    ("projection-sync", 30),
+];
+
+/// The most puts a round makes before it gives its kill point up: within
+/// the session's window with the round's retries.
+#[cfg(debug_assertions)]
+const PUTS_PER_ROUND: usize = 200;
+
+/// A small deterministic generator, so a failing seed runs again the
+/// same way (`KILL_SEED`).
+#[cfg(debug_assertions)]
+struct Lcg(u64);
+
+#[cfg(debug_assertions)]
+impl Lcg {
+    fn below(&mut self, n: u64) -> u64 {
+        self.0 = self
+            .0
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        (self.0 >> 33) % n
+    }
+}
+
+/// What the history records of one answer: the domain's revision and
+/// the outcome, in the oracle's terms.
+#[cfg(debug_assertions)]
+fn observed(answer: &coord_types::wire_v1::Frame) -> Option<coord_oracle::ModelResponse> {
+    let response = response_of(answer);
+    let coord_types::wire_v1::OutcomeV1::Ok { result, .. } = &response.outcome else {
+        return None;
+    };
+    let decoded: coord_state::Response =
+        postcard::from_bytes(result.as_slice()).expect("the result decodes");
+    let entry = |e: &coord_state::KvEntry| coord_oracle::KvEntry {
+        value: e.value.clone(),
+        create_revision: e.create_revision.get(),
+        mod_revision: e.mod_revision.get(),
+        version: e.version,
+        lease: e.lease.map(|l| l.0),
+    };
+    let outcome = match decoded.outcome {
+        coord_state::Outcome::Put { prev } => coord_oracle::Outcome::Put {
+            prev: prev.as_ref().map(entry),
+        },
+        coord_state::Outcome::Range { items, count, more } => coord_oracle::Outcome::Range {
+            items: items
+                .iter()
+                .map(|i| coord_oracle::RangeItem {
+                    key: i.key.clone(),
+                    entry: entry(&i.entry),
+                })
+                .collect(),
+            count,
+            more,
+        },
+        other => panic!("answered with {other:?}"),
+    };
+    Some(coord_oracle::ModelResponse {
+        revision: decoded.revision.get(),
+        outcome,
+    })
+}
+
+/// The history the oracles read: every invocation and every answer, in
+/// the order the test saw them.
+#[cfg(debug_assertions)]
+#[derive(Default)]
+struct Recorded {
+    history: coord_oracle::History,
+    tick: u64,
+    next: coord_oracle::OpId,
+}
+
+#[cfg(debug_assertions)]
+impl Recorded {
+    fn tick(&mut self) -> u64 {
+        self.tick += 1;
+        self.tick
+    }
+
+    /// Ask `frame` of `caller` as operation `op`, with retry identity
+    /// `retry`, and record it. The answer, if one came.
+    async fn ask(
+        &mut self,
+        caller: &Caller,
+        frame: &[u8],
+        retry: Option<u64>,
+        op: coord_types::logical_v1::CanonicalOperation,
+    ) -> Option<coord_oracle::ModelResponse> {
+        let id = self.next;
+        self.next += 1;
+        let tick = self.tick();
+        self.history.push(coord_oracle::Observation::Invoke {
+            id,
+            client: 0,
+            tick,
+            retry,
+            op,
+        });
+        let answer = try_ask(&caller.connection, frame).await.ok().flatten()?;
+        let response = observed(&answer)?;
+        let tick = self.tick();
+        self.history.push(coord_oracle::Observation::Respond {
+            id,
+            tick,
+            response: response.clone(),
+        });
+        Some(response)
+    }
+}
+
+#[cfg(debug_assertions)]
+fn put_op(key: &[u8], value: &[u8]) -> coord_types::logical_v1::CanonicalOperation {
+    coord_types::logical_v1::CanonicalOperation::Put(coord_types::logical_v1::PutOp {
+        key: key.to_vec(),
+        value: value.to_vec(),
+        lease: None,
+        prev_kv: false,
+    })
+}
+
+#[cfg(debug_assertions)]
+fn get_op(key: &[u8]) -> coord_types::logical_v1::CanonicalOperation {
+    coord_types::logical_v1::CanonicalOperation::Range(coord_types::logical_v1::RangeOp {
+        range: coord_types::logical_v1::KeyRange::exact(key.to_vec()),
+        revision: None,
+        limit: 0,
+        keys_only: false,
+        count_only: false,
+    })
+}
+
+/// Voters killed with `SIGKILL` at seeded points among the journal's and
+/// the projection's writes lose no answered put (task-j05 step 6).
+///
+/// Three voters on real files, each with its profile written into its
+/// config. Each round restarts one voter (in turn) with a kill point,
+/// `SITE:N` (the sites of [`KILL_SITES`] in turn, `N` seeded), and puts
+/// through another until the armed voter has killed itself; then restarts
+/// it without one, and asks again the last put answered before the kill
+/// and one after, under their own retry identities. A site that no seeded
+/// round's kill confirmed gets a round at its first operation, and the run
+/// fails unless every site's kill point fired: a disconnected hook would
+/// otherwise pass as plain kills. At the end:
+/// - every pair of voters, alone and each pair from its own copy of the
+///   stopped cluster, reads every answered put at its revision: each
+///   answer is durable at every quorum, not only at the one that
+///   answered;
+/// - `coord-oracle` checks the whole history, which includes the
+///   retries: each retry must be answered as the first answer was, and
+///   the reads must find each put at its revision.
+///
+/// None of this compares rows with a reference replay. A kill keeps what
+/// the process wrote and did not sync, since the kernel holds it; the
+/// variant that drops it is LazyFS's.
+#[cfg(debug_assertions)]
+async fn voters_killed_mid_write_keep_every_answer(name: &str, profile: &str) {
+    let dir = workspace(name);
+    let cluster = three_voters(&dir);
+    for config in &cluster.configs {
+        // Publications often enough that the kills land around them.
+        checkpoint_after(config, 64);
+        // The profile is written in either case, so neither run depends
+        // on which profile is the default.
+        let text = std::fs::read_to_string(config).expect("read");
+        let text = text.replace(
+            "[journal]\nroot",
+            &format!("[journal]\nprofile = \"{profile}\"\nroot"),
+        );
+        assert!(text.contains(profile), "{text}");
+        let text = if profile == "journaled-replay-v1" {
+            // Replay's 30 s between publications, lifted.
+            format!("{text}checkpoint_after_seconds = 0\n")
+        } else {
+            text
+        };
+        std::fs::write(config, text).expect("write");
+        assert_eq!(run(config, &["init"]).code, Some(0));
+    }
+    let seed: u64 = std::env::var("KILL_SEED")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0x6a05_0006);
+    let rounds: usize = std::env::var("KILL_ROUNDS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(8);
+    let mut rng = Lcg(seed);
+    eprintln!("seed {seed:#x}, {rounds} rounds");
+
+    let mut running: Vec<Option<Running>> =
+        cluster.configs.iter().map(|c| Some(start(c))).collect();
+    for node in running.iter().flatten() {
+        assert!(
+            node.waits_to_say("voters submittable=2 of 2"),
+            "{}",
+            node.said()
+        );
+    }
+
+    let mut recorded = Recorded::default();
+    // Every put answered: sequence, key, value, the answer.
+    let mut answered: Vec<(u64, Vec<u8>, Vec<u8>, coord_oracle::ModelResponse)> = Vec::new();
+    let mut sequence = 0u64;
+    let session = [0x6a; 16];
+
+    // The seeded rounds: each site in turn, the operation the seed's.
+    // After them, a round at the first operation of any site no seeded
+    // round confirmed, so every run kills at every site at least once.
+    let mut plan: std::collections::VecDeque<(&str, u64)> = (0..rounds)
+        .map(|round| {
+            let (site, range) = KILL_SITES[round % KILL_SITES.len()];
+            (site, 1 + rng.below(range))
+        })
+        .collect();
+    let mut confirmed = std::collections::BTreeSet::new();
+    let mut covering = false;
+    let mut round = 0usize;
+    loop {
+        let Some((site, at)) = plan.pop_front() else {
+            if covering {
+                break;
+            }
+            covering = true;
+            plan.extend(
+                KILL_SITES
+                    .iter()
+                    .filter(|(site, _)| !confirmed.contains(site))
+                    .map(|(site, _)| (*site, 1)),
+            );
+            continue;
+        };
+        let victim = round % 3;
+        let via = (victim + 1) % 3;
+        round += 1;
+        let point = format!("{site}:{at}");
+        eprintln!("round {round}: voter {} killed before {point}", victim + 1);
+
+        // The victim, restarted under the kill point.
+        drop(running[victim].take());
+        let mut armed = start_may_end(&cluster.configs[victim], &[("COORDD_TEST_KILL_AT", &point)]);
+        if !running[via]
+            .as_ref()
+            .expect("running")
+            .waits_until(60, policy_fresh)
+        {
+            for (i, node) in running.iter().enumerate() {
+                if let Some(node) = node {
+                    eprintln!("-- voter {} --\n{}", i + 1, node.said());
+                }
+            }
+            panic!("-- armed voter --\n{}", armed.said());
+        }
+        let caller = Caller::bind(
+            running[via].as_ref().expect("running"),
+            &cluster.ca,
+            &cluster.ring,
+            session,
+        )
+        .await;
+
+        // Puts until the victim kills itself, or a bound. Each acknowledges
+        // the rounds before this one, whose retries are done, so the
+        // session's window (256 outstanding, `checkpoint_after`'s limits)
+        // never fills.
+        let floor = sequence;
+        let mut before = None;
+        let mut died = None;
+        for _ in 0..PUTS_PER_ROUND {
+            if let Some(status) = armed.child.try_wait().expect("wait") {
+                died = Some(status);
+                break;
+            }
+            sequence += 1;
+            let key = format!("r{round}-k{sequence}").into_bytes();
+            let value = format!("v{sequence}").into_bytes();
+            let frame = caller.put_acking(sequence, &key, &value, floor);
+            if let Some(response) = recorded
+                .ask(&caller, &frame, Some(sequence), put_op(&key, &value))
+                .await
+            {
+                before = Some(answered.len());
+                answered.push((sequence, key, value, response));
+            }
+        }
+        // The last put may have been the one the kill point stopped: look
+        // again, briefly, before calling the point unreached.
+        if died.is_none() {
+            let deadline = std::time::Instant::now() + Duration::from_secs(2);
+            while died.is_none() && std::time::Instant::now() < deadline {
+                died = armed.child.try_wait().expect("wait");
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        }
+        let status = match died {
+            Some(status) => status,
+            None => {
+                // Not reached: the workload never made that many of the
+                // site's operations. Said, and the round goes on as a
+                // plain kill.
+                eprintln!("round {round}: {point} not reached in {PUTS_PER_ROUND} puts");
+                let _ = armed.child.kill();
+                armed.child.wait().expect("wait")
+            }
+        };
+        use std::os::unix::process::ExitStatusExt as _;
+        let said = armed.said();
+        if died.is_some() {
+            assert_eq!(
+                status.signal(),
+                Some(9),
+                "voter {} ended some other way: {status:?}\n{said}",
+                victim + 1
+            );
+            // Its stderr is read on another thread: wait for the line
+            // the hook prints as it fires, not the one announcing it.
+            assert!(
+                armed.waits_until(10, |said| kill_fired(said, site, at)),
+                "{}",
+                armed.said()
+            );
+            confirmed.insert(site);
+        }
+        drop(armed);
+
+        // Back without a kill point; it catches up with the others.
+        let back = start(&cluster.configs[victim]);
+        assert!(
+            back.waits_to_say("voters submittable=2 of 2"),
+            "voter {} did not come back\n{}",
+            victim + 1,
+            back.said()
+        );
+        running[victim] = Some(back);
+
+        // One more put, then the retries: the last put answered before
+        // the kill and this one, asked again under the same identity.
+        sequence += 1;
+        let key = format!("r{round}-after").into_bytes();
+        let frame = caller.put_acking(sequence, &key, b"after", floor);
+        let after = recorded
+            .ask(&caller, &frame, Some(sequence), put_op(&key, b"after"))
+            .await
+            .unwrap_or_else(|| panic!("the put after round {round} was not answered"));
+        answered.push((sequence, key, b"after".to_vec(), after));
+        let last = answered.len() - 1;
+        for i in before.into_iter().chain([last]) {
+            let (seq, key, value, first) = answered[i].clone();
+            let again = recorded
+                .ask(
+                    &caller,
+                    &caller.put(seq, &key, &value),
+                    Some(seq),
+                    put_op(&key, &value),
+                )
+                .await
+                .unwrap_or_else(|| panic!("the retry of {seq} was not answered"));
+            assert_eq!(again, first, "the retry of {seq} was answered differently");
+        }
+    }
+
+    // A missing hook must not pass as a plain kill.
+    let sites: std::collections::BTreeSet<&str> = KILL_SITES.iter().map(|(s, _)| *s).collect();
+    assert_eq!(confirmed, sites, "sites whose kill point never fired");
+
+    // Every quorum holds every answer. Each pair starts from its own copy
+    // of the stopped cluster: a pair that ran first could otherwise repair
+    // a voter that a later pair relies on.
+    drop(running);
+    let node_dir = |i: usize| cluster.configs[i].parent().expect("node dir").to_path_buf();
+    let stopped = dir.join("stopped");
+    std::fs::create_dir_all(&stopped).expect("stopped");
+    for i in 0..3 {
+        let copied = Command::new("cp")
+            .arg("-a")
+            .arg(node_dir(i))
+            .arg(stopped.join(format!("n{}", i + 1)))
+            .status()
+            .expect("cp");
+        assert!(copied.success());
+    }
+    for (pair_index, (a, b)) in [(0usize, 1usize), (1, 2), (0, 2)].into_iter().enumerate() {
+        for i in [a, b] {
+            std::fs::remove_dir_all(node_dir(i)).expect("remove");
+            let copied = Command::new("cp")
+                .arg("-a")
+                .arg(stopped.join(format!("n{}", i + 1)))
+                .arg(node_dir(i))
+                .status()
+                .expect("cp");
+            assert!(copied.success());
+        }
+        let pair = [start(&cluster.configs[a]), start(&cluster.configs[b])];
+        for node in &pair {
+            assert!(
+                node.waits_to_say("voters submittable=1 of 2"),
+                "{}",
+                node.said()
+            );
+        }
+        // A fresh reader session for each pair.
+        let session = [0x6b + u8::try_from(pair_index).expect("three pairs"); 16];
+        let reader = Caller::bind(&pair[0], &cluster.ca, &cluster.ring, session).await;
+        let mut read_sequence = 0u64;
+        for (_, key, value, put) in &answered {
+            read_sequence += 1;
+            let frame = reader.range_acking(read_sequence, key, read_sequence - 1);
+            let read = recorded
+                .ask(&reader, &frame, None, get_op(key))
+                .await
+                .unwrap_or_else(|| panic!("voters {} and {} did not answer a read", a + 1, b + 1));
+            let coord_oracle::Outcome::Range { items, .. } = &read.outcome else {
+                panic!("a read answered {read:?}");
+            };
+            let found = items
+                .first()
+                .map(|i| (&i.entry.value, i.entry.mod_revision));
+            assert_eq!(
+                found,
+                Some((value, put.revision)),
+                "voters {} and {} lost the put of {}",
+                a + 1,
+                b + 1,
+                String::from_utf8_lossy(key)
+            );
+        }
+    }
+
+    // The oracle's search recurses over the history: a debug build's
+    // default thread stack is too small for a few hundred operations.
+    let history = recorded.history;
+    let verdict = std::thread::Builder::new()
+        .stack_size(1 << 30)
+        .spawn(move || coord_oracle::check_history(&history))
+        .expect("the oracle's thread")
+        .join()
+        .expect("the oracle ran");
+    assert!(verdict.ok(), "the history oracle: {verdict:?}");
+    eprintln!(
+        "{} puts answered and read back at every quorum",
+        answered.len()
+    );
+}
+
+#[cfg(debug_assertions)] // The kill points are compiled out of a release build.
+#[tokio::test(flavor = "multi_thread")]
+async fn voters_killed_mid_write_keep_every_answer_under_strict() {
+    voters_killed_mid_write_keep_every_answer("kill-strict", "journaled-strict-v1").await;
+}
+
+#[cfg(debug_assertions)] // The kill points are compiled out of a release build.
+#[tokio::test(flavor = "multi_thread")]
+async fn voters_killed_mid_write_keep_every_answer_under_replay() {
+    voters_killed_mid_write_keep_every_answer("kill-replay", "journaled-replay-v1").await;
 }

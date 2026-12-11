@@ -26,6 +26,7 @@
 #![warn(missing_docs)]
 
 pub mod engine;
+pub mod io_hook;
 pub mod lifecycle;
 pub mod manifest;
 pub mod migrate;

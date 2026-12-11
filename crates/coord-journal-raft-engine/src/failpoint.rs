@@ -18,6 +18,11 @@
 //! was set. A node arms it only from a test's environment (`coordd` reads
 //! `COORDD_TEST_FAIL_JOURNAL_SYNC_AFTER_WRITE_OF`), as `coordd`'s other
 //! test knobs.
+//!
+//! It also carries an optional hook, called before each write and each
+//! sync of a log file reaches the kernel (task-j05 step 6): a test that
+//! kills the process from the hook kills it at a chosen point among the
+//! journal's writes. No hook, no call.
 
 use std::path::Path;
 use std::sync::Arc;
@@ -31,14 +36,55 @@ use crate::journal::DirSync;
 /// names the failpoint.
 pub const INJECTED_SYNC_FAILURE: &str = "injected journal sync failure (task-j05 step 5)";
 
+/// A journal operation about to reach the kernel, as a hook sees it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JournalIo {
+    /// A write of a log file's bytes.
+    Write,
+    /// A sync of a log file.
+    Sync,
+}
+
+/// Called before each [`JournalIo`] (module docs).
+pub type JournalIoHook = Arc<dyn Fn(JournalIo) + Send + Sync>;
+
 /// What every handle and writer of one [`FailpointFs`] shares.
-#[derive(Debug, Default)]
+#[derive(Default)]
 struct Armed {
     /// The bytes whose write arms the failure; none when unarmed.
     marker: Option<Vec<u8>>,
     /// Whether a write has carried the marker: every sync from then on
     /// fails.
     tripped: AtomicBool,
+    /// Called before each write and sync, if set.
+    hook: Option<JournalIoHook>,
+}
+
+impl std::fmt::Debug for JournalIoHookSet<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(if self.0.is_some() { "Some(..)" } else { "None" })
+    }
+}
+
+/// How [`Armed`]'s hook shows in its `Debug`.
+struct JournalIoHookSet<'a>(&'a Option<JournalIoHook>);
+
+impl Armed {
+    fn hook(&self, io: JournalIo) {
+        if let Some(hook) = &self.hook {
+            hook(io);
+        }
+    }
+}
+
+impl std::fmt::Debug for Armed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Armed")
+            .field("marker", &self.marker)
+            .field("tripped", &self.tripped)
+            .field("hook", &JournalIoHookSet(&self.hook))
+            .finish()
+    }
 }
 
 /// The real file system, with a failpoint on syncs (module docs).
@@ -70,8 +116,20 @@ impl FailpointFs {
             armed: Arc::new(Armed {
                 marker: marker.filter(|m| !m.is_empty()),
                 tripped: AtomicBool::new(false),
+                hook: None,
             }),
         }
+    }
+
+    /// This file system, calling `hook` before each write and sync.
+    #[must_use]
+    pub fn with_hook(self, hook: JournalIoHook) -> Self {
+        let armed = Arc::new(Armed {
+            marker: self.armed.marker.clone(),
+            tripped: AtomicBool::new(self.armed.tripped.load(Ordering::SeqCst)),
+            hook: Some(hook),
+        });
+        FailpointFs { armed, ..self }
     }
 }
 
@@ -91,6 +149,7 @@ impl Handle for FailpointHandle {
     }
 
     fn sync(&self) -> std::io::Result<()> {
+        self.armed.hook(JournalIo::Sync);
         // A failed sync persists nothing past what earlier syncs did.
         if self.armed.marker.is_some() && self.armed.tripped.load(Ordering::SeqCst) {
             return Err(std::io::Error::other(INJECTED_SYNC_FAILURE));
@@ -107,6 +166,7 @@ pub struct FailpointWriter {
 
 impl std::io::Write for FailpointWriter {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.armed.hook(JournalIo::Write);
         let written = self.inner.write(buf)?;
         if let Some(marker) = &self.armed.marker
             && buf[..written]

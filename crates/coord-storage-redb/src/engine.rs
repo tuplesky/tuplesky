@@ -341,9 +341,9 @@ impl RedbEngine {
         // open must not leave the in-memory placeholder serving reads or
         // accepting "durable" commits that vanish with the process.
         self.quarantined = true;
-        let mut db = redb::Database::builder()
-            .set_cache_size(cache_bytes)
-            .open(&path)
+        let mut builder = redb::Database::builder();
+        builder.set_cache_size(cache_bytes);
+        let mut db = crate::io_hook::open_file(&builder, &path, false)
             .map_err(|e| EngineError::new(ErrorClass::Corrupt, redact(&e)))?;
         // Corruption outside the meta pages does not stop `open`; every
         // generation reopen verifies the tables before serving anything.
