@@ -2319,6 +2319,80 @@ namespace = "5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e"
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// task-j05 step 3's open case: an authorized replacement whose
+    /// projection is behind the baseline its predecessor published. The
+    /// baseline is the predecessor's (incarnation 1), the replacement
+    /// starts at incarnation 2 with the adoption pending, and the
+    /// projection is readable but behind that baseline. Under `strict`
+    /// the start refuses it. Under `replay` the predecessor's baseline is
+    /// found and reinstalled, the adoption proceeds on it, and the next
+    /// start -- after the adoption, before this incarnation publishes
+    /// anything -- still selects the predecessor's baseline and serves
+    /// (task-d117 step 2 selects a pointer of an earlier incarnation of
+    /// the same stream), rather than checking into the retired prefix.
+    #[test]
+    fn a_replacement_behind_its_predecessors_baseline_is_reinstalled_only_under_the_replay_profile()
+    {
+        let dir = workspace("reinstall-predecessor");
+        let mut config = config(&dir);
+        // The predecessor publishes at incarnation 1, then its projection
+        // is put back behind that baseline.
+        let (durable, represented) = a_projection_behind_its_baseline(&config, &dir, 1);
+        assert!(represented > 0);
+        copy_tree(&dir.join("state"), &dir.join("state-behind"));
+
+        match serve(&config, 2).and_then(Opened::attach) {
+            Err(StoreError::Refused { reason, .. }) => assert!(
+                reason.contains("does not continue the journal")
+                    && reason.contains("the strict profile does not reinstall it"),
+                "strict refused for another reason: {reason}"
+            ),
+            Err(other) => panic!("strict refused for another reason: {other}"),
+            Ok(_) => panic!("the strict profile attached a projection behind its baseline"),
+        }
+        // Whatever the strict attempt touched, the replay start sees the
+        // same projection behind the same baseline.
+        std::fs::remove_dir_all(dir.join("state")).expect("remove");
+        std::fs::rename(dir.join("state-behind"), dir.join("state")).expect("put back");
+
+        config.journal.profile = coord_daemon::config::JOURNAL_REPLAY_PROFILE.to_owned();
+        let opened = serve(&config, 2).expect("serve");
+        assert!(opened.adoption.is_some(), "no adoption was pending");
+        let storage = opened
+            .attach()
+            .expect("the replacement reinstalls its predecessor's baseline");
+        let frontiers = storage.domain.store().frontiers(DOMAIN).expect("frontiers");
+        assert_eq!(frontiers.materialized(), frontiers.durable());
+        assert_eq!(frontiers.checkpoint().get(), represented);
+        assert!(frontiers.durable().get() > durable);
+        assert_eq!(
+            storage.baseline.map(|p| p.represented.get()),
+            Some(represented)
+        );
+        drop(storage);
+        assert_eq!(
+            coord_storage_redb::lifecycle::selected_manifest(
+                &config.state.root_path(&config.state_directory)
+            )
+            .expect("manifest")
+            .incarnation,
+            incarnation(2)
+        );
+
+        // After the adoption: the baseline is still the predecessor's.
+        let storage = serve(&config, 2)
+            .and_then(Opened::attach)
+            .expect("the adopted node starts on its predecessor's baseline");
+        assert_eq!(
+            storage.baseline.map(|p| p.represented.get()),
+            Some(represented)
+        );
+        let frontiers = storage.domain.store().frontiers(DOMAIN).expect("frontiers");
+        assert_eq!(frontiers.materialized(), frontiers.durable());
+        drop(storage);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// task-j06: a reinstall stopped after its generation is activated
     /// and before the attach has replayed anything onto it. The next
     /// start finds the image's projection at the baseline, which
