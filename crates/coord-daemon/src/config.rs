@@ -38,9 +38,12 @@ pub struct Limits {
     pub max_live_subscriptions: usize,
     /// Journal records a domain may hold beyond its published
     /// checkpoint before the next one is published and the prefix
-    /// reclaimed. Zero never publishes. Unset, 4,096 under the strict
-    /// profile and 65,536 under the replay profile (task-d51); see
-    /// [`Config::checkpoint_cadence`].
+    /// reclaimed. Zero never publishes. Unset, 65,536 under either
+    /// profile (task-d51; strict's was 4,096 until its replay time at
+    /// 65,536 was measured); see [`Config::checkpoint_cadence`]. It is
+    /// when a publication is due, not a bound on the journal: replay's
+    /// minimum interval can hold the next past it, and a failed
+    /// publication keeps the previous image until its retry.
     ///
     /// A local setting, and only a local one: what it decides is when
     /// this node spends I/O on its own redo, and no replicated result
