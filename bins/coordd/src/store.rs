@@ -257,9 +257,59 @@ fn show(path: &Path) -> String {
     path.to_string_lossy().into_owned()
 }
 
+/// The journal a node runs on: the real file system, with task-j05 step
+/// 5's sync failpoint, armed only by a test (`journal_file_system`).
+pub type Journal = RaftEngineJournal<coord_journal_raft_engine::FailpointFs>;
+
+/// The environment variable that arms the journal's sync failpoint: every
+/// sync of the journal after that many fails, and the process stops on it
+/// (task-j05 step 5). A test's knob, as `COORDD_TEST_CONNECTION_AGE_MS`,
+/// and compiled out of a release build the same way: there the failpoint
+/// is never armed.
+pub const FAIL_JOURNAL_SYNC_AFTER: &str = "COORDD_TEST_FAIL_JOURNAL_SYNC_AFTER";
+
+/// The journal's file system for this process, made once: every journal
+/// this process opens shares one failpoint, so a count of syncs is the
+/// process's and not one open's.
+fn journal_file_system() -> std::sync::Arc<coord_journal_raft_engine::FailpointFs> {
+    static FS: std::sync::OnceLock<std::sync::Arc<coord_journal_raft_engine::FailpointFs>> =
+        std::sync::OnceLock::new();
+    std::sync::Arc::clone(FS.get_or_init(|| {
+        std::sync::Arc::new(coord_journal_raft_engine::FailpointFs::new(
+            fail_journal_sync_after(),
+        ))
+    }))
+}
+
+/// How many journal syncs succeed before the rest fail, if a test armed
+/// the failpoint.
+#[cfg(debug_assertions)]
+fn fail_journal_sync_after() -> Option<u64> {
+    let value = std::env::var(FAIL_JOURNAL_SYNC_AFTER).ok()?;
+    match value.parse::<u64>() {
+        Ok(n) => {
+            eprintln!("the journal's syncs fail after {n} ({FAIL_JOURNAL_SYNC_AFTER})");
+            Some(n)
+        }
+        Err(_) => {
+            eprintln!(
+                "{FAIL_JOURNAL_SYNC_AFTER}={value:?} is not a count; the journal's syncs \
+                 do not fail"
+            );
+            None
+        }
+    }
+}
+
+/// A release build never arms the failpoint.
+#[cfg(not(debug_assertions))]
+fn fail_journal_sync_after() -> Option<u64> {
+    None
+}
+
 /// This node's persistence: the journal is the record, `redb` the
 /// projection of it that answers reads.
-pub type Persistence = JournaledDomain<RaftEngineJournal, RedbEngine>;
+pub type Persistence = JournaledDomain<Journal, RedbEngine>;
 
 /// This node's durable storage, open and ready to attach an applier to.
 pub struct Storage {
@@ -322,7 +372,7 @@ pub struct Opened {
     /// The journal-first coordinator, open over the journal with nothing
     /// attached to it yet (and, for an authorized replacement, this
     /// node's stream already carried forward).
-    store: JournaledStore<RaftEngineJournal, RedbEngine>,
+    store: JournaledStore<Journal, RedbEngine>,
     journal_root: PathBuf,
     /// The projection's generation, matched to this node's identity.
     pub generation: Generation,
@@ -476,16 +526,26 @@ pub fn open_storage_with(
                             reason: e.to_string(),
                         })?;
                     }
-                    RaftEngineJournal::create(&journal_root, identity, &options)
-                        .map_err(journal_error)?
+                    RaftEngineJournal::create_with_file_system(
+                        &journal_root,
+                        identity,
+                        &options,
+                        journal_file_system(),
+                    )
+                    .map_err(journal_error)?
                 }
             };
             (Found::Opened(generation, None), journal)
         }
         Intent::Serve => {
             let opening = std::time::Instant::now();
-            let journal = RaftEngineJournal::open_existing(&journal_root, identity, &options)
-                .map_err(journal_error)?;
+            let journal = RaftEngineJournal::open_existing_with_file_system(
+                &journal_root,
+                identity,
+                &options,
+                journal_file_system(),
+            )
+            .map_err(journal_error)?;
             phases.journal_open = opening.elapsed();
             let opening = std::time::Instant::now();
             let found = find_serving(
@@ -897,7 +957,7 @@ fn rollback_guard(
 /// this check; the attach refuses it ("materialized past the journal's
 /// durable head"), in both profiles.
 fn refuse_if_invalid(
-    store: &JournaledStore<RaftEngineJournal, RedbEngine>,
+    store: &JournaledStore<Journal, RedbEngine>,
     domain_id: DomainId,
     mut generation: Generation,
     represented: LocalJournalSeq,
@@ -937,7 +997,7 @@ fn refuse_if_invalid(
     reason = "the store, the generation, the baseline and the checks the reinstall runs"
 )]
 fn reinstall_if_invalid(
-    store: &JournaledStore<RaftEngineJournal, RedbEngine>,
+    store: &JournaledStore<Journal, RedbEngine>,
     journal_root: &Path,
     domain_id: DomainId,
     mut generation: Generation,
@@ -1052,7 +1112,7 @@ fn prune_after_reinstall(generation: &Generation, discarded: Option<u64>) {
 /// it, before a generation is selected, an adoption is carried out, the
 /// replay writes a row or the boot record is appended.
 fn refuse_unapplied_activation(
-    store: &JournaledStore<RaftEngineJournal, RedbEngine>,
+    store: &JournaledStore<Journal, RedbEngine>,
     domain_id: DomainId,
     incarnation: ReplicaIncarnation,
     engine: &RedbEngine,
@@ -1104,7 +1164,7 @@ fn refuse_unapplied_activation(
 /// rather than guess. A database whose identity record names another
 /// node never reaches here: it is not unreadable, it is someone else's.
 fn reinstall_unreadable(
-    store: &JournaledStore<RaftEngineJournal, RedbEngine>,
+    store: &JournaledStore<Journal, RedbEngine>,
     root: &Path,
     checkpoint_root: &Path,
     domain_id: DomainId,
@@ -1212,7 +1272,7 @@ fn install_baseline(
 /// carry the incarnation that wrote them, so nothing about provenance is
 /// blurred by keeping the stream.
 fn adopt(
-    store: &mut JournaledStore<RaftEngineJournal, RedbEngine>,
+    store: &mut JournaledStore<Journal, RedbEngine>,
     journal_root: &Path,
     domain_id: DomainId,
     generation: Generation,
@@ -1281,7 +1341,7 @@ fn left_by_an_interrupted_initialization(
     journal_root: &Path,
     identity: JournalIdentity,
     options: &JournalOptions,
-) -> Result<RaftEngineJournal, JournalOpenError> {
+) -> Result<Journal, JournalOpenError> {
     use coord_journal_api::JournalEngine;
 
     // "No projection" is the lifecycle's own verdict -- no generation is
@@ -1295,8 +1355,13 @@ fn left_by_an_interrupted_initialization(
     ) {
         return Err(JournalOpenError::AlreadyInitialized);
     }
-    let journal = RaftEngineJournal::open_existing(journal_root, identity, options)
-        .map_err(|_| JournalOpenError::AlreadyInitialized)?;
+    let journal = RaftEngineJournal::open_existing_with_file_system(
+        journal_root,
+        identity,
+        options,
+        journal_file_system(),
+    )
+    .map_err(|_| JournalOpenError::AlreadyInitialized)?;
     match journal.mappings() {
         Ok((high_water, mappings))
             if high_water == coord_journal_api::stream::StreamHighWater::NONE

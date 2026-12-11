@@ -4194,6 +4194,138 @@ fn response_of_frame(frame: &coord_types::wire_v1::Frame) -> coord_types::wire_v
     }
 }
 
+/// task-j05 step 5: a journal sync that fails stops the service. With the
+/// journal's sync failpoint armed, the voter serves until a sync fails;
+/// then the process ends with the reason and serves nothing more. At the
+/// pinned engine it ends by aborting, in the appender thread, on a second
+/// panic during the first's unwind. A
+/// restart without the failpoint reopens the journal, and every put that
+/// was answered is there; the one in flight at the failure is either
+/// there, replayed, or absent, and was never answered. A process's death
+/// keeps the bytes the failed sync did not persist (the kernel holds
+/// them), so here it is always there; the absent case is step 6's, on a
+/// file system that drops what was not synced.
+#[cfg(debug_assertions)] // The failpoint is compiled out of a release build.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_journal_sync_that_fails_stops_the_service_and_loses_no_answer() {
+    let dir = workspace("syncfail");
+    let ca = credentials(&dir, 1, coord_types::wire_v1::PeerRole::Voter);
+    genesis_of(&dir, 1, Some(&ca.node_spki));
+    let ring = sts_keys(&dir);
+    let path = config_only(&dir);
+    assert_eq!(run(&path, &["init"]).code, Some(0));
+
+    let after = std::env::var("SYNCFAIL_AFTER").unwrap_or_else(|_| "60".to_owned());
+    let mut daemon = start_with(
+        &path,
+        &[("COORDD_TEST_FAIL_JOURNAL_SYNC_AFTER", after.as_str())],
+    );
+    let caller = Caller::bind(&daemon, &ca, &ring, [0x44; 16]).await;
+    let mut answered = 0u64;
+    let mut asked = 0u64;
+    for i in 1..=500u64 {
+        asked = i;
+        let key = format!("k{i}");
+        match try_ask(&caller.connection, &caller.put(i, key.as_bytes(), b"v")).await {
+            Ok(Some(answer)) => {
+                assert!(
+                    matches!(
+                        response_of(&answer).outcome,
+                        coord_types::wire_v1::OutcomeV1::Ok { .. }
+                    ),
+                    "put {i} was refused\n{}",
+                    daemon.said()
+                );
+                answered = i;
+            }
+            Ok(None) | Err(_) => break,
+        }
+    }
+    assert!(
+        answered > 0,
+        "no put was answered before the failure\n{}",
+        daemon.said()
+    );
+    assert!(
+        answered < 500,
+        "the failpoint never fired\n{}",
+        daemon.said()
+    );
+
+    // The process ends, with the reason.
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    let status = loop {
+        if let Some(status) = daemon.child.try_wait().expect("wait") {
+            break status;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the daemon went on after its journal failed\n{}",
+            daemon.said()
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    assert!(
+        !status.success(),
+        "it ended as if nothing failed: {status:?}"
+    );
+    let said = daemon.said();
+    assert!(
+        said.contains(coord_journal_raft_engine::INJECTED_SYNC_FAILURE),
+        "the reason is not in what it said\n{said}"
+    );
+    // At the pinned engine the appender thread's panic is not unwound to
+    // the domain thread: a destructor syncs again during the unwind and
+    // panics, and the process aborts there. So the process ends at the
+    // failed sync itself, and the reason it gives is the engine's panic.
+    use std::os::unix::process::ExitStatusExt as _;
+    assert!(
+        status.signal() == Some(6) // SIGABRT
+            || said.contains("the appender thread ended with an append out:"),
+        "it ended some other way: {status:?}\n{said}"
+    );
+    drop(caller);
+    drop(daemon);
+
+    // A restart reopens the journal, and every answered put is there.
+    let daemon = start(&path);
+    leads_again(&daemon);
+    let caller = Caller::bind(&daemon, &ca, &ring, [0x45; 16]).await;
+    for i in 1..=answered {
+        let key = format!("k{i}");
+        let answer = ask(&caller.connection, &caller.range(i, key.as_bytes()))
+            .await
+            .unwrap_or_else(|| panic!("the restarted daemon answered\n{}", daemon.said()));
+        assert_eq!(
+            read_value(&answer).as_deref(),
+            Some(&b"v"[..]),
+            "answered put {i} was lost\n{}",
+            daemon.said()
+        );
+    }
+    // The put in flight at the failure: there or not, never half.
+    let key = format!("k{asked}");
+    let answer = ask(
+        &caller.connection,
+        &caller.range(answered + 1, key.as_bytes()),
+    )
+    .await
+    .unwrap_or_else(|| panic!("the restarted daemon answered\n{}", daemon.said()));
+    let in_flight = read_value(&answer);
+    assert!(
+        in_flight.is_none() || in_flight.as_deref() == Some(&b"v"[..]),
+        "{in_flight:?}"
+    );
+    eprintln!(
+        "sync failpoint after {after}: {answered} answered, put {asked} in flight was {}",
+        if in_flight.is_some() {
+            "replayed"
+        } else {
+            "absent"
+        }
+    );
+}
+
 /// A running node publishes its own recovery baseline, reclaims the
 /// journal prefix it represents, and comes back on it.
 ///
