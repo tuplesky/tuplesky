@@ -62,7 +62,7 @@
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::path::{Component, Path};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -385,12 +385,16 @@ pub struct Shared {
     parked: Condvar,
 }
 
-/// Where an operation held by [`FaultPlan::park_before`] stands.
+/// Where an operation held by [`FaultPlan::park_before`] stands, by
+/// ordinal, so a device can hold one operation after another (#378
+/// review).
 #[derive(Debug, Default)]
 struct Park {
-    /// The ordinal it is held at, once it reached it.
+    /// The ordinal an operation is held at, once one reached it.
     at: Option<u64>,
-    released: bool,
+    /// Ordinals [`Shared::release`] has let go, before or after an
+    /// operation reached them.
+    released: BTreeSet<u64>,
 }
 
 /// What a counted operation is to do once begun.
@@ -433,22 +437,29 @@ impl Shared {
         self.failing_reads.lock().unwrap().push(path.to_path_buf());
     }
 
-    /// Wait up to `timeout` for an operation to reach
-    /// [`FaultPlan::park_before`]; the ordinal it is held at, or `None`
-    /// if none got there.
+    /// Wait up to `timeout` for an operation to reach the current plan's
+    /// [`FaultPlan::park_before`]; that ordinal once one is held there,
+    /// or `None` if none got there (or it was released first).
     pub fn wait_parked(&self, timeout: Duration) -> Option<u64> {
+        let target = self.plan.lock().unwrap().park_before?;
         let park = self.park.lock().unwrap();
         let (park, _) = self
             .parked
-            .wait_timeout_while(park, timeout, |p| p.at.is_none() && !p.released)
+            .wait_timeout_while(park, timeout, |p| {
+                p.at != Some(target) && !p.released.contains(&target)
+            })
             .unwrap();
-        park.at
+        (park.at == Some(target)).then_some(target)
     }
 
-    /// Let an operation held by [`FaultPlan::park_before`] go on, and any
-    /// that reaches it later pass.
+    /// Let the operation held at the current plan's
+    /// [`FaultPlan::park_before`] go on, or let it pass if it has not
+    /// reached it yet. Another ordinal, planned later, is held anew.
     pub fn release(&self) {
-        self.park.lock().unwrap().released = true;
+        let Some(target) = self.plan.lock().unwrap().park_before else {
+            return;
+        };
+        self.park.lock().unwrap().released.insert(target);
         self.parked.notify_all();
     }
 
@@ -521,10 +532,14 @@ impl Shared {
         }
         if plan.park_before == Some(n) {
             let mut park = self.park.lock().unwrap();
-            if !park.released {
+            if !park.released.contains(&n) {
                 park.at = Some(n);
                 self.parked.notify_all();
-                drop(self.parked.wait_while(park, |p| !p.released).unwrap());
+                drop(
+                    self.parked
+                        .wait_while(park, |p| !p.released.contains(&n))
+                        .unwrap(),
+                );
             }
             if self.is_frozen() {
                 self.log.lock().unwrap().push(Op::Rejected);
@@ -885,6 +900,35 @@ mod tests {
         fs.sync_dir(&p("/a")).unwrap();
         let (after, _) = kit.crash_image(Tail::None);
         assert_eq!(after.read_bounded(&p("/a/f"), 64).unwrap(), b"bytes");
+    }
+
+    /// One device holds one operation and then another (#378 review):
+    /// each hold is its own ordinal's, so the second is held and observed
+    /// after the first was released.
+    #[test]
+    fn a_device_holds_one_operation_after_another() {
+        let (fs, kit) = FaultFs::new(FaultPlan::default());
+        for (ordinal, dir) in [(1, "/a"), (2, "/b")] {
+            kit.set_plan(FaultPlan {
+                park_before: Some(ordinal),
+                ..FaultPlan::default()
+            });
+            let writer = fs.clone();
+            let made = std::thread::spawn(move || writer.create_dir(&p(dir)));
+            assert_eq!(kit.wait_parked(Duration::from_secs(10)), Some(ordinal));
+            assert!(!fs.exists(&p(dir)), "held before it takes effect");
+            kit.release();
+            made.join().unwrap().unwrap();
+            assert!(fs.is_dir(&p(dir)));
+        }
+        // A release before the operation reaches its hold lets it pass.
+        kit.set_plan(FaultPlan {
+            park_before: Some(3),
+            ..FaultPlan::default()
+        });
+        kit.release();
+        fs.create_dir(&p("/c")).unwrap();
+        assert_eq!(kit.wait_parked(Duration::from_millis(10)), None);
     }
 
     /// An unsynced rename is undone by a crash that keeps nothing, and a
