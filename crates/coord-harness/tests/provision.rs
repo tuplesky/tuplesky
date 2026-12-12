@@ -1445,7 +1445,10 @@ fn the_projection_cache_is_written_into_every_voter_and_recorded() {
     .expect_err("a plan with a cache of zero was provisioned");
     assert_eq!(refused.kind(), std::io::ErrorKind::InvalidInput);
     assert!(
-        std::fs::read_dir(zero.path()).expect("the directory").next().is_none(),
+        std::fs::read_dir(zero.path())
+            .expect("the directory")
+            .next()
+            .is_none(),
         "a refused plan wrote into its directory"
     );
 
