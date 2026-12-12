@@ -380,9 +380,15 @@ pub enum JournaledError {
     /// The projection found at attach does not continue the journal: it
     /// is behind the published baseline, or its applied stamp is not the
     /// record the journal holds at that sequence. Nothing was attached.
-    /// Under the replay-backed profile the caller discards it and
-    /// installs the baseline's image instead (task-j06, Section 17.16.4);
-    /// the journal itself is not in question.
+    ///
+    /// What a caller under the replay-backed profile does with it depends
+    /// on which (task-j06, Section 17.16.4, task-j05 step 3): one behind
+    /// the baseline (and an empty or unreadable one) it discards and
+    /// installs the baseline's image over; one for which
+    /// [`JournaledError::names_a_record_the_journal_lacks`] holds it
+    /// refuses and keeps, since no crash leaves one and a reinstall would
+    /// overwrite the evidence of a journal that lost synced records or of
+    /// a file from elsewhere. `coordd` does both.
     ProjectionInvalid(&'static str),
     /// The engine has no working-state capability
     /// ([`LocalEngine::WORKING_STATE`]), so the replay-backed profile
@@ -394,6 +400,25 @@ pub enum JournaledError {
     /// A commit hold was asked of a projection under the strict profile,
     /// where a commit is a record's durability (task-d86).
     HoldUnderStrict,
+}
+
+/// Why a projection whose applied stamp names a record the journal does
+/// not hold at that sequence is [`JournaledError::ProjectionInvalid`].
+/// No declared crash leaves one: the projection applies only records whose
+/// journal sync completed, and recovery keeps every synced record. So it
+/// is the mark of a journal that lost synced records and grew again, or of
+/// a file from elsewhere, and both profiles refuse it rather than
+/// reinstall over it (task-j05 step 3, the owner's call).
+pub const NOT_THE_JOURNALS_RECORD: &str =
+    "the projection's applied stamp is not the journal's record";
+
+impl JournaledError {
+    /// Whether this is a projection whose stamp names a record the journal
+    /// does not hold ([`NOT_THE_JOURNALS_RECORD`]), which no profile
+    /// reinstalls.
+    pub fn names_a_record_the_journal_lacks(&self) -> bool {
+        matches!(self, JournaledError::ProjectionInvalid(why) if *why == NOT_THE_JOURNALS_RECORD)
+    }
 }
 
 impl fmt::Display for JournaledError {
@@ -1761,9 +1786,11 @@ impl<J: JournalEngine, E: LocalEngine> JournaledStore<J, E> {
             if image.stamp.last_batch_digest() != domain.head_digest
                 && !cfg!(feature = "negative-control-skip-replay-validation")
             {
-                return Err(JournaledError::ProjectionInvalid(
-                    "the projection's applied stamp is not the local image's",
-                ));
+                // The image is the journal's history through `C`, so a
+                // stamp at `C` that is not the image's names a record the
+                // journal does not hold, as `validate_projection` says
+                // (#376 review: one classification on both paths).
+                return Err(JournaledError::ProjectionInvalid(NOT_THE_JOURNALS_RECORD));
             }
             return Ok(());
         }
@@ -1821,13 +1848,12 @@ impl<J: JournalEngine, E: LocalEngine> JournaledStore<J, E> {
             domain.gate.publish_index(delta, StoreSeq::from_journal(at));
         }
         // The records from the image lead to the projection's stamp, or
-        // the two are not one history.
+        // the two are not one history: the stamp names a record the
+        // journal does not hold, the reason `validate_projection` gives
+        // (#376 review: one classification on both paths).
         if last != domain.head_digest && !cfg!(feature = "negative-control-skip-replay-validation")
         {
-            return Err(JournaledError::ProjectionInvalid(
-                "the projection's applied stamp is not the record the local image's suffix \
-                 reaches",
-            ));
+            return Err(JournaledError::ProjectionInvalid(NOT_THE_JOURNALS_RECORD));
         }
         Ok(())
     }
@@ -1897,9 +1923,7 @@ impl<J: JournalEngine, E: LocalEngine> JournaledStore<J, E> {
                     // projection that does not continue the journal, not
                     // a journal that is broken (task-j06).
                     if first && record.predecessor() != domain.head_digest {
-                        return Err(JournaledError::ProjectionInvalid(
-                            "the projection's applied stamp is not the journal's record",
-                        ));
+                        return Err(JournaledError::ProjectionInvalid(NOT_THE_JOURNALS_RECORD));
                     }
                     return Err(e.into());
                 }
@@ -2391,8 +2415,13 @@ impl<J: JournalEngine, E: LocalEngine> JournaledStore<J, E> {
     /// after it names the stamp's digest as its predecessor, or, where the
     /// projection is at the journal's head, the record at the stamp has
     /// that digest. Otherwise it is
-    /// [`JournaledError::ProjectionInvalid`], and under the replay-backed
-    /// profile the caller discards it and installs the baseline's image.
+    /// [`JournaledError::ProjectionInvalid`]. Under the replay-backed
+    /// profile the caller discards one behind the baseline and installs
+    /// the baseline's image, but refuses one for which
+    /// [`JournaledError::names_a_record_the_journal_lacks`] holds, and
+    /// keeps it: reinstalling would overwrite the evidence (task-j05
+    /// step 3; `coordd`'s `reinstall_if_invalid`). A stamp exactly at the
+    /// baseline is compared, not read as behind.
     /// [`JournaledStore::attach_with_image`] refuses the same
     /// projection; this is for a caller that still holds what it would
     /// reinstall into. A stream this boot has no mapping for is not
@@ -2430,9 +2459,7 @@ impl<J: JournalEngine, E: LocalEngine> JournaledStore<J, E> {
             // projection, which attach refuses as the journal's fault.
             return Ok(());
         }
-        let mismatch = Err(JournaledError::ProjectionInvalid(
-            "the projection's applied stamp is not the journal's record",
-        ));
+        let mismatch = Err(JournaledError::ProjectionInvalid(NOT_THE_JOURNALS_RECORD));
         if materialized < durable {
             let page = journal.read_suffix(stream, materialized, self.limits.read)?;
             match page.records.first() {

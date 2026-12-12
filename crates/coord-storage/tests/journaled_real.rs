@@ -347,7 +347,9 @@ fn a_projection_of_another_history_is_refused_by_validation_over_the_real_journa
     let (_dir, store, engine) = ours_beside_theirs();
     let validated = store.validate_projection(A, &engine, LocalJournalSeq::ZERO);
     assert!(
-        matches!(validated, Err(JournaledError::ProjectionInvalid(_))),
+        validated
+            .as_ref()
+            .is_err_and(JournaledError::names_a_record_the_journal_lacks),
         "validation refuses another history's projection: {validated:?}"
     );
 }
@@ -359,8 +361,12 @@ fn a_projection_of_another_history_is_refused_by_validation_over_the_real_journa
 fn a_projection_of_another_history_is_refused_at_attach_over_the_real_journal() {
     let (_dir, mut store, engine) = ours_beside_theirs();
     let attached = store.attach(A, shard(), engine);
+    // The same classification as validation's, though attach finds the
+    // mismatch on another path (#376 review).
     assert!(
-        matches!(attached, Err(JournaledError::ProjectionInvalid(_))),
+        attached
+            .as_ref()
+            .is_err_and(JournaledError::names_a_record_the_journal_lacks),
         "attach replays nothing onto another history's projection: {attached:?}"
     );
 }

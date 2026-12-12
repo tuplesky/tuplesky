@@ -30,22 +30,27 @@
 //!   not a replay of the crashed journal: the purge retires the prefix
 //!   such a replay would need.
 //!
-//! **With the live projection lost** (task-j05 step 3's open case, the
-//! gate task-j06 sets for `replay` as a default). At every crash point,
-//! under each tail, the next boot also runs with the projection replaced
-//! by an empty one, a stale one of the same history (durable at step 1,
-//! behind every baseline: [`stale_fixture`]), and bytes redb cannot open,
-//! each over its own copy of the crashed journal and images. The boot
-//! checks the projection as `coordd`'s does, and must do exactly what its
-//! profile owes given the baseline the crash's own boot selected
-//! ([`owed`]): under `replay`, reinstall a selected baseline, or with
-//! none replay an empty or stale projection forward and refuse an
-//! unreadable one; under `strict`, refuse a projection that does not
-//! continue the journal or cannot be opened, and replay forward one that
-//! does. Whatever it serves passes the same checks as the crash image's
-//! boot. A projection whose stamp names a record the
-//! journal does not hold is not among these: the owner's call on it is
-//! open (step 3).
+//! **With the live projection lost** (task-j05 step 3's case, the gate
+//! task-j06 sets for `replay` as a default). At every crash point, under
+//! each tail, the next boot also runs with the projection replaced in
+//! each of the ways [`Loss`] names, each over its own copy of the crashed
+//! journal and images: an empty one; a stale one of the same history
+//! (durable at step 1, behind every baseline); bytes redb cannot open;
+//! and another history's of the same shape, durable at step 1 and, a
+//! second one, at the first publication's sequence (the fixtures are
+//! [`fixture`]'s). The boot checks the projection as `coordd`'s does, and
+//! must do exactly what its profile owes given the sequence of the
+//! baseline the crash's own boot selected ([`owed`]): under `replay`,
+//! reinstall a selected baseline, or with none replay an empty or stale
+//! projection forward and refuse an unreadable one; under `strict`,
+//! refuse a projection that does not continue the journal or cannot be
+//! opened, and replay forward one that does. Another history's stamp is
+//! refused by both profiles wherever it is compared, at or above the
+//! selected baseline or with none (the owner's call, step 3), and is
+//! behind a baseline past it, which `replay` reinstalls and `strict`
+//! refuses. The one at the publication's sequence must meet all three
+//! in each profile. Whatever a boot serves passes the same checks as the
+//! crash image's boot.
 //!
 //! **The negative controls:** a checkpoint device that lies about one
 //! sync -- a chunk's, the manifest's, the pending directory's or the
@@ -85,6 +90,7 @@ use coord_checkpoint::{LocalBaseline, attach_at_baseline};
 use coord_checkpoint_faultkit as ckit;
 use coord_core::effect::{BootId, PersistBatch, StoreUpdate};
 use coord_core::outbox::BarrierAllocator;
+use coord_journal_api::AppliedFrontier;
 use coord_journal_api::stream::ShardId;
 use coord_journal_faultkit as jkit;
 use coord_journal_raft_engine::{JournalIdentity, JournalOptions, RaftEngineJournal};
@@ -94,6 +100,7 @@ use coord_storage::journaled::{
     DomainStatus, DurableCadence, JournalLimits, JournaledError, JournaledStore, Submission,
     TransitionKind,
 };
+use coord_storage::lowering::DurableMeta;
 use coord_storage_redb::RedbEngine;
 use coord_store_api::engine::{LocalEngine, OrderedRead, ScanRequest, SnapshotSource};
 use coord_store_api::registry::Collection;
@@ -106,6 +113,9 @@ const REPLICA: ReplicaId = ReplicaId([0x42; 16]);
 const A: DomainId = DomainId([0xa1; 16]);
 const FIRST_BOOT: BootId = BootId([0x01; 16]);
 const NEXT_BOOT: BootId = BootId([0x02; 16]);
+/// The first boot of another history, for a projection that is not this
+/// journal's.
+const OTHER_HISTORY: BootId = BootId([0x03; 16]);
 const CACHE: usize = 4 << 20;
 /// Steps the workload journals and materializes, one flush each.
 const STEPS: u64 = 5;
@@ -505,14 +515,16 @@ fn workload(
     (boot, kits)
 }
 
-/// A projection of the workload's own history, durable at step 1 and
-/// behind every baseline the workload publishes: the workload's setup and
-/// first step, unfaulted, on devices of their own, with the projection's
-/// working commits made durable before its image is taken (#375 review:
-/// under `replay` the durable image after step 1's flush did not hold it
-/// yet). Checked before it is used: it reopens, holds step 1's row, and
-/// none of step 2's.
-fn stale_fixture(replay: Option<DurableCadence>) -> Vec<u8> {
+/// A projection of a history of the workload's shape (its own, or
+/// another's under another first boot id), durable at step `through`:
+/// the workload's setup and steps through it, unfaulted, on devices of
+/// their own, with the projection's working commits made durable before
+/// its image is taken (#375 review: under `replay` the durable image after
+/// a step's flush did not hold it yet). Checked before it is used: it
+/// reopens, holds step `through`'s row, and none of the next step's. With
+/// it, the sequence its stamp names, which is the workload's at the same
+/// step, as the records have the same shape.
+fn fixture(replay: Option<DurableCadence>, first_boot: BootId, through: u64) -> (Vec<u8>, u64) {
     let dir = tempfile::tempdir().unwrap();
     let (fs, _) = jkit::FaultFs::new(jkit::FaultPlan::default());
     let (backend, projection) = rkit::FaultBackend::new(Vec::new(), rkit::FaultPlan::default());
@@ -530,7 +542,7 @@ fn stale_fixture(replay: Option<DurableCadence>) -> Vec<u8> {
         CLUSTER,
         REPLICA,
         inc(),
-        FIRST_BOOT,
+        first_boot,
         JournalLimits::default(),
     )
     .unwrap();
@@ -540,10 +552,13 @@ fn stale_fixture(replay: Option<DurableCadence>) -> Vec<u8> {
     store.attach(A, shard(), engine).unwrap();
     let _checkpoints = LocalCheckpointStore::open_on(&images_root(), image_fs).unwrap();
     let mut domain = JournaledDomain::new(store, A, ballot()).unwrap();
-    let mut barriers = BarrierAllocator::new(inc(), FIRST_BOOT);
-    assert!(submit_step(domain.store_mut(), &mut barriers, 1));
-    domain.store_mut().flush().unwrap();
+    let mut barriers = BarrierAllocator::new(inc(), first_boot);
+    for step in 1..=through {
+        assert!(submit_step(domain.store_mut(), &mut barriers, step));
+        domain.store_mut().flush().unwrap();
+    }
     domain.store_mut().sync_projections().unwrap();
+    let at = domain.store().frontiers(A).unwrap().materialized().get();
     let image = projection.durable();
     drop(domain);
 
@@ -552,14 +567,21 @@ fn stale_fixture(replay: Option<DurableCadence>) -> Vec<u8> {
     let view = reopened.reader().snapshot().unwrap();
     let kv = Collection::KvCurrentV1.id();
     assert!(
-        view.get(kv, &kv_key(1)).unwrap().is_some(),
-        "the stale fixture holds step 1"
+        view.get(kv, &kv_key(through)).unwrap().is_some(),
+        "the fixture holds step {through}"
     );
     assert!(
-        view.get(kv, &kv_key(2)).unwrap().is_none(),
-        "the stale fixture is behind step 2"
+        view.get(kv, &kv_key(through + 1)).unwrap().is_none(),
+        "the fixture is behind step {}",
+        through + 1
     );
-    image
+    let meta = DurableMeta::read(&view).unwrap();
+    assert_eq!(
+        AppliedFrontier::from_stamp(&meta.stamp).materialized.get(),
+        at,
+        "the fixture's durable stamp is where its run stopped"
+    );
+    (image, at)
 }
 
 /// The next boot, as `coordd`'s: the journal recovers, the baseline it
@@ -622,6 +644,11 @@ fn recover(
     let invalid = match opened {
         Ok(engine) => match store.validate_projection(A, &engine, represented) {
             Ok(()) => Ok(engine),
+            // No profile reinstalls over a stamp naming a record the
+            // journal does not hold (task-j05 step 3, the owner's call).
+            Err(e) if replay.is_some() && e.names_a_record_the_journal_lacks() => {
+                return Err(format!("{REFUSED_FOREIGN} ({e})"));
+            }
             Err(JournaledError::ProjectionInvalid(why)) => Err(why.to_owned()),
             Err(e) => return Err(format!("the validation: {e:?}")),
         },
@@ -671,13 +698,20 @@ fn recover(
 /// The refusal of a projection that does not continue the journal, under
 /// `strict`.
 const REFUSED_STRICT: &str = "strict does not reinstall the projection";
+/// The refusal of a stamp naming a record the journal does not hold,
+/// under `replay`.
+const REFUSED_FOREIGN: &str = "replay does not reinstall over a record the journal lacks";
+/// The refusal under `strict` of a stamp naming a record the journal does
+/// not hold: the same refusal, with the reason validation gives
+/// (`NOT_THE_JOURNALS_RECORD`, checked to match where the matrix starts).
+const REFUSED_STRICT_FOREIGN: &str = "strict does not reinstall the projection (the projection's applied stamp is not the journal's record";
 /// The refusal of one under `replay` with no baseline to install.
 const REFUSED_NO_BASELINE: &str = "no baseline to reinstall the projection from";
 
 /// The live projection, lost at the crash in one of the ways task-j05
 /// step 3's `replay` case names (the next boot sees it in place of the
 /// crash image).
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Loss {
     /// A fresh database: the projection holds nothing.
     Empty,
@@ -686,15 +720,45 @@ enum Loss {
     Stale,
     /// Bytes redb cannot open, the crash image's length.
     Unreadable,
+    /// Another history's projection of the same shape, durable at step 1
+    /// (its first boot had another id, so every record's digest differs):
+    /// its stamp names a record the journal does not hold.
+    Foreign,
+    /// Another history's projection durable at the step the first
+    /// publication follows, so its stamp is at that baseline's sequence
+    /// (#376 review): at a baseline the stamp is still compared, with the
+    /// next record's predecessor digest, and refused; below one it reads
+    /// as behind.
+    ForeignAtBaseline,
 }
 
-const LOSSES: [Loss; 3] = [Loss::Empty, Loss::Stale, Loss::Unreadable];
+const LOSSES: [Loss; 5] = [
+    Loss::Empty,
+    Loss::Stale,
+    Loss::Unreadable,
+    Loss::Foreign,
+    Loss::ForeignAtBaseline,
+];
+
+/// The projections the losses put in place of the crash image.
+struct Fixtures {
+    stale: Vec<u8>,
+    foreign: Vec<u8>,
+    /// The sequence `foreign`'s stamp names: step 1's.
+    foreign_at: u64,
+    foreign_at_baseline: Vec<u8>,
+    /// The sequence `foreign_at_baseline`'s stamp names: the first
+    /// publication's.
+    at_baseline: u64,
+}
 
 impl Loss {
-    fn image(self, crashed: &[u8], stale: &[u8]) -> Vec<u8> {
+    fn image(self, crashed: &[u8], fixtures: &Fixtures) -> Vec<u8> {
         match self {
             Loss::Empty => Vec::new(),
-            Loss::Stale => stale.to_vec(),
+            Loss::Stale => fixtures.stale.clone(),
+            Loss::Foreign => fixtures.foreign.clone(),
+            Loss::ForeignAtBaseline => fixtures.foreign_at_baseline.clone(),
             Loss::Unreadable => vec![0x5a; crashed.len().max(64 << 10)],
         }
     }
@@ -702,12 +766,13 @@ impl Loss {
 
 /// What a boot over a lost projection owes, given the baseline the same
 /// crash's own boot selected (the selection reads the journal alone, so
-/// it is the same whatever the projection): under `replay` a lost
-/// projection is reinstalled from a selected baseline, and with none an
-/// empty or stale one is replayed forward and an unreadable one refused;
-/// under `strict` one that does not continue the journal (empty or stale
-/// behind a selected baseline) is refused, as is one redb cannot open,
-/// and an empty or stale one with no baseline is replayed forward.
+/// it is the same whatever the projection), by the sequence it
+/// represents: under `replay` a lost projection is reinstalled from a
+/// selected baseline, and with none an empty or stale one is replayed
+/// forward and an unreadable one refused; under `strict` one that does not
+/// continue the journal (empty or stale behind a selected baseline) is
+/// refused, as is one redb cannot open, and an empty or stale one with no
+/// baseline is replayed forward.
 #[derive(Debug, PartialEq, Eq)]
 enum Owed {
     Reinstall,
@@ -715,8 +780,29 @@ enum Owed {
     Refuse(&'static str),
 }
 
-fn owed(loss: Loss, replay: bool, selected: bool) -> Owed {
-    match (replay, selected, loss) {
+/// Another history's stamp is compared wherever the journal still holds
+/// the record after it: above a selected baseline, at one (the record
+/// after `C` is retained and carries `C`'s digest as its predecessor), and
+/// with none. Both profiles refuse it there. Strictly below a selected
+/// baseline it reads as behind the baseline, whether or not the prefix is
+/// retired yet (publication and retirement are separate durable steps), so
+/// `replay` reinstalls it and `strict` refuses it as behind (#376 review).
+fn owed(loss: Loss, replay: bool, selected: Option<u64>, fixtures: &Fixtures) -> Owed {
+    let stamp = match loss {
+        Loss::Foreign => Some(fixtures.foreign_at),
+        Loss::ForeignAtBaseline => Some(fixtures.at_baseline),
+        _ => None,
+    };
+    if let Some(stamp) = stamp
+        && selected.is_none_or(|c| c <= stamp)
+    {
+        return Owed::Refuse(if replay {
+            REFUSED_FOREIGN
+        } else {
+            REFUSED_STRICT_FOREIGN
+        });
+    }
+    match (replay, selected.is_some(), loss) {
         (true, true, _) => Owed::Reinstall,
         (true, false, Loss::Unreadable) => Owed::Refuse(REFUSED_NO_BASELINE),
         (true, false, _) => Owed::Replay,
@@ -818,7 +904,23 @@ fn probe(replay: Option<DurableCadence>) -> Boot {
 
 fn publication_matrix(replay: Option<DurableCadence>) {
     let reference = probe(replay);
-    let stale = stale_fixture(replay);
+    assert!(
+        REFUSED_STRICT_FOREIGN.ends_with(coord_storage::journaled::NOT_THE_JOURNALS_RECORD),
+        "{REFUSED_STRICT_FOREIGN}"
+    );
+    let (stale, _) = fixture(replay, FIRST_BOOT, 1);
+    let (foreign, foreign_at) = fixture(replay, OTHER_HISTORY, 1);
+    let (foreign_at_baseline, at_baseline) = fixture(replay, OTHER_HISTORY, PUBLISH_AFTER[0]);
+    let fixtures = Fixtures {
+        stale,
+        foreign,
+        foreign_at,
+        foreign_at_baseline,
+        at_baseline,
+    };
+    // Each boot over the foreign stamp at the baseline, by how its stamp
+    // stands to the selected baseline: equal, behind, and with none.
+    let mut at_baseline = [0u64; 3];
     let mut points: Vec<(Device, u64)> = Vec::new();
     for window in &reference.windows {
         for (d, device) in DEVICES.iter().enumerate() {
@@ -847,6 +949,10 @@ fn publication_matrix(replay: Option<DurableCadence>) {
     let (mut cases, mut newer_selected, mut reinstalled) = (0, 0, 0);
     let (mut lost_reinstalled, mut lost_served, mut lost_refused) = (0, 0, 0);
     let mut per_device = [0u64; 3];
+    // A lost projection that is not handled as owed is recorded, first
+    // per kind of loss, and the matrix goes on: so one run names every
+    // kind a broken guard mishandles, not only the first crash's.
+    let mut mishandled: Vec<(Loss, String)> = Vec::new();
     for &(device, k) in &points {
         for (jt, rt, ct) in [
             (jkit::Tail::None, rkit::Tail::None, ckit::Tail::None),
@@ -881,15 +987,28 @@ fn publication_matrix(replay: Option<DurableCadence>) {
             if let Err(why) = check(&reference.after, &boot, &recovered) {
                 panic!("{case}: {why} ({boot:?})");
             }
-            let selected = recovered.as_ref().is_ok_and(|r| r.selected.is_some());
+            let selected = recovered.as_ref().ok().and_then(|r| r.selected);
             for loss in LOSSES {
                 let journal = dir.path().join(format!("{loss:?}"));
                 copy_tree(&journal_dir, &journal);
                 let (images, _) = kits.images.crash_image(ct);
-                let lost = recover(&journal, loss.image(&projection, &stale), images, replay);
-                let owed = owed(loss, replay.is_some(), selected);
+                let lost = recover(&journal, loss.image(&projection, &fixtures), images, replay);
+                let owed = owed(loss, replay.is_some(), selected, &fixtures);
+                if loss == Loss::ForeignAtBaseline {
+                    at_baseline[match selected {
+                        Some(c) if c == fixtures.at_baseline => 0,
+                        Some(_) => 1,
+                        None => 2,
+                    }] += 1;
+                }
                 if let Err(why) = check_loss(&reference, &boot, &owed, &lost) {
-                    panic!("{case}, the projection lost ({loss:?}): {why} ({boot:?})");
+                    if !mishandled.iter().any(|(l, _)| *l == loss) {
+                        mishandled.push((
+                            loss,
+                            format!("{case}, the projection lost ({loss:?}): {why} ({boot:?})"),
+                        ));
+                    }
+                    continue;
                 }
                 match owed {
                     Owed::Reinstall => lost_reinstalled += 1,
@@ -909,6 +1028,15 @@ fn publication_matrix(replay: Option<DurableCadence>) {
             per_device[DEVICES.iter().position(|d| *d == device).unwrap()] += 1;
         }
     }
+    assert!(
+        mishandled.is_empty(),
+        "a lost projection was not handled as owed:\n{}",
+        mishandled
+            .iter()
+            .map(|(_, why)| why.as_str())
+            .collect::<Vec<_>>()
+            .join("\n")
+    );
     eprintln!(
         "publication matrix ({}): {cases} crashes, by device (journal, projection, images) \
          {per_device:?}; {newer_selected} selected a pointer whose publication never returned, \
@@ -925,6 +1053,15 @@ fn publication_matrix(replay: Option<DurableCadence>) {
         assert!(lost_reinstalled > 0, "no lost projection was reinstalled");
     }
     assert!(lost_served > 0, "no lost projection was replayed forward");
+    eprintln!(
+        "  another history's stamp at the first baseline's sequence: {} boots selected that \
+         baseline (refused), {} a later one (behind it), {} none (refused)",
+        at_baseline[0], at_baseline[1], at_baseline[2]
+    );
+    assert!(
+        at_baseline.iter().all(|n| *n > 0),
+        "the stamp at the baseline was not met at, past and without a baseline: {at_baseline:?}"
+    );
     assert!(lost_refused > 0, "no lost projection was refused");
     // The matrix reaches the case the order exists for: a crash after the
     // pointer is durable and before the publication returned.
