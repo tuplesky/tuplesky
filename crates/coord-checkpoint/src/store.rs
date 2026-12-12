@@ -41,6 +41,7 @@ use std::fmt;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use coord_journal_api::frontier::{CheckpointPointerV1, LOCAL_CHECKPOINT_FORMAT_V1};
@@ -53,8 +54,8 @@ use crate::local::{
     check_manifest, export_into, verify_local, verify_local_each,
 };
 use crate::manifest::{
-    ArtifactError, ChunkDescriptorV1, ChunkV1, MAX_CHUNK_BYTES, MAX_MANIFEST_BYTES,
-    SharedCheckpointV1, SharedManifestV1,
+    ArtifactError, ChunkV1, MAX_CHUNK_BYTES, MAX_MANIFEST_BYTES, SharedCheckpointV1,
+    SharedManifestV1,
 };
 use crate::verify::verify_shared;
 use coord_store_api::engine::OrderedRead;
@@ -162,6 +163,20 @@ pub struct StreamedImage {
     pub write: Duration,
 }
 
+/// Chunks written by [`LocalCheckpointStore::stream_chunks`] and not yet
+/// sealed into an image: no snapshot is held by it. Dropped unsealed, its
+/// pending directory stays until reclaim removes it.
+#[must_use]
+#[derive(Debug)]
+pub struct StreamedChunks {
+    /// The attempt's pending directory; `None` if it couldn't be made.
+    pending: Option<PathBuf>,
+    /// The manifest, or why the export stopped.
+    exported: Result<LocalManifestV1, StreamedError>,
+    /// Time spent writing and syncing files so far.
+    write: Duration,
+}
+
 /// A chunk sealed by the export, written to the pending directory at
 /// once and then dropped (task-d126).
 struct ToFiles<'a, F> {
@@ -175,12 +190,7 @@ struct ToFiles<'a, F> {
 impl<F: FnMut() -> Result<(), LocalError>> ChunkSink for ToFiles<'_, F> {
     type Error = StreamedError;
 
-    fn sealed(
-        &mut self,
-        chunk: ChunkV1,
-        encoded: &[u8],
-        _: &ChunkDescriptorV1,
-    ) -> Result<(), StreamedError> {
+    fn sealed(&mut self, chunk: ChunkV1, encoded: &[u8]) -> Result<(), StreamedError> {
         // The descriptor was made from `encoded` just now; what is left
         // to check is the rows' order across chunks and their counts.
         self.checks.sealed(&chunk)?;
@@ -377,11 +387,10 @@ impl LocalCheckpointStore {
     /// every file synced, the pending directory synced, renamed into
     /// place, the root synced.
     ///
-    /// `after` runs after each chunk is written; an error from it
-    /// abandons the export (the caller's deadline). The snapshot is read
-    /// until the last chunk is written, so a caller's pin spans the
-    /// writes. The pending directory is named by the sequence the image
-    /// represents, since its root is known only at the end.
+    /// [`LocalCheckpointStore::stream_chunks`] then
+    /// [`LocalCheckpointStore::seal_streamed`]; a caller that pins a
+    /// snapshot for the export calls the two itself, to release the
+    /// snapshot between them.
     ///
     /// [`export_local`]: crate::local::export_local
     pub fn write_streamed<V: OrderedRead>(
@@ -392,15 +401,43 @@ impl LocalCheckpointStore {
         limits: &LocalLimits,
         after: impl FnMut() -> Result<(), LocalError>,
     ) -> Result<StreamedImage, StreamedError> {
-        let pending = self
-            .root
-            .join(format!("{PENDING}at-{:020}", represented.get()));
+        let chunks = self.stream_chunks(view, origin, represented, limits, after);
+        self.seal_streamed(chunks)
+    }
+
+    /// The first half of [`LocalCheckpointStore::write_streamed`]: export
+    /// from `view` and write each chunk to a pending directory of this
+    /// attempt's own as it is sealed. `view` is not read after this
+    /// returns, and nothing about it is kept, so the caller can release
+    /// its snapshot before the manifest's and the directories' syncs.
+    ///
+    /// `after` runs after each chunk is written; an error from it
+    /// abandons the export (the caller's deadline). A failure is carried
+    /// in the result, and [`LocalCheckpointStore::seal_streamed`] removes
+    /// the pending directory for it.
+    ///
+    /// Each attempt creates its pending directory exclusively, so two
+    /// exports at one position never write into each other's files.
+    pub fn stream_chunks<V: OrderedRead>(
+        &self,
+        view: &V,
+        origin: RecordOrigin,
+        represented: LocalJournalSeq,
+        limits: &LocalLimits,
+        after: impl FnMut() -> Result<(), LocalError>,
+    ) -> StreamedChunks {
         let started = Instant::now();
-        if self.fs.exists(&pending) {
-            self.fs.remove_dir_all(&pending)?;
-        }
-        self.fs.create_dir(&pending)?;
-        let mut write = started.elapsed();
+        let pending = match self.create_pending(represented) {
+            Ok(pending) => pending,
+            Err(e) => {
+                return StreamedChunks {
+                    pending: None,
+                    exported: Err(e.into()),
+                    write: started.elapsed(),
+                };
+            }
+        };
+        let created = started.elapsed();
         let sink = ToFiles {
             fs: self.fs.as_ref(),
             pending: &pending,
@@ -408,35 +445,80 @@ impl LocalCheckpointStore {
             after,
             write: Duration::ZERO,
         };
+        let mut write = created;
         let exported =
             export_into(view, origin, represented, limits, sink).and_then(|(manifest, sink)| {
+                write += sink.write;
                 check_manifest(&manifest, manifest.chunks.len())?;
                 sink.checks.finish(&manifest)?;
-                Ok((manifest, sink.write))
+                Ok(manifest)
             });
-        let (manifest, chunks) = match exported {
-            Ok(done) => done,
-            Err(e) => {
-                let _ = self.fs.remove_dir_all(&pending);
+        StreamedChunks {
+            pending: Some(pending),
+            exported,
+            write,
+        }
+    }
+
+    /// The second half of [`LocalCheckpointStore::write_streamed`]: the
+    /// manifest, the pending directory's sync, its rename into place and
+    /// the root's sync, or, for an export that failed, the removal of its
+    /// pending directory (best effort; what is left is reclaimed).
+    pub fn seal_streamed(&self, chunks: StreamedChunks) -> Result<StreamedImage, StreamedError> {
+        let StreamedChunks {
+            pending,
+            exported,
+            write,
+        } = chunks;
+        let (pending, manifest) = match (pending, exported) {
+            (Some(pending), Ok(manifest)) => (pending, manifest),
+            (pending, Err(e)) => {
+                if let Some(pending) = pending {
+                    let _ = self.fs.remove_dir_all(&pending);
+                }
                 return Err(e);
             }
+            (None, Ok(_)) => unreachable!("an export runs only in its pending directory"),
         };
         let started = Instant::now();
-        let encoded = manifest
+        let pointer = manifest
             .encode()
-            .map_err(|e| StreamedError::Image(e.into()));
-        let pointer = encoded.and_then(|encoded| {
-            self.seal(&pending, &manifest, &encoded)
-                .map_err(StreamedError::Image)
-        });
+            .map_err(|e| StreamedError::Image(e.into()))
+            .and_then(|encoded| {
+                self.seal(&pending, &manifest, &encoded)
+                    .map_err(StreamedError::Image)
+            });
         if pointer.is_err() && self.fs.exists(&pending) {
             let _ = self.fs.remove_dir_all(&pending);
         }
-        write += chunks + started.elapsed();
         Ok(StreamedImage {
             pointer: pointer?,
-            write,
+            write: write + started.elapsed(),
         })
+    }
+
+    /// A pending directory no other attempt has: named by the position
+    /// the image represents (its root is known only at the end), this
+    /// process and an attempt counter, and created exclusively, so a
+    /// name already taken (another attempt's, or a leftover of an
+    /// interrupted one, which reclaim removes) is passed over.
+    fn create_pending(&self, represented: LocalJournalSeq) -> io::Result<PathBuf> {
+        static ATTEMPTS: AtomicU64 = AtomicU64::new(0);
+        let mut last = None;
+        for _ in 0..64 {
+            let attempt = ATTEMPTS.fetch_add(1, Ordering::Relaxed);
+            let pending = self.root.join(format!(
+                "{PENDING}at-{:020}-{}-{attempt}",
+                represented.get(),
+                std::process::id()
+            ));
+            match self.fs.create_dir(&pending) {
+                Ok(()) => return Ok(pending),
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => last = Some(e),
+                Err(e) => return Err(e),
+            }
+        }
+        Err(last.expect("tried at least once"))
     }
 
     /// The end of a write: the manifest's file, the pending directory

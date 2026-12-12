@@ -196,9 +196,11 @@ impl<V: OrderedRead> Pinned<V> {
     /// any thread while the owner goes on committing. Each chunk is
     /// written to its file as it is sealed (task-d126), so the export
     /// holds one chunk, and the snapshot is held until the last chunk is
-    /// written. A read after `deadline`, or a chunk written past it, fails
-    /// the export as [`BaselineError::Abandoned`] and leaves no image; the
-    /// manifest and the rename after the last chunk are not interrupted.
+    /// written, and released before the manifest, the syncs and the
+    /// rename (or a failed export's cleanup). A read after `deadline`, or
+    /// a chunk written past it, fails the export as
+    /// [`BaselineError::Abandoned`] and leaves no image; the manifest and
+    /// the rename after the last chunk are not interrupted.
     pub fn write(
         self,
         images: &LocalCheckpointStore,
@@ -206,17 +208,22 @@ impl<V: OrderedRead> Pinned<V> {
         deadline: Option<Instant>,
     ) -> Result<Written, BaselineError> {
         let started = Instant::now();
-        let bounded = Bounded {
-            view: self.view.view(),
-            deadline,
-            exceeded: Cell::new(false),
+        let (chunks, abandoned) = {
+            let bounded = Bounded {
+                view: self.view.view(),
+                deadline,
+                exceeded: Cell::new(false),
+            };
+            let chunks =
+                images.stream_chunks(&bounded, self.origin, self.represented, limits, || {
+                    bounded.check().map_err(LocalError::from)
+                });
+            (chunks, bounded.exceeded.get())
         };
-        let streamed =
-            images.write_streamed(&bounded, self.origin, self.represented, limits, || {
-                bounded.check().map_err(LocalError::from)
-            });
-        let abandoned = bounded.exceeded.get();
+        // Nothing reads the snapshot past the last chunk, so the engine
+        // may reuse its pages while the image is sealed.
         drop(self.view);
+        let streamed = images.seal_streamed(chunks);
         let took = started.elapsed();
         let image = match streamed {
             Ok(image) => image,

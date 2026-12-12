@@ -321,14 +321,9 @@ pub(crate) trait ChunkSink {
     /// What a sink's own failure is; an export's is [`LocalError`].
     type Error: From<LocalError>;
 
-    /// `chunk`, sealed, its encoding, and the descriptor made from that
-    /// encoding. Called in ordinal order.
-    fn sealed(
-        &mut self,
-        chunk: ChunkV1,
-        encoded: &[u8],
-        descriptor: &ChunkDescriptorV1,
-    ) -> Result<(), Self::Error>;
+    /// `chunk`, sealed, and its encoding, from which its descriptor was
+    /// just made. Called in ordinal order.
+    fn sealed(&mut self, chunk: ChunkV1, encoded: &[u8]) -> Result<(), Self::Error>;
 }
 
 /// Every chunk kept, for an image produced in memory.
@@ -337,12 +332,7 @@ struct Buffered(Vec<ChunkV1>);
 impl ChunkSink for Buffered {
     type Error = LocalError;
 
-    fn sealed(
-        &mut self,
-        chunk: ChunkV1,
-        _: &[u8],
-        _: &ChunkDescriptorV1,
-    ) -> Result<(), LocalError> {
+    fn sealed(&mut self, chunk: ChunkV1, _: &[u8]) -> Result<(), LocalError> {
         self.0.push(chunk);
         Ok(())
     }
@@ -397,11 +387,7 @@ impl<S: ChunkSink> Chunker<S> {
             last: (last.collection, last.key.clone()),
             digest: ChunkV1::digest_of(&encoded),
         });
-        let sealed = self.sink.sealed(
-            chunk,
-            &encoded,
-            self.descriptors.last().expect("just pushed"),
-        );
+        let sealed = self.sink.sealed(chunk, &encoded);
         self.scratch = encoded;
         sealed
     }

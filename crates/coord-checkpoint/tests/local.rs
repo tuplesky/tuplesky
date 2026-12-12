@@ -726,3 +726,57 @@ fn an_image_that_does_not_verify_leaves_nothing_on_disk() {
     let pointer = store.write(&good).expect("written");
     assert_eq!(store.load(&pointer).expect("loads"), good);
 }
+
+/// Two streamed exports at one position, with different chunk sizes and
+/// so different images, where the second runs whole while the first is
+/// between its chunks (task-d126, #378 review): each writes into its own
+/// pending directory, and every pointer either returns loads, as the
+/// image its own export described.
+#[test]
+fn two_streamed_exports_at_one_position_do_not_share_their_files() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let store = LocalCheckpointStore::open(dir.path()).expect("store");
+    let engine = engine();
+    let view = engine.reader().snapshot().unwrap();
+    let one_row_chunks = LocalLimits {
+        chunk_target_bytes: 1,
+        ..LocalLimits::default()
+    };
+    let mut inner = None;
+    let outer = store
+        .write_streamed(&view, origin(3), seq(41), &one_row_chunks, || {
+            if inner.is_none() {
+                inner = Some(
+                    store
+                        .write_streamed(&view, origin(3), seq(41), &LocalLimits::default(), || {
+                            Ok(())
+                        })
+                        .expect("the inner export is written"),
+                );
+            }
+            Ok(())
+        })
+        .expect("the outer export is written");
+    let inner = inner.expect("ran after the outer's first chunk");
+    assert_ne!(
+        outer.pointer.checkpoint_id, inner.pointer.checkpoint_id,
+        "two chunkings are two images"
+    );
+    let outer_image = store.load(&outer.pointer).expect("the outer image loads");
+    let inner_image = store.load(&inner.pointer).expect("the inner image loads");
+    assert!(
+        outer_image.chunks.len() > 1,
+        "the outer image is many chunks"
+    );
+    assert_eq!(inner_image.chunks.len(), 1);
+    assert_eq!(
+        inner_image,
+        exported(&engine),
+        "the inner image is the buffered export's"
+    );
+    let mut images = store.images().unwrap();
+    images.sort();
+    let mut expected = vec![outer.pointer.checkpoint_id, inner.pointer.checkpoint_id];
+    expected.sort();
+    assert_eq!(images, expected, "and nothing else is left");
+}

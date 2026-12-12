@@ -439,7 +439,7 @@ fn a_deadline_passing_mid_write_abandons_the_export() {
         ..ckit::FaultPlan::default()
     });
     let pinned = domain.pin_local().unwrap().expect("something new");
-    let pending = format!("/images/.pending-at-{:020}", pinned.represented().get());
+    let pending = format!("/images/.pending-at-{:020}-", pinned.represented().get());
     let outcome = pinned.write(&images, &limits, Some(Instant::now() + DEADLINE));
     assert!(
         matches!(outcome, Err(BaselineError::Abandoned)),
@@ -468,10 +468,10 @@ fn a_deadline_passing_mid_write_abandons_the_export() {
         vec![first.pointer.checkpoint_id],
         "nothing of the export is left"
     );
-    assert_eq!(
-        log.last(),
-        Some(&ckit::Op::Remove { path: pending }),
-        "the pending directory was removed after its last chunk"
+    assert!(
+        matches!(log.last(), Some(ckit::Op::Remove { path }) if path.starts_with(&pending)),
+        "the pending directory was removed after its last chunk: {:?}",
+        log.last()
     );
     assert_eq!(
         domain.store().frontiers(DOMAIN).unwrap().checkpoint(),
@@ -487,4 +487,53 @@ fn a_deadline_passing_mid_write_abandons_the_export() {
         .expect("published");
     images.load(&next.pointer).expect("the next image loads");
     assert!(next.represented > first.represented);
+}
+
+/// The snapshot is released once the last chunk is written, before the
+/// manifest, the syncs and the rename (#378 review): while the device
+/// stalls on the manifest's creation, the engine holds no view for the
+/// export.
+#[test]
+fn the_snapshot_is_released_before_the_image_is_sealed() {
+    let root = Path::new("/images");
+    let (fs, kit) = ckit::FaultFs::new(ckit::FaultPlan::default());
+    let images = LocalCheckpointStore::open_on(root, fs as Arc<_>).expect("store");
+    let mut barriers = BarrierAllocator::new(inc(), BOOT);
+    let mut domain = open(ModelJournal::new(), ModelEngine::new());
+    protocol(&mut domain, &mut barriers, b"promise", b"ballot-7");
+    let views = |domain: &Domain| domain.store().projection(DOMAIN).unwrap().views_open();
+    let before = views(&domain);
+
+    let pinned = domain.pin_local().unwrap().expect("something to represent");
+    assert_eq!(views(&domain), before + 1, "the pin holds a view");
+    // The pending directory, the one chunk's creation, write and sync,
+    // then the manifest's creation, which stalls.
+    let manifest = kit.ops() + 1 + 3 + 1;
+    kit.set_plan(ckit::FaultPlan {
+        stall_before: Some((manifest, Duration::from_millis(1500))),
+        ..ckit::FaultPlan::default()
+    });
+    let writer = images.clone();
+    let write = std::thread::spawn(move || pinned.write(&writer, &LocalLimits::default(), None));
+    let waited = Instant::now();
+    while kit.ops() < manifest {
+        assert!(
+            waited.elapsed() < Duration::from_secs(10),
+            "the write never reached the manifest"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(
+        views(&domain),
+        before,
+        "the view is released while the manifest is still to be written"
+    );
+    let written = write.join().unwrap().expect("written");
+    assert!(
+        matches!(&kit.log()[manifest as usize - 1], ckit::Op::Create { path } if path.ends_with("manifest.bin")),
+        "the stall fell on the manifest: {:?}",
+        kit.log()[manifest as usize - 1]
+    );
+    images.load(&written.pointer).expect("the image loads");
+    domain.finish_local(written).expect("published");
 }
