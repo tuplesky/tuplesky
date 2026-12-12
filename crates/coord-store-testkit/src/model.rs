@@ -105,6 +105,9 @@ struct Shared {
     txn_counter: u64,
     /// Snapshots handed out, for a test that counts a reader's views.
     snapshots: u64,
+    /// Snapshots handed out and not yet dropped, for a test of how long
+    /// a view is held.
+    views_open: u64,
 }
 
 /// The model engine.
@@ -138,6 +141,11 @@ impl ModelEngine {
     /// Snapshots its readers have handed out so far.
     pub fn snapshots(&self) -> u64 {
         self.shared.lock().unwrap().snapshots
+    }
+
+    /// Snapshots its readers have handed out and that are still held.
+    pub fn views_open(&self) -> u64 {
+        self.shared.lock().unwrap().views_open
     }
 
     /// Script the outcome of upcoming commits (consumed in order).
@@ -323,6 +331,14 @@ pub struct ModelView {
     shared: Arc<Mutex<Shared>>,
 }
 
+impl Drop for ModelView {
+    fn drop(&mut self) {
+        if let Ok(mut s) = self.shared.lock() {
+            s.views_open -= 1;
+        }
+    }
+}
+
 impl OrderedRead for ModelView {
     fn get(&self, collection: CollectionId, key: &[u8]) -> Result<Option<Vec<u8>>, EngineError> {
         let k = (collection.0, key.to_vec());
@@ -355,6 +371,7 @@ impl SnapshotSource for ModelReader {
     fn snapshot(&self) -> Result<ModelView, EngineError> {
         let mut s = self.0.lock().unwrap();
         s.snapshots += 1;
+        s.views_open += 1;
         if s.misbehaviors.contains(&Misbehavior::MixedSnapshots) {
             return Ok(ModelView {
                 pinned: None,

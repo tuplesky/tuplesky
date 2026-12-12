@@ -311,20 +311,47 @@ fn fence<V: OrderedRead>(view: &V) -> Result<Fence, EngineError> {
     ))
 }
 
-struct Chunker {
+/// Where an export's chunks go as each is sealed (task-d126): kept in
+/// memory for [`export_local`], or written to the image's file as soon as
+/// it is sealed by [`LocalCheckpointStore::write_streamed`], so an export
+/// holds one chunk at a time.
+///
+/// [`LocalCheckpointStore::write_streamed`]: crate::store::LocalCheckpointStore::write_streamed
+pub(crate) trait ChunkSink {
+    /// What a sink's own failure is; an export's is [`LocalError`].
+    type Error: From<LocalError>;
+
+    /// `chunk`, sealed, and its encoding, from which its descriptor was
+    /// just made. Called in ordinal order.
+    fn sealed(&mut self, chunk: ChunkV1, encoded: &[u8]) -> Result<(), Self::Error>;
+}
+
+/// Every chunk kept, for an image produced in memory.
+struct Buffered(Vec<ChunkV1>);
+
+impl ChunkSink for Buffered {
+    type Error = LocalError;
+
+    fn sealed(&mut self, chunk: ChunkV1, _: &[u8]) -> Result<(), LocalError> {
+        self.0.push(chunk);
+        Ok(())
+    }
+}
+
+struct Chunker<S> {
     target: usize,
     max_chunks: usize,
     current: Vec<RowV1>,
     current_bytes: usize,
-    chunks: Vec<ChunkV1>,
     descriptors: Vec<ChunkDescriptorV1>,
     /// The buffer each chunk is encoded into to be measured and hashed,
     /// kept from one chunk to the next (task-d92).
     scratch: Vec<u8>,
+    sink: S,
 }
 
-impl Chunker {
-    fn push(&mut self, row: RowV1) -> Result<(), LocalError> {
+impl<S: ChunkSink> Chunker<S> {
+    fn push(&mut self, row: RowV1) -> Result<(), S::Error> {
         let size = row.bytes() + 8;
         if !self.current.is_empty() && self.current_bytes + size > self.target {
             self.close()?;
@@ -334,16 +361,16 @@ impl Chunker {
         Ok(())
     }
 
-    fn close(&mut self) -> Result<(), LocalError> {
+    fn close(&mut self) -> Result<(), S::Error> {
         if self.current.is_empty() {
             return Ok(());
         }
-        if self.chunks.len() >= self.max_chunks {
-            return Err(LocalError::TooManyChunks);
+        if self.descriptors.len() >= self.max_chunks {
+            return Err(LocalError::TooManyChunks.into());
         }
         let rows = std::mem::take(&mut self.current);
         self.current_bytes = 0;
-        let ordinal = self.chunks.len() as u32;
+        let ordinal = self.descriptors.len() as u32;
         let chunk = ChunkV1 { ordinal, rows };
         let encoded = chunk
             .encode_into(std::mem::take(&mut self.scratch))
@@ -360,9 +387,9 @@ impl Chunker {
             last: (last.collection, last.key.clone()),
             digest: ChunkV1::digest_of(&encoded),
         });
-        self.chunks.push(chunk);
+        let sealed = self.sink.sealed(chunk, &encoded);
         self.scratch = encoded;
-        Ok(())
+        sealed
     }
 }
 
@@ -384,8 +411,24 @@ pub fn export_local<V: OrderedRead>(
     represented: LocalJournalSeq,
     limits: &LocalLimits,
 ) -> Result<LocalCheckpointV1, LocalError> {
-    let fence_before = fence(view)?;
-    let meta = DurableMeta::read(view)?;
+    let (manifest, Buffered(chunks)) =
+        export_into(view, origin, represented, limits, Buffered(Vec::new()))?;
+    Ok(LocalCheckpointV1 { manifest, chunks })
+}
+
+/// [`export_local`], handing each chunk to `sink` as it is sealed rather
+/// than keeping it (task-d126). The rows, the chunks and the manifest are
+/// the same for the same view, whatever the sink. Returns the manifest
+/// and the sink; on an error, what the sink was given is no image.
+pub(crate) fn export_into<V: OrderedRead, S: ChunkSink>(
+    view: &V,
+    origin: RecordOrigin,
+    represented: LocalJournalSeq,
+    limits: &LocalLimits,
+    sink: S,
+) -> Result<(LocalManifestV1, S), S::Error> {
+    let fence_before = fence(view).map_err(LocalError::from)?;
+    let meta = DurableMeta::read(view).map_err(LocalError::from)?;
     let pin = LocalPin {
         applied: meta.stamp.store_seq(),
         stamp_digest: meta.stamp.last_batch_digest(),
@@ -397,9 +440,9 @@ pub fn export_local<V: OrderedRead>(
         max_chunks: limits.max_chunks.clamp(1, MAX_CHUNKS),
         current: Vec::new(),
         current_bytes: 0,
-        chunks: Vec::new(),
         descriptors: Vec::new(),
         scratch: Vec::new(),
+        sink,
     };
     let mut summaries = Vec::new();
     for collection in Collection::ALL {
@@ -409,8 +452,8 @@ pub fn export_local<V: OrderedRead>(
             rows,
             bytes,
         });
-        if fence(view)? != fence_before {
-            return Err(LocalError::ViewChanged);
+        if fence(view).map_err(LocalError::from)? != fence_before {
+            return Err(LocalError::ViewChanged.into());
         }
     }
     chunker.close()?;
@@ -425,27 +468,24 @@ pub fn export_local<V: OrderedRead>(
     };
     manifest.root = manifest.compute_root();
     if manifest.encode().is_err() {
-        return Err(LocalError::ManifestTooLarge);
+        return Err(LocalError::ManifestTooLarge.into());
     }
-    Ok(LocalCheckpointV1 {
-        manifest,
-        chunks: chunker.chunks,
-    })
+    Ok((manifest, chunker.sink))
 }
 
 /// Traverse one collection; returns rows and bytes included.
-fn traverse<V: OrderedRead>(
+fn traverse<V: OrderedRead, S: ChunkSink>(
     view: &V,
     collection: Collection,
     limits: &LocalLimits,
-    chunker: &mut Chunker,
-) -> Result<(u64, u64), LocalError> {
+    chunker: &mut Chunker<S>,
+) -> Result<(u64, u64), S::Error> {
     let id = collection.id();
     let mut request = ScanRequest::all(limits.page_rows, limits.page_bytes);
     let mut rows = 0u64;
     let mut bytes = 0u64;
     loop {
-        let page = view.scan_page(id, &request)?;
+        let page = view.scan_page(id, &request).map_err(LocalError::from)?;
         let resume = page.rows.last().map(|last| last.key.clone());
         // The page is ours, so its rows move into the image rather than
         // being copied (task-d92).
@@ -453,7 +493,7 @@ fn traverse<V: OrderedRead>(
             if engine_row.key.len() > MAX_ROW_KEY_BYTES
                 || engine_row.value.len() > MAX_ROW_VALUE_BYTES
             {
-                return Err(LocalError::RowTooLarge { collection: id.0 });
+                return Err(LocalError::RowTooLarge { collection: id.0 }.into());
             }
             let row = RowV1 {
                 collection: id.0,
@@ -470,10 +510,10 @@ fn traverse<V: OrderedRead>(
         match resume {
             Some(last) => request.resume_after = Some(last),
             None => {
-                return Err(EngineError::new(
+                return Err(LocalError::from(EngineError::new(
                     coord_store_api::engine::ErrorClass::Corrupt,
                     "empty non-exhausted page",
-                )
+                ))
                 .into());
             }
         }
@@ -504,42 +544,88 @@ pub(crate) fn verify_local_each<E: From<LocalError>>(
     mut each: impl FnMut(&ChunkV1, &[u8]) -> Result<(), E>,
 ) -> Result<(), E> {
     let manifest = &checkpoint.manifest;
+    check_manifest(manifest, checkpoint.chunks.len())?;
+    let mut checks = ChunkChecks::new();
+    let mut scratch = Vec::new();
+    for (index, chunk) in checkpoint.chunks.iter().enumerate() {
+        let descriptor = &manifest.chunks[index];
+        let encoded = chunk
+            .encode_into(std::mem::take(&mut scratch))
+            .map_err(|_| LocalError::Descriptor {
+                ordinal: index as u32,
+            })?;
+        checks.chunk(chunk, &encoded, descriptor)?;
+        each(chunk, &encoded)?;
+        scratch = encoded;
+    }
+    checks.finish(manifest)?;
+    Ok(())
+}
+
+/// The checks on a manifest that need no chunk: its format, its root, a
+/// summary for every collection of the registry in identifier order,
+/// and as many descriptors as `chunks`.
+pub(crate) fn check_manifest(manifest: &LocalManifestV1, chunks: usize) -> Result<(), LocalError> {
     if manifest.format != LOCAL_CHECKPOINT_FORMAT_V1 {
         return Err(LocalError::UnsupportedFormat {
             format: manifest.format,
-        }
-        .into());
+        });
     }
     if manifest.root != manifest.compute_root() {
-        return Err(LocalError::RootMismatch.into());
+        return Err(LocalError::RootMismatch);
     }
     // Complete, or it is not a local checkpoint: every collection of the
     // registry appears exactly once, in identifier order.
-    let expected: Vec<u16> = Collection::ALL.iter().map(|c| c.id().0).collect();
-    let present: Vec<u16> = manifest.collections.iter().map(|c| c.collection).collect();
-    if present != expected {
-        return Err(LocalError::Incomplete.into());
+    let present = manifest.collections.iter().map(|c| c.collection);
+    if !present.eq(Collection::ALL.iter().map(|c| c.id().0)) {
+        return Err(LocalError::Incomplete);
     }
-    if manifest.chunks.len() != checkpoint.chunks.len() {
-        return Err(LocalError::Chunks.into());
+    if manifest.chunks.len() != chunks {
+        return Err(LocalError::Chunks);
     }
-    let mut counted: Vec<(u64, u64)> = vec![(0, 0); expected.len()];
-    let mut previous: Option<(u16, &[u8])> = None;
-    let mut scratch = Vec::new();
-    for (index, chunk) in checkpoint.chunks.iter().enumerate() {
-        let ordinal = index as u32;
-        let descriptor = &manifest.chunks[index];
+    Ok(())
+}
+
+/// The checks that run chunk by chunk, in ordinal order: each chunk's
+/// ordinal, its agreement with its descriptor, its rows' order (across
+/// chunks too), and the per-collection counts [`ChunkChecks::finish`]
+/// compares with the manifest. An image written as it is exported runs
+/// them on each chunk as it is sealed (task-d126), holding one chunk.
+pub(crate) struct ChunkChecks {
+    expected: Vec<u16>,
+    counted: Vec<(u64, u64)>,
+    previous: Option<(u16, Vec<u8>)>,
+    next: u32,
+}
+
+impl ChunkChecks {
+    pub(crate) fn new() -> Self {
+        let expected: Vec<u16> = Collection::ALL.iter().map(|c| c.id().0).collect();
+        ChunkChecks {
+            counted: vec![(0, 0); expected.len()],
+            expected,
+            previous: None,
+            next: 0,
+        }
+    }
+
+    /// `chunk` against the descriptor the manifest gives it and the
+    /// encoding it was hashed from.
+    pub(crate) fn chunk(
+        &mut self,
+        chunk: &ChunkV1,
+        encoded: &[u8],
+        descriptor: &ChunkDescriptorV1,
+    ) -> Result<(), LocalError> {
+        let ordinal = self.next;
         if chunk.ordinal != ordinal || descriptor.ordinal != ordinal {
-            return Err(LocalError::Chunks.into());
+            return Err(LocalError::Chunks);
         }
         let (Some(first), Some(last)) = (chunk.rows.first(), chunk.rows.last()) else {
-            return Err(LocalError::Descriptor { ordinal }.into());
+            return Err(LocalError::Descriptor { ordinal });
         };
-        let encoded = chunk
-            .encode_into(std::mem::take(&mut scratch))
-            .map_err(|_| LocalError::Descriptor { ordinal })?;
-        if ChunkV1::digest_of(&encoded) != descriptor.digest {
-            return Err(LocalError::ChunkDigest { ordinal }.into());
+        if ChunkV1::digest_of(encoded) != descriptor.digest {
+            return Err(LocalError::ChunkDigest { ordinal });
         }
         if encoded.len() as u32 != descriptor.bytes
             || chunk.rows.len() as u32 != descriptor.rows
@@ -548,29 +634,51 @@ pub(crate) fn verify_local_each<E: From<LocalError>>(
             || (last.collection, last.key.as_slice())
                 != (descriptor.last.0, descriptor.last.1.as_slice())
         {
-            return Err(LocalError::Descriptor { ordinal }.into());
+            return Err(LocalError::Descriptor { ordinal });
         }
+        self.sealed(chunk)
+    }
+
+    /// `chunk`'s ordinal and rows alone: for a chunk whose descriptor was
+    /// made from its own encoding just now, which agrees by construction.
+    pub(crate) fn sealed(&mut self, chunk: &ChunkV1) -> Result<(), LocalError> {
+        if chunk.ordinal != self.next {
+            return Err(LocalError::Chunks);
+        }
+        let Some(last) = chunk.rows.last() else {
+            return Err(LocalError::Descriptor { ordinal: self.next });
+        };
+        let mut previous = self.previous.as_ref().map(|(c, k)| (*c, k.as_slice()));
         for row in &chunk.rows {
             let here = (row.collection, row.key.as_slice());
             if previous.is_some_and(|p| p >= here) {
-                return Err(LocalError::Rows.into());
+                return Err(LocalError::Rows);
             }
-            let Some(slot) = expected.iter().position(|c| *c == row.collection) else {
-                return Err(LocalError::Rows.into());
+            let Some(slot) = self.expected.iter().position(|c| *c == row.collection) else {
+                return Err(LocalError::Rows);
             };
-            counted[slot].0 += 1;
-            counted[slot].1 += row.bytes() as u64;
+            self.counted[slot].0 += 1;
+            self.counted[slot].1 += row.bytes() as u64;
             previous = Some(here);
         }
-        each(chunk, &encoded)?;
-        scratch = encoded;
+        self.previous = Some((last.collection, last.key.clone()));
+        self.next += 1;
+        Ok(())
     }
-    for (summary, (rows, bytes)) in manifest.collections.iter().zip(counted) {
-        if summary.rows != rows || summary.bytes != bytes {
-            return Err(LocalError::Rows.into());
+
+    /// After the last chunk: every descriptor met, and the counts are the
+    /// manifest's summaries.
+    pub(crate) fn finish(&self, manifest: &LocalManifestV1) -> Result<(), LocalError> {
+        if self.next as usize != manifest.chunks.len() {
+            return Err(LocalError::Chunks);
         }
+        for (summary, (rows, bytes)) in manifest.collections.iter().zip(&self.counted) {
+            if summary.rows != *rows || summary.bytes != *bytes {
+                return Err(LocalError::Rows);
+            }
+        }
+        Ok(())
     }
-    Ok(())
 }
 
 /// The digest of an encoded manifest, computed from the bytes rather

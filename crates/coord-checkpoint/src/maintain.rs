@@ -61,8 +61,8 @@ use coord_store_api::engine::{
 use coord_types::ids::DomainId;
 use coord_types::ids::LocalJournalSeq;
 
-use crate::local::{LocalError, LocalLimits, export_local};
-use crate::store::{LocalCheckpointStore, StoreError};
+use crate::local::{LocalError, LocalLimits};
+use crate::store::{LocalCheckpointStore, StoreError, StreamedError};
 
 /// What one completed publication did.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -193,9 +193,14 @@ impl<V: OrderedRead> Pinned<V> {
     /// complete inactive image.
     ///
     /// Touches neither the store's writer nor the journal, so it runs on
-    /// any thread while the owner goes on committing. A read after
-    /// `deadline` fails the export as [`BaselineError::Abandoned`]; the
-    /// write, once the image is produced, is not interrupted.
+    /// any thread while the owner goes on committing. Each chunk is
+    /// written to its file as it is sealed (task-d126), so the export
+    /// holds one chunk, and the snapshot is held until the last chunk is
+    /// written, and released before the manifest, the syncs and the
+    /// rename (or a failed export's cleanup). A read after `deadline`, or
+    /// a chunk written past it, fails the export as
+    /// [`BaselineError::Abandoned`] and leaves no image; the manifest and
+    /// the rename after the last chunk are not interrupted.
     pub fn write(
         self,
         images: &LocalCheckpointStore,
@@ -203,25 +208,36 @@ impl<V: OrderedRead> Pinned<V> {
         deadline: Option<Instant>,
     ) -> Result<Written, BaselineError> {
         let started = Instant::now();
-        let bounded = Bounded {
-            view: self.view.view(),
-            deadline,
-            exceeded: Cell::new(false),
+        let (chunks, abandoned) = {
+            let bounded = Bounded {
+                view: self.view.view(),
+                deadline,
+                exceeded: Cell::new(false),
+            };
+            let chunks =
+                images.stream_chunks(&bounded, self.origin, self.represented, limits, || {
+                    bounded.check().map_err(LocalError::from)
+                });
+            (chunks, bounded.exceeded.get())
         };
-        let checkpoint = match export_local(&bounded, self.origin, self.represented, limits) {
-            Ok(checkpoint) => checkpoint,
-            Err(_) if bounded.exceeded.get() => return Err(BaselineError::Abandoned),
-            Err(e) => return Err(e.into()),
-        };
+        // Nothing reads the snapshot past the last chunk, so the engine
+        // may reuse its pages while the image is sealed.
         drop(self.view);
-        let export = started.elapsed();
-        let started = Instant::now();
-        let pointer = images.write(&checkpoint)?;
+        let streamed = chunks.seal();
+        let took = started.elapsed();
+        let image = match streamed {
+            Ok(image) => image,
+            Err(_) if abandoned => return Err(BaselineError::Abandoned),
+            Err(StreamedError::Export(e)) => return Err(e.into()),
+            Err(StreamedError::Image(e)) => return Err(e.into()),
+        };
+        // The files' writes are inside the export's time now; `export`
+        // is the rest of it, so the two still add up to the step.
         Ok(Written {
-            pointer,
+            pointer: image.pointer,
             pin: self.pin,
-            export,
-            write: started.elapsed(),
+            export: took.saturating_sub(image.write),
+            write: image.write,
         })
     }
 }

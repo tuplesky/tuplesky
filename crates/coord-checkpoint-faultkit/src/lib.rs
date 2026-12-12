@@ -20,8 +20,9 @@
 //! Reads are never counted or faulted, and are allowed after a crash.
 //!
 //! A [`FaultPlan`] scripts, by operation ordinal, a crash, a failure (EIO
-//! with no effect), and for negative controls a file sync or a directory
-//! sync that reports success and makes nothing durable. A crash **halts**
+//! with no effect), a stall (the operation starts late, as on a slow
+//! device), a hold until the test releases it, and for negative controls a file sync or a directory sync
+//! that reports success and makes nothing durable. A crash **halts**
 //! the device, as the journal's and the projection's kits do: every later
 //! mutating operation returns success and changes nothing, as if the
 //! process had died at the crash. The three kits can share one power line
@@ -61,11 +62,12 @@
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::path::{Component, Path};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::Duration;
 
 use coord_checkpoint::fs::{Entry, ImageFs};
 use rand_chacha::ChaCha12Rng;
@@ -88,6 +90,14 @@ pub struct FaultPlan {
     /// A lying directory, for negative controls: this directory sync
     /// reports success and makes no entry durable.
     pub lie_on_dir_sync_at: Option<u64>,
+    /// A slow device: this operation waits this long before it starts,
+    /// for a test of what a deadline cuts short (task-d126).
+    pub stall_before: Option<(u64, Duration)>,
+    /// Hold this operation before it starts, until the test calls
+    /// [`Shared::release`], so a test can look at what the caller holds
+    /// at that point (#378 review). If the power is cut while it waits,
+    /// the operation is rejected as any after a crash is.
+    pub park_before: Option<u64>,
 }
 
 /// What survives a crash of what was not synced.
@@ -370,6 +380,21 @@ pub struct Shared {
     unreadable: Mutex<Vec<std::path::PathBuf>>,
     /// Paths under which every read fails with `EIO`.
     failing_reads: Mutex<Vec<std::path::PathBuf>>,
+    /// Where an operation held by [`FaultPlan::park_before`] stands.
+    park: Mutex<Park>,
+    parked: Condvar,
+}
+
+/// Where an operation held by [`FaultPlan::park_before`] stands, by
+/// ordinal, so a device can hold one operation after another (#378
+/// review).
+#[derive(Debug, Default)]
+struct Park {
+    /// The ordinal an operation is held at, once one reached it.
+    at: Option<u64>,
+    /// Ordinals [`Shared::release`] has let go, before or after an
+    /// operation reached them.
+    released: BTreeSet<u64>,
 }
 
 /// What a counted operation is to do once begun.
@@ -410,6 +435,30 @@ impl Shared {
     /// Fail every read of a file under `path` with `EIO`.
     pub fn fail_reads_under(&self, path: &Path) {
         self.failing_reads.lock().unwrap().push(path.to_path_buf());
+    }
+
+    /// Wait up to `timeout` for an operation to reach the current plan's
+    /// [`FaultPlan::park_before`]; that ordinal once one is held there,
+    /// or `None` if none got there (or it was released first).
+    pub fn wait_parked(&self, timeout: Duration) -> Option<u64> {
+        let target = self.plan.lock().unwrap().park_before?;
+        let park = self.park.lock().unwrap();
+        let (park, _) = self
+            .parked
+            .wait_timeout_while(park, timeout, |p| {
+                p.at != Some(target) && !p.released.contains(&target)
+            })
+            .unwrap();
+        (park.at == Some(target)).then_some(target)
+    }
+
+    /// Let the operation held at `ordinal` (the one
+    /// [`Shared::wait_parked`] returned) go on, or let it pass if it has
+    /// not reached it yet. Naming it lets a test arm the next hold before
+    /// it lets this one go (#378 review).
+    pub fn release(&self, ordinal: u64) {
+        self.park.lock().unwrap().released.insert(ordinal);
+        self.parked.notify_all();
     }
 
     /// Replace the plan (ordinals keep counting).
@@ -469,9 +518,31 @@ impl Shared {
             return Ok(Begun::Halted);
         }
         let n = self.ops.fetch_add(1, Ordering::SeqCst) + 1;
-        if self.plan.lock().unwrap().fail_at == Some(n) {
+        let plan = *self.plan.lock().unwrap();
+        if plan.fail_at == Some(n) {
             self.log.lock().unwrap().push(Op::Failed);
             return Err(io::Error::from_raw_os_error(EIO));
+        }
+        if let Some((at, wait)) = plan.stall_before
+            && at == n
+        {
+            std::thread::sleep(wait);
+        }
+        if plan.park_before == Some(n) {
+            let mut park = self.park.lock().unwrap();
+            if !park.released.contains(&n) {
+                park.at = Some(n);
+                self.parked.notify_all();
+                drop(
+                    self.parked
+                        .wait_while(park, |p| !p.released.contains(&n))
+                        .unwrap(),
+                );
+            }
+            if self.is_frozen() {
+                self.log.lock().unwrap().push(Op::Rejected);
+                return Ok(Begun::Halted);
+            }
         }
         Ok(Begun::Run(n))
     }
@@ -827,6 +898,64 @@ mod tests {
         fs.sync_dir(&p("/a")).unwrap();
         let (after, _) = kit.crash_image(Tail::None);
         assert_eq!(after.read_bounded(&p("/a/f"), 64).unwrap(), b"bytes");
+    }
+
+    /// One device holds one operation and then another (#378 review):
+    /// each hold is its own ordinal's, so the second is held and observed
+    /// after the first was released.
+    #[test]
+    fn a_device_holds_one_operation_after_another() {
+        let (fs, kit) = FaultFs::new(FaultPlan::default());
+        for (ordinal, dir) in [(1, "/a"), (2, "/b")] {
+            kit.set_plan(FaultPlan {
+                park_before: Some(ordinal),
+                ..FaultPlan::default()
+            });
+            let writer = fs.clone();
+            let made = std::thread::spawn(move || writer.create_dir(&p(dir)));
+            assert_eq!(kit.wait_parked(Duration::from_secs(10)), Some(ordinal));
+            assert!(!fs.exists(&p(dir)), "held before it takes effect");
+            kit.release(ordinal);
+            made.join().unwrap().unwrap();
+            assert!(fs.is_dir(&p(dir)));
+        }
+        // A release before the operation reaches its hold lets it pass.
+        kit.set_plan(FaultPlan {
+            park_before: Some(3),
+            ..FaultPlan::default()
+        });
+        kit.release(3);
+        fs.create_dir(&p("/c")).unwrap();
+        assert_eq!(kit.wait_parked(Duration::from_millis(10)), None);
+    }
+
+    /// One write is held at its creation and then at its write: the
+    /// test arms the second hold before it lets the first go.
+    #[test]
+    fn one_write_is_held_at_each_of_its_steps() {
+        let (fs, kit) = FaultFs::new(FaultPlan::default());
+        let created = kit.ops() + 1;
+        kit.set_plan(FaultPlan {
+            park_before: Some(created),
+            ..FaultPlan::default()
+        });
+        let writer = fs.clone();
+        let wrote = std::thread::spawn(move || writer.write_synced(&p("/f"), b"bytes"));
+        assert_eq!(kit.wait_parked(Duration::from_secs(10)), Some(created));
+        kit.set_plan(FaultPlan {
+            park_before: Some(created + 1),
+            ..FaultPlan::default()
+        });
+        kit.release(created);
+        assert_eq!(kit.wait_parked(Duration::from_secs(10)), Some(created + 1));
+        assert!(
+            matches!(kit.log().last(), Some(Op::Create { .. })),
+            "created, and held before its write: {:?}",
+            kit.log()
+        );
+        kit.release(created + 1);
+        wrote.join().unwrap().unwrap();
+        assert_eq!(fs.read_bounded(&p("/f"), 64).unwrap(), b"bytes");
     }
 
     /// An unsynced rename is undone by a crash that keeps nothing, and a

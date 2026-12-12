@@ -11,15 +11,18 @@
 //!   the owner commits meanwhile;
 //! * a crash while the image is written, or after it and before the
 //!   pointer, leaves the previous baseline selected and loadable;
-//! * an export past its deadline writes nothing;
+//! * an export past its deadline writes nothing, also when the deadline
+//!   passes after some of its chunks are written (task-d126);
 //! * an image of a domain that was reattached meanwhile is not published.
 
 use std::path::Path;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use coord_checkpoint::local::{LocalLimits, export_local};
 use coord_checkpoint::store::LocalCheckpointStore;
 use coord_checkpoint::{BaselineError, LocalBaseline, Written};
+use coord_checkpoint_faultkit as ckit;
 use coord_core::effect::{BootId, PersistBatch, StoreUpdate};
 use coord_core::outbox::BarrierAllocator;
 use coord_journal_api::frontier::CheckpointPointerV1;
@@ -133,6 +136,16 @@ fn files(root: &Path) -> Vec<(String, Vec<u8>)> {
 
 /// The image a publication on the owning thread would write now.
 fn image_now(domain: &Domain, images: &LocalCheckpointStore) -> CheckpointPointerV1 {
+    image_now_with(domain, images, &LocalLimits::default())
+}
+
+/// [`image_now`] under `limits`, exported whole and then written (the
+/// write as it was before task-d126 streamed it).
+fn image_now_with(
+    domain: &Domain,
+    images: &LocalCheckpointStore,
+    limits: &LocalLimits,
+) -> CheckpointPointerV1 {
     let store = domain.store();
     let represented = store.frontiers(DOMAIN).unwrap().materialized();
     let gated = store.reader(DOMAIN).unwrap().recovery_snapshot().unwrap();
@@ -140,10 +153,28 @@ fn image_now(domain: &Domain, images: &LocalCheckpointStore) -> CheckpointPointe
         gated.view(),
         store.origin(DOMAIN).unwrap(),
         represented,
-        &LocalLimits::default(),
+        limits,
     )
     .expect("exported");
     images.write(&checkpoint).expect("written")
+}
+
+/// Limits that cut a few dozen rows into many chunks, and pages that
+/// end inside chunks.
+fn small_chunks() -> LocalLimits {
+    LocalLimits {
+        page_rows: 5,
+        chunk_target_bytes: 256,
+        ..LocalLimits::default()
+    }
+}
+
+/// The chunk files of the image directories under `root`.
+fn chunk_files(root: &Path) -> usize {
+    files(root)
+        .iter()
+        .filter(|(name, _)| name.contains("chunk-"))
+        .count()
 }
 
 #[test]
@@ -334,4 +365,170 @@ fn an_image_of_another_origin_is_not_published() {
         domain.store().frontiers(DOMAIN).unwrap().checkpoint(),
         checkpoint
     );
+}
+
+/// The image written chunk by chunk as each is sealed (task-d126) is the
+/// one written from the whole export, byte for byte and named the same,
+/// when the export is many chunks.
+#[test]
+fn a_streamed_image_of_many_chunks_is_the_buffered_one() {
+    let mut barriers = BarrierAllocator::new(inc(), BOOT);
+    let mut domain = open(ModelJournal::new(), ModelEngine::new());
+    for i in 0..64u32 {
+        protocol(
+            &mut domain,
+            &mut barriers,
+            format!("row-{i:03}").as_bytes(),
+            &i.to_be_bytes(),
+        );
+    }
+    let limits = small_chunks();
+    let buffered_dir = tempfile::tempdir().unwrap();
+    let buffered = LocalCheckpointStore::open(buffered_dir.path()).unwrap();
+    let expected = image_now_with(&domain, &buffered, &limits);
+
+    let streamed_dir = tempfile::tempdir().unwrap();
+    let streamed = LocalCheckpointStore::open(streamed_dir.path()).unwrap();
+    let pinned = domain.pin_local().unwrap().expect("something to represent");
+    let written = pinned.write(&streamed, &limits, None).expect("written");
+    assert_eq!(written.pointer, expected, "the same image, named the same");
+    let chunks = chunk_files(streamed_dir.path());
+    assert!(chunks >= 4, "the export is many chunks ({chunks})");
+    assert_eq!(
+        files(streamed_dir.path()),
+        files(buffered_dir.path()),
+        "byte for byte"
+    );
+    streamed.load(&written.pointer).expect("and it loads");
+}
+
+/// A deadline that passes while the chunks are being written (the
+/// device stalls on the second chunk) abandons the export there: no
+/// later chunk is written, nothing of it is left, the previous pointer
+/// still selects its image, and the next publication succeeds.
+#[test]
+fn a_deadline_passing_mid_write_abandons_the_export() {
+    const STALL: Duration = Duration::from_millis(1500);
+    const DEADLINE: Duration = Duration::from_millis(1000);
+    let root = Path::new("/images");
+    let (fs, kit) = ckit::FaultFs::new(ckit::FaultPlan::default());
+    let images = LocalCheckpointStore::open_on(root, fs as Arc<_>).expect("store");
+    let limits = small_chunks();
+    let mut barriers = BarrierAllocator::new(inc(), BOOT);
+    let mut domain = open(ModelJournal::new(), ModelEngine::new());
+    protocol(&mut domain, &mut barriers, b"promise", b"ballot-7");
+    let first = domain
+        .publish_local(&images, &limits)
+        .unwrap()
+        .expect("published");
+    for i in 0..64u32 {
+        protocol(
+            &mut domain,
+            &mut barriers,
+            format!("row-{i:03}").as_bytes(),
+            &i.to_be_bytes(),
+        );
+    }
+
+    // The write's operations: the pending directory's creation, then
+    // three for each chunk (its creation, write and sync). The second
+    // chunk's creation waits past the deadline.
+    let second_chunk = kit.ops() + 1 + 3 + 1;
+    kit.set_plan(ckit::FaultPlan {
+        stall_before: Some((second_chunk, STALL)),
+        ..ckit::FaultPlan::default()
+    });
+    let pinned = domain.pin_local().unwrap().expect("something new");
+    let pending = format!("/images/.pending-at-{:020}-", pinned.represented().get());
+    let outcome = pinned.write(&images, &limits, Some(Instant::now() + DEADLINE));
+    assert!(
+        matches!(outcome, Err(BaselineError::Abandoned)),
+        "{outcome:?}"
+    );
+    let log = kit.log();
+    let created: Vec<&str> = log
+        .iter()
+        .filter_map(|op| match op {
+            ckit::Op::Create { path } if path.starts_with(&pending) => Some(path.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        created.len(),
+        2,
+        "two chunks were written, no more: {created:?}"
+    );
+    assert!(
+        matches!(&log[second_chunk as usize - 1], ckit::Op::Create { path } if path.ends_with("chunk-00001.bin")),
+        "the stall fell on the second chunk: {:?}",
+        log[second_chunk as usize - 1]
+    );
+    assert_eq!(
+        images.images().unwrap(),
+        vec![first.pointer.checkpoint_id],
+        "nothing of the export is left"
+    );
+    assert!(
+        matches!(log.last(), Some(ckit::Op::Remove { path }) if path.starts_with(&pending)),
+        "the pending directory was removed after its last chunk: {:?}",
+        log.last()
+    );
+    assert_eq!(
+        domain.store().frontiers(DOMAIN).unwrap().checkpoint(),
+        first.represented,
+        "the previous baseline is still C"
+    );
+    images.load(&first.pointer).expect("and its image loads");
+
+    // The snapshot was released with it: the next publication succeeds.
+    let next = domain
+        .publish_local(&images, &limits)
+        .unwrap()
+        .expect("published");
+    images.load(&next.pointer).expect("the next image loads");
+    assert!(next.represented > first.represented);
+}
+
+/// The snapshot is released once the last chunk is written, before the
+/// manifest, the syncs and the rename (#378 review): while the device
+/// holds the manifest's creation, the engine holds no view for the
+/// export.
+#[test]
+fn the_snapshot_is_released_before_the_image_is_sealed() {
+    let root = Path::new("/images");
+    let (fs, kit) = ckit::FaultFs::new(ckit::FaultPlan::default());
+    let images = LocalCheckpointStore::open_on(root, fs as Arc<_>).expect("store");
+    let mut barriers = BarrierAllocator::new(inc(), BOOT);
+    let mut domain = open(ModelJournal::new(), ModelEngine::new());
+    protocol(&mut domain, &mut barriers, b"promise", b"ballot-7");
+    let views = |domain: &Domain| domain.store().projection(DOMAIN).unwrap().views_open();
+    let before = views(&domain);
+
+    let pinned = domain.pin_local().unwrap().expect("something to represent");
+    assert_eq!(views(&domain), before + 1, "the pin holds a view");
+    // The pending directory, the one chunk's creation, write and sync,
+    // then the manifest's creation, which is held until the check below.
+    let manifest = kit.ops() + 1 + 3 + 1;
+    kit.set_plan(ckit::FaultPlan {
+        park_before: Some(manifest),
+        ..ckit::FaultPlan::default()
+    });
+    let writer = images.clone();
+    let write = std::thread::spawn(move || pinned.write(&writer, &LocalLimits::default(), None));
+    let held = kit.wait_parked(Duration::from_secs(10));
+    let released = views(&domain);
+    kit.release(manifest);
+    let written = write.join().unwrap().expect("written");
+    assert_eq!(held, Some(manifest), "the write reached the manifest");
+    assert_eq!(
+        released, before,
+        "the view is released while the manifest is still to be written"
+    );
+    assert!(
+        matches!(&kit.log()[manifest as usize - 1], ckit::Op::Create { path } if path.ends_with("manifest.bin")),
+        "the hold fell on the manifest: {:?}",
+        kit.log()[manifest as usize - 1]
+    );
+    images.load(&written.pointer).expect("the image loads");
+    domain.finish_local(written).expect("published");
 }
