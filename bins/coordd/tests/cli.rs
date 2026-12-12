@@ -4404,8 +4404,11 @@ async fn a_journal_sync_that_fails_stops_the_service_and_loses_no_answer_under_r
 /// replay case does), and each is killed only once a metrics snapshot
 /// taken after its last acknowledged put shows every journaled record
 /// applied and the projection's durable frontier below it (#377 review):
-/// the next start, under strict after the first and third of them, has to
-/// replay those puts from the journal to answer them.
+/// the next start has to replay those puts from the journal to answer
+/// them. The runs are strict, default, strict, replay, default, and a
+/// last strict start that only reads: replay hands working puts to
+/// strict twice (after the first default run and after the last one) and
+/// to replay once (named replay to the default).
 #[cfg(debug_assertions)] // A single voter is refused in a release build.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_node_keeps_every_answer_when_its_journal_profile_changes_between_starts() {
@@ -4444,7 +4447,10 @@ async fn a_node_keeps_every_answer_when_its_journal_profile_changes_between_star
         Some("journaled-strict-v1"),
         Some("journaled-replay-v1"),
         None,
+        // Reads only: the last default run's puts, after its kill.
+        Some("journaled-strict-v1"),
     ];
+    let last = runs.len() - 1;
     let mut written = 0u64;
     for (run_no, profile) in runs.into_iter().enumerate() {
         write_profile(profile);
@@ -4468,7 +4474,8 @@ async fn a_node_keeps_every_answer_when_its_journal_profile_changes_between_star
                 daemon.said()
             );
         }
-        for i in written + 1..=written + PER_RUN {
+        let puts = if run_no == last { 0 } else { PER_RUN };
+        for i in written + 1..=written + puts {
             id += 1;
             let key = format!("k{i}");
             let value = format!("v{i}");
@@ -4487,7 +4494,7 @@ async fn a_node_keeps_every_answer_when_its_journal_profile_changes_between_star
                 daemon.said()
             );
         }
-        written += PER_RUN;
+        written += puts;
         if profile.is_none_or(|p| p == "journaled-replay-v1") {
             // A snapshot after the last put: every journaled record
             // applied, and the projection durable below them, so the kill
