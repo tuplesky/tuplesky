@@ -1415,8 +1415,8 @@ fn the_admission_rate_is_written_into_every_voter_and_recorded() {
 /// so a pair can set it on one side. Without it nothing is written and
 /// the daemon's default stands; with it every voter's `[state]` carries it,
 /// and the description records it. The binary takes it from
-/// `--state-cache-bytes` or `COORD_HARNESS_STATE_CACHE_BYTES`, and
-/// refuses zero.
+/// `--state-cache-bytes` or `COORD_HARNESS_STATE_CACHE_BYTES`; the
+/// binary and `provision` itself both refuse zero.
 #[test]
 fn the_projection_cache_is_written_into_every_voter_and_recorded() {
     let dir = tempfile::tempdir().expect("a run directory");
@@ -1436,6 +1436,17 @@ fn the_projection_cache_is_written_into_every_voter_and_recorded() {
             .expect("the description")
             .state_cache_bytes,
         Some(16 << 20)
+    );
+    let zero = tempfile::tempdir().expect("a run directory");
+    let refused = provision(&Plan {
+        state_cache_bytes: Some(0),
+        ..Plan::loopback(zero.path().to_path_buf(), 3, 0)
+    })
+    .expect_err("a plan with a cache of zero was provisioned");
+    assert_eq!(refused.kind(), std::io::ErrorKind::InvalidInput);
+    assert!(
+        std::fs::read_dir(zero.path()).expect("the directory").next().is_none(),
+        "a refused plan wrote into its directory"
     );
 
     let binary = env!("CARGO_BIN_EXE_coord-harness");

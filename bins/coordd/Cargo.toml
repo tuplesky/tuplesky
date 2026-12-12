@@ -25,8 +25,9 @@ skip-read-confirmation = ["coord-daemon/skip-read-confirmation"]
 # activation (task-d99).
 early-proposal-without-activation = []
 # task-d127's heap profile: jemalloc with its sampling profiler as the
-# allocator in place of mimalloc, so `MALLOC_CONF=prof:true,...` writes
-# heap profiles by allocation site. Never built for anything else.
+# allocator in place of mimalloc, so `_RJEM_MALLOC_CONF=prof:true,...`
+# (prefixed; plain `MALLOC_CONF` is ignored) writes heap profiles by
+# allocation site. Never built for anything else.
 heap-profile = ["dep:tikv-jemallocator"]
 
 [dependencies]

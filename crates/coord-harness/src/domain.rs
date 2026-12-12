@@ -664,6 +664,11 @@ pub fn provision(plan: &Plan) -> std::io::Result<Provisioned> {
     if cadence.contains(&Some(0)) {
         return Err(invalid("a projection cadence of zero".into()));
     }
+    // The daemon's cache must hold at least a byte; the binary refuses
+    // zero, and so does a library caller's plan, before anything is written.
+    if plan.state_cache_bytes == Some(0) {
+        return Err(invalid("a projection cache of zero bytes".into()));
+    }
     // What a certificate is reached at, settled before anything is
     // written: a host a certificate cannot name is refused here rather
     // than as a handshake failure on another machine.

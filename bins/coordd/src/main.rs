@@ -46,8 +46,9 @@ use coord_daemon::{Config, Diagnostics, Lifecycle, QuarantineReason, Readiness, 
 static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 /// task-d127's heap profile: jemalloc, whose sampling profiler attributes
-/// live bytes by allocation site (`MALLOC_CONF=prof:true,...`, read with
-/// `jeprof`). Only for that reading; the daemon ships mimalloc.
+/// live bytes by allocation site (`_RJEM_MALLOC_CONF=prof:true,...`: the
+/// pinned build's symbols are prefixed, so plain `MALLOC_CONF` is ignored;
+/// read with `jeprof`). Only for that reading; the daemon ships mimalloc.
 #[cfg(feature = "heap-profile")]
 #[global_allocator]
 static ALLOCATOR: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
