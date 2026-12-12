@@ -316,9 +316,20 @@ async fn a_voter_started_after_the_first_write_serves_reads() {
 /// the transport's idle timeout, and the survivors have to dial it again
 /// on both planes when it returns. The request after that goes in at
 /// voter 3's own frontend, so it is the returned voter that serves it.
+///
+/// Under the strict profile, named: the default is replay (task-j06), the
+/// case below, and this one keeps a restarted strict voter covered (#377
+/// review).
 #[tokio::test(flavor = "multi_thread")]
 async fn a_domain_placed_on_three_addresses_serves_and_takes_back_a_restarted_voter() {
-    takes_back_a_restarted_voter("placed", JournalPlan::default()).await;
+    takes_back_a_restarted_voter(
+        "placed",
+        JournalPlan {
+            profile: JournalProfile::Strict,
+            ..JournalPlan::default()
+        },
+    )
+    .await;
 }
 
 /// The same under the replay-backed profile (task-j06), as

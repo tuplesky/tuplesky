@@ -523,6 +523,13 @@ fn durable_state_is_only_opened_under_a_name_this_build_serves() {
             "journal.profile",
             JOURNAL_PROFILES,
         ),
+        // The text that lists the two names is not a name (#377 review).
+        (
+            "[journal]\nroot",
+            "[journal]\nprofile = \"journaled-replay-v1 or journaled-strict-v1\"\nroot",
+            "journal.profile",
+            JOURNAL_PROFILES,
+        ),
     ] {
         let text = base_config("").replace(find, replace);
         let error = Config::parse(&text).unwrap_err();

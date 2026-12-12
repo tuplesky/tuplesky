@@ -4398,6 +4398,14 @@ async fn a_journal_sync_that_fails_stops_the_service_and_loses_no_answer_under_r
 /// answered; and one killed under replay, whose projection holds nothing
 /// durable since its last durable commit, starts under strict and replays
 /// what that run left working. Each run is ended by SIGKILL.
+///
+/// So that the replay runs leave something working, they run with a
+/// cadence that makes nothing durable on its own (as the multi-host
+/// replay case does), and each is killed only once a metrics snapshot
+/// taken after its last acknowledged put shows every journaled record
+/// applied and the projection's durable frontier below it (#377 review):
+/// the next start, under strict after the first and third of them, has to
+/// replay those puts from the journal to answer them.
 #[cfg(debug_assertions)] // A single voter is refused in a release build.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_node_keeps_every_answer_when_its_journal_profile_changes_between_starts() {
@@ -4406,17 +4414,24 @@ async fn a_node_keeps_every_answer_when_its_journal_profile_changes_between_star
     genesis_of(&dir, 1, Some(&ca.node_spki));
     let ring = sts_keys(&dir);
     let path = config_only(&dir);
-    let template = std::fs::read_to_string(&path).expect("read");
+    let mut template = std::fs::read_to_string(&path).expect("read");
     assert!(!template.contains("profile ="), "{template}");
-    // `None` leaves the profile unnamed: the default, replay.
+    template.push_str("\n[metrics]\ninterval_seconds = 1\n");
+    // `None` leaves the profile unnamed: the default, replay. A replay run
+    // gets a cadence that never makes the projection durable on its own.
     let write_profile = |profile: Option<&str>| {
-        let text = match profile {
-            Some(profile) => template.replace(
-                "[journal]\nroot",
-                &format!("[journal]\nprofile = \"{profile}\"\nroot"),
-            ),
-            None => template.clone(),
+        let named = profile.map_or(String::new(), |p| format!("profile = \"{p}\"\n"));
+        let cadence = if profile.is_none_or(|p| p == "journaled-replay-v1") {
+            "projection_durable_commits = 4294967295\n\
+             projection_durable_records = 4294967295\n\
+             projection_durable_ms = 3600000\n"
+        } else {
+            ""
         };
+        let text = template.replace(
+            "[journal]\nroot",
+            &format!("[journal]\n{named}{cadence}root"),
+        );
         std::fs::write(&path, text).expect("write");
     };
     write_profile(Some("journaled-strict-v1"));
@@ -4473,6 +4488,37 @@ async fn a_node_keeps_every_answer_when_its_journal_profile_changes_between_star
             );
         }
         written += PER_RUN;
+        if profile.is_none_or(|p| p == "journaled-replay-v1") {
+            // A snapshot after the last put: every journaled record
+            // applied, and the projection durable below them, so the kill
+            // loses working commits the next start must replay.
+            let since = daemon.said().len();
+            let working = |said: &str| {
+                said.get(since..).unwrap_or_default().lines().any(|line| {
+                    let Some(json) = line.strip_prefix("metrics ") else {
+                        return false;
+                    };
+                    let Ok(snapshot) = serde_json::from_str::<serde_json::Value>(json) else {
+                        return false;
+                    };
+                    let frontiers = &snapshot["frontiers"]["Observed"];
+                    let (Some(journal), Some(applied), Some(durable)) = (
+                        frontiers["journal"].as_u64(),
+                        frontiers["materialized"].as_u64(),
+                        frontiers["projection_durable"].as_u64(),
+                    ) else {
+                        return false;
+                    };
+                    applied == journal && durable < applied
+                })
+            };
+            assert!(
+                daemon.waits_until(10, working),
+                "run {run_no} ({profile:?}) never showed its puts applied past the durable \
+                 frontier\n{}",
+                daemon.said()
+            );
+        }
         // Ended by SIGKILL, with no shutdown.
         drop(caller);
         drop(daemon);

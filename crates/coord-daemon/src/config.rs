@@ -1167,8 +1167,15 @@ impl Config {
         engine_named("state", &self.state.engine, STATE_ENGINE)?;
         engine_named("state.profile", &self.state.profile, STATE_PROFILE)?;
         engine_named("journal", &self.journal.engine, JOURNAL_ENGINE)?;
+        // Two names are served, so the one-name check above doesn't fit:
+        // anything but either name is refused, the list text included
+        // (#377 review).
         if !self.journal.replays_projection() && self.journal.profile != JOURNAL_STRICT_PROFILE {
-            engine_named("journal.profile", &self.journal.profile, JOURNAL_PROFILES)?;
+            return Err(ConfigError::UnsupportedEngine {
+                section: "journal.profile",
+                named: self.journal.profile.clone(),
+                supported: JOURNAL_PROFILES,
+            });
         }
         for (field, value, max) in [
             (
