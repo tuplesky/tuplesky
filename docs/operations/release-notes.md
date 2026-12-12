@@ -3,6 +3,34 @@
 What an operator should know about a build before running it. The
 newest entry comes first.
 
+## After alpha-rc1: the replay profile is the default
+
+A voter whose config names no journal profile now runs
+`journaled-replay-v1`. Alpha's default was `journaled-strict-v1`.
+
+- **What differs.** Under replay a projection commit is visible at once
+  and made durable on a cadence (commits, records and time), before
+  every checkpoint publication and at a clean stop, rather than at every
+  commit. The journal stays the only thing an answer waits on, under
+  either profile. After a crash the voter replays its journal above the
+  projection's durable stamp before it serves.
+- **Why.** The projection's sync leaves every write's path. At 1 and 5
+  clients on the Jepsen runner strict completes 9 to 12% fewer
+  operations (#364); at 120 clients, with strict's checkpoint interval at
+  65,536 records, the two are within a few percent.
+- **A lost projection.** Under replay a voter whose projection is empty,
+  behind its local baseline or unreadable reinstalls the baseline and
+  replays, as the durability entry below says. One whose projection
+  names a record its journal doesn't hold refuses to start, under either
+  profile.
+- **Keeping strict.** Name it: `[journal] profile =
+  "journaled-strict-v1"`. Switching either way needs nothing beyond a
+  restart; no answer is lost across one.
+- **`coord-harness`** writes the profile into every voter's config
+  (`--journal-profile`, default `replay`) and records it in `harness.json`.
+  A domain provisioned before this change has no profile in its configs,
+  so it runs replay from its next start unless strict is named.
+
 ## After alpha-rc1: the batching features on from genesis
 
 A domain `coord-harness` provisions now starts with `early-proposal`,
@@ -152,7 +180,7 @@ What a damaged voter does, case by case (design
   or unreadable. A store whose generation selector (`CURRENT`) or
   selected generation directory is missing reads as not initialized,
   under either profile, and the voter refuses to start.
-  Under the default journal profile, `journaled-strict-v1`, the voter
+  Under alpha's default journal profile, `journaled-strict-v1`, the voter
   refuses to start. Under `journaled-replay-v1`, it discards the
   projection, installs its local baseline and replays its own journal
   onto it, then serves. That needs a local checkpoint the voter

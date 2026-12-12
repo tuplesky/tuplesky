@@ -363,18 +363,24 @@ pub const STATE_PROFILE: &str = "strict-single-store-v1";
 /// The journal engine this build serves, and its profile: journal the
 /// authoritative transition first, then apply atomically (Section 17.3).
 pub const JOURNAL_ENGINE: &str = "raft-engine";
-/// Profile of [`JOURNAL_ENGINE`].
-pub const JOURNAL_PROFILE: &str = "journaled-strict-v1";
-/// The replay-backed profile (task-j06, Section 17.3.4): projection
-/// commits are working commits, made durable on
-/// [`JournalConfig::projection_durable_commits`],
+/// The strict profile of [`JOURNAL_ENGINE`]: every projection commit is
+/// durable before anything is disclosed from it. Supported, and named to
+/// be chosen: the default is [`JOURNAL_REPLAY_PROFILE`].
+pub const JOURNAL_STRICT_PROFILE: &str = "journaled-strict-v1";
+/// The replay-backed profile (task-j06, Section 17.3.4), and the default
+/// ([`DEFAULT_JOURNAL_PROFILE`]): projection commits are working commits,
+/// made durable on [`JournalConfig::projection_durable_commits`],
 /// [`JournalConfig::projection_durable_records`] and
 /// [`JournalConfig::projection_durable_ms`], before every checkpoint
 /// publication and at a clean stop, and a crash's loss is replayed from
-/// the journal before the node answers. Named, never defaulted: the
-/// strict profile stays the default until task-j05 qualifies the journal
-/// this one leans on for more.
+/// the journal before the node answers. The default since task-j06's
+/// gate: task-j05's composed fault matrix passes with the unsynced live
+/// projection discarded or invalid.
 pub const JOURNAL_REPLAY_PROFILE: &str = "journaled-replay-v1";
+/// The profile a configuration that names none runs.
+pub const DEFAULT_JOURNAL_PROFILE: &str = JOURNAL_REPLAY_PROFILE;
+/// The profiles this build serves, as a refusal names them.
+pub const JOURNAL_PROFILES: &str = "journaled-replay-v1 or journaled-strict-v1";
 /// An engine that is built and tested but carries no production support:
 /// it reports its own platforms, and task-s03's review boundary keeps it
 /// out of a production graph. Named here so configuring it is refused for
@@ -447,7 +453,8 @@ pub struct JournalConfig {
     /// Engine name, which must match the journal's own metadata.
     #[serde(default = "journal_engine")]
     pub engine: String,
-    /// Durability profile.
+    /// Durability profile: [`JOURNAL_REPLAY_PROFILE`] (the default) or
+    /// [`JOURNAL_STRICT_PROFILE`].
     #[serde(default = "journal_profile")]
     pub profile: String,
     /// Root directory, relative to `state_directory` unless absolute.
@@ -533,7 +540,7 @@ fn journal_engine() -> String {
 }
 
 fn journal_profile() -> String {
-    JOURNAL_PROFILE.to_owned()
+    DEFAULT_JOURNAL_PROFILE.to_owned()
 }
 
 fn one_shard() -> u16 {
@@ -1160,8 +1167,15 @@ impl Config {
         engine_named("state", &self.state.engine, STATE_ENGINE)?;
         engine_named("state.profile", &self.state.profile, STATE_PROFILE)?;
         engine_named("journal", &self.journal.engine, JOURNAL_ENGINE)?;
-        if !self.journal.replays_projection() {
-            engine_named("journal.profile", &self.journal.profile, JOURNAL_PROFILE)?;
+        // Two names are served, so the one-name check above doesn't fit:
+        // anything but either name is refused, the list text included
+        // (#377 review).
+        if !self.journal.replays_projection() && self.journal.profile != JOURNAL_STRICT_PROFILE {
+            return Err(ConfigError::UnsupportedEngine {
+                section: "journal.profile",
+                named: self.journal.profile.clone(),
+                supported: JOURNAL_PROFILES,
+            });
         }
         for (field, value, max) in [
             (
@@ -1443,7 +1457,8 @@ allow_insecure_loopback = {allow}
     #[test]
     fn the_checkpoint_cadence_follows_the_profile_unless_named() {
         use core::time::Duration;
-        let strict = with_renewal(false);
+        let mut strict = with_renewal(false);
+        strict.journal.profile = super::JOURNAL_STRICT_PROFILE.to_owned();
         assert_eq!(strict.checkpoint_cadence(), (65_536, None));
 
         let mut replay = with_renewal(false);

@@ -203,11 +203,12 @@ beside a `disk` run shows how much of a result is the store's synchronous
 writes. SwiftPaxos keeps nothing durable, so its job ignores the input.
 The summaries' titles end in "stores on tmpfs".
 
-The `profile` input is TupleSky's journal profile: `strict` (the default)
-or `replay`, the replay-backed projection of task-j06, whose projection
-commits are working commits made durable on a cadence and replayed from the
-journal after a crash. It is not a default and not a supported production
-profile until task-j05. The scenario step exports it as
+The `profile` input is TupleSky's journal profile: `replay` (the default),
+the replay-backed projection of task-j06, whose projection commits are
+working commits made durable on a cadence and replayed from the journal
+after a crash, or `strict`, which makes every projection commit durable.
+Replay became the default once task-j05's matrix met task-j06's gate; a
+reading from before then at the default is strict's. The scenario step exports it as
 `COORD_HARNESS_JOURNAL_PROFILE`, which `coord-harness provision` reads on
 the control node when jepsen.tuplesky.db runs it, so it needs no change to
 tuplesky/jepsen; it needs a carry with the harness of #144 (`d998539` or

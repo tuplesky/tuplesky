@@ -49,8 +49,8 @@
 #                  empty for the scenario's
 #   IN_STORE       disk (default) or tmpfs: where TupleSky's voters and
 #                  etcd keep their stores (SwiftPaxos writes none)
-#   IN_PROFILE     strict (default) or replay: the journal profile
-#                  TupleSky's voters run (task-j06). It reaches them as
+#   IN_PROFILE     replay (default since task-j06's gate) or strict: the
+#                  journal profile TupleSky's voters run. It reaches them as
 #                  COORD_HARNESS_JOURNAL_PROFILE, which `coord-harness
 #                  provision` reads on the control node, and it is named in
 #                  the TupleSky title either way
@@ -443,7 +443,7 @@ case $store in
   *) echo "store must be disk, disk-barrier or tmpfs, not $store" >&2; exit 2 ;;
 esac
 
-profile=${IN_PROFILE:-strict}
+profile=${IN_PROFILE:-replay}
 case $profile in
   strict | replay) ;;
   *) echo "profile must be strict or replay, not $profile" >&2; exit 2 ;;

@@ -1584,6 +1584,7 @@ max_live_subscriptions = 4096
 root = "state"
 
 [journal]
+profile = "journaled-strict-v1"
 root = "journal"
 shards = 1
 

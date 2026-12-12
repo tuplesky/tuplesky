@@ -199,10 +199,11 @@ pub struct Provisioned {
     /// The Kubernetes storage edge.
     pub edge: Edge,
     /// The journal profile every voter was provisioned with (task-j06),
-    /// so a run is labelled by what it ran. Written only when it is not
-    /// the strict default, so a strict description is what it always
-    /// was; one without it was strict.
-    #[serde(default, skip_serializing_if = "JournalProfile::is_strict")]
+    /// so a run is labelled by what it ran. Always written since replay
+    /// became the default; a description without it was written while
+    /// strict was the default, and names only a replay run, so one without
+    /// it was strict.
+    #[serde(default = "JournalProfile::strict")]
     pub journal_profile: JournalProfile,
     /// `checkpoint_after_records` every voter was provisioned with, where
     /// not the daemon's default (task-d55). Written only when set.
@@ -323,9 +324,9 @@ fn limits_section(
 }
 
 /// The journal profile a provisioned domain's voters run, written into
-/// each voter's `[journal]` (task-j06). The default is the strict
-/// profile, and writes nothing: the configuration is byte for byte what
-/// this harness has always written.
+/// each voter's `[journal]` (task-j06). The default is the daemon's,
+/// replay, and the profile is written whichever it is, so a voter's
+/// configuration says what it runs.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct JournalPlan {
     /// The profile.
@@ -351,12 +352,11 @@ pub struct JournalPlan {
 #[serde(rename_all = "kebab-case")]
 pub enum JournalProfile {
     /// `journaled-strict-v1`: every projection commit is durable.
-    #[default]
     Strict,
     /// `journaled-replay-v1`: projection commits are working commits,
     /// made durable on a cadence and replayed from the journal after a
-    /// crash. Not a default and not a supported production profile
-    /// until task-j05.
+    /// crash. The daemon's default since task-j06's gate.
+    #[default]
     Replay,
 }
 
@@ -369,9 +369,14 @@ impl JournalProfile {
         }
     }
 
-    /// Whether this is the strict default.
+    /// Whether this is the strict profile.
     pub fn is_strict(&self) -> bool {
         *self == JournalProfile::Strict
+    }
+
+    /// The strict profile: what a description that names none ran.
+    pub const fn strict() -> Self {
+        JournalProfile::Strict
     }
 
     /// Parse `strict`, `replay`, or the profile's own name.
@@ -388,12 +393,10 @@ impl JournalProfile {
 
 impl JournalPlan {
     /// The lines this plan adds under `[journal]`, each ending in a
-    /// newline; none for the strict default.
+    /// newline: the profile always, then any cadence or hold it names.
     fn lines(&self) -> String {
         let mut out = String::new();
-        if self.profile != JournalProfile::Strict {
-            out.push_str(&format!("profile = \"{}\"\n", self.profile.config_name()));
-        }
+        out.push_str(&format!("profile = \"{}\"\n", self.profile.config_name()));
         if let Some(n) = self.projection_durable_commits {
             out.push_str(&format!("projection_durable_commits = {n}\n"));
         }

@@ -475,7 +475,8 @@ async fn the_socket_a_process_bound_is_the_socket_it_serves_on() {
 #[test]
 fn durable_state_is_only_opened_under_a_name_this_build_serves() {
     use coord_daemon::config::{
-        EXPERIMENTAL_ENGINE, JOURNAL_ENGINE, JOURNAL_PROFILE, STATE_ENGINE, STATE_PROFILE,
+        DEFAULT_JOURNAL_PROFILE, EXPERIMENTAL_ENGINE, JOURNAL_ENGINE, JOURNAL_PROFILES,
+        STATE_ENGINE, STATE_PROFILE,
     };
 
     // Omitted engine and profile mean this build's own: a configuration
@@ -484,7 +485,7 @@ fn durable_state_is_only_opened_under_a_name_this_build_serves() {
     assert_eq!(config.state.engine, STATE_ENGINE);
     assert_eq!(config.state.profile, STATE_PROFILE);
     assert_eq!(config.journal.engine, JOURNAL_ENGINE);
-    assert_eq!(config.journal.profile, JOURNAL_PROFILE);
+    assert_eq!(config.journal.profile, DEFAULT_JOURNAL_PROFILE);
     // Naming them explicitly is equally fine, and equally binding.
     let spelled = base_config("").replace(
         "[state]\nroot = \"state\"",
@@ -520,7 +521,14 @@ fn durable_state_is_only_opened_under_a_name_this_build_serves() {
             "[journal]\nroot",
             "[journal]\nprofile = \"journaled-loose-v1\"\nroot",
             "journal.profile",
-            JOURNAL_PROFILE,
+            JOURNAL_PROFILES,
+        ),
+        // The text that lists the two names is not a name (#377 review).
+        (
+            "[journal]\nroot",
+            "[journal]\nprofile = \"journaled-replay-v1 or journaled-strict-v1\"\nroot",
+            "journal.profile",
+            JOURNAL_PROFILES,
         ),
     ] {
         let text = base_config("").replace(find, replace);
@@ -1159,14 +1167,23 @@ fn a_sync_past_its_row_refuses_the_campaign_by_name() {
     }
 }
 
-/// task-j06: the replay-backed projection profile is named, never a
-/// default, and its durable-commit cadence has no zero bound.
+/// task-j06: the replay-backed projection profile is the default once
+/// its gate is met, the strict one is taken when named, and the replay
+/// profile's durable-commit cadence has no zero bound.
 #[test]
-fn the_replay_profile_is_opt_in_and_its_cadence_is_bounded() {
-    use coord_daemon::config::{JOURNAL_PROFILE, JOURNAL_REPLAY_PROFILE};
+fn the_replay_profile_is_the_default_and_its_cadence_is_bounded() {
+    use coord_daemon::config::{JOURNAL_REPLAY_PROFILE, JOURNAL_STRICT_PROFILE};
 
-    let strict = Config::parse(&base_config("")).unwrap();
-    assert_eq!(strict.journal.profile, JOURNAL_PROFILE);
+    let unnamed = Config::parse(&base_config("")).unwrap();
+    assert_eq!(unnamed.journal.profile, JOURNAL_REPLAY_PROFILE);
+    assert!(unnamed.journal.replays_projection());
+
+    let strict = Config::parse(&base_config("").replace(
+        "[journal]\nroot",
+        &format!("[journal]\nprofile = \"{JOURNAL_STRICT_PROFILE}\"\nroot"),
+    ))
+    .unwrap();
+    assert_eq!(strict.journal.profile, JOURNAL_STRICT_PROFILE);
     assert!(!strict.journal.replays_projection());
 
     let named = base_config("").replace(
@@ -1175,6 +1192,10 @@ fn the_replay_profile_is_opt_in_and_its_cadence_is_bounded() {
     );
     let replay = Config::parse(&named).unwrap();
     assert!(replay.journal.replays_projection());
+    assert_eq!(
+        replay.journal, unnamed.journal,
+        "naming the default changes nothing"
+    );
     assert_eq!(replay.journal.projection_durable_commits, 64);
     assert_eq!(replay.journal.projection_durable_records, 4096);
     assert_eq!(replay.journal.projection_durable_ms, 100);
