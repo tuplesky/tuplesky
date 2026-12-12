@@ -2733,6 +2733,21 @@ The fresh-until instant can only be early: the loop's own check may find the pro
 
 **Acceptance:** A test shows that the streamed export's image is byte for byte the buffered export's for the same snapshot. task-j05 step 4's publication crash matrix passes unchanged. Through task-j05's checkpoint filesystem seam, a test delays a write past the deadline after the first chunk: the export is abandoned, the previous pointer still selects its image, and the next publication succeeds. On TIP-0001 §3.2's 160,000-operation probe, the publishing voter's `VmHWM` stays within 64 MiB of its steady `VmRSS` (TIP-0001 §6's memory gate). In a pair on the Jepsen runner, the voters' `VmHWM` falls, and their CPU per operation stays within the pair's spread.
 
+**Built.** `Chunker` hands each sealed chunk to a sink. The buffered export (`export_local`) keeps them as before; `LocalCheckpointStore::write_streamed` checks each chunk as `verify_local` does (ordinal, digest, descriptor, row order across chunks, counts) and writes it to the pending image's file at once, then the manifest, the directory sync, the rename and the root sync, as `write` does. `Pinned::write` streams, and the deadline is checked after each chunk's write as well as at each read, so a write past it abandons the export, and the pending directory is removed. The checkpoint fault kit gains a stall (`FaultPlan::stall_before`).
+- **Tests:** `off_thread.rs`'s `a_streamed_image_of_many_chunks_is_the_buffered_one` (pages of 5 rows, 256-byte chunks: same pointer, same files byte for byte), and `a_deadline_passing_mid_write_abandons_the_export` (the device stalls 1.5 s on the second chunk's creation against a 1 s deadline: abandoned, no third chunk, the pending directory removed, the previous pointer's image loads and stays C, and the next publication succeeds). The publication crash matrix passes unchanged.
+- **Local probe** (TIP-0001 §3.2's: five voters on tmpfs, one worker, 30 callers, etcd's mix, 160,000 operations, the default cadence; `VmRSS` at the end against `VmHWM`, per voter):
+
+  | Run | Profile | Mean end `VmRSS` | Mean `VmHWM` | Largest `VmHWM` − `VmRSS` | ops/s |
+  | --- | --- | ---: | ---: | ---: | ---: |
+  | main `c6d91bc7` | replay | 176 MiB | 358 MiB | 186 MiB | 4,495 |
+  | streamed | replay | 177 MiB | 201 MiB | 31 MiB | 4,312 |
+  | main | replay | 177 MiB | 351 MiB | 178 MiB | 4,290 |
+  | streamed | replay | 174 MiB | 204 MiB | 34 MiB | 4,218 |
+  | main | strict | 255 MiB | 379 MiB | 214 MiB | 3,703 |
+  | streamed | strict | 181 MiB | 193 MiB | 26 MiB | 4,027 |
+
+  Every voter's peak stays within 64 MiB of its end `VmRSS` (TIP-0001 §6's memory gate). Throughput is within this container's noise (about ±5%); the runner's pair reads CPU per operation.
+
 **Review boundary:** `coord-checkpoint`'s local export and its writer. No change to the image format, the pointer, retirement or the journal.
 
 <a id="task-d127"></a>
@@ -3930,6 +3945,7 @@ The change, in two steps:
 - **The hold under `strict`, from TIP-0001 (#365, P1c): taken, as this task's next step** (the owner's rule on #368: do it if the code is mostly shared with replay's). It is shared. The hold's count, wait, asks (`request_projection_commit`), lending and `HoldEnds` don't depend on the profile. What keeps it off `strict` is three checks: `hold_projection_commits` refuses with `HoldUnderStrict`, `held_hold` and the flush's `hold` match only `Replay`, and `JournalConfig::projection_commit_hold` returns `None` unless the profile replays. The prototype (`claude/perf-poc-quick`, `hold32_5`) lifted them in about ten lines. Locally, with checkpoints equal at 65,536 records, a hold of 32 records or 5 ms under `strict` took 24.6 µs an operation off the materializer, 74% of strict's excess over replay there (#364, pair 2.3). On the runner, strict's commits held about 5 commands against replay's 13.
   - **The step:** first amend Section 17.3.4. Under `strict`, a commit may wait out the hold, and every commit it makes is still `Immediate`. `Materialized` and the gate still move only once that commit's sync returns. Whatever waits on a record asks for the commit, as under replay, so the hold bounds only what nobody waits on, and a crash replays at most the held records from the journal. Then lift the three checks, and flip `replay_profile.rs`'s refusal test into a strict hold test. Add strict-with-hold cells to task-j05's crash matrix, and run a strict faults run on the runner.
   - **Acceptance:** three pairs on the runner under `strict`. The materializer's CPU per operation and the servers' CPU fall, and the 1- and 5-caller p50 does not rise by more than the hold's wait.
+  - **Deferred (Dec 12, the owner's call).** The code is small, but the step also needs Section 17.3.4's amendment and strict crash cells, and it helps only nodes that name `strict`, which is no longer the default (task-j06). task-d126, which helps both profiles, goes first. The step stays as written here for when `strict`'s cost is next read.
 
 **Acceptance:** The runner's group sizes and the reading recorded first. Model tests: a command planned after a deferred commit sees the earlier groups' writes, a retry is answered from a deferred group's binding, and a half-established entry's record is found within one commit. A local pair: commits a command and the materializer's CPU an operation fall, and no read, watch or event waits longer than the bound. The storage crash tests across a deferred commit, at every cut. Its runner pair is read in the batch job (task-d72).
 
