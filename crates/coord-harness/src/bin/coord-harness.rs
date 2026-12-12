@@ -104,6 +104,11 @@ struct Provisioning {
     /// one.
     #[arg(long)]
     max_admitted_per_second: Option<u32>,
+    /// Bytes of each voter's projection page cache, where not the
+    /// daemon's 64 MiB (task-d127; `COORD_HARNESS_STATE_CACHE_BYTES`); at
+    /// least one.
+    #[arg(long)]
+    state_cache_bytes: Option<u64>,
     /// Write a genesis that names no feature, so `release-at-execution`,
     /// task-d121's rule and the batching features (`early-proposal`,
     /// `answer-on-release`, `batched-round`) stay off: a features-off
@@ -187,6 +192,20 @@ impl Provisioning {
             return Err("max_admitted_per_second must be at least 1".into());
         }
         Ok(rate)
+    }
+
+    /// `state_cache_bytes` from its flag, or from its variable. Zero is
+    /// refused: a cache of nothing is not a setting a run should be
+    /// labelled by.
+    fn state_cache_bytes(&self) -> Result<Option<u64>, String> {
+        let bytes = match self.state_cache_bytes {
+            Some(n) => Some(n),
+            None => from_env("COORD_HARNESS_STATE_CACHE_BYTES")?,
+        };
+        if bytes == Some(0) {
+            return Err("state_cache_bytes must be at least 1".into());
+        }
+        Ok(bytes)
     }
 
     /// `featureless_genesis` from its flag, or from its variable, which
@@ -343,12 +362,14 @@ fn provision(
     let journal = provisioning.journal()?;
     let checkpoint_after_records = provisioning.checkpoint_after_records()?;
     let max_admitted_per_second = provisioning.max_admitted_per_second()?;
+    let state_cache_bytes = provisioning.state_cache_bytes()?;
     let featureless_genesis = provisioning.featureless_genesis()?;
     Ok(coord_harness::provision(&Plan {
         hosts,
         journal,
         checkpoint_after_records,
         max_admitted_per_second,
+        state_cache_bytes,
         featureless_genesis,
         listen_any: provisioning.listen_any,
         edge_host: provisioning.edge_host,

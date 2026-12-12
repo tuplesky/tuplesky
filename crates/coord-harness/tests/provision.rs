@@ -1410,3 +1410,61 @@ fn the_admission_rate_is_written_into_every_voter_and_recorded() {
         assert!(config.is_none());
     }
 }
+
+/// task-d127: the projection's page cache is part of what is provisioned,
+/// so a pair can set it on one side. Without it nothing is written and
+/// the daemon's 64 MiB stands; with it every voter's `[state]` carries it,
+/// and the description records it. The binary takes it from
+/// `--state-cache-bytes` or `COORD_HARNESS_STATE_CACHE_BYTES`, and
+/// refuses zero.
+#[test]
+fn the_projection_cache_is_written_into_every_voter_and_recorded() {
+    let dir = tempfile::tempdir().expect("a run directory");
+    let out = provision(&Plan {
+        state_cache_bytes: Some(16 << 20),
+        ..Plan::loopback(dir.path().to_path_buf(), 3, 0)
+    })
+    .expect("provisioned");
+    for node in &out.voters {
+        let config = std::fs::read_to_string(&node.config).expect("config");
+        let state = &config[config.find("\n[state]\n").expect("a state section")..];
+        let state = &state[..state[1..].find("\n[").expect("a next section") + 1];
+        assert!(state.contains("\ncache_bytes = 16777216\n"), "{state}");
+    }
+    assert_eq!(
+        Provisioned::read(dir.path())
+            .expect("the description")
+            .state_cache_bytes,
+        Some(16 << 20)
+    );
+
+    let binary = env!("CARGO_BIN_EXE_coord-harness");
+    let run = |args: &[&str], env: &[(&str, &str)]| {
+        let dir = tempfile::tempdir().expect("a run directory");
+        let output = std::process::Command::new(binary)
+            .arg("provision")
+            .arg("--dir")
+            .arg(dir.path())
+            .arg("--voters")
+            .arg("3")
+            .args(args)
+            .env_remove("COORD_HARNESS_STATE_CACHE_BYTES")
+            .envs(env.iter().copied())
+            .output()
+            .expect("ran");
+        let config = std::fs::read_to_string(dir.path().join("n1/coordd.toml")).ok();
+        (output.status.success(), config)
+    };
+    let (ok, config) = run(&["--state-cache-bytes", "33554432"], &[]);
+    assert!(ok);
+    assert!(config.expect("config").contains("cache_bytes = 33554432\n"));
+    let (ok, config) = run(&[], &[("COORD_HARNESS_STATE_CACHE_BYTES", "8388608")]);
+    assert!(ok);
+    assert!(config.expect("config").contains("cache_bytes = 8388608\n"));
+    let (ok, config) = run(&[], &[]);
+    assert!(ok);
+    assert!(!config.expect("config").contains("cache_bytes"));
+    let (ok, config) = run(&[], &[("COORD_HARNESS_STATE_CACHE_BYTES", "0")]);
+    assert!(!ok, "a cache of zero was accepted");
+    assert!(config.is_none());
+}
