@@ -62,7 +62,7 @@ pub enum ReleaseError {
 #[derive(Debug)]
 pub struct Outbox {
     boot: Option<BootId>,
-    durable: BTreeSet<BarrierId>,
+    durable: Durable,
     /// Highest journal sequence any current-boot `JournalDurable` reported.
     /// Journal durability is prefix-ordered, so this is the durable cut.
     durable_through: LocalJournalSeq,
@@ -115,7 +115,7 @@ impl Outbox {
     pub fn new(boot: BootId) -> Self {
         Outbox {
             boot: Some(boot),
-            durable: BTreeSet::new(),
+            durable: Durable::new(boot),
             durable_through: LocalJournalSeq::ZERO,
             failed: BTreeMap::new(),
             stale_completions: 0,
@@ -226,7 +226,7 @@ impl Outbox {
                 if advanced {
                     self.durable_through = *journal_seq;
                 }
-                let inserted = self.durable.insert(barrier);
+                let inserted = self.durable.insert(barrier, &self.failed);
                 if inserted {
                     let waiting: Vec<u64> = self
                         .on_barrier
@@ -257,6 +257,7 @@ impl Outbox {
                     return false;
                 }
                 self.failed.insert(barrier, *error);
+                self.durable.settled(barrier, &self.failed);
                 self.newly_failed = true;
                 true
             }
@@ -273,6 +274,14 @@ impl Outbox {
     /// dropped and will never release; neither would a repeat of it.
     pub fn is_failed(&self, barrier: &BarrierId) -> bool {
         self.failed.contains_key(barrier)
+    }
+
+    /// Durable barriers kept one by one rather than under a lane's floor:
+    /// those that completed ahead of an earlier one of their lane, and
+    /// failed ones the floor passed. In a boot whose barriers complete in
+    /// order it stays small however many complete (task-d130).
+    pub fn durable_kept(&self) -> usize {
+        self.durable.kept()
     }
 
     /// Journal sequence the current boot has been reported durable through.
@@ -425,6 +434,138 @@ impl Outbox {
     /// Take the sends dropped since the last call, with reasons.
     pub fn take_dropped(&mut self) -> Vec<(PendingSend, ReleaseError)> {
         core::mem::take(&mut self.dropped)
+    }
+}
+
+/// The durable barriers of one boot, kept as a floor for each lane of
+/// sequences and a set above it (task-d130).
+///
+/// A set of every barrier durable in the boot grew by one entry a batch
+/// for as long as the boot ran: about 100 bytes an operation at a leader.
+/// Each allocator issues its lane's sequences in order from the lane's
+/// first ([`BarrierAllocator`]), and a lane's barriers settle (durable or
+/// failed) nearly in that order, so each lane keeps the first sequence
+/// not settled yet, and only what settled past it is kept one by one.
+///
+/// It answers as the set did, for every barrier and every order of
+/// completions: below a lane's floor a barrier is durable unless the
+/// floor passed it as failed and no durable completion came since, which
+/// `passed_failed` keeps; at or above the floor, or of another
+/// incarnation, or below a lane's first sequence, `above` answers.
+#[derive(Debug)]
+struct Durable {
+    boot: Option<BootId>,
+    /// The incarnation the floors are of: the first one a completion of
+    /// this boot names.
+    generation: Option<coord_types::ids::ReplicaIncarnation>,
+    /// For each lane ([`lane`]), the first sequence not settled yet.
+    floors: [u64; LANES],
+    /// Durable barriers the floors do not cover.
+    above: BTreeSet<BarrierId>,
+    /// Failed barriers a floor passed that are not durable.
+    passed_failed: BTreeSet<BarrierId>,
+}
+
+/// The lanes of a boot's barrier sequences, by their first sequence: the
+/// protocol's, the runtime's floor, its peer stores', its features' and
+/// the application's.
+const LANES: usize = 5;
+const LANE_STARTS: [u64; LANES] = [
+    1,
+    RUNTIME_BARRIERS,
+    PEER_STORE_BARRIERS,
+    FEATURE_BARRIERS,
+    APPLICATION_BARRIERS,
+];
+
+/// The lane a sequence is in.
+fn lane(sequence: u64) -> usize {
+    LANE_STARTS
+        .iter()
+        .rposition(|start| sequence >= *start)
+        .unwrap_or(0)
+}
+
+impl Durable {
+    fn new(boot: BootId) -> Self {
+        Durable {
+            boot: Some(boot),
+            generation: None,
+            floors: LANE_STARTS,
+            above: BTreeSet::new(),
+            passed_failed: BTreeSet::new(),
+        }
+    }
+
+    /// Take the incarnation of the boot's first settled barrier as the
+    /// floors'.
+    fn adopt(&mut self, barrier: &BarrierId) {
+        if self.generation.is_none() && Some(barrier.boot_id) == self.boot {
+            self.generation = Some(barrier.node_generation);
+        }
+    }
+
+    /// Whether the floors answer for `barrier`: its lane's floor is past
+    /// it.
+    fn under_floor(&self, barrier: &BarrierId) -> bool {
+        if Some(barrier.boot_id) != self.boot || Some(barrier.node_generation) != self.generation {
+            return false;
+        }
+        let lane = lane(barrier.sequence);
+        barrier.sequence >= LANE_STARTS[lane] && barrier.sequence < self.floors[lane]
+    }
+
+    fn contains(&self, barrier: &BarrierId) -> bool {
+        if self.under_floor(barrier) {
+            !self.passed_failed.contains(barrier)
+        } else {
+            self.above.contains(barrier)
+        }
+    }
+
+    /// Record `barrier` durable. Returns whether it was not before.
+    fn insert(&mut self, barrier: BarrierId, failed: &BTreeMap<BarrierId, StorageError>) -> bool {
+        self.adopt(&barrier);
+        if self.under_floor(&barrier) {
+            return self.passed_failed.remove(&barrier);
+        }
+        let inserted = self.above.insert(barrier);
+        if inserted {
+            self.settled(barrier, failed);
+        }
+        inserted
+    }
+
+    /// `barrier` settled, durable or failed: move its lane's floor past
+    /// every settled sequence from the floor on.
+    fn settled(&mut self, barrier: BarrierId, failed: &BTreeMap<BarrierId, StorageError>) {
+        self.adopt(&barrier);
+        if Some(barrier.boot_id) != self.boot || Some(barrier.node_generation) != self.generation {
+            return;
+        }
+        let lane = lane(barrier.sequence);
+        if barrier.sequence != self.floors[lane] {
+            return;
+        }
+        let end = LANE_STARTS.get(lane + 1).copied().unwrap_or(u64::MAX);
+        while self.floors[lane] < end {
+            let next = BarrierId {
+                sequence: self.floors[lane],
+                ..barrier
+            };
+            let durable = self.above.remove(&next);
+            if !durable {
+                if !failed.contains_key(&next) {
+                    break;
+                }
+                self.passed_failed.insert(next);
+            }
+            self.floors[lane] += 1;
+        }
+    }
+
+    fn kept(&self) -> usize {
+        self.above.len() + self.passed_failed.len()
     }
 }
 
@@ -685,5 +826,102 @@ mod tests {
         assert!(outbox.release(&ballot(2)).is_empty());
         assert_eq!(outbox.take_dropped()[0].1, ReleaseError::ObsoleteBallot);
         assert_eq!(outbox.held(), 0);
+    }
+
+    /// task-d130: the floors answer as a set of every durable barrier
+    /// would, whatever order barriers settle in, across lanes, failures,
+    /// repeats, another incarnation and a sequence below a lane's first.
+    #[test]
+    fn the_durable_floors_answer_as_the_set_of_every_durable_barrier() {
+        let generation = ReplicaIncarnation::new(1).unwrap();
+        let other = ReplicaIncarnation::new(2).unwrap();
+        let mut seed = 0x9e37_79b9_7f4a_7c15_u64;
+        let mut next = move |bound: u64| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed % bound
+        };
+        for round in 0..200 {
+            let mut outbox = Outbox::new(BOOT);
+            let mut reference = BTreeSet::new();
+            let mut universe = Vec::new();
+            for lane in [0, 1, 4] {
+                for offset in 0..24 {
+                    let start = LANE_STARTS[lane];
+                    let sequence = if lane == 0 && offset == 23 {
+                        0
+                    } else {
+                        start + offset
+                    };
+                    let node_generation = if offset == 22 { other } else { generation };
+                    universe.push(BarrierId {
+                        node_generation,
+                        boot_id: BOOT,
+                        sequence,
+                    });
+                }
+            }
+            for step in 0..400 {
+                let barrier = universe[next(universe.len() as u64) as usize];
+                // Mostly near-ordered: a lane's low sequences settle first.
+                if round % 2 == 0 && barrier.sequence % 32 > (step / 8) as u64 {
+                    continue;
+                }
+                if next(10) == 0 {
+                    outbox.observe(&StorageEvent::Failed {
+                        barrier_id: barrier,
+                        error: StorageError::DefinitelyNotCommitted,
+                    });
+                } else {
+                    let fresh = reference.insert(barrier);
+                    let before = outbox.is_durable(&barrier);
+                    outbox.observe(&durable(barrier, step + 1));
+                    assert_eq!(!before, fresh, "round {round} step {step}: {barrier:?}");
+                }
+                for b in &universe {
+                    assert_eq!(
+                        outbox.is_durable(b),
+                        reference.contains(b),
+                        "round {round} step {step}: {b:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// task-d130: a boot whose barriers complete in order keeps none of
+    /// them one by one, and one whose completions arrive a few out of
+    /// order keeps at most those few.
+    #[test]
+    fn durable_barriers_completed_in_order_are_not_kept_one_by_one() {
+        let generation = ReplicaIncarnation::new(1).unwrap();
+        let mut protocol = BarrierAllocator::new(generation, BOOT);
+        let mut application = BarrierAllocator::new(generation, BOOT).for_application();
+        let mut outbox = Outbox::new(BOOT);
+        let mut seq = 0;
+        for _ in 0..12_500 {
+            let mut window: Vec<BarrierId> = (0..8)
+                .flat_map(|_| [protocol.allocate(), application.allocate()])
+                .collect();
+            window.reverse();
+            for barrier in window {
+                seq += 1;
+                assert!(outbox.observe(&durable(barrier, seq)));
+                assert!(outbox.durable_kept() <= 16);
+            }
+            assert_eq!(outbox.durable_kept(), 0);
+        }
+        let failed = protocol.allocate();
+        let after = protocol.allocate();
+        assert!(outbox.observe(&durable(after, seq + 1)));
+        assert_eq!(outbox.durable_kept(), 1);
+        assert!(outbox.observe(&StorageEvent::Failed {
+            barrier_id: failed,
+            error: StorageError::DefinitelyNotCommitted,
+        }));
+        assert!(!outbox.is_durable(&failed));
+        assert!(outbox.is_durable(&after));
+        assert_eq!(outbox.durable_kept(), 1, "only the failed barrier is kept");
     }
 }
