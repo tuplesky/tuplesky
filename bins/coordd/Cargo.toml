@@ -24,6 +24,11 @@ skip-read-confirmation = ["coord-daemon/skip-read-confirmation"]
 # built for anything else; the fault runs and the batch use the
 # activation (task-d99).
 early-proposal-without-activation = []
+# task-d127's heap profile: jemalloc with its sampling profiler as the
+# allocator in place of mimalloc, so `_RJEM_MALLOC_CONF=prof:true,...`
+# (prefixed; plain `MALLOC_CONF` is ignored) writes heap profiles by
+# allocation site. Never built for anything else.
+heap-profile = ["dep:tikv-jemallocator"]
 
 [dependencies]
 coord-daemon.workspace = true
@@ -58,6 +63,7 @@ reqwest.workspace = true
 rustls.workspace = true
 # The global allocator (task-d60).
 mimalloc.workspace = true
+tikv-jemallocator = { workspace = true, optional = true }
 
 [dev-dependencies]
 coord-oracle.workspace = true

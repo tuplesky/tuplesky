@@ -2773,6 +2773,35 @@ The fresh-until instant can only be early: the loop's own check may find the pro
 
 **Acceptance:** The profile and the pairs are recorded in this entry. A default changes only with its pair, and with Section 17's resource limits restated if they name the cache.
 
+**Readings (Dec 12).**
+- **How the profile is taken.** `coordd`'s `heap-profile` feature runs jemalloc with its sampling profiler in place of mimalloc (`_RJEM_MALLOC_CONF=prof:true,lg_prof_sample:16,lg_prof_interval:30,...`; read with `jeprof --collapsed`). It is only for this reading; the daemon ships mimalloc. The probe is TIP-0001 §3.2's: five voters on tmpfs, one worker, 30 callers, etcd's mix, 160,000 operations, `replay`. Live bytes are attributed to the deepest frame outside the allocator and the standard library (script and profiles in project files `perf/d127/`).
+- **The profile** (live heap at the last dump, MiB; a follower and the leader):
+
+  | Site | 8 MiB cache, follower | 8 MiB, leader | 64 MiB cache, follower | 64 MiB, leader | Grows with operations |
+  | --- | ---: | ---: | ---: | ---: | --- |
+  | redb's page cache (`cached_file::zero_filled_arc`) | 9.7 | 9.4 | 79.3 | 79.2 | no, the cache's size |
+  | `Outbox::observe` (`coord-core` `outbox.rs`: `durable`, every barrier durable in this boot) | 3.9 | 15.6 | 3.8 | 14.2 | **yes**, about 100 B an operation at the leader, 25 at a follower |
+  | `CommandTable::note_execution` (`execution_order`, one ordinal a command) | 6.4 | 6.2 | 6.7 | 7.4 | **yes**, about 40 B an operation |
+  | `CommandTable::retire` (`history` and the retired queue, task-d71) | 5.4 | 5.5 | 5.4 | 5.3 | **yes**, in steps as the sets double, about 35 B an operation |
+  | quinn's receive buffers (`RecvState::new`) | 6.0 | 6.0 | 6.0 | 6.0 | no |
+  | raft-engine's memtable (`MemTable::append`) | 3.0 | 5.0 | 4.0 | 5.0 | no, falls at each purge |
+  | `Leader::propose` and `put_proposal` | — | 7.7 | — | 8.5 | no |
+  | `KvIndex::publish` (versions below the floor, until compaction) | 2.7 | 3.4 | 3.1 | 3.5 | with versions kept, as etcd's index |
+  | `IntakeIndex::publish` | 2.5 | 2.5 | 2.5 | 2.5 | no |
+  | All live | 50.9 | 70.0 | 123.1 | 142.5 | |
+
+  End `VmRSS` under jemalloc was 82 to 106 MiB at 8 MiB and 170 to 188 MiB at 64 MiB, so about 30 MiB a voter is the allocator's and the binary's, not live heap. Three sites grow with every operation and nothing bounds them within a boot: the outbox's set of durable barriers, and the command table's execution ordinals and history. At the leader they come to about 175 B an operation, so about 1.7 GiB over ten million operations before a restart. They are not this task's to change; they are noted here for their own tasks.
+- **The pairs** (the runner, five voters on tmpfs, `replay`, etcd's mix, base, head, head, base at 30 and 120 callers; the head is 64 MiB with mimalloc's defaults):
+
+  | Base side (run) | Runner | End `VmRSS`, base / head (MiB) | `VmHWM`, base / head | Servers' CPU per operation, head against base (30 / 120 callers) |
+  | --- | --- | --- | --- | --- |
+  | 16 MiB cache ([48957708646](https://github.com/tuplesky/tuplesky/actions/runs/48957708646)) | Xeon 6975P-C | 137–204 / 199–276 | 158–237 / 226–305 | −0.4% / −1.0% |
+  | 32 MiB cache ([48957726164](https://github.com/tuplesky/tuplesky/actions/runs/48957726164)) | EPYC 7763 | 129–178 / 182–215 | 147–199 / 194–232 | −1.1% / +0.8% |
+  | `MIMALLOC_PURGE_DELAY=0` ([48961587671](https://github.com/tuplesky/tuplesky/actions/runs/48961587671)) | EPYC 7763 | 178–227 / 185–223 | 184–237 / 197–248 | −7.5% / −3.0% |
+
+  The materializer's CPU per operation was the same on both sides of each cache pair (0.081 to 0.096 ms on the Xeon, 0.156 to 0.211 on the EPYC). The 32 MiB pair's servers' CPU per operation, run by run, was 1.374 and 1.476 ms (base) against 1.323 and 1.495 (head) at 30 callers, and 1.492 and 1.469 against 1.501 and 1.484 at 120: each step's base runs and head runs overlap. The 32 MiB and purge jobs are red only on the load generator's key-group gate, which limits the reading to the keys the workload reached; the same gate failed on base rows in #362's and #378's pairs too, so it is the load generator's, not this setting's.
+- **What moved.** `[state] cache_bytes` defaults to 32 MiB: about 50 MiB less resident a voter, and the pair's CPU difference changes sign between steps, so no cost shows. 16 MiB kept about 60 MiB, but the head was cheaper at both steps (by 0.4% and 1.0%, inside the pair's spread), so it does not meet "no CPU cost" and stays a setting. Purging at once (`MIMALLOC_PURGE_DELAY=0`) cost 3 to 8% of the servers' CPU for 5 to 20 MiB, so mimalloc's default stays. Section 17 names no cache size; Section 22.1's example configuration (`[state.redb] cache_bytes`) is an illustration and is left as it is.
+
 **Review boundary:** Configuration defaults and their documentation. No change to the store's format or its reads.
 
 <a id="task-d128"></a>

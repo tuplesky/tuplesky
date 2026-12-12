@@ -41,8 +41,17 @@ use coord_daemon::{Config, Diagnostics, Lifecycle, QuarantineReason, Readiness, 
 /// mimalloc's size-class heaps with thread-local caches serve those
 /// without glibc's bin management (`_int_malloc`, `unlink_chunk`,
 /// `malloc_consolidate`).
+#[cfg(not(feature = "heap-profile"))]
 #[global_allocator]
 static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
+/// task-d127's heap profile: jemalloc, whose sampling profiler attributes
+/// live bytes by allocation site (`_RJEM_MALLOC_CONF=prof:true,...`: the
+/// pinned build's symbols are prefixed, so plain `MALLOC_CONF` is ignored;
+/// read with `jeprof`). Only for that reading; the daemon ships mimalloc.
+#[cfg(feature = "heap-profile")]
+#[global_allocator]
+static ALLOCATOR: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
 
 #[derive(Parser)]
 #[command(name = "coordd", about = "TupleSky node daemon (reference preview)")]

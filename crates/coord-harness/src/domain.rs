@@ -209,6 +209,10 @@ pub struct Provisioned {
     /// not the daemon's default (task-d55). Written only when set.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub checkpoint_after_records: Option<u64>,
+    /// `[state] cache_bytes` every voter was provisioned with, where not
+    /// the daemon's default (task-d127). Written only when set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state_cache_bytes: Option<u64>,
     /// `max_admitted_per_second` every voter's frontend was provisioned
     /// with, where not the daemon's default (task-d26). Written only when
     /// set.
@@ -289,6 +293,9 @@ pub struct Plan {
     /// daemon's default of 1,000 (task-d26): new requests each frontend
     /// admits a second, the rest refused `BACKPRESSURE`.
     pub max_admitted_per_second: Option<u32>,
+    /// `[state] cache_bytes` for every voter, where not the daemon's
+    /// default (task-d127): the projection engine's page cache.
+    pub state_cache_bytes: Option<u64>,
     /// Write a genesis that names no feature, at protocol version 1, as
     /// this harness did before task-d121's C5c: a features-off control
     /// (the qualification's T3), where `release-at-execution`, the rule
@@ -431,6 +438,7 @@ impl Plan {
             journal: JournalPlan::default(),
             checkpoint_after_records: None,
             max_admitted_per_second: None,
+            state_cache_bytes: None,
             featureless_genesis: false,
         }
     }
@@ -655,6 +663,11 @@ pub fn provision(plan: &Plan) -> std::io::Result<Provisioned> {
     }
     if cadence.contains(&Some(0)) {
         return Err(invalid("a projection cadence of zero".into()));
+    }
+    // The daemon's cache must hold at least a byte; the binary refuses
+    // zero, and so does a library caller's plan, before anything is written.
+    if plan.state_cache_bytes == Some(0) {
+        return Err(invalid("a projection cache of zero bytes".into()));
     }
     // What a certificate is reached at, settled before anything is
     // written: a host a certificate cannot name is refused here rather
@@ -949,6 +962,7 @@ pub fn provision(plan: &Plan) -> std::io::Result<Provisioned> {
         edge,
         journal_profile: plan.journal.profile,
         checkpoint_after_records: plan.checkpoint_after_records,
+        state_cache_bytes: plan.state_cache_bytes,
         max_admitted_per_second: plan.max_admitted_per_second,
         featureless_genesis: Some(plan.featureless_genesis),
     };
@@ -1106,7 +1120,7 @@ max_live_subscriptions = 4096
 
 [state]
 root = "state"
-
+{state_cache}
 [journal]
 root = "journal"
 shards = 1
@@ -1130,6 +1144,10 @@ namespace = "{namespace}"
 {limits}"#,
         preamble = layout.preamble(),
         journal = plan.journal.lines(),
+        state_cache = plan
+            .state_cache_bytes
+            .map(|n| format!("cache_bytes = {n}\n"))
+            .unwrap_or_default(),
         limits = limits_section(plan.checkpoint_after_records, plan.max_admitted_per_second),
         manifest = layout.shared("genesis.json"),
         admin_key = layout.shared(ADMIN_KEY),
