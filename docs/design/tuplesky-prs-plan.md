@@ -2747,6 +2747,16 @@ The fresh-until instant can only be early: the loop's own check may find the pro
   | streamed | strict | 181 MiB | 193 MiB | 26 MiB | 4,027 |
 
   Every voter's peak stays within 64 MiB of its end `VmRSS` (TIP-0001 §6's memory gate). Throughput is within this container's noise (about ±5%); the runner's pair reads CPU per operation.
+- **Runner pairs** (#378; against main `c6d91bc7`, Xeon 6975P-C, five voters on tmpfs, etcd's mix, base, head, head, base at 30 and 120 callers):
+
+  | Profile (run) | Callers | Voters' `VmHWM`, base | Voters' `VmHWM`, head | Servers' CPU/op, base | Servers' CPU/op, head |
+  | --- | ---: | ---: | ---: | ---: | ---: |
+  | replay ([48932655047](https://github.com/tuplesky/tuplesky/actions/runs/48932655047)) | 30 | 450–510 MiB | 224–274 MiB | 0.876 / 0.864 ms | 0.869 / 0.863 ms |
+  | replay | 120 | 483–564 MiB | 232–304 MiB | 0.796 / 0.821 ms | 0.811 / 0.784 ms |
+  | strict ([48932673215](https://github.com/tuplesky/tuplesky/actions/runs/48932673215)) | 30 | 420–469 MiB | 214–259 MiB | 1.010 / 1.017 ms | 0.996 / 1.002 ms |
+  | strict | 120 | 456–544 MiB | 224–279 MiB | 0.868 / 0.885 ms | 0.865 / 0.870 ms |
+
+  End `VmRSS` doesn't move (188–260 MiB base, 194–279 head); the peak over it falls from 230–305 MiB to 11–39 MiB, and CPU per operation stays within each pair's spread. The acceptance is met.
 
 **Review boundary:** `coord-checkpoint`'s local export and its writer. No change to the image format, the pointer, retirement or the journal.
 
