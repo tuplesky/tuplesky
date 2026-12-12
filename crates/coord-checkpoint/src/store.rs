@@ -164,17 +164,35 @@ pub struct StreamedImage {
 }
 
 /// Chunks written by [`LocalCheckpointStore::stream_chunks`] and not yet
-/// sealed into an image: no snapshot is held by it. Dropped unsealed, its
-/// pending directory stays until reclaim removes it.
+/// sealed into an image: no snapshot is held by it, and only
+/// [`StreamedChunks::seal`] seals it, into the store that wrote it.
+/// Dropped unsealed, its pending directory stays until reclaim removes it.
 #[must_use]
 #[derive(Debug)]
 pub struct StreamedChunks {
+    /// The store whose root holds the pending directory: the image is
+    /// sealed there and nowhere else (#378 review).
+    store: LocalCheckpointStore,
     /// The attempt's pending directory; `None` if it couldn't be made.
     pending: Option<PathBuf>,
     /// The manifest, or why the export stopped.
     exported: Result<LocalManifestV1, StreamedError>,
     /// Time spent writing and syncing files so far.
     write: Duration,
+}
+
+impl StreamedChunks {
+    /// Seal the image in the store that wrote its chunks: see
+    /// [`LocalCheckpointStore::write_streamed`].
+    pub fn seal(self) -> Result<StreamedImage, StreamedError> {
+        let StreamedChunks {
+            store,
+            pending,
+            exported,
+            write,
+        } = self;
+        store.seal_streamed(pending, exported, write)
+    }
 }
 
 /// A chunk sealed by the export, written to the pending directory at
@@ -388,7 +406,7 @@ impl LocalCheckpointStore {
     /// place, the root synced.
     ///
     /// [`LocalCheckpointStore::stream_chunks`] then
-    /// [`LocalCheckpointStore::seal_streamed`]; a caller that pins a
+    /// [`StreamedChunks::seal`]; a caller that pins a
     /// snapshot for the export calls the two itself, to release the
     /// snapshot between them.
     ///
@@ -402,7 +420,7 @@ impl LocalCheckpointStore {
         after: impl FnMut() -> Result<(), LocalError>,
     ) -> Result<StreamedImage, StreamedError> {
         let chunks = self.stream_chunks(view, origin, represented, limits, after);
-        self.seal_streamed(chunks)
+        chunks.seal()
     }
 
     /// The first half of [`LocalCheckpointStore::write_streamed`]: export
@@ -413,7 +431,7 @@ impl LocalCheckpointStore {
     ///
     /// `after` runs after each chunk is written; an error from it
     /// abandons the export (the caller's deadline). A failure is carried
-    /// in the result, and [`LocalCheckpointStore::seal_streamed`] removes
+    /// in the result, and [`StreamedChunks::seal`] removes
     /// the pending directory for it.
     ///
     /// Each attempt creates its pending directory exclusively, so two
@@ -431,6 +449,7 @@ impl LocalCheckpointStore {
             Ok(pending) => pending,
             Err(e) => {
                 return StreamedChunks {
+                    store: self.clone(),
                     pending: None,
                     exported: Err(e.into()),
                     write: started.elapsed(),
@@ -454,22 +473,24 @@ impl LocalCheckpointStore {
                 Ok(manifest)
             });
         StreamedChunks {
+            store: self.clone(),
             pending: Some(pending),
             exported,
             write,
         }
     }
 
-    /// The second half of [`LocalCheckpointStore::write_streamed`]: the
-    /// manifest, the pending directory's sync, its rename into place and
-    /// the root's sync, or, for an export that failed, the removal of its
-    /// pending directory (best effort; what is left is reclaimed).
-    pub fn seal_streamed(&self, chunks: StreamedChunks) -> Result<StreamedImage, StreamedError> {
-        let StreamedChunks {
-            pending,
-            exported,
-            write,
-        } = chunks;
+    /// The second half of [`LocalCheckpointStore::write_streamed`], for
+    /// [`StreamedChunks::seal`]: the manifest, the pending directory's
+    /// sync, its rename into place and the root's sync, or, for an export
+    /// that failed, the removal of its pending directory (best effort;
+    /// what is left is reclaimed). `self` is the store that wrote them.
+    fn seal_streamed(
+        &self,
+        pending: Option<PathBuf>,
+        exported: Result<LocalManifestV1, StreamedError>,
+        write: Duration,
+    ) -> Result<StreamedImage, StreamedError> {
         let (pending, manifest) = match (pending, exported) {
             (Some(pending), Ok(manifest)) => (pending, manifest),
             (pending, Err(e)) => {

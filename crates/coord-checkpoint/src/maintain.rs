@@ -223,7 +223,7 @@ impl<V: OrderedRead> Pinned<V> {
         // Nothing reads the snapshot past the last chunk, so the engine
         // may reuse its pages while the image is sealed.
         drop(self.view);
-        let streamed = images.seal_streamed(chunks);
+        let streamed = chunks.seal();
         let took = started.elapsed();
         let image = match streamed {
             Ok(image) => image,

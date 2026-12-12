@@ -21,7 +21,7 @@
 //!
 //! A [`FaultPlan`] scripts, by operation ordinal, a crash, a failure (EIO
 //! with no effect), a stall (the operation starts late, as on a slow
-//! device), and for negative controls a file sync or a directory sync
+//! device), a hold until the test releases it, and for negative controls a file sync or a directory sync
 //! that reports success and makes nothing durable. A crash **halts**
 //! the device, as the journal's and the projection's kits do: every later
 //! mutating operation returns success and changes nothing, as if the
@@ -66,7 +66,7 @@ use std::collections::BTreeMap;
 use std::io;
 use std::path::{Component, Path};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
 use coord_checkpoint::fs::{Entry, ImageFs};
@@ -93,6 +93,11 @@ pub struct FaultPlan {
     /// A slow device: this operation waits this long before it starts,
     /// for a test of what a deadline cuts short (task-d126).
     pub stall_before: Option<(u64, Duration)>,
+    /// Hold this operation before it starts, until the test calls
+    /// [`Shared::release`], so a test can look at what the caller holds
+    /// at that point (#378 review). If the power is cut while it waits,
+    /// the operation is rejected as any after a crash is.
+    pub park_before: Option<u64>,
 }
 
 /// What survives a crash of what was not synced.
@@ -375,6 +380,17 @@ pub struct Shared {
     unreadable: Mutex<Vec<std::path::PathBuf>>,
     /// Paths under which every read fails with `EIO`.
     failing_reads: Mutex<Vec<std::path::PathBuf>>,
+    /// Where an operation held by [`FaultPlan::park_before`] stands.
+    park: Mutex<Park>,
+    parked: Condvar,
+}
+
+/// Where an operation held by [`FaultPlan::park_before`] stands.
+#[derive(Debug, Default)]
+struct Park {
+    /// The ordinal it is held at, once it reached it.
+    at: Option<u64>,
+    released: bool,
 }
 
 /// What a counted operation is to do once begun.
@@ -415,6 +431,25 @@ impl Shared {
     /// Fail every read of a file under `path` with `EIO`.
     pub fn fail_reads_under(&self, path: &Path) {
         self.failing_reads.lock().unwrap().push(path.to_path_buf());
+    }
+
+    /// Wait up to `timeout` for an operation to reach
+    /// [`FaultPlan::park_before`]; the ordinal it is held at, or `None`
+    /// if none got there.
+    pub fn wait_parked(&self, timeout: Duration) -> Option<u64> {
+        let park = self.park.lock().unwrap();
+        let (park, _) = self
+            .parked
+            .wait_timeout_while(park, timeout, |p| p.at.is_none() && !p.released)
+            .unwrap();
+        park.at
+    }
+
+    /// Let an operation held by [`FaultPlan::park_before`] go on, and any
+    /// that reaches it later pass.
+    pub fn release(&self) {
+        self.park.lock().unwrap().released = true;
+        self.parked.notify_all();
     }
 
     /// Replace the plan (ordinals keep counting).
@@ -483,6 +518,18 @@ impl Shared {
             && at == n
         {
             std::thread::sleep(wait);
+        }
+        if plan.park_before == Some(n) {
+            let mut park = self.park.lock().unwrap();
+            if !park.released {
+                park.at = Some(n);
+                self.parked.notify_all();
+                drop(self.parked.wait_while(park, |p| !p.released).unwrap());
+            }
+            if self.is_frozen() {
+                self.log.lock().unwrap().push(Op::Rejected);
+                return Ok(Begun::Halted);
+            }
         }
         Ok(Begun::Run(n))
     }

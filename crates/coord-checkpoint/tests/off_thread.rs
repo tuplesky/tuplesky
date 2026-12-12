@@ -491,7 +491,7 @@ fn a_deadline_passing_mid_write_abandons_the_export() {
 
 /// The snapshot is released once the last chunk is written, before the
 /// manifest, the syncs and the rename (#378 review): while the device
-/// stalls on the manifest's creation, the engine holds no view for the
+/// holds the manifest's creation, the engine holds no view for the
 /// export.
 #[test]
 fn the_snapshot_is_released_before_the_image_is_sealed() {
@@ -507,31 +507,26 @@ fn the_snapshot_is_released_before_the_image_is_sealed() {
     let pinned = domain.pin_local().unwrap().expect("something to represent");
     assert_eq!(views(&domain), before + 1, "the pin holds a view");
     // The pending directory, the one chunk's creation, write and sync,
-    // then the manifest's creation, which stalls.
+    // then the manifest's creation, which is held until the check below.
     let manifest = kit.ops() + 1 + 3 + 1;
     kit.set_plan(ckit::FaultPlan {
-        stall_before: Some((manifest, Duration::from_millis(1500))),
+        park_before: Some(manifest),
         ..ckit::FaultPlan::default()
     });
     let writer = images.clone();
     let write = std::thread::spawn(move || pinned.write(&writer, &LocalLimits::default(), None));
-    let waited = Instant::now();
-    while kit.ops() < manifest {
-        assert!(
-            waited.elapsed() < Duration::from_secs(10),
-            "the write never reached the manifest"
-        );
-        std::thread::sleep(Duration::from_millis(5));
-    }
+    let held = kit.wait_parked(Duration::from_secs(10));
+    let released = views(&domain);
+    kit.release();
+    let written = write.join().unwrap().expect("written");
+    assert_eq!(held, Some(manifest), "the write reached the manifest");
     assert_eq!(
-        views(&domain),
-        before,
+        released, before,
         "the view is released while the manifest is still to be written"
     );
-    let written = write.join().unwrap().expect("written");
     assert!(
         matches!(&kit.log()[manifest as usize - 1], ckit::Op::Create { path } if path.ends_with("manifest.bin")),
-        "the stall fell on the manifest: {:?}",
+        "the hold fell on the manifest: {:?}",
         kit.log()[manifest as usize - 1]
     );
     images.load(&written.pointer).expect("the image loads");
