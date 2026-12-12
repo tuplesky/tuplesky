@@ -865,7 +865,7 @@ mod tests {
             for step in 0..400 {
                 let barrier = universe[next(universe.len() as u64) as usize];
                 // Mostly near-ordered: a lane's low sequences settle first.
-                if round % 2 == 0 && barrier.sequence % 32 > (step / 8) as u64 {
+                if round % 2 == 0 && barrier.sequence % 32 > step / 8 {
                     continue;
                 }
                 if next(10) == 0 {
