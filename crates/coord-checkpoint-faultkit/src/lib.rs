@@ -20,8 +20,9 @@
 //! Reads are never counted or faulted, and are allowed after a crash.
 //!
 //! A [`FaultPlan`] scripts, by operation ordinal, a crash, a failure (EIO
-//! with no effect), and for negative controls a file sync or a directory
-//! sync that reports success and makes nothing durable. A crash **halts**
+//! with no effect), a stall (the operation starts late, as on a slow
+//! device), and for negative controls a file sync or a directory sync
+//! that reports success and makes nothing durable. A crash **halts**
 //! the device, as the journal's and the projection's kits do: every later
 //! mutating operation returns success and changes nothing, as if the
 //! process had died at the crash. The three kits can share one power line
@@ -66,6 +67,7 @@ use std::io;
 use std::path::{Component, Path};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use coord_checkpoint::fs::{Entry, ImageFs};
 use rand_chacha::ChaCha12Rng;
@@ -88,6 +90,9 @@ pub struct FaultPlan {
     /// A lying directory, for negative controls: this directory sync
     /// reports success and makes no entry durable.
     pub lie_on_dir_sync_at: Option<u64>,
+    /// A slow device: this operation waits this long before it starts,
+    /// for a test of what a deadline cuts short (task-d126).
+    pub stall_before: Option<(u64, Duration)>,
 }
 
 /// What survives a crash of what was not synced.
@@ -469,9 +474,15 @@ impl Shared {
             return Ok(Begun::Halted);
         }
         let n = self.ops.fetch_add(1, Ordering::SeqCst) + 1;
-        if self.plan.lock().unwrap().fail_at == Some(n) {
+        let plan = *self.plan.lock().unwrap();
+        if plan.fail_at == Some(n) {
             self.log.lock().unwrap().push(Op::Failed);
             return Err(io::Error::from_raw_os_error(EIO));
+        }
+        if let Some((at, wait)) = plan.stall_before
+            && at == n
+        {
+            std::thread::sleep(wait);
         }
         Ok(Begun::Run(n))
     }

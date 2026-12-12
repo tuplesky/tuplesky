@@ -41,6 +41,7 @@ use std::fmt;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use coord_journal_api::frontier::{CheckpointPointerV1, LOCAL_CHECKPOINT_FORMAT_V1};
 use coord_journal_api::record::RecordOrigin;
@@ -48,13 +49,16 @@ use coord_types::identity::Digest32;
 
 use crate::fs::{ImageFs, RealFs};
 use crate::local::{
-    LocalCheckpointV1, LocalError, LocalManifestV1, verify_local, verify_local_each,
+    ChunkChecks, ChunkSink, LocalCheckpointV1, LocalError, LocalLimits, LocalManifestV1,
+    check_manifest, export_into, verify_local, verify_local_each,
 };
 use crate::manifest::{
-    ArtifactError, ChunkV1, MAX_CHUNK_BYTES, MAX_MANIFEST_BYTES, SharedCheckpointV1,
-    SharedManifestV1,
+    ArtifactError, ChunkDescriptorV1, ChunkV1, MAX_CHUNK_BYTES, MAX_MANIFEST_BYTES,
+    SharedCheckpointV1, SharedManifestV1,
 };
 use crate::verify::verify_shared;
+use coord_store_api::engine::OrderedRead;
+use coord_types::ids::LocalJournalSeq;
 
 /// Name of the manifest inside an image directory.
 const MANIFEST: &str = "manifest.bin";
@@ -110,6 +114,82 @@ impl From<LocalError> for StoreError {
 impl From<io::Error> for StoreError {
     fn from(e: io::Error) -> Self {
         StoreError::Io(e)
+    }
+}
+
+/// Why [`LocalCheckpointStore::write_streamed`] stopped: the export, as
+/// [`export_local`](crate::local::export_local) would have, or the image's
+/// files. Either way the pending directory is removed (best effort), and
+/// whatever is left of it is no image and is reclaimed as one.
+#[derive(Debug)]
+pub enum StreamedError {
+    /// The export failed, or the caller's check after a chunk refused.
+    Export(LocalError),
+    /// Writing the image failed.
+    Image(StoreError),
+}
+
+impl From<LocalError> for StreamedError {
+    fn from(e: LocalError) -> Self {
+        StreamedError::Export(e)
+    }
+}
+
+impl From<io::Error> for StreamedError {
+    fn from(e: io::Error) -> Self {
+        StreamedError::Image(StoreError::Io(e))
+    }
+}
+
+impl fmt::Display for StreamedError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            StreamedError::Export(e) => write!(f, "checkpoint export: {e}"),
+            StreamedError::Image(e) => write!(f, "{e}"),
+        }
+    }
+}
+
+impl std::error::Error for StreamedError {}
+
+/// What [`LocalCheckpointStore::write_streamed`] wrote.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StreamedImage {
+    /// The pointer that would select it.
+    pub pointer: CheckpointPointerV1,
+    /// Time spent writing and syncing its files and directories, inside
+    /// the export's time and after it.
+    pub write: Duration,
+}
+
+/// A chunk sealed by the export, written to the pending directory at
+/// once and then dropped (task-d126).
+struct ToFiles<'a, F> {
+    fs: &'a dyn ImageFs,
+    pending: &'a Path,
+    checks: ChunkChecks,
+    after: F,
+    write: Duration,
+}
+
+impl<F: FnMut() -> Result<(), LocalError>> ChunkSink for ToFiles<'_, F> {
+    type Error = StreamedError;
+
+    fn sealed(
+        &mut self,
+        chunk: ChunkV1,
+        encoded: &[u8],
+        _: &ChunkDescriptorV1,
+    ) -> Result<(), StreamedError> {
+        // The descriptor was made from `encoded` just now; what is left
+        // to check is the rows' order across chunks and their counts.
+        self.checks.sealed(&chunk)?;
+        let started = Instant::now();
+        self.fs
+            .write_synced(&self.pending.join(chunk_name(chunk.ordinal)), encoded)?;
+        self.write += started.elapsed();
+        (self.after)()?;
+        Ok(())
     }
 }
 
@@ -285,38 +365,121 @@ impl LocalCheckpointStore {
             let _ = self.fs.remove_dir_all(&pending);
             return Err(e);
         }
-        self.fs.write_synced(&pending.join(MANIFEST), &manifest)?;
+        self.seal(&pending, &checkpoint.manifest, &manifest)
+    }
+
+    /// [`LocalCheckpointStore::write`] of the image [`export_local`]
+    /// would produce from `view`, with each chunk written to its file as
+    /// soon as it is sealed (task-d126), so the export holds one chunk at
+    /// a time rather than the whole image. The files, the manifest and
+    /// the pointer are the same bytes `write` would make of
+    /// `export_local`'s image of the same view, and the order is the same:
+    /// every file synced, the pending directory synced, renamed into
+    /// place, the root synced.
+    ///
+    /// `after` runs after each chunk is written; an error from it
+    /// abandons the export (the caller's deadline). The snapshot is read
+    /// until the last chunk is written, so a caller's pin spans the
+    /// writes. The pending directory is named by the sequence the image
+    /// represents, since its root is known only at the end.
+    ///
+    /// [`export_local`]: crate::local::export_local
+    pub fn write_streamed<V: OrderedRead>(
+        &self,
+        view: &V,
+        origin: RecordOrigin,
+        represented: LocalJournalSeq,
+        limits: &LocalLimits,
+        after: impl FnMut() -> Result<(), LocalError>,
+    ) -> Result<StreamedImage, StreamedError> {
+        let pending = self
+            .root
+            .join(format!("{PENDING}at-{:020}", represented.get()));
+        let started = Instant::now();
+        if self.fs.exists(&pending) {
+            self.fs.remove_dir_all(&pending)?;
+        }
+        self.fs.create_dir(&pending)?;
+        let mut write = started.elapsed();
+        let sink = ToFiles {
+            fs: self.fs.as_ref(),
+            pending: &pending,
+            checks: ChunkChecks::new(),
+            after,
+            write: Duration::ZERO,
+        };
+        let exported =
+            export_into(view, origin, represented, limits, sink).and_then(|(manifest, sink)| {
+                check_manifest(&manifest, manifest.chunks.len())?;
+                sink.checks.finish(&manifest)?;
+                Ok((manifest, sink.write))
+            });
+        let (manifest, chunks) = match exported {
+            Ok(done) => done,
+            Err(e) => {
+                let _ = self.fs.remove_dir_all(&pending);
+                return Err(e);
+            }
+        };
+        let started = Instant::now();
+        let encoded = manifest
+            .encode()
+            .map_err(|e| StreamedError::Image(e.into()));
+        let pointer = encoded.and_then(|encoded| {
+            self.seal(&pending, &manifest, &encoded)
+                .map_err(StreamedError::Image)
+        });
+        if pointer.is_err() && self.fs.exists(&pending) {
+            let _ = self.fs.remove_dir_all(&pending);
+        }
+        write += chunks + started.elapsed();
+        Ok(StreamedImage {
+            pointer: pointer?,
+            write,
+        })
+    }
+
+    /// The end of a write: the manifest's file, the pending directory
+    /// synced, renamed to the image's name (or dropped where that image
+    /// is already there, the same), the root synced.
+    fn seal(
+        &self,
+        pending: &Path,
+        manifest_value: &LocalManifestV1,
+        manifest: &[u8],
+    ) -> Result<CheckpointPointerV1, StoreError> {
+        let checkpoint_id = manifest_value.root;
+        self.fs.write_synced(&pending.join(MANIFEST), manifest)?;
         // Every file is durable before the directory is: a directory
         // that appears with a file whose bytes are not there yet is
         // exactly the "complete image" that is not one.
-        self.fs.sync_dir(&pending)?;
+        self.fs.sync_dir(pending)?;
         let image = self.image_dir(&checkpoint_id);
         if self.fs.exists(&image) {
             // A durable pointer may already name the image in place, so
             // it is not taken away for the same bytes (step 4's review):
             // between its removal and the rename nothing would be there.
             // Only one that differs, which is damage, is replaced.
-            if same_image(self.fs.as_ref(), &pending, &image)? {
-                self.fs.remove_dir_all(&pending)?;
+            if same_image(self.fs.as_ref(), pending, &image)? {
+                self.fs.remove_dir_all(pending)?;
                 self.fs.sync_dir(&self.root)?;
-                return self.pointer(checkpoint);
+                return Self::pointer(manifest_value);
             }
             self.fs.remove_dir_all(&image)?;
         }
-        self.fs.rename(&pending, &image)?;
+        self.fs.rename(pending, &image)?;
         self.fs.sync_dir(&self.root)?;
-        self.pointer(checkpoint)
+        Self::pointer(manifest_value)
     }
 
-    /// The pointer that selects `checkpoint`'s image.
-    fn pointer(&self, checkpoint: &LocalCheckpointV1) -> Result<CheckpointPointerV1, StoreError> {
-        let checkpoint_id = checkpoint.manifest.root;
+    /// The pointer that selects the image `manifest` describes.
+    fn pointer(manifest: &LocalManifestV1) -> Result<CheckpointPointerV1, StoreError> {
         Ok(CheckpointPointerV1 {
-            origin: checkpoint.manifest.origin,
-            represented: checkpoint.manifest.represented,
+            origin: manifest.origin,
+            represented: manifest.represented,
             format: LOCAL_CHECKPOINT_FORMAT_V1,
-            manifest_digest: checkpoint.manifest.digest()?,
-            checkpoint_id,
+            manifest_digest: manifest.digest()?,
+            checkpoint_id: manifest.root,
         })
     }
 

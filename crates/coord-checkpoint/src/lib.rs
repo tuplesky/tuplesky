@@ -105,7 +105,7 @@ pub use maintain::{
     BaselineError, LocalBaseline, Phases, Pinned, Publication, QueuedPointer, Written,
     attach_at_baseline, reclaim_local,
 };
-pub use store::{LocalCheckpointStore, SharedImageStore, StoreError};
+pub use store::{LocalCheckpointStore, SharedImageStore, StoreError, StreamedError, StreamedImage};
 
 pub use install::{
     ChunkSet, InstallError, InstallLimits, InstallRequirements, Installed, InstalledCheckpointV1,
