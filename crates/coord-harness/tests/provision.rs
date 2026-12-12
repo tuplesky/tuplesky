@@ -1413,7 +1413,7 @@ fn the_admission_rate_is_written_into_every_voter_and_recorded() {
 
 /// task-d127: the projection's page cache is part of what is provisioned,
 /// so a pair can set it on one side. Without it nothing is written and
-/// the daemon's 64 MiB stands; with it every voter's `[state]` carries it,
+/// the daemon's default stands; with it every voter's `[state]` carries it,
 /// and the description records it. The binary takes it from
 /// `--state-cache-bytes` or `COORD_HARNESS_STATE_CACHE_BYTES`, and
 /// refuses zero.

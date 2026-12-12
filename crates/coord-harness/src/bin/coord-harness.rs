@@ -105,7 +105,7 @@ struct Provisioning {
     #[arg(long)]
     max_admitted_per_second: Option<u32>,
     /// Bytes of each voter's projection page cache, where not the
-    /// daemon's 64 MiB (task-d127; `COORD_HARNESS_STATE_CACHE_BYTES`); at
+    /// daemon's default (task-d127; `COORD_HARNESS_STATE_CACHE_BYTES`); at
     /// least one.
     #[arg(long)]
     state_cache_bytes: Option<u64>,

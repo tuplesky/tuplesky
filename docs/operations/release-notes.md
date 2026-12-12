@@ -3,6 +3,21 @@
 What an operator should know about a build before running it. The
 newest entry comes first.
 
+## After alpha-rc1: the projection cache defaults to 32 MiB
+
+A voter whose config sets no `[state] cache_bytes` now gives the
+projection's page cache 32 MiB rather than 64 MiB.
+
+- **Why.** On the Jepsen runner's pairs (five voters, `replay`, 30 and
+  120 clients) a voter kept about 50 MiB less resident at 32 MiB, and
+  the servers' CPU per operation stayed within the pairs' spread
+  (task-d127).
+- **Keeping 64 MiB.** Set `[state] cache_bytes = 67108864`. A restart
+  is all a change needs.
+- **`coord-harness`** writes the cache into every voter's config when
+  given `--state-cache-bytes` (or `COORD_HARNESS_STATE_CACHE_BYTES`);
+  without it the daemon's default stands.
+
 ## After alpha-rc1: the replay profile is the default
 
 A voter whose config names no journal profile now runs
