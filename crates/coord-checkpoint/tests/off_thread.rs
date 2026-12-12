@@ -517,7 +517,7 @@ fn the_snapshot_is_released_before_the_image_is_sealed() {
     let write = std::thread::spawn(move || pinned.write(&writer, &LocalLimits::default(), None));
     let held = kit.wait_parked(Duration::from_secs(10));
     let released = views(&domain);
-    kit.release();
+    kit.release(manifest);
     let written = write.join().unwrap().expect("written");
     assert_eq!(held, Some(manifest), "the write reached the manifest");
     assert_eq!(

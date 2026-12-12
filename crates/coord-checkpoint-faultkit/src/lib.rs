@@ -452,14 +452,12 @@ impl Shared {
         (park.at == Some(target)).then_some(target)
     }
 
-    /// Let the operation held at the current plan's
-    /// [`FaultPlan::park_before`] go on, or let it pass if it has not
-    /// reached it yet. Another ordinal, planned later, is held anew.
-    pub fn release(&self) {
-        let Some(target) = self.plan.lock().unwrap().park_before else {
-            return;
-        };
-        self.park.lock().unwrap().released.insert(target);
+    /// Let the operation held at `ordinal` (the one
+    /// [`Shared::wait_parked`] returned) go on, or let it pass if it has
+    /// not reached it yet. Naming it lets a test arm the next hold before
+    /// it lets this one go (#378 review).
+    pub fn release(&self, ordinal: u64) {
+        self.park.lock().unwrap().released.insert(ordinal);
         self.parked.notify_all();
     }
 
@@ -917,7 +915,7 @@ mod tests {
             let made = std::thread::spawn(move || writer.create_dir(&p(dir)));
             assert_eq!(kit.wait_parked(Duration::from_secs(10)), Some(ordinal));
             assert!(!fs.exists(&p(dir)), "held before it takes effect");
-            kit.release();
+            kit.release(ordinal);
             made.join().unwrap().unwrap();
             assert!(fs.is_dir(&p(dir)));
         }
@@ -926,9 +924,38 @@ mod tests {
             park_before: Some(3),
             ..FaultPlan::default()
         });
-        kit.release();
+        kit.release(3);
         fs.create_dir(&p("/c")).unwrap();
         assert_eq!(kit.wait_parked(Duration::from_millis(10)), None);
+    }
+
+    /// One write is held at its creation and then at its write: the
+    /// test arms the second hold before it lets the first go.
+    #[test]
+    fn one_write_is_held_at_each_of_its_steps() {
+        let (fs, kit) = FaultFs::new(FaultPlan::default());
+        let created = kit.ops() + 1;
+        kit.set_plan(FaultPlan {
+            park_before: Some(created),
+            ..FaultPlan::default()
+        });
+        let writer = fs.clone();
+        let wrote = std::thread::spawn(move || writer.write_synced(&p("/f"), b"bytes"));
+        assert_eq!(kit.wait_parked(Duration::from_secs(10)), Some(created));
+        kit.set_plan(FaultPlan {
+            park_before: Some(created + 1),
+            ..FaultPlan::default()
+        });
+        kit.release(created);
+        assert_eq!(kit.wait_parked(Duration::from_secs(10)), Some(created + 1));
+        assert!(
+            matches!(kit.log().last(), Some(Op::Create { .. })),
+            "created, and held before its write: {:?}",
+            kit.log()
+        );
+        kit.release(created + 1);
+        wrote.join().unwrap().unwrap();
+        assert_eq!(fs.read_bounded(&p("/f"), 64).unwrap(), b"bytes");
     }
 
     /// An unsynced rename is undone by a crash that keeps nothing, and a
