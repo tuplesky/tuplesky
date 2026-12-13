@@ -168,7 +168,12 @@ and a full disk stops the voter.
   (7.9 s at 297,637 commands). Its memory peaks at about 5 KiB a key
   version (0.87 to 1.09 GiB at about 200,000 key versions on the CI
   runner); a local run at 132,500 commands peaked at about 4.7 KiB a
-  command.
+  command. After a stop by signal or a crash, opening the projection
+  reads every page of its committed trees, with or without redb's
+  integrity check: at 298,282 commands, about 0.4 s from memory and
+  about 3 s from a cold disk (#212). After a stop for an expired
+  credential, which returns through `main` and may close the projection,
+  the open without the check can skip that read; the check still makes it.
 - **The floor.** With it on, a voter refuses to start once its common
   state passes 32 MiB, and says to set `[floor] enabled = false`.
 
