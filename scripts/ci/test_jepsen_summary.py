@@ -263,6 +263,17 @@ class SummaryTests(unittest.TestCase):
         self.assertIn("| `:pause` | 3 |  | 9.0 |", gaps)
         self.assertIn("| `:start-partition` | 21 |  | 10.0 |", gaps)
 
+    def test_the_domains_gap_after_a_wipe(self):
+        # The wipe cell (#313 T9): the leader wiped at +5 s; the first ok of
+        # an operation invoked after it, through a survivor, at +14 s.
+        at = lambda s: datetime.datetime(2026, 9, 27, 10, 0, s)
+        op = lambda s, w, t="ok": js.Op(at(s), f"jepsen worker {w}", str(w), t, ":txn", "", "")
+        nem = lambda s, f: js.Op(at(s), "jepsen nemesis", ":nemesis", "info", f, "", "")
+        client = [op(0, 1, "invoke"), op(1, 1), op(6, 1, "invoke"), op(14, 1), op(20, 1, "invoke"), op(21, 1)]
+        nemesis = [nem(4, ":wipe-leader"), nem(5, ":wipe-leader")]
+        gaps = "\n".join(js.domain_gaps(client, nemesis, at(0)))
+        self.assertIn("| `:wipe-leader` | 5 |  | 9.0 |", gaps)
+
     def test_final_reads_pair_invocations_after_the_heal(self):
         self.assertIn("1 of 2 nodes served a final read", self.text)
         self.assertIn("| n1 | 1 | 0 |  |", self.text)
@@ -1942,6 +1953,23 @@ class BarrierTests(unittest.TestCase):
         self.assertIn("**Barrier: not every voter caught up** with the clients stopped: n2, n3 (below).", text)
         self.assertIn("| n2 | 40 | 80 | yes | yes |", text)
         self.assertIn("| n3 | - | - | no | no |", text)
+
+    def test_a_wiped_voter_is_not_behind(self):
+        # The wipe cell (#313 T9): n1's store was deleted for good, and the
+        # barrier waited for n2 and n3 alone.
+        with tempfile.TemporaryDirectory() as d:
+            self.store(d, "result=caught-up bound_s=60 waited_s=3.0 target=120\n"
+                          "node=n1 executed=- gap=- fresh=no running=no wiped=yes\n"
+                          "node=n2 executed=120 gap=0 fresh=yes running=yes\n"
+                          "node=n3 executed=120 gap=0 fresh=yes running=yes\n")
+            b = js.read_barrier(d)
+            text = js.summarize(d, ["n1", "n2", "n3"], "Jepsen")
+        self.assertEqual(b.behind, [])
+        self.assertEqual([v["node"] for v in b.wiped], ["n1"])
+        self.assertIn("**Barrier:** every voter but n1, wiped, reached executed position 120 3.0 s after the "
+                      "clients stopped (bound 60 s).", text)
+        self.assertIn("| n1 | - | - | no | wiped |", text)
+        self.assertNotIn("not every voter caught up", text)
 
     def test_no_barrier(self):
         with tempfile.TemporaryDirectory() as d:

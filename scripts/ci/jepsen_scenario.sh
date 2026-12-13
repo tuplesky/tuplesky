@@ -199,6 +199,19 @@ if [[ ",$nemesis," == *,lag-follower:* ]]; then
   fi
   lag_follower=${BASH_REMATCH[1]} nemesis=none
 fi
+# wipe-leader:SECS, alone, is #313 T9's wipe cell (jepsen.tuplesky's
+# --wipe-leader): SECS into the workload the voter leading the highest
+# ballot is killed and its store deleted, and it stays down for good; the
+# voters left must elect and serve, and the barrier holds them. etcd's
+# faults are none; SwiftPaxos keeps its own, so a dispatch skips it.
+wipe_leader=""
+if [[ ",$nemesis," == *,wipe-leader:* ]]; then
+  if ! [[ $nemesis =~ ^wipe-leader:([0-9]+)$ ]] || [ "${BASH_REMATCH[1]}" = 0 ]; then
+    echo "::error::$nemesis: wipe-leader:SECS is a cell of its own, with a positive whole SECS and no other fault, such as wipe-leader:60" >&2
+    exit 1
+  fi
+  wipe_leader=${BASH_REMATCH[1]} nemesis=none
+fi
 # A partition among the faults may carry TupleSky's partition options,
 # partition:TARGETS[:LO-HI[/EVERY]] (jepsen.tuplesky's --partition-targets
 # and --partition-seconds), such as partition:follower:5-10/60: one voter
@@ -634,6 +647,9 @@ esac
 if [ -n "$lag_follower" ]; then
   tuplesky_suffix+=", a follower killed at 10 s and started cut off for $lag_follower s with no traffic"
 fi
+if [ -n "$wipe_leader" ]; then
+  tuplesky_suffix+=", the leader killed at $wipe_leader s and its store wiped for good"
+fi
 
 tuplesky_suffix+=", admission $admission/s a frontend"
 
@@ -682,5 +698,6 @@ out=${GITHUB_ENV:-/dev/stdout}
   echo "PARTITION_TARGETS=$partition_targets"
   echo "PARTITION_SECONDS=$partition_seconds"
   echo "LAG_FOLLOWER=$lag_follower"
+  echo "WIPE_LEADER=$wipe_leader"
   echo "TUPLESKY_SUFFIX=$tuplesky_suffix"
 } >> "$out"

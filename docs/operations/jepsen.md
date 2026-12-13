@@ -1147,7 +1147,18 @@ of lines. `scripts/ci/jepsen_summary.py` reads the test's store
   with no client running, it starts cut off from every other node for
   SECS, then is healed, so only catch-up can bring it back, and the
   barrier checks that it does. It takes no other fault; etcd runs with
-  none, and SwiftPaxos keeps its own setting, so skip it;
+  none, and SwiftPaxos keeps its own setting, so skip it.
+  `nemesis: wipe-leader:SECS` is #313 T9's wipe cell (`--wipe-leader`,
+  task-d121's lost holder): SECS into the workload the voter leading
+  the highest ballot is killed and its store (state and journal) is
+  deleted. It stays down for good, since no later start brings back a
+  wiped node, so whatever only it held is lost. The voters left must
+  elect, commit and serve. The barrier holds them, not the wiped voter,
+  to the highest position and lists the wiped voter as wiped. The wipe
+  counts as a fault's start, so the domain's gap after it (below) is the
+  time the survivors took to serve again. The run has no final heal, so
+  its throughput runs to the last operation. It takes no other fault,
+  and etcd and SwiftPaxos are as for `lag-follower`;
 * the commonest reasons an operation was not `ok`, and the faults in
   order;
 * each node back serving after each fault: the seconds from each
@@ -1157,7 +1168,7 @@ of lines. `scripts/ci/jepsen_summary.py` reads the test's store
   still holds counts that one too, and the final heal's ends are left to
   the final reads, since nothing is invoked between them;
 * the domain's gap after each fault's start (a kill, a pause, a
-  partition or a packet fault): the seconds from it to the first `ok`,
+  partition, a packet fault or the wipe cell's wipe): the seconds from it to the first `ok`,
   through any node, of an operation invoked after it, with the median and
   most over the run (#175's leader-kill row);
 * each partition that cut one node off (`partition:follower` or

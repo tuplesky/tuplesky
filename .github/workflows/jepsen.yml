@@ -36,7 +36,9 @@ on:
       jepsen-ref:
         # The default is a commit, not a branch, so a push to the fork
         # never changes what an undispatched run tests: tuplesky/jepsen's
-        # claude/partition-one-follower at 0eef4a9: every voter must start
+        # claude/wipe-leader at da369d4: --wipe-leader, #313 T9's wipe
+        # cell, on claude/partition-one-follower at 0eef4a9: every voter
+        # must start
         # with exactly the features its genesis names before anything
         # activates more, its status kept in features-genesis.txt, and
         # --featureless-genesis for the control (task-d121); on e2657b7:
@@ -52,7 +54,7 @@ on:
         # and the no-traffic cell (45480058610, 45482504015, 45484606315,
         # 45486698038).
         description: Branch, tag or commit of tuplesky/jepsen to run
-        default: 0eef4a94aa6a47802d2cd68a3e0fa11253b107f3
+        default: da369d40e9caf282a0af199f110c917309213343
       scenario:
         description: "faults (kill, pause, partition at 20/s), throughput (no faults, unthrottled, register), wan (three simulated regions, packet faults), wan-throughput, or service (wr at about 80% reads, 1000 uniform keys, 300/s from 4 clients, no faults; etcd at the same rate)"
         type: choice
@@ -62,7 +64,7 @@ on:
         description: "append, wr, register, register-etcd-mix (register drawn as etcd's register test's runs draw their own: the first n threads read, every other mixes write and cas, 100 operations a key; the default from jepsen-ref 50b71de2's successor), register-etcd-mix:QUIRKS (drawn with these of that mix's first generator's differences from etcd's expression: on-threads, process-limit, jitter, comma-separated, or first for all three; none for etcd's literal expression, gen/reserve, whose reader split here depends on timing), or register-swiftpaxos-mix (register with TupleSky's and etcd's operations drawn as SwiftPaxos's register test draws its own: n readers in each key's group of 2n, the rest writing, no cas); empty for the scenario's"
         default: ""
       nemesis:
-        description: "Comma-separated faults (kill, pause, partition, packet), or none; empty for the scenario's. Not clock: the containers share this runner's clock. TupleSky's partitions can be partition:TARGETS[:LO-HI[/EVERY]], TARGETS any, one or follower (a voter not leading), such as partition:follower:5-10/60; etcd and SwiftPaxos get plain partitions. lag-follower:SECS alone is TupleSky's no-traffic cell (#313 T4): a follower killed 10 s in and left down, then after the final reads started cut off for SECS with no client running, healed, and held to the end-of-run barrier; etcd runs with no faults, and SwiftPaxos with its own setting (skip it)."
+        description: "Comma-separated faults (kill, pause, partition, packet), or none; empty for the scenario's. Not clock: the containers share this runner's clock. TupleSky's partitions can be partition:TARGETS[:LO-HI[/EVERY]], TARGETS any, one or follower (a voter not leading), such as partition:follower:5-10/60; etcd and SwiftPaxos get plain partitions. lag-follower:SECS alone is TupleSky's no-traffic cell (#313 T4): a follower killed 10 s in and left down, then after the final reads started cut off for SECS with no client running, healed, and held to the end-of-run barrier; etcd runs with no faults, and SwiftPaxos with its own setting (skip it). wipe-leader:SECS alone is TupleSky's wipe cell (#313 T9): the leader killed SECS in and its store deleted, down for good, the voters left held to the barrier; etcd and SwiftPaxos as for lag-follower."
         default: ""
       wan:
         description: "The network between the nodes: none, regions, regions:AB/AC/BC (three regions with those round trips in ms, such as regions:70/80/140), or one-way milliseconds between every two; +lossPERCENT and +jitterPERCENT after add standing loss and jitter between the nodes (regions:70/80/140+loss1), and +inorder keeps the jittered packets in order (regions:70/80/140+jitter10+inorder); @local after puts each client beside the node it talks to, for every system (@first, the default, beside the first node); empty for the scenario's"
@@ -171,7 +173,7 @@ env:
   # Scheduled runs have no inputs; these are the dispatch defaults. The
   # load, faults and network come from the scenario, in each job's first
   # step (scripts/ci/jepsen_scenario.sh); a non-empty input overrides it.
-  JEPSEN_REF: ${{ inputs.jepsen-ref || '0eef4a94aa6a47802d2cd68a3e0fa11253b107f3' }}
+  JEPSEN_REF: ${{ inputs.jepsen-ref || 'da369d40e9caf282a0af199f110c917309213343' }}
   SCENARIO: ${{ inputs.scenario || 'faults' }}
   IN_WORKLOAD: ${{ inputs.workload }}
   IN_NEMESIS: ${{ inputs.nemesis }}
@@ -638,6 +640,13 @@ jobs:
               exit 1
             fi
             voter+=(--lag-follower "$LAG_FOLLOWER")
+          fi
+          if [ -n "$WIPE_LEADER" ]; then
+            if ! grep -q -- '--wipe-leader' src/jepsen/tuplesky.clj; then
+              echo "::error::tuplesky/jepsen@$JEPSEN_REF has no --wipe-leader; dispatch with a jepsen-ref that has it, or other faults"
+              exit 1
+            fi
+            voter+=(--wipe-leader "$WIPE_LEADER")
           fi
           if [ -n "$READ_RATIO" ]; then
             if ! grep -q -- '--read-ratio' src/jepsen/tuplesky.clj; then

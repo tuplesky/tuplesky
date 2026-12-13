@@ -2915,9 +2915,17 @@ class Barrier:
     voters: list[dict[str, str]]
 
     @property
+    def wiped(self) -> list[dict[str, str]]:
+        """The voters whose store the wipe cell deleted (#313 T9), which
+        the barrier doesn't wait for."""
+        return [v for v in self.voters if v.get("wiped") == "yes"]
+
+    @property
     def behind(self) -> list[dict[str, str]]:
-        """The voters that didn't reach the target: a gap, or no line."""
-        return [v for v in self.voters if v.get("fresh") != "yes" or v.get("gap") != "0"]
+        """The voters that didn't reach the target: a gap, or no line. A
+        wiped voter is not one."""
+        return [v for v in self.voters
+                if v.get("wiped") != "yes" and (v.get("fresh") != "yes" or v.get("gap") != "0")]
 
 
 def read_barrier(store: str) -> Barrier | None:
@@ -2942,9 +2950,10 @@ def barrier_section(b: Barrier | None) -> list[str]:
     """The barrier's result and a row per voter; [] without one."""
     if b is None:
         return []
+    wiped = ", ".join(v["node"] for v in b.wiped)
     if b.result == "caught-up":
-        head = (f"**Barrier:** every voter reached executed position {b.target} "
-                f"{b.waited_s} s after the clients stopped (bound {b.bound_s} s).")
+        head = (f"**Barrier:** every voter{f' but {wiped}, wiped,' if wiped else ''} reached executed position "
+                f"{b.target} {b.waited_s} s after the clients stopped (bound {b.bound_s} s).")
     else:
         names = ", ".join(v["node"] for v in b.behind) or "none named"
         head = (f"**Barrier: not every voter caught up.** Within {b.bound_s} s of the clients stopping, "
@@ -2953,8 +2962,9 @@ def barrier_section(b: Barrier | None) -> list[str]:
            "| Voter | Executed | Gap | A metrics line since the barrier began | Running at the end |",
            "| --- | --- | --- | --- | --- |"]
     for v in b.voters:
+        running = "wiped" if v.get("wiped") == "yes" else v.get("running", "-")
         out.append(f"| {v['node']} | {v.get('executed', '-')} | {v.get('gap', '-')} "
-                   f"| {v.get('fresh', '-')} | {v.get('running', '-')} |")
+                   f"| {v.get('fresh', '-')} | {running} |")
     out.append("")
     return out
 
@@ -3189,8 +3199,9 @@ def partitions(client: list[Op], nemesis: list[Op], nodes: list[str], start, sto
     ]
 
 
-# The nemesis operations that start a fault.
-FAULT_STARTS = (":kill", ":pause", ":start-partition", ":start-packet")
+# The nemesis operations that start a fault; the wipe cell's (#313 T9)
+# among them, so the domain's gap after it is the survivors' election.
+FAULT_STARTS = (":kill", ":pause", ":start-partition", ":start-packet", ":wipe-leader")
 
 
 def domain_gaps(client: list[Op], nemesis: list[Op], start) -> list[str]:
@@ -3200,7 +3211,11 @@ def domain_gaps(client: list[Op], nemesis: list[Op], start) -> list[str]:
     within the workload."""
     pairs = [(nemesis[i], nemesis[i + 1] if i + 1 < len(nemesis) else None) for i in range(0, len(nemesis), 2)]
     starts = [(inv, (res or inv).at, res) for inv, res in pairs if inv.f in FAULT_STARTS]
-    workload = [o.at for o in client if o.type == "invoke" and o.at < nemesis[-1].at] if nemesis else []
+    # The workload ends at the final heal, the last nemesis operation. A run
+    # whose last is a fault's start had none: the wipe cell (#313 T9) heals
+    # nothing, and its clients run on after the wipe until the final reads.
+    healed = nemesis and nemesis[-1].f not in FAULT_STARTS
+    workload = [o.at for o in client if o.type == "invoke" and (not healed or o.at < nemesis[-1].at)] if nemesis else []
     starts = [(inv, at, res) for inv, at, res in starts if workload and at < workload[-1]]
     if not starts:
         return []
@@ -3512,7 +3527,9 @@ def summarize(store: str, nodes: list[str], title: str, profile: str | None = No
         start = client[0].at
         kinds = collections.Counter(o.type for o in done)
         oks = [o for o in done if o.type == "ok"]
-        heal = nemesis[-1].at if nemesis else None
+        # The last fault operation is the final heal, unless it starts a
+        # fault: the wipe cell (#313 T9) heals nothing.
+        heal = nemesis[-1].at if nemesis and nemesis[-1].f not in FAULT_STARTS else None
         out.append("| Operations | `ok` | `fail` | `info` | Last `ok` | Last fault op |")
         out.append("| --- | --- | --- | --- | --- | --- |")
         last_ok = f"{oks[-1].at:%H:%M:%S} (+{(oks[-1].at - start).seconds} s)" if oks else "none"
