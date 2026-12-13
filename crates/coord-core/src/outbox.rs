@@ -845,6 +845,7 @@ mod tests {
         for round in 0..200 {
             let mut outbox = Outbox::new(BOOT);
             let mut reference = BTreeSet::new();
+            let mut failed = BTreeSet::new();
             let mut universe = Vec::new();
             for lane in [0, 1, 4] {
                 for offset in 0..24 {
@@ -868,16 +869,22 @@ mod tests {
                 if round % 2 == 0 && barrier.sequence % 32 > step / 8 {
                     continue;
                 }
+                // One journal sequence for every completion: past the
+                // first, the cut never advances, so `observe` returns
+                // only whether the completion was new (#380 review).
                 if next(10) == 0 {
-                    outbox.observe(&StorageEvent::Failed {
+                    let fresh = failed.insert(barrier);
+                    let changed = outbox.observe(&StorageEvent::Failed {
                         barrier_id: barrier,
                         error: StorageError::DefinitelyNotCommitted,
                     });
+                    assert_eq!(changed, fresh, "round {round} step {step}: {barrier:?}");
                 } else {
                     let fresh = reference.insert(barrier);
                     let before = outbox.is_durable(&barrier);
-                    outbox.observe(&durable(barrier, step + 1));
+                    let changed = outbox.observe(&durable(barrier, 1));
                     assert_eq!(!before, fresh, "round {round} step {step}: {barrier:?}");
+                    assert_eq!(changed, fresh, "round {round} step {step}: {barrier:?}");
                 }
                 for b in &universe {
                     assert_eq!(
@@ -923,5 +930,12 @@ mod tests {
         assert!(!outbox.is_durable(&failed));
         assert!(outbox.is_durable(&after));
         assert_eq!(outbox.durable_kept(), 1, "only the failed barrier is kept");
+        // The failed barrier the floor passed, then durable at a cut
+        // already reached: new the first time, not the second (#380
+        // review).
+        assert!(outbox.observe(&durable(failed, 1)));
+        assert!(outbox.is_durable(&failed));
+        assert_eq!(outbox.durable_kept(), 0);
+        assert!(!outbox.observe(&durable(failed, 1)));
     }
 }
