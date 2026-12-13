@@ -2740,7 +2740,7 @@ impl<P: Persistence + LocalBaseline> Domain<P> {
         // (task-d122).
         transport.publish_fresh_until(self.policy_fresh_until());
         transport.set_bind_gate(std::sync::Arc::new(TokenGate {
-            config: self.frontend.frontend.config().clone(),
+            config: self.frontend.frontend.shared_config(),
             clock: Box::new(clock.clone()),
         }));
         let now = std::time::Instant::now();
@@ -7214,15 +7214,18 @@ fn ask_commit_reaching<P: Persistence>(recency: &mut Recency, applier: &mut Appl
 /// the frontend verifies it, on the connection's own task. A token this
 /// refuses, the frontend would refuse too; one it passes, the frontend
 /// still decides.
+///
+/// It holds the frontend's own configuration, shared, so a key rotation
+/// through `BoundFrontend::set_jwks` reaches it too (#334 review).
 struct TokenGate {
-    config: BindingConfig,
+    config: coord_session::SharedBindingConfig,
     clock: Box<dyn Fn() -> u64 + Send + Sync>,
 }
 
 impl coord_transport::BindGate for TokenGate {
     fn check(&self, frame: &Frame) -> coord_transport::BindCheck {
         let health = ClockHealth::healthy((self.clock)(), CLOCK_UNCERTAINTY_SECONDS);
-        match coord_session::check_bind(&self.config, frame, &health) {
+        match coord_session::check_bind(&self.config.load(), frame, &health) {
             Ok(()) => coord_transport::BindCheck::Pass,
             Err(_) => coord_transport::BindCheck::Refused,
         }

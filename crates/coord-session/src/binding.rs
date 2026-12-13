@@ -2,6 +2,8 @@
 //! 11.5, 19.4): what the service token established, its validity, and
 //! the rule that a rebind refreshes validity but never identity.
 
+use std::sync::{Arc, RwLock};
+
 use coord_authn::ClockHealth;
 use coord_collector::Caller;
 use coord_core::capability::{
@@ -32,6 +34,45 @@ pub struct BindingConfig {
     pub cluster: ClusterId,
     /// Domain the sessions it establishes live in.
     pub domain: DomainId,
+}
+
+/// One [`BindingConfig`] shared by everything that verifies a bind
+/// against it: a frontend, and the pre-bind gate its transport checks
+/// a certificate-less connection's first bind with (task-d122). A key
+/// rotation replaces the keys once, here, and every holder verifies
+/// against the new ones from its next check (#334 review): with two
+/// copies, a rotation that replaced one would leave the gate passing
+/// tokens the frontend refuses, or refusing ones it would take.
+#[derive(Clone, Debug)]
+pub struct SharedBindingConfig(Arc<RwLock<Arc<BindingConfig>>>);
+
+impl SharedBindingConfig {
+    /// Share `config`.
+    pub fn new(config: BindingConfig) -> Self {
+        SharedBindingConfig(Arc::new(RwLock::new(Arc::new(config))))
+    }
+
+    /// The configuration as it is now. A check reads it once and keeps
+    /// that copy throughout, so a rotation never lands in its middle.
+    pub fn load(&self) -> Arc<BindingConfig> {
+        // A holder that panicked can't leave a configuration half
+        // written: each write replaces the whole value.
+        self.0
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Replace the STS keys (rotation) for every holder.
+    pub fn set_jwks(&self, jwks: Value) {
+        let mut config = self
+            .0
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut next = BindingConfig::clone(&config);
+        next.jwks = jwks;
+        *config = Arc::new(next);
+    }
 }
 
 impl BindingConfig {

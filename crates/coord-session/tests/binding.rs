@@ -2271,3 +2271,28 @@ fn answered_reads_presented_again_keep_the_records_within_the_bound() {
     );
     assert_eq!(disclosed, 600 + again, "every read is disclosed");
 }
+
+/// A pre-bind gate holds the frontend's own configuration, shared, not a
+/// copy (#334 review): a key rotation through the frontend reaches the
+/// gate, so the two never verify against different keys.
+#[test]
+fn a_key_rotation_reaches_the_pre_bind_gate_through_the_shared_config() {
+    let old = ring();
+    let new = ring_other();
+    let mut f = frontend(&old);
+    let gate = f.shared_config();
+    let by_new = frame_of(&bind_frame(&token(&new, SESSION, NOW + 100)).unwrap());
+    let by_old = frame_of(&bind_frame(&token(&old, SESSION, NOW + 100)).unwrap());
+    assert!(coord_session::check_bind(&gate.load(), &by_old, &clock(NOW)).is_ok());
+    assert!(coord_session::check_bind(&gate.load(), &by_new, &clock(NOW)).is_err());
+    f.set_jwks(new.jwks());
+    assert!(
+        coord_session::check_bind(&gate.load(), &by_new, &clock(NOW)).is_ok(),
+        "the gate verifies against the rotated keys"
+    );
+    assert!(
+        coord_session::check_bind(&gate.load(), &by_old, &clock(NOW)).is_err(),
+        "and no longer against the old ones"
+    );
+    assert_eq!(f.config().jwks, new.jwks(), "as the frontend does");
+}

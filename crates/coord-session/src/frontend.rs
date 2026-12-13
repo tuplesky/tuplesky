@@ -19,6 +19,7 @@
 //!   source-lost.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::sync::Arc;
 
 use coord_authn::ClockHealth;
 use coord_collector::MonotonicMillis;
@@ -33,7 +34,7 @@ use coord_types::ids::NamespaceId;
 use coord_types::logical_v1::{BranchOp, CanonicalOperation, LogicalRequest};
 use coord_types::wire_v1::{Frame, MessageV1, OutcomeV1, RequestV1, decode, decode_stream};
 
-use crate::binding::{BindError, Binding, BindingConfig, verify_bind};
+use crate::binding::{BindError, Binding, BindingConfig, SharedBindingConfig, verify_bind};
 use crate::gate::{PolicyError, PolicySource, carries_previous, is_read_output, protected_keys};
 use crate::wire::{BindAckV1, KIND_BIND, bind_ack_frame, decode_bind};
 
@@ -169,7 +170,7 @@ pub enum Delivered {
 /// The frontend of one domain with session binding and output gating.
 pub struct BoundFrontend {
     dispatcher: Dispatcher,
-    config: BindingConfig,
+    config: SharedBindingConfig,
     bindings: BTreeMap<u64, Binding>,
     establishing: BTreeMap<RetryKey, Establishing>,
     watches: BTreeMap<(u64, u64), NamespaceId>,
@@ -223,7 +224,7 @@ impl BoundFrontend {
     ) -> Self {
         BoundFrontend {
             dispatcher,
-            config,
+            config: SharedBindingConfig::new(config),
             bindings: BTreeMap::new(),
             establishing: BTreeMap::new(),
             watches: BTreeMap::new(),
@@ -273,17 +274,24 @@ impl BoundFrontend {
         self.watches.get(&(connection, watch_id)).copied()
     }
 
-    /// What bindings are verified against: the STS keys, issuer and
-    /// audience. A transport's pre-bind gate verifies a first bind's
-    /// token against the same (task-d122).
-    pub fn config(&self) -> &BindingConfig {
-        &self.config
+    /// What bindings are verified against now: the STS keys, issuer and
+    /// audience.
+    pub fn config(&self) -> Arc<BindingConfig> {
+        self.config.load()
     }
 
-    /// Replace the STS keys (rotation). A runtime that gave
-    /// [`Self::config`] to a pre-bind gate replaces them there too.
+    /// The configuration itself, shared: a transport's pre-bind gate
+    /// verifies a first bind's token against it (task-d122), and a
+    /// rotation through [`Self::set_jwks`] reaches the gate too (#334
+    /// review), with nothing else to replace.
+    pub fn shared_config(&self) -> SharedBindingConfig {
+        self.config.clone()
+    }
+
+    /// Replace the STS keys (rotation), here and in every gate holding
+    /// [`Self::shared_config`].
     pub fn set_jwks(&mut self, jwks: serde_json::Value) {
-        self.config.jwks = jwks;
+        self.config.set_jwks(jwks);
     }
 
     /// One frame of `connection` at `clock` (the authentication wall
@@ -406,7 +414,8 @@ impl BoundFrontend {
             return Ingress::Rejected(BindError::Stale);
         }
         let existing = self.bindings.get(&connection);
-        let binding = match verify_bind(&self.config, bind.token.as_slice(), clock, existing) {
+        let binding = match verify_bind(&self.config.load(), bind.token.as_slice(), clock, existing)
+        {
             Ok(b) => b,
             Err(e) => return Ingress::Rejected(e),
         };
@@ -418,7 +427,7 @@ impl BoundFrontend {
         })
         .expect("bounded");
         self.sessions_checked += 1;
-        let barrier = match policy.barrier(self.config.namespace(), &binding.session) {
+        let barrier = match policy.barrier(self.config.load().namespace(), &binding.session) {
             Ok(b) => b,
             Err(PolicyError::Stale) => return Ingress::Rejected(BindError::Stale),
             // Replicated policy cannot be read, so whether the session
@@ -451,12 +460,12 @@ impl BoundFrontend {
         ack: Vec<u8>,
         policy: &dyn PolicySource,
     ) -> Ingress {
-        let retry_key = binding.establishment_key(&self.config);
+        let retry_key = binding.establishment_key(&self.config.load());
         // The operation carries nothing. Everything about the session
         // is in the receipt, which travels beside the payload and is
         // what every voter binds into the command it accepts.
         let logical = LogicalRequest::new(
-            self.config.namespace(),
+            self.config.load().namespace(),
             coord_types::logical_v1::CanonicalOperation::ConsumeAdmission,
         );
         // The establishment request acknowledges nothing: it is the
@@ -469,7 +478,7 @@ impl BoundFrontend {
             return Ingress::Rejected(BindError::Malformed);
         };
         let admitted = AdmittedRequest {
-            receipt: binding.establishment(&self.config, clock.now),
+            receipt: binding.establishment(&self.config.load(), clock.now),
             frame,
         };
         match self
@@ -578,7 +587,7 @@ impl BoundFrontend {
     fn barrier_agrees(&mut self, policy: &dyn PolicySource, binding: &Binding) -> Option<bool> {
         self.sessions_checked += 1;
         let barrier = policy
-            .barrier(self.config.namespace(), &binding.session)
+            .barrier(self.config.load().namespace(), &binding.session)
             .ok()?;
         Some(
             barrier
