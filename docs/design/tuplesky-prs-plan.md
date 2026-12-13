@@ -2917,7 +2917,7 @@ The fresh-until instant can only be early: the loop's own check may find the pro
 
 **Implement:** From TIP-0002 V1c (#382), scoped by its review. At 04260e0, `coord-core` and `coord-consensus` have 100 `.unwrap()` and `.expect(` calls outside tests. 88 are in `follower.rs` (56), `leader.rs` (31) and `commands.rs` (1), which are Ring 2 and belong to task-d139. Twelve are in Ring 1's `coord-core` and `coord-consensus` modules and their codecs, and `coord-journal-api`, also Ring 1, has four more: three `.expect(` (`engine.rs`, `head.rs`) and one `panic!(` (`record.rs`). Kani harnesses show each of those sixteen unreachable, or the site is rewritten to return an error. A bounded harness checks that the outbox's indexed release equals `Outbox::walk` (task-d69), on the outbox as task-d130 left it.
 
-The bounded harness also checks `is_durable` against the set of completions it fed in, since the index and the walk share that lookup (#383 review). Kani joins CI as task-d134's job does: in `build-test.yml` if it gates PRs, and pinned in `tools/manifest.toml`.
+The bounded harness also checks `is_durable` against the set of `JournalDurable` completions it fed in, since the index and the walk share that lookup (#383 review), with `Failed`-only, neither-event and failed-then-durable sequences among its inputs. Kani joins CI as task-d134's job does: in `build-test.yml` if it gates PRs, and pinned in `tools/manifest.toml`.
 
 **Acceptance:** The harnesses run in CI within a stated time. Each harness fails on a mutant: an unreachable site made reachable, or an index that skips a send.
 
@@ -2936,7 +2936,7 @@ The bounded harness also checks `is_durable` against the set of completions it f
 - **The manifest.** Every `assume_specification` and `assume` is listed in a manifest that CI checks, and none appears outside it.
 - **What it measures:** lines of proof against lines of code, Z3's time, and its stability over repeated runs. These numbers size task-d138 and its re-plan gate.
 
-**Acceptance:** The outbox verifies in CI. Removing a guard from `release` fails it, and so does a mutant that advances a lane's floor across a sequence no `JournalDurable` reached. The production build links no `vstd`, and command cost gates as before (task-d45). The ratio, the times and the stability are recorded here.
+**Acceptance:** The outbox verifies in CI, and removing a guard from `release` fails it. Two mutants against the ghost set must fail the proof (#384 review). In the first, a sequence that received neither `Failed` nor `JournalDurable` is passed by its lane's floor and `is_durable` answers true for it. In the second, the exception for failed barriers is dropped, so a sequence that received only `Failed` answers true once the floor passes it. Passing a sequence that received only `Failed` is legitimate while `is_durable` stays false for it. `Failed` followed by `JournalDurable` stays a positive case: `is_durable` answers true, and the recorded failure still vetoes every send that requires the barrier (`barriers.rs`'s regression). The production build links no `vstd`, and command cost gates as before (task-d45). The ratio, the times and the stability are recorded here.
 
 **Review boundary:** `coord-core`'s outbox, the proof toolchain, CI, `tools/manifest.toml` and `docs/build/`. No change to what the outbox releases.
 
