@@ -1513,6 +1513,21 @@ impl Follower {
         self
     }
 
+    /// The executed commands of the history, restored by
+    /// [`Follower::restore_execution`], that executed as a decided nothing
+    /// (task-d121): read from their executed rows, since their dependency
+    /// rows are gone. A submission of one is refused as decided, as before
+    /// the restart, rather than answered `Forgotten` (#328's item 6).
+    pub fn restore_nothing_history(
+        mut self,
+        nothings: impl IntoIterator<Item = CommandId>,
+    ) -> Self {
+        for c in nothings {
+            self.table.restore_retired_nothing(&c);
+        }
+        self
+    }
+
     /// Restore the durable execution frontier: the commands whose executed
     /// identity rows exist are marked executed and the learner resumes
     /// after `through`. Called before boot on a recovered follower; the
