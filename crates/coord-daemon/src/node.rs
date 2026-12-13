@@ -3334,6 +3334,49 @@ impl<P: Persistence> Node<P> {
         self.carry_out(effects, ballot)
     }
 
+    /// Hand the batches a fence refused to whoever made them (#349
+    /// follow-up).
+    ///
+    /// The protocol's go to the machine, as any storage fact does. An
+    /// execution group's are the applier's, never the machine's: a batch
+    /// of one definitely not journaled is a command reported applied that
+    /// will not be, met here as [`Node::lower_once`] meets it on a
+    /// lowering. The applier is told ([`Applier::note_journaled`]), so it
+    /// refuses every later use, and the node stops; the replica restarts
+    /// from its journal. Handed to the machine instead, the refusal named
+    /// a barrier it never made, the applier kept the group as still to be
+    /// journaled, and the voter served on over executions no batch of
+    /// its would hold.
+    ///
+    /// `Voter::fence` journals what is queued before it fences, so this
+    /// is not expected to find one: only what a lowering left queued
+    /// (an uncertain head) can be refused here. The machine hears the
+    /// protocol's refusals before the node stops.
+    pub fn on_fence_refused(
+        &mut self,
+        refused: Vec<StorageEvent>,
+        ballot: &Ballot,
+    ) -> Result<Outbound, DriveError> {
+        let (application, protocol): (Vec<_>, Vec<_>) = refused.into_iter().partition(|event| {
+            event
+                .barrier()
+                .is_some_and(|barrier| coord_core::outbox::is_application(&barrier))
+        });
+        let mut out = Outbound::default();
+        for event in protocol {
+            out.absorb(self.on_storage(event, ballot)?);
+        }
+        if application.is_empty() {
+            return Ok(out);
+        }
+        for event in &application {
+            self.applier.note_journaled(event);
+        }
+        Err(DriveError::Engine(
+            "the fence refused an execution group's batch: it was definitely not journaled".into(),
+        ))
+    }
+
     /// Sends the outbox dropped rather than transmitted, and why.
     ///
     /// A dropped send is not a silent loss: it is a frame the protocol
