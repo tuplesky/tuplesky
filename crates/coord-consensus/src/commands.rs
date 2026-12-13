@@ -357,11 +357,24 @@ pub struct CommandTable {
     /// tests that bound it.
     #[cfg(test)]
     examined: core::cell::Cell<u64>,
-    /// The order this replica executed commands in, as ordinals: one per
-    /// command, retired ones included, the cost `history` already pays
-    /// (task-d71). Execution is one order at every voter, so a candidate
-    /// reads it for every voter's.
+    /// The order this replica executed commands in, as ordinals (task-d71).
+    /// Execution is one order at every voter, so a candidate reads it for
+    /// every voter's.
+    ///
+    /// Only the ordinals from `pruned_below` on (task-d131): every command
+    /// below it is forgotten ([`CommandTable::forgotten`]), and its
+    /// ordinal was dropped with it. Kept for every command, retired ones
+    /// included, it grew by one entry a command for as long as the
+    /// replica ran.
     execution_order: BTreeMap<CommandId, u64>,
+    /// The commands of `execution_order`, by ordinal from `pruned_below`:
+    /// what the next prune looks at first.
+    by_ordinal: VecDeque<CommandId>,
+    /// Every ordinal below this was dropped, its command forgotten.
+    pruned_below: u64,
+    /// How many executions this replica noted, pruned ones included: the
+    /// next ordinal. Not the map's length, which pruning shortens.
+    executions: u64,
     /// How many of `execution_order`'s ordinals this replica's journal
     /// holds the execution of, once its owner tracks it
     /// ([`CommandTable::track_execution_durability`], task-d90). `None`:
@@ -411,6 +424,9 @@ impl CommandTable {
             #[cfg(test)]
             examined: core::cell::Cell::new(0),
             execution_order: BTreeMap::new(),
+            by_ordinal: VecDeque::new(),
+            pruned_below: 0,
+            executions: 0,
             durable_executions: None,
             executed_over_failed: BTreeSet::new(),
         }
@@ -439,6 +455,9 @@ impl CommandTable {
             #[cfg(test)]
             examined: core::cell::Cell::new(0),
             execution_order: BTreeMap::new(),
+            by_ordinal: VecDeque::new(),
+            pruned_below: 0,
+            executions: 0,
             durable_executions: None,
             executed_over_failed: BTreeSet::new(),
         }
@@ -474,6 +493,9 @@ impl CommandTable {
             #[cfg(test)]
             examined: core::cell::Cell::new(0),
             execution_order: BTreeMap::new(),
+            by_ordinal: VecDeque::new(),
+            pruned_below: 0,
+            executions: 0,
             durable_executions: None,
             executed_over_failed: BTreeSet::new(),
         };
@@ -1416,8 +1438,40 @@ impl CommandTable {
     }
 
     fn note_execution(&mut self, command: CommandId) {
-        let next = self.execution_order.len() as u64;
-        self.execution_order.entry(command).or_insert(next);
+        // A command whose ordinal was pruned was noted already: numbering
+        // it again would count one execution twice, and the durable count
+        // the runtime reports (task-d90) would run ahead of the journal.
+        if self.execution_order.contains_key(&command) || self.ordinal_pruned(&command) {
+            return;
+        }
+        self.execution_order.insert(command, self.executions);
+        self.by_ordinal.push_back(command);
+        self.executions += 1;
+        self.prune_ordinals();
+    }
+
+    /// Whether `command` was noted and its ordinal pruned (task-d131).
+    /// Every command `history` holds was noted before it went there, so
+    /// one it holds with no ordinal was pruned.
+    fn ordinal_pruned(&self, command: &CommandId) -> bool {
+        !self.execution_order.contains_key(command) && self.history.contains(command)
+    }
+
+    /// Drop the ordinals of the oldest commands while they are forgotten
+    /// (task-d131), in ordinal order, so every ordinal below
+    /// `pruned_below` is a forgotten command's. A command not forgotten
+    /// yet (executed and not retired, or retired within the table's
+    /// recent window) stops it until it is; the table's capacity bounds
+    /// both, so the map holds a few capacities of ordinals.
+    fn prune_ordinals(&mut self) {
+        while let Some(front) = self.by_ordinal.front().copied() {
+            if !self.forgotten(&front) {
+                break;
+            }
+            self.execution_order.remove(&front);
+            self.by_ordinal.pop_front();
+            self.pruned_below += 1;
+        }
     }
 
     /// Count an execution as durable only once its owner says it is
@@ -1426,7 +1480,7 @@ impl CommandTable {
     /// rows holds only executions its journal already has.
     pub fn track_execution_durability(&mut self) {
         if self.durable_executions.is_none() {
-            self.durable_executions = Some(self.execution_order.len() as u64);
+            self.durable_executions = Some(self.executions);
         }
     }
 
@@ -1434,10 +1488,11 @@ impl CommandTable {
     /// (task-d90). A durable execution stays durable: a smaller count
     /// than one already noted moves nothing. Nothing without tracking.
     pub fn executions_durable_except(&mut self, undurable: u64) {
-        let noted = self.execution_order.len() as u64;
+        let noted = self.executions;
         if let Some(durable) = self.durable_executions.as_mut() {
             *durable = (*durable).max(noted.saturating_sub(undurable));
         }
+        self.prune_ordinals();
         debug_assert!(
             self.executed_over_failed
                 .iter()
@@ -1488,22 +1543,45 @@ impl CommandTable {
         self.execution_order
             .get(command)
             .is_some_and(|k| *k < self.durable_executions())
+            || self.ordinal_pruned(command)
     }
 
     /// How many executions are durable: all of them without tracking.
     fn durable_executions(&self) -> u64 {
-        self.durable_executions
-            .unwrap_or(self.execution_order.len() as u64)
+        self.durable_executions.unwrap_or(self.executions)
+    }
+
+    /// The execution ordinals this table holds, and the executions it
+    /// noted, pruned ones included (task-d131): the first is bounded by a
+    /// few capacities, the second counts every execution.
+    pub fn execution_ordinals(&self) -> (usize, u64) {
+        (self.execution_order.len(), self.executions)
     }
 
     /// Whether this replica executed `first` before `then` (task-d71).
+    ///
+    /// A command whose ordinal was pruned (task-d131) executed before
+    /// every command that still has one, so the answer stays the one the
+    /// ordinals gave. Two pruned commands are never compared: the
+    /// selection asks it of a command a report holds, and the protocol
+    /// simulator found none it asks of two the candidate has forgotten.
+    /// A debug build asserts it; a release build answers as for a command
+    /// it does not know, false.
     pub fn executed_before(&self, first: &CommandId, then: &CommandId) -> bool {
         match (
             self.execution_order.get(first),
             self.execution_order.get(then),
         ) {
             (Some(a), Some(b)) => a < b,
-            _ => false,
+            (None, Some(_)) => self.ordinal_pruned(first),
+            (Some(_), None) => false,
+            (None, None) => {
+                debug_assert!(
+                    !(self.ordinal_pruned(first) && self.ordinal_pruned(then)),
+                    "two forgotten commands compared (task-d131): {first:?} {then:?}"
+                );
+                false
+            }
         }
     }
 

@@ -1319,3 +1319,65 @@ fn a_released_set_aside_command_leaves_the_counts() {
     );
     assert_eq!(follower.unordered(), (0, BTreeSet::new()));
 }
+
+fn cmd_n(n: u64) -> CommandId {
+    let key = RetryKey {
+        cluster_id: ClusterId([1; 16]),
+        domain_id: DomainId([2; 16]),
+        session_id: SessionId([3; 16]),
+        client_instance_id: ClientInstanceId([4; 16]),
+        request_sequence: RequestSequence::new(n + 1).unwrap(),
+    };
+    let request = LogicalRequest::new(
+        NamespaceId([5; 16]),
+        CanonicalOperation::Put(PutOp {
+            key: b"one".to_vec(),
+            value: vec![],
+            lease: None,
+            prev_kv: false,
+        }),
+    );
+    CommandId::derive(&key, &request).unwrap()
+}
+
+/// A long-running table holds a few capacities of execution ordinals,
+/// not one for every command it ever executed (task-d131), and answers
+/// as the full map did: what it forgot executed before everything it
+/// still orders, an execution is counted once, and the durable count
+/// (task-d90) is of every execution.
+#[test]
+fn a_long_run_keeps_a_few_capacities_of_execution_ordinals() {
+    let capacity = 16usize;
+    let mut t = CommandTable::with_capacity(capacity);
+    t.track_execution_durability();
+    let total = 20_000u64;
+    let mut most = 0;
+    for n in 0..total {
+        let c = cmd_n(n);
+        let deps = t.initialize(c, Digest32([7; 32]), k("one")).unwrap().deps;
+        t.accept(c, deps).unwrap();
+        t.commit(c).unwrap();
+        t.execute(c).unwrap();
+        // The last few executions not durable yet, as a runtime with a
+        // journal group in flight reports them.
+        t.executions_durable_except(3);
+        most = most.max(t.execution_ordinals().0);
+    }
+    let (held, noted) = t.execution_ordinals();
+    assert_eq!(noted, total);
+    assert!(most <= 4 * capacity, "held {most} ordinals at most");
+    assert!(held >= capacity, "the window's ordinals are kept: {held}");
+
+    let (old, older, recent) = (cmd_n(10), cmd_n(5), cmd_n(total - 1));
+    assert!(t.forgotten(&old) && t.forgotten(&older));
+    assert!(!t.forgotten(&recent));
+    assert!(t.executed_before(&old, &recent));
+    assert!(!t.executed_before(&recent, &old));
+    assert!(t.executed_before(&cmd_n(total - 2), &recent));
+    assert!(!t.executed_before(&recent, &recent));
+
+    // A pruned command restored as executed again is not counted again.
+    t.restore_executed(&old);
+    assert_eq!(t.execution_ordinals().1, total);
+    assert!(t.forgotten(&old));
+}
