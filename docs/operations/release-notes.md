@@ -109,8 +109,10 @@ These are the limits alpha ships with. Each has its own entry below.
    on disk, in memory or at boot. See "history grows without bound".
 7. **Restore every voter from the same backup.** A voter restored alone,
    or from an older copy, or `init`ed beside restored voters, isn't
-   supported, and no check catches every such case. See "restore every
-   voter".
+   supported. A restored majority holds against one `init`ed voter, but
+   a majority `init`ed with the genesis's first voter among them serves
+   an empty state, and nothing catches that or a voter restored from an
+   older copy. See "restore every voter".
 8. **After a payload is lost with every voter that held it, the domain
    can stay without a leader.** Where a selection's order check couldn't
    read the order, the rule that decides such a command as nothing stays
@@ -188,8 +190,22 @@ with the same fencing attestation, as the disaster-recovery runbook
 says. Alpha doesn't support any other way back:
 
 - **A voter `init`ed beside restored voters** starts below the backup's
-  boundary, and no peer can bring it past. It doesn't show from outside
-  the cluster; the runbook's step 5 says what shows on that voter.
+  boundary, and no peer can bring it past. Beside a restored majority it
+  can't lead: asked to campaign, it is refused as behind, and a restored
+  voter refuses the genesis ballot, which an `init`ed genesis leader
+  would otherwise lead with no election. It doesn't show from outside
+  the cluster; the runbook's step 5 says what shows on that voter. Two
+  `init`ed voters beside a restored genesis leader serve nothing.
+  The CLI tests `an_inited_voter_cannot_win_a_restored_successors_election`,
+  `an_inited_genesis_leader_cannot_lead_restored_voters` and
+  `an_inited_majority_beside_a_restored_genesis_leader_cannot_serve`
+  check all three.
+- **A majority `init`ed with the genesis's first voter among them** is
+  a new, empty cluster, and nothing tells it apart from one. Its first
+  voter leads the genesis ballot, the other `init`ed voter follows, and
+  the domain serves a state without the restored keys, with revisions
+  from 1. The restored voter refuses it and stays apart. Check the
+  restore's output on every voter before starting any of them.
 - **A voter restored alone from an older copy of its own store** carries
   that store's identity, and no check finds it.
 - **A wiped voter** is caught only by a voter that recorded its store

@@ -201,6 +201,23 @@ It stays that way: it asks its peers for what it lacks, and stops at
 every page they send, since they hold those commands as restored rows
 with no record of how each was decided.
 
+Beside a restored majority such a voter can't lead. Asked to campaign,
+it is refused as behind the voters it asks. A restored voter takes no
+part in the genesis ballot, so a genesis leader brought up with `coordd
+init`, which comes back leading that ballot with no election, leads
+nobody: the restored voters elect one of themselves.
+
+A majority brought up with `coordd init` is different only when the
+genesis's first voter is among them. Those voters are a new, empty
+cluster, and nothing tells them apart from one: they serve, a key the
+backup holds reads as absent, and revisions start again from 1. Only
+the restored voter shows anything, refusing their ballot and staying
+apart. So check that the restore printed `restored rows=` on every
+voter before you start any of them. If such a majority has served,
+whatever it acknowledged is not in the backup's history: stop every
+voter, remove the `init`ed voters' state root and journal root,
+restore them, and treat what was written in between as lost.
+
 The restore writes into a staged generation of the *successor*
 cluster and selects nothing until it has finished: the generation is
 selected only after the transaction carrying the receipt has committed,
