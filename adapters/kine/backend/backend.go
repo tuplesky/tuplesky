@@ -93,6 +93,10 @@ type Config struct {
 	// AccountingMaxPages bounds the scan; beyond it DbSize fails rather
 	// than reporting a partial number.
 	AccountingMaxPages int
+	// ListPageLimit is the most items one native read of a List asks for
+	// (default and ceiling: the schema's page bound). A List wanting more
+	// is read in pages of this size at one revision.
+	ListPageLimit uint32
 	// Observer receives one Event per native invocation.
 	Observer func(Event)
 	// SyncTimeout bounds WaitForSyncTo: a watch that has not processed
@@ -158,6 +162,12 @@ func New(cfg Config) (*Backend, error) {
 	}
 	if cfg.AccountingMaxPages <= 0 {
 		cfg.AccountingMaxPages = 64
+	}
+	if cfg.ListPageLimit == 0 {
+		cfg.ListPageLimit = wire.MaxPageLimit
+	}
+	if cfg.ListPageLimit > wire.MaxPageLimit {
+		return nil, fmt.Errorf("list page limit above %d", wire.MaxPageLimit)
 	}
 	if cfg.SyncTimeout == 0 {
 		cfg.SyncTimeout = 30 * time.Second
@@ -628,37 +638,68 @@ func interval(key, end string) (wire.KeyRange, error) {
 	return wire.KeyRange{Key: []byte(key), RangeEnd: []byte(end)}, nil
 }
 
-// List is one revisioned interval read with the bridge's limit.
+// List is one revisioned interval read with the bridge's limit, where 0
+// is no limit, as in etcd. Kine asks for one item more than its caller's
+// limit to learn whether more follow, so an API server's page of 10,000
+// arrives here as 10,001: above the schema's page bound. A List that
+// wants more than one native page is read in pages at the first page's
+// revision (the requested one, or the one the first page was read at),
+// so the items are one snapshot. The native page's own bound is never
+// returned as the end of the list: a page that says more follow is
+// followed.
 func (b *Backend) List(ctx context.Context, key, end string, limit, revision int64, keysOnly bool) (int64, []*server.KeyValue, error) {
 	rng, err := interval(key, end)
 	if err != nil {
 		return 0, nil, err
 	}
-	if limit < 0 || limit > wire.MaxPageLimit {
-		return 0, nil, status.Errorf(codes.InvalidArgument, "limit out of range 0..=%d", wire.MaxPageLimit)
+	if limit < 0 {
+		return 0, nil, status.Error(codes.InvalidArgument, "negative limit")
 	}
 	at, err := revisionOption(revision)
 	if err != nil {
 		return 0, nil, err
 	}
-	res, err := b.invoke(ctx, "List", func(wire.RetryKey) wire.LogicalOp {
-		return wire.RangeOp{Range: rng, Revision: at, Limit: uint32(limit), KeysOnly: keysOnly}
-	})
-	if err != nil {
-		return 0, nil, err
+	var header int64
+	var kvs []*server.KeyValue
+	for {
+		page := b.cfg.ListPageLimit
+		if limit > 0 {
+			if left := limit - int64(len(kvs)); left < int64(page) {
+				page = uint32(left)
+			}
+		}
+		snapshot := at
+		pageRange := rng
+		res, err := b.invoke(ctx, "List", func(wire.RetryKey) wire.LogicalOp {
+			return wire.RangeOp{Range: pageRange, Revision: snapshot, Limit: page, KeysOnly: keysOnly}
+		})
+		if err != nil {
+			return 0, nil, err
+		}
+		rev, err := toInt64(res.Revision)
+		if err != nil {
+			return 0, nil, err
+		}
+		if err := readErr(res); err != nil {
+			return rev, nil, err
+		}
+		if at == nil {
+			// Later pages hold this logical revision (Section 6.3).
+			r := res.Revision
+			at = &r
+		}
+		if kvs == nil {
+			header = rev
+			kvs = make([]*server.KeyValue, 0, len(res.Items))
+		}
+		for _, item := range res.Items {
+			kvs = append(kvs, rangeValue(item))
+		}
+		if !res.More || len(res.Items) == 0 || (limit > 0 && int64(len(kvs)) >= limit) {
+			return header, kvs, nil
+		}
+		rng.Key = append(append([]byte(nil), res.Items[len(res.Items)-1].Key...), 0)
 	}
-	rev, err := toInt64(res.Revision)
-	if err != nil {
-		return 0, nil, err
-	}
-	if err := readErr(res); err != nil {
-		return rev, nil, err
-	}
-	kvs := make([]*server.KeyValue, 0, len(res.Items))
-	for _, item := range res.Items {
-		kvs = append(kvs, rangeValue(item))
-	}
-	return rev, kvs, nil
 }
 
 // Count is one revisioned count-only read.
