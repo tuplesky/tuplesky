@@ -122,6 +122,13 @@ These are the limits alpha ships with. Each has its own entry below.
 10. **No rolling upgrade from a build before #320.** Stop every voter,
     then start them all on the new build. See "a voter's policy is
     bounded in staleness".
+11. **A restarted voter whose catch-up asks all go unanswered waits for
+    traffic.** It asks the leader, then each other voter, once a second.
+    If a whole round brings no page, and no donor has said it holds
+    more, the voter stops asking until it next holds work it can't
+    execute, which the next command gives it. In a domain with no writes
+    it stays behind until one comes. See "a restarted voter's
+    catch-up".
 
 Alpha is not at performance parity with etcd. The owner ruled that the
 gap does not block alpha.
@@ -333,6 +340,30 @@ it twice.
   others don't campaign again, restart the voter that gave up.
 
 Design [4.9](../design/tuplesky-design.md#s4-9) states the check.
+
+## Alpha: a restarted voter's catch-up (#312 finding 3)
+
+A voter asks its peers for executed history it lacks: after it starts,
+whatever it holds, and whenever it holds work it isn't executing and its
+frontier stands still for a second. It asks the leader twice, then each
+other voter in turn, a second apart, until a page arrives. A donor with
+nothing past the voter's frontier answers nothing, so silence reads as
+nothing to fetch: once every voter has been asked with no page, the
+voter stops. The exception is a chain a donor has said it has more for,
+which the voter asks on every 10 s until it is served.
+
+So if every ask of a restarted voter is lost, for example to a partition
+that heals just after the round, and no donor had answered with more,
+the voter stays where it is until it next holds work it can't execute.
+Any later command does that, and it asks again. In a domain with no
+writes, it stays behind, and serves nothing it hasn't executed, until
+one comes. Nothing is lost: the other voters go on serving, and the
+behind voter's frontend, which can't confirm that its store holds what
+the domain committed, refuses binds as stale (see "a voter's policy is
+bounded in staleness").
+
+The fix is planned for beta: positive evidence of each donor's frontier,
+a bounded periodic retry, and asking again on reconnect.
 
 ## Alpha: clients are trusted (#312 finding 2)
 
