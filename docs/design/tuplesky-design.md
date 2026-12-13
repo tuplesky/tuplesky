@@ -2759,7 +2759,7 @@ About 11.8 of a follower's 13.9 rows a command leave, 85%. What stays is 2 appli
   - **Each key's latest decided command stays as well** (task-d116, point 3; Codex on #260).
     - A key keeps naming its latest command after that command executes, and the key's chain needs that record and its paths. Neither the key index nor the intake index leads from a key to it (task-d116).
     - So the map also keeps, under each key, the decided record of the key's latest command: one copy however many keys name it.
-    - The record goes once every key it names has a later command. A later change to it (point 3) is written there.
+    - The record goes once, on every key it names, a later executed command depends on it. A later change to it (point 3) is written there. The rule and its build are [Section 17.18](#s17-18) (task-d116's design step).
     - The image carries it with the rest of the map, and boot reads it there.
     - It costs about one more map update a key a command names.
     - **This part grows with the keys the domain has named, not with history,** as task-d105's key index does. A dependency row is about 200 bytes, the 1 KB above less the payload, so this part is about 200 bytes a key at most, less where one command is the latest for several keys. A domain whose commands have named a million distinct keys holds up to about 200 MB here; today `decided_v1` holds a record for every command.
@@ -2951,6 +2951,56 @@ About 11.8 of a follower's 13.9 rows a command leave, 85%. What stays is 2 appli
 4. **Executed history in segments,** with the history digest in the floor's root.
 
 **What it supersedes:** task-d103's proposal row (the row leaves with step 2), task-d104's retry rows (its rules apply to the window in memory), lever 6's part 2 (the retry window in memory), and, for the rows that leave, task-d113's keying by order. task-d113's intake keys and its index stay, in memory.
+
+<a id="s17-18"></a>
+### 17.18 A restart that reads what it keeps (task-d116's design step)
+
+*Added by task-d116's design step.* Today a restarted voter reads every command it ever executed, with its decided record and its payload, builds them into the follower and then forgets nearly all of it in the same call (the plan's task-d116 entry has the readings: 26 µs and about 4.7 KiB a command at 297,637 commands). This section settles what the bounded read keeps, where the records it still needs come from now that task-d117's steps 2 and 3 are built and its step 4 is not, and how the result is checked against today's read.
+
+**What the follower keeps after `restore_execution`.** A command restored as executed is retired at once, so no executed command keeps a record in the table. What is left of executed history is:
+- **every identity,** in `history` and the execution ordinals (task-d27's to trim, Section 17.17 point 3);
+- **the recent window:** the last `capacity` commands executed (`CommandTable::forgotten` is false for them), each with its ledger entry, payload, served payload, vote, adoption and binding (`sweep_history` keeps exactly these);
+- **each key's latest command,** as the key's `last` and its path log's digest (`CommandTable::restore`), kept as a tombstone past the window (`retire`).
+
+Everything else the boot reads today is read, built and dropped.
+
+**1. The bounded read.** `read_protocol` returns:
+- **the identities,** every executed command with its position, from `execution_v1`, in position order. `RecoveredProtocol::history` and `executed` become one list in position order. Today `history` holds the identities a trim left without a record, which are older than every surviving one; with the bounded read, the identities without a record are spread through history, so the split no longer says anything.
+- **the records:** the commands not executed, from the recovery map (bounded by the table and its reserve, as today); the recent window's decided records, from `decided_v1` over the top `capacity` positions (one range read); and each key's tails' records, from the recovery map (point 2).
+- **the payloads:** the pending ones, as today, and `payload_v1` over the same top `capacity` positions. A key's tail below the window comes without a payload, which is not a corrupt projection: the follower forgets it anyway, and restoring a payload for a forgotten command is what `restore_payloads` already refuses.
+
+So the reads that grow with history are the identities' scan and their restore, about 40 bytes and one set insertion a command. Everything else is bounded by the table and the keys the domain has named.
+
+**2. Each key's tails in the recovery map.** Section 17.17 point 2 already places "each key's latest decided command" in the map. This is its rule.
+- **What today's read computes.** `CommandTable::restore` takes, for each key, the members (the current epoch's records with a payload that name the key), drops every member some member depends on, and makes the largest remaining one the key's `last`. With every record in hand, the remaining ones are the key's tails. There can be more than one (task-d12's `anchor_all`: a new leader that can't tell which committed tail is last depends on all of them).
+- **The same set, kept as the records move.** Dependencies are acyclic (an invariant: `recovery::entry_order`), and a command executes after every dependency it names. So at each execution the lowering can keep the tails exactly: when the record `R` of epoch `e` moves to `decided_v1` (`Assigner::move_decided`) and has a payload, for each key `k` it names, `tails(e, k) := tails(e, k) − deps(R) + {R}`. A record that leaves every key's tails goes from the map.
+- **Why the boot then builds the same `last`.** The boot runs today's `restore` over the pending records, the window's records and the tails' records. An executed member that isn't a tail is depended on by a later member. A member in the window has every later member in the window or pending, since its dependents executed after it, so the depending member is in hand. Every pending member is in hand too. So every member that today's read drops, the bounded read also drops, and the tails it keeps are the same.
+- **Two tables in the map,** as Section 17.17 point 2 asks for one copy a record however many keys name it:
+  - `epoch ‖ key` to the tails' positions;
+  - a position to its decided value (`decided_value`'s bytes), kept while some key's tails name it.
+- **A later change to a decided record** (`Assigner::after_execution`):
+  - **In its own epoch with the same dependencies:** the kept bytes are replaced, if the position is a tail. A decided record's dependencies are its decided value, so this is the expected case after a leader change.
+  - **Into a later epoch, with other dependencies, or a delete:** the record enters or leaves a member set out of execution order, and the tails can't be kept from the move alone. The lowering marks the tails stale (one row in the map). This happens only around a membership change or a broken invariant, so the design doesn't make it cheap: the next attach rebuilds the two tables from `decided_v1` in position order, after its replay, and clears the mark. The boot line reports the rebuild.
+  - **An image without the tables** (any image published before this code) is read as stale, and the first attach rebuilds them. So the code raises no format and refuses no store.
+- **Its cost (inferred).** The lowering already reads the record's bytes at the move; it now decodes the record's keys and dependencies, and makes about one map update a key the command names, as Section 17.17 point 2 counted. About 0.5 to 1 µs a command a voter on the materializer. The pair reads it.
+- **Its size.** Section 17.17 point 2's: about 200 bytes a key the domain has named, plus a position a tail.
+- **With task-d117 step 4.** Step 4 takes `decided_v1` out of the projection. These tables are already where it wants a key's latest record, so step 4 keeps them, reads the window's records from the buffer or the last segment, and rebuilds a stale mark from the segments and the overlay.
+
+**3. No copies.** `voter()` moves the records and payloads into `Follower::recover_with_syncs` instead of cloning them, and `restore_payloads` takes the payloads the follower already holds instead of a second copy. `restore_execution` restores the identities in one pass in position order.
+
+**4. The boot line.** `voter_ms` splits into `protocol_read_ms`, `follower_ms` (from `recover_with_syncs` through `restore_payloads`) and the rest, each with the resident set at its end, and the allocator's in-use bytes beside it, so a resident set the allocator holds after a free is told from one still in use. The `recovered` line gains `tails` and, after a rebuild, `tails_rebuilt`.
+
+**5. The checks.**
+- **The same follower.** A test builds a follower from the bounded read and from today's full read over one store, and asserts the same table (records, keys' `last` and path digests, executed set, window), ledger, bindings, payloads and next executable command. The store holds executed commands inside and beyond the window, a key whose latest command executed long ago, a key with two tails (`anchor_all`), a command decided as nothing, pending records and a Sync row. The negative control keeps each executed record in the tails (`tails := tails + {R}`) and fails.
+- **The tails against a full read in the sweep.** Under debug assertions, the protocol simulator compares the map's tails with a fold of every decided record at each restart, at 1,000 seeds over the sweep's settings with restarts on.
+- **A stale mark rebuilds:** a rewrite into a later epoch, and a delete, each followed by a restart, give the same follower as the full read, and the next image carries the rebuilt tables.
+- **The crash matrices of task-d117 step 2** (`journaled_real.rs`, `intake.rs`) with the tables in the map: the recovered tails equal those of a replay of the whole journal.
+- **Time and memory** as the plan's acceptance states them, at 20,000, 132,500 and 300,000 commands. Expected: under 2 µs a further command, about the identities' scan and restore; if it misses, the boot line says which phase, and the identities' share is task-d117 step 4's footers and task-d27's trim.
+
+**Not taken:**
+- **A key's latest by the highest position alone.** Simpler to keep, but it differs from today's read wherever a key has two tails, and today's read is the one the protocol's restarts were tested on.
+- **Folding every decided record at boot, keeping only the tails.** It needs no map tables, and its memory is bounded, but its time still grows with history: it is the decode of every record, about a third of today's `read_protocol`.
+- **The tails written by the machine as rows.** The table knows each key's `last` on the loop, but writing it adds journal bytes a key a command, which is what task-d117 took out.
 
 <a id="s18"></a>
 ## 18. Deterministic core and production execution

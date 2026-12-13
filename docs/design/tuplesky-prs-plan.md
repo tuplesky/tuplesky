@@ -5413,6 +5413,8 @@ Nearly all of the step is history the follower reads, builds and then forgets in
   - Locally the resident set was still 563 to 618 MiB 2 s after `phase=live`, with the other voters down and nothing executing.
   - The runner's fall to 260 MiB came later. What holds the difference until then is the step's first reading, starting with the allocator: freed memory it hasn't returned looks like this, and the heap's in-use figure beside the resident set says which (review on #255).
 
+**Design step (Dec 13): [Section 17.18](tuplesky-design.md#s17-18).** The read returns every identity in position order, the records and payloads of the recent window (the top `capacity` positions) and of the commands not executed, and each key's tails' records. The tails are two new tables of task-d117's recovery map, kept by the lowering at each record's move (`tails := tails − deps(R) + {R}`), so the boot's `restore` builds the same `last` as today's full read. A decided record changed into a later epoch, with other dependencies, or deleted marks them stale, and the next attach rebuilds them from `decided_v1`. What still grows with history is the identities' scan and restore. The code is one PR after this step's review.
+
 **The step.** A design first, and no code before its review.
 1. **The boot line splits the step:** the protocol read, building the follower, and the rest, each timed, with the resident set at each.
 2. **Read only what the follower keeps.** `read_protocol` reads payloads only for the records the table won't forget:
