@@ -5375,8 +5375,26 @@ async fn a_backup_restores_a_new_cluster_and_refuses_to_restore_the_old_one() {
 #[tokio::test(flavor = "multi_thread")]
 async fn one_backup_restores_every_voter_of_a_successor() {
     // Three voters on both sides, so that a release build serves them
-    // too: it refuses the one-voter test profile.
-    let dir = workspace("restore-every-voter");
+    // too: it refuses the one-voter test profile. The same setup as
+    // #313 T10's negative tests below, with no voter `init`ed.
+    let successor = successor_with_inited("restore-every-voter", &[]).await;
+    // Each voter serves what the backup held, and the three agree on
+    // writes past the boundary.
+    let first = restored_pair_serves(&successor, [1, 2], 0, 1).await;
+    restored_pair_serves(&successor, [3, 1], 1, first).await;
+}
+
+/// A successor of three voters made from one backup, with the voters
+/// numbered in `inited` brought up with `coordd init` by mistake and the
+/// others restored, all started and linked (#313 T10). The backup holds
+/// `k` = `v`, written through the old cluster.
+struct MixedSuccessor {
+    cluster: Cluster,
+    running: Vec<Running>,
+}
+
+async fn successor_with_inited(name: &str, inited: &[usize]) -> MixedSuccessor {
+    let dir = workspace(name);
     let old = three_voters(&dir);
     for config in &old.configs {
         assert_eq!(run(config, &["init"]).code, Some(0), "each store is made");
@@ -5394,7 +5412,6 @@ async fn one_backup_restores_every_voter_of_a_successor() {
         ask(&caller.connection, &caller.put(1, b"k", b"v"))
             .await
             .unwrap_or_else(|| panic!("the cluster answered the request\n{}", running[0].said()));
-        // The backup is voter 1's store, so voter 1 has executed it.
         let read = ask(&caller.connection, &caller.range(2, b"k"))
             .await
             .expect("voter 1 answered the read");
@@ -5407,9 +5424,9 @@ async fn one_backup_restores_every_voter_of_a_successor() {
         serde_json::from_slice(&std::fs::read(out.join("backup.json")).expect("manifest"))
             .expect("json");
 
-    let new_dir = workspace("restore-every-voter-successor");
-    let new_cluster = [0xc7u8; 16];
-    let successor = three_voters_of(&new_dir, new_cluster);
+    let new_dir = workspace(&format!("{name}-successor"));
+    let new_cluster = [0xc8u8; 16];
+    let cluster = three_voters_of(&new_dir, new_cluster);
     let attestation = fencing_file(
         &dir,
         "fencing.json",
@@ -5417,67 +5434,255 @@ async fn one_backup_restores_every_voter_of_a_successor() {
         new_cluster,
         &manifest["root"],
     );
-    for (n, config) in successor.configs.iter().enumerate() {
-        let restored = run(
-            config,
-            &[
-                "restore",
-                "--dir",
-                out.to_str().unwrap(),
-                "--fencing",
-                attestation.to_str().unwrap(),
-            ],
-        );
+    for (n, config) in cluster.configs.iter().enumerate() {
+        let made = if inited.contains(&(n + 1)) {
+            run(config, &["init"])
+        } else {
+            run(
+                config,
+                &[
+                    "restore",
+                    "--dir",
+                    out.to_str().unwrap(),
+                    "--fencing",
+                    attestation.to_str().unwrap(),
+                ],
+            )
+        };
         assert_eq!(
-            restored.code,
+            made.code,
             Some(0),
-            "voter {} of the successor was not restored:\n{}{}",
+            "voter {} of the successor was not made:\n{}{}",
             n + 1,
-            restored.out,
-            restored.err
+            made.out,
+            made.err
         );
     }
-
-    let running: Vec<Running> = successor.configs.iter().map(|c| start(c)).collect();
+    let running: Vec<Running> = cluster.configs.iter().map(|c| start(c)).collect();
     for (n, node) in running.iter().enumerate() {
         assert!(
             node.waits_to_say("voters submittable=2 of 2"),
-            "restored voter {} cannot submit to the other two:\n{}",
+            "voter {} cannot submit to the other two:\n{}",
             n + 1,
             node.said()
         );
     }
+    MixedSuccessor { cluster, running }
+}
 
-    // The three agree on a command past the boundary...
-    let caller = Caller::bind(&running[0], &successor.ca, &successor.ring, [0x5b; 16]).await;
-    let Some(answer) = ask(&caller.connection, &caller.put(1, b"k2", b"w")).await else {
-        panic!(
-            "the restored voters never agreed on a new command\n-- voter 1 --\n{}\n-- voter 2 --\n{}\n-- voter 3 --\n{}",
-            running[0].said(),
-            running[1].said(),
-            running[2].said()
+/// Every voter's output, for a failure message.
+fn all_said(running: &[Running]) -> String {
+    running
+        .iter()
+        .enumerate()
+        .map(|(n, node)| format!("-- voter {} --\n{}", n + 1, node.said()))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// Whether a voter said it leads any ballot.
+fn led_any(said: &str) -> bool {
+    said.lines()
+        .any(|line| line.starts_with("this voter leads ballot "))
+}
+
+/// Whether a voter's policy was ever fresh, at any point of what it
+/// said: a voter that turned fresh and then stale again would have
+/// served in between. [`policy_fresh`] is for waiting until one is.
+fn ever_fresh(said: &str) -> bool {
+    said.lines()
+        .any(|line| line.contains("this voter's policy is fresh"))
+}
+
+/// The restored pair of `successor` (voters `pair`) serves the backup's
+/// key from each of them and agrees on a write past `after`, a revision
+/// (the backup's, or one an earlier round returned), and no voter
+/// stopped. Each `round` binds its own sessions, so no answer of an
+/// earlier round is a retry's. Returns the highest revision written.
+async fn restored_pair_serves(
+    successor: &MixedSuccessor,
+    pair: [usize; 2],
+    round: u8,
+    after: u64,
+) -> u64 {
+    let MixedSuccessor { cluster, running } = successor;
+    let mut highest = after;
+    for (i, n) in pair.into_iter().enumerate() {
+        let node = &running[n - 1];
+        assert!(
+            node.waits_until(60, policy_fresh),
+            "restored voter {n} never turned fresh\n{}",
+            all_said(running)
         );
-    };
-    assert!(
-        matches!(
-            response_of(&answer).outcome,
-            coord_types::wire_v1::OutcomeV1::Ok { .. }
-        ),
-        "the restored voters answered the new command with {:?}",
-        response_of(&answer)
-    );
-
-    // ...and serve what the backup held, from each of them.
-    for (n, node) in running.iter().enumerate() {
-        let reader = Caller::bind(node, &successor.ca, &successor.ring, [0x60 + n as u8; 16]).await;
-        let read = ask(&reader.connection, &reader.range(1, b"k"))
+        let session = 0x70 + 2 * round + i as u8;
+        let caller = Caller::bind(node, &cluster.ca, &cluster.ring, [session; 16]).await;
+        let read = ask(&caller.connection, &caller.range(1, b"k"))
             .await
-            .unwrap_or_else(|| panic!("restored voter {} did not answer the read", n + 1));
+            .unwrap_or_else(|| {
+                panic!(
+                    "restored voter {n} did not answer the read\n{}",
+                    all_said(running)
+                )
+            });
         assert_eq!(
             read_value(&read).as_deref(),
             Some(&b"v"[..]),
-            "restored voter {} did not serve the backup's key",
-            n + 1
+            "restored voter {n} did not serve the backup's key\n{}",
+            all_said(running)
+        );
+        let put = ask(
+            &caller.connection,
+            &caller.put(2, format!("k{n}").as_bytes(), b"w"),
+        )
+        .await
+        .unwrap_or_else(|| {
+            panic!(
+                "the restored pair did not agree on a write\n{}",
+                all_said(running)
+            )
+        });
+        let response = response_of(&put);
+        let revision = match response.outcome {
+            coord_types::wire_v1::OutcomeV1::Ok {
+                revision: Some(r), ..
+            } => r.get(),
+            _ => 0,
+        };
+        assert!(
+            revision > after,
+            "a write through restored voter {n} was answered {response:?}, not past revision {after}"
+        );
+        highest = highest.max(revision);
+    }
+    for (n, node) in running.iter().enumerate() {
+        assert!(
+            !node.said().contains("this node stopped"),
+            "voter {} stopped\n{}",
+            n + 1,
+            node.said()
+        );
+    }
+    highest
+}
+
+/// A voter `init`ed beside two restored voters can't win the successor's
+/// election (#313 T10, the restore rule's negative test).
+///
+/// It holds nothing at or below the backup's boundary. Asked to
+/// campaign, its candidate is refused as behind the voters it asks, so
+/// it never leads, never serves, and the restored pair keeps serving
+/// the backup's state.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn an_inited_voter_cannot_win_a_restored_successors_election() {
+    let successor = successor_with_inited("t10-inited-campaigns", &[3]).await;
+    let running = &successor.running;
+    // The backup's one write is revision 1.
+    let first = restored_pair_serves(&successor, [1, 2], 0, 1).await;
+
+    let asked = std::process::Command::new("kill")
+        .args(["-USR1", &running[2].child.id().to_string()])
+        .status()
+        .expect("kill runs");
+    assert!(asked.success());
+    assert!(
+        running[2].waits_to_say("this voter was asked to campaign"),
+        "{}",
+        running[2].said()
+    );
+    assert!(
+        running[2].waits_to_say("BehindVoters"),
+        "the init'ed voter's campaign was not refused as behind\n{}",
+        all_said(running)
+    );
+    // Long enough for a won campaign to have said so.
+    std::thread::sleep(Duration::from_secs(10));
+    assert!(
+        !led_any(&running[2].said()),
+        "the init'ed voter led a ballot\n{}",
+        all_said(running)
+    );
+    assert!(
+        !ever_fresh(&running[2].said()),
+        "the init'ed voter's policy turned fresh, so it would serve\n{}",
+        running[2].said()
+    );
+    // Writes still progress past the first round's, under new sessions.
+    restored_pair_serves(&successor, [1, 2], 1, first).await;
+}
+
+/// The genesis leader `init`ed beside two restored voters can't lead
+/// them (#313 T10).
+///
+/// A fresh store at the genesis ballot comes back leading it, with no
+/// election. Before a restored store refused the genesis ballot, the
+/// restored pair followed this one: the domain answered the backup's key
+/// as absent, wrote from revision 1, and a restored voter stopped on a
+/// release it had executed elsewhere. Now the pair refuses its ballot,
+/// elects one of themselves, and serves the backup's state.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_inited_genesis_leader_cannot_lead_restored_voters() {
+    let successor = successor_with_inited("t10-inited-genesis-leader", &[1]).await;
+    let running = &successor.running;
+    assert!(
+        running[0].waits_to_say("this voter leads ballot 0"),
+        "the init'ed genesis leader did not come back leading the genesis ballot\n{}",
+        running[0].said()
+    );
+    restored_pair_serves(&successor, [2, 3], 0, 1).await;
+    for (n, node) in running.iter().enumerate().skip(1) {
+        assert!(
+            !node.said().contains("this voter follows ballot 0"),
+            "restored voter {} followed the genesis ballot\n{}",
+            n + 1,
+            node.said()
+        );
+    }
+    assert!(
+        running[1..].iter().any(|node| led_any(&node.said())),
+        "neither restored voter leads\n{}",
+        all_said(running)
+    );
+    assert!(
+        !ever_fresh(&running[0].said()),
+        "the init'ed genesis leader's policy turned fresh, so it would serve\n{}",
+        running[0].said()
+    );
+}
+
+/// Two voters `init`ed beside a restored genesis leader serve nothing
+/// (#313 T10): an init'ed majority can't serve a state without the
+/// restored keys.
+///
+/// The restored voter campaigns and the init'ed pair follows it, but
+/// they hold nothing at or below the boundary and no peer can bring
+/// them past it, so nothing executes and no voter's policy turns fresh:
+/// every caller is refused. An init'ed majority that includes the
+/// genesis leader is a new, empty cluster that nothing tells apart from
+/// one, and does serve; the release notes say so.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_inited_majority_beside_a_restored_genesis_leader_cannot_serve() {
+    let successor = successor_with_inited("t10-inited-majority", &[2, 3]).await;
+    let running = &successor.running;
+    // Long enough for a restored voter's campaign and a policy turned
+    // fresh, as the other two tests see within seconds.
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    let mut served = false;
+    while !served && std::time::Instant::now() < deadline {
+        served = running.iter().any(|node| ever_fresh(&node.said()));
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    assert!(
+        !served,
+        "a voter of the init'ed majority's successor turned fresh, so it would serve\n{}",
+        all_said(running)
+    );
+    for (n, node) in running.iter().enumerate() {
+        assert!(
+            !node.said().contains("this node stopped"),
+            "voter {} stopped\n{}",
+            n + 1,
+            node.said()
         );
     }
 }
