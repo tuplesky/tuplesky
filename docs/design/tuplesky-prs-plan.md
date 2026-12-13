@@ -86,7 +86,7 @@ Reference single-store and fixed-membership compositions are early increments, n
 | task-d124 | From the same sweep (#313): ten seeds of rows 19, 22 and 23 stopped a voter's campaign as `IncompatibleAccepted`, all fenced and none with the fence off. The simulator's fence refused a batch holding a committed command's row and kept the execution group queued behind it, which went durable; after a restart the voter reported the execution under the older row, a state `coordd`'s journal does not reach | Simulator fidelity; no known `coordd` path, so not an alpha gate (the lead on #312) |
 | task-d125 | From review of seed 19/3/507 (#312): a selection re-proposed a command decided, executed and forgotten by the voters that executed it, which a COMMIT entry it carried named, and the command was decided a second time. A re-proposal stood in for any dependency | Correctness; an alpha gate (the lead on #312) |
 | task-d126 through task-d129 | From TIP-0001 (#364's audit, #365): the local image's chunks streamed to disk, a voter's heap profiled and the projection's cache sized, consensus tables kept in slabs, and a peer's stream kept open across turns with answers handed to one worker | After the replay default (task-j06's gate) and task-d51's strict cadence; task-d126 before task-d127; task-d128 and task-d129 each in its own pair on the head of the day; none an alpha gate |
-| task-d130 and task-d131 | From task-d127's heap profile (#379): the outbox's durable barriers and the command table's execution ordinals grow by one entry an operation for as long as a voter runs, about 140 bytes an operation at the leader together | After task-d127; task-d130 first, task-d131 with a protocol simulator sweep; the command table's history waits for task-d27's trim |
+| task-d130 and task-d131 | From task-d127's heap profile (#379): the outbox's durable barriers and the command table's execution ordinals grow by one entry an operation for as long as a voter runs, about 140 bytes an operation at the leader together | After task-d127; task-d130 first; task-d131 folded into task-d27's trim with the command table's history (Dec 13, the owner's call) |
 | task-d132 through task-d143 | From TIP-0002 (#381, #382): the protocol simulator in a checked release profile, the collector spec aligned with the learners, a bounded model that decides Section 4.9's residual, trace checks, Kani on the kernel, Verus on the outbox, the kernel, the replica machines and the runtime boundary, the journal's purge made durable before it has a caller, a system-level proof, and safety tests retired property by property | task-d132 and task-d133 now; task-d134 through task-d137 now, on the per-command protocol; task-d138 after task-d137's pilot (its V2c step after task-d134); task-d139 after task-d138's re-plan gate and task-d115's step-4 decision; task-d143 only after task-d142 and a release of side-by-side sweeps; none an alpha gate |
 | task-q01 | Combined durable WAN/Kine qualification | Required before task-66 |
 
@@ -340,7 +340,7 @@ This is a workstream overview; the individual prerequisites are authoritative. O
 | [task-d128](#task-d128) | Keep the consensus tables in slabs | task-d60 |
 | [task-d129](#task-d129) | Keep a peer's stream open across turns, and hand answers to one worker | task-d61, task-d70 |
 | [task-d130](#task-d130) | Keep the outbox's durable barriers as a floor for each lane | task-d69, task-d127 |
-| [task-d131](#task-d131) | Drop the execution ordinals of forgotten commands | task-d71, task-d77, task-d90, task-d130 |
+| [task-d131](#task-d131) | Drop the execution ordinals of forgotten commands | task-d27 |
 | [task-d132](#task-d132) | Run the protocol simulator and the capped-`Sync` progress test in a checked release profile | task-d30, task-d33 |
 | [task-d133](#task-d133) | State the learners' evidence rules in the collector spec | task-d19, task-d34 |
 | [task-d134](#task-d134) | Model the protocol in Apalache, and decide Section 4.9's residual on the model | task-d30, task-d121, task-d125 |
@@ -2807,7 +2807,7 @@ The fresh-until instant can only be early: the loop's own check may find the pro
   | `IntakeIndex::publish` | 2.5 | 2.5 | 2.5 | 2.5 | no |
   | All live | 50.9 | 70.0 | 123.1 | 142.5 | |
 
-  End `VmRSS` under jemalloc was 82 to 106 MiB at 8 MiB and 170 to 188 MiB at 64 MiB, so about 30 MiB a voter is the allocator's and the binary's, not live heap. Three sites grow with every operation and nothing bounds them within a boot: the outbox's set of durable barriers, and the command table's execution ordinals and history. At the leader they come to about 175 B an operation, so about 1.7 GiB over ten million operations before a restart. They are not this task's to change: the outbox's set is task-d130's, the ordinals task-d131's, and the history waits for task-d27's trim.
+  End `VmRSS` under jemalloc was 82 to 106 MiB at 8 MiB and 170 to 188 MiB at 64 MiB, so about 30 MiB a voter is the allocator's and the binary's, not live heap. Three sites grow with every operation and nothing bounds them within a boot: the outbox's set of durable barriers, and the command table's execution ordinals and history. At the leader they come to about 175 B an operation, so about 1.7 GiB over ten million operations before a restart. They are not this task's to change: the outbox's set is task-d130's, and the ordinals (task-d131) and the history wait for task-d27's trim.
 - **The pairs** (the runner, five voters on tmpfs, `replay`, etcd's mix, base, head, head, base at 30 and 120 callers; the head is 64 MiB with mimalloc's defaults):
 
   | Base side (run) | Runner | End `VmRSS`, base / head (MiB) | `VmHWM`, base / head | Servers' CPU per operation, head against base (30 / 120 callers) |
@@ -2868,14 +2868,16 @@ The fresh-until instant can only be early: the loop's own check may find the pro
 <a id="task-d131"></a>
 ### task-d131: Drop the execution ordinals of forgotten commands
 
-**Prerequisites:** task-d71, task-d77, task-d90, task-d130.  
+**Prerequisites:** task-d27.  
 **Design:** Section 13.1 (the ordinals), unchanged in meaning.
 
-**Implement:** From task-d127's heap profile. `CommandTable::execution_order` keeps one ordinal for every command a replica executed, forgotten ones included: about 40 bytes an operation for as long as the voter runs. A forgotten command (`CommandTable::forgotten`: retired, durably executed, and a table's capacity of durable executions past it) is left out of every report, Sync and payload a replica serves, and `forgotten` already reads a command with no ordinal as executed before the boot's first. Give the ordinal its own counter, as task-d27's trim needs too, so `durable_executions` and the next ordinal no longer read the map's length; then drop a command's ordinal once it is forgotten. The PR checks every reader of the map (`executed_before`, `execution_durable`, `execution_undurable`, `forgotten`, the summary's executed-before list) against what each asks of a forgotten command, and names each.
+**Folded into task-d27's trim (Dec 13, the owner's call).** From task-d127's heap profile: `CommandTable::execution_order` keeps one ordinal for every command a replica executed, about 40 bytes an operation for as long as the voter runs. #385 dropped the ordinals of forgotten commands as a prefix in ordinal order, with their own counter. Its simulator sweep passed, and on task-d127's probe the map went from 5 to 7 MiB to 0.3 MiB a voter. Review found three things that keep it out until the floor exists:
+- **Recovery can need the order of two commands the candidate forgot.** The selection's possible-fast rule asks `executed_before(A, D)` of commands in the reports (task-d71; `model.rs`'s fixture keeps C when A executed before D and re-proposes it when the order is unknown). A lagging reporter can still name A and a dependency on D after the candidate has forgotten both. The guard in `role.rs` bounds how far the candidate is behind a reporter, not the other way round. With both ordinals pruned the order is gone. The simulator at 100 seeds a row never reached the case, but nothing excludes it.
+- **One old live record pins the prune.** An executed record still live when catch-up starts stops the prefix, while catch-up installs each later command beyond capacity and retires it. The map then grows with the commands pulled.
+- **A restart allocates for the whole history.** Recovery notes every executed record before retiring them, so the queue's backing allocation is history-sized even after the prune empties it.
 
-**Acceptance:** The table's tests and the protocol simulator's weekly sweep pass. A long-run test executes a million commands at capacity 1,000 and the map holds at most a few capacities of ordinals. On task-d127's probe `CommandTable::note_execution` holds no growing live bytes. A pair reads CPU per operation within its spread.
+task-d27's trim bounds the ordinals with `history` and the rows, below an activated floor that no reporter can be behind, and its stop keeps a voter below the floor out of every report. The ordinals' own counter, which task-d27 already names, is the piece #385 built that the trim reuses.
 
-**Review boundary:** The command table's ordinals. No change to what is forgotten, reported or decided. The table's `history` (about 35 bytes an operation) stays until task-d27's trim, which bounds it with the rows.
 <a id="task-d132"></a>
 ### task-d132: Run the protocol simulator and the capped-`Sync` progress test in a checked release profile
 
@@ -2994,7 +2996,7 @@ The bounded harness also checks `is_durable` against the set of `JournalDurable`
 
 **Implement:** From TIP-0002 V3a (#382). Ring 2 is `commands.rs`, `leader.rs` and `follower.rs`: 10,342 lines at 04260e0. It starts after task-d138's re-plan gate and task-d115's step-4 decision. If the batching rule's step 5 goes ahead, the frames' flagged suffix gets its own refinement proof, with Section 11.7's mixed-version takeover tests.
 - **On slabs.** The tables proved are task-d128's `CommandSlab` and `LedgerSlab`.
-- **What it proves.** `CommandTable` keeps `CONSERVATIVE_KEY`'s chains across `reclaim`. The leader and the follower establish the facts about a replica that `H(reports)` needs. S8: a command is forgotten only once its execution group is durable (`position <= D`). S8 is stated against task-d131's pruned prefix of execution ordinals and task-d27's trim of history, as they stand when this starts.
+- **What it proves.** `CommandTable` keeps `CONSERVATIVE_KEY`'s chains across `reclaim`. The leader and the follower establish the facts about a replica that `H(reports)` needs. S8: a command is forgotten only once its execution group is durable (`position <= D`). S8 is stated against task-d27's trim of history and of the execution ordinals (task-d131 is folded into it), as it stands when this starts.
 - **The panic sites.** Ring 2's 88 `.unwrap()` and `.expect(` calls, and `follower.rs`'s two `unreachable!(`, are proved unreachable or rewritten.
 - **Pipelining stays** (task-d89, task-d90, task-d98). Un-synced prefixes are ghost state.
 
@@ -6160,7 +6162,7 @@ G3 requires task-43/transitive prerequisites, G4 task-48, G5 checkpoint/replacem
 - **V3:** task-d139 (Ring 2) waits for that gate, for the frame decision's step 4, and for any fix task-d134 finds the residual needs (which also gates task-d142, and task-d138's V2c if it changes Ring 1), and is proved on task-d128's slabs. Then task-d140 (Ring 3) and task-d142 (the composed system). task-d141 owns the journal purge's entry gate (#369 item 7).
 - **Retirement:** task-d143, only after task-d142 and a release of sweeps run beside the proofs. Until then no safety test leaves.
 - **Gates for every verification PR:** command cost (task-d45's gate), and for the slab PR its own pairs; a guard-removal mutant for each property; no `assume` outside the manifest; production builds without `vstd`.
-- **Order against the performance work:** task-d132 and task-d133 any time. task-d136's and task-d137's outbox is the one task-d130 leaves. task-d139's forgetting rule is stated against task-d131 and task-d27 as they stand. None of these tasks is an alpha gate, and task-d134's residual stays a beta item, as task-d125 says.
+- **Order against the performance work:** task-d132 and task-d133 any time. task-d136's and task-d137's outbox is the one task-d130 leaves. task-d139's forgetting rule is stated against task-d27's trim as it stands, the ordinals included (task-d131 is folded into it). None of these tasks is an alpha gate, and task-d134's residual stays a beta item, as task-d125 says.
 - **Design changes:** task-d134 amends Section 4.9 if a candidate is adopted, with Section 11.7's tests for a wire change. task-d141 amends Section 17.15 with the journal engine's contract. task-d133 changes `spec/collector-v1.md` to match the code. The rest change no design.
 
 **task-d123 follow-ups.** Tracked, not alpha gates unless review makes them so. Both are built, each failing as meant without task-d123's arm in the path check's walk:
