@@ -129,6 +129,13 @@ These are the limits alpha ships with. Each has its own entry below.
     execute, which the next command gives it. In a domain with no writes
     it stays behind until one comes. See "a restarted voter's
     catch-up".
+12. **A flood of connections without a client certificate can turn
+    other certificate-less clients away.** Such connections share 64
+    places before they bind, each held for at most 5 s. A party that
+    keeps opening them can hold every place, and other clients without
+    a certificate are refused while it does. Clients with a certificate,
+    and the voters' own traffic, are not affected. See "clients are
+    trusted".
 
 Alpha is not at performance parity with etcd. The owner ruled that the
 gap does not block alpha.
@@ -372,6 +379,16 @@ reading its connection can stall the domain loop for about 10 s for
 each frame it blocks. The stall clears when the write times out, or on a
 restart. Connections without a client certificate are bounded before
 they bind (#334).
+
+Those bounds hold what an unauthenticated party can take, not who else
+gets in. Connections without a client certificate share 64 places
+before their first bind is answered, each for at most 5 s (the bind
+deadline), with small limits and one small `Bind`. A party that opens
+them as fast as they close can hold every place, and other clients
+without a certificate are refused while it does. Clients that present
+a certificate don't take these places and still connect. Beta adds QUIC
+Retry, so a client must prove its address before it takes a place, and
+a limit of places per address.
 
 ## Alpha: a voter's policy is bounded in staleness (#320)
 
