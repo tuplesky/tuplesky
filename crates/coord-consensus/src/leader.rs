@@ -3568,16 +3568,16 @@ impl Leader {
         if let Some(barrier) = event.barrier() {
             match event {
                 StorageEvent::JournalDurable { journal_seq, .. } => {
-                    self.ledger.durable(barrier, *journal_seq);
+                    self.ledger
+                        .durable_noting(barrier, *journal_seq, &mut self.table);
                 }
                 StorageEvent::Failed { .. } => {
-                    // A known blind spot of task-d124's check: a leader's
-                    // failed batch does not note an execution over its rows
-                    // (`CommandTable::row_failed`), and a leader's durable
-                    // batch does not clear a note made as a follower
-                    // (`CommandTable::row_written`). Only the follower's
-                    // arms feed the table's check.
-                    rejected_rows = self.ledger.failed_rows(barrier);
+                    // An execution over the batch's newest row is noted for
+                    // task-d124's check, and a durable batch writing the
+                    // row again clears the note, here as at a follower
+                    // (#349 follow-up): the note is the table's, and holds
+                    // across a change of role.
+                    rejected_rows = self.ledger.failed_noting(barrier, &mut self.table);
                     // An adoption that waited on the failed batch as an
                     // earlier one was dropped with it; its own batch may
                     // still be written, so it is published again over what
@@ -5055,4 +5055,5 @@ mod tests {
         }
         assert_eq!(leader.ledger.sweeps(), before + 2, "once half was executed");
     }
+
 }

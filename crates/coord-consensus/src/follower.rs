@@ -8299,12 +8299,8 @@ impl Follower {
         if let Some(barrier) = event.barrier() {
             match event {
                 StorageEvent::JournalDurable { journal_seq, .. } => {
-                    if self.table.executed_over_failed_any() {
-                        for c in self.ledger.staged_commands(&barrier) {
-                            self.table.row_written(&c);
-                        }
-                    }
-                    self.ledger.durable(barrier, *journal_seq);
+                    self.ledger
+                        .durable_noting(barrier, *journal_seq, &mut self.table);
                 }
                 StorageEvent::Failed { .. } => {
                     // What the batch wrote is still in the table: a Sync's
@@ -8319,35 +8315,8 @@ impl Follower {
                     // An execution over the batch's row, where that row was
                     // the newest written, is over a row the journal will
                     // not hold: noted for the table's check that it never
-                    // goes durable (task-d124). The record need not be in
-                    // the table any more, once executed (protocol_sim row
-                    // 22, five voters, seed 391). The rows are read only
-                    // with debug assertions, where the check is kept.
-                    let staged = self.ledger.staged_commands(&barrier);
-                    let newest: Vec<_> = if cfg!(debug_assertions) {
-                        staged
-                            .iter()
-                            .map(|c| self.ledger.newest(c).cloned())
-                            .collect()
-                    } else {
-                        Vec::new()
-                    };
-                    self.ledger.failed(barrier);
-                    for (k, c) in staged.into_iter().enumerate() {
-                        if let Some(was) = newest.get(k) {
-                            let now = self.ledger.newest(&c);
-                            let same = match (was, now) {
-                                (Some(a), Some(b)) => {
-                                    a.payload == b.payload
-                                        && crate::vote::same_set(&a.deps, &b.deps)
-                                }
-                                (None, None) => true,
-                                _ => false,
-                            };
-                            if !same {
-                                self.table.row_failed(c);
-                            }
-                        }
+                    // goes durable (task-d124).
+                    for (c, _) in self.ledger.failed_noting(barrier, &mut self.table) {
                         if !self.row_current(&c) {
                             self.unwritten.insert(c);
                         }
