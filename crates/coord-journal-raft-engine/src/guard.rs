@@ -278,22 +278,42 @@ impl<F: FileSystem> FileSystem for TailGuard<F> {
     }
 }
 
+impl<F: FileSystem> GuardedHandle<F> {
+    /// The file's bytes as [`torn_tail`] reads them for a truncation at
+    /// `offset`, reading only the parts it looks at: the file header and
+    /// everything from `offset` on. The bytes between are left zero, so a
+    /// truncation near the end of a large file reads little more than its
+    /// tail (#211 review). [`torn_tail`] reads only the header (for the
+    /// version and, at `offset` 0, the header itself) and `offset` onward.
+    /// Its scans back from the end stop at the tail's last non-zero byte,
+    /// which is where the tail is not all zeros, the only case that
+    /// reaches them.
+    fn header_and_tail(&self, offset: usize, len: usize) -> io::Result<Vec<u8>> {
+        let mut bytes = vec![0u8; len];
+        let mut reader = self.fs.new_reader(self.inner.clone())?;
+        let header_end = FILE_HEADER_LEN.min(len);
+        if header_end < offset {
+            reader.seek(SeekFrom::Start(0))?;
+            reader.read_exact(&mut bytes[..header_end])?;
+        }
+        let from = if header_end < offset { offset } else { 0 };
+        reader.seek(SeekFrom::Start(from as u64))?;
+        reader.read_exact(&mut bytes[from..])?;
+        Ok(bytes)
+    }
+}
+
 impl<F: FileSystem> Handle for GuardedHandle<F> {
     fn truncate(&self, offset: usize) -> io::Result<()> {
-        let bytes = {
-            let mut reader = self.fs.new_reader(self.inner.clone())?;
-            reader.seek(SeekFrom::Start(0))?;
-            let mut bytes = Vec::new();
-            reader.read_to_end(&mut bytes)?;
-            bytes
-        };
+        // The checks that need no read of the file come first.
+        let len = self.inner.file_size()?;
         let refused = |reason| {
             io::Error::new(
                 io::ErrorKind::InvalidData,
                 TailRefused {
                     file: self.path.clone(),
                     offset,
-                    len: bytes.len(),
+                    len,
                     reason,
                 },
             )
@@ -311,6 +331,10 @@ impl<F: FileSystem> Handle for GuardedHandle<F> {
                 "a later file of the same queue exists, so this one was finished and synced",
             ));
         }
+        if offset > len {
+            return Err(refused("the truncation point is past the end of the file"));
+        }
+        let bytes = self.header_and_tail(offset, len)?;
         if let Err(reason) = torn_tail(&bytes, offset, seq) {
             return Err(refused(reason));
         }
@@ -1001,5 +1025,162 @@ mod tests {
         );
         assert_eq!(parse_log_name("0000000000000003.raftlog.reserved"), None);
         assert_eq!(parse_log_name("LOCK"), None);
+    }
+
+    /// The real file system, counting the bytes its readers return.
+    struct CountingFs {
+        inner: raft_engine::env::DefaultFileSystem,
+        read: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    struct CountingReader {
+        inner: <raft_engine::env::DefaultFileSystem as FileSystem>::Reader,
+        read: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl Read for CountingReader {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            let n = self.inner.read(buf)?;
+            self.read.fetch_add(n, std::sync::atomic::Ordering::SeqCst);
+            Ok(n)
+        }
+    }
+
+    impl Seek for CountingReader {
+        fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+            self.inner.seek(pos)
+        }
+    }
+
+    impl FileSystem for CountingFs {
+        type Handle = <raft_engine::env::DefaultFileSystem as FileSystem>::Handle;
+        type Reader = CountingReader;
+        type Writer = <raft_engine::env::DefaultFileSystem as FileSystem>::Writer;
+
+        fn create<P: AsRef<Path>>(&self, path: P) -> io::Result<Self::Handle> {
+            self.inner.create(path)
+        }
+        fn open<P: AsRef<Path>>(&self, path: P, perm: Permission) -> io::Result<Self::Handle> {
+            self.inner.open(path, perm)
+        }
+        fn delete<P: AsRef<Path>>(&self, path: P) -> io::Result<()> {
+            self.inner.delete(path)
+        }
+        fn rename<P: AsRef<Path>>(&self, src: P, dst: P) -> io::Result<()> {
+            self.inner.rename(src, dst)
+        }
+        fn new_reader(&self, handle: Arc<Self::Handle>) -> io::Result<Self::Reader> {
+            Ok(CountingReader {
+                inner: self.inner.new_reader(handle)?,
+                read: self.read.clone(),
+            })
+        }
+        fn new_writer(&self, handle: Arc<Self::Handle>) -> io::Result<Self::Writer> {
+            self.inner.new_writer(handle)
+        }
+    }
+
+    /// A log file of `seq` holding `bytes`, opened through the guard over
+    /// a counting file system: the handle, the bytes read so far, and the
+    /// directory, kept alive.
+    fn guarded(
+        seq: u64,
+        bytes: &[u8],
+    ) -> (
+        GuardedHandle<CountingFs>,
+        Arc<std::sync::atomic::AtomicUsize>,
+        tempfile::TempDir,
+    ) {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join(format!("{seq:016}.raftlog"));
+        std::fs::write(&path, bytes).expect("write the log file");
+        let read = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let guard = TailGuard::new(Arc::new(CountingFs {
+            inner: raft_engine::env::DefaultFileSystem,
+            read: read.clone(),
+        }));
+        let handle = guard
+            .open(&path, Permission::ReadWrite)
+            .expect("open the log file");
+        (handle, read, dir)
+    }
+
+    /// `signed`'s file with `gap` bytes of earlier data between its file
+    /// header and its batch, `gap` a whole number of sectors.
+    fn signed_far(seq: u64, gap: usize) -> (Vec<u8>, usize, usize) {
+        let (bytes, offset, len) = signed(seq, 900, 40);
+        let mut far = bytes[..offset].to_vec();
+        far.extend(std::iter::repeat_n(0xab, gap));
+        far.extend_from_slice(&bytes[offset..]);
+        (far, offset + gap, len)
+    }
+
+    #[test]
+    fn a_truncation_reads_the_file_header_and_the_tail_only() {
+        // A torn last batch a mebibyte into the file: the write stopped
+        // mid-sector, so its checksum is zeros.
+        let (mut bytes, offset, len) = signed_far(4, 1 << 20);
+        bytes[offset + 500..offset + len].fill(0);
+        assert_eq!(torn_tail(&bytes, offset, 4), Ok(()));
+        let (handle, read, _dir) = guarded(4, &bytes);
+        handle.truncate(offset).expect("a torn tail is truncated");
+        assert_eq!(handle.file_size().expect("size"), offset);
+        let tail = bytes.len() - offset;
+        let read = read.load(std::sync::atomic::Ordering::SeqCst);
+        assert!(
+            read <= FILE_HEADER_LEN + tail,
+            "read {read} bytes of a {} byte file for a {tail} byte tail",
+            bytes.len()
+        );
+    }
+
+    #[test]
+    fn a_far_truncation_still_reads_the_signature_from_the_file_header() {
+        // `a_whole_last_batch_with_its_length_flipped_upward_is_damage`,
+        // a mebibyte into the file: only the file header's version says
+        // the footer is signed, and only the signature tells the whole
+        // batch from a torn one.
+        let (mut bytes, offset, len) = signed_far(7, 1 << 20);
+        bytes[offset..offset + 16].copy_from_slice(&header(len as u64 + 1500, 916));
+        let (handle, _, _dir) = guarded(7, &bytes);
+        let refused = handle.truncate(offset).expect_err("damage is refused");
+        assert_eq!(
+            tail_refusal(&refused).map(|r| r.reason),
+            Some("a whole batch is there, but its header claims another length")
+        );
+        assert_eq!(handle.file_size().expect("size"), bytes.len());
+        let (handle, _, _dir) = guarded(8, &bytes);
+        handle
+            .truncate(offset)
+            .expect("under another file's signature the tail reads as torn");
+    }
+
+    #[test]
+    fn a_truncation_refused_by_its_position_reads_nothing() {
+        let (mut bytes, offset, len) = signed_far(4, 1 << 20);
+        bytes[offset + 500..offset + len].fill(0);
+        let (handle, read, dir) = guarded(4, &bytes);
+        std::fs::write(dir.path().join(format!("{:016}.raftlog", 5)), b"").expect("later file");
+        let refused = handle
+            .truncate(offset)
+            .expect_err("a finished file is refused");
+        assert!(tail_refusal(&refused).is_some());
+        let past = handle
+            .truncate(bytes.len() + 1)
+            .expect_err("past the end is refused");
+        assert_eq!(
+            tail_refusal(&past).map(|r| r.reason),
+            Some("a later file of the same queue exists, so this one was finished and synced")
+        );
+        assert_eq!(read.load(std::sync::atomic::Ordering::SeqCst), 0);
+        std::fs::remove_file(dir.path().join(format!("{:016}.raftlog", 5))).expect("remove");
+        let past = handle
+            .truncate(bytes.len() + 1)
+            .expect_err("past the end is refused");
+        assert_eq!(
+            tail_refusal(&past).map(|r| r.reason),
+            Some("the truncation point is past the end of the file")
+        );
+        assert_eq!(read.load(std::sync::atomic::Ordering::SeqCst), 0);
     }
 }

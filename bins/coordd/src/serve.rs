@@ -5237,6 +5237,7 @@ impl<P: Persistence + LocalBaseline> Domain<P> {
                 budget: ViewBudget::default(),
             },
             fresh,
+            until: None,
         };
         self.frontend.frontend.on_frame(
             health,
@@ -5264,7 +5265,7 @@ impl<P: Persistence + LocalBaseline> Domain<P> {
             return;
         }
         let fresh = self.policy_open();
-        let policy = answer_policy(self.backing.applier(), fresh);
+        let policy = answer_policy(self.backing.applier(), fresh, self.policy_fresh_until());
         let now = self.now_millis();
         let delivery = match self.frontend.frontend.deliver_at(now, delivery, &policy) {
             Delivered::Answer(delivery) => delivery,
@@ -5317,7 +5318,7 @@ impl<P: Persistence + LocalBaseline> Domain<P> {
             return;
         }
         let fresh = self.policy_open();
-        let policy = answer_policy(self.backing.applier(), fresh);
+        let policy = answer_policy(self.backing.applier(), fresh, self.policy_fresh_until());
         let now = self.now_millis();
         for delivery in self.frontend.frontend.release_held(now, &policy) {
             self.write_answer(delivery);
@@ -5864,6 +5865,7 @@ impl<P: Persistence + LocalBaseline> Domain<P> {
                 budget: ViewBudget::default(),
             },
             fresh,
+            until: None,
         };
         self.frontend
             .frontend
@@ -7234,9 +7236,25 @@ impl coord_transport::BindGate for TokenGate {
 /// as pending, and a watch closes as source-lost at its last complete
 /// revision. The caller retries each, here once the voter is fresh
 /// again or at another node.
+///
+/// Where `until` is set, the policy is also read as stale from that
+/// instant on, looked at on each barrier: a source that gates many
+/// disclosures in one go, as a release of held ones does, stops at the
+/// allowance's end rather than at the end of the batch (#186 review).
 struct Fresh<S> {
     source: S,
     fresh: bool,
+    until: Option<std::time::Instant>,
+}
+
+impl<S> Fresh<S> {
+    /// Whether the policy may be read now.
+    fn open(&self) -> bool {
+        self.fresh
+            && self
+                .until
+                .is_none_or(|until| std::time::Instant::now() <= until)
+    }
 }
 
 impl<S: PolicySource> PolicySource for Fresh<S> {
@@ -7245,14 +7263,14 @@ impl<S: PolicySource> PolicySource for Fresh<S> {
         namespace: NamespaceId,
         session: &SessionId,
     ) -> Result<AuthorizationBarrier, PolicyError> {
-        if !self.fresh {
+        if !self.open() {
             return Err(PolicyError::Stale);
         }
         self.source.barrier(namespace, session)
     }
 
     fn fresh(&self) -> bool {
-        self.fresh && self.source.fresh()
+        self.open() && self.source.fresh()
     }
 }
 
@@ -7293,9 +7311,12 @@ impl<P: Persistence> PolicySource for ReadViewPolicy<'_, P> {
 /// is seen (#281), and only while this voter's policy is fresh, so a stale
 /// one answers `Pending` (#320). Both build it here, so a release
 /// can't authorize from an older view, or a staler policy, than an answer.
+/// `until` is when the allowance ends, looked at on each barrier: a
+/// release gates every held disclosure with one source (#186 review).
 fn answer_policy<P: Persistence>(
     applier: &Applier<P>,
     fresh: bool,
+    until: Option<std::time::Instant>,
 ) -> Fresh<ReadViewPolicy<'_, P>> {
     Fresh {
         source: ReadViewPolicy {
@@ -7303,6 +7324,7 @@ fn answer_policy<P: Persistence>(
             budget: ViewBudget::default(),
         },
         fresh,
+        until,
     }
 }
 
@@ -7522,6 +7544,7 @@ fn retained_answer<P: Persistence>(
             budget: ViewBudget::default(),
         },
         fresh,
+        until: None,
     };
     match frontend.deliver_retained(delivery, command, &logical, &policy) {
         Delivered::Answer(delivery) => Some(delivery.frame),
@@ -8714,6 +8737,7 @@ unserved_order_above=25 unserved_no_snapshot=26 unserved_first_row=27";
                     budget: coord_storage::views::ViewBudget::default(),
                 },
                 fresh,
+                until: None,
             }
         }
 
@@ -9805,6 +9829,67 @@ unserved_order_above=25 unserved_no_snapshot=26 unserved_first_row=27";
     }
 
     /// The pieces of a divergence stop's description (task-d17).
+    /// A [`Fresh`] with an end reads its policy as stale from that end on,
+    /// looked at on each barrier and not once when it was built (#186
+    /// review): a release of many held disclosures can outlast the
+    /// allowance it started inside.
+    #[test]
+    fn a_fresh_source_with_an_end_is_stale_past_it() {
+        use coord_session::PolicySource as _;
+        // A source that would answer every barrier: whatever is not
+        // `Stale` came from it, so the wrapper let the read through.
+        struct Answers;
+        impl coord_session::PolicySource for Answers {
+            fn barrier(
+                &self,
+                _: coord_types::ids::NamespaceId,
+                _: &coord_types::ids::SessionId,
+            ) -> Result<coord_session::AuthorizationBarrier, coord_session::PolicyError>
+            {
+                Err(coord_session::PolicyError::Unavailable)
+            }
+        }
+        let read = |fresh: &super::Fresh<Answers>| {
+            fresh
+                .barrier(
+                    coord_types::ids::NamespaceId([5; 16]),
+                    &coord_types::ids::SessionId([3; 16]),
+                )
+                .err()
+        };
+        let now = std::time::Instant::now();
+        let ahead = super::Fresh {
+            source: Answers,
+            fresh: true,
+            until: Some(now + std::time::Duration::from_secs(3600)),
+        };
+        assert_eq!(read(&ahead), Some(coord_session::PolicyError::Unavailable));
+        assert!(ahead.fresh());
+        let lapsed = super::Fresh {
+            source: Answers,
+            fresh: true,
+            until: Some(now),
+        };
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        assert_eq!(read(&lapsed), Some(coord_session::PolicyError::Stale));
+        assert!(!lapsed.fresh());
+        let open_ended = super::Fresh {
+            source: Answers,
+            fresh: true,
+            until: None,
+        };
+        assert_eq!(
+            read(&open_ended),
+            Some(coord_session::PolicyError::Unavailable)
+        );
+        let stale = super::Fresh {
+            source: Answers,
+            fresh: false,
+            until: Some(now + std::time::Duration::from_secs(3600)),
+        };
+        assert_eq!(read(&stale), Some(coord_session::PolicyError::Stale));
+    }
+
     mod divergence {
         use coord_collector::{Differs, Mismatch, MismatchCheck, ReleaseOrigin, Said};
         use coord_storage::codecs::ExecutedRecordV1;

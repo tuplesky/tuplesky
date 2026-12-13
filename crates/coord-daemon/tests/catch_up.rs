@@ -1597,8 +1597,5 @@ fn record_of(
     voter: &Voter<StoreWorker<ModelEngine>>,
     command: &CommandId,
 ) -> Option<coord_consensus::CommandRecord> {
-    match voter.node().machine() {
-        coord_daemon::node::Machine::Leader(l) => l.table().record(command).cloned(),
-        coord_daemon::node::Machine::Follower(f) => f.table().record(command).cloned(),
-    }
+    voter.node().machine().table().record(command).cloned()
 }
