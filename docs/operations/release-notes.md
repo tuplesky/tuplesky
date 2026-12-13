@@ -122,18 +122,22 @@ These are the limits alpha ships with. Each has its own entry below.
 10. **No rolling upgrade from a build before #320.** Stop every voter,
     then start them all on the new build. See "a voter's policy is
     bounded in staleness".
-11. **A restarted voter whose catch-up asks all go unanswered waits for
-    traffic.** It asks the leader, then each other voter, once a second.
-    If a whole round brings no page, and no donor has said it holds
-    more, the voter stops asking until it next holds work it can't
-    execute, which the next command gives it. In a domain with no writes
-    it stays behind until one comes. See "a restarted voter's
-    catch-up".
+11. **A restarted voter that holds no work, and whose catch-up asks all
+    go unanswered, waits for traffic.** After it starts it asks the
+    leader twice, then each other voter in turn, a second apart. If that
+    whole round brings no page, no donor has said it holds more, and the
+    voter holds no work it can't execute, it stops asking until it does,
+    which the next command gives it. In a domain with no writes it stays
+    behind until one comes. A voter that holds such work keeps asking.
+    See "a restarted voter's catch-up".
 12. **A flood of connections without a client certificate can turn
     other certificate-less clients away.** Such connections share 64
-    places before they bind, each held for at most 5 s. A party that
-    keeps opening them can hold every place, and other clients without
-    a certificate are refused while it does. Clients with a certificate,
+    places before they bind. A place is held for at most 5 s while the
+    connection sends `Hello` and its `Bind`; once the gate passes the
+    bind, it is held until the runtime answers it, which can take longer
+    while a session is established. A party that keeps opening them can
+    hold every place, and other clients without a certificate are
+    refused while it does. Clients with a certificate,
     and the voters' own traffic, are not affected. See "clients are
     trusted".
 
@@ -352,16 +356,21 @@ Design [4.9](../design/tuplesky-design.md#s4-9) states the check.
 
 A voter asks its peers for executed history it lacks: after it starts,
 whatever it holds, and whenever it holds work it isn't executing and its
-frontier stands still for a second. It asks the leader twice, then each
-other voter in turn, a second apart, until a page arrives. A donor with
-nothing past the voter's frontier answers nothing, so silence reads as
-nothing to fetch: once every voter has been asked with no page, the
-voter stops. The exception is a chain a donor has said it has more for,
-which the voter asks on every 10 s until it is served.
+frontier stands still for a second. It asks the leader twice, then the
+other voters in turn, the leader among them, a second apart.
 
-So if every ask of a restarted voter is lost, for example to a partition
-that heals just after the round, and no donor had answered with more,
-the voter stays where it is until it next holds work it can't execute.
+A voter that holds unexecuted work keeps asking, round after round, for
+as long as its frontier stands still. One that holds none, as a voter
+restarted behind may, asks only to probe: a donor with nothing past the
+voter's frontier answers nothing, so silence reads as nothing to fetch,
+and once a whole round brings no page the probe ends. The exception is a
+chain a donor has said it has more for: a voter holding no work asks on
+every 10 s until it is served.
+
+So if every probe of a restarted voter that holds no work is lost, for
+example to a partition that heals just after the round, and no donor had
+answered with more, the voter stays where it is until it next holds work
+it can't execute.
 Any later command does that, and it asks again. In a domain with no
 writes, it stays behind, and serves nothing it hasn't executed, until
 one comes. Nothing is lost: the other voters go on serving, and the
@@ -387,8 +396,10 @@ cancels its work.
 
 Those bounds hold what an unauthenticated party can take, not who else
 gets in. Connections without a client certificate share 64 places
-before their first bind is answered, each for at most 5 s (the bind
-deadline), with small limits and one small `Bind`. A party that opens
+before their first bind is answered, with small limits and one small
+`Bind`. The 5 s bind deadline covers sending `Hello` and the `Bind`;
+a bind the gate passes keeps its place until the runtime answers it,
+which can take longer while its session is established. A party that opens
 them as fast as they close can hold every place, and other clients
 without a certificate are refused while it does. Clients that present
 a certificate don't take these places and still connect. Beta adds QUIC
