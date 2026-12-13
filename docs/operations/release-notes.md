@@ -117,7 +117,7 @@ These are the limits alpha ships with. Each has its own entry below.
    off, and if every selection meets that case, no voter leads until the
    lost storage, or every voter, is restored. See "a command whose
    payload is lost with its holders".
-9. **Durability.** Acknowledged writes survive process crashes and modeled power loss (fsync semantics, tested with a fault-injecting filesystem). Not validated with real power cuts, lying storage devices or on-disk bit rot. Damage found at recovery is refused rather than repaired, and the node recovers from its peers. No background scrubbing.
+9. **Durability.** Acknowledged writes survive process crashes and modeled power loss (fsync semantics, tested with fault-injecting storage under the journal and the projection, #210–#212). Not validated with real power cuts, lying storage devices or on-disk bit rot. Damage found in the journal at recovery is refused rather than repaired, and the node recovers from its peers. The projection is derived from the journal: a last projection commit that fails its checksums is rolled back, reported and replayed from the journal; an unreadable projection is rebuilt from the node's own baseline and journal under `replay` (the default after alpha-rc1), and refused under `strict` (alpha's default). No background scrubbing.
    See [Alpha: durability](#alpha-durability).
 10. **No rolling upgrade from a build before #320.** Stop every voter,
     then start them all on the new build. See "a voter's policy is
@@ -192,7 +192,7 @@ learner under a new generation isn't built.
 
 ## Alpha: durability
 
-Acknowledged writes survive process crashes and modeled power loss (fsync semantics, tested with a fault-injecting filesystem). Not validated with real power cuts, lying storage devices or on-disk bit rot. Damage found at recovery is refused rather than repaired, and the node recovers from its peers. No background scrubbing.
+Acknowledged writes survive process crashes and modeled power loss (fsync semantics, tested with fault-injecting storage under the journal and the projection, #210–#212). Not validated with real power cuts, lying storage devices or on-disk bit rot. Damage found in the journal at recovery is refused rather than repaired, and the node recovers from its peers. The projection is derived from the journal: a last projection commit that fails its checksums is rolled back, reported and replayed from the journal; an unreadable projection is rebuilt from the node's own baseline and journal under `replay` (the default after alpha-rc1), and refused under `strict` (alpha's default). No background scrubbing.
 
 What a damaged voter does, case by case (design
 [Section 5.4](../design/tuplesky-design.md#s5-4) and its failure table):
@@ -379,6 +379,11 @@ reading its connection can stall the domain loop for about 10 s for
 each frame it blocks. The stall clears when the write times out, or on a
 restart. Connections without a client certificate are bounded before
 they bind (#334).
+
+Beta fixes the stall (the owner's ruling, 2026-12-13, #369): delivery
+to clients moves to bounded workers off the domain loop, one deadline
+covers a request's admission, open and write, and a closed connection
+cancels its work.
 
 Those bounds hold what an unauthenticated party can take, not who else
 gets in. Connections without a client certificate share 64 places
