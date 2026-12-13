@@ -413,9 +413,11 @@ impl BoundFrontend {
         if !policy.fresh() {
             return Ingress::Rejected(BindError::Stale);
         }
+        // One snapshot of the configuration for the whole bind, its
+        // establishment included: a rotation never lands in its middle.
+        let config = self.config.load();
         let existing = self.bindings.get(&connection);
-        let binding = match verify_bind(&self.config.load(), bind.token.as_slice(), clock, existing)
-        {
+        let binding = match verify_bind(&config, bind.token.as_slice(), clock, existing) {
             Ok(b) => b,
             Err(e) => return Ingress::Rejected(e),
         };
@@ -427,7 +429,7 @@ impl BoundFrontend {
         })
         .expect("bounded");
         self.sessions_checked += 1;
-        let barrier = match policy.barrier(self.config.load().namespace(), &binding.session) {
+        let barrier = match policy.barrier(config.namespace(), &binding.session) {
             Ok(b) => b,
             Err(PolicyError::Stale) => return Ingress::Rejected(BindError::Stale),
             // Replicated policy cannot be read, so whether the session
@@ -445,14 +447,16 @@ impl BoundFrontend {
                 Ingress::Bound(ack)
             }
             Some(_) => Ingress::Rejected(BindError::SessionDisagrees),
-            None => self.establish(clock, now, connection, binding, ack, policy),
+            None => self.establish(&config, clock, now, connection, binding, ack, policy),
         }
     }
 
     /// Submit the command that creates `binding`'s session and hold the
     /// bind stream until it resolves.
+    #[allow(clippy::too_many_arguments)]
     fn establish(
         &mut self,
+        config: &BindingConfig,
         clock: &ClockHealth,
         now: MonotonicMillis,
         connection: u64,
@@ -460,12 +464,12 @@ impl BoundFrontend {
         ack: Vec<u8>,
         policy: &dyn PolicySource,
     ) -> Ingress {
-        let retry_key = binding.establishment_key(&self.config.load());
+        let retry_key = binding.establishment_key(config);
         // The operation carries nothing. Everything about the session
         // is in the receipt, which travels beside the payload and is
         // what every voter binds into the command it accepts.
         let logical = LogicalRequest::new(
-            self.config.load().namespace(),
+            config.namespace(),
             coord_types::logical_v1::CanonicalOperation::ConsumeAdmission,
         );
         // The establishment request acknowledges nothing: it is the
@@ -478,7 +482,7 @@ impl BoundFrontend {
             return Ingress::Rejected(BindError::Malformed);
         };
         let admitted = AdmittedRequest {
-            receipt: binding.establishment(&self.config.load(), clock.now),
+            receipt: binding.establishment(config, clock.now),
             frame,
         };
         match self
