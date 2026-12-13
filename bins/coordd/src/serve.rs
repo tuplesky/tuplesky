@@ -37,8 +37,8 @@ use coord_daemon::voter::Voter;
 use coord_daemon::{Config, fanout};
 use coord_membership::membership::Membership;
 use coord_session::{
-    AuthorizationBarrier, BindingConfig, BoundFrontend, Delivered, PolicyError, PolicySource,
-    StorePolicySource, ViewPolicySource,
+    AuthorizationBarrier, BindError, BindingConfig, BoundFrontend, Delivered, Ingress, PolicyError,
+    PolicySource, StorePolicySource, ViewPolicySource,
 };
 use coord_storage::views::ViewBudget;
 use coord_storage::{Applier, Persistence};
@@ -1122,6 +1122,10 @@ pub struct Domain<P: Persistence> {
     /// What reads the leader read barrier did not serve came to, waiting
     /// for a turn that can send it (task-d50).
     read_orders: Vec<coord_collector::Action>,
+    /// Connections whose held bind ended with no session, waiting for a
+    /// turn to close them with the reason a refused bind gets (#323
+    /// review).
+    unbound_closes: Vec<(u64, BindError)>,
     /// Whether a connection opened or closed on either plane since the
     /// loop last looked at its links, and when it last did (task-d115).
     links_moved: bool,
@@ -2045,6 +2049,7 @@ impl<P: Persistence + LocalBaseline> Domain<P> {
             materialized: None,
             pipeline_waits: None,
             read_orders: Vec::new(),
+            unbound_closes: Vec::new(),
             links_moved: false,
             links_checked: None,
             answering: Vec::new(),
@@ -3781,6 +3786,7 @@ impl<P: Persistence + LocalBaseline> Domain<P> {
         let expired = self.frontend.frontend.dispatcher_mut().expire_reads(now);
         self.read_orders.extend(expired);
         self.send_read_orders(api);
+        self.close_unbound(api);
         // A held disclosure whose session the projection now shows, or
         // whose hold has run out (task-d93).
         self.release_held();
@@ -4654,6 +4660,17 @@ impl<P: Persistence + LocalBaseline> Domain<P> {
 
     /// Carry out what ordering a read the barrier did not serve asked for
     /// (task-d50): a submission to fan out, or an answer.
+    /// Close each connection whose held bind ended with no session, as a
+    /// bind refused before it was held is closed: the same code and
+    /// reason, from the same mapping (#323 review).
+    fn close_unbound(&mut self, api: &Transport) {
+        for (connection, reason) in std::mem::take(&mut self.unbound_closes) {
+            if let Step::Close { code, reason } = step(Ingress::Rejected(reason), None) {
+                api.disconnect(coord_transport::ConnectionId(connection), code, reason);
+            }
+        }
+    }
+
     fn send_read_orders(&mut self, api: &Transport) {
         for action in std::mem::take(&mut self.read_orders) {
             match action {
@@ -5275,10 +5292,11 @@ impl<P: Persistence + LocalBaseline> Domain<P> {
             // session or the hold's deadline passes.
             Delivered::Held => return,
             // The session this caller's credential named was not
-            // established. Its bind stream ends with no answer, which
-            // is the whole of what an unbound caller is told; the
-            // connection itself stays open and has no session, so its
-            // next frame closes it.
+            // established. Its bind stream ends with no answer, and the
+            // connection closes at the next turn as a bind refused at
+            // once does (`close_unbound`): left open, the caller waited
+            // out its whole bind timeout for the close that says why,
+            // holding its dial (#323 review).
             Delivered::Unbound {
                 connection,
                 retry_key,
@@ -5293,6 +5311,7 @@ impl<P: Persistence + LocalBaseline> Domain<P> {
                     drop(held);
                 }
                 self.frontend.counts.unreturnable += 1;
+                self.unbound_closes.push((connection, reason));
                 return;
             }
         };
