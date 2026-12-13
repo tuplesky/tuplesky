@@ -10607,6 +10607,97 @@ unserved_order_above=25 unserved_no_snapshot=26 unserved_first_row=27";
 
         /// An api-plane transport for a turn to send through; nothing in
         /// these tests reaches it.
+        /// A connection whose held bind ended with no session is closed at
+        /// the next turn, with the code and reason a bind refused at once
+        /// gets (#323 review): left open, its client waited out its whole
+        /// bind timeout for a close.
+        #[tokio::test(flavor = "multi_thread")]
+        async fn a_held_bind_that_ends_unbound_closes_its_connection_on_the_next_turn() {
+            use coord_transport::{ALPN_API, CloseCode, Lane, TransportEvent};
+            use coord_transport_testkit::{TestBinder, TestCa};
+            use coord_types::wire_v1::{BoundedVec, HelloV1, MessageV1, PeerRole};
+            use quinn::crypto::rustls::QuicClientConfig;
+            let ca = TestCa::new();
+            let node = ca.issue("node-1", me(), inc(), PeerRole::Voter);
+            let client = ca.issue("client-1", ReplicaId([9; 16]), inc(), PeerRole::Client);
+            let mut binder = TestBinder::new(CLUSTER, DOMAIN);
+            binder.register(&node);
+            binder.register(&client);
+            let mut local = node.local(&ca, CLUSTER, DOMAIN, vec![1, 2]);
+            local.serves = Some(coord_transport::Class::Api);
+            let mut api = coord_transport::Transport::bind(
+                "127.0.0.1:0".parse().unwrap(),
+                local,
+                std::sync::Arc::new(binder),
+                coord_transport::Limits::default(),
+            )
+            .unwrap();
+            // A client with a certificate, past `Hello`.
+            let provider = std::sync::Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+            let mut config = rustls::ClientConfig::builder_with_provider(provider)
+                .with_protocol_versions(&[&rustls::version::TLS13])
+                .unwrap()
+                .with_root_certificates(ca.roots())
+                .with_client_auth_cert(client.chain.clone(), client.key.clone_key())
+                .unwrap();
+            config.alpn_protocols = vec![ALPN_API.to_vec()];
+            let mut endpoint = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+            endpoint.set_default_client_config(quinn::ClientConfig::new(std::sync::Arc::new(
+                QuicClientConfig::try_from(config).unwrap(),
+            )));
+            let conn = endpoint
+                .connect(api.local_addr().unwrap(), &node.name)
+                .unwrap()
+                .await
+                .unwrap();
+            let (mut control, _recv) = conn.open_bi().await.unwrap();
+            let hello = MessageV1::Hello(HelloV1 {
+                role: PeerRole::Client,
+                cluster_id: CLUSTER,
+                domain_id: DOMAIN,
+                incarnation: None,
+                capabilities: BoundedVec::new(vec![Lane::Unary.capability()]).unwrap(),
+            })
+            .encode()
+            .unwrap();
+            control.write_all(&hello).await.unwrap();
+            let connection = loop {
+                match tokio::time::timeout(Duration::from_secs(5), api.next_event())
+                    .await
+                    .expect("an event within the deadline")
+                    .expect("the endpoint is alive")
+                {
+                    TransportEvent::Connected { connection, .. } => break connection,
+                    _ => continue,
+                }
+            };
+            let (leader, _handle) = held_leader(Duration::from_secs(3600));
+            let mut domain = domain(leader, collector());
+            // What `answer` queues for a `Delivered::Unbound`.
+            domain
+                .unbound_closes
+                .push((connection.0, coord_session::BindError::Unavailable));
+            domain.turn(&api).await.expect("a turn");
+            assert!(domain.unbound_closes.is_empty(), "the turn took the close");
+            match tokio::time::timeout(Duration::from_secs(5), conn.closed())
+                .await
+                .expect("closed within the deadline")
+            {
+                quinn::ConnectionError::ApplicationClosed(close) => {
+                    assert_eq!(
+                        close.error_code.into_inner(),
+                        CloseCode::Rejected as u64,
+                        "closed as a refused bind is"
+                    );
+                    assert_eq!(
+                        close.reason.as_ref(),
+                        coord_transport::BIND_REFUSED.as_bytes()
+                    );
+                }
+                other => panic!("not closed by the application: {other:?}"),
+            }
+        }
+
         fn transport() -> coord_transport::Transport {
             use coord_transport_testkit::{TestBinder, TestCa};
             let ca = TestCa::new();
