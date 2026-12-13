@@ -707,7 +707,7 @@ impl<F: FileSystem + DirSync> RaftEngineJournal<F> {
         }
         // Only once the journal has validated: an open that refuses it
         // leaves every file where it was.
-        remove_stale_files(&engine, dir, &*file_system)?;
+        remove_stale_files(&guard, dir, &*file_system)?;
         Ok(Self::assemble(
             engine,
             guard,
@@ -869,23 +869,23 @@ impl<F: FileSystem + DirSync> RaftEngineJournal<F> {
 /// them again, since the engine no longer knows them.
 ///
 /// Which files those are is the engine's answer, not a second reading of
-/// the directory: each queue's first live file (`Engine::file_span`), and
-/// a regular file of the queue's name below it. Anything else, a
-/// directory named like a log file included, is left alone (#392 review).
-/// It runs once the journal has validated, so an open that refuses the
-/// directory deletes nothing.
+/// the directory: the open reads every file it keeps and none it skips,
+/// so each queue's lowest file the engine read
+/// ([`TailGuard::first_read`]) is its first live one. Only a regular file
+/// of the queue's name below it goes, and a queue the engine read no file
+/// of loses nothing. Anything else, a directory named like a log file
+/// included, is left alone (#392 review). It runs once the journal has
+/// validated, so an open that refuses the directory deletes nothing.
 fn remove_stale_files<F: FileSystem + DirSync>(
-    engine: &Engine<TailGuard<F>>,
+    guard: &TailGuard<F>,
     dir: &Path,
     fs: &F,
 ) -> Result<(), OpenError> {
-    use raft_engine::internals::LogQueue;
     let mut stale = Vec::new();
-    for (queue, suffix) in [
-        (LogQueue::Append, ENGINE_FILE_SUFFIXES[0]),
-        (LogQueue::Rewrite, ENGINE_FILE_SUFFIXES[1]),
-    ] {
-        let (first, _) = engine.file_span(queue);
+    for suffix in ENGINE_FILE_SUFFIXES {
+        let Some(first) = guard.first_read(suffix) else {
+            continue;
+        };
         for entry in std::fs::read_dir(dir)? {
             let entry = entry?;
             let name = entry.file_name();

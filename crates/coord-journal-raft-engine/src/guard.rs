@@ -207,6 +207,11 @@ pub struct TailGuard<F: FileSystem> {
     /// Set while the journal purges: a rewrite file's writes are then
     /// synced one by one ([`GuardedWriter`]).
     purging: Arc<AtomicBool>,
+    /// The lowest sequence of each queue (`QUEUE_SUFFIXES`' order) the
+    /// engine has read a file of (task-d141). Its open reads every file it
+    /// keeps, and only those: the files before a gap in a queue's sequence
+    /// it skips unread (`pipe_builder.rs`).
+    first_read: std::sync::Mutex<[Option<u64>; 2]>,
 }
 
 impl<F: FileSystem> TailGuard<F> {
@@ -215,7 +220,19 @@ impl<F: FileSystem> TailGuard<F> {
         TailGuard {
             inner,
             purging: Arc::default(),
+            first_read: std::sync::Mutex::default(),
         }
+    }
+
+    /// The lowest sequence of the queue whose files end in `suffix` that
+    /// the engine has read a file of, if it has read one (task-d141).
+    /// Right after the engine's open, every file of the queue below it is
+    /// one the engine skipped.
+    pub fn first_read(&self, suffix: &str) -> Option<u64> {
+        let queue = QUEUE_SUFFIXES.iter().position(|s| *s == suffix)?;
+        self.first_read
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)[queue]
     }
 
     /// Mark the start or the end of a purge (task-d141).
@@ -282,6 +299,19 @@ impl<F: FileSystem> FileSystem for TailGuard<F> {
     }
 
     fn new_reader(&self, handle: Arc<Self::Handle>) -> io::Result<Self::Reader> {
+        if let Some((seq, suffix)) = handle
+            .path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .and_then(parse_log_name)
+            && let Some(queue) = QUEUE_SUFFIXES.iter().position(|s| *s == suffix)
+        {
+            let mut first = self
+                .first_read
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            first[queue] = Some(first[queue].map_or(seq, |f| f.min(seq)));
+        }
         self.inner.new_reader(handle.inner.clone())
     }
 
