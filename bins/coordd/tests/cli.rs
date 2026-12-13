@@ -5375,111 +5375,13 @@ async fn a_backup_restores_a_new_cluster_and_refuses_to_restore_the_old_one() {
 #[tokio::test(flavor = "multi_thread")]
 async fn one_backup_restores_every_voter_of_a_successor() {
     // Three voters on both sides, so that a release build serves them
-    // too: it refuses the one-voter test profile.
-    let dir = workspace("restore-every-voter");
-    let old = three_voters(&dir);
-    for config in &old.configs {
-        assert_eq!(run(config, &["init"]).code, Some(0), "each store is made");
-    }
-    {
-        let running: Vec<Running> = old.configs.iter().map(|c| start(c)).collect();
-        for node in &running {
-            assert!(
-                node.waits_to_say("voters submittable=2 of 2"),
-                "{}",
-                node.said()
-            );
-        }
-        let caller = Caller::bind(&running[0], &old.ca, &old.ring, [0x59; 16]).await;
-        ask(&caller.connection, &caller.put(1, b"k", b"v"))
-            .await
-            .unwrap_or_else(|| panic!("the cluster answered the request\n{}", running[0].said()));
-        // The backup is voter 1's store, so voter 1 has executed it.
-        let read = ask(&caller.connection, &caller.range(2, b"k"))
-            .await
-            .expect("voter 1 answered the read");
-        assert_eq!(read_value(&read).as_deref(), Some(&b"v"[..]));
-    }
-    let out = dir.join("backup");
-    let taken = run(&old.configs[0], &["backup", "--out", out.to_str().unwrap()]);
-    assert_eq!(taken.code, Some(0), "{}", taken.err);
-    let manifest: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(out.join("backup.json")).expect("manifest"))
-            .expect("json");
-
-    let new_dir = workspace("restore-every-voter-successor");
-    let new_cluster = [0xc7u8; 16];
-    let successor = three_voters_of(&new_dir, new_cluster);
-    let attestation = fencing_file(
-        &dir,
-        "fencing.json",
-        CLUSTER,
-        new_cluster,
-        &manifest["root"],
-    );
-    for (n, config) in successor.configs.iter().enumerate() {
-        let restored = run(
-            config,
-            &[
-                "restore",
-                "--dir",
-                out.to_str().unwrap(),
-                "--fencing",
-                attestation.to_str().unwrap(),
-            ],
-        );
-        assert_eq!(
-            restored.code,
-            Some(0),
-            "voter {} of the successor was not restored:\n{}{}",
-            n + 1,
-            restored.out,
-            restored.err
-        );
-    }
-
-    let running: Vec<Running> = successor.configs.iter().map(|c| start(c)).collect();
-    for (n, node) in running.iter().enumerate() {
-        assert!(
-            node.waits_to_say("voters submittable=2 of 2"),
-            "restored voter {} cannot submit to the other two:\n{}",
-            n + 1,
-            node.said()
-        );
-    }
-
-    // The three agree on a command past the boundary...
-    let caller = Caller::bind(&running[0], &successor.ca, &successor.ring, [0x5b; 16]).await;
-    let Some(answer) = ask(&caller.connection, &caller.put(1, b"k2", b"w")).await else {
-        panic!(
-            "the restored voters never agreed on a new command\n-- voter 1 --\n{}\n-- voter 2 --\n{}\n-- voter 3 --\n{}",
-            running[0].said(),
-            running[1].said(),
-            running[2].said()
-        );
-    };
-    assert!(
-        matches!(
-            response_of(&answer).outcome,
-            coord_types::wire_v1::OutcomeV1::Ok { .. }
-        ),
-        "the restored voters answered the new command with {:?}",
-        response_of(&answer)
-    );
-
-    // ...and serve what the backup held, from each of them.
-    for (n, node) in running.iter().enumerate() {
-        let reader = Caller::bind(node, &successor.ca, &successor.ring, [0x60 + n as u8; 16]).await;
-        let read = ask(&reader.connection, &reader.range(1, b"k"))
-            .await
-            .unwrap_or_else(|| panic!("restored voter {} did not answer the read", n + 1));
-        assert_eq!(
-            read_value(&read).as_deref(),
-            Some(&b"v"[..]),
-            "restored voter {} did not serve the backup's key",
-            n + 1
-        );
-    }
+    // too: it refuses the one-voter test profile. The same setup as
+    // #313 T10's negative tests below, with no voter `init`ed.
+    let successor = successor_with_inited("restore-every-voter", &[]).await;
+    // Each voter serves what the backup held, and the three agree on
+    // writes past the boundary.
+    let first = restored_pair_serves(&successor, [1, 2], 0, 1).await;
+    restored_pair_serves(&successor, [3, 1], 1, first).await;
 }
 
 /// A successor of three voters made from one backup, with the voters
@@ -5584,11 +5486,27 @@ fn led_any(said: &str) -> bool {
         .any(|line| line.starts_with("this voter leads ballot "))
 }
 
+/// Whether a voter's policy was ever fresh, at any point of what it
+/// said: a voter that turned fresh and then stale again would have
+/// served in between. [`policy_fresh`] is for waiting until one is.
+fn ever_fresh(said: &str) -> bool {
+    said.lines()
+        .any(|line| line.contains("this voter's policy is fresh"))
+}
+
 /// The restored pair of `successor` (voters `pair`) serves the backup's
-/// key from each of them and agrees on a write past the boundary, and
-/// no voter stopped.
-async fn restored_pair_serves(successor: &MixedSuccessor, pair: [usize; 2]) {
+/// key from each of them and agrees on a write past `after`, a revision
+/// (the backup's, or one an earlier round returned), and no voter
+/// stopped. Each `round` binds its own sessions, so no answer of an
+/// earlier round is a retry's. Returns the highest revision written.
+async fn restored_pair_serves(
+    successor: &MixedSuccessor,
+    pair: [usize; 2],
+    round: u8,
+    after: u64,
+) -> u64 {
     let MixedSuccessor { cluster, running } = successor;
+    let mut highest = after;
     for (i, n) in pair.into_iter().enumerate() {
         let node = &running[n - 1];
         assert!(
@@ -5596,7 +5514,8 @@ async fn restored_pair_serves(successor: &MixedSuccessor, pair: [usize; 2]) {
             "restored voter {n} never turned fresh\n{}",
             all_said(running)
         );
-        let caller = Caller::bind(node, &cluster.ca, &cluster.ring, [0x70 + i as u8; 16]).await;
+        let session = 0x70 + 2 * round + i as u8;
+        let caller = Caller::bind(node, &cluster.ca, &cluster.ring, [session; 16]).await;
         let read = ask(&caller.connection, &caller.range(1, b"k"))
             .await
             .unwrap_or_else(|| {
@@ -5623,14 +5542,17 @@ async fn restored_pair_serves(successor: &MixedSuccessor, pair: [usize; 2]) {
             )
         });
         let response = response_of(&put);
+        let revision = match response.outcome {
+            coord_types::wire_v1::OutcomeV1::Ok {
+                revision: Some(r), ..
+            } => r.get(),
+            _ => 0,
+        };
         assert!(
-            matches!(
-                response.outcome,
-                coord_types::wire_v1::OutcomeV1::Ok { revision: Some(r), .. } if r.get() > 1
-            ),
-            "a write through restored voter {n} was answered {:?}, not past the backup's revision",
-            response
+            revision > after,
+            "a write through restored voter {n} was answered {response:?}, not past revision {after}"
         );
+        highest = highest.max(revision);
     }
     for (n, node) in running.iter().enumerate() {
         assert!(
@@ -5640,6 +5562,7 @@ async fn restored_pair_serves(successor: &MixedSuccessor, pair: [usize; 2]) {
             node.said()
         );
     }
+    highest
 }
 
 /// A voter `init`ed beside two restored voters can't win the successor's
@@ -5654,7 +5577,8 @@ async fn restored_pair_serves(successor: &MixedSuccessor, pair: [usize; 2]) {
 async fn an_inited_voter_cannot_win_a_restored_successors_election() {
     let successor = successor_with_inited("t10-inited-campaigns", &[3]).await;
     let running = &successor.running;
-    restored_pair_serves(&successor, [1, 2]).await;
+    // The backup's one write is revision 1.
+    let first = restored_pair_serves(&successor, [1, 2], 0, 1).await;
 
     let asked = std::process::Command::new("kill")
         .args(["-USR1", &running[2].child.id().to_string()])
@@ -5679,11 +5603,12 @@ async fn an_inited_voter_cannot_win_a_restored_successors_election() {
         all_said(running)
     );
     assert!(
-        !policy_fresh(&running[2].said()),
+        !ever_fresh(&running[2].said()),
         "the init'ed voter's policy turned fresh, so it would serve\n{}",
         running[2].said()
     );
-    restored_pair_serves(&successor, [1, 2]).await;
+    // Writes still progress past the first round's, under new sessions.
+    restored_pair_serves(&successor, [1, 2], 1, first).await;
 }
 
 /// The genesis leader `init`ed beside two restored voters can't lead
@@ -5704,7 +5629,7 @@ async fn an_inited_genesis_leader_cannot_lead_restored_voters() {
         "the init'ed genesis leader did not come back leading the genesis ballot\n{}",
         running[0].said()
     );
-    restored_pair_serves(&successor, [2, 3]).await;
+    restored_pair_serves(&successor, [2, 3], 0, 1).await;
     for (n, node) in running.iter().enumerate().skip(1) {
         assert!(
             !node.said().contains("this voter follows ballot 0"),
@@ -5719,7 +5644,7 @@ async fn an_inited_genesis_leader_cannot_lead_restored_voters() {
         all_said(running)
     );
     assert!(
-        !policy_fresh(&running[0].said()),
+        !ever_fresh(&running[0].said()),
         "the init'ed genesis leader's policy turned fresh, so it would serve\n{}",
         running[0].said()
     );
@@ -5744,7 +5669,7 @@ async fn an_inited_majority_beside_a_restored_genesis_leader_cannot_serve() {
     let deadline = std::time::Instant::now() + Duration::from_secs(30);
     let mut served = false;
     while !served && std::time::Instant::now() < deadline {
-        served = running.iter().any(|node| policy_fresh(&node.said()));
+        served = running.iter().any(|node| ever_fresh(&node.said()));
         std::thread::sleep(Duration::from_millis(100));
     }
     assert!(
