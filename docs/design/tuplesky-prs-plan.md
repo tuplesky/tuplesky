@@ -3,7 +3,7 @@
 **Status:** Review proposal, consolidated v1.5.  
 **Date:** 2026-09-24.  
 **Companion:** [TupleSky implementation design](tuplesky-design.md).  
-**Scope:** 223 implementation tasks with stable `task-*` identifiers. The `task-01` through `task-66`, `task-s01` through `task-s04`, `task-j01` through `task-j10`, `task-o01` through `task-o06`, `task-m01` through `task-m05`, `task-c01`, `task-c02`, `task-c03`, `task-d01` through `task-d110`, `task-d112`, `task-d113`, `task-d115` through `task-d129` and `task-q01` suffixes and prerequisites are preserved. v1.5 adds `task-d01` through `task-d04` from review of the open implementation PRs and of multi-host readiness, `task-d05` through `task-d17` from the Jepsen client's runs, `task-d18` through `task-d33` from a review against an external SwiftPaxos correctness checklist ([review record](tuplesky-checklist-review.md)), `task-d34` from what the protocol simulator of task-d30 found, `task-d35` through `task-d44` from a review of recovery time and storage integrity (an execution chain, a scrub, and voter replacement through a prepared transition, a staged learner, terminal recovery after the seal, serving across a transition and a running membership install), `task-d45` through `task-d50` from measuring the throughput of the Jepsen client's first unthrottled runs, `task-d51` from task-d46's long runs, `task-d52` and `task-d53` from a profile of the domain thread after task-d46, `task-d54` from the Jepsen runs of task-d50, `task-d55` through `task-d57` from the Jepsen runs of task-j06, `task-d58` through `task-d61` from a profile of five voters' CPU per operation, `task-d62` through `task-d65` from a consolidated review against the reference SwiftPaxos, `task-d66` from the Jepsen runs of task-d51, `task-d67` from a Jepsen run on #98 that made no fast decision, `task-d68` from task-d62's counts after a leader change, `task-d69` from a profile of a follower's loop, `task-d70` from the Jepsen runner's profile of the transport's workers, `task-d71` from the protocol simulator's first 1,000-seed sweep, `task-d72` through `task-d75` from comparing a command's cost with etcd's on one host, `task-d76` from a Jepsen run that killed the leader, `task-d77` through `task-d81` from the protocol simulator with acknowledgements between followers lost, `task-d82` through `task-d84` from the Jepsen runs of the #173 carry, `task-d85` from the protocol simulator on task-d74's routing, `task-d86` through `task-d92` from planning the whole gap to etcd on #174, `task-d106` and `task-d107` from the task-d72 batch's register-kill run, `task-d108` and `task-d109` from the runs after it, `task-d110` from an audit of the walks a turn makes over history, `task-d113` from a profile of the materializer, `task-d115` from the owner's batching rule, `task-d116` from a restarted voter's boot in a fault run, `task-d117` from its proposal 2, `task-d118` from a security review of a replicated limit's change, `task-d119` from the protocol simulator's sweep on #269, `task-d120` from task-d119's give-ups, `task-d121` from the cases task-d120 leaves open, `task-d122` from finding 5(c) of the external review, `task-d123` from the first sweep with task-d121's rule on, `task-d124` from the same sweep's `IncompatibleAccepted` stops, `task-d125` from review of the sweep's seed 19/3/507, `task-d126` through `task-d129` from TIP-0001's performance audit ([`tip-0001-perf.md`](../tip-0001-perf.md), #364, #365), and moves committed key replacement from `task-58` to `task-m03`; the changes are listed under [Gate checklist and deferred work](#gate-checklist-and-deferred-work). Task IDs are not GitHub pull-request or issue numbers. One implementation PR corresponds to one task; its GitHub-assigned number is recorded separately. No baseline, supplement or separate amendment is needed.
+**Scope:** 235 implementation tasks with stable `task-*` identifiers. The `task-01` through `task-66`, `task-s01` through `task-s04`, `task-j01` through `task-j10`, `task-o01` through `task-o06`, `task-m01` through `task-m05`, `task-c01`, `task-c02`, `task-c03`, `task-d01` through `task-d110`, `task-d112`, `task-d113`, `task-d115` through `task-d129`, `task-d132` through `task-d143` and `task-q01` suffixes and prerequisites are preserved. v1.5 adds `task-d01` through `task-d04` from review of the open implementation PRs and of multi-host readiness, `task-d05` through `task-d17` from the Jepsen client's runs, `task-d18` through `task-d33` from a review against an external SwiftPaxos correctness checklist ([review record](tuplesky-checklist-review.md)), `task-d34` from what the protocol simulator of task-d30 found, `task-d35` through `task-d44` from a review of recovery time and storage integrity (an execution chain, a scrub, and voter replacement through a prepared transition, a staged learner, terminal recovery after the seal, serving across a transition and a running membership install), `task-d45` through `task-d50` from measuring the throughput of the Jepsen client's first unthrottled runs, `task-d51` from task-d46's long runs, `task-d52` and `task-d53` from a profile of the domain thread after task-d46, `task-d54` from the Jepsen runs of task-d50, `task-d55` through `task-d57` from the Jepsen runs of task-j06, `task-d58` through `task-d61` from a profile of five voters' CPU per operation, `task-d62` through `task-d65` from a consolidated review against the reference SwiftPaxos, `task-d66` from the Jepsen runs of task-d51, `task-d67` from a Jepsen run on #98 that made no fast decision, `task-d68` from task-d62's counts after a leader change, `task-d69` from a profile of a follower's loop, `task-d70` from the Jepsen runner's profile of the transport's workers, `task-d71` from the protocol simulator's first 1,000-seed sweep, `task-d72` through `task-d75` from comparing a command's cost with etcd's on one host, `task-d76` from a Jepsen run that killed the leader, `task-d77` through `task-d81` from the protocol simulator with acknowledgements between followers lost, `task-d82` through `task-d84` from the Jepsen runs of the #173 carry, `task-d85` from the protocol simulator on task-d74's routing, `task-d86` through `task-d92` from planning the whole gap to etcd on #174, `task-d106` and `task-d107` from the task-d72 batch's register-kill run, `task-d108` and `task-d109` from the runs after it, `task-d110` from an audit of the walks a turn makes over history, `task-d113` from a profile of the materializer, `task-d115` from the owner's batching rule, `task-d116` from a restarted voter's boot in a fault run, `task-d117` from its proposal 2, `task-d118` from a security review of a replicated limit's change, `task-d119` from the protocol simulator's sweep on #269, `task-d120` from task-d119's give-ups, `task-d121` from the cases task-d120 leaves open, `task-d122` from finding 5(c) of the external review, `task-d123` from the first sweep with task-d121's rule on, `task-d124` from the same sweep's `IncompatibleAccepted` stops, `task-d125` from review of the sweep's seed 19/3/507, `task-d126` through `task-d129` from TIP-0001's performance audit ([`tip-0001-perf.md`](../tip-0001-perf.md), #364, #365), `task-d132` through `task-d143` from TIP-0002's verification proposal ([`tip-0002-verification.md`](../tip-0002-verification.md), #381, #382), and moves committed key replacement from `task-58` to `task-m03`; the changes are listed under [Gate checklist and deferred work](#gate-checklist-and-deferred-work). Task IDs are not GitHub pull-request or issue numbers. One implementation PR corresponds to one task; its GitHub-assigned number is recorded separately. No baseline, supplement or separate amendment is needed.
 
 ## How to use this plan
 
@@ -86,6 +86,7 @@ Reference single-store and fixed-membership compositions are early increments, n
 | task-d124 | From the same sweep (#313): ten seeds of rows 19, 22 and 23 stopped a voter's campaign as `IncompatibleAccepted`, all fenced and none with the fence off. The simulator's fence refused a batch holding a committed command's row and kept the execution group queued behind it, which went durable; after a restart the voter reported the execution under the older row, a state `coordd`'s journal does not reach | Simulator fidelity; no known `coordd` path, so not an alpha gate (the lead on #312) |
 | task-d125 | From review of seed 19/3/507 (#312): a selection re-proposed a command decided, executed and forgotten by the voters that executed it, which a COMMIT entry it carried named, and the command was decided a second time. A re-proposal stood in for any dependency | Correctness; an alpha gate (the lead on #312) |
 | task-d126 through task-d129 | From TIP-0001 (#364's audit, #365): the local image's chunks streamed to disk, a voter's heap profiled and the projection's cache sized, consensus tables kept in slabs, and a peer's stream kept open across turns with answers handed to one worker | After the replay default (task-j06's gate) and task-d51's strict cadence; task-d126 before task-d127; task-d128 and task-d129 each in its own pair on the head of the day; none an alpha gate |
+| task-d132 through task-d143 | From TIP-0002 (#381, #382): the protocol simulator in a checked release profile, the collector spec aligned with the learners, a bounded model that decides Section 4.9's residual, trace checks, Kani on the kernel, Verus on the outbox, the kernel, the replica machines and the runtime boundary, the journal's purge made durable before it has a caller, a system-level proof, and safety tests retired property by property | task-d132 and task-d133 now; task-d134 through task-d137 now, on the per-command protocol; task-d138 after task-d137's pilot (its V2c step after task-d134); task-d139 after task-d138's re-plan gate and task-d115's step-4 decision; task-d143 only after task-d142 and a release of side-by-side sweeps; none an alpha gate |
 | task-q01 | Combined durable WAN/Kine qualification | Required before task-66 |
 
 ```mermaid
@@ -337,6 +338,18 @@ This is a workstream overview; the individual prerequisites are authoritative. O
 | [task-d127](#task-d127) | Profile a voter's heap and size the projection's cache | task-d60, task-d126 |
 | [task-d128](#task-d128) | Keep the consensus tables in slabs | task-d60 |
 | [task-d129](#task-d129) | Keep a peer's stream open across turns, and hand answers to one worker | task-d61, task-d70 |
+| [task-d132](#task-d132) | Run the protocol simulator and the capped-`Sync` progress test in a checked release profile | task-d30, task-d33 |
+| [task-d133](#task-d133) | State the learners' evidence rules in the collector spec | task-d19, task-d34 |
+| [task-d134](#task-d134) | Model the protocol in Apalache, and decide Section 4.9's residual on the model | task-d30, task-d121, task-d125 |
+| [task-d135](#task-d135) | Check the protocol simulator's traces against the bounded model | task-d30, task-d134 |
+| [task-d136](#task-d136) | Check the kernel's panic sites and the outbox's release with Kani | task-d69 |
+| [task-d137](#task-d137) | Verify the outbox in Verus, and set up the proof toolchain | task-d45, task-d69 |
+| [task-d138](#task-d138) | Verify the pure kernel in Verus | task-d45, task-d134, task-d137 |
+| [task-d139](#task-d139) | Verify the replica machines in Verus | task-d45, task-d128, task-d138 |
+| [task-d140](#task-d140) | Verify the runtime, the collector and the storage boundary in Verus | task-d45, task-d139 |
+| [task-d141](#task-d141) | Make the journal's file purge durable before anything calls it | task-j05 |
+| [task-d142](#task-d142) | Prove the composed system's invariant in Verus | task-d45, task-d135, task-d139, task-d140 |
+| [task-d143](#task-d143) | Retire safety tests property by property | task-d33, task-d132, task-d142 |
 | [task-q01](#task-q01) | Produce the combined durable WAN/Kine qualification report | task-j07, task-j08, task-o06, task-m05, task-63, task-64, task-d45, task-d46, task-d47, task-d48, task-d49, task-d51, task-d52, task-d53 |
 
 ## Task specifications
@@ -2715,6 +2728,7 @@ The fresh-until instant can only be early: the loop's own check may find the pro
 - **The limit.** Where every voter holding such a command committed or executed is lost for good, or its executor's row is trimmed, every campaign is refused, and the domain cannot lead until one returns. The release notes list it.
 - **The residual.** A decided command forgotten by every reporter that held it committed, and named only by an uncommitted acceptance, is still re-proposed (task-d33's link). Section 4.9 states it.
 - **Not here.** The installer-side rule and W are on the beta list (owner's ruling, #312); the residual stays a known limit for alpha. Exporting the refusal counter, which `coordd` doesn't read, is a beta item too.
+- **The residual's next step** (TIP-0002 V0a, #382) is task-d134's bounded model. It searches for the residual and screens the beta candidates on it.
 
 **Acceptance:** A unit test in which a COMMIT entry naming a re-proposal held at PRE-ACCEPT, at ACCEPT or not at all is refused as `Behind`, an ACCEPT entry's still binds (task-d33), and a candidate holding the dependency committed or executed binds. A unit test in which the rule decides neither shape as nothing for a COMMIT entry, and decides it for an ACCEPT entry. A model test from seed 507's shape: the selection re-proposes the dependency beside the COMMIT entry with the rule on or off and never decides it as nothing, and a candidate that executed it carries it at COMMIT. Review's capacity-4 machine test and its variant without the install: b12 is given up as `Behind` on `y3` with the rule on and off, where the carry bound it. The executor, back, leads, carries `y3` at COMMIT under its decided dependencies and re-proposes nothing it decided; with it gone, every campaign is refused. Seeds 19/3/507 (fenced, with the rule off and on) and 19/3/2564 (rule off) are kept, catch-up off, and fail with the check reverted. Every model test and the simulator suite pass, with the rule on and off.
 
@@ -2813,6 +2827,7 @@ The fresh-until instant can only be early: the loop's own check may find the pro
 **Implement:** From TIP-0001 P2a (#365; prototype `claude/perf-poc-suite`, 606af483). Command and ledger entries are kept in generational arena slabs (`CommandSlab` in `commands.rs`, `LedgerSlab` in `summary.rs`) and addressed by dense local `u32` slots. `summary.rs`'s lookup-only maps are keyed by digest, as task-d60's step 3 did the leader's. Measured locally against the prototype's own base at 65,536-record checkpoints, followers' loops fell 6.8% (28 µs an operation) and ops/s rose 3.3% (2.1 to 5.3% over three pairs).
 - **The invariant is `digest.rs`'s:** no iteration of a `DigestMap` or `DigestSet` produces an effect. Every sequence an observer or the protocol sees is sorted on its cold path, and review checks each one: `follower.rs`'s released, demoted and held, `summary.rs`'s entries, `in_accept()` and `reclaim()`.
 - **Slots are local.** They never enter a frame, a record, a row or an image.
+- **TIP-0002's machine proofs** (task-d139, #382) are written on these slabs. The slabs' gain is read once, on this task's pairs; later proof-only PRs are held to no regression.
 
 **Acceptance:** These pass: `coord-sim`, `coord-consensus`'s unit and integration suites, and the release `activation` and `protocol_sim` suites. A protocol simulator sweep at the standing rows shows no new stops. In three pairs on the Jepsen runner against main at its default profile, followers' loop per command and the voters' CPU per operation fall, or the step is not kept (task-d60's rule).
 
@@ -2832,6 +2847,184 @@ The fresh-until instant can only be early: the loop's own check may find the pro
 **Acceptance:** `coord-transport`'s suites pass, with the 256-frame limit test kept and the mixed-version test added. A Jepsen faults run with partition and kill nemeses, which break streams mid-turn, is valid. In three pairs on the Jepsen runner, the tokio threads' CPU and the voters' CPU per operation fall.
 
 **Review boundary:** The peer plane's sender and receiver in `coord-transport`, and `serve.rs`'s answer hand-off. No change to frames or to the API plane's streams.
+
+<a id="task-d132"></a>
+### task-d132: Run the protocol simulator and the capped-`Sync` progress test in a checked release profile
+
+**Prerequisites:** task-d30, task-d33.  
+**Design:** None.
+
+**Implement:** From TIP-0002 §6.5 and §7 item 5 ([tip-0002-verification.md](../tip-0002-verification.md), #382). On the baseline run at 04260e0 (48982826840), `protocol_sim`'s debug seeds took 76.7% of the x86_64 Test step's 17,307 test-seconds, and one capped-`Sync` progress test in `activation.rs` took 9.5% (27.5 minutes). The other 527 `coord-consensus` tests took about 13 CPU-minutes. Nearly all of a PR's test time is in those two suites, and a profile change gets most of it back without removing a test.
+- **The profile.** `protocol_sim` and the progress test run optimized, with `debug_assertions` kept on for `coord-core` and `coord-consensus`, so `Outbox::walk`'s check and the machines' asserts still run. The PR uses a named profile or package overrides, and says which and why.
+- **What stays.** Every seed, row and `rule × fence` cell runs as now, in the PR job, in `protocol-sim-rule-on` and in the weekly sweep. No test is removed or skipped here. Retirement is task-d143's.
+- **The weekly sweep** already runs `--release` with `coord-consensus`'s debug assertions on, and its every-row job (debug checks) took 97 to 107 of its 120 minutes. Turning `coord-core`'s on there would add `Outbox::walk`'s check and cost it time, so its profile stays. Its headroom comes from sharding that job into matrix slices, in this task's second PR (#383 review).
+- **Run once.** `cargo xtask test` (nextest, and its `cargo test` fallback) leaves the two suites out of its debug pass and runs them under the checked profile, locally as in CI.
+
+**Acceptance:** Matched runs before and after give the Test step's time and each suite's test-seconds, recorded here. The TIP's per-seed figure (about 18 CPU-minutes down to 1 or less) is a projection until then. A guard removed from a machine, or a debug assert's condition inverted, still fails a simulator seed under the new profile. The rule-on job and the sweep run the same seeds as before.
+
+**Review boundary:** Cargo profiles, CI workflows, `xtask/src/main.rs` (and `.config/nextest.toml` if one is added) and `docs/build/ci.md`. No change to a test's body or to the code.
+
+<a id="task-d133"></a>
+### task-d133: State the learners' evidence rules in the collector spec
+
+**Prerequisites:** task-d19, task-d34.  
+**Design:** None. The spec is brought into line with the code.
+
+**Implement:** From TIP-0002 V0b (#382). The evidence section of `spec/collector-v1.md` counts `FastAck`s with matching dependencies toward a slow majority, and leaves out the dependency check on fast learning. `VoteSet::learned_by` and `VoteSet::learned_slow_by` (`vote.rs`) already require the leader's path and the same dependency set (`same_set`) for a fast decision (task-d34), and a leader proposal plus a majority of durable adoptions for a slow one (task-d19). The spec is rewritten to say what the code does. `vote.rs`'s module comment and `spec/swiftpaxos-mapping.md`'s fast-learning row carry the same drift (the path without the dependency set, and only C2), and are aligned in the same PR.
+
+**Acceptance:** Each rule in the section names the function that enforces it and a test that fails without it. The docs checks pass.
+
+**Review boundary:** `spec/collector-v1.md`, `spec/swiftpaxos-mapping.md` and `vote.rs`'s module comment. No code.
+
+<a id="task-d134"></a>
+### task-d134: Model the protocol in Apalache, and decide Section 4.9's residual on the model
+
+**Prerequisites:** task-d30, task-d121, task-d125.  
+**Design:** Section 4.9 if a candidate is adopted. A wire change also needs Section 11.7's mixed-version takeover tests.
+
+**Implement:** From TIP-0002 V0a and V1a (#382). A bounded TLA+ model, checked by Apalache, of the crash-recovering protocol with the collector and the read barrier. Its environment is TIP-0002 §3's:
+- **The network** is a bag within `Control` and across `Control` and `Bulk`. Frames may be dropped, duplicated or reordered, links cut one way, and paged reports or catch-up pages aborted mid-transfer.
+- **The early send** is `Leader::sends_early_to` exactly (task-d98), at three and at five voters, with a leader crash right after the third follower's adoption.
+- **Two kinds of frontier.** The journal and checkpoint frontiers `C <= M <= J` are kept apart from the executions `D <= E`. The model covers a promise-only sync (`J > 0` with `D = E = 0`) and a release ahead of its execution group's durability (`D < E`).
+- **Storage.** A crash may persist any prefix past the acknowledged one, and a live `Indeterminate` is reconciled.
+- **Section 5.4's axiom** (no wipe and rejoin, no rollback under the same replica and incarnation) is stated. A peer store's first contact is modelled apart from a mismatch (`peer_store.rs`).
+- **Calibration.** The model is accepted only when it reproduces the 141 kept seeds in `seeds.json` with each one's fix turned off, and seeds 19/3/507 and 19/3/2564 with task-d125's check off.
+- **The residual (#369 item 6).** With task-d125's check on, the model searches for task-d125's residual under both `decide_nothing` settings, and requires progress after healing. The residual is a decided command that every committed holder forgot and that only an uncommitted ACCEPT names. #312's beta candidates are then screened on the model: the wire label W, the installer-side rule with its campaign and catch-up liveness check, or explicit report or Sync evidence. Unbounded dependency carry and a blanket `Behind` on links below COMMIT were set aside on #312 and are not tried again. The outcome is either a regression that shows the history, with a candidate that closes it (its code is its own task), or an invariant showing the history can't be reached.
+- **A fix gates the proofs (#383 review).** If the model finds the history reachable, `H(reports)` doesn't hold of today's code. The fix's task is then a prerequisite of task-d139 and task-d142, and of task-d138's V2c step if it changes Ring 1's report, Sync or selection code.
+- **CI and tools.** A job that gates PRs joins `build-test.yml`, since the required `CI` check reads only its `HEAVY` jobs (`evaluate_gate.py`); otherwise it is scheduled. Apalache is pinned with its SHA-256 in `tools/manifest.toml` (Section 16.1) and checked by `install_tools.py` and `xtask check-tools`.
+
+**Acceptance:** The model, its configuration and the calibration table are in the repo. The table lists each seed, the fix toggled, and whether the model reproduced it. A CI job checks the model to its bound within a stated time. The residual's outcome is recorded in this entry and in Section 4.9.
+
+**Review boundary:** The model, its CI job, `tools/manifest.toml` and `docs/build/`. No change to the protocol's code.
+
+<a id="task-d135"></a>
+### task-d135: Check the protocol simulator's traces against the bounded model
+
+**Prerequisites:** task-d30, task-d134.  
+**Design:** None.
+
+**Implement:** From TIP-0002 V1b (#382). `protocol_sim.rs` writes a structured trace of each transition for rows 1 to 24 across the `rule × fence` cells, and a checker validates each trace as a behaviour of task-d134's model. The rows include task-d90's 19 to 22, task-d98's 18 and 23, and task-d106's 24. Counters show that each row's faults fired and that it healed, so a trace that skipped its faults doesn't count as checked.
+
+**Acceptance:** Every row's traces validate in CI on a sample of seeds. With a guard removed from a machine, the checker refuses a trace.
+
+**Review boundary:** The simulator's trace output and the checker. No change to the machines.
+
+<a id="task-d136"></a>
+### task-d136: Check the kernel's panic sites and the outbox's release with Kani
+
+**Prerequisites:** task-d69.  
+**Design:** None.
+
+**Implement:** From TIP-0002 V1c (#382), scoped by its review. At 04260e0, `coord-core` and `coord-consensus` have 100 `.unwrap()` and `.expect(` calls outside tests. 88 are in `follower.rs` (56), `leader.rs` (31) and `commands.rs` (1), which are Ring 2 and belong to task-d139. Twelve are in Ring 1's `coord-core` and `coord-consensus` modules and their codecs, and `coord-journal-api`, also Ring 1, has four more: three `.expect(` (`engine.rs`, `head.rs`) and one `panic!(` (`record.rs`). Kani harnesses show each of those sixteen unreachable, or the site is rewritten to return an error. A bounded harness checks that the outbox's indexed release equals `Outbox::walk` (task-d69), on the outbox as task-d130 left it.
+
+Kani joins CI as task-d134's job does: in `build-test.yml` if it gates PRs, and pinned in `tools/manifest.toml`.
+
+**Acceptance:** The harnesses run in CI within a stated time. Each harness fails on a mutant: an unreachable site made reachable, or an index that skips a send.
+
+**Review boundary:** Harnesses, Ring 1's panic sites, CI, `tools/manifest.toml` and `docs/build/`. No change to what a machine emits.
+
+<a id="task-d137"></a>
+### task-d137: Verify the outbox in Verus, and set up the proof toolchain
+
+**Prerequisites:** task-d45, task-d69.  
+**Design:** None. `docs/build/toolchain.md` and `docs/build/ci.md` describe the Verus job.
+
+**Implement:** From TIP-0002 V1d and §4.3 (#382). A pilot that sizes the rest: `outbox.rs`, as task-d130 left it with a durable floor for each lane, is verified against `Outbox::walk` as its spec.
+- **The proof toolchain stays apart from the build.** Production builds don't link `vstd`. Ghost code erases on standard `rustc` (`cfg(verus_keep_ghost)` or zero-dependency macros), so `cargo build --release -p coordd`, the `msrv` job (1.90) and `rustc 1.94.1` compile as now. A pinned Verus and Z3 run in a CI job that joins `build-test.yml`, since the required `CI` check reads only its `HEAVY` jobs (`evaluate_gate.py`). Verus, Z3 and `verusfmt` are pinned with their SHA-256 in `tools/manifest.toml` (Section 16.1) and checked by `install_tools.py` and `xtask check-tools`. `verusfmt` checks the `verus!` regions beside `cargo xtask fmt --check`. `xtask check-deps` and `deny.toml` take exceptions scoped to the proof cfg, and `check-deps --offline` stays green.
+- **The manifest.** Every `assume_specification` and `assume` is listed in a manifest that CI checks, and none appears outside it.
+- **What it measures:** lines of proof against lines of code, Z3's time, and its stability over repeated runs. These numbers size task-d138 and its re-plan gate.
+
+**Acceptance:** The outbox verifies in CI, and removing a guard from `release` fails it. The production build links no `vstd`, and command cost gates as before (task-d45). The ratio, the times and the stability are recorded here.
+
+**Review boundary:** `coord-core`'s outbox, the proof toolchain, CI, `tools/manifest.toml` and `docs/build/`. No change to what the outbox releases.
+
+<a id="task-d138"></a>
+### task-d138: Verify the pure kernel in Verus
+
+**Prerequisites:** task-d45, task-d134, task-d137.  
+**Design:** None.
+
+**Implement:** From TIP-0002 V2 (#382). Ring 1 is `coord-core`, the 17 pure `coord-consensus` modules and `coord-journal-api`: 8,274 lines at 04260e0. Each step is its own PR:
+- **V2a.** The outbox's four release conditions (Section 4.8), and the closure of `EstablishedResult` and `ReleasedResult`.
+- **V2b.** Quorum, phase, vote, ballot, graph (the path log's injectivity, with BLAKE3's collision resistance as an axiom), learner, speculation, catch-up, feature and replay.
+- **V2c.** S2 and S4 for `select_counted` and `entry_order`, under both `decide_nothing` settings, assuming `CONSERVATIVE_KEY` and `H(reports)`. `SelectionCounts::unreported_undecided` stays executable, since it drives task-d121's condition 5. `model.rs`'s scenarios stay, as witnesses that real histories meet `H(reports)`.
+- **V2d.** Floor, handoff (S6) and the journal API's frontiers.
+- **What `vstd` lacks.** 225 calls to `BTreeMap` and `BTreeSet` methods that `vstd` doesn't specify, and 86 uses of `chain`, `flat_map` and `filter_map`, are rewritten as loops or listed in the manifest. `DigestMap` gets a spec with no iteration.
+- **The re-plan gate.** From task-d137's and this task's measured ratio and Z3 times, and task-d115's step-4 decision, Rings 2 and 3 are re-estimated before task-d139 starts. The TIP's estimate is 80,000 to 120,000 lines of proof, at 4 to 6 times the code. The owner decides whether task-d139 goes ahead.
+
+**Acceptance:** Each step verifies in CI with no `assume` outside the manifest. For each property, a guard-removal mutant fails the proof. Command cost gates each PR (task-d45). The re-plan estimate is recorded here.
+
+**Review boundary:** Ring 1's modules and their specs. No change to messages, rows or the source rule.
+
+<a id="task-d139"></a>
+### task-d139: Verify the replica machines in Verus
+
+**Prerequisites:** task-d45, task-d128, task-d138.  
+**Design:** None.
+
+**Implement:** From TIP-0002 V3a (#382). Ring 2 is `commands.rs`, `leader.rs` and `follower.rs`: 10,342 lines at 04260e0. It starts after task-d138's re-plan gate and task-d115's step-4 decision. If the batching rule's step 5 goes ahead, the frames' flagged suffix gets its own refinement proof, with Section 11.7's mixed-version takeover tests.
+- **On slabs.** The tables proved are task-d128's `CommandSlab` and `LedgerSlab`.
+- **What it proves.** `CommandTable` keeps `CONSERVATIVE_KEY`'s chains across `reclaim`. The leader and the follower establish the facts about a replica that `H(reports)` needs. S8: a command is forgotten only once its execution group is durable (`position <= D`). S8 is stated against task-d131's pruned prefix of execution ordinals and task-d27's trim of history, as they stand when this starts.
+- **The panic sites.** Ring 2's 88 `.unwrap()` and `.expect(` calls, and `follower.rs`'s two `unreachable!(`, are proved unreachable or rewritten.
+- **Pipelining stays** (task-d89, task-d90, task-d98). Un-synced prefixes are ghost state.
+
+**Acceptance:** As task-d138's, per property. The machines' suites and the simulator pass unchanged.
+
+**Review boundary:** Ring 2. No change to messages, rows or what the machines emit.
+
+<a id="task-d140"></a>
+### task-d140: Verify the runtime, the collector and the storage boundary in Verus
+
+**Prerequisites:** task-d45, task-d139.  
+**Design:** None.
+
+**Implement:** From TIP-0002 V3b (#382). Ring 3 is 9,585 lines at 04260e0. It covers the collector's four `OutcomeV1::Ok` paths (S5), `ReadBarrier`, `Node`'s `executions_durable_through` and its live `Indeterminate` reconcile, `peer_store.rs`'s first contact against a mismatch, and `RecoveredProtocol` with `JournaledStore::attach`. It discharges S7, S8 and S9.
+
+**Acceptance:** As task-d138's, per property. The collector's, daemon's and storage's suites pass unchanged.
+
+**Review boundary:** Ring 3. The in-house TCB (`coord-state`, the rest of storage and the daemon, checkpoint and membership) stays qualified by its tests.
+
+<a id="task-d141"></a>
+### task-d141: Make the journal's file purge durable before anything calls it
+
+**Prerequisites:** task-j05.  
+**Design:** Section 17.15, with the journal engine's contract.
+
+**Implement:** From TIP-0002 §3.2 item 4 and V3c (#382, #369 item 7). `RaftEngineJournal::maintain` is the only caller of raft-engine's `purge_expired_files`, and nothing in production calls it (`guard.rs`). A purge unlinks files without syncing the directory, so after a power cut a purged file can come back. Before any production caller:
+- the wrapper syncs the journal's directory after a purge;
+- `coord-journal-faultkit` models an unlink that isn't durable;
+- a test reopens with the purged files back and recovers the same prefix, or refuses by name.
+
+The engine's contract is written where the storage claim is: a failed sync panics, and that is a fail-stop through `ThreadAppender::ended` and the poisoned mutex, with the prefix validated on reopen. Until this task lands, the claim leaves the purge out.
+
+**Acceptance:** The three items above pass. The first PR that calls `maintain()` in `coordd` names this task as done.
+
+**Review boundary:** The journal's wrapper, its faultkit and the contract's text.
+
+<a id="task-d142"></a>
+### task-d142: Prove the composed system's invariant in Verus
+
+**Prerequisites:** task-d45, task-d135, task-d139, task-d140.  
+**Design:** None.
+
+**Implement:** From TIP-0002 V3d (#382). The composed transition system is written in Verus as `Init` and `Next`: the voters, the `Control` and `Bulk` bag, storage with `C <= M <= J` and `D <= E`, and crash and restart. A global inductive invariant discharges `H(reports)` across ballots, early proposals and crashes. From it come S1 to S9 and the linearizability of client histories, modulo the in-house and physical TCB. There is one prover: TLA+ stays bounded (task-d134, task-d135), with no TLAPS or Lean copy.
+
+**Acceptance:** The proof checks in CI with no `assume` outside the manifest. For each property, a guard-removal mutant fails it. `model.rs`'s witnesses and task-d135's traces meet its premises: an executable harness evaluates the Verus spec's `H(reports)` premises (executable twins of its `spec fn`s, proved equal to them) over the states those scenarios and traces reach.
+
+**Review boundary:** The system-level spec and its proof.
+
+<a id="task-d143"></a>
+### task-d143: Retire safety tests property by property
+
+**Prerequisites:** task-d33, task-d132, task-d142.  
+**Design:** None.
+
+**Implement:** From TIP-0002 §6.5 (#382). A table maps each candidate test to the theorem that covers it (S1 to S9), that theorem's premises, the integration checks that remain, and a guard-removal control that fails the proof. A test leaves only through that table, and only after task-d140's and task-d142's proofs have run beside the weekly sweep for one full release.
+- **Never retired:** progress and liveness tests (the capped-`Sync` test, oracles 5 and 6), budgets, `differential.rs`, `model.rs`'s scenarios, and `negative_controls.sh`'s `CASES`, where a check refuses a removal. A `rule × fence` smoke matrix also stays: catch-up, rows 1 to 24 and the `seeds.json` seeds, with counters showing that faults and healing fired.
+
+**Acceptance:** The table, the release's side-by-side record, and a mutation control for each removal. Any claim about CI time is measured on matched runs.
+
+**Review boundary:** Tests and CI. No change to code.
 
 <a id="task-q01"></a>
 ### task-q01: Produce the combined durable WAN/Kine qualification report
@@ -5103,6 +5296,7 @@ From the owner's rule, given on #185 by the lead: "Journal and store are for rec
   - Lever 8 carries the fix for task-d97's run-queue sample, which is 35 of the leader loop's 55 syscalls a turn.
   - Lever 5 is reshaped into proposal 1's first step: one read view a turn.
 - **Option 3 and the leader log wait for the owner,** with the document's Sections 6.2 and 6.3.
+- **The frame decision's step-4 go/no-go also opens TIP-0002's machine proofs** (task-d139, #382). Until then the proofs take the per-command protocol as their reference. If step 5 goes ahead, task-d139 adds a refinement for the frames' flagged suffix.
 
 **Acceptance.**
 - **The document is reviewed against the audit and the profiles it cites.**
@@ -5928,6 +6122,16 @@ G3 requires task-43/transitive prerequisites, G4 task-48, G5 checkpoint/replacem
 - **B2 of the batching rule** (Section 10.7, the frame decision) stays deferred. The audit's call graph bounds what it can remove at 0.11 to 0.13 ms an operation of loop CPU, so at the rule's usual realization it sits in the "back to owner" band. Its step-0 pair runs after task-d117 step 4.
 - **Phase 3, the projection's engine, is not planned.** The TIP's in-memory engine (`MemEngine`, Option A) gained 6% on tuned redb at 30 callers, and it held 454 to 594 MiB of `VmRSS`, 6.7 to 7.5 times etcd-tls's. It would need streamed images (task-d126), MVCC compaction in memory and a heap-profiled budget first. `coord-storage-fjall` stays test-only. A new physical engine stays a non-goal (below), and any move on it starts with a design amendment.
 - **Design changes:** task-d126 through task-d128 change no design. task-d129 changes `coord-transport`'s stream contract, and `spec/wire-v1.md` if that states a stream's lifetime.
+
+**TIP-0002 amendment, from a formal verification proposal** (#381; [TIP-0002](../tip-0002-verification.md), #382, merged Dec 13 after Astra's and Fable's reviews and its second revision). The protocol's core is sans-I/O, `no_std` and free of `unsafe`, which suits Verus. The TIP proves it in rings and keeps the runtime as it is: no de-pipelining and no functional copies of state. Each phase maps to a task:
+- **Now, apart from the proofs:** the checked release profile for `protocol_sim` and the capped-`Sync` progress test (task-d132), and the collector spec's evidence rules (task-d133, V0b).
+- **V0a and V1:** task-d134's bounded model decides Section 4.9's residual (#369 item 6). task-d135 checks the simulator's traces against it, task-d136 runs Kani on Ring 1, and task-d137 pilots Verus on the outbox and sets up the toolchain. All four start now, on the per-command protocol.
+- **V2:** task-d138 verifies Ring 1. Its re-plan gate re-estimates Rings 2 and 3 from measured ratios before anything further starts.
+- **V3:** task-d139 (Ring 2) waits for that gate, for the frame decision's step 4, and for any fix task-d134 finds the residual needs (which also gates task-d142, and task-d138's V2c if it changes Ring 1), and is proved on task-d128's slabs. Then task-d140 (Ring 3) and task-d142 (the composed system). task-d141 owns the journal purge's entry gate (#369 item 7).
+- **Retirement:** task-d143, only after task-d142 and a release of sweeps run beside the proofs. Until then no safety test leaves.
+- **Gates for every verification PR:** command cost (task-d45's gate), and for the slab PR its own pairs; a guard-removal mutant for each property; no `assume` outside the manifest; production builds without `vstd`.
+- **Order against the performance work:** task-d132 and task-d133 any time. task-d136's and task-d137's outbox is the one task-d130 leaves. task-d139's forgetting rule is stated against task-d131 and task-d27 as they stand. None of these tasks is an alpha gate, and task-d134's residual stays a beta item, as task-d125 says.
+- **Design changes:** task-d134 amends Section 4.9 if a candidate is adopted, with Section 11.7's tests for a wire change. task-d141 amends Section 17.15 with the journal engine's contract. task-d133 changes `spec/collector-v1.md` to match the code. The rest change no design.
 
 **task-d123 follow-ups.** Tracked, not alpha gates unless review makes them so. Both are built, each failing as meant without task-d123's arm in the path check's walk:
 - a machine-level test driving a `Follower` and a `Leader` through seed 771's schedule, so the path check is exercised through the machines' own reports rather than hand-built ones (review test 4): `task_d123_a_fast_decision_after_an_acceptance_past_the_members_record_is_kept` in `coord-consensus`'s activation tests, with task-d121's rule on and off;
