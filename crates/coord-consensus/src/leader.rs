@@ -5056,4 +5056,64 @@ mod tests {
         assert_eq!(leader.ledger.sweeps(), before + 2, "once half was executed");
     }
 
+    /// #328's item 3: the leader's gate for a submission over a nothing
+    /// it holds below COMMIT (task-d121, #325), at PRE-ACCEPT and demoted.
+    /// C5b's model test reaches it at ACCEPT
+    /// (`a_retry_before_the_decision_is_held_at_a_leader_and_a_follower_and_d_commits_with_its_payload`);
+    /// a leader accepts what it proposes as it proposes it, so only a
+    /// record it holds from elsewhere is below that, and nothing outside
+    /// the crate can place one. Held, the submission is neither refused
+    /// nor admitted: no batch, no send, no binding, and its payload isn't
+    /// taken. Committed, the same submission is refused as
+    /// `DecidedNothing`.
+    ///
+    /// Control (by mutation): with the `undecided_nothing` branch taken
+    /// out, the leader answers the submission at PRE-ACCEPT with a
+    /// refusal, which a later ballot that commits the command would
+    /// contradict, and the first assertion fails.
+    #[test]
+    fn a_submission_over_a_nothing_the_leader_holds_below_accept_is_held() {
+        let (frame, c) = request(1);
+        let keys = vec![CONSERVATIVE_KEY.to_vec()];
+        let held = |leader: &mut Leader, at: &str| {
+            let sends = leader.pending_sends();
+            let effects = leader.propose(&frame, None);
+            assert!(effects.is_empty(), "{at}: {effects:?}");
+            assert_eq!(
+                leader.take_rejections(),
+                vec![Rejection::HeldOverNothing(c)],
+                "{at}"
+            );
+            assert_eq!(leader.pending_sends(), sends, "{at}: something was sent");
+            assert!(!leader.proposals.contains_key(&c), "{at}: proposed");
+            assert!(!leader.payloads.contains_key(&c), "{at}: payload taken");
+            assert!(leader.bindings.is_empty(), "{at}: bound");
+            let record = leader.table.record(&c).expect("held");
+            assert!(record.is_nothing(), "{at}: {record:?}");
+        };
+
+        let mut leader = booted();
+        leader
+            .table
+            .initialize(c, NOTHING_ADMISSION, keys.clone())
+            .unwrap();
+        assert_eq!(leader.table.phase_of(&c), Some(Phase::PreAccept));
+        held(&mut leader, "PRE-ACCEPT");
+
+        let mut leader = booted();
+        leader.table.initialize(c, NOTHING_ADMISSION, keys).unwrap();
+        leader.table.accept(c, Vec::new()).unwrap();
+        assert!(leader.table.demote(&c), "demoted");
+        assert_eq!(leader.table.phase_of(&c), Some(Phase::PreAccept));
+        held(&mut leader, "demoted");
+
+        // Decided, the same submission is refused, and still not taken.
+        leader.table.accept(c, Vec::new()).unwrap();
+        leader.table.commit(c).unwrap();
+        let effects = leader.propose(&frame, None);
+        assert!(persisted(&effects).is_empty(), "{effects:?}");
+        assert_eq!(leader.take_rejections(), vec![Rejection::DecidedNothing(c)]);
+        assert!(!leader.proposals.contains_key(&c));
+        assert!(!leader.payloads.contains_key(&c));
+    }
 }
