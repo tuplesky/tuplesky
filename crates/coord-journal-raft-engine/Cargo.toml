@@ -15,7 +15,10 @@ role = "production"
 coord-types.workspace = true
 coord-core.workspace = true
 coord-journal-api.workspace = true
-raft-engine.workspace = true
+# `internals` exposes the engine's `LogQueue`, so the open can ask which
+# files the engine reads (task-d141). It is an empty feature: no code or
+# dependency comes with it.
+raft-engine = { workspace = true, features = ["internals"] }
 serde = { workspace = true, features = ["std"] }
 postcard.workspace = true
 

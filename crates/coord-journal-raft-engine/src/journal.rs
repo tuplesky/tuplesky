@@ -594,7 +594,6 @@ impl<F: FileSystem + DirSync> RaftEngineJournal<F> {
         // follows is durable before the group is written, as `create` and
         // a rotation already make it.
         engine.sync().map_err(|e| OpenError::Engine(redact(&e)))?;
-        remove_stale_files(dir, &*file_system)?;
         let row = match engine.get(METADATA_REGION, IDENTITY_KEY) {
             None => return Err(OpenError::NotInitialized),
             Some(bytes) => match decode_value(&bytes) {
@@ -706,6 +705,9 @@ impl<F: FileSystem + DirSync> RaftEngineJournal<F> {
                 },
             );
         }
+        // Only once the journal has validated: an open that refuses it
+        // leaves every file where it was.
+        remove_stale_files(&engine, dir, &*file_system)?;
         Ok(Self::assemble(
             engine,
             guard,
@@ -820,9 +822,10 @@ impl<F: FileSystem + DirSync> RaftEngineJournal<F> {
     /// only a fresh open recovers it.
     pub fn maintain(&self) -> Result<Vec<StorageStreamId>, JournalError> {
         let mut inner = self.lock()?;
-        let before = log_files(&self.dir).map_err(|e| {
-            JournalError::new(JournalErrorClass::Io, format!("journal directory: {e}"))
-        })?;
+        // For the count only: where either listing fails, the directory is
+        // synced all the same (#392 review), so a listing that keeps
+        // failing costs a sync a purge, never a deletion left undurable.
+        let before = log_files(&self.dir).ok();
         inner.guard.set_purging(true);
         let purge = inner.engine.purge_expired_files();
         inner.guard.set_purging(false);
@@ -835,10 +838,12 @@ impl<F: FileSystem + DirSync> RaftEngineJournal<F> {
             }
         };
         // A file listed before and gone now was deleted by the purge; a
-        // rewrite file it created is not one. Where the listing fails, the
+        // rewrite file it created is not one. Where a listing fails, the
         // directory is synced all the same.
-        let purged = log_files(&self.dir).map(|after| before.difference(&after).count() as u64);
-        if !matches!(purged, Ok(0)) {
+        let purged = before
+            .zip(log_files(&self.dir).ok())
+            .map(|(before, after)| before.difference(&after).count() as u64);
+        if purged != Some(0) {
             if let Err(e) = self.file_system.sync_dir(&self.dir) {
                 let reason = format!("directory sync after a purge failed: {}", redact(&e));
                 inner.fail_stop = Some(reason.clone());
@@ -857,47 +862,54 @@ impl<F: FileSystem + DirSync> RaftEngineJournal<F> {
 /// directory (task-d141).
 ///
 /// The engine reads, of each queue, the files after the last gap in
-/// their sequence (`pipe_builder.rs`) and leaves the ones before it on
-/// disk, unread. Only a purge's deletions that a crash undid in part can
-/// leave such a gap here: the files before it held entries the purge had
-/// already retired or rewritten, and no purge would delete them again,
-/// since the engine no longer knows them. So they are deleted here, by
-/// the engine's own rule, and only once the engine has opened over the
-/// rest.
-fn remove_stale_files<F: FileSystem + DirSync>(dir: &Path, fs: &F) -> std::io::Result<()> {
+/// their sequence (`pipe_builder.rs`), and leaves the ones before it on
+/// disk, unread and unopened. Only a purge's deletions that a crash undid
+/// in part can leave such a gap here: the files before it held entries
+/// the purge had already retired or rewritten, and no purge would delete
+/// them again, since the engine no longer knows them.
+///
+/// Which files those are is the engine's answer, not a second reading of
+/// the directory: each queue's first live file (`Engine::file_span`), and
+/// a regular file of the queue's name below it. Anything else, a
+/// directory named like a log file included, is left alone (#392 review).
+/// It runs once the journal has validated, so an open that refuses the
+/// directory deletes nothing.
+fn remove_stale_files<F: FileSystem + DirSync>(
+    engine: &Engine<TailGuard<F>>,
+    dir: &Path,
+    fs: &F,
+) -> Result<(), OpenError> {
+    use raft_engine::internals::LogQueue;
     let mut stale = Vec::new();
-    for suffix in ENGINE_FILE_SUFFIXES {
-        let mut seqs: Vec<u64> = Vec::new();
+    for (queue, suffix) in [
+        (LogQueue::Append, ENGINE_FILE_SUFFIXES[0]),
+        (LogQueue::Rewrite, ENGINE_FILE_SUFFIXES[1]),
+    ] {
+        let (first, _) = engine.file_span(queue);
         for entry in std::fs::read_dir(dir)? {
-            let name = entry?.file_name();
+            let entry = entry?;
+            let name = entry.file_name();
             let name = name.to_string_lossy();
             if let Some(seq) = name.strip_suffix(suffix)
                 && seq.len() == 16
                 && seq.bytes().all(|b| b.is_ascii_digit())
-                && let Ok(seq) = seq.parse()
+                && let Ok(seq) = seq.parse::<u64>()
+                && seq < first
+                && entry.path().is_file()
             {
-                seqs.push(seq);
+                stale.push(entry.path());
             }
         }
-        seqs.sort_unstable();
-        // The engine's rule: every file before the last gap is skipped.
-        let live = seqs
-            .windows(2)
-            .rposition(|pair| pair[1] - pair[0] != 1)
-            .map_or(0, |i| i + 1);
-        stale.extend(
-            seqs[..live]
-                .iter()
-                .map(|seq| dir.join(format!("{seq:016}{suffix}"))),
-        );
     }
     if stale.is_empty() {
         return Ok(());
     }
+    stale.sort();
     for path in &stale {
         fs.delete(path)?;
     }
-    fs.sync_dir(dir)
+    fs.sync_dir(dir)?;
+    Ok(())
 }
 
 /// The engine's log files in `dir`, by name.

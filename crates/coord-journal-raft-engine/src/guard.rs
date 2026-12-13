@@ -407,10 +407,14 @@ fn later_file(path: &Path, seq: u64, suffix: &str) -> io::Result<bool> {
         return Ok(false);
     };
     for entry in std::fs::read_dir(dir)? {
-        let name = entry?.file_name();
+        let entry = entry?;
+        let name = entry.file_name();
+        // Only a regular file is one the engine reads (`pipe_builder.rs`
+        // skips anything else), so only one counts as a later file.
         if let Some((other, other_suffix)) = name.to_str().and_then(parse_log_name)
             && other_suffix == suffix
             && other > seq
+            && entry.path().is_file()
         {
             return Ok(true);
         }

@@ -310,7 +310,15 @@ fn check(shape: Shape, root: &Path, acked: &Acked, case: &str) {
         "{case}: head {head:?} past anything attempted ({:?})",
         acked.attempted
     );
-    if acked.through.is_some_and(|t| t.get() > shape.represented) {
+    if acked.retired {
+        // A retirement that returned is durable: the stream is retained
+        // from exactly what the pointer represents, never from below it.
+        assert_eq!(
+            from.get(),
+            shape.represented,
+            "{case}: a returned retirement, retained from {from:?}"
+        );
+    } else if acked.through.is_some_and(|t| t.get() > shape.represented) {
         assert!(
             from.get() <= shape.represented,
             "{case}: retained from {from:?}, past the pointer's {}",
@@ -630,4 +638,59 @@ fn a_crash_at_every_operation_around_a_wide_purge_keeps_every_acknowledged_recor
             Tail::SeededSectors(2),
         ],
     );
+}
+
+/// The open deletes only the files the engine skipped, below its first
+/// live file of each queue, and only once the journal has validated
+/// (#392 review). A directory named like a later log file, past a gap, is
+/// no file the engine reads, and doesn't make the live run look stale; an
+/// open refused for its identity deletes nothing.
+#[test]
+fn the_open_deletes_only_what_the_engine_skipped_and_only_after_validating() {
+    let shape = NARROW;
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("j");
+    let (ops, census_acked) = census(shape);
+    let plan = FaultPlan {
+        lie_on_dir_sync_at: Some(purge_dir_sync(&ops, &census_acked)),
+        crash_after: Some(census_acked.purge_ops.unwrap().1),
+        ..FaultPlan::default()
+    };
+    let (fs, shared) = FaultFs::new(plan);
+    let acked = workload(shape, &root, fs, &shared);
+    let mut back = shared.unsynced_deletes();
+    back.sort();
+    assert!(back.len() >= 2, "{back:?}: no gap to leave");
+    shared.materialize(Tail::All).unwrap();
+    // The lowest purged file back, the rest gone: a gap above it.
+    let stale = back[0].file_name().unwrap().to_owned();
+    for p in &back[1..] {
+        std::fs::remove_file(p).unwrap();
+    }
+    assert!(root.join(&stale).is_file());
+    let beyond = root.join("0000000000009999.raftlog");
+    std::fs::create_dir(&beyond).unwrap();
+    let held = log_files(&root);
+
+    let other = coord_journal_raft_engine::JournalIdentity {
+        replica: coord_types::ids::ReplicaId([0x55; 16]),
+        ..identity()
+    };
+    assert!(RaftEngineJournal::open_existing(&root, other, &shape.options()).is_err());
+    assert_eq!(log_files(&root), held, "a refused open deleted something");
+
+    for round in ["first open", "second open"] {
+        check(shape, &root, &acked, round);
+        assert!(
+            !root.join(&stale).exists(),
+            "{round}: the skipped file stays"
+        );
+        assert!(beyond.is_dir(), "{round}: the directory went");
+        let left: Vec<String> = held
+            .iter()
+            .filter(|n| n.as_str() != stale.to_str().unwrap())
+            .cloned()
+            .collect();
+        assert_eq!(log_files(&root), left, "{round}: a live file went");
+    }
 }
