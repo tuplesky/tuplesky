@@ -2879,6 +2879,8 @@ The fresh-until instant can only be early: the loop's own check may find the pro
 
 **Acceptance:** The table's tests and the protocol simulator's sweep, rule on and off, pass with debug assertions on. A long-run test executes 20,000 commands at capacity 16 and the map never holds more than four capacities of ordinals; mutants of the counter, the re-numbering guard, the pruned side of `executed_before` and the prune's condition each fail it. On task-d127's probe `CommandTable::note_execution` holds no growing live bytes. A pair reads CPU per operation within its spread.
 
+**Readings (Dec 13).** The protocol simulator at 100 seeds a row, release with debug assertions on, rule off and rule on: every row passes, and the assertion that two forgotten commands are never compared never fired. On task-d127's probe (160,000 operations, five voters, 8 MiB cache, jemalloc's profile, `replay`, on top of task-d130) `CommandTable::note_execution` holds 0.1 to 0.3 MiB at every voter, against 5.1 to 7.2 MiB with every ordinal kept; end `VmRSS` is 68 to 76 MiB, against 76 to 85 with task-d130 alone and 82 to 106 at task-d127.
+
 **Review boundary:** The command table's ordinals. No change to what is forgotten, reported or decided. The table's `history` (about 35 bytes an operation) stays until task-d27's trim, which bounds it with the rows.
 <a id="task-d132"></a>
 ### task-d132: Run the protocol simulator and the capped-`Sync` progress test in a checked release profile
