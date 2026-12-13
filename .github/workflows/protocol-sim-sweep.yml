@@ -43,11 +43,12 @@
 # task-d121's rule (`PROTOCOL_SIM_DECIDE_NOTHING=1`), which alpha's
 # genesis turns on, runs in a sweep of its own: every job above, sweep
 # and `checked`, with the rule on. A rule-on leg in the same run would
-# take it past GitHub's 256 jobs. Two ways start one: the
-# `decide_nothing` input of a dispatch, and the `run-sweep-rule-on` label
-# on a pull request. No schedule runs it yet: a weekly rule-on schedule
-# is added once the first rule-on sweep has passed (the owner's ruling on
-# #341). Each job's name says whether the rule is on.
+# take it past GitHub's 256 jobs. Three ways start one: the
+# `decide_nothing` input of a dispatch, the `run-sweep-rule-on` label on
+# a pull request, and the Wednesday schedule. The weekly rule-on schedule
+# follows the owner's ruling on #341: it was to be added once the first
+# rule-on sweep had passed, which it did on 2026-12-04 (#369). Each job's
+# name says whether the rule is on.
 #
 # The simulator fences each voter's store at its promises in about half
 # the seeds, by a fixed hash of the seed (`Fence::BySeed`), so every job
@@ -66,7 +67,7 @@ on:
     inputs:
       ref:
         description: "Branch, tag or commit to sweep"
-        default: "claude/batch-carry-d90-d99"
+        default: "main"
       seeds:
         description: "Seeds per row and size"
         default: "1000"
@@ -94,12 +95,18 @@ on:
         description: "One test for the `every row` debug-checks job to run alone (an exact name); empty, every test"
         default: ""
   schedule:
-    # Weekly (Sundays 04:41 UTC), apart from CI's Monday run.
+    # Weekly with the rule off (Sundays 04:41 UTC), apart from CI's Monday
+    # run, and weekly with the rule on (Wednesdays 04:41 UTC). A job reads
+    # which one started it from `github.event.schedule`, so a change to
+    # the Wednesday line must change the expressions that name it.
     - cron: "41 4 * * 0"
+    - cron: "41 4 * * 3"
   # GitHub takes `schedule` and `workflow_dispatch` only from the default
-  # branch, so these two start the copy on `main`. While `main` holds no
-  # code (#304), they check out the `ref` input: the carry branch by
-  # default, and on the schedule. A pull request reaches the sweep through
+  # branch, so these two start the copy on `main`. A schedule sweeps
+  # `main` itself, and a dispatch its `ref` input, `main` by default.
+  # (Until #356 put the code on `main`, both checked out the carry branch,
+  # and the Sunday run failed at checkout once that branch was deleted:
+  # run 49153604260.) A pull request reaches the sweep through
   # the `run-sweep` label: putting it on runs the sweep once on the pull
   # request's merge commit, at the defaults below, and taking it off and
   # putting it back runs it again and cancels the older run. The
@@ -118,14 +125,14 @@ permissions:
 # dispatched runs of one ref, with the rule on or off, wait for each other
 # rather than cancel.
 concurrency:
-  group: protocol-sim-sweep-${{ github.event.pull_request.number || inputs.ref || 'claude/batch-carry-d90-d99' }}-${{ github.event.label.name || format('rule-{0}', (inputs.decide_nothing) && 'on' || 'off') }}${{ inputs.fence_off && '-fence-off' || '' }}
+  group: protocol-sim-sweep-${{ github.event.pull_request.number || inputs.ref || 'main' }}-${{ github.event.label.name || format('rule-{0}', (inputs.decide_nothing || github.event.schedule == '41 4 * * 3') && 'on' || 'off') }}${{ inputs.fence_off && '-fence-off' || '' }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: "0"
   # "1" where this run is the rule-on sweep, empty otherwise.
-  DECIDE_NOTHING: ${{ (inputs.decide_nothing || github.event.label.name == 'run-sweep-rule-on') && '1' || '' }}
+  DECIDE_NOTHING: ${{ (inputs.decide_nothing || github.event.label.name == 'run-sweep-rule-on' || github.event.schedule == '41 4 * * 3') && '1' || '' }}
   # "1" where this run has the simulator's fence off, empty otherwise.
   FENCE_OFF: ${{ inputs.fence_off && '1' || '' }}
 
@@ -136,7 +143,7 @@ jobs:
   # job fails such a run before the matrix starts; with the rule off it
   # checks nothing.
   preflight:
-    name: preflight (rule ${{ (inputs.decide_nothing || github.event.label.name == 'run-sweep-rule-on') && 'on' || 'off' }})
+    name: preflight (rule ${{ (inputs.decide_nothing || github.event.label.name == 'run-sweep-rule-on' || github.event.schedule == '41 4 * * 3') && 'on' || 'off' }})
     if: github.event_name != 'pull_request' || github.event.label.name == 'run-sweep' || github.event.label.name == 'run-sweep-rule-on'
     runs-on: ubuntu-24.04
     timeout-minutes: 5
@@ -149,9 +156,9 @@ jobs:
       - id: checkout
         uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
         with:
-          # A dispatch checks out its `ref` input, and the schedule the
-          # carry branch; a labeled pull request, its merge commit (empty).
-          ref: ${{ inputs.ref || (github.event_name == 'schedule' && 'claude/batch-carry-d90-d99') || '' }}
+          # A dispatch checks out its `ref` input; a schedule, `main`, and a
+          # labeled pull request, its merge commit (both empty).
+          ref: ${{ inputs.ref || '' }}
           persist-credentials: false
       - name: The commit the matrix checks out, and the rule's variable
         env:
@@ -169,7 +176,7 @@ jobs:
           fi
 
   sweep:
-    name: row ${{ matrix.row }} (${{ matrix.catch-up }}, peer-ack loss ${{ matrix.peer-ack-loss || 'of the row' }}${{ inputs.fence_off && ', fence off' || '' }}, rule ${{ (inputs.decide_nothing || github.event.label.name == 'run-sweep-rule-on') && 'on' || 'off' }})
+    name: row ${{ matrix.row }} (${{ matrix.catch-up }}, peer-ack loss ${{ matrix.peer-ack-loss || 'of the row' }}${{ inputs.fence_off && ', fence off' || '' }}, rule ${{ (inputs.decide_nothing || github.event.label.name == 'run-sweep-rule-on' || github.event.schedule == '41 4 * * 3') && 'on' || 'off' }})
     if: github.event_name != 'pull_request' || github.event.label.name == 'run-sweep' || github.event.label.name == 'run-sweep-rule-on'
     needs: preflight
     runs-on: ubuntu-24.04
@@ -271,7 +278,7 @@ jobs:
             --exact "$ROW" --nocapture
 
   checked:
-    name: ${{ matrix.test == '' && inputs.checked_test || matrix.name }} (debug checks${{ inputs.fence_off && ', fence off' || '' }}, rule ${{ (inputs.decide_nothing || github.event.label.name == 'run-sweep-rule-on') && 'on' || 'off' }})
+    name: ${{ matrix.test == '' && inputs.checked_test || matrix.name }} (debug checks${{ inputs.fence_off && ', fence off' || '' }}, rule ${{ (inputs.decide_nothing || github.event.label.name == 'run-sweep-rule-on' || github.event.schedule == '41 4 * * 3') && 'on' || 'off' }})
     if: github.event_name != 'pull_request' || github.event.label.name == 'run-sweep' || github.event.label.name == 'run-sweep-rule-on'
     needs: preflight
     runs-on: ubuntu-24.04
