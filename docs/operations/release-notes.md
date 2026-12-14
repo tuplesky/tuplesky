@@ -26,11 +26,22 @@ edge.
   transaction that deletes a range, load all of their keys, as alpha
   did: a delete earlier in a transaction can remove keys a later read's
   page would hold.
-- **No rolling upgrade from a build before this.** A read that an older
-  build refuses as too large is answered by this one, so two voters on
-  either side of the change can record different results for the same
-  command, and catch-up stops on the difference. Stop every voter, then
-  start them all on the new build.
+- **Upgrading: stop every client, then bring every voter to the same
+  position.** A read that an older build refuses as too large, this
+  build answers. The refusal is a recorded result. A voter that executes
+  such a command on this build, after the others executed it on the
+  older one, records a different result, and its catch-up stops on the
+  difference (#400 review). Stopping every voter first is not enough on
+  its own: a voter that was behind executes what it missed on the build
+  it restarts on. So:
+  1. Stop every client and edge, so that nothing new is submitted, and
+     give the domain a few seconds to execute what it holds.
+  2. Stop every voter cleanly.
+  3. On each voter, run `coordd --config <node.toml> backup --out <dir>`
+     and read its `recovery_point position=` line. Every voter must show
+     the same position. If one is behind, start the voters again on the
+     older build, let it catch up, and go back to step 2.
+  4. Start every voter on the new build, then the clients.
 
 ## After alpha-rc1: the projection cache defaults to 32 MiB
 
