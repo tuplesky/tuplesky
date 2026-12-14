@@ -19,7 +19,8 @@ Alpha limit 11 is answered (#312 finding 3, #390, task-d146).
   page or with its frontier.
 - **A link that comes back reopens the probe.** When both of a voter's
   links to another voter are held again after they were not, it probes
-  again a second later, whatever it holds. Before, a voter healed from a
+  again within a second, whatever it holds. Links that keep coming back
+  never hold an ask off. Before, a voter healed from a
   partition asked again only if it held work it could not execute and
   its frontier stood still: one that crept up on the leader's re-sends a
   few commands at a time counted as keeping up, and took about 105 s to

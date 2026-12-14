@@ -599,23 +599,34 @@ impl Pacer {
 
     /// A link to another voter came back (#312 finding 3): what this voter
     /// knew of its standing may be out of date, since it heard nothing
-    /// while the link was down. It probes again, from the leader, once
-    /// [`STILL_FOR`] has passed, whatever it holds, until a donor answers.
-    /// Before, a voter cut off and healed asked again only if it held
-    /// work it could not execute, and one that crept through the leader's
-    /// re-sends a few commands at a time counted as keeping up.
+    /// while the link was down. It probes again, whatever it holds, until
+    /// a donor answers. Before, a voter cut off and healed asked again only
+    /// if it held work it could not execute, and one that crept through
+    /// the leader's re-sends a few commands at a time counted as keeping
+    /// up.
+    ///
+    /// A return can bring an ask forward, never push one back (Astra on
+    /// #409): a peer whose link comes back every half second must not hold
+    /// off this voter's ask of a stable leader. So the window, the last
+    /// ask and the donors' turn are kept as they stand. A probe already
+    /// running is left alone, but for one slowed to [`PROBE_RETRY`] or an
+    /// open chain slowed to [`CHAIN_RETRY`], which go back to
+    /// [`UNANSWERED`]'s period from their last ask. A voter level with a
+    /// donor probes again as soon as its window has run: at once, if it
+    /// held nothing on its last turn a second or more ago.
     pub fn reconnected(&mut self, now: Instant) {
-        self.probed = false;
-        self.probe_answers = None;
+        if self.probed {
+            self.probed = false;
+            self.probe_answers = None;
+            self.level_at = None;
+            self.level_due = None;
+        }
         self.probe_silent = None;
-        self.level_at = None;
-        self.level_due = None;
         self.chain_given_up = None;
         self.retrying = false;
-        self.asked = None;
-        self.declined = false;
-        self.unanswered = 0;
-        if let Some(at) = self.seen {
+        if self.still.is_none()
+            && let Some(at) = self.seen
+        {
             self.still = Some((at, now));
         }
         self.wanting = true;
@@ -1294,17 +1305,16 @@ mod tests {
         let t = t0 + STILL_FOR * 2;
         assert_eq!(level.due(t, answered, r(3), r(1), &voters), None);
         assert_eq!(level.next_deadline(), Some(t + LEVEL_CHECK));
+        // Its window began at its last turn, five seconds before the
+        // link came back: the deadline is past, and it asks at once.
         let back = t + Duration::from_secs(5);
         level.reconnected(back);
-        assert_eq!(level.next_deadline(), Some(back + STILL_FOR));
-        assert_eq!(level.due(back, answered, r(3), r(1), &voters), None);
+        assert_eq!(level.next_deadline(), Some(t + STILL_FOR));
+        assert_eq!(level.due(back, answered, r(3), r(1), &voters), Some(r(1)));
+        // Unanswered: again, until an answer.
+        assert_eq!(level.next_deadline(), Some(back + UNANSWERED));
         assert_eq!(
             level.due(back + STILL_FOR, answered, r(3), r(1), &voters),
-            Some(r(1))
-        );
-        // Unanswered: again, until an answer.
-        assert_eq!(
-            level.due(back + STILL_FOR * 2, answered, r(3), r(1), &voters),
             Some(r(1))
         );
         let again = Standing {
@@ -1343,7 +1353,12 @@ mod tests {
                     .map(|donor| (i, donor))
             })
             .collect();
-        assert_eq!(asked.first(), Some(&(44, r(1))), "{asked:?}");
+        assert!(
+            asked
+                .first()
+                .is_some_and(|(i, donor)| *i <= 44 && *donor == r(1)),
+            "{asked:?}"
+        );
         assert!(asked.len() >= 4, "{asked:?}");
         let answered = |i: u64| Standing {
             answers: 2,
@@ -1356,6 +1371,55 @@ mod tests {
                 "asked again at {i} after an answer"
             );
         }
+    }
+
+    /// Links that keep coming back never hold an ask off (Astra on #409):
+    /// a peer whose link returns every 250 ms, for a voter probing a
+    /// stable leader, neither moves the first ask back nor restarts the
+    /// donors' turn. Before, every return started the one-second window
+    /// over, and the voter asked nothing for as long as the returns came.
+    /// A return to a probe slowed to [`PROBE_RETRY`] brings its next ask
+    /// forward to [`UNANSWERED`]'s period.
+    #[test]
+    fn links_that_keep_coming_back_never_hold_an_ask_off() {
+        let voters = [r(1), r(2), r(3)];
+        let t0 = Instant::now();
+        let tick = Duration::from_millis(250);
+        let mut pacer = Pacer::default();
+        let mut asked = Vec::new();
+        for i in 0..24u32 {
+            let at = t0 + tick * i;
+            pacer.reconnected(at);
+            if let Some(donor) = pacer.due(at, standing(5, false), r(3), r(1), &voters) {
+                asked.push((i, donor));
+            }
+            pacer.reconnected(at + tick / 2);
+        }
+        // An ask a second, from one second in, the leader first and then
+        // the others in turn, returns or not.
+        assert_eq!(
+            asked,
+            vec![(4, r(1)), (8, r(1)), (12, r(1)), (16, r(2)), (20, r(1))],
+            "{asked:?}"
+        );
+        // Past its round the probe holding nothing would slow to
+        // `PROBE_RETRY`, but each return brought its next ask back to a
+        // second after its last. With no return, it slows.
+        assert_eq!(pacer.next_deadline(), Some(t0 + tick * 20 + UNANSWERED));
+        let last = t0 + tick * 24;
+        assert_eq!(
+            pacer.due(last, standing(5, false), r(3), r(1), &voters),
+            Some(r(2))
+        );
+        assert_eq!(pacer.next_deadline(), Some(last + PROBE_RETRY));
+        // A return brings the next ask to a second from the last.
+        pacer.reconnected(last + tick);
+        assert_eq!(pacer.next_deadline(), Some(last + UNANSWERED));
+        assert!(
+            pacer
+                .due(last + UNANSWERED, standing(5, false), r(3), r(1), &voters)
+                .is_some()
+        );
     }
 
     #[test]

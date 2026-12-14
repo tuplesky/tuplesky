@@ -519,6 +519,18 @@ impl Cluster {
         }
     }
 
+    /// `step` of simulated time for voter `i`'s catch-up pacer alone, as
+    /// `coordd`'s loop gives it a turn between seconds.
+    fn pace(&mut self, i: usize, step: Duration) {
+        self.now += step;
+        let now = self.now;
+        let mut pacer = std::mem::take(&mut self.pacers[i]);
+        let out = self.voters[i].catch_up(&mut pacer, now).expect("asked");
+        self.pacers[i] = pacer;
+        self.carry(i, out);
+        self.settle();
+    }
+
     /// One simulated second of load.
     fn second(&mut self) {
         for _ in 0..RATE {
@@ -885,6 +897,53 @@ fn a_voter_healed_into_a_quiet_domain_asks_again_when_its_links_return() {
             "{what}: the level check did not find r2 behind"
         );
     }
+}
+
+/// Astra on #409: links that keep coming back must never hold an ask
+/// off. The same quiet heal, the leader muted, with a peer's links coming
+/// back every half second and the voter's loop turning every quarter: r2
+/// asks within a second and a quarter of the heal and is level within
+/// five. Before, each return started its one-second window over, and
+/// after 70 simulated seconds it had asked nothing and stood at 41 of
+/// 141.
+#[test]
+fn a_voter_whose_links_keep_coming_back_still_asks_on_time() {
+    let mut cluster = Cluster::new();
+    for _ in 0..2 {
+        cluster.second();
+    }
+    for _ in 0..5 {
+        cluster.tick();
+    }
+    cluster.down = vec![2];
+    for _ in 0..5 {
+        cluster.second();
+    }
+    cluster.down.clear();
+    cluster.mute = Some((0, 2));
+    assert!(cluster.executed_through(2) < cluster.executed_through(0));
+    let asked = cluster.voters[2].node().machine().catch_up_paths().asked;
+    let quarter = Duration::from_millis(250);
+    let mut first = None;
+    for i in 0..20u32 {
+        if i % 2 == 0 {
+            let now = cluster.now;
+            cluster.pacers[2].reconnected(now);
+        }
+        cluster.pace(2, quarter);
+        let now_asked = cluster.voters[2].node().machine().catch_up_paths().asked;
+        if first.is_none() && now_asked > asked {
+            first = Some(quarter * (i + 1));
+        }
+    }
+    let first = first.expect("r2 never asked while its links kept coming back");
+    assert!(first <= quarter * 5, "r2 first asked after {first:?}");
+    assert_eq!(
+        cluster.executed_through(2),
+        cluster.executed_through(0),
+        "r2 not level after 5 s of returns ({:?})",
+        cluster.voters[2].node().machine().catch_up_paths()
+    );
 }
 
 /// A chain's later ask or page lost in a quiet domain (#226 review): the
