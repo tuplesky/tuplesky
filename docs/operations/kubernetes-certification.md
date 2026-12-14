@@ -151,11 +151,18 @@ charged against the schema's budget of 10,000 rows and 16 MiB
 replicated schema, the same on every voter. Checked against three
 voters with 10,001 keys under one prefix.
 
+10,000 is a ceiling, not a guarantee. A read at an explicit revision
+charges both the rows live now and the rows live at that revision, so
+it can be refused sooner: a prefix with 5,001 keys now and 5,001 at
+revision R needs 10,002 rows. The edge reads every page after the
+first at the first page's revision, so a paged list of a range that is
+changing can fail below 10,000 keys.
+
 For Kubernetes this bounds every resource type: an API server lists
 `/registry/pods/` (and every other type) across all namespaces, so a
 cluster with more than 10,000 objects of one type -- pods, events,
-leases -- cannot list or re-list that type through this edge. The edge
-pages a list correctly up to that bound (a page of 10,000 asked as
+leases -- cannot list or re-list that type through this edge. Below the
+ceiling the edge pages a list correctly (a page of 10,000 asked as
 10,001, a page ending in a key of the maximum length); paging past it
 needs the view to load only the rows a page returns and count the rest
 without loading them, which is a change to the replicated read path.

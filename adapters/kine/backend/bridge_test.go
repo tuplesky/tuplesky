@@ -284,6 +284,9 @@ func TestStartWaitBoundsTheBindInFlight(t *testing.T) {
 	if took := time.Since(began); took > 1500*time.Millisecond {
 		t.Fatalf("start took %v with a wait of 400ms (the frame timeout is 3s)", took)
 	}
+	if n := br.domain.Binds.Load(); n < 2 {
+		t.Fatalf("the frontend saw %d binds; the deadline must cut the second, in-flight one", n)
+	}
 }
 
 // The caller's cancellation during a backoff is the answer, not the
