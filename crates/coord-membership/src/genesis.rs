@@ -358,12 +358,17 @@ impl GenesisManifest {
                 return Err(GenesisError::Invalid);
             }
         }
-        if let Some(marker) = &self.restores
-            && (marker.abandoned_id().is_none()
-                || marker.backup_root().is_none()
-                || marker.abandoned_id() == self.cluster_id())
-        {
-            return Err(GenesisError::Invalid);
+        // The marker in its one spelling, lowercase hex: `restore`
+        // compares it as written (#399 review), so a spelling that decodes
+        // to the same bytes would verify here and refuse every restore.
+        if let Some(marker) = &self.restores {
+            let canonical = marker
+                .abandoned_id()
+                .zip(marker.backup_root())
+                .map(|(abandoned, root)| RestoreMarker::new(abandoned, &root));
+            if canonical.as_ref() != Some(marker) || marker.abandoned_id() == self.cluster_id() {
+                return Err(GenesisError::Invalid);
+            }
         }
         self.check_protocol(supported)?;
         self.genesis_features()?;
