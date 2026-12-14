@@ -43,6 +43,29 @@ edge.
      older build, let it catch up, and go back to step 2.
   4. Start every voter on the new build, then the clients.
 
+## After alpha-rc1: the journal deletes the files a checkpoint retired
+
+A voter's journal directory no longer grows for as long as it runs. Each
+recovery checkpoint retires the journal's prefix it represents, and the
+journal now deletes the files that held only that prefix (task-d141).
+In alpha-rc1 nothing deleted them.
+
+- **How large it stays.** The engine purges once its append files
+  pass 1 GiB, deleting the oldest down to the first one a record still
+  needs, so the directory holds about 1 GiB plus what was journaled
+  since the last checkpoint. It is the engine's threshold, not a
+  setting.
+- **The cost.** A purge runs on the journal's writer after a
+  retirement, so the group after it waits for it. It copies the few
+  records still live in the oldest files, syncing each write, deletes
+  the files and syncs the directory. Its time is in the checkpoint's
+  `retire` phase.
+- **After a crash.** A purge whose directory sync didn't happen can
+  leave some deleted files in place. The journal reads the same records
+  over them, and its next open or purge deletes them again.
+- **Upgrading.** A journal alpha-rc1 grew is purged at the first
+  checkpoint after the upgrade, down to the size above.
+
 ## After alpha-rc1: queued frames count against the transport's budgets
 
 A node's transport now bounds the frames it holds in its queues by
