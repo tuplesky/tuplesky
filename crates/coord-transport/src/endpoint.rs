@@ -2549,8 +2549,76 @@ impl Transport {
     }
 }
 
+/// A peer stream kept open across turns (task-d129), with what it holds:
+/// the bytes of every batch written on it, counted against both budgets
+/// until the peer acknowledges the stream whole, and its open slot.
+struct OpenStream {
+    send: SendStream,
+    frames: usize,
+    bytes: usize,
+    permits: Vec<(BytesPermit, BytesPermit)>,
+    open: OwnedSemaphorePermit,
+}
+
+impl OpenStream {
+    /// Finish the stream. Its bytes stay counted against both budgets,
+    /// and its slot taken, until the peer acknowledges every byte on it
+    /// or the stream ends otherwise, as each stream's did before.
+    fn finish(self) {
+        let OpenStream {
+            mut send,
+            permits,
+            open,
+            ..
+        } = self;
+        let _ = send.finish();
+        let stopped = send.stopped();
+        tokio::spawn(async move {
+            let _permits = permits;
+            let _open = open;
+            let _ = stopped.await;
+        });
+    }
+}
+
+/// Wait for `bytes` of `budget`, finishing `open` first if they are not
+/// free now: the open stream's bytes are only given back once it is
+/// finished and acknowledged, so a sender that waited holding them could
+/// wait on itself (task-d129).
+async fn acquire_finishing(
+    budget: &Budget,
+    lane: Lane,
+    bytes: usize,
+    open: &mut Option<OpenStream>,
+) -> Result<BytesPermit, BudgetError> {
+    if let Some(permit) = budget.try_acquire(lane, bytes) {
+        return Ok(permit);
+    }
+    if let Some(stream) = open.take() {
+        stream.finish();
+    }
+    budget.acquire(lane, bytes).await
+}
+
 /// One lane's sender: fair across groups, bounded by the destination and
 /// node budgets and the open limit, measuring queue and credit waits.
+///
+/// On a peer link that grants several frames a stream (task-d61), one
+/// stream carries the frames of consecutive turns (task-d129): a turn's
+/// batch is written on the stream the last one left open, while it has
+/// room within [`Limits::stream_frames`] and [`Limits::stream_bytes`],
+/// and the stream is finished once it is full, or once nothing more is
+/// queued within [`Limits::stream_linger`]. The receiver reads it as it
+/// reads any stream of several frames: frames in order until it ends,
+/// at most [`MAX_FRAMES_PER_STREAM`], each within its frame timeout. So
+/// the wire is unchanged and a peer on an earlier build reads it too.
+///
+/// A write that fails or times out loses its own batch, counted as
+/// lost, and finishes the stream: the batches written on it before are
+/// already QUIC's, delivered as a finished stream's are, or lost with
+/// the connection as they were before, and their bytes stay counted
+/// until the stream stops. A stream that ends inside a frame closes the
+/// connection, as it always did.
 async fn sender_loop(shared: Arc<Shared>, link: Arc<Link>, peer: Arc<Peer>) {
     let lane = peer.lane;
     let idx = lane.index();
@@ -2570,19 +2638,46 @@ async fn sender_loop(shared: Arc<Shared>, link: Arc<Link>, peer: Arc<Peer>) {
     } else {
         (1, 0)
     };
+    // How long a stream stays open with nothing to send (task-d129):
+    // only a peer stream of several frames, and well within the frame
+    // timeout a receiver holds a stream to.
+    let linger = if peer.batched && peer.class == Class::Peer && most_frames > 1 {
+        shared
+            .limits
+            .stream_linger
+            .min(shared.limits.frame_timeout / 2)
+    } else {
+        Duration::ZERO
+    };
+    let mut open: Option<OpenStream> = None;
     loop {
-        let mut batch = {
+        // The room left on the open stream; a whole stream's otherwise.
+        let (room_frames, room_bytes) = match &open {
+            Some(o) => (
+                most_frames.saturating_sub(o.frames),
+                most_bytes.saturating_sub(o.bytes),
+            ),
+            None => (most_frames, most_bytes),
+        };
+        let (mut batch, rotate) = {
             let mut state = link.lanes[idx].lock().unwrap();
             if state.peer.as_ref().is_none_or(|p| p.id != peer.id) {
                 return;
             }
             let mut batch: Vec<Queued> = Vec::new();
             let mut bytes = 0;
-            while batch.len() < most_frames {
-                // The first frame goes whatever its size; a later one
-                // only if the stream still has room for it.
+            let mut rotate = false;
+            while batch.len() < room_frames {
+                // The first frame goes whatever its size on a stream of
+                // its own; on the open stream, and after the first, only
+                // if the stream still has room for it.
                 match state.queue.next_len() {
-                    Some(len) if batch.is_empty() || bytes + len <= most_bytes => {}
+                    Some(len)
+                        if (batch.is_empty() && open.is_none()) || bytes + len <= room_bytes => {}
+                    Some(_) if batch.is_empty() => {
+                        rotate = true;
+                        break;
+                    }
                     _ => break,
                 }
                 let Some(q) = state.queue.pop() else { break };
@@ -2590,20 +2685,46 @@ async fn sender_loop(shared: Arc<Shared>, link: Arc<Link>, peer: Arc<Peer>) {
                 bytes += q.frame.len();
                 batch.push(q);
             }
+            if batch.is_empty() && room_frames == 0 && state.queue.next_len().is_some() {
+                rotate = true;
+            }
             state.stats.queued = state.queue.len();
-            batch
+            (batch, rotate)
         };
+        if rotate {
+            // The next frame does not fit the open stream: the next
+            // stream takes it.
+            if let Some(stream) = open.take() {
+                stream.finish();
+            }
+            continue;
+        }
         if batch.is_empty() {
-            link.notify[idx].notified().await;
+            match open.take() {
+                None => link.notify[idx].notified().await,
+                Some(stream) => {
+                    if timeout(linger, link.notify[idx].notified()).await.is_ok() {
+                        open = Some(stream);
+                    } else {
+                        // Nothing more within the linger: finish it, and
+                        // wait to be woken as before. What a held wake-up
+                        // queued meanwhile waits for its release
+                        // (task-d115, lever 8).
+                        stream.finish();
+                        link.notify[idx].notified().await;
+                    }
+                }
+            }
             continue;
         }
         let picked = Instant::now();
         let frames = batch.len() as u64;
         let bytes: usize = batch.iter().map(|q| q.frame.len()).sum();
-        let Ok(dest_permit) = link.budget.acquire(lane, bytes).await else {
+        let Ok(dest_permit) = acquire_finishing(&link.budget, lane, bytes, &mut open).await else {
             continue;
         };
-        let Ok(node_permit) = shared.node_budget.acquire(lane, bytes).await else {
+        let Ok(node_permit) = acquire_finishing(&shared.node_budget, lane, bytes, &mut open).await
+        else {
             continue;
         };
         // In flight now: the batch's queued bytes are counted there from
@@ -2611,7 +2732,6 @@ async fn sender_loop(shared: Arc<Shared>, link: Arc<Link>, peer: Arc<Peer>) {
         for q in &mut batch {
             q.resident = None;
         }
-        let open_permit = link.opens.acquire().await;
         // A batch is lost whole: a refused stream loses every frame in
         // it, and they are counted as frames lost, so a saturated peer
         // does not read as a quiet one.
@@ -2623,24 +2743,40 @@ async fn sender_loop(shared: Arc<Shared>, link: Arc<Link>, peer: Arc<Peer>) {
                 Traffic::add(&shared.traffic.sent_lost_streams, 1);
             }
         };
-        // An API lane advertises no unidirectional streams and its peer
-        // consumes bidirectional ones, so opening a uni stream there
-        // would wait for credit that never comes and lose the frame.
-        // Each class opens what its lane carries.
-        let opened = timeout(shared.limits.frame_timeout, async {
-            match peer.class {
-                Class::Peer => peer.conn.open_uni().await,
-                Class::Api => peer.conn.open_bi().await.map(|(send, _recv)| send),
-            }
-        })
-        .await;
-        let mut send = match opened {
-            Ok(Ok(s)) => s,
-            _ => {
-                // The connection is gone or credit never came: a transport
-                // loss, counted, never buffered.
-                lost();
-                continue;
+        let mut stream = match open.take() {
+            Some(stream) => stream,
+            None => {
+                let open_permit = link.opens.acquire().await;
+                // An API lane advertises no unidirectional streams and its
+                // peer consumes bidirectional ones, so opening a uni
+                // stream there would wait for credit that never comes and
+                // lose the frame. Each class opens what its lane carries.
+                let opened = timeout(shared.limits.frame_timeout, async {
+                    match peer.class {
+                        Class::Peer => peer.conn.open_uni().await,
+                        Class::Api => peer.conn.open_bi().await.map(|(send, _recv)| send),
+                    }
+                })
+                .await;
+                let send = match opened {
+                    Ok(Ok(s)) => s,
+                    _ => {
+                        // The connection is gone or credit never came: a
+                        // transport loss, counted, never buffered.
+                        lost();
+                        continue;
+                    }
+                };
+                if peer.class == Class::Peer {
+                    Traffic::add(&shared.traffic.sent_streams, 1);
+                }
+                OpenStream {
+                    send,
+                    frames: 0,
+                    bytes: 0,
+                    permits: Vec::new(),
+                    open: open_permit,
+                }
             }
         };
         {
@@ -2650,36 +2786,45 @@ async fn sender_loop(shared: Arc<Shared>, link: Arc<Link>, peer: Arc<Peer>) {
             state.stats.bytes += bytes as u64;
         }
         if peer.class == Class::Peer {
-            Traffic::add(&shared.traffic.sent_streams, 1);
             Traffic::add(&shared.traffic.sent_frames, frames);
             Traffic::add(&shared.traffic.sent_bytes, bytes as u64);
         }
-        // The deadline covers the write and the finish too. A peer that
-        // completes the open and then grants no more flow-control credit
-        // would otherwise leave the write pending forever and stall this
-        // lane's sender behind it. One write for the batch: the frames
-        // go to QUIC as they are, without being copied together.
+        // The deadline covers the write. A peer that completes the open
+        // and then grants no more flow-control credit would otherwise
+        // leave the write pending forever and stall this lane's sender
+        // behind it. One write for the batch: the frames go to QUIC as
+        // they are, without being copied together.
         let mut chunks: Vec<bytes::Bytes> = batch
             .into_iter()
             .map(|q| bytes::Bytes::from(q.frame))
             .collect();
-        let written = timeout(shared.limits.frame_timeout, async {
-            send.write_all_chunks(&mut chunks).await.is_ok() && send.finish().is_ok()
-        })
+        let written = timeout(
+            shared.limits.frame_timeout,
+            stream.send.write_all_chunks(&mut chunks),
+        )
         .await;
-        if written != Ok(true) {
+        if !matches!(written, Ok(Ok(()))) {
+            // The batch is lost, and the stream is finished with it. QUIC
+            // may still be delivering what earlier turns wrote on it, and
+            // may have taken a prefix of this batch, so the stream keeps
+            // its slot and every batch's bytes, this one's included,
+            // counted until the peer acknowledges or stops it, as a
+            // stream finished whole does (#410 review).
             lost();
+            stream.permits.push((dest_permit, node_permit));
+            stream.finish();
             continue;
         }
+        stream.frames += frames as usize;
+        stream.bytes += bytes;
         // The bytes stay counted against both budgets until the peer
         // acknowledges them or the stream ends otherwise.
-        let stopped = send.stopped();
-        tokio::spawn(async move {
-            let _dest = dest_permit;
-            let _node = node_permit;
-            let _open = open_permit;
-            let _ = stopped.await;
-        });
+        stream.permits.push((dest_permit, node_permit));
+        if linger.is_zero() || stream.frames >= most_frames || stream.bytes >= most_bytes {
+            stream.finish();
+        } else {
+            open = Some(stream);
+        }
     }
 }
 

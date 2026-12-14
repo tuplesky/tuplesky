@@ -122,6 +122,17 @@ pub struct Limits {
     /// The most bytes of frames a peer lane's sender puts on one stream.
     /// A frame larger than this still goes, alone.
     pub stream_bytes: usize,
+    /// How long a peer lane's sender keeps a stream open with nothing to
+    /// send, where the link grants [`crate::CAPABILITY_FRAMES_PER_STREAM`]
+    /// (task-d129). A stream then carries the frames of every turn that
+    /// comes within this of the last, up to [`Limits::stream_frames`] and
+    /// [`Limits::stream_bytes`], and is finished after; the next turn
+    /// opens the next. Zero finishes each stream with the turn that
+    /// opened it, as before task-d129. At most half of
+    /// [`Limits::frame_timeout`] is used: a receiver closes a connection
+    /// whose stream goes a frame timeout without a frame, so this must
+    /// stay well under every peer's frame timeout.
+    pub stream_linger: Duration,
     /// How often this endpoint asks the other end of each connection to
     /// acknowledge (task-d70). [`AckFrequency::DEFAULT`] by default.
     /// `None` asks nothing, and QUIC's own cadence holds: an ACK every
@@ -344,6 +355,7 @@ impl Default for Limits {
             budget: BudgetLimits::default(),
             stream_frames: 64,
             stream_bytes: 256 * 1024,
+            stream_linger: Duration::from_millis(25),
             ack_frequency: Some(AckFrequency::DEFAULT),
             reordering: Reordering::QUIC,
             congestion: Congestion::Cubic,
