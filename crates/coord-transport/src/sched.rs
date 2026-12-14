@@ -212,6 +212,13 @@ pub struct PeerTraffic {
     /// incarnation (task-d39), above zero means an issuer signed what it
     /// never should.
     pub refused_voter_names: u64,
+    /// Connection attempts answered with a QUIC Retry, since their
+    /// address was not yet validated (#390; [`crate::Limits::retry`]).
+    pub retries: u64,
+    /// Connections without a client certificate closed because their
+    /// address already held [`crate::Limits::max_unbound_per_address`]
+    /// places (#390).
+    pub refused_per_address: u64,
 }
 
 /// What QUIC sent and received on one class of connections (task-d70).

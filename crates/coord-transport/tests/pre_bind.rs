@@ -122,6 +122,18 @@ impl CountingGate {
 /// A client endpoint offering the API plane, with a certificate only
 /// where `identity` is given.
 fn client(f: &Fixture, identity: Option<&TestIdentity>) -> quinn::Endpoint {
+    client_at(f, identity, "127.0.0.1")
+}
+
+/// [`client`], sending from `ip`.
+fn client_at(f: &Fixture, identity: Option<&TestIdentity>, ip: &str) -> quinn::Endpoint {
+    let mut endpoint = quinn::Endpoint::client(format!("{ip}:0").parse().unwrap()).unwrap();
+    endpoint.set_default_client_config(client_config(f, identity));
+    endpoint
+}
+
+/// What [`client`] dials with.
+fn client_config(f: &Fixture, identity: Option<&TestIdentity>) -> quinn::ClientConfig {
     let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
     let builder = rustls::ClientConfig::builder_with_provider(provider)
         .with_protocol_versions(&[&rustls::version::TLS13])
@@ -134,11 +146,7 @@ fn client(f: &Fixture, identity: Option<&TestIdentity>) -> quinn::Endpoint {
         None => builder.with_no_client_auth(),
     };
     config.alpn_protocols = vec![ALPN_API.to_vec()];
-    let mut endpoint = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
-    endpoint.set_default_client_config(quinn::ClientConfig::new(Arc::new(
-        QuicClientConfig::try_from(config).unwrap(),
-    )));
-    endpoint
+    quinn::ClientConfig::new(Arc::new(QuicClientConfig::try_from(config).unwrap()))
 }
 
 fn hello(role: PeerRole, lane: Lane) -> Vec<u8> {
@@ -155,7 +163,17 @@ fn hello(role: PeerRole, lane: Lane) -> Vec<u8> {
 
 /// A connection that has completed TLS, with or without a certificate.
 async fn tls(f: &Fixture, to: &Transport, identity: Option<&TestIdentity>) -> Dialed {
-    let endpoint = client(f, identity);
+    tls_from(f, to, identity, "127.0.0.1").await
+}
+
+/// [`tls`], from `ip`.
+async fn tls_from(
+    f: &Fixture,
+    to: &Transport,
+    identity: Option<&TestIdentity>,
+    ip: &str,
+) -> Dialed {
+    let endpoint = client_at(f, identity, ip);
     let conn = endpoint
         .connect(to.local_addr().unwrap(), &f.ids[0].name)
         .unwrap()
@@ -221,7 +239,12 @@ impl Dialed {
 
 /// An anonymous `Client` past `HelloAck`.
 async fn anonymous(f: &Fixture, to: &Transport) -> Dialed {
-    let mut dialed = tls(f, to, None).await;
+    anonymous_from(f, to, "127.0.0.1").await
+}
+
+/// [`anonymous`], from `ip`.
+async fn anonymous_from(f: &Fixture, to: &Transport, ip: &str) -> Dialed {
+    let mut dialed = tls_from(f, to, None, ip).await;
     dialed.negotiate(PeerRole::Client, Lane::Unary).await;
     dialed
 }
@@ -726,6 +749,8 @@ async fn collector_traffic_makes_progress_under_an_anonymous_flood() {
         &f,
         Limits {
             max_unbound: 16,
+            // Every caller here sends from one address.
+            max_unbound_per_address: 16,
             bind_deadline: Duration::from_secs(30),
             ..limits()
         },
@@ -1065,4 +1090,170 @@ async fn an_acknowledgement_dropped_while_it_waits_closes_the_connection() {
         dialed.closed(Duration::from_secs(3)).await,
         (REJECTED, BIND_UNAVAILABLE.as_bytes().to_vec())
     );
+}
+
+/// The first datagram of each of `n` connection attempts to `to`, from a
+/// sender that never reads what comes back: what a party sending from an
+/// address it does not hold can do.
+async fn unanswered_attempts(f: &Fixture, to: std::net::SocketAddr, n: usize) {
+    let mut endpoint = quinn_proto::Endpoint::new(
+        Arc::new(quinn_proto::EndpointConfig::default()),
+        None,
+        false,
+        None,
+    );
+    let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let config = client_config(f, None);
+    for _ in 0..n {
+        let (_, mut conn) = endpoint
+            .connect(Instant::now(), config.clone(), to, &f.ids[0].name)
+            .unwrap();
+        let mut buf = Vec::new();
+        let transmit = conn
+            .poll_transmit(Instant::now(), 1, &mut buf)
+            .expect("an Initial to send");
+        socket.send_to(&buf[..transmit.size], to).await.unwrap();
+        // Paced, so each is answered before the next arrives and none
+        // is refused for want of room to queue it.
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+/// A certificate holder's attempt, past `Hello`, within `within`; false
+/// where the acceptor refused it or it did not finish in time.
+async fn holder_connects(f: &Fixture, to: &Transport, within: Duration) -> bool {
+    let endpoint = client(f, Some(&f.ids[1]));
+    let attempt = async {
+        let Ok(conn) = endpoint
+            .connect(to.local_addr().unwrap(), &f.ids[0].name)
+            .unwrap()
+            .await
+        else {
+            return false;
+        };
+        let mut dialed = Dialed {
+            _endpoint: endpoint.clone(),
+            conn,
+            control: None,
+        };
+        dialed.negotiate(PeerRole::Frontend, Lane::Unary).await;
+        true
+    };
+    timeout(within, attempt).await.unwrap_or(false)
+}
+
+/// Attempts that never answer what is sent back take nothing: each is
+/// answered with a Retry, which holds no state, so a caller that does
+/// answer still finds a place. With Retry off, the same attempts hold
+/// every place for the handshake timeout, which is what Retry is for
+/// (#390).
+#[tokio::test(flavor = "multi_thread")]
+async fn attempts_that_do_not_prove_their_address_take_no_place() {
+    let f = fixture(&[PeerRole::Voter, PeerRole::Frontend]);
+    let small = Limits {
+        max_connections: 2,
+        ..limits()
+    };
+
+    let t = acceptor(&f, small);
+    unanswered_attempts(&f, t.local_addr().unwrap(), 8).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(holder_connects(&f, &t, Duration::from_secs(2)).await);
+    // Each unanswered attempt, and the holder's first, was asked to
+    // prove its address.
+    assert!(t.peer_traffic().retries >= 9, "{:?}", t.peer_traffic());
+
+    // The control: without Retry the same attempts hold both places.
+    let t = acceptor(
+        &f,
+        Limits {
+            retry: false,
+            ..small
+        },
+    );
+    unanswered_attempts(&f, t.local_addr().unwrap(), 8).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(!holder_connects(&f, &t, Duration::from_secs(2)).await);
+    assert_eq!(t.peer_traffic().retries, 0);
+}
+
+/// A caller that answers the Retry is given its place as before, and the
+/// connection carries its bind.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_caller_that_answers_the_retry_binds_as_before() {
+    let f = fixture(&[PeerRole::Voter]);
+    let mut t = acceptor(&f, limits());
+    CountingGate::install(&t);
+    let dialed = anonymous(&f, &t).await;
+    dialed.send(&bind_frame(GOOD)).await;
+    assert!(matches!(
+        next_negotiated(&mut t).await,
+        TransportEvent::Connected { .. }
+    ));
+    assert_eq!(t.peer_traffic().retries, 1);
+}
+
+/// One address holds at most its share of the unbound places; the
+/// others stay free for other addresses and certificate holders, and a
+/// place it gives back can be taken again (#390).
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread")]
+async fn one_address_holds_at_most_its_share_of_the_unbound_places() {
+    let f = fixture(&[PeerRole::Voter, PeerRole::Frontend]);
+    let mut t = acceptor(
+        &f,
+        Limits {
+            max_unbound: 4,
+            max_unbound_per_address: 2,
+            ..limits()
+        },
+    );
+    CountingGate::install(&t);
+    let first = anonymous(&f, &t).await;
+    let _second = anonymous(&f, &t).await;
+
+    // A third from the same address is closed as soon as its handshake
+    // shows it has no certificate ...
+    let refused = tls(&f, &t, None).await;
+    assert_eq!(refused.closed(Duration::from_secs(3)).await.0, REJECTED);
+    assert_eq!(t.peer_traffic().refused_per_address, 1);
+    // ... while another address still takes a place (on Linux every
+    // 127/8 address is the loopback) ...
+    let elsewhere = anonymous_from(&f, &t, "127.0.0.2").await;
+    elsewhere.send(&bind_frame(GOOD)).await;
+    let event = next_negotiated(&mut t).await;
+    assert!(
+        matches!(event, TransportEvent::Connected { .. }),
+        "{event:?}"
+    );
+    let event = next_negotiated(&mut t).await;
+    assert!(
+        matches!(event, TransportEvent::ApiRequest { .. }),
+        "{event:?}"
+    );
+    // ... and a certificate holder from the same address connects.
+    let mut frontend = tls(&f, &t, Some(&f.ids[1])).await;
+    frontend.negotiate(PeerRole::Frontend, Lane::Unary).await;
+    assert!(matches!(
+        next_negotiated(&mut t).await,
+        TransportEvent::Connected { .. }
+    ));
+
+    // A place the address gives back is its to take again.
+    first.conn.close(0u32.into(), b"");
+    let started = Instant::now();
+    let again = loop {
+        let dialed = tls(&f, &t, None).await;
+        if timeout(Duration::from_millis(300), dialed.conn.closed())
+            .await
+            .is_err()
+        {
+            break dialed;
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "the place was not given back"
+        );
+    };
+    assert!(again.open());
 }
