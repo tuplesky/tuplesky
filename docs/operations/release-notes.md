@@ -31,8 +31,8 @@ restore.
 The first step of a restart that reads only what it keeps (task-d116).
 Each key's latest executed commands, the ones a restarted voter resumes
 the key's path log from, are now kept in the recovery map as their
-records move, and carried by the local image. The restart still reads
-every record until the second step lands.
+records move, and carried by the local image. The second step, above,
+reads them at a restart.
 
 - **Upgrading.** The first boot on this build rebuilds them from the
   decided records it already holds: no wipe, and no format change. It
