@@ -186,9 +186,12 @@ impl Deliveries {
         Arc::clone(&self.wake)
     }
 
-    /// Whether the last pass left work for another at once.
-    pub const fn backlog(&self) -> bool {
-        self.backlog
+    /// Whether the last pass left work for another at once. Never with
+    /// no watch live: a pass whose output was the last watch's close, or
+    /// whose last worker was lost since, leaves nothing to pump, and an
+    /// idle loop must not take passes for it (#401 review).
+    pub fn backlog(&self) -> bool {
+        self.backlog && !self.live.is_empty()
     }
 
     /// The live watches whose write failed since the last look, no longer
@@ -429,6 +432,33 @@ mod tests {
         out.passed(Some((1, 2)), true, false);
         out.end((1, 2));
         assert_eq!(out.order(), vec![(1, 3), (1, 4), (1, 1)]);
+    }
+
+    /// A pass whose output was the last watch's close leaves no backlog:
+    /// with no watch live there is nothing to pump, and an idle loop
+    /// would otherwise take pass after pass for it (#401 review).
+    #[tokio::test]
+    async fn the_last_watch_closing_leaves_no_backlog() {
+        let mut out = Deliveries::default();
+        let probe = Probe::default();
+        out.start((1, 7), probe.clone());
+        out.room((1, 7))
+            .expect("room")
+            .send(vec![b"close".to_vec()]);
+        out.end((1, 7));
+        out.passed(Some((1, 7)), false, true);
+        assert!(!out.backlog());
+        until(|| probe.finished.load(Ordering::SeqCst)).await;
+
+        // Nor does the last worker lost after a pass that selected some.
+        let broken = Probe::default();
+        broken.broken.store(true, Ordering::SeqCst);
+        out.start((1, 8), broken);
+        out.room((1, 8)).expect("room").send(vec![b"x".to_vec()]);
+        out.passed(Some((1, 8)), false, true);
+        until(|| !out.shared.lost.lock().unwrap().is_empty()).await;
+        assert_eq!(out.take_lost(), vec![(1, 8)]);
+        assert!(!out.backlog());
     }
 
     /// A watch that ends before it starts has its close written and its
