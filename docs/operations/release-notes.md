@@ -3,6 +3,30 @@
 What an operator should know about a build before running it. The
 newest entry comes first.
 
+## After alpha-rc1: a compaction deletes the versions below its floor
+
+A `Compact` used to raise the retention floor and delete nothing, so
+every key version stayed on disk and in the key index, and every boot
+read them all. Each node now collects below the floor in the background
+(task-d114).
+
+- **How.** The node's domain loop plans at most one bounded batch a
+  turn: up to 1,024 rows deleted and 4,096 revisions read. The batch
+  rides the projection's next commit that carries records, after them, in
+  the same transaction, and never makes a commit of its own. A domain
+  that writes nothing collects nothing until it writes again.
+- **What stays.** Each key's newest version at or below the floor, and
+  everything above it. A read at or above the floor answers as before. A
+  read below it is refused as compacted, as before.
+- **After a crash.** A batch is kept whole or not at all, with the
+  commit it rode. A lost batch is planned again from the cursors the
+  projection holds. A storage failure stops the node, as before.
+- **Upgrading.** A node from alpha-rc1 collects below the floor its
+  domain already has, a batch a turn, starting at its first boot.
+- **What to watch.** The `gc` block of the metrics line: `batches`,
+  `rows_deleted`, `floor`, and `collected` (the floor the index has been
+  collected down to).
+
 ## After alpha-rc1: a voter asks for catch-up until a donor answers
 
 Alpha limit 11 is answered (#312 finding 3, #390, task-d146).
@@ -371,7 +395,8 @@ and a full disk stops the voter.
 
 Watch each voter's disk, and its memory at boot. Alpha has no way to
 reclaim history; task-d114, task-d116 and task-d27 are the plan's
-entries that close it.
+entries that close it. task-d114 has since landed: see the compaction
+entry above.
 
 ## Alpha: restore every voter from the same backup
 

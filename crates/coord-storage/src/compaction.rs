@@ -43,6 +43,12 @@ type HistoryKey = (NamespaceId, Vec<u8>);
 pub const HISTORY_GC_FIELD: &[u8] = b"history_gc_cursor";
 /// `meta_v1` field holding the event GC frontier.
 pub const EVENTS_GC_FIELD: &[u8] = b"events_gc_through";
+/// `meta_v1` field holding the effective floor of the newest batch that
+/// deleted an event row (task-d114): the key index answers a read from
+/// its versions only at or above it ([`KvIndex::collected`]). It is
+/// written in the batch's own commit, so the index learns it with the
+/// removals it covers.
+pub const GC_COLLECTED_FIELD: &[u8] = crate::kv_index::GC_COLLECTED_FIELD;
 /// Record kind of the GC cursor rows.
 pub const GC_RECORD_KIND: u16 = 0x0004;
 
@@ -138,6 +144,13 @@ pub struct GcBudget {
     pub max_examined: usize,
     /// Maximum rows deleted per call (history plus events).
     pub max_deletes: usize,
+    /// Maximum revisions the events pass reads per call (task-d114).
+    ///
+    /// The deletion budget alone doesn't bound a call: a run of revisions
+    /// whose rows are all kept (each its key's newest at or below the
+    /// floor) deletes nothing, and a floor raised over a million of them
+    /// would be read in one call.
+    pub max_revisions: usize,
 }
 
 impl Default for GcBudget {
@@ -145,6 +158,7 @@ impl Default for GcBudget {
         GcBudget {
             max_examined: 4096,
             max_deletes: 1024,
+            max_revisions: 4096,
         }
     }
 }
@@ -156,8 +170,10 @@ pub struct GcPlan {
     pub updates: Vec<StoreUpdate>,
     /// Effective floor this step was computed under.
     pub effective_floor: KvRevision,
-    /// Rows examined.
+    /// History rows examined.
     pub examined: usize,
+    /// Revisions the events pass read (task-d114).
+    pub revisions: usize,
     /// Rows deleted.
     pub deleted: usize,
     /// Whether history and events are fully collected up to the effective floor.
@@ -344,13 +360,15 @@ pub fn plan_gc<V: OrderedRead>(
     let settled = events_cursor.through;
     let mut superseded: std::collections::BTreeSet<Vec<u8>> = std::collections::BTreeSet::new();
     let mut events_done = true;
+    let mut revisions = 0usize;
     if floor > KvRevision::ZERO {
         let target = KvRevision::new(floor.get() - 1).expect("bounded");
         while events_through < target {
-            if deleted >= budget.max_deletes {
+            if deleted >= budget.max_deletes || revisions >= budget.max_revisions {
                 events_done = false;
                 break;
             }
+            revisions += 1;
             let next = events_through
                 .checked_next()
                 .map_err(|_| EngineError::new(ErrorClass::Limit, "revision overflow"))?;
@@ -408,6 +426,13 @@ pub fn plan_gc<V: OrderedRead>(
             }
             events_through = next;
         }
+        if deleted > 0 {
+            updates.push(StoreUpdate {
+                collection: meta,
+                key: GC_COLLECTED_FIELD.to_vec(),
+                value: Some(codecs::encode_counter(floor.get())?),
+            });
+        }
         if events_through != events_cursor.through {
             updates.push(StoreUpdate {
                 collection: meta,
@@ -422,7 +447,117 @@ pub fn plan_gc<V: OrderedRead>(
         updates,
         effective_floor: floor,
         examined,
+        revisions,
         deleted,
         done: history_done && events_done,
     })
+}
+
+/// What one turn of the GC driver did (task-d114).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GcTurn {
+    /// A batch is out, or the published floor hasn't passed the one the
+    /// last pass finished under: nothing read.
+    Idle,
+    /// A batch was queued, deleting this many rows.
+    Queued(usize),
+    /// The pass found nothing to delete: the driver sleeps until the
+    /// published floor passes this one.
+    Done(KvRevision),
+    /// The store takes no batch this way (nothing journaled): the driver
+    /// stops asking.
+    Off,
+}
+
+/// The GC driver of a node's domain (task-d114, design Section 17.5.1):
+/// at most one bounded [`plan_gc`] batch a turn, queued to ride the
+/// projection's next commit that carries records.
+///
+/// The target is the retention floor the published key index shows,
+/// checked each turn, so a `Compact` whose commit is published turns after
+/// it executes is collected once it is: a pass that ran on an earlier
+/// snapshot finished the floor it saw, not this one. At most one batch is
+/// out at a time ([`crate::Persistence::maintenance_out`]), since
+/// `plan_gc` reads its cursors from the snapshot and a second pass before
+/// the first batch is published would plan the same rows again.
+#[derive(Debug, Default)]
+pub struct GcDriver {
+    /// The floor of the last pass that found nothing to delete with no
+    /// batch out. `None` at boot, so a boot whose cursors are behind
+    /// collects.
+    done_at: Option<KvRevision>,
+    budget: GcBudget,
+    off: bool,
+    /// Batches queued since this boot.
+    pub batches: u64,
+    /// Rows those batches delete. A batch whose commit did not land is
+    /// counted all the same, and planned again.
+    pub rows_deleted: u64,
+}
+
+impl GcDriver {
+    /// A driver taking batches of `budget`.
+    pub fn new(budget: GcBudget) -> Self {
+        GcDriver {
+            budget,
+            ..GcDriver::default()
+        }
+    }
+
+    /// One turn. Almost always two comparisons. Every reader in `coordd`
+    /// takes one snapshot for its whole read, so no hold is needed.
+    ///
+    /// An error leaves the rows and their cursors as they are, and the
+    /// driver sleeps until the floor rises again: the caller says it.
+    pub fn turn<P: crate::Persistence>(&mut self, store: &mut P) -> Result<GcTurn, EngineError> {
+        if self.off {
+            return Ok(GcTurn::Off);
+        }
+        if store.maintenance_out() {
+            return Ok(GcTurn::Idle);
+        }
+        let reader = store.reader();
+        let (floor, _) = reader.kv_floors();
+        if self.done_at.is_some_and(|done| floor <= done) {
+            return Ok(GcTurn::Idle);
+        }
+        let planned = reader
+            .snapshot()
+            .map_err(|_| EngineError::new(ErrorClass::Busy, "no durable view"))
+            .and_then(|gated| {
+                gated.with_kv_index(|index| {
+                    plan_gc(gated.view(), index, &RetentionHolds::default(), self.budget)
+                })?
+            });
+        let plan = match planned {
+            Ok(plan) => plan,
+            Err(e) => {
+                self.done_at = Some(floor);
+                return Err(e);
+            }
+        };
+        if plan.updates.is_empty() {
+            if plan.done {
+                self.done_at = Some(plan.effective_floor);
+                return Ok(GcTurn::Done(plan.effective_floor));
+            }
+            return Ok(GcTurn::Idle);
+        }
+        let deleted = plan.deleted;
+        match store.queue_maintenance(plan.updates) {
+            Ok(true) => {
+                self.batches += 1;
+                self.rows_deleted += deleted as u64;
+                Ok(GcTurn::Queued(deleted))
+            }
+            Ok(false) => {
+                self.off = true;
+                Ok(GcTurn::Off)
+            }
+            Err(e) => {
+                self.done_at = Some(floor);
+                Err(e)
+            }
+        }
+    }
 }
