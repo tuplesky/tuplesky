@@ -204,7 +204,7 @@ impl RecoveryMap {
         self.stamp = stamp;
         // This build kept each key's tails through the commit (task-d116):
         // their mark says so, so an image an older build publishes later,
-        // carrying it unchanged, is told apart (`tails::covers`).
+        // carrying it unchanged, is told apart (`tails::image_covered`).
         let protocol = Collection::ProtocolV1.id();
         let kept = crate::tails::kept_key();
         if let Some(Ok((past, covered))) = self.row(protocol, &kept).map(crate::tails::decode_kept)

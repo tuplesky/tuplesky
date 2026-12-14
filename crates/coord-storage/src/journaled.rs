@@ -4796,12 +4796,7 @@ fn project<E: LocalEngine>(
     // it from an attach from an older image (review on #417, round 2).
     if let Some(gap) = crate::tails::projection_gap(&tx, before)? {
         let stale = crate::tails::stale_at(&tx)?.unwrap_or(0).max(gap);
-        let update = crate::tails::stale_update(stale);
-        tx.put(
-            update.collection,
-            &update.key,
-            update.value.as_deref().expect("a put"),
-        )?;
+        crate::lowering::lower_update(&mut tx, &crate::tails::stale_update(stale))?;
     }
     let (key, value) = crate::tails::through_row(meta.stamp.journal_seq().get());
     tx.put(Collection::MetaV1.id(), key, &value)?;

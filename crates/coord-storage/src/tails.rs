@@ -190,7 +190,7 @@ pub fn decode_record(bytes: &[u8]) -> Result<(u32, &[u8]), EngineError> {
 /// the region's rows as they are, the mark included, and lowers records
 /// past it without keeping them (a rollback and an upgrade again, review
 /// on #417): its image's mark is short of the image's stamp, and the
-/// attach rebuilds the tails ([`covers`]).
+/// attach rebuilds the tails ([`image_covered`]).
 pub fn encode_kept(past: u64, covered: u64) -> Vec<u8> {
     let mut bytes = Vec::with_capacity(16);
     bytes.extend_from_slice(&past.to_be_bytes());
