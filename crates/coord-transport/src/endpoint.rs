@@ -380,11 +380,11 @@ impl Responder {
     ) -> Result<(), SendError> {
         let bytes = frame.len();
         let until = tokio::time::Instant::now() + self.deadline;
-        let (dest, node) = self.admit_by(bytes, until).await?;
+        let (dest, node) = self.cut_short(self.admit_by(bytes, until).await)?;
         if let Some(acknowledging) = &acknowledging {
             acknowledging.raise();
         }
-        timeout_at(until, async {
+        let written = timeout_at(until, async {
             self.send
                 .write_all(&frame)
                 .await
@@ -394,7 +394,11 @@ impl Responder {
                 .map_err(|e| SendError::Stream(e.to_string()))
         })
         .await
-        .map_err(|_| SendError::Timeout)??;
+        .map_err(|_| SendError::Timeout)
+        .and_then(|written| written);
+        // Reset before the budgets are given back, so that QUIC stops
+        // sending the part already written.
+        self.cut_short(written)?;
         if let Some(acknowledging) = acknowledging {
             acknowledging.written();
         }
@@ -441,18 +445,39 @@ impl Responder {
         // streams hold is waiting as surely as one waiting on the
         // consumer's flow control, and it is bounded the same way.
         let until = tokio::time::Instant::now() + self.deadline;
-        let held = self.admit_by(frame.len(), until).await?;
+        let held = self.cut_short(self.admit_by(frame.len(), until).await)?;
         let written = timeout_at(until, self.send.write_all(frame))
             .await
-            .map_err(|_| SendError::Timeout)?;
+            .map_err(|_| SendError::Timeout)
+            .and_then(|written| written.map_err(|e| SendError::Stream(e.to_string())));
+        // Reset before the budget is given back, so that QUIC stops
+        // sending the part already written.
+        let written = self.cut_short(written);
         drop(held);
-        written.map_err(|e| SendError::Stream(e.to_string()))
+        written
+    }
+
+    /// `result`, having reset the stream if it failed (#401 review).
+    ///
+    /// A frame that failed was not written whole, or not at all, and
+    /// nothing more goes on its stream. quinn finishes a send stream that
+    /// is dropped without a reset, so a stream left as it is would end
+    /// cleanly after whatever part of the frame QUIC already took: the
+    /// peer would read a truncated frame and a normal end, and QUIC would
+    /// go on sending that part after the budgets were given back. A reset
+    /// stops it, and the peer reads a failure.
+    fn cut_short<T>(&mut self, result: Result<T, SendError>) -> Result<T, SendError> {
+        if result.is_err() {
+            let _ = self.send.reset(VarInt::from_u32(0));
+        }
+        result
     }
 
     /// End the stream, having written what there was to write.
     ///
-    /// A stream that is dropped instead is reset, which a peer reads as a
-    /// failure rather than the orderly end of a subscription.
+    /// A stream whose frame failed is reset, which a peer reads as a
+    /// failure rather than the orderly end of a subscription. One that is
+    /// dropped with neither is finished by quinn.
     pub fn finish(mut self) -> Result<(), SendError> {
         self.send
             .finish()

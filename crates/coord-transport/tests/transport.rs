@@ -2491,9 +2491,9 @@ async fn a_frame_waiting_for_room_ends_within_its_one_deadline() {
     let f = fixture(&[PeerRole::Voter, PeerRole::Frontend]);
     let deadline = Duration::from_secs(1);
     let (mut acceptor, _client, conn, _control) = tight_watch_connection(&f, deadline).await;
-    let (_held_recv, mut holder) = opened(&mut acceptor, &conn).await;
-    let (_push_recv, mut pushed) = opened(&mut acceptor, &conn).await;
-    let (_answer_recv, answered) = opened(&mut acceptor, &conn).await;
+    let (mut held_recv, mut holder) = opened(&mut acceptor, &conn).await;
+    let (mut push_recv, mut pushed) = opened(&mut acceptor, &conn).await;
+    let (mut answer_recv, answered) = opened(&mut acceptor, &conn).await;
 
     let held = evidence_frame(&vec![1u8; 400 * 1024]).unwrap();
     let holding = tokio::spawn(async move { holder.push(&held).await });
@@ -2518,6 +2518,62 @@ async fn a_frame_waiting_for_room_ends_within_its_one_deadline() {
     assert!(push.1 < bound, "the push waited {:?}", push.1);
     assert!(answer.1 < bound, "the answer waited {:?}", answer.1);
     assert_eq!(holding.await.unwrap(), Err(SendError::Timeout));
+
+    // A frame its deadline cut short is reset, not finished (#401
+    // review): the holder's frame went out in part, and its consumer
+    // reads a failure, not a normal end after a truncated frame. The two
+    // that never got room are reset as well.
+    let (part, reset) = read_until_end(&mut held_recv).await;
+    assert!(reset, "the held frame ended normally after {part} bytes");
+    let (_, reset) = read_until_end(&mut push_recv).await;
+    assert!(reset, "the push that got no room ended normally");
+    let (_, reset) = read_until_end(&mut answer_recv).await;
+    assert!(reset, "the answer that got no room ended normally");
+}
+
+/// A frame cut short partway through its write is reset, both as an
+/// answer and as a watch frame (#401 review).
+///
+/// The client reads nothing, so each 400 KiB frame stops at the client's
+/// 64 KiB window and its deadline passes with the rest unwritten. quinn
+/// finishes a send stream dropped without a reset, so the client used to
+/// read 64 KiB and a clean end.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_frame_its_deadline_cut_short_is_reset_not_finished() {
+    let f = fixture(&[PeerRole::Voter, PeerRole::Frontend]);
+    let deadline = Duration::from_secs(1);
+    let (mut acceptor, _client, conn, _control) = tight_watch_connection(&f, deadline).await;
+    let (mut watch_recv, mut watch) = opened(&mut acceptor, &conn).await;
+    let (mut answer_recv, answer) = opened(&mut acceptor, &conn).await;
+
+    let frame = evidence_frame(&vec![4u8; 400 * 1024]).unwrap();
+    assert_eq!(watch.push(&frame).await, Err(SendError::Timeout));
+    drop(watch);
+    assert_eq!(answer.respond(frame).await, Err(SendError::Timeout));
+
+    // A reset can discard what the client had not read yet, so only the
+    // end is checked.
+    for (what, recv) in [("watch", &mut watch_recv), ("answer", &mut answer_recv)] {
+        let (part, reset) = read_until_end(recv).await;
+        assert!(reset, "the {what} stream ended normally after {part} bytes");
+    }
+}
+
+/// Read `recv` until it ends: how many bytes came, and whether it ended
+/// in a reset rather than a normal end.
+async fn read_until_end(recv: &mut quinn::RecvStream) -> (usize, bool) {
+    let mut got = 0;
+    loop {
+        match timeout(Duration::from_secs(5), recv.read_chunk(usize::MAX, true))
+            .await
+            .expect("the stream ends within 5 s")
+        {
+            Ok(Some(chunk)) => got += chunk.bytes.len(),
+            Ok(None) => return (got, false),
+            Err(quinn::ReadError::Reset(_)) => return (got, true),
+            Err(other) => panic!("after {got} bytes: {other}"),
+        }
+    }
 }
 
 /// A frame waiting for room stops waiting as soon as its stream is

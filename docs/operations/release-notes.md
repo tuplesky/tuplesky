@@ -18,14 +18,16 @@ loop, and with it the voter's writes, votes and elections, for about
   client resumes from the last revision it received.
 - **Answers are written off the loop too.** An answer the loop decides
   on the spot, such as a refusal, a binding's acknowledgement or a
-  retained result, now goes out on its own task, as a released result
-  already did.
+  retained result, now goes to the shared writer that writes released
+  results, which polls each answer on its own.
 - **One deadline per frame.** A frame's wait for room under the send
   budgets now counts against its frame deadline (10 s by default),
   together with its write and, for an answer, the client's
   acknowledgement of it. An answer still unacknowledged at the deadline
-  is reset. A frame waiting for room stops waiting at once when the
-  client stops its stream or the connection closes.
+  is reset, and so is a stream whose frame fails or misses its deadline
+  partway, so the client reads a failure rather than a truncated frame
+  and a normal end. A frame waiting for room stops waiting at once when
+  the client stops its stream or the connection closes.
 - **What a slow client still costs.** Its own watches and answers wait
   up to one deadline per frame, and while they wait they hold their
   bytes of the send budgets. A client that keeps many frames waiting can
