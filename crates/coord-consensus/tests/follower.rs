@@ -326,9 +326,18 @@ fn a_proposal_before_the_payload_is_held_against_an_invisible_placeholder() {
         f.table().conflicts(&[CONSERVATIVE_KEY.to_vec()]).is_empty(),
         "a conflicting command initialized now cannot see the placeholder"
     );
-    // A duplicate proposal converges without change.
+    // A duplicate proposal converges without change, and says what the
+    // held copy waits on: c2's own payload.
     assert!(f.step(peer(0, p2.clone())).is_empty());
     assert_eq!(f.held().len(), 1);
+    assert_eq!(
+        f.take_rejections(),
+        vec![FollowerRejection::HeldWaiting {
+            command: c2,
+            on: c2,
+            phase: None
+        }]
+    );
     // c2's payload arrives: initialized (deps computed without the
     // placeholder), voted, but the leader's order needs c1 at ACCEPT.
     let effects = f.step(e2);
@@ -2861,6 +2870,14 @@ fn a_held_proposal_is_adopted_when_a_relayed_copy_brings_its_payload() {
     let effects = f.step(peer(0, relayed(plain, payload)));
     assert_eq!(f.relayed_taken(), 1);
     assert!(f.held().is_empty(), "adopted once the payload came");
+    // The copy cleared what the hold waited on: no missed wake-up is
+    // reported for it (Astra on #416).
+    assert!(
+        !f.take_rejections()
+            .iter()
+            .any(|r| matches!(r, FollowerRejection::HeldUnexamined(_))),
+        "a healthy delivery reported as a missed wake-up"
+    );
     assert_eq!(f.table().phase_of(&c1), Some(Phase::Accept));
     assert!(
         effects.iter().any(|e| matches!(e, Effect::Persist(_))),
