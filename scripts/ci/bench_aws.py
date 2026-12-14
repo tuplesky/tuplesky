@@ -54,6 +54,12 @@ DEBIAN_NAME = "debian-13-amd64-*"
 # The three regions jepsen.tuplesky.wan's simulated profile is drawn from.
 WAN_REGIONS = ("us-east-1", "us-west-2", "eu-west-1")
 ROOT_GB = {"control": 64, "node": 32}
+# EC2 takes a security group's and an ingress rule's description only in
+# a-zA-Z0-9, spaces and ._-:/()#,@[]+=&;{}!$* (no apostrophe), which moto
+# does not check: test_bench_aws holds these to it.
+SG_DESCRIPTION = "TupleSky benchmark hosts and runner SSH"
+HOSTS_DESCRIPTION = "benchmark hosts"
+RUNNER_DESCRIPTION = "workflow runner"
 SLACK_MINUTES = 15
 
 
@@ -142,8 +148,9 @@ def make_plan(run_id, shape, regions, nodes, node_type, control_type, max_hours,
               prices, now=None) -> dict:
     if not run_id or not all(c.isalnum() or c == "-" for c in run_id) or len(run_id) > 48:
         raise PlanError(f"--run-id {run_id!r}: letters, digits and dashes, at most 48")
-    if not 0.25 <= max_hours <= 6:
-        raise PlanError(f"--max-hours {max_hours}: from 0.25 to 6")
+    # The live job's own bound is GitHub's six hours for a hosted job.
+    if not 0.25 <= max_hours <= 5:
+        raise PlanError(f"--max-hours {max_hours}: from 0.25 to 5")
     now = now or dt.datetime.now(dt.timezone.utc)
     hosts = layout(shape, regions, nodes)
     for h in hosts:
@@ -279,7 +286,7 @@ def up(plan, public_key, ssh_from, out, session=None, ami=None):
             rs["subnets"][str(s["index"])] = {"id": sub["SubnetId"], "zone": zones[s["index"]]}
             save()
         sg = ec2.create_security_group(GroupName=f"{TAG}-{plan['run_id']}", VpcId=vpc,
-                                       Description="tuplesky benchmark: the run's hosts and its runner's SSH",
+                                       Description=SG_DESCRIPTION,
                                        TagSpecifications=tags(plan, "security-group", "sg"))["GroupId"]
         rs["security_group"] = sg
         save()
@@ -287,9 +294,9 @@ def up(plan, public_key, ssh_from, out, session=None, ami=None):
         # QUIC is UDP, etcd TCP, the ping RTT probe ICMP), and SSH from the
         # runner alone.
         ec2.authorize_security_group_ingress(GroupId=sg, IpPermissions=[
-            {"IpProtocol": "-1", "IpRanges": [{"CidrIp": all_cidr, "Description": "the run's hosts"}]},
+            {"IpProtocol": "-1", "IpRanges": [{"CidrIp": all_cidr, "Description": HOSTS_DESCRIPTION}]},
             {"IpProtocol": "tcp", "FromPort": 22, "ToPort": 22,
-             "IpRanges": [{"CidrIp": ssh_from, "Description": "the workflow's runner"}]},
+             "IpRanges": [{"CidrIp": ssh_from, "Description": RUNNER_DESCRIPTION}]},
         ])
         if plan["shape"] == "lan":
             pg = f"{TAG}-{plan['run_id']}"

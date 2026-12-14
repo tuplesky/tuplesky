@@ -65,30 +65,41 @@ class ManifestTests(unittest.TestCase):
                 f.write(f"{epoch(12, 0, s):.3f} cpu  {busy} 0 0 {idle} 0 0 0 0 0 0\n")
         return d
 
+    def labels(self, baseline, *runs):
+        path = os.path.join(self.tmp.name, "labels.json")
+        with open(path, "w") as f:
+            json.dump({"baseline": baseline, "runs": [
+                {"side": side, "step": step, "rep": rep, "store": os.path.realpath(store)}
+                for side, step, rep, store in runs]}, f)
+        return path
+
     def manifest(self, **kw):
         env = os.path.join(self.tmp.name, "env.json")
         with open(env, "w") as f:
             json.dump({"SCENARIO": "throughput", "ETCD_VERSION": "3.6.6", "ETCD_TEST_REPO": "jepsen-io/etcd",
                        "UNRELATED": "x"}, f)
         a = argparse.Namespace(workspace=self.ws, env=env, out=None, plan=None, state=None, facts=None,
-                               rtt=None, hosts_cpu=kw.get("hosts_cpu"), cluster="aws")
+                               rtt=None, hosts_cpu=kw.get("hosts_cpu"), labels=kw.get("labels"), cluster="aws")
         return bm.build(a)
 
     def test_runs_ratios_and_the_eligibility_rule(self):
-        self.store("tuplesky", "20261214T120000.000Z", 60)
-        self.store("etcd", "20261214T121000.000Z", 50, tls=True)
-        self.store("etcd", "20261214T122000.000Z", 80, tls=False)
-        self.store("tuplesky", "20261214T123000.000Z", 40, valid="false")
-        m = self.manifest(hosts_cpu=self.samples())
-        self.assertEqual([r["label"] for r in m["runs"]], ["tuplesky", "etcd-tls", "etcd-plain", "tuplesky"])
+        h1 = self.store("tuplesky", "20261214T120000.000Z", 60)
+        e1 = self.store("etcd", "20261214T121000.000Z", 50, tls=True)
+        p1 = self.store("etcd", "20261214T122000.000Z", 80, tls=False)
+        h2 = self.store("tuplesky", "20261214T123000.000Z", 40, valid="false")
+        labels = self.labels("etcd-tls", ("head", "30", 1, h1), ("etcd-tls", "30", 1, e1), ("etcd", "30", 1, p1),
+                             ("head", "30", 2, h2))
+        m = self.manifest(hosts_cpu=self.samples(), labels=labels)
+        self.assertEqual([(r["side"], r["step"]) for r in m["runs"]],
+                         [("head", "30"), ("etcd-tls", "30"), ("etcd", "30"), ("head", "30")])
         self.assertEqual([r["eligible"] for r in m["runs"]], [True, True, True, False])
         self.assertIn(":valid? false", m["runs"][3]["why_not"])
         self.assertEqual(m["settings"], {"SCENARIO": "throughput", "ETCD_VERSION": "3.6.6"})
         self.assertTrue(m["seed"].startswith("none"))
-        [v] = m["verdict"]
-        # The baseline is etcd with TLS, where it ran; the ineligible run is
-        # left out of TupleSky's mean.
-        self.assertEqual((v["clients"], v["baseline"], v["tuplesky_runs"], v["baseline_runs"]), (2, "etcd-tls", 1, 1))
+        self.assertEqual(m["verdict"]["baseline"], "etcd-tls")
+        [v] = m["verdict"]["steps"]
+        # The ineligible head and the plain etcd row are left out.
+        self.assertEqual((v["step"], v["tuplesky_runs"], v["baseline_runs"]), ("30", 1, 1))
         self.assertAlmostEqual(v["ratio"], v["tuplesky_completed_per_s"] / v["baseline_completed_per_s"], places=2)
         self.assertTrue(v["meets_or_beats"])
         first = m["runs"][0]
@@ -96,16 +107,34 @@ class ManifestTests(unittest.TestCase):
         # 2 cores for 10 s over the run's completions.
         self.assertAlmostEqual(first["servers_cpu_ms_per_op"], 2 * 10 * 1000 / first["completed"], places=2)
         text = bm.markdown(m)
-        self.assertIn("| 2 |", text)
+        self.assertIn("| 30 |", text)
         self.assertIn("no: `:valid? false`", text)
 
-    def test_without_tls_the_plain_baseline_and_no_samples(self):
-        self.store("tuplesky", "20261214T120000.000Z", 40)
-        self.store("etcd", "20261214T121000.000Z", 50, tls=False)
-        m = self.manifest()
-        [v] = m["verdict"]
-        self.assertEqual(v["baseline"], "etcd-plain")
+    def test_a_secured_side_row_never_enters_the_baseline(self):
+        # Under beside+tls+auth both the headline and the auth row serve
+        # https; only the sweep's own label tells them apart (#408 review).
+        h = self.store("tuplesky", "20261214T120000.000Z", 60)
+        e = self.store("etcd", "20261214T121000.000Z", 80, tls=True)
+        a = self.store("etcd", "20261214T122000.000Z", 20, tls=True)
+        labels = self.labels("etcd-tls", ("head", "30", 1, h), ("etcd-tls", "30", 1, e), ("etcd-tlsauth", "30", 1, a))
+        [v] = self.manifest(labels=labels)["verdict"]["steps"]
+        self.assertEqual(v["baseline_runs"], 1)
         self.assertFalse(v["meets_or_beats"])
+        self.assertLess(v["ratio"], 1)
+
+    def test_missing_evidence_is_said(self):
+        h = self.store("tuplesky", "20261214T120000.000Z", 40)
+        e = self.store("etcd", "20261214T121000.000Z", 50, valid="false", tls=True)
+        m = self.manifest(labels=self.labels("etcd-tls", ("head", "30", 1, h), ("etcd-tls", "30", 1, e)))
+        [v] = m["verdict"]["steps"]
+        self.assertNotIn("ratio", v)
+        self.assertEqual(v["missing"], "etcd-tls: no eligible run")
+        self.assertIn("etcd-tls: no eligible run", bm.markdown(m))
+        # Without the sweep's labels, no verdict at all, and it says why.
+        m = self.manifest()
+        self.assertEqual(m["verdict"]["steps"], [])
+        self.assertIn("no labels", m["verdict"]["missing"])
+        self.assertIn("**No verdict:**", bm.markdown(m))
         self.assertNotIn("servers_cpu_ms_per_op", m["runs"][0])
 
     def test_busy_cores_needs_two_samples_inside_the_window(self):

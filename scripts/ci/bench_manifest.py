@@ -4,7 +4,8 @@ docs/operations/aws-benchmark.md).
 
     bench_manifest.py --workspace WS --env ENV --out MANIFEST.json
         [--plan PLAN.json] [--state STATE.json] [--facts FACTS.json]
-        [--rtt RTT.json] [--hosts-cpu DIR] [--cluster aws|docker]
+        [--rtt RTT.json] [--hosts-cpu DIR] [--labels LABELS.json]
+        [--cluster aws|docker]
 
 WS is the workspace the jepsen job's steps ran in (tuplesky/, jepsen/ and
 etcd-test/ under it), ENV the settings they ended with
@@ -28,10 +29,13 @@ $GITHUB_STEP_SUMMARY when set:
   the eligibility rule's verdict (jepsen_summary.eligibility: exit status
   0, client operations logged, `:valid? true`), the same rule T6a's tables
   apply;
-* at each client count, TupleSky's mean completions a second over its
-  eligible runs against the baseline's (etcd with TLS where it ran, plain
-  etcd otherwise), and whether it meets or beats it: milestone 1's
-  question, asked on real hosts.
+* at each step, TupleSky's mean completions a second over its eligible
+  runs against the sweep's own baseline's (`--baseline`: etcd with TLS
+  under `beside+tls`), each run labelled as the sweep labelled it
+  (--labels, jepsen_sweep.py's JEPSEN_SWEEP_LABELS), so side rows never
+  enter it, and whether it meets or beats it: milestone 1's question,
+  asked on real hosts. A step without eligible runs of both says which is
+  missing; without labels there is no verdict, and it says so.
 """
 from __future__ import annotations
 
@@ -86,15 +90,16 @@ def stores(ws: str) -> list[tuple[str, str]]:
     return sorted(found, key=lambda x: os.path.basename(x[1]))
 
 
-def etcd_secured(store: str) -> str:
-    """How an etcd run was secured, from its members' logs: `tls` when they
-    served https and required client certificates, else `plain`."""
-    for log in glob.glob(os.path.join(store, "n*", "etcd.log")):
-        with open(log, encoding="utf-8", errors="replace") as f:
-            head = f.read(200_000)
-        if '"client-cert-auth":true' in head.replace(" ", "") or "https://" in head:
-            return "tls"
-    return "plain"
+def read_labels(path: str | None) -> dict | None:
+    """The sweep's own labels (jepsen_sweep.py with JEPSEN_SWEEP_LABELS):
+    {"baseline": SIDE, "by_store": {realpath: {"side", "step", "rep"}}}, or
+    None when the sweep wrote none."""
+    if not path or not os.path.exists(path):
+        return None
+    with open(path, encoding="utf-8") as f:
+        got = json.load(f)
+    return {"baseline": got["baseline"],
+            "by_store": {r["store"]: {"side": r["side"], "step": r["step"], "rep": r["rep"]} for r in got["runs"]}}
 
 
 def load_samples(directory: str | None) -> dict[str, list[tuple[float, int, int]]]:
@@ -137,9 +142,14 @@ def utc_seconds(t: dt.datetime) -> float:
     return t.replace(tzinfo=dt.timezone.utc).timestamp()
 
 
-def read_run(system: str, store: str, samples: dict, ws: str) -> dict:
-    label = "tuplesky" if system == "tuplesky" else f"etcd-{etcd_secured(store)}"
-    run = {"system": system, "label": label, "store": os.path.relpath(store, ws), "eligible": False}
+def read_run(system: str, store: str, samples: dict, ws: str, labels: dict | None) -> dict:
+    """One run. Its side and step are the sweep's own label for its store
+    (head, etcd-tls, etcd, etcd-tlsauth, etcd-snapN; the clients), so the
+    manifest compares the runs the sweep's table does; a store the sweep
+    did not label has none, and enters no comparison."""
+    lab = (labels or {}).get("by_store", {}).get(os.path.realpath(store))
+    run = {"system": system, "side": lab["side"] if lab else None, "step": lab["step"] if lab else None,
+           "store": os.path.relpath(store, ws), "eligible": False}
     run["why_not"] = js.eligibility(store)
     run["eligible"] = run["why_not"] is None
     exit_path = os.path.join(store, "test-exit")
@@ -158,9 +168,9 @@ def read_run(system: str, store: str, samples: dict, ws: str) -> dict:
     client = [o for o in ops if not o.process.startswith(":")]
     if not client:
         return run
-    step = sw.read_step("head" if system == "tuplesky" else "etcd", "-", store)
+    step = sw.read_step(run["side"] or ("head" if system == "tuplesky" else "etcd"), run["step"] or "-", store)
     start, end = sw.window(client)
-    run["clients"] = len({o.thread for o in client})
+    run["client_threads"] = len({o.thread for o in client})
     run["window"] = {"start": start.isoformat(), "end": end.isoformat(), "seconds": step.window_s}
     run["completed"] = step.completed
     run["completed_per_s"] = step.completed_per_s and round(step.completed_per_s, 2)
@@ -179,24 +189,40 @@ def read_run(system: str, store: str, samples: dict, ws: str) -> dict:
     return run
 
 
-def verdict(runs: list[dict]) -> list[dict]:
-    """At each client count: TupleSky's mean completions a second over its
-    eligible runs, the baseline's, their ratio."""
-    baseline = "etcd-tls" if any(r["label"] == "etcd-tls" for r in runs) else "etcd-plain"
-    out = []
-    for clients in sorted({r.get("clients") for r in runs if r.get("clients")}):
-        def mean(label):
+def verdict(runs: list[dict], labels: dict | None) -> dict:
+    """At each step: TupleSky's (the head's) mean completions a second over
+    its eligible runs, the sweep's baseline's (etcd-tls under
+    `beside+tls`), and their ratio. Side rows (plain etcd beside TLS,
+    etcd-tlsauth, etcd-snapN) never enter it. A step without eligible runs
+    of both says which is missing."""
+    if labels is None:
+        return {"baseline": None, "steps": [],
+                "missing": "the sweep wrote no labels (JEPSEN_SWEEP_LABELS), so no run is compared"}
+    baseline = labels["baseline"]
+    steps = []
+    order = []
+    for r in runs:
+        if r["step"] and r["step"] not in order:
+            order.append(r["step"])
+    for step in order:
+        def mean(side):
             xs = [r["completed_per_s"] for r in runs
-                  if r["label"] == label and r.get("clients") == clients and r["eligible"] and r.get("completed_per_s")]
+                  if r["side"] == side and r["step"] == step and r["eligible"] and r.get("completed_per_s")]
             return (round(statistics.mean(xs), 2), len(xs)) if xs else (None, 0)
-        ts, n_ts = mean("tuplesky")
+        ts, n_ts = mean("head")
         base, n_base = mean(baseline)
-        row = {"clients": clients, "tuplesky_completed_per_s": ts, "tuplesky_runs": n_ts,
-               "baseline": baseline, "baseline_completed_per_s": base, "baseline_runs": n_base}
+        row = {"step": step, "tuplesky_completed_per_s": ts, "tuplesky_runs": n_ts,
+               "baseline_completed_per_s": base, "baseline_runs": n_base}
         if ts and base:
             row["ratio"] = round(ts / base, 3)
             row["meets_or_beats"] = ts >= base
-        out.append(row)
+        else:
+            row["missing"] = " and ".join(
+                w for w, n in (("TupleSky", n_ts), (baseline, n_base)) if not n) + ": no eligible run"
+        steps.append(row)
+    out = {"baseline": baseline, "steps": steps}
+    if not steps:
+        out["missing"] = "the sweep labelled no run"
     return out
 
 
@@ -219,7 +245,8 @@ def build(a) -> dict:
                                                        "image_name", "private_ip")}
     for node, got in facts.items():
         hosts.setdefault(node, {}).update(got)
-    runs = [read_run(system, store, samples, a.workspace) for system, store in stores(a.workspace)]
+    labels = read_labels(a.labels)
+    runs = [read_run(system, store, samples, a.workspace, labels) for system, store in stores(a.workspace)]
     return {
         "manifest": "tuplesky real-host benchmark qualification manifest",
         "version": 1,
@@ -240,7 +267,7 @@ def build(a) -> dict:
         "hosts": hosts,
         "cost_ceiling_usd": (plan or {}).get("cost", {}).get("ceiling_usd"),
         "runs": runs,
-        "verdict": verdict(runs),
+        "verdict": verdict(runs, labels),
     }
 
 
@@ -259,17 +286,22 @@ def markdown(m: dict) -> str:
                   if m["network"].get("round_trips") else "") + ".")
     if m.get("cost_ceiling_usd") is not None:
         out.append(f"Cost ceiling as planned: ${m['cost_ceiling_usd']:.2f}.")
-    out += ["", "| Clients | TupleSky completed/s | runs | Baseline | completed/s | runs | Ratio | Meets or beats |",
-            "| ---: | ---: | ---: | --- | ---: | ---: | ---: | --- |"]
-    for v in m["verdict"]:
-        out.append(f"| {v['clients']} | {fmt(v['tuplesky_completed_per_s'])} | {v['tuplesky_runs']} | {v['baseline']} "
-                   f"| {fmt(v['baseline_completed_per_s'])} | {v['baseline_runs']} | {fmt(v.get('ratio'), '.3f')} "
-                   f"| {'yes' if v.get('meets_or_beats') else ('no' if 'ratio' in v else '-')} |")
-    out += ["", "| Run | Clients | Completed/s | Servers' CPU ms/op | Busy cores (each node) | Eligible |",
+    v = m["verdict"]
+    if v.get("missing") and not v["steps"]:
+        out += ["", f"**No verdict:** {v['missing']}."]
+    else:
+        out += ["", f"| Clients | TupleSky completed/s | runs | {v['baseline']} completed/s | runs | Ratio | Meets or beats |",
+                "| --- | ---: | ---: | ---: | ---: | ---: | --- |"]
+        for row in v["steps"]:
+            verdict_cell = ("yes" if row["meets_or_beats"] else "no") if "ratio" in row else f"- ({row['missing']})"
+            out.append(f"| {row['step']} | {fmt(row['tuplesky_completed_per_s'])} | {row['tuplesky_runs']} "
+                       f"| {fmt(row['baseline_completed_per_s'])} | {row['baseline_runs']} | {fmt(row.get('ratio'), '.3f')} "
+                       f"| {verdict_cell} |")
+    out += ["", "| Run | Step | Completed/s | Servers' CPU ms/op | Busy cores (each node) | Eligible |",
             "| --- | ---: | ---: | ---: | --- | --- |"]
     for r in m["runs"]:
         cores = ", ".join(f"{n} {fmt(c, '.2f')}" for n, c in (r.get("busy_cores") or {}).items()) or "-"
-        out.append(f"| {r['label']} `{os.path.basename(r['store'])}` | {r.get('clients', '-')} "
+        out.append(f"| {r['side'] or 'unlabelled ' + r['system']} `{os.path.basename(r['store'])}` | {r['step'] or '-'} "
                    f"| {fmt(r.get('completed_per_s'))} | {fmt(r.get('servers_cpu_ms_per_op'), '.3f')} | {cores} "
                    f"| {'yes' if r['eligible'] else 'no: ' + (r['why_not'] or '')} |")
     if m["hosts"]:
@@ -292,6 +324,7 @@ def main(argv=None) -> int:
     p.add_argument("--facts")
     p.add_argument("--rtt")
     p.add_argument("--hosts-cpu")
+    p.add_argument("--labels", help="the sweep's labels, as jepsen_sweep.py writes them to JEPSEN_SWEEP_LABELS")
     p.add_argument("--cluster", choices=["aws", "docker"], default="aws")
     a = p.parse_args(argv)
     m = build(a)

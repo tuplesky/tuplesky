@@ -83,8 +83,12 @@ its tables into the job summary (#312, D):
   over SSH by `scripts/ci/bench_hosts.py`) and the servers' CPU per
   completed operation from them, and the eligibility verdict;
 * at each client count, TupleSky's mean completions a second over its
-  eligible runs against the baseline's, the ratio, and whether it meets or
-  beats it.
+  eligible runs against the sweep's configured baseline only (the side
+  `jepsen_sweep.py` names, read from the labels it writes to
+  `JEPSEN_SWEEP_LABELS`; a secured etcd side such as `etcd-tlsauth` is
+  never averaged in), the ratio, and whether it meets or beats it. A step
+  with no eligible run on either side says what is missing instead of a
+  ratio.
 
 The sweep's own tables are in the summary too. Their "runner CPU" columns
 read the control host, which on real hosts holds the clients and not the
@@ -120,8 +124,9 @@ Nothing below exists yet. A run needs all of it.
    }
    ```
 
-   Its permissions: EC2 alone, in the benchmark's regions, and deletion only
-   of what carries the run's tag:
+   Its permissions: EC2 alone, in the benchmark's regions; tags only as a
+   resource is created, so the role cannot put the run's tag on anything
+   that exists already; and deletion only of what carries that tag:
 
    ```json
    {
@@ -136,10 +141,23 @@ Nothing below exists yet. A run needs all of it.
            "ec2:CreateInternetGateway", "ec2:AttachInternetGateway", "ec2:CreateRoute",
            "ec2:CreateSecurityGroup", "ec2:AuthorizeSecurityGroupIngress",
            "ec2:CreatePlacementGroup", "ec2:CreateVpcPeeringConnection",
-           "ec2:AcceptVpcPeeringConnection", "ec2:RunInstances", "ec2:CreateTags"
+           "ec2:AcceptVpcPeeringConnection", "ec2:RunInstances"
          ],
          "Resource": "*",
          "Condition": {"StringEquals": {"aws:RequestedRegion": ["us-east-1", "us-west-2", "eu-west-1"]}}
+       },
+       {
+         "Sid": "TagOnlyAsCreated",
+         "Effect": "Allow",
+         "Action": "ec2:CreateTags",
+         "Resource": "*",
+         "Condition": {"StringEquals": {
+           "aws:RequestedRegion": ["us-east-1", "us-west-2", "eu-west-1"],
+           "ec2:CreateAction": [
+             "CreateVpc", "CreateSubnet", "CreateInternetGateway", "CreateSecurityGroup",
+             "CreatePlacementGroup", "CreateVpcPeeringConnection", "RunInstances"
+           ]
+         }}
        },
        {
          "Sid": "DeleteOnlyTheRunsOwn",
@@ -150,11 +168,18 @@ Nothing below exists yet. A run needs all of it.
            "ec2:DeletePlacementGroup", "ec2:DeleteVpcPeeringConnection"
          ],
          "Resource": "*",
-         "Condition": {"StringLike": {"aws:ResourceTag/tuplesky-bench": "gh-*"}}
+         "Condition": {
+           "StringEquals": {"aws:RequestedRegion": ["us-east-1", "us-west-2", "eu-west-1"]},
+           "StringLike": {"aws:ResourceTag/tuplesky-bench": "gh-*"}
+         }
        }
      ]
    }
    ```
+
+   `test_bench_aws` holds this policy to those three rules. It is not
+   tried against IAM before the first live run: a denial there stops the
+   run where it happens, and the teardown still runs.
 
    The role's maximum session duration can stay at one hour: the workflow
    takes a fresh token before provisioning and again before the teardown.

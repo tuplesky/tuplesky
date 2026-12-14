@@ -390,6 +390,22 @@ class SweepTests(unittest.TestCase):
             self.assertEqual(sw.main(), 0)
         self.assertIn("**Against etcd at the same step**", out.getvalue())
 
+    def test_the_labels_file_holds_each_runs_side_step_and_store(self):
+        head, etcd = self.store("h"), self.store("e", tuplesky=False)
+        labels = os.path.join(self.tmp.name, "labels.json")
+        argv = ["jepsen_sweep.py", "--baseline", "etcd-tls", f"head@30#2={head}", f"etcd-tls@30={etcd}"]
+        with mock.patch.object(sys, "argv", argv), \
+                mock.patch.dict(os.environ, {"GITHUB_STEP_SUMMARY": "", "JEPSEN_SWEEP_LABELS": labels}), \
+                mock.patch("sys.stdout", new_callable=io.StringIO):
+            sw.main()
+        with open(labels) as f:
+            got = json.load(f)
+        self.assertEqual(got["baseline"], "etcd-tls")
+        self.assertEqual(got["runs"], [
+            {"side": "head", "step": "30", "rep": 2, "store": os.path.realpath(head)},
+            {"side": "etcd-tls", "step": "30", "rep": 1, "store": os.path.realpath(etcd)},
+        ])
+
     def test_an_unqualified_head_measures_no_capacity(self):
         good, bad = self.store("h1"), self.store("h2")
         with open(os.path.join(bad, "test-exit"), "w") as f:

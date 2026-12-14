@@ -108,6 +108,15 @@ class PlanTests(unittest.TestCase):
         with self.assertRaises(ba.PlanError):
             ba.make_plan("r", "lan", ["us-east-1"], 5, "x9.huge", "c6i.4xlarge", 1, 0, ba.load_prices(), now=NOW)
 
+    def test_descriptions_are_in_the_characters_ec2_takes(self):
+        # CreateSecurityGroup's GroupDescription and IpRange's Description
+        # (the EC2 API reference); moto takes anything.
+        for d in (ba.SG_DESCRIPTION, ba.HOSTS_DESCRIPTION, ba.RUNNER_DESCRIPTION):
+            self.assertRegex(d, r"^[a-zA-Z0-9 ._\-:/()#,@\[\]+=&;{}!$*]{1,255}$")
+        # And no description is written inline instead.
+        with open(ba.__file__) as f:
+            self.assertNotRegex(f.read(), r"Description\"?\s*[=:]\s*[\"']")
+
     def test_user_data_names_every_host_and_ends_the_instance(self):
         p = plan()
         text = ba.user_data(p, p["hosts"][1], KEY)
@@ -119,6 +128,53 @@ class PlanTests(unittest.TestCase):
         self.assertIn(KEY + "\nKEY\n", text)
         self.assertLess(text.index('shutdown -h "+$MAX_MINUTES"'), text.index("apt_get update"))
         self.assertLess(len(text.encode()), 16 * 1024)
+
+
+class PolicyTests(unittest.TestCase):
+    """The role's policies as docs/operations/aws-benchmark.md gives them."""
+
+    def policies(self):
+        doc = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "docs", "operations",
+                           "aws-benchmark.md")
+        with open(doc) as f:
+            text = f.read()
+        blocks = [json.loads(b.split("```", 1)[0]) for b in text.split("```json\n")[1:]]
+        trust = next(b for b in blocks if b["Statement"][0]["Action"] == "sts:AssumeRoleWithWebIdentity")
+        perms = next(b for b in blocks if b is not trust)
+        return trust, perms
+
+    def test_only_the_environment_assumes_the_role(self):
+        trust, _ = self.policies()
+        cond = trust["Statement"][0]["Condition"]["StringEquals"]
+        self.assertEqual(cond["token.actions.githubusercontent.com:sub"],
+                         "repo:tuplesky/tuplesky:environment:aws-benchmark")
+        self.assertEqual(cond["token.actions.githubusercontent.com:aud"], "sts.amazonaws.com")
+
+    def test_tags_only_as_created_deletes_only_the_runs_own_and_only_in_its_regions(self):
+        _, perms = self.policies()
+        for st in perms["Statement"]:
+            actions = st["Action"] if isinstance(st["Action"], list) else [st["Action"]]
+            cond = st["Condition"]
+            self.assertEqual(st["Effect"], "Allow")
+            self.assertEqual(sorted(cond["StringEquals"]["aws:RequestedRegion"]), sorted(ba.WAN_REGIONS), st["Sid"])
+            if "ec2:CreateTags" in actions:
+                # Alone, and only beside the calls that create what it tags.
+                self.assertEqual(actions, ["ec2:CreateTags"])
+                self.assertIn("RunInstances", cond["StringEquals"]["ec2:CreateAction"])
+            if any(a.startswith(("ec2:Delete", "ec2:Terminate", "ec2:Detach")) for a in actions):
+                self.assertEqual(cond["StringLike"], {f"aws:ResourceTag/{ba.TAG}": "gh-*"})
+                self.assertTrue(all(a.startswith(("ec2:Delete", "ec2:Terminate", "ec2:Detach")) for a in actions))
+        everything = [a for st in perms["Statement"] for a in (st["Action"] if isinstance(st["Action"], list)
+                                                                 else [st["Action"]])]
+        self.assertTrue(all(a.startswith("ec2:") for a in everything))
+        # Every call bench_aws.py makes is allowed by name or by Describe*.
+        with open(ba.__file__) as f:
+            src = f.read()
+        import re
+        calls = set(re.findall(r"\.((?:create|delete|terminate|run|attach|detach|authorize|accept|modify)_[a-z_]+)\(", src))
+        named = {"ec2:" + "".join(w.title() for w in c.split("_")) for c in calls}
+        self.assertTrue(named, calls)
+        self.assertLessEqual(named - {"ec2:CreateTags"}, set(everything))
 
 
 @unittest.skipUnless(mock_aws is not None, "boto3 and moto are not installed (benchmark.yml's dry run has them)")

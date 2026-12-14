@@ -77,7 +77,7 @@ on:
         description: "The control host's instance type (Jepsen, the clients, the checkers)"
         default: c6i.4xlarge
       max-hours:
-        description: "Hours after boot at which every host ends itself, and the plan's worst case"
+        description: "Hours after boot at which every host ends itself, and the plan's worst case (at most 5)"
         default: "3"
   pull_request:
     paths:
@@ -136,6 +136,7 @@ jobs:
       - name: Test the provisioner against a mocked EC2, the step runner and the manifest
         working-directory: scripts/ci
         run: |
+          set -o pipefail
           "$RUNNER_TEMP/venv/bin/python" -m unittest -v test_bench_aws test_workflow_steps test_bench_manifest 2>&1 | tee "$RUNNER_TEMP/tests.txt"
           # Every test ran: a skip here means moto or PyYAML did not install.
           if grep -qE '\.\.\. skipped' "$RUNNER_TEMP/tests.txt"; then
@@ -267,7 +268,7 @@ jobs:
         run: |
           if [ -f "$BENCH/out/summary.md" ]; then cat "$BENCH/out/summary.md" >> "$GITHUB_STEP_SUMMARY"; fi
           if [ -f "$BENCH/out/manifest.json" ]; then
-            jq '{sources, settings, network: .network.shape, runs: [.runs[] | {label, clients, completed_per_s, eligible, why_not}], verdict}' "$BENCH/out/manifest.json"
+            jq '{sources, settings, network: .network.shape, runs: [.runs[] | {side, step, completed_per_s, eligible, why_not}], verdict}' "$BENCH/out/manifest.json"
           fi
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         if: always()
@@ -291,7 +292,8 @@ jobs:
     permissions:
       contents: read
       id-token: write
-    timeout-minutes: 420
+    # GitHub's bound for a hosted job; max-hours is held to 5 below it.
+    timeout-minutes: 360
     env:
       BENCH: ${{ github.workspace }}/bench
       REGIONS: ${{ needs.plan.outputs.regions }}
@@ -407,6 +409,9 @@ jobs:
           # shellcheck disable=SC2086
           rsync -a --delete -e "ssh -i $BENCH/temp/cluster/id_ed25519 $SSH_OPTS" \
             --exclude ws/tuplesky/target "$BENCH/" "root@$CONTROL:/srv/bench/"
+          # The first copy left target/ out, so its directory is made first.
+          # shellcheck disable=SC2086
+          ssh -q -i "$BENCH/temp/cluster/id_ed25519" $SSH_OPTS "root@$CONTROL" mkdir -p /srv/bench/ws/tuplesky/target/release
           # shellcheck disable=SC2086
           rsync -a -e "ssh -i $BENCH/temp/cluster/id_ed25519 $SSH_OPTS" \
             "$RUNNER_TEMP/release/" "root@$CONTROL:/srv/bench/ws/tuplesky/target/release/"

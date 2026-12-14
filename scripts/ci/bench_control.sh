@@ -84,6 +84,11 @@ steps+=(
 step_args=()
 for s in "${steps[@]}"; do step_args+=(--step "$s"); done
 
+# The sweep's own label for each run's store, and its baseline, so the
+# manifest compares what the sweep's table compares (jepsen_sweep.py).
+export JEPSEN_SWEEP_LABELS=$out/sweep-labels.json
+rm -f "$JEPSEN_SWEEP_LABELS"
+
 rc=0
 python3 "$ci/workflow_steps.py" "$ws/tuplesky/.github/workflows/jepsen.yml" jepsen \
   --workspace "$ws" --temp "$temp" --summary "$summary" --env-out "$out/env.json" \
@@ -93,7 +98,8 @@ kill "$sampler" 2>/dev/null || true
 wait "$sampler" 2>/dev/null || true
 
 manifest=(--workspace "$ws" --env "$out/env.json" --out "$out/manifest.json"
-  --facts "$out/facts.json" --rtt "$out/rtt.json" --hosts-cpu "$out/hosts-cpu" --cluster "$kind")
+  --facts "$out/facts.json" --rtt "$out/rtt.json" --hosts-cpu "$out/hosts-cpu" --cluster "$kind"
+  --labels "$JEPSEN_SWEEP_LABELS")
 [ -f "$B/plan.json" ] && manifest+=(--plan "$B/plan.json")
 [ -f "$B/state.json" ] && manifest+=(--state "$B/state.json")
 GITHUB_STEP_SUMMARY=$summary python3 "$ci/bench_manifest.py" "${manifest[@]}" >/dev/null \

@@ -81,6 +81,7 @@ from __future__ import annotations
 import argparse
 import collections
 import datetime
+import json
 import os
 import re
 import sys
@@ -1689,6 +1690,14 @@ def main() -> int:
         return 0
     if not steps:
         parser.error("no runs")
+    # JEPSEN_SWEEP_LABELS, a path: each run's side, step and store, and the
+    # baseline, as JSON, for the real-host benchmark's manifest
+    # (bench_manifest.py), which then compares the runs this table does.
+    if os.environ.get("JEPSEN_SWEEP_LABELS"):
+        with open(os.environ["JEPSEN_SWEEP_LABELS"], "w", encoding="utf-8") as f:
+            json.dump({"baseline": args.baseline,
+                       "runs": [{"side": s.side, "step": s.step, "rep": s.rep, "store": os.path.realpath(s.store)}
+                                for s in steps]}, f, indent=2)
     text = render(steps, args.title, args.baseline)
     print(text)
     summary = os.environ.get("GITHUB_STEP_SUMMARY")
