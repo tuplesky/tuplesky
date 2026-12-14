@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/tls"
 	"errors"
+	"github.com/tuplesky/tuplesky/adapters/kine/wire"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -67,6 +68,8 @@ type bridgeOptions struct {
 	accountingPage  uint32
 	// listPage is the native page size of a List (0: the schema's bound).
 	listPage uint32
+	// startWait bounds Start's binding loop (0: the default).
+	startWait time.Duration
 	// syncTimeout bounds WaitForSyncTo.
 	syncTimeout time.Duration
 	// teardownDelay widens the window in which a terminated watch is
@@ -112,6 +115,7 @@ func startBridge(t *testing.T, opts bridgeOptions) *bridge {
 		AccountingPageLimit:    opts.accountingPage,
 		AccountingMaxPages:     opts.accountingPages,
 		ListPageLimit:          opts.listPage,
+		StartWait:              opts.startWait,
 		SyncTimeout:            opts.syncTimeout,
 		WatchTeardownDelay:     opts.teardownDelay,
 		WatchReconnectAttempts: opts.reconnectAttempts,
@@ -263,6 +267,35 @@ func TestStartWaitsOutAFrontendThatCannotBindYet(t *testing.T) {
 		t.Fatalf("bound %d times, want the three refusals and one acknowledgement", n)
 	}
 	create(t, br.cli, "/registry/after-wait", "v", 0)
+}
+
+// StartWait bounds the whole binding loop, the attempt in flight
+// included: a bind the frontend never answers ends at the deadline, not
+// a frame timeout later, and Start does not succeed after it.
+func TestStartWaitBoundsTheBindInFlight(t *testing.T) {
+	br := startBridge(t, bridgeOptions{noStart: true, session: &testSession, startWait: 400 * time.Millisecond})
+	br.domain.UnavailableBinds.Store(1)
+	br.domain.SilentBinds.Store(1)
+	began := time.Now()
+	err := br.backend.Start(context.Background())
+	if status.Code(err) != codes.Unavailable {
+		t.Fatalf("start past its wait: %v", err)
+	}
+	if took := time.Since(began); took > 1500*time.Millisecond {
+		t.Fatalf("start took %v with a wait of 400ms (the frame timeout is 3s)", took)
+	}
+}
+
+// The caller's cancellation during a backoff is the answer, not the
+// frontend's last "unavailable".
+func TestStartReturnsTheCallersCancellation(t *testing.T) {
+	br := startBridge(t, bridgeOptions{noStart: true, session: &testSession})
+	br.domain.UnavailableBinds.Store(1000)
+	ctx, cancel := context.WithCancel(context.Background())
+	time.AfterFunc(250*time.Millisecond, cancel)
+	if err := br.backend.Start(ctx); status.Code(err) != codes.Canceled {
+		t.Fatalf("start cancelled during its backoff: %v", err)
+	}
 }
 
 func TestStartFailsClosedOnIdentityProblems(t *testing.T) {
@@ -501,6 +534,25 @@ func TestListBeyondOneNativePageReadsPagesAtOneRevision(t *testing.T) {
 	pinned := get(t, br.cli, prefix, clientv3.WithRange(end), clientv3.WithRev(7))
 	if v := string(pinned.Kvs[len(pinned.Kvs)-1].Value); len(pinned.Kvs) != 5 || v != "v-e" {
 		t.Fatalf("list pinned at 7 read e as %q (%d items)", v, len(pinned.Kvs))
+	}
+}
+
+// A page that ends in a key of the maximum length continues at the end
+// of that key's prefix, not at the key and a zero byte, which would be
+// one byte over the bound: no valid key sorts between the two.
+func TestAPageEndingInAMaximumLengthKeyContinues(t *testing.T) {
+	br := startBridge(t, bridgeOptions{listPage: 1, accountingPage: 1, accountingPages: 64})
+	prefix := "/registry/long/"
+	long := prefix + strings.Repeat("a", wire.MaxKeyBytes-len(prefix))
+	create(t, br.cli, long, "l", 0)
+	create(t, br.cli, prefix+"b", "b", 0)
+	end := clientv3.GetPrefixRangeEnd(prefix)
+	all := get(t, br.cli, prefix, clientv3.WithRange(end))
+	if len(all.Kvs) != 2 || string(all.Kvs[0].Key) != long || string(all.Kvs[1].Key) != prefix+"b" || all.More {
+		t.Fatalf("list across a maximum-length key: %d items, more %v", len(all.Kvs), all.More)
+	}
+	if _, err := br.backend.DbSize(ctxT(t)); err != nil {
+		t.Fatalf("accounting across a maximum-length key: %v", err)
 	}
 }
 

@@ -100,6 +100,9 @@ type Server struct {
 	// started): a Close saying "bind unavailable", before the token is
 	// read.
 	UnavailableBinds atomic.Int64
+	// SilentBinds never answers this many Binds, after any unavailable
+	// ones: the client's own wait has to end them.
+	SilentBinds atomic.Int64
 }
 
 // SelfSigned makes a TLS 1.3 server identity for `name` and the pool that
@@ -324,6 +327,10 @@ func (s *Server) handle(stream *quic.Stream, bound *boundSession) {
 			break
 		}
 		s.UnavailableBinds.Store(0)
+		if s.SilentBinds.Add(-1) >= 0 {
+			return
+		}
+		s.SilentBinds.Store(0)
 		bind, err := wire.DecodeBind(frame)
 		session, expires, ok := s.admit(err, bind)
 		if ok {

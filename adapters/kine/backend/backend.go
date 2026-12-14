@@ -207,22 +207,37 @@ var _ server.Backend = (*Backend)(nil)
 // A frontend that can't bind yet says so, and says nothing about the
 // credential: a voter answers that way until its barrier has been fresh
 // once since it started (#320), which can be a moment after the domain
-// itself is serving. Start binds again, backing off, for up to StartWait
-// and never past its context; every other refusal ends it at once.
+// itself is serving. Start binds again, backing off, and the whole loop
+// -- every bind attempt and every wait -- runs under one deadline,
+// StartWait, so no attempt outlives it. Every other refusal ends it at
+// once; when the caller's own context ends, its error is the answer.
+// The health write after the binding runs under the caller's context.
 func (b *Backend) Start(ctx context.Context) error {
-	give := time.Now().Add(b.cfg.StartWait)
+	bindCtx, cancel := context.WithTimeout(ctx, b.cfg.StartWait)
+	defer cancel()
 	backoff := 100 * time.Millisecond
 	for {
-		err := b.cfg.Client.Connect(ctx)
+		err := b.cfg.Client.Connect(bindCtx)
 		if err == nil {
 			break
 		}
-		if !errors.Is(err, client.ErrBindUnavailable) || !time.Now().Add(backoff).Before(give) {
+		if ctx.Err() != nil {
+			return mapClientError(ctx.Err())
+		}
+		if bindCtx.Err() != nil {
+			// StartWait ran out, during this attempt or before it: the
+			// frontend has still not bound.
+			return mapClientError(client.ErrBindUnavailable)
+		}
+		if !errors.Is(err, client.ErrBindUnavailable) {
 			return mapClientError(err)
 		}
 		select {
 		case <-time.After(backoff):
-		case <-ctx.Done():
+		case <-bindCtx.Done():
+			if ctx.Err() != nil {
+				return mapClientError(ctx.Err())
+			}
 			return mapClientError(err)
 		}
 		backoff = min(2*backoff, 2*time.Second)
@@ -724,7 +739,11 @@ func (b *Backend) List(ctx context.Context, key, end string, limit, revision int
 		if !res.More || len(res.Items) == 0 || (limit > 0 && int64(len(kvs)) >= limit) {
 			return header, kvs, nil
 		}
-		rng.Key = append(append([]byte(nil), res.Items[len(res.Items)-1].Key...), 0)
+		next, ok := after(res.Items[len(res.Items)-1].Key)
+		if !ok || string(next) >= end {
+			return header, kvs, nil
+		}
+		rng.Key = next
 	}
 }
 
@@ -771,6 +790,19 @@ func (b *Backend) CurrentRevision(ctx context.Context) (int64, error) {
 		return 0, err
 	}
 	return toInt64(res.Revision)
+}
+
+// after is the least key that sorts after `key`, for the next page of a
+// scan to start at. A key shorter than the bound is followed by itself
+// with a zero byte; a key at the bound has no longer successor, so its
+// successor is the end of its own prefix -- no valid key sorts between.
+// False when no key sorts after it.
+func after(key []byte) ([]byte, bool) {
+	if len(key) < wire.MaxKeyBytes {
+		return append(append([]byte(nil), key...), 0), true
+	}
+	next, ok := prefixEnd(string(key))
+	return []byte(next), ok
 }
 
 // prefixEnd is the exclusive end of a prefix interval (etcd convention).
@@ -820,7 +852,11 @@ func (b *Backend) DbSize(ctx context.Context) (int64, error) {
 		if !res.More || len(res.Items) == 0 {
 			return total, nil
 		}
-		start = string(res.Items[len(res.Items)-1].Key) + "\x00"
+		next, ok := after(res.Items[len(res.Items)-1].Key)
+		if !ok || string(next) >= end {
+			return total, nil
+		}
+		start = string(next)
 	}
 	return 0, status.Errorf(codes.ResourceExhausted, "accounting scan exceeded %d pages", b.cfg.AccountingMaxPages)
 }
