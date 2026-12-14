@@ -127,8 +127,20 @@ PY
   # assume a LAN. And JEPSEN_ETCD_LEADER, which `run` sets: the node to
   # move the leadership to once the cluster is up, `first` for the first
   # node, so each system's leader starts in the region the run names.
-  if [ "${WAN:-none}" != none ]; then
-    python3 - "$test_dir/src/jepsen/etcd/db.clj" "$WAN" <<'PY'
+  # ETCD_RTT_MS, with no WAN profile: a real network's largest round trip
+  # between members in milliseconds, which the real-host benchmark measures
+  # across its regions (docs/operations/aws-benchmark.md), where nothing
+  # is shaped; etcd is timed for it the same way, read as a uniform
+  # profile's one-way delay of half of it.
+  local etcd_wan=${WAN:-none}
+  if [ "$etcd_wan" = none ] && [ -n "${ETCD_RTT_MS:-}" ]; then
+    if ! [[ $ETCD_RTT_MS =~ ^[0-9]+([.][0-9]+)?$ ]]; then
+      echo "::error::not a round trip in milliseconds: '$ETCD_RTT_MS' (ETCD_RTT_MS)"; exit 1
+    fi
+    etcd_wan=$(awk -v r="$ETCD_RTT_MS" 'BEGIN { print r / 2 }')
+  fi
+  if [ "$etcd_wan" != none ]; then
+    python3 - "$test_dir/src/jepsen/etcd/db.clj" "$etcd_wan" <<'PY'
 import math, re, sys
 path, wan = sys.argv[1], sys.argv[2].split("+")[0]
 if wan == "regions":
@@ -388,11 +400,12 @@ run() {
   esac
   export JEPSEN_CPU_SAMPLES=$samples
   unset JEPSEN_LEADER_PROFILE JEPSEN_LEADER_CALLGRAPH
-  # Under a WAN, etcd's leader starts on the first node, in the first
-  # region, as TupleSky's does (prepare's move-leader!); ETCD_LEADER names
+  # Under a WAN, simulated or real (ETCD_RTT_MS), etcd's leader starts on
+  # the first node, in the first region, as TupleSky's does (prepare's
+  # move-leader!); ETCD_LEADER names
   # another node for a run that places it elsewhere.
   unset JEPSEN_ETCD_LEADER
-  if [ "$WAN" != none ]; then export JEPSEN_ETCD_LEADER=${ETCD_LEADER:-first}; fi
+  if [ "$WAN" != none ] || [ -n "${ETCD_RTT_MS:-}" ]; then export JEPSEN_ETCD_LEADER=${ETCD_LEADER:-first}; fi
   cd "$test_dir"
   "$ci/jepsen_bounded.sh" $((TIME_LIMIT + 1200)) "$RUNNER_TEMP/cluster/nodes" -- lein run test \
     --nodes-file "$RUNNER_TEMP/cluster/nodes" \

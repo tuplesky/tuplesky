@@ -1,0 +1,517 @@
+# TupleSky against etcd with TLS on real hosts (#313 T6b, #390's beta gate;
+# docs/operations/aws-benchmark.md).
+#
+# The `jepsen` job's throughput comparison, run on EC2 instead of docker
+# containers on one runner: five voter hosts and a control host, in one
+# availability zone and a cluster placement group (lan), or across three
+# regions (wan, jepsen.tuplesky.wan's regions, placed as its simulated
+# profile places them). The control host runs that job's own steps, read
+# from this commit's jepsen.yml (scripts/ci/workflow_steps.py), so a run
+# here is T6a's procedure with its eligibility rule, run order and tables,
+# on hosts where neither system shares a machine with the other's clients
+# or with its own peers. etcd is the baseline as it ships, with TLS and
+# client certificates on both planes, timed for the round trip on a WAN.
+#
+# Modes:
+#   dry-run (the default, and every pull request that changes this
+#     benchmark): no AWS at all. It plans the run and prices it, tests the
+#     provisioner against a mocked EC2 (moto), and rehearses the control
+#     host's part end to end on this runner's docker cluster at a short
+#     time limit, the manifest included.
+#   live: provisions, runs, collects and deletes everything, under the
+#     `aws-benchmark` environment, whose reviewers approve each run before
+#     it can assume the AWS role. Needs `confirm: spend`.
+#   sweep: deletes every run's resources whose hosts are past their end,
+#     in case a live run's teardown did not finish.
+#
+# Spend is bounded three ways: the plan refuses a run whose worst case
+# (every instance until it ends itself) is above the repository variable
+# AWS_BENCHMARK_SPEND_CAP_USD; every instance shuts itself down, and so
+# terminates, max-hours after boot whatever becomes of this workflow; and
+# the teardown runs whatever the run's outcome.
+name: benchmark
+
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "dry-run (no AWS), live (provision, run, delete; needs confirm and the environment's approval), or sweep (delete expired runs)"
+        type: choice
+        options: [dry-run, live, sweep]
+        default: dry-run
+      confirm:
+        description: "Type spend for a live run"
+        default: ""
+      shape:
+        description: "lan (one zone, a cluster placement group) or wan (three regions, peered)"
+        type: choice
+        options: [lan, wan]
+        default: lan
+      regions:
+        description: "Comma-separated: one for lan, three for wan; empty for the repository variable AWS_BENCHMARK_REGIONS, else us-east-1 (lan) or us-east-1,us-west-2,eu-west-1 (wan)"
+        default: ""
+      concurrency:
+        description: "The jepsen job's concurrency: the sweep's client counts"
+        default: "30,120"
+      time-limit:
+        description: "Seconds of workload a run; empty for the throughput scenario's 120"
+        default: ""
+      profile:
+        description: "TupleSky's journal profile"
+        type: choice
+        options: [replay, strict]
+        default: replay
+      features:
+        description: "The jepsen job's features input (empty: the genesis's own)"
+        default: ""
+      etcd-version:
+        description: "The jepsen job's etcd-version: beside+tls makes etcd with TLS the baseline, plain etcd a row beside it"
+        default: "beside+tls"
+      jepsen-ref:
+        description: "tuplesky/jepsen's ref; empty for jepsen.yml's default"
+        default: ""
+      node-type:
+        description: "The voters' instance type (x86_64, priced in scripts/ci/bench_prices.json)"
+        default: c6id.2xlarge
+      control-type:
+        description: "The control host's instance type (Jepsen, the clients, the checkers)"
+        default: c6i.4xlarge
+      max-hours:
+        description: "Hours after boot at which every host ends itself, and the plan's worst case (at most 5)"
+        default: "3"
+  pull_request:
+    paths:
+      - .github/workflows/benchmark.yml
+      - scripts/ci/bench_*
+      - scripts/ci/bench-requirements.txt
+      - scripts/ci/test_bench_*.py
+      - scripts/ci/workflow_steps.py
+      - scripts/ci/test_workflow_steps.py
+
+permissions:
+  contents: read
+
+concurrency:
+  group: benchmark-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  MODE: ${{ inputs.mode || 'dry-run' }}
+  SHAPE: ${{ inputs.shape || 'lan' }}
+  IN_REGIONS: ${{ inputs.regions }}
+  VAR_REGIONS: ${{ vars.AWS_BENCHMARK_REGIONS }}
+  SPEND_CAP: ${{ vars.AWS_BENCHMARK_SPEND_CAP_USD }}
+  ROLE_ARN: ${{ vars.AWS_BENCHMARK_ROLE_ARN }}
+  CONCURRENCY: ${{ inputs.concurrency || '30,120' }}
+  TIME_LIMIT: ${{ inputs.time-limit }}
+  PROFILE: ${{ inputs.profile || 'replay' }}
+  FEATURES: ${{ inputs.features }}
+  ETCD_VERSION_IN: ${{ inputs.etcd-version || 'beside+tls' }}
+  JEPSEN_REF_IN: ${{ inputs.jepsen-ref }}
+  NODE_TYPE: ${{ inputs.node-type || 'c6id.2xlarge' }}
+  CONTROL_TYPE: ${{ inputs.control-type || 'c6i.4xlarge' }}
+  MAX_HOURS: ${{ inputs.max-hours || '3' }}
+  RUN_ID: gh-${{ github.run_id }}-${{ github.run_attempt }}
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+
+jobs:
+  plan:
+    name: plan and price (no AWS)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    outputs:
+      regions: ${{ steps.plan.outputs.regions }}
+      jepsen-ref: ${{ steps.refs.outputs.jepsen-ref }}
+      etcd-test-repo: ${{ steps.refs.outputs.etcd-test-repo }}
+      etcd-test-ref: ${{ steps.refs.outputs.etcd-test-ref }}
+    steps:
+      - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
+        with:
+          persist-credentials: false
+      - name: Install boto3 and moto, by hash
+        run: |
+          python3 -m venv "$RUNNER_TEMP/venv"
+          "$RUNNER_TEMP/venv/bin/pip" install -q --require-hashes -r scripts/ci/bench-requirements.txt
+      - name: Test the provisioner against a mocked EC2, the step runner and the manifest
+        working-directory: scripts/ci
+        run: |
+          set -o pipefail
+          "$RUNNER_TEMP/venv/bin/python" -m unittest -v test_bench_aws test_workflow_steps test_bench_manifest 2>&1 | tee "$RUNNER_TEMP/tests.txt"
+          # Every test ran: a skip here means moto or PyYAML did not install.
+          if grep -qE '\.\.\. skipped' "$RUNNER_TEMP/tests.txt"; then
+            echo "::error::a benchmark test was skipped; the dry run needs every one"
+            exit 1
+          fi
+      - name: Check a live run's settings
+        if: env.MODE == 'live'
+        env:
+          CONFIRM: ${{ inputs.confirm }}
+        run: |
+          bad=0
+          if [ "$CONFIRM" != spend ]; then echo "::error::a live run needs confirm: spend"; bad=1; fi
+          if [ -z "$ROLE_ARN" ]; then echo "::error::set the repository variable AWS_BENCHMARK_ROLE_ARN (docs/operations/aws-benchmark.md)"; bad=1; fi
+          if [ -z "$SPEND_CAP" ]; then echo "::error::set the repository variable AWS_BENCHMARK_SPEND_CAP_USD"; bad=1; fi
+          exit $bad
+      - name: Plan the run and price its worst case
+        id: plan
+        run: |
+          regions=${IN_REGIONS:-$VAR_REGIONS}
+          if [ -z "$regions" ]; then
+            if [ "$SHAPE" = wan ]; then regions=us-east-1,us-west-2,eu-west-1; else regions=us-east-1; fi
+          fi
+          # A lan run takes the first region of a list kept for wan.
+          if [ "$SHAPE" = lan ]; then regions=${regions%%,*}; fi
+          echo "regions=$regions" >> "$GITHUB_OUTPUT"
+          cap=(); if [ -n "$SPEND_CAP" ]; then cap=(--spend-cap "$SPEND_CAP"); fi
+          python3 scripts/ci/bench_aws.py plan --run-id "$RUN_ID" --shape "$SHAPE" --regions "$regions" \
+            --node-type "$NODE_TYPE" --control-type "$CONTROL_TYPE" --max-hours "$MAX_HOURS" \
+            ${cap[@]+"${cap[@]}"} --out "$RUNNER_TEMP/plan.json" > /dev/null
+          python3 - "$RUNNER_TEMP/plan.json" "$MODE" "${SPEND_CAP:-unset}" >> "$GITHUB_STEP_SUMMARY" <<'PY'
+          import json, sys
+          p = json.load(open(sys.argv[1]))
+          c = p["cost"]
+          print(f"## Benchmark plan ({sys.argv[2]}): {p['shape']} over {', '.join(r['name'] for r in p['regions'])}\n")
+          print(f"Worst case ${c['ceiling_usd']:.2f} (every host for {c['hours']} h until it ends itself, "
+                f"x{c['margin']} margin, prices as of {c['prices_as_of']}); spend cap {sys.argv[3]}.\n")
+          print("| Host | Role | Region | Subnet | Address | Type |\n| --- | --- | --- | --- | --- | --- |")
+          for h in p["hosts"]:
+              print(f"| {h['name']} | {h['role']} | {p['regions'][h['region']]['name']} | {h['subnet']} | {h['ip']} | {h['type']} |")
+          PY
+      - name: Resolve the jepsen job's repositories
+        id: refs
+        run: |
+          "$RUNNER_TEMP/venv/bin/python" scripts/ci/workflow_steps.py .github/workflows/jepsen.yml jepsen \
+            --input "jepsen-ref=$JEPSEN_REF_IN" --env-out "$RUNNER_TEMP/jepsen-env.json"
+          {
+            echo "jepsen-ref=$(jq -r .JEPSEN_REF "$RUNNER_TEMP/jepsen-env.json")"
+            echo "etcd-test-repo=$(jq -r .ETCD_TEST_REPO "$RUNNER_TEMP/jepsen-env.json")"
+            echo "etcd-test-ref=$(jq -r .ETCD_TEST_REF "$RUNNER_TEMP/jepsen-env.json")"
+          } | tee -a "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: benchmark-plan
+          path: ${{ runner.temp }}/plan.json
+          retention-days: 7
+
+  # The control host's part on this runner: the docker cluster as its
+  # nodes, the jepsen job's steps through workflow_steps.py, the samplers
+  # and the manifest, at a short time limit. Not the measurement: the
+  # proof that what a live run sends to its control host runs.
+  rehearse:
+    name: rehearse on the docker cluster (no AWS)
+    needs: plan
+    if: (inputs.mode || 'dry-run') == 'dry-run'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    env:
+      BENCH: ${{ github.workspace }}/bench
+    steps:
+      - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
+        with:
+          path: bench/ws/tuplesky
+          persist-credentials: false
+      - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
+        with:
+          repository: tuplesky/jepsen
+          ref: ${{ needs.plan.outputs.jepsen-ref }}
+          path: bench/ws/jepsen
+          persist-credentials: false
+      - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
+        with:
+          repository: ${{ needs.plan.outputs.etcd-test-repo }}
+          ref: ${{ needs.plan.outputs.etcd-test-ref }}
+          path: bench/ws/etcd-test
+          persist-credentials: false
+      - name: Install the exact Rust toolchain from rust-toolchain.toml
+        working-directory: bench/ws/tuplesky
+        run: rustup show active-toolchain || rustup toolchain install
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        with:
+          workspaces: bench/ws/tuplesky
+          key: jepsen
+      - name: Build the daemon, the harness and the Jepsen client
+        working-directory: bench/ws/tuplesky
+        run: cargo build --locked --release -p coordd -p coord-harness -p coord-jepsen -p coordctl
+      - name: Check the runner's Python reads YAML
+        # The step runner reads jepsen.yml with PyYAML, which the image's
+        # python3 has; installed where it does not.
+        run: python3 -c 'import yaml' || bench/ws/tuplesky/scripts/ci/apt_install.sh python3-yaml
+      - name: Stand the docker cluster up
+        run: bench/ws/jepsen/tuplesky/docker/up.sh --nodes 5 --dir "$BENCH/temp/cluster"
+      - name: Write the rehearsal's inputs
+        # The live run's settings at a short time limit and two small
+        # steps, so the sweep's path runs; the job's standard two workers,
+        # five voters sharing this runner's four cores.
+        run: |
+          {
+            echo "scenario=throughput"
+            echo "workload=register-etcd-mix"
+            echo "concurrency=10,20"
+            echo "time-limit=20"
+            echo "etcd-version=$ETCD_VERSION_IN"
+            echo "profile=$PROFILE"
+            echo "features=$FEATURES"
+            echo "store=disk"
+            echo "voter-workers=2"
+            echo "nodes=5"
+            echo "swiftpaxos=skip"
+            echo "leader-profile=false"
+            echo "jepsen-ref=${{ needs.plan.outputs.jepsen-ref }}"
+          } > "$BENCH/inputs"
+          echo "BENCH_SHAPE=docker" > "$BENCH/bench.env"
+          cat "$BENCH/inputs"
+      - name: Run the control host's part
+        run: bench/ws/tuplesky/scripts/ci/bench_control.sh "$BENCH" docker
+      - name: Show the rehearsal's summary
+        if: always()
+        run: |
+          if [ -f "$BENCH/out/summary.md" ]; then cat "$BENCH/out/summary.md" >> "$GITHUB_STEP_SUMMARY"; fi
+          if [ -f "$BENCH/out/manifest.json" ]; then
+            jq '{sources, settings, network: .network.shape, runs: [.runs[] | {side, step, completed_per_s, eligible, why_not}], verdict}' "$BENCH/out/manifest.json"
+          fi
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        if: always()
+        with:
+          name: benchmark-rehearsal
+          path: bench/results.tgz
+          retention-days: 3
+          if-no-files-found: warn
+      - name: Take the cluster down
+        if: always()
+        run: bench/ws/jepsen/tuplesky/docker/down.sh --dir "$BENCH/temp/cluster" || true
+
+  live:
+    name: run on AWS (${{ inputs.shape }})
+    needs: plan
+    if: github.event_name == 'workflow_dispatch' && inputs.mode == 'live'
+    runs-on: ubuntu-24.04
+    # Approval by the environment's reviewers, before anything can assume
+    # the role: the role's trust policy names this environment.
+    environment: aws-benchmark
+    permissions:
+      contents: read
+      id-token: write
+    # GitHub's bound for a hosted job; max-hours is held to 5 below it.
+    timeout-minutes: 360
+    env:
+      BENCH: ${{ github.workspace }}/bench
+      REGIONS: ${{ needs.plan.outputs.regions }}
+      AWS_ROLE_ARN: ${{ vars.AWS_BENCHMARK_ROLE_ARN }}
+      AWS_WEB_IDENTITY_TOKEN_FILE: ${{ github.workspace }}/aws-web-identity-token
+      AWS_ROLE_SESSION_NAME: tuplesky-benchmark-${{ github.run_id }}
+      SSH_OPTS: -o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ServerAliveInterval=15 -o ConnectTimeout=10
+    steps:
+      - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
+        with:
+          path: bench/ws/tuplesky
+          persist-credentials: false
+      - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
+        with:
+          repository: tuplesky/jepsen
+          ref: ${{ needs.plan.outputs.jepsen-ref }}
+          path: bench/ws/jepsen
+          persist-credentials: false
+      - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
+        with:
+          repository: ${{ needs.plan.outputs.etcd-test-repo }}
+          ref: ${{ needs.plan.outputs.etcd-test-ref }}
+          path: bench/ws/etcd-test
+          persist-credentials: false
+      - name: Install the exact Rust toolchain from rust-toolchain.toml
+        working-directory: bench/ws/tuplesky
+        run: rustup show active-toolchain || rustup toolchain install
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        with:
+          workspaces: bench/ws/tuplesky
+          key: jepsen
+      # Built before anything is provisioned, so no host waits on it. On
+      # this runner's Ubuntu 24.04, whose C library Debian 13's is newer
+      # than, as the jepsen job builds for its Debian 13 containers.
+      - name: Build the daemon, the harness and the Jepsen client
+        working-directory: bench/ws/tuplesky
+        run: cargo build --locked --release -p coordd -p coord-harness -p coord-jepsen -p coordctl
+      - name: Install boto3, by hash
+        run: |
+          python3 -m venv "$RUNNER_TEMP/venv"
+          "$RUNNER_TEMP/venv/bin/pip" install -q --require-hashes -r bench/ws/tuplesky/scripts/ci/bench-requirements.txt
+      - name: Take this job's AWS identity
+        # GitHub's OIDC token for STS, which boto3 exchanges for the role's
+        # credentials (AWS_ROLE_ARN, AWS_WEB_IDENTITY_TOKEN_FILE) and
+        # renews from this file. Taken again before the teardown.
+        run: |
+          curl -fsS -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
+            "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=sts.amazonaws.com" | jq -r .value > "$AWS_WEB_IDENTITY_TOKEN_FILE"
+          test -s "$AWS_WEB_IDENTITY_TOKEN_FILE"
+      - name: Provision the hosts
+        id: up
+        run: |
+          mkdir -p "$BENCH/temp/cluster"
+          ssh-keygen -q -t ed25519 -N '' -C "tuplesky-bench-$RUN_ID" -f "$BENCH/temp/cluster/id_ed25519"
+          ip=$(curl -fsS https://checkip.amazonaws.com | tr -d '[:space:]')
+          echo "this runner reaches AWS from $ip"
+          py=$RUNNER_TEMP/venv/bin/python
+          ci=bench/ws/tuplesky/scripts/ci
+          "$py" "$ci/bench_aws.py" plan --run-id "$RUN_ID" --shape "$SHAPE" --regions "$REGIONS" \
+            --node-type "$NODE_TYPE" --control-type "$CONTROL_TYPE" --max-hours "$MAX_HOURS" \
+            --spend-cap "$SPEND_CAP" --out "$BENCH/plan.json" > /dev/null
+          "$py" "$ci/bench_aws.py" up --plan "$BENCH/plan.json" --public-key "$BENCH/temp/cluster/id_ed25519.pub" \
+            --ssh-from "$ip/32" --out "$BENCH/state.json"
+          jq -r '.hosts[] | "\(.name) \(.public_ip) \(.private_ip) \(.zone) \(.instance_id)"' "$BENCH/state.json"
+          echo "control=$(jq -r '.hosts[] | select(.name == "control") | .public_ip' "$BENCH/state.json")" >> "$GITHUB_OUTPUT"
+      - name: Wait for every host to finish its boot
+        env:
+          CONTROL: ${{ steps.up.outputs.control }}
+        run: |
+          key=$BENCH/temp/cluster/id_ed25519
+          for _ in $(seq 1 90); do
+            waiting=""
+            for ip in $(jq -r '.hosts[].public_ip' "$BENCH/state.json"); do
+              # shellcheck disable=SC2086
+              ssh -q -i "$key" $SSH_OPTS "root@$ip" test -e /var/lib/tuplesky-bench-ready 2>/dev/null || waiting+=" $ip"
+            done
+            if [ -z "$waiting" ]; then echo "every host is ready"; exit 0; fi
+            sleep 10
+          done
+          echo "::error::hosts not ready after 15 minutes:$waiting"
+          for ip in $waiting; do
+            # shellcheck disable=SC2086
+            ssh -q -i "$key" $SSH_OPTS "root@$ip" tail -n 40 /var/log/tuplesky-bench-init.log || true
+          done
+          exit 1
+      - name: Send the run to the control host
+        env:
+          CONTROL: ${{ steps.up.outputs.control }}
+        run: |
+          jq -r '.hosts[] | select(.role == "node") | .name' "$BENCH/state.json" | sort -V > "$BENCH/temp/cluster/nodes"
+          {
+            echo "scenario=throughput"
+            echo "workload=register-etcd-mix"
+            echo "concurrency=$CONCURRENCY"
+            echo "time-limit=$TIME_LIMIT"
+            echo "etcd-version=$ETCD_VERSION_IN"
+            echo "profile=$PROFILE"
+            echo "features=$FEATURES"
+            echo "store=disk"
+            # Every core of each voter host, for TupleSky as for etcd.
+            echo "voter-workers=default"
+            echo "nodes=5"
+            echo "swiftpaxos=skip"
+            echo "leader-profile=false"
+            echo "jepsen-ref=${{ needs.plan.outputs.jepsen-ref }}"
+          } > "$BENCH/inputs"
+          echo "BENCH_SHAPE=$SHAPE" > "$BENCH/bench.env"
+          # The binaries, not the build tree.
+          mkdir -p "$RUNNER_TEMP/release"
+          for b in coordd coord-harness coord-jepsen coord-jepsen-executed coordctl; do
+            cp "bench/ws/tuplesky/target/release/$b" "$RUNNER_TEMP/release/"
+          done
+          # shellcheck disable=SC2086
+          rsync -a --delete -e "ssh -i $BENCH/temp/cluster/id_ed25519 $SSH_OPTS" \
+            --exclude ws/tuplesky/target "$BENCH/" "root@$CONTROL:/srv/bench/"
+          # The first copy left target/ out, so its directory is made first.
+          # shellcheck disable=SC2086
+          ssh -q -i "$BENCH/temp/cluster/id_ed25519" $SSH_OPTS "root@$CONTROL" mkdir -p /srv/bench/ws/tuplesky/target/release
+          # shellcheck disable=SC2086
+          rsync -a -e "ssh -i $BENCH/temp/cluster/id_ed25519 $SSH_OPTS" \
+            "$RUNNER_TEMP/release/" "root@$CONTROL:/srv/bench/ws/tuplesky/target/release/"
+      - name: Run the benchmark on the control host
+        env:
+          CONTROL: ${{ steps.up.outputs.control }}
+        run: |
+          key=$BENCH/temp/cluster/id_ed25519
+          # shellcheck disable=SC2086
+          ssh -q -i "$key" $SSH_OPTS "root@$CONTROL" \
+            'cd /srv/bench && nohup bash ws/tuplesky/scripts/ci/bench_control.sh /srv/bench aws > control.log 2>&1 < /dev/null &'
+          # Its log as it grows, until it writes `done`; a dropped
+          # connection only delays the next read.
+          offset=0 status="" chunk=$RUNNER_TEMP/control-log-chunk
+          # The hosts shut down max_minutes after boot, before this
+          # launch, so this outlasts them; the plan holds the number.
+          max_minutes=$(jq -er '.max_minutes' "$BENCH/plan.json")
+          deadline=$(( $(date +%s) + max_minutes * 60 + 600 ))
+          while [ "$(date +%s)" -lt "$deadline" ]; do
+            sleep 30
+            # shellcheck disable=SC2086
+            ssh -q -i "$key" $SSH_OPTS "root@$CONTROL" "tail -c +$((offset + 1)) /srv/bench/control.log" > "$chunk" 2>/dev/null || continue
+            cat "$chunk"
+            offset=$((offset + $(wc -c < "$chunk")))
+            # shellcheck disable=SC2086
+            status=$(ssh -q -i "$key" $SSH_OPTS "root@$CONTROL" "cat /srv/bench/done 2>/dev/null" 2>/dev/null) || true
+            [ -n "$status" ] && break
+          done
+          if [ -z "$status" ]; then echo "::error::the control host did not finish by the hosts' end"; exit 1; fi
+          echo "the control host's run ended with status $status"
+          exit "$status"
+      - name: Fetch the results
+        if: always() && steps.up.outputs.control != ''
+        env:
+          CONTROL: ${{ steps.up.outputs.control }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/results"
+          # shellcheck disable=SC2086
+          scp -q -i "$BENCH/temp/cluster/id_ed25519" $SSH_OPTS "root@$CONTROL:/srv/bench/results.tgz" "$RUNNER_TEMP/results/" \
+            || { echo "::warning::no results.tgz on the control host; its log follows"
+                 # shellcheck disable=SC2086
+                 ssh -q -i "$BENCH/temp/cluster/id_ed25519" $SSH_OPTS "root@$CONTROL" tail -n 200 /srv/bench/control.log || true
+                 exit 0; }
+          tar xzf "$RUNNER_TEMP/results/results.tgz" -C "$RUNNER_TEMP/results"
+          cat "$RUNNER_TEMP/results/out/summary.md" >> "$GITHUB_STEP_SUMMARY" || true
+          cp "$BENCH/plan.json" "$BENCH/state.json" "$RUNNER_TEMP/results/" 2>/dev/null || true
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        if: always()
+        with:
+          name: benchmark-${{ inputs.shape }}-${{ github.run_id }}
+          path: |
+            ${{ runner.temp }}/results/results.tgz
+            ${{ runner.temp }}/results/plan.json
+            ${{ runner.temp }}/results/state.json
+          retention-days: 30
+          if-no-files-found: warn
+      - name: Take this job's AWS identity again, for the teardown
+        if: always()
+        run: |
+          curl -fsS -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
+            "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=sts.amazonaws.com" | jq -r .value > "$AWS_WEB_IDENTITY_TOKEN_FILE"
+          test -s "$AWS_WEB_IDENTITY_TOKEN_FILE"
+      - name: Delete everything the run made
+        if: always()
+        run: |
+          py=$RUNNER_TEMP/venv/bin/python
+          ci=bench/ws/tuplesky/scripts/ci
+          "$py" "$ci/bench_aws.py" down --run-id "$RUN_ID" --regions "$REGIONS"
+          # Once more: it must find nothing left.
+          "$py" "$ci/bench_aws.py" down --run-id "$RUN_ID" --regions "$REGIONS" 2>&1 | tee "$RUNNER_TEMP/down2.txt"
+          grep -q ": 0 resources found" "$RUNNER_TEMP/down2.txt" \
+            || { echo "::error::the second teardown still found resources of $RUN_ID"; exit 1; }
+
+  sweep:
+    name: delete expired runs
+    if: github.event_name == 'workflow_dispatch' && inputs.mode == 'sweep'
+    runs-on: ubuntu-24.04
+    environment: aws-benchmark
+    permissions:
+      contents: read
+      id-token: write
+    timeout-minutes: 30
+    env:
+      AWS_ROLE_ARN: ${{ vars.AWS_BENCHMARK_ROLE_ARN }}
+      AWS_WEB_IDENTITY_TOKEN_FILE: ${{ github.workspace }}/aws-web-identity-token
+      AWS_ROLE_SESSION_NAME: tuplesky-benchmark-sweep-${{ github.run_id }}
+    steps:
+      - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
+        with:
+          persist-credentials: false
+      - name: Install boto3, by hash
+        run: |
+          python3 -m venv "$RUNNER_TEMP/venv"
+          "$RUNNER_TEMP/venv/bin/pip" install -q --require-hashes -r scripts/ci/bench-requirements.txt
+      - name: Take this job's AWS identity
+        run: |
+          curl -fsS -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
+            "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=sts.amazonaws.com" | jq -r .value > "$AWS_WEB_IDENTITY_TOKEN_FILE"
+          test -s "$AWS_WEB_IDENTITY_TOKEN_FILE"
+      - name: Delete every run past its end
+        run: |
+          regions=${IN_REGIONS:-${VAR_REGIONS:-us-east-1,us-west-2,eu-west-1}}
+          "$RUNNER_TEMP/venv/bin/python" scripts/ci/bench_aws.py sweep --regions "$regions"
