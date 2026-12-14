@@ -1157,8 +1157,9 @@ pub struct Domain<P: Persistence> {
     fenced: Vec<Fenced>,
     /// Watches opened on a voter and not yet past their cut, by when each
     /// was asked for (#312 finding 1, task-d145): nothing is delivered on
-    /// one, replay or live, until its cut.
-    watch_cuts: BTreeMap<(u64, u64), std::time::Instant>,
+    /// one, replay or live, until its cut. With each, the revision it
+    /// resumes after, which its close names if the cut never comes.
+    watch_cuts: BTreeMap<(u64, u64), (std::time::Instant, Option<coord_types::ids::KvRevision>)>,
     /// Dials out after the first ones, one task each (task-d03). A dial is
     /// mostly waiting -- an absent voter costs a whole handshake timeout
     /// -- so it runs beside the loop rather than inside it, and ends with
@@ -5531,7 +5532,7 @@ impl<P: Persistence + LocalBaseline> Domain<P> {
         self.fenced
             .iter()
             .map(|f| f.arrival)
-            .chain(self.watch_cuts.values().copied())
+            .chain(self.watch_cuts.values().map(|&(arrival, _)| arrival))
             .min()
             .map(|arrival| arrival + self.recency.allowance)
     }
@@ -6088,10 +6089,14 @@ impl<P: Persistence + LocalBaseline> Domain<P> {
         // (task-d145): the history was produced before the caller asked,
         // as a retained result was. One that starts at the frontier is
         // live output, under the allowance's bound.
-        if self.election.is_some() && registration.replay.is_some() {
+        if let (true, Some((from, _))) = (self.election.is_some(), registration.replay) {
             let arrival = responder.received();
             self.recency.want_cut(arrival);
-            self.watch_cuts.insert((connection, watch_id), arrival);
+            // Nothing is delivered before the cut, so the watch resumes
+            // where it asked to start: after the revision before it.
+            let resume = coord_types::ids::KvRevision::new(from.get().saturating_sub(1)).ok();
+            self.watch_cuts
+                .insert((connection, watch_id), (arrival, resume));
         }
         if self
             .frontend
@@ -6123,21 +6128,34 @@ impl<P: Persistence + LocalBaseline> Domain<P> {
         watch_id: u64,
         hub: &coord_storage::WatchHub,
     ) -> Vec<Vec<u8>> {
-        let mut fresh = self.policy_open();
         // Before its cut a watch gets nothing, and the hub keeps what it
-        // is owed (task-d145). Past the allowance with no cut, it is
-        // pumped as a stale voter pumps one, which closes it as
-        // source-lost at its last complete revision.
-        if let Some(&arrival) = self.watch_cuts.get(&(connection, watch_id)) {
-            if self.recency.cut(arrival) {
+        // is owed (task-d145). Past the allowance with no cut, it ends
+        // here as source-lost at the revision it resumes after, whether
+        // or not anything it matches has happened since: a stale policy
+        // closes a watch only when a batch reaches authorization, so an
+        // empty replay would otherwise stay open, or get progress (Astra
+        // on #418).
+        if let Some(&(arrival, resume)) = self.watch_cuts.get(&(connection, watch_id)) {
+            if !self.recency.cut(arrival) {
+                if arrival.elapsed() <= self.recency.allowance {
+                    return Vec::new();
+                }
                 self.watch_cuts.remove(&(connection, watch_id));
-            } else if arrival.elapsed() > self.recency.allowance {
-                self.watch_cuts.remove(&(connection, watch_id));
-                fresh = false;
-            } else {
-                return Vec::new();
+                self.frontend
+                    .frontend
+                    .cancel_watch(connection, watch_id, hub);
+                let close = MessageV1::WatchClose(coord_types::wire_v1::WatchCloseV1 {
+                    watch_id,
+                    reason: coord_types::wire_v1::WatchCloseReasonV1::SourceLost,
+                    last_complete_revision: resume,
+                })
+                .encode()
+                .expect("bounded");
+                return vec![close];
             }
+            self.watch_cuts.remove(&(connection, watch_id));
         }
+        let fresh = self.policy_open();
         let policy = Fresh {
             source: StorePolicySource {
                 store: self.backing.applier().store(),

@@ -2664,6 +2664,11 @@ async fn a_cut_off_follower_replays_a_watch_only_past_a_cut() {
     ask(&caller.connection, &caller.put(1, b"w", b"history"))
         .await
         .expect("the follower answered the write");
+    // A second revision, so a watch can start above 1 and still have
+    // history to replay.
+    ask(&caller.connection, &caller.put(2, b"x", b"later"))
+        .await
+        .expect("the follower answered the second write");
 
     let follower = running.remove(1);
     drop(running);
@@ -2672,47 +2677,84 @@ async fn a_cut_off_follower_replays_a_watch_only_past_a_cut() {
         "the follower turned stale before it was asked, so this is not the case under test\n{}",
         follower.said()
     );
-    let (mut send, mut recv) = caller
-        .connection
-        .open_bi()
-        .await
-        .expect("a stream for the watch");
-    let open = coord_types::wire_v1::MessageV1::WatchOpen(coord_types::wire_v1::WatchOpenV1 {
-        watch_id: 9,
-        namespace: coord_types::ids::NamespaceId(REQUEST_NAMESPACE),
-        key: coord_types::wire_v1::BoundedBytes::new(b"w".to_vec()).expect("bounded"),
-        range_end: None,
-        start_revision: Some(coord_types::ids::KvRevision::new(1).expect("nonzero")),
-        prev_kv: false,
-        progress_notify: false,
-    })
-    .encode()
-    .expect("bounded");
-    send.write_all(&open).await.expect("the open is written");
-    send.finish().expect("the open is complete");
-
-    // Everything the stream carries until the follower ends it, or past
-    // the allowance and then some.
-    let mut reader = coord_types::wire_v1::FrameReader::new();
-    let mut frames = Vec::new();
-    let _ = tokio::time::timeout(Duration::from_secs(15), async {
-        let mut buf = [0u8; 4096];
-        while let Ok(Some(n)) = recv.read(&mut buf).await {
-            reader.push(&buf[..n]).expect("within the reader bound");
-            while let Some(frame) = reader.next_frame().expect("a frame") {
-                frames.push(frame);
-            }
+    // Four watches at once, all opened while the policy is fresh: the
+    // written key's history, a key nothing matches (with progress asked
+    // for and without), and that key from revision 2, which is still
+    // history. Each must end with
+    // one source-lost close naming where it resumes, and nothing else,
+    // whether or not anything it matches happened (Astra on #418).
+    // (watch id, key, start revision, progress, resume point named)
+    type Case = (u64, &'static [u8], u64, bool, Option<u64>);
+    let cases: [Case; 4] = [
+        (9, b"w", 1, false, Some(0)),
+        (10, b"absent", 1, true, Some(0)),
+        (11, b"absent", 1, false, Some(0)),
+        (12, b"absent", 2, false, Some(1)),
+    ];
+    let watches = cases.map(|(watch_id, key, start, progress, resume)| {
+        let connection = caller.connection.clone();
+        let open = coord_types::wire_v1::MessageV1::WatchOpen(coord_types::wire_v1::WatchOpenV1 {
+            watch_id,
+            namespace: coord_types::ids::NamespaceId(REQUEST_NAMESPACE),
+            key: coord_types::wire_v1::BoundedBytes::new(key.to_vec()).expect("bounded"),
+            range_end: None,
+            start_revision: Some(coord_types::ids::KvRevision::new(start).expect("nonzero")),
+            prev_kv: false,
+            progress_notify: progress,
+        })
+        .encode()
+        .expect("bounded");
+        async move {
+            let (mut send, mut recv) = connection.open_bi().await.expect("a stream for the watch");
+            send.write_all(&open).await.expect("the open is written");
+            send.finish().expect("the open is complete");
+            // Everything the stream carries until the follower ends it,
+            // within the allowance and then some.
+            let mut reader = coord_types::wire_v1::FrameReader::new();
+            let mut frames = Vec::new();
+            let ended = tokio::time::timeout(Duration::from_secs(15), async {
+                let mut buf = [0u8; 4096];
+                while let Ok(Some(n)) = recv.read(&mut buf).await {
+                    reader.push(&buf[..n]).expect("within the reader bound");
+                    while let Some(frame) = reader.next_frame().expect("a frame") {
+                        frames.push(frame);
+                    }
+                }
+            })
+            .await
+            .is_ok();
+            (watch_id, resume, ended, frames)
         }
-    })
-    .await;
-    for frame in &frames {
-        match coord_types::wire_v1::decode(frame).expect("a decodable watch frame") {
-            coord_types::wire_v1::MessageV1::WatchEvents(events) => panic!(
-                "a cut-off follower replayed history it had no cut for: {events:?}\n{}",
+    });
+    let watches = watches.map(tokio::spawn);
+    for watch in watches {
+        let (watch_id, resume, ended, frames) = watch.await.expect("the watch's task");
+        assert!(
+            ended,
+            "watch {watch_id}'s stream did not end within the bound: {frames:?}\n{}",
+            follower.said()
+        );
+        let decoded: Vec<_> = frames
+            .iter()
+            .map(|frame| coord_types::wire_v1::decode(frame).expect("a decodable watch frame"))
+            .collect();
+        match decoded.as_slice() {
+            [coord_types::wire_v1::MessageV1::WatchClose(close)] => {
+                assert_eq!(close.watch_id, watch_id);
+                assert_eq!(
+                    close.reason,
+                    coord_types::wire_v1::WatchCloseReasonV1::SourceLost
+                );
+                assert_eq!(
+                    close.last_complete_revision.map(|r| r.get()),
+                    resume,
+                    "watch {watch_id} names another resume point"
+                );
+            }
+            other => panic!(
+                "watch {watch_id} got {other:?}, not one source-lost close\n{}",
                 follower.said()
             ),
-            coord_types::wire_v1::MessageV1::WatchClose(_) => {}
-            other => panic!("the watch carried something else: {other:?}"),
         }
     }
 }
