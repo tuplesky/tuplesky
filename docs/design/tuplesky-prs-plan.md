@@ -2905,9 +2905,9 @@ task-d27's trim bounds the ordinals with `history` and the rows, below an activa
 
 **Acceptance:** Matched runs before and after give the Test step's time and each suite's test-seconds, recorded here. The TIP's per-seed figure (about 18 CPU-minutes down to 1 or less) is a projection until then. A guard removed from a machine, or a debug assert's condition inverted, still fails a simulator seed under the new profile. The rule-on job and the sweep run the same seeds as before.
 
-**Recorded (first PR, #397).** Before: main at b87569a, runs 49225847391 and 49203820415, the same commit range a day apart, on runners of different speed. After: #397's run 49237640785. Test-seconds are nextest's per-test times summed from each job's log; the same 2,259 tests ran before and after.
+**Recorded (first PR, #397).** Before: main's runs 49225847391 (b87569a, Dec 14 06:17 UTC) and 49203820415 (ba37a0c, 03:13 UTC the same day), whose Rust suites are the same (only Jepsen tooling and docs changed between them), on runners of different speed. After: #397's run 49237640785. Test-seconds are nextest's per-test times summed from each job's log; the same 2,259 tests ran before and after.
 
-| | before (49225847391) | before (49203820415) | after (49237640785) |
+| | before (49225847391, b87569a) | before (49203820415, ba37a0c) | after (49237640785, 3963ce4) |
 |---|---:|---:|---:|
 | x86_64 Test step | 74.1 min | 36.3 min | 15.3 min |
 | aarch64 Test step | 56.3 min | 56.0 min | 16.0 min |
@@ -2916,7 +2916,7 @@ task-d27's trim bounds the ordinals with `history` and the rows, below an activa
 | x86_64 capped-`Sync` progress test | 1,634 s | 737 s | 63 s |
 | x86_64 every other test | 2,412 s | 1,511 s | 2,051 s |
 
-The per-seed figure: 13,162 s over 12 seeds is about 18 CPU-minutes a seed, and 610 s is about 0.85, so the TIP's projection holds on this pair. Under the checked profile the simulator still fails with `Outbox::release`'s walk check inverted (`coord-core`, `cfg(debug_assertions)`), with `commands.rs`'s at-ACCEPT debug assert inverted, and with `VoteSet::learned_by`'s `same_set` guard removed (task-d34); #397 records the runs. The weekly sweep's profile is unchanged; its every-row job is sharded in the second PR.
+The per-seed figure, as summed test time (nextest's elapsed durations, not CPU time): 13,162 s over 12 seeds is about 18 minutes a seed, and 610 s is about 0.85, so the TIP's projection holds on this pair. Under the checked profile the simulator still fails with `Outbox::release`'s walk check inverted (`coord-core`, `cfg(debug_assertions)`), with `commands.rs`'s at-ACCEPT debug assert inverted, and with `VoteSet::learned_by`'s `same_set` guard removed (task-d34); #397 records the runs. The weekly sweep's profile is unchanged; its every-row job is sharded in the second PR.
 
 **Review boundary:** Cargo profiles, CI workflows, `xtask/src/main.rs` (and `.config/nextest.toml` if one is added) and `docs/build/ci.md`. No change to a test's body or to the code.
 
