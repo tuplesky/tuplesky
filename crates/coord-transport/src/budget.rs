@@ -116,6 +116,45 @@ impl Budget {
         Ok(())
     }
 
+    /// `bytes` of budget for `lane` if it is free now, without waiting
+    /// (task-d129): a sender holding an open stream's bytes finishes it
+    /// before it waits, so it never waits on bytes it holds itself.
+    pub fn try_acquire(
+        &self,
+        lane: Lane,
+        bytes: usize,
+    ) -> Result<Option<BytesPermit>, BudgetError> {
+        self.check(lane, bytes)?;
+        let n = bytes as u32;
+        let shared = match lane {
+            Lane::Control => None,
+            _ => match self.shared.clone().try_acquire_many_owned(n) {
+                Ok(permit) => Some(permit),
+                Err(_) => return Ok(None),
+            },
+        };
+        let Ok(all) = self.all.clone().try_acquire_many_owned(n) else {
+            return Ok(None);
+        };
+        Ok(Some(self.permit(all, shared, bytes)))
+    }
+
+    fn permit(
+        &self,
+        all: OwnedSemaphorePermit,
+        shared: Option<OwnedSemaphorePermit>,
+        bytes: usize,
+    ) -> BytesPermit {
+        let now = self.counters.in_flight.fetch_add(bytes, Ordering::SeqCst) + bytes;
+        self.counters.peak.fetch_max(now, Ordering::SeqCst);
+        BytesPermit {
+            _all: all,
+            _shared: shared,
+            bytes,
+            counters: self.counters.clone(),
+        }
+    }
+
     /// Wait for `bytes` of budget for `lane`.
     pub async fn acquire(&self, lane: Lane, bytes: usize) -> Result<BytesPermit, BudgetError> {
         self.check(lane, bytes)?;
@@ -136,14 +175,7 @@ impl Budget {
             .acquire_many_owned(n)
             .await
             .expect("budget semaphore never closes");
-        let now = self.counters.in_flight.fetch_add(bytes, Ordering::SeqCst) + bytes;
-        self.counters.peak.fetch_max(now, Ordering::SeqCst);
-        Ok(BytesPermit {
-            _all: all,
-            _shared: shared,
-            bytes,
-            counters: self.counters.clone(),
-        })
+        Ok(self.permit(all, shared, bytes))
     }
 }
 

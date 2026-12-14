@@ -1134,6 +1134,10 @@ pub struct Domain<P: Persistence> {
     /// and when the first was (task-d115, lever 8).
     answering: Vec<(Responder, Vec<u8>)>,
     answering_since: Option<std::time::Instant>,
+    /// The task that writes the answers each hand-off carries
+    /// ([`drive_answers`], task-d129): started at the first hand-off, and
+    /// ended once this domain is dropped and it has written what it holds.
+    answer_writer: Option<tokio::sync::mpsc::UnboundedSender<Vec<(Responder, Vec<u8>)>>>,
     /// Dials out after the first ones, one task each (task-d03). A dial is
     /// mostly waiting -- an absent voter costs a whole handshake timeout
     /// -- so it runs beside the loop rather than inside it, and ends with
@@ -1791,6 +1795,49 @@ async fn unless_ready<F: std::future::Future>(work: F, before_waiting: impl FnOn
     }
 }
 
+/// Write every answer the loop hands off, on one task (task-d129).
+///
+/// Each answer is its own future, polled once as it arrives: most are
+/// written there, since an answer is one frame on the stream its caller
+/// asked on. One that has to wait, for budget or for the stream's flow
+/// control, is kept and polled again when this task is woken, beside the
+/// others; it holds up no other answer, and ends by its responder's
+/// deadline at the latest, as it did as a task of its own. The task ends
+/// once its domain has dropped the sender and it has written what it
+/// holds.
+async fn drive_answers(
+    mut answers: tokio::sync::mpsc::UnboundedReceiver<Vec<(Responder, Vec<u8>)>>,
+) {
+    type Writing = std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>;
+    let mut writing: Vec<Writing> = Vec::new();
+    let mut open = true;
+    std::future::poll_fn(|cx| {
+        writing.retain_mut(|w| w.as_mut().poll(cx).is_pending());
+        while open {
+            match answers.poll_recv(cx) {
+                std::task::Poll::Ready(Some(batch)) => {
+                    for (responder, frame) in batch {
+                        let mut w: Writing = Box::pin(async move {
+                            let _ = responder.respond(frame).await;
+                        });
+                        if w.as_mut().poll(cx).is_pending() {
+                            writing.push(w);
+                        }
+                    }
+                }
+                std::task::Poll::Ready(None) => open = false,
+                std::task::Poll::Pending => break,
+            }
+        }
+        if open || !writing.is_empty() {
+            std::task::Poll::Pending
+        } else {
+            std::task::Poll::Ready(())
+        }
+    })
+    .await;
+}
+
 /// Why the loop lowered (task-d73's reading).
 #[derive(Clone, Copy, Debug)]
 enum Flush {
@@ -2054,6 +2101,7 @@ impl<P: Persistence + LocalBaseline> Domain<P> {
             links_checked: None,
             answering: Vec::new(),
             answering_since: None,
+            answer_writer: None,
         }
     }
 
@@ -3080,10 +3128,12 @@ impl<P: Persistence + LocalBaseline> Domain<P> {
     /// sends queued frames for, and the callers it answered.
     ///
     /// One hand-off is one wake-up of a parked worker, however many
-    /// lanes and answers it carries: the answers go in one task, which
-    /// starts one task an answer from inside the runtime. Each answer is
-    /// still its own task, so a slow reader holds up no other caller and
-    /// not the voter's next turn. Whether it carried anything.
+    /// lanes and answers it carries: the answers go to one task that
+    /// writes every answer of every hand-off ([`drive_answers`],
+    /// task-d129), where they used to go in a task that started one task
+    /// an answer. Each answer is still written on its own, so a slow
+    /// reader holds up no other caller and not the voter's next turn.
+    /// Whether it carried anything.
     fn hand_off(&mut self) -> bool {
         let woken = coord_transport::WakeHold::release_this_thread();
         self.answering_since = None;
@@ -3091,13 +3141,24 @@ impl<P: Persistence + LocalBaseline> Domain<P> {
             return woken > 0;
         }
         let answers = std::mem::take(&mut self.answering);
-        tokio::spawn(async move {
-            for (responder, frame) in answers {
-                tokio::spawn(async move {
-                    let _ = responder.respond(frame).await;
-                });
-            }
+        let writer = self.answer_writer.get_or_insert_with(|| {
+            let (writer, answers) = tokio::sync::mpsc::unbounded_channel();
+            tokio::spawn(drive_answers(answers));
+            writer
         });
+        if let Err(tokio::sync::mpsc::error::SendError(answers)) = writer.send(answers) {
+            // The writer is gone, which only its task's end does: these
+            // go as they did before task-d129, and the next hand-off
+            // starts a writer again.
+            self.answer_writer = None;
+            tokio::spawn(async move {
+                for (responder, frame) in answers {
+                    tokio::spawn(async move {
+                        let _ = responder.respond(frame).await;
+                    });
+                }
+            });
+        }
         true
     }
 
