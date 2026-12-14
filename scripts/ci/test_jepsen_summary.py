@@ -36,6 +36,33 @@ LOG = "".join(
     ]
 )
 
+# The wipe cell (#313 T9), shared with the pairs' and sweeps' tests:
+# successes at +1, +14 and +21 s, the leader wiped at +4 to +5 s, and no
+# heal, so every report's window runs to +21 s: 3 `ok` in 21 s.
+WIPE_LOG = "".join(
+    [
+        "2026-09-27 10:00:00,000{GMT}\tINFO\t[jepsen test runner] jepsen.core: Running test\n",
+        file_line("10:00:00", "jepsen worker 0", "0\t:invoke\t:txn\t[[:append 1 1]]"),
+        file_line("10:00:01", "jepsen worker 0", "0\t:ok\t:txn\t[[:append 1 1]]"),
+        file_line("10:00:04", "jepsen nemesis", ":nemesis\t:info\t:wipe-leader\tnil"),
+        file_line("10:00:05", "jepsen nemesis", ':nemesis\t:info\t:wipe-leader\t{:wiped "n1"}'),
+        file_line("10:00:13", "jepsen worker 0", "0\t:invoke\t:txn\t[[:append 1 2]]"),
+        file_line("10:00:14", "jepsen worker 0", "0\t:ok\t:txn\t[[:append 1 2]]"),
+        file_line("10:00:20", "jepsen worker 0", "0\t:invoke\t:txn\t[[:r 1 nil]]"),
+        file_line("10:00:21", "jepsen worker 0", "0\t:ok\t:txn\t[[:r 1 [1 2]]]"),
+    ]
+)
+
+
+def wipe_store(d):
+    """A store holding WIPE_LOG and a valid verdict."""
+    with open(os.path.join(d, "jepsen.log"), "w") as f:
+        f.write(WIPE_LOG)
+    with open(os.path.join(d, "results.edn"), "w") as f:
+        f.write("{:workload {:valid? true},\n :valid? true}\n")
+    return d
+
+
 RESULTS = """{:perf {:latency-graph {:valid? true}, :valid? true},
  :stats {:valid? true, :count 5},
  :workload {:valid? false, :anomaly-types (:G1a :lost-update)},
@@ -273,6 +300,24 @@ class SummaryTests(unittest.TestCase):
         nemesis = [nem(4, ":wipe-leader"), nem(5, ":wipe-leader")]
         gaps = "\n".join(js.domain_gaps(client, nemesis, at(0)))
         self.assertIn("| `:wipe-leader` | 5 |  | 9.0 |", gaps)
+
+    def test_a_wipe_is_no_final_heal(self):
+        ops = js.parse_ops(WIPE_LOG.splitlines(keepends=True))
+        nemesis = js.fault_ops(ops)
+        self.assertIsNone(js.final_heal(nemesis))
+        client = [o for o in ops if not o.process.startswith(":")]
+        oks, secs, _ = js.throughput(client, js.final_heal(nemesis))
+        self.assertEqual((oks, secs), (3, 21.0))
+        with tempfile.TemporaryDirectory() as d:
+            text = js.summarize(wipe_store(d), ["n1", "n2"], "Jepsen")
+        self.assertIn("**Throughput:** 3 `ok` in 21 s until the last operation", text)
+        # The table's last fault operation is the wipe, not "none".
+        self.assertIn("| 3 | 3 | 0 | 0 | 10:00:21 (+21 s) | 10:00:05 (+5 s) |", text)
+
+    def test_a_heal_last_is_the_final_heal(self):
+        ops = js.parse_ops(LOG.splitlines(keepends=True))
+        nemesis = js.fault_ops(ops)
+        self.assertEqual(js.final_heal(nemesis), nemesis[-1].at)
 
     def test_final_reads_pair_invocations_after_the_heal(self):
         self.assertIn("1 of 2 nodes served a final read", self.text)

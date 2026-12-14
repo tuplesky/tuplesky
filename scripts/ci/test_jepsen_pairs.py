@@ -59,6 +59,16 @@ def store(root, name, read_ms, leader_loop_s, process_s):
 VALID = "{:workload {:valid? true},\n :valid? true}\n"
 
 
+class WipeTests(unittest.TestCase):
+    def test_a_wipe_run_counts_to_its_last_operation(self):
+        # The wipe cell heals nothing (jepsen_summary.final_heal): 3 `ok`
+        # in 21 s, not the first one over the 5 s to the wipe.
+        from test_jepsen_summary import wipe_store
+        with tempfile.TemporaryDirectory() as d:
+            run = jp.read_run("head", wipe_store(d))
+        self.assertAlmostEqual(run.ok_per_s, 3 / 21)
+
+
 class PairTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()

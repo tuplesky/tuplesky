@@ -1047,8 +1047,8 @@ def read_step(side: str, step_name: str, store: str, rep: int = 1) -> Step:
         return step
     nemesis = js.fault_ops(ops)
     start, end = window(client)
-    if nemesis:
-        end = nemesis[-1].at
+    if (heal := js.final_heal(nemesis)) is not None:
+        end = heal
     clients_and_mix(step, client, start, end)
     server_counts(step, client)
     step.window_s = (end - start).total_seconds()

@@ -206,11 +206,12 @@ fi
 # faults are none; SwiftPaxos keeps its own, so a dispatch skips it.
 wipe_leader=""
 if [[ ",$nemesis," == *,wipe-leader:* ]]; then
-  if ! [[ $nemesis =~ ^wipe-leader:([0-9]+)$ ]] || [ "${BASH_REMATCH[1]}" = 0 ]; then
+  # Base 10, so 060 is 60 s and 00 is zero, not octal or a string.
+  if ! [[ $nemesis =~ ^wipe-leader:([0-9]{1,6})$ ]] || (( 10#${BASH_REMATCH[1]} == 0 )); then
     echo "::error::$nemesis: wipe-leader:SECS is a cell of its own, with a positive whole SECS and no other fault, such as wipe-leader:60" >&2
     exit 1
   fi
-  wipe_leader=${BASH_REMATCH[1]} nemesis=none
+  wipe_leader=$(( 10#${BASH_REMATCH[1]} )) nemesis=none
 fi
 # A partition among the faults may carry TupleSky's partition options,
 # partition:TARGETS[:LO-HI[/EVERY]] (jepsen.tuplesky's --partition-targets
@@ -245,6 +246,14 @@ swiftpaxos=${IN_SWIFTPAXOS:-$swiftpaxos}
 swiftpaxos_beside=false
 if [ "$swiftpaxos" = beside ]; then swiftpaxos_beside=true; fi
 time_limit=${IN_TIME_LIMIT:-$time_limit}
+# The wipe must fall inside the workload, or the run never wipes and its
+# report would still read as a wipe cell's.
+if [ -n "$wipe_leader" ]; then
+  if ! [[ $time_limit =~ ^[0-9]+$ ]] || (( wipe_leader >= 10#$time_limit )); then
+    echo "::error::wipe-leader:$wipe_leader falls outside the workload of '$time_limit' s; SECS must be less than the time limit" >&2
+    exit 1
+  fi
+fi
 concurrency=${IN_CONCURRENCY:-$concurrency}
 # A comma-separated list is a sweep: each count is a step. A sweep's step
 # CLIENTS@RATE offers RATE operations a second to that many clients, an

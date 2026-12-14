@@ -1149,9 +1149,12 @@ of lines. `scripts/ci/jepsen_summary.py` reads the test's store
   barrier checks that it does. It takes no other fault; etcd runs with
   none, and SwiftPaxos keeps its own setting, so skip it.
   `nemesis: wipe-leader:SECS` is #313 T9's wipe cell (`--wipe-leader`,
-  task-d121's lost holder): SECS into the workload the voter leading
-  the highest ballot is killed and its store (state and journal) is
-  deleted. It stays down for good, since no later start brings back a
+  task-d121's lost holder): SECS into the workload (more than zero and
+  less than the time limit) the voter leading the highest ballot a
+  voter's log records is killed and its store (state and journal) is
+  deleted. With no ballot led in any log it wipes nothing, and the job
+  fails the run, as it does one whose barrier.txt doesn't list exactly
+  one voter as wiped. The wiped voter stays down for good, since no later start brings back a
   wiped node, so whatever only it held is lost. The voters left must
   elect, commit and serve. The barrier holds them, not the wiped voter,
   to the highest position and lists the wiped voter as wiped. The wipe
