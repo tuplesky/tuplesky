@@ -10,6 +10,7 @@ import unittest
 from unittest import mock
 
 import jepsen_sweep as sw
+from test_jepsen_summary import wipe_store
 
 
 def op(ts, worker, kind, f):
@@ -323,6 +324,14 @@ class SweepTests(unittest.TestCase):
         step = sw.read_step("head", "30", self.store("h", samples=False))
         self.assertEqual(step.cpu, {})
         self.assertAlmostEqual(step.commands_per_op, 2.0)
+
+    def test_a_wipe_run_counts_to_its_last_operation(self):
+        # A wipe is a fault start, not a heal: the window runs to the last
+        # client operation (+21 s), as the summary and the pairs read it.
+        path = os.path.join(self.tmp.name, "w")
+        os.makedirs(path)
+        step = sw.read_step("head", "20", wipe_store(path))
+        self.assertEqual(step.window_s, 21.0)
 
     def test_the_tables_and_the_ratio_to_etcd_at_each_step(self):
         steps = [

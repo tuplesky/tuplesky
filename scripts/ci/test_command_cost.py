@@ -283,6 +283,15 @@ class ReduceTests(unittest.TestCase):
         self.assertIn("| 10 | n1 | 0.800 | 0.050 | 0.010 | 0.300 | 2.00 |", table)
         self.assertNotIn("flush_causes_per_command", cost.per_command("n1", snapshot()))
 
+    def test_a_voter_with_no_append_or_commit_reads_as_a_dash(self):
+        snap = snapshot(executed=100, appends=0, commits=0)
+        snap["cost"]["Observed"]["flush_causes"] = {
+            "idle": 80, "events": 5, "queued": 1, "appending": 30,
+        }
+        reading = cost.per_command("n1", snap)
+        table = cost.flush_causes_table({"runs": [{"callers": 10, "voters": [reading]}]})
+        self.assertIn("| 10 | n1 | 0.800 | 0.050 | 0.010 | 0.300 | -- | -- |", table)
+
     def test_a_run_with_no_fast_decision_is_a_finding(self):
         def voter(fast):
             snap = snapshot()

@@ -285,11 +285,11 @@ pub struct CommandTable {
     history: DigestSet<CommandId>,
     /// The commands of `history` whose record was a nothing when they
     /// retired (task-d121): the tombstone a submission of one is refused
-    /// from as decided. Written only at the retirement of an executed
-    /// nothing, so it says only what was decided. A command whose rows
-    /// were gone at a restart is history without it, and a submission of
-    /// it is answered `Forgotten`; its collector settles from its node's
-    /// executed row instead.
+    /// from as decided. Written at the retirement of an executed nothing,
+    /// and at a restart from the executed rows of the history whose
+    /// dependency rows are gone ([`CommandTable::restore_retired_nothing`],
+    /// #328's item 6), so it says only what was decided. Like `history`,
+    /// one identity each, never pruned.
     nothing_retired: DigestSet<CommandId>,
     /// The last `capacity` commands retired, in the order they were: the
     /// window a recovery report still names (task-d05).
@@ -1684,6 +1684,17 @@ impl CommandTable {
             }
         }
         Ok(())
+    }
+
+    /// `command` is history here, executed as a decided nothing: its
+    /// executed row says so, and its dependency row is gone (#328's item
+    /// 6). A restart reads it there, so the tombstone outlasts the row the
+    /// retirement wrote it from. Nothing for a command that is not
+    /// history: a live record answers for itself.
+    pub fn restore_retired_nothing(&mut self, command: &CommandId) {
+        if self.retired(command) {
+            self.nothing_retired.insert(*command);
+        }
     }
 
     /// Commands this replica executed and retired, and still remembers

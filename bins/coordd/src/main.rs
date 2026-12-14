@@ -1670,13 +1670,46 @@ fn voter(
     // contradicting a vote it had already sent. The seam only offers the
     // authoritative answer, so there is no second source to pick by
     // mistake.
-    let recovered = {
+    let mut recovered = {
         use coord_storage::Persistence;
         applier
             .store()
             .recovered(m.epoch(), coord_storage::views::ViewBudget::default())
             .map_err(|e| format!("this replica cannot read what it owes: {e:?}"))?
     };
+    // A restored store takes no part in the genesis ballot (#313 T10).
+    //
+    // A successor's voters are all restored, and a restored genesis
+    // leader is not a fresh store, so it never leads the genesis ballot:
+    // it comes back following it and campaigns. The only voter that can
+    // lead a successor's genesis ballot is a genesis leader brought up
+    // with `init` by mistake, below the backup's boundary. Followed by
+    // restored voters, it led them with no election and no recovery: the
+    // domain answered a restored key as absent, wrote from revision 1,
+    // and a restored voter stopped on a release it had executed
+    // elsewhere. So a restored store that has promised nothing starts as
+    // if it had promised the ballot after the genesis one. It refuses
+    // the genesis ballot, and the voters it follows are the ones a
+    // campaign elects, from a majority's reports.
+    if recovered.promise.is_none() {
+        use coord_storage::Persistence;
+        let snapshot = applier
+            .store()
+            .reader()
+            .snapshot()
+            .map_err(|e| format!("this replica cannot read its restore receipt: {e:?}"))?;
+        let restored = coord_checkpoint::restored_baseline(&snapshot.view())
+            .map_err(|e| format!("this replica cannot read its restore receipt: {e}"))?;
+        if restored.is_some() {
+            let after = ballot
+                .successor(ballot.leader)
+                .map_err(|e| format!("the genesis ballot has no successor: {e:?}"))?;
+            recovered.promise = Some(coord_consensus::PromiseRecordV1 {
+                promised: after,
+                synced: ballot,
+            });
+        }
+    }
     // The position the next command takes is the store's, not the
     // summary's: it is what the applier validates a batch's base
     // against, and a machine that planned against anything else would
@@ -1790,6 +1823,7 @@ fn voter(
                 .copied()
                 .chain(recovered.executed.iter().map(|(c, _)| *c)),
         )
+        .restore_nothing_history(recovered.nothing_history.iter().copied())
         .restore_payloads(recovered.payloads.clone());
         follower.set_learning(LearningMode::Full);
         coord_daemon::Machine::Follower(Box::new(follower))

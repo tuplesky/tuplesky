@@ -36,6 +36,36 @@ LOG = "".join(
     ]
 )
 
+# The wipe cell (#313 T9), shared with the pairs' and sweeps' tests:
+# successes at +1, +14 and +21 s, the leader wiped at +4 to +5 s, a late
+# activation at +10 to +11 s deferred for the wiped n1 (not a fault), and
+# no heal, so every report's window runs to +21 s: 3 `ok` in 21 s.
+WIPE_LOG = "".join(
+    [
+        "2026-09-27 10:00:00,000{GMT}\tINFO\t[jepsen test runner] jepsen.core: Running test\n",
+        file_line("10:00:00", "jepsen worker 0", "0\t:invoke\t:txn\t[[:append 1 1]]"),
+        file_line("10:00:01", "jepsen worker 0", "0\t:ok\t:txn\t[[:append 1 1]]"),
+        file_line("10:00:04", "jepsen nemesis", ":nemesis\t:info\t:wipe-leader\tnil"),
+        file_line("10:00:05", "jepsen nemesis", ':nemesis\t:info\t:wipe-leader\t{:wiped "n1"}'),
+        file_line("10:00:10", "jepsen nemesis", ":nemesis\t:info\t:activate\t#{:early-proposal}"),
+        file_line("10:00:11", "jepsen nemesis", ':nemesis\t:info\t:activate\t{:deferred ["n1"]}'),
+        file_line("10:00:13", "jepsen worker 0", "0\t:invoke\t:txn\t[[:append 1 2]]"),
+        file_line("10:00:14", "jepsen worker 0", "0\t:ok\t:txn\t[[:append 1 2]]"),
+        file_line("10:00:20", "jepsen worker 0", "0\t:invoke\t:txn\t[[:r 1 nil]]"),
+        file_line("10:00:21", "jepsen worker 0", "0\t:ok\t:txn\t[[:r 1 [1 2]]]"),
+    ]
+)
+
+
+def wipe_store(d):
+    """A store holding WIPE_LOG and a valid verdict."""
+    with open(os.path.join(d, "jepsen.log"), "w") as f:
+        f.write(WIPE_LOG)
+    with open(os.path.join(d, "results.edn"), "w") as f:
+        f.write("{:workload {:valid? true},\n :valid? true}\n")
+    return d
+
+
 RESULTS = """{:perf {:latency-graph {:valid? true}, :valid? true},
  :stats {:valid? true, :count 5},
  :workload {:valid? false, :anomaly-types (:G1a :lost-update)},
@@ -262,6 +292,35 @@ class SummaryTests(unittest.TestCase):
         self.assertIn("from each of 2 starts to the first `ok` on any node of an operation invoked after it", gaps)
         self.assertIn("| `:pause` | 3 |  | 9.0 |", gaps)
         self.assertIn("| `:start-partition` | 21 |  | 10.0 |", gaps)
+
+    def test_the_domains_gap_after_a_wipe(self):
+        # The wipe cell (#313 T9): the leader wiped at +5 s; the first ok of
+        # an operation invoked after it, through a survivor, at +14 s.
+        at = lambda s: datetime.datetime(2026, 9, 27, 10, 0, s)
+        op = lambda s, w, t="ok": js.Op(at(s), f"jepsen worker {w}", str(w), t, ":txn", "", "")
+        nem = lambda s, f: js.Op(at(s), "jepsen nemesis", ":nemesis", "info", f, "", "")
+        client = [op(0, 1, "invoke"), op(1, 1), op(6, 1, "invoke"), op(14, 1), op(20, 1, "invoke"), op(21, 1)]
+        nemesis = [nem(4, ":wipe-leader"), nem(5, ":wipe-leader")]
+        gaps = "\n".join(js.domain_gaps(client, nemesis, at(0)))
+        self.assertIn("| `:wipe-leader` | 5 |  | 9.0 |", gaps)
+
+    def test_a_wipe_is_no_final_heal(self):
+        ops = js.parse_ops(WIPE_LOG.splitlines(keepends=True))
+        nemesis = js.fault_ops(ops)
+        self.assertIsNone(js.final_heal(nemesis))
+        client = [o for o in ops if not o.process.startswith(":")]
+        oks, secs, _ = js.throughput(client, js.final_heal(nemesis))
+        self.assertEqual((oks, secs), (3, 21.0))
+        with tempfile.TemporaryDirectory() as d:
+            text = js.summarize(wipe_store(d), ["n1", "n2"], "Jepsen")
+        self.assertIn("**Throughput:** 3 `ok` in 21 s until the last operation", text)
+        # The table's last fault operation is the wipe, not "none".
+        self.assertIn("| 3 | 3 | 0 | 0 | 10:00:21 (+21 s) | 10:00:05 (+5 s) |", text)
+
+    def test_a_heal_last_is_the_final_heal(self):
+        ops = js.parse_ops(LOG.splitlines(keepends=True))
+        nemesis = js.fault_ops(ops)
+        self.assertEqual(js.final_heal(nemesis), nemesis[-1].at)
 
     def test_final_reads_pair_invocations_after_the_heal(self):
         self.assertIn("1 of 2 nodes served a final read", self.text)
@@ -1942,6 +2001,23 @@ class BarrierTests(unittest.TestCase):
         self.assertIn("**Barrier: not every voter caught up** with the clients stopped: n2, n3 (below).", text)
         self.assertIn("| n2 | 40 | 80 | yes | yes |", text)
         self.assertIn("| n3 | - | - | no | no |", text)
+
+    def test_a_wiped_voter_is_not_behind(self):
+        # The wipe cell (#313 T9): n1's store was deleted for good, and the
+        # barrier waited for n2 and n3 alone.
+        with tempfile.TemporaryDirectory() as d:
+            self.store(d, "result=caught-up bound_s=60 waited_s=3.0 target=120\n"
+                          "node=n1 executed=- gap=- fresh=no running=no wiped=yes\n"
+                          "node=n2 executed=120 gap=0 fresh=yes running=yes\n"
+                          "node=n3 executed=120 gap=0 fresh=yes running=yes\n")
+            b = js.read_barrier(d)
+            text = js.summarize(d, ["n1", "n2", "n3"], "Jepsen")
+        self.assertEqual(b.behind, [])
+        self.assertEqual([v["node"] for v in b.wiped], ["n1"])
+        self.assertIn("**Barrier:** every voter but n1, wiped, reached executed position 120 3.0 s after the "
+                      "clients stopped (bound 60 s).", text)
+        self.assertIn("| n1 | - | - | no | wiped |", text)
+        self.assertNotIn("not every voter caught up", text)
 
     def test_no_barrier(self):
         with tempfile.TemporaryDirectory() as d:

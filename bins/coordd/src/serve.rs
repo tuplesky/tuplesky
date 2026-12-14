@@ -37,8 +37,8 @@ use coord_daemon::voter::Voter;
 use coord_daemon::{Config, fanout};
 use coord_membership::membership::Membership;
 use coord_session::{
-    AuthorizationBarrier, BindingConfig, BoundFrontend, Delivered, PolicyError, PolicySource,
-    StorePolicySource, ViewPolicySource,
+    AuthorizationBarrier, BindError, BindingConfig, BoundFrontend, Delivered, Ingress, PolicyError,
+    PolicySource, StorePolicySource, ViewPolicySource,
 };
 use coord_storage::views::ViewBudget;
 use coord_storage::{Applier, Persistence};
@@ -1122,6 +1122,10 @@ pub struct Domain<P: Persistence> {
     /// What reads the leader read barrier did not serve came to, waiting
     /// for a turn that can send it (task-d50).
     read_orders: Vec<coord_collector::Action>,
+    /// Connections whose held bind ended with no session, waiting for a
+    /// turn to close them with the reason a refused bind gets (#323
+    /// review).
+    unbound_closes: Vec<(u64, BindError)>,
     /// Whether a connection opened or closed on either plane since the
     /// loop last looked at its links, and when it last did (task-d115).
     links_moved: bool,
@@ -2045,6 +2049,7 @@ impl<P: Persistence + LocalBaseline> Domain<P> {
             materialized: None,
             pipeline_waits: None,
             read_orders: Vec::new(),
+            unbound_closes: Vec::new(),
             links_moved: false,
             links_checked: None,
             answering: Vec::new(),
@@ -2740,7 +2745,7 @@ impl<P: Persistence + LocalBaseline> Domain<P> {
         // (task-d122).
         transport.publish_fresh_until(self.policy_fresh_until());
         transport.set_bind_gate(std::sync::Arc::new(TokenGate {
-            config: self.frontend.frontend.config().clone(),
+            config: self.frontend.frontend.shared_config(),
             clock: Box::new(clock.clone()),
         }));
         let now = std::time::Instant::now();
@@ -3781,6 +3786,7 @@ impl<P: Persistence + LocalBaseline> Domain<P> {
         let expired = self.frontend.frontend.dispatcher_mut().expire_reads(now);
         self.read_orders.extend(expired);
         self.send_read_orders(api);
+        self.close_unbound(api);
         // A held disclosure whose session the projection now shows, or
         // whose hold has run out (task-d93).
         self.release_held();
@@ -4654,6 +4660,17 @@ impl<P: Persistence + LocalBaseline> Domain<P> {
 
     /// Carry out what ordering a read the barrier did not serve asked for
     /// (task-d50): a submission to fan out, or an answer.
+    /// Close each connection whose held bind ended with no session, as a
+    /// bind refused before it was held is closed: the same code and
+    /// reason, from the same mapping (#323 review).
+    fn close_unbound(&mut self, api: &Transport) {
+        for (connection, reason) in std::mem::take(&mut self.unbound_closes) {
+            if let Step::Close { code, reason } = step(Ingress::Rejected(reason), None) {
+                api.disconnect(coord_transport::ConnectionId(connection), code, reason);
+            }
+        }
+    }
+
     fn send_read_orders(&mut self, api: &Transport) {
         for action in std::mem::take(&mut self.read_orders) {
             match action {
@@ -5237,6 +5254,7 @@ impl<P: Persistence + LocalBaseline> Domain<P> {
                 budget: ViewBudget::default(),
             },
             fresh,
+            until: None,
         };
         self.frontend.frontend.on_frame(
             health,
@@ -5264,7 +5282,7 @@ impl<P: Persistence + LocalBaseline> Domain<P> {
             return;
         }
         let fresh = self.policy_open();
-        let policy = answer_policy(self.backing.applier(), fresh);
+        let policy = answer_policy(self.backing.applier(), fresh, self.policy_fresh_until());
         let now = self.now_millis();
         let delivery = match self.frontend.frontend.deliver_at(now, delivery, &policy) {
             Delivered::Answer(delivery) => delivery,
@@ -5274,10 +5292,11 @@ impl<P: Persistence + LocalBaseline> Domain<P> {
             // session or the hold's deadline passes.
             Delivered::Held => return,
             // The session this caller's credential named was not
-            // established. Its bind stream ends with no answer, which
-            // is the whole of what an unbound caller is told; the
-            // connection itself stays open and has no session, so its
-            // next frame closes it.
+            // established. Its bind stream ends with no answer, and the
+            // connection closes at the next turn as a bind refused at
+            // once does (`close_unbound`): left open, the caller waited
+            // out its whole bind timeout for the close that says why,
+            // holding its dial (#323 review).
             Delivered::Unbound {
                 connection,
                 retry_key,
@@ -5292,6 +5311,7 @@ impl<P: Persistence + LocalBaseline> Domain<P> {
                     drop(held);
                 }
                 self.frontend.counts.unreturnable += 1;
+                self.unbound_closes.push((connection, reason));
                 return;
             }
         };
@@ -5317,7 +5337,7 @@ impl<P: Persistence + LocalBaseline> Domain<P> {
             return;
         }
         let fresh = self.policy_open();
-        let policy = answer_policy(self.backing.applier(), fresh);
+        let policy = answer_policy(self.backing.applier(), fresh, self.policy_fresh_until());
         let now = self.now_millis();
         for delivery in self.frontend.frontend.release_held(now, &policy) {
             self.write_answer(delivery);
@@ -5864,6 +5884,7 @@ impl<P: Persistence + LocalBaseline> Domain<P> {
                 budget: ViewBudget::default(),
             },
             fresh,
+            until: None,
         };
         self.frontend
             .frontend
@@ -7212,15 +7233,18 @@ fn ask_commit_reaching<P: Persistence>(recency: &mut Recency, applier: &mut Appl
 /// the frontend verifies it, on the connection's own task. A token this
 /// refuses, the frontend would refuse too; one it passes, the frontend
 /// still decides.
+///
+/// It holds the frontend's own configuration, shared, so a key rotation
+/// through `BoundFrontend::set_jwks` reaches it too (#334 review).
 struct TokenGate {
-    config: BindingConfig,
+    config: coord_session::SharedBindingConfig,
     clock: Box<dyn Fn() -> u64 + Send + Sync>,
 }
 
 impl coord_transport::BindGate for TokenGate {
     fn check(&self, frame: &Frame) -> coord_transport::BindCheck {
         let health = ClockHealth::healthy((self.clock)(), CLOCK_UNCERTAINTY_SECONDS);
-        match coord_session::check_bind(&self.config, frame, &health) {
+        match coord_session::check_bind(&self.config.load(), frame, &health) {
             Ok(()) => coord_transport::BindCheck::Pass,
             Err(_) => coord_transport::BindCheck::Refused,
         }
@@ -7234,9 +7258,25 @@ impl coord_transport::BindGate for TokenGate {
 /// as pending, and a watch closes as source-lost at its last complete
 /// revision. The caller retries each, here once the voter is fresh
 /// again or at another node.
+///
+/// Where `until` is set, the policy is also read as stale from that
+/// instant on, looked at on each barrier: a source that gates many
+/// disclosures in one go, as a release of held ones does, stops at the
+/// allowance's end rather than at the end of the batch (#186 review).
 struct Fresh<S> {
     source: S,
     fresh: bool,
+    until: Option<std::time::Instant>,
+}
+
+impl<S> Fresh<S> {
+    /// Whether the policy may be read now.
+    fn open(&self) -> bool {
+        self.fresh
+            && self
+                .until
+                .is_none_or(|until| std::time::Instant::now() <= until)
+    }
 }
 
 impl<S: PolicySource> PolicySource for Fresh<S> {
@@ -7245,14 +7285,14 @@ impl<S: PolicySource> PolicySource for Fresh<S> {
         namespace: NamespaceId,
         session: &SessionId,
     ) -> Result<AuthorizationBarrier, PolicyError> {
-        if !self.fresh {
+        if !self.open() {
             return Err(PolicyError::Stale);
         }
         self.source.barrier(namespace, session)
     }
 
     fn fresh(&self) -> bool {
-        self.fresh && self.source.fresh()
+        self.open() && self.source.fresh()
     }
 }
 
@@ -7293,9 +7333,12 @@ impl<P: Persistence> PolicySource for ReadViewPolicy<'_, P> {
 /// is seen (#281), and only while this voter's policy is fresh, so a stale
 /// one answers `Pending` (#320). Both build it here, so a release
 /// can't authorize from an older view, or a staler policy, than an answer.
+/// `until` is when the allowance ends, looked at on each barrier: a
+/// release gates every held disclosure with one source (#186 review).
 fn answer_policy<P: Persistence>(
     applier: &Applier<P>,
     fresh: bool,
+    until: Option<std::time::Instant>,
 ) -> Fresh<ReadViewPolicy<'_, P>> {
     Fresh {
         source: ReadViewPolicy {
@@ -7303,6 +7346,7 @@ fn answer_policy<P: Persistence>(
             budget: ViewBudget::default(),
         },
         fresh,
+        until,
     }
 }
 
@@ -7522,6 +7566,7 @@ fn retained_answer<P: Persistence>(
             budget: ViewBudget::default(),
         },
         fresh,
+        until: None,
     };
     match frontend.deliver_retained(delivery, command, &logical, &policy) {
         Delivered::Answer(delivery) => Some(delivery.frame),
@@ -8714,6 +8759,7 @@ unserved_order_above=25 unserved_no_snapshot=26 unserved_first_row=27";
                     budget: coord_storage::views::ViewBudget::default(),
                 },
                 fresh,
+                until: None,
             }
         }
 
@@ -9805,6 +9851,67 @@ unserved_order_above=25 unserved_no_snapshot=26 unserved_first_row=27";
     }
 
     /// The pieces of a divergence stop's description (task-d17).
+    /// A [`Fresh`] with an end reads its policy as stale from that end on,
+    /// looked at on each barrier and not once when it was built (#186
+    /// review): a release of many held disclosures can outlast the
+    /// allowance it started inside.
+    #[test]
+    fn a_fresh_source_with_an_end_is_stale_past_it() {
+        use coord_session::PolicySource as _;
+        // A source that would answer every barrier: whatever is not
+        // `Stale` came from it, so the wrapper let the read through.
+        struct Answers;
+        impl coord_session::PolicySource for Answers {
+            fn barrier(
+                &self,
+                _: coord_types::ids::NamespaceId,
+                _: &coord_types::ids::SessionId,
+            ) -> Result<coord_session::AuthorizationBarrier, coord_session::PolicyError>
+            {
+                Err(coord_session::PolicyError::Unavailable)
+            }
+        }
+        let read = |fresh: &super::Fresh<Answers>| {
+            fresh
+                .barrier(
+                    coord_types::ids::NamespaceId([5; 16]),
+                    &coord_types::ids::SessionId([3; 16]),
+                )
+                .err()
+        };
+        let now = std::time::Instant::now();
+        let ahead = super::Fresh {
+            source: Answers,
+            fresh: true,
+            until: Some(now + std::time::Duration::from_secs(3600)),
+        };
+        assert_eq!(read(&ahead), Some(coord_session::PolicyError::Unavailable));
+        assert!(ahead.fresh());
+        let lapsed = super::Fresh {
+            source: Answers,
+            fresh: true,
+            until: Some(now),
+        };
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        assert_eq!(read(&lapsed), Some(coord_session::PolicyError::Stale));
+        assert!(!lapsed.fresh());
+        let open_ended = super::Fresh {
+            source: Answers,
+            fresh: true,
+            until: None,
+        };
+        assert_eq!(
+            read(&open_ended),
+            Some(coord_session::PolicyError::Unavailable)
+        );
+        let stale = super::Fresh {
+            source: Answers,
+            fresh: false,
+            until: Some(now + std::time::Duration::from_secs(3600)),
+        };
+        assert_eq!(read(&stale), Some(coord_session::PolicyError::Stale));
+    }
+
     mod divergence {
         use coord_collector::{Differs, Mismatch, MismatchCheck, ReleaseOrigin, Said};
         use coord_storage::codecs::ExecutedRecordV1;
@@ -10500,6 +10607,97 @@ unserved_order_above=25 unserved_no_snapshot=26 unserved_first_row=27";
 
         /// An api-plane transport for a turn to send through; nothing in
         /// these tests reaches it.
+        /// A connection whose held bind ended with no session is closed at
+        /// the next turn, with the code and reason a bind refused at once
+        /// gets (#323 review): left open, its client waited out its whole
+        /// bind timeout for a close.
+        #[tokio::test(flavor = "multi_thread")]
+        async fn a_held_bind_that_ends_unbound_closes_its_connection_on_the_next_turn() {
+            use coord_transport::{ALPN_API, CloseCode, Lane, TransportEvent};
+            use coord_transport_testkit::{TestBinder, TestCa};
+            use coord_types::wire_v1::{BoundedVec, HelloV1, MessageV1, PeerRole};
+            use quinn::crypto::rustls::QuicClientConfig;
+            let ca = TestCa::new();
+            let node = ca.issue("node-1", me(), inc(), PeerRole::Voter);
+            let client = ca.issue("client-1", ReplicaId([9; 16]), inc(), PeerRole::Client);
+            let mut binder = TestBinder::new(CLUSTER, DOMAIN);
+            binder.register(&node);
+            binder.register(&client);
+            let mut local = node.local(&ca, CLUSTER, DOMAIN, vec![1, 2]);
+            local.serves = Some(coord_transport::Class::Api);
+            let mut api = coord_transport::Transport::bind(
+                "127.0.0.1:0".parse().unwrap(),
+                local,
+                std::sync::Arc::new(binder),
+                coord_transport::Limits::default(),
+            )
+            .unwrap();
+            // A client with a certificate, past `Hello`.
+            let provider = std::sync::Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+            let mut config = rustls::ClientConfig::builder_with_provider(provider)
+                .with_protocol_versions(&[&rustls::version::TLS13])
+                .unwrap()
+                .with_root_certificates(ca.roots())
+                .with_client_auth_cert(client.chain.clone(), client.key.clone_key())
+                .unwrap();
+            config.alpn_protocols = vec![ALPN_API.to_vec()];
+            let mut endpoint = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+            endpoint.set_default_client_config(quinn::ClientConfig::new(std::sync::Arc::new(
+                QuicClientConfig::try_from(config).unwrap(),
+            )));
+            let conn = endpoint
+                .connect(api.local_addr().unwrap(), &node.name)
+                .unwrap()
+                .await
+                .unwrap();
+            let (mut control, _recv) = conn.open_bi().await.unwrap();
+            let hello = MessageV1::Hello(HelloV1 {
+                role: PeerRole::Client,
+                cluster_id: CLUSTER,
+                domain_id: DOMAIN,
+                incarnation: None,
+                capabilities: BoundedVec::new(vec![Lane::Unary.capability()]).unwrap(),
+            })
+            .encode()
+            .unwrap();
+            control.write_all(&hello).await.unwrap();
+            let connection = loop {
+                match tokio::time::timeout(Duration::from_secs(5), api.next_event())
+                    .await
+                    .expect("an event within the deadline")
+                    .expect("the endpoint is alive")
+                {
+                    TransportEvent::Connected { connection, .. } => break connection,
+                    _ => continue,
+                }
+            };
+            let (leader, _handle) = held_leader(Duration::from_secs(3600));
+            let mut domain = domain(leader, collector());
+            // What `answer` queues for a `Delivered::Unbound`.
+            domain
+                .unbound_closes
+                .push((connection.0, coord_session::BindError::Unavailable));
+            domain.turn(&api).await.expect("a turn");
+            assert!(domain.unbound_closes.is_empty(), "the turn took the close");
+            match tokio::time::timeout(Duration::from_secs(5), conn.closed())
+                .await
+                .expect("closed within the deadline")
+            {
+                quinn::ConnectionError::ApplicationClosed(close) => {
+                    assert_eq!(
+                        close.error_code.into_inner(),
+                        CloseCode::Rejected as u64,
+                        "closed as a refused bind is"
+                    );
+                    assert_eq!(
+                        close.reason.as_ref(),
+                        coord_transport::BIND_REFUSED.as_bytes()
+                    );
+                }
+                other => panic!("not closed by the application: {other:?}"),
+            }
+        }
+
         fn transport() -> coord_transport::Transport {
             use coord_transport_testkit::{TestBinder, TestCa};
             let ca = TestCa::new();

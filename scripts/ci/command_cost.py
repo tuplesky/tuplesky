@@ -812,9 +812,16 @@ def flush_causes_table(result: dict) -> str:
             split = " | ".join(f"{f[k]:.3f}" for k in ("idle", "events", "queued", "appending"))
             lines.append(
                 f"| {run['callers']} | {v['node']} | {split} "
-                f"| {1 / v['journal_appends_per_command']:.2f} "
-                f"| {1 / v['projection_commits_per_command']:.2f} |")
+                f"| {commands_per_or_dash(v['journal_appends_per_command'])} "
+                f"| {commands_per_or_dash(v['projection_commits_per_command'])} |")
     return "\n".join(lines)
+
+
+def commands_per_or_dash(per_command: float) -> str:
+    """Commands an append or a commit, to two places, from that count per
+    command; `--` for a voter that made none (#321 review), which would
+    otherwise divide by zero."""
+    return "--" if per_command == 0 else f"{1 / per_command:.2f}"
 
 
 def per_command_or_dash(voter: dict, field: str) -> str:
