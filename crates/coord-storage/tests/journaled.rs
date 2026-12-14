@@ -2883,8 +2883,103 @@ fn each_keys_tails_are_rebuilt_at_attach_only_when_the_image_does_not_keep_them(
                 coord_store_api::registry::Collection::ProtocolV1.id(),
                 &tails::kept_key()
             )
-            .map(|v| tails::decode_kept(v).unwrap()),
+            .map(|v| tails::decode_kept(v).unwrap().0),
         Some(stale),
         "the next image carries them kept past the stale record"
     );
+
+    // A rollback to a build that doesn't keep them, then this build again
+    // (review on #417). That build carries the region's rows as they are,
+    // mark included, and keeps nothing: neither the tails, nor a stale
+    // record in the projection, nor the projection's coverage.
+    //
+    // Its image: published after the fourth command, the tails still the
+    // third's. The mark covers the third's stamp, not the image's: rebuilt.
+    let mut world = World::new();
+    for step in 1..=3 {
+        take_in_and_execute(&mut world, step);
+    }
+    let third = publish(&mut world.store);
+    take_in_and_execute(&mut world, 4);
+    let fourth = publish(&mut world.store);
+    let (journal, mut engines) = world.store.into_parts();
+    let engine = engines.pop().unwrap().1;
+    let older = RecoveryImage {
+        map: RecoveryMap::from_rows(
+            fourth.map.stamp(),
+            fourth
+                .map
+                .rows()
+                .filter(|(_, key, _)| !tails::in_region(key))
+                .chain(third.map.rows().filter(|(_, key, _)| tails::in_region(key)))
+                .map(|(c, k, v)| (c, k.to_vec(), v.to_vec())),
+        )
+        .unwrap(),
+        ..fourth.clone()
+    };
+    {
+        let protocol = coord_store_api::registry::Collection::ProtocolV1.id();
+        let named = |map: &RecoveryMap| {
+            tails::decode_tails(
+                map.row(protocol, &tails::tails_key(epoch().to_be_bytes(), b"k"))
+                    .unwrap(),
+            )
+            .unwrap()
+            .into_iter()
+            .map(|t| t.command)
+            .collect::<Vec<_>>()
+        };
+        assert_eq!(named(&older.map), vec![command(3)], "the older build's image");
+    }
+    let upgraded = reopen(journal, engine, older);
+    assert!(upgraded.replayed(A).unwrap().tails_rebuilt.is_some());
+    check(&upgraded, &[4]);
+    drop(upgraded);
+
+    // The older build materialized a record this build's tails can't
+    // follow (the second's delete) and published nothing: the image is
+    // this build's, the projection's stale record and coverage are not.
+    let mut world = World::new();
+    for step in 1..=3 {
+        take_in_and_execute(&mut world, step);
+    }
+    let image = publish(&mut world.store);
+    take_in_and_execute(&mut world, 4);
+    let barrier = world.barriers.allocate();
+    world
+        .store
+        .submit(Submission {
+            domain: A,
+            ballot: ballot(9),
+            kind: TransitionKind::Protocol,
+            batch: PersistBatch {
+                barrier,
+                base: None,
+                updates: vec![coord_consensus::rows::dependency_delete(
+                    epoch(),
+                    &command(2),
+                )],
+            },
+        })
+        .unwrap();
+    world.store.flush().unwrap();
+    let (journal, mut engines) = world.store.into_parts();
+    let mut engine = engines.pop().unwrap().1;
+    {
+        use coord_store_api::engine::{LocalEngine, WriteTxn};
+        use coord_store_api::registry::{Collection, meta_fields};
+        let mut tx = engine.begin_write().unwrap();
+        tx.delete(Collection::MetaV1.id(), meta_fields::TAILS_STALE_AT)
+            .unwrap();
+        tx.put(
+            Collection::MetaV1.id(),
+            meta_fields::TAILS_THROUGH,
+            &image.map.stamp().to_be_bytes(),
+        )
+        .unwrap();
+        tx.commit_durable().unwrap();
+    }
+    let upgraded = reopen(journal, engine, image);
+    assert!(upgraded.replayed(A).unwrap().tails_rebuilt.is_some());
+    check(&upgraded, &[1, 4]);
 }

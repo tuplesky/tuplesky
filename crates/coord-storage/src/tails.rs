@@ -181,17 +181,68 @@ pub fn decode_record(bytes: &[u8]) -> Result<(u32, &[u8]), EngineError> {
     }
 }
 
-/// The kept mark's value: the last stale record's sequence the tails
-/// were rebuilt past, zero if none.
-pub fn encode_kept(past: u64) -> Vec<u8> {
-    past.to_be_bytes().to_vec()
+/// The kept mark's value: `past`, the last stale record's sequence the
+/// tails were rebuilt past (zero if none), and `covered`, the map's stamp
+/// through which a build that keeps them lowered it.
+///
+/// [`RecoveryMap::publish`] moves `covered` to each stamp it publishes, so
+/// a map this build kept holds it at its own stamp. An older build carries
+/// the region's rows as they are, the mark included, and lowers records
+/// past it without keeping them (a rollback and an upgrade again, review
+/// on #417): its image's mark is short of the image's stamp, and the
+/// attach rebuilds the tails ([`covers`]).
+pub fn encode_kept(past: u64, covered: u64) -> Vec<u8> {
+    let mut bytes = Vec::with_capacity(16);
+    bytes.extend_from_slice(&past.to_be_bytes());
+    bytes.extend_from_slice(&covered.to_be_bytes());
+    bytes
 }
 
-/// The stale record's sequence a kept mark names.
-pub fn decode_kept(bytes: &[u8]) -> Result<u64, EngineError> {
-    <[u8; 8]>::try_from(bytes)
-        .map(u64::from_be_bytes)
-        .map_err(|_| corrupt("a tails mark of the wrong length"))
+/// The stale record's sequence a kept mark names, and the stamp it covers.
+pub fn decode_kept(bytes: &[u8]) -> Result<(u64, u64), EngineError> {
+    let bytes =
+        <[u8; 16]>::try_from(bytes).map_err(|_| corrupt("a tails mark of the wrong length"))?;
+    let (past, covered) = bytes.split_at(8);
+    Ok((
+        u64::from_be_bytes(past.try_into().expect("eight bytes")),
+        u64::from_be_bytes(covered.try_into().expect("eight bytes")),
+    ))
+}
+
+/// The row recording, beside a commit's applied stamp at `seq`, that this
+/// build lowered the projection through it ([`meta_fields::TAILS_THROUGH`]).
+pub fn through_row(seq: u64) -> (&'static [u8], [u8; 8]) {
+    (meta_fields::TAILS_THROUGH, seq.to_be_bytes())
+}
+
+/// Whether an attach can trust `image`'s tails and `projection`'s stale
+/// records, before it replays anything: the image's mark covers the
+/// image's stamp, and the projection was last committed by a build that
+/// keeps them, at `projection_seq`, its stamp. Either short means an
+/// older build lowered records after them (review on #417), and the
+/// attach rebuilds them whatever the stale record says.
+pub fn covers<V: OrderedRead>(
+    image: &RecoveryMap,
+    projection: &V,
+    projection_seq: u64,
+) -> Result<bool, EngineError> {
+    let Some(mark) = image.row(Collection::ProtocolV1.id(), &kept_key()) else {
+        return Ok(false);
+    };
+    let (_, covered) = decode_kept(mark)?;
+    if covered != image.stamp() {
+        return Ok(false);
+    }
+    let through = projection
+        .get(Collection::MetaV1.id(), meta_fields::TAILS_THROUGH)?
+        .map(|bytes| {
+            <[u8; 8]>::try_from(bytes.as_slice())
+                .map(u64::from_be_bytes)
+                .map_err(|_| corrupt("a tails coverage mark of the wrong length"))
+        })
+        .transpose()?;
+    // An empty projection holds no record an older build lowered.
+    Ok(through == Some(projection_seq) || (projection_seq == 0 && through.is_none()))
 }
 
 /// The update recording that the tails can't be kept from the record at
@@ -223,7 +274,7 @@ pub fn kept<V: OrderedRead>(map: &RecoveryMap, projection: &V) -> Result<bool, E
     let Some(past) = map.row(Collection::ProtocolV1.id(), &kept_key()) else {
         return Ok(false);
     };
-    let past = decode_kept(past)?;
+    let (past, _) = decode_kept(past)?;
     Ok(stale_at(projection)?.is_none_or(|stale| stale <= past))
 }
 
@@ -446,7 +497,7 @@ impl Fold {
         delta.keep(StoreUpdate {
             collection: protocol,
             key: kept_key(),
-            value: Some(encode_kept(past)),
+            value: Some(encode_kept(past, map.stamp())),
         });
         delta
     }

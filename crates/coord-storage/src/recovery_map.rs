@@ -202,6 +202,16 @@ impl RecoveryMap {
             self.put(collection, &key, value.as_deref());
         }
         self.stamp = stamp;
+        // This build kept each key's tails through the commit (task-d116):
+        // their mark says so, so an image an older build publishes later,
+        // carrying it unchanged, is told apart (`tails::covers`).
+        let protocol = Collection::ProtocolV1.id();
+        let kept = crate::tails::kept_key();
+        if let Some(Ok((past, covered))) = self.row(protocol, &kept).map(crate::tails::decode_kept)
+            && covered != stamp
+        {
+            self.put(protocol, &kept, Some(&crate::tails::encode_kept(past, stamp)));
+        }
     }
 
     /// Drop every row: the store quarantined, and the next open rebuilds

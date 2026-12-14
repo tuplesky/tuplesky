@@ -17,6 +17,9 @@ every record until the second step lands.
 - **Afterwards.** A later change to a decided record that they can't
   follow (a rewrite into a later epoch, which a membership change makes,
   or a delete) makes the next boot rebuild them again, once.
+- **Rolling back and upgrading again.** An earlier build carries them
+  without keeping them. The first boot back on this build finds that the
+  image or the store was written past them and rebuilds them, once.
 - **What to watch.** The `boot` line shows `tails_rebuild_ms` and
   `tails_rebuilt` (rows) only on a boot that rebuilt them. A store whose
   decided records don't decode, or a kept tail with no record, stops the

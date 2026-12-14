@@ -1685,6 +1685,15 @@ impl<J: JournalEngine, E: LocalEngine> JournaledStore<J, E> {
             maintenance_lent: false,
             ask_cause: AskCause::Other,
         };
+        // Whether the image's tails and the projection's stale records are
+        // this build's through their stamps, read before the replay moves
+        // either (review on #417): if not, an older build lowered records
+        // after them, and the tails are rebuilt below whatever they say.
+        let tails_covered = crate::tails::covers(
+            &image.map,
+            &state.reader.snapshot()?,
+            meta.stamp.journal_seq().get(),
+        )?;
         let started = Instant::now();
         Self::replay_recovery(
             self.journal.as_ref().expect(HELD),
@@ -1703,7 +1712,7 @@ impl<J: JournalEngine, E: LocalEngine> JournaledStore<J, E> {
         state.replayed.through = state.frontiers.materialized();
         state.replayed.took = started.elapsed();
         let started = Instant::now();
-        state.replayed.tails_rebuilt = Self::rebuild_tails(&state)?;
+        state.replayed.tails_rebuilt = Self::rebuild_tails(&state, tails_covered)?;
         state.replayed.tails_rebuild = started.elapsed();
         state.replayed.recovery_rows = state.gate.recovery().len();
         // Replay moved the projection forward, so the application
@@ -1804,13 +1813,14 @@ impl<J: JournalEngine, E: LocalEngine> JournaledStore<J, E> {
     /// write to it is dropped, not read back.
     /// Rebuild each key's tails in the recovery map from the projection's
     /// decided records (task-d116; design Section 17.18, point 2), unless
-    /// the map's are kept past the projection's last stale record: after
-    /// the replay, before the domain serves anything. Returns the rows
-    /// rebuilt, if it rebuilt them.
-    fn rebuild_tails(domain: &Domain<E>) -> Result<Option<usize>, JournaledError> {
+    /// the map's are kept past the projection's last stale record and the
+    /// image and the projection were `covered` by a build that keeps them:
+    /// after the replay, before the domain serves anything. Returns the
+    /// rows rebuilt, if it rebuilt them.
+    fn rebuild_tails(domain: &Domain<E>, covered: bool) -> Result<Option<usize>, JournaledError> {
         let snapshot = domain.reader.snapshot()?;
         let map = domain.gate.recovery().clone();
-        if crate::tails::kept(&map, &snapshot)? {
+        if covered && crate::tails::kept(&map, &snapshot)? {
             return Ok(None);
         }
         let past = crate::tails::stale_at(&snapshot)?.unwrap_or(0);
@@ -4765,6 +4775,10 @@ fn project<E: LocalEngine>(
         return Ok(None);
     }
     meta.write(&mut tx)?;
+    // This build keeps each key's tails, and wrote the stale records of
+    // what it lowered (task-d116): `tails::covers` reads it at the attach.
+    let (key, value) = crate::tails::through_row(meta.stamp.journal_seq().get());
+    tx.put(Collection::MetaV1.id(), key, &value)?;
     // A reader that pins a snapshot between the commit making its rows
     // visible and the gate moving waits the moment out rather than being
     // refused a snapshot that is durable (`GatedReader::snapshot`).

@@ -231,6 +231,13 @@ pub mod meta_fields {
     /// big-endian. An attach whose map was last rebuilt below it rebuilds
     /// them from `decided_v1`. Node-private, as the rest of `meta_v1`.
     pub const TAILS_STALE_AT: &[u8] = b"tails_stale_at";
+    /// The journal sequence through which a build that keeps each key's
+    /// tails lowered this projection (task-d116): eight bytes,
+    /// big-endian, written with the applied stamp at each of its commits.
+    /// A commit by an older build moves the stamp past it, and its stale
+    /// records left no `tails_stale_at`, so the next attach rebuilds the
+    /// tails. Node-private, as the rest of `meta_v1`.
+    pub const TAILS_THROUGH: &[u8] = b"tails_through";
 }
 
 #[cfg(test)]
