@@ -255,7 +255,8 @@ impl Deliveries {
 
 /// One watch's worker: write each batch it is handed, in order, then end
 /// the stream orderly once the loop lets go. A write that fails ends it
-/// at once, and the stream is reset as it is dropped.
+/// at once: the failed write has already reset the stream
+/// ([`coord_transport::Responder::push`]), so dropping it ends nothing more.
 async fn deliver(
     mut stream: impl WatchStream,
     mut batches: mpsc::Receiver<Batch>,

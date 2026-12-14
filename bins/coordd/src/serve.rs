@@ -5921,9 +5921,8 @@ impl<P: Persistence + LocalBaseline> Domain<P> {
         {
             // The frontend refuses a second open under a live
             // identifier, so this cannot be a live subscription's
-            // stream. Its worker ends it orderly rather than dropping
-            // it: a dropped stream is a reset, which a peer reads as a
-            // failure rather than an end.
+            // stream. The displaced worker drains the frames it was
+            // handed and finishes the stream.
             self.frontend.counts.watches_lost += 1;
         }
     }
