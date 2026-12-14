@@ -462,11 +462,18 @@ impl Model {
             .map(|(c, p)| (*p, *c))
             .collect();
         history.sort();
+        let mut identities: Vec<(CommandId, ExecutionPosition)> = self
+            .executed
+            .iter()
+            .map(|(c, p)| (*c, ExecutionPosition::new(*p).unwrap()))
+            .collect();
+        identities.sort_by_key(|(_, p)| *p);
         RecoveredProtocol {
             records,
             payloads,
             executed,
             history: history.into_iter().map(|(_, c)| c).collect(),
+            identities,
             frontier: ExecutionPosition::new(self.position).unwrap(),
             ..RecoveredProtocol::default()
         }

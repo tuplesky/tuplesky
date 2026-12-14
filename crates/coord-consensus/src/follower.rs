@@ -1543,6 +1543,10 @@ impl Follower {
     ) -> Self {
         for c in nothings {
             self.table.restore_retired_nothing(&c);
+            // Restored as executed and still in the window, it was adopted
+            // and read as lacking its payload; a decided nothing has none
+            // to lack (task-d116's test found the index left stale).
+            self.note_lacking(c);
         }
         self
     }

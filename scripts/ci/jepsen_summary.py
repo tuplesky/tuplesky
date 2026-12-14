@@ -130,6 +130,9 @@ BOOT_FIELDS = (
     ("recovery_replay_ms", "Recovery replay"),
     ("replay_ms", "Replay"),
     ("attach_ms", "Attach in all"),
+    ("tails_rebuild_ms", "Tails rebuild"),
+    ("protocol_read_ms", "Protocol read"),
+    ("follower_ms", "Follower"),
     ("voter_ms", "Voter"),
     ("total_ms", "Total"),
 )

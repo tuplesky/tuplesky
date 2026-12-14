@@ -1355,6 +1355,7 @@ fn main() -> ExitCode {
     // Where the loop's waits on those two threads are counted.
     let mut waits = None;
     let building = std::time::Instant::now();
+    let mut voter_phases = VoterPhases::default();
     let backing = if roles.votes() {
         match voter(
             &placed,
@@ -1363,6 +1364,7 @@ fn main() -> ExitCode {
             boot,
             config.limits.command_table_capacity,
             early_proposal,
+            &mut voter_phases,
         )
         .and_then(|v| keep_floor(&placed, &config, v))
         .and_then(|v| pipeline(v, &materialized, &mut waits))
@@ -1381,6 +1383,7 @@ fn main() -> ExitCode {
         boot_line(
             &phases,
             replayed.as_ref(),
+            &voter_phases,
             building.elapsed(),
             booting.elapsed()
         )
@@ -1770,10 +1773,10 @@ fn voter(
     boot: coord_core::effect::BootId,
     capacity: usize,
     early_proposal: bool,
+    phases: &mut VoterPhases,
 ) -> Result<coord_daemon::Voter<store::Persistence>, String> {
     use coord_consensus::{
-        ConfigurationIdentity, Follower, FollowerConfig, Leader, LeaderConfig, LearningMode,
-        ReplicaRole,
+        ConfigurationIdentity, FollowerConfig, Leader, LeaderConfig, LearningMode, ReplicaRole,
     };
 
     let m = &placed.membership;
@@ -1799,13 +1802,25 @@ fn voter(
     // contradicting a vote it had already sent. The seam only offers the
     // authoritative answer, so there is no second source to pick by
     // mistake.
+    //
+    // Only what the follower keeps (task-d116): the records not executed,
+    // the last `capacity` executed, each key's tails below them, and every
+    // executed identity.
+    let reading = std::time::Instant::now();
     let mut recovered = {
         use coord_storage::Persistence;
         applier
             .store()
-            .recovered(m.epoch(), coord_storage::views::ViewBudget::default())
+            .recovered_kept(
+                m.epoch(),
+                coord_storage::views::ViewBudget::default(),
+                capacity,
+            )
             .map_err(|e| format!("this replica cannot read what it owes: {e:?}"))?
     };
+    phases.protocol_read = reading.elapsed();
+    phases.protocol_read_rss = resident_mib();
+    phases.tails = recovered.tails;
     // A restored store takes no part in the genesis ballot (#313 T10).
     //
     // A successor's voters are all restored, and a restored genesis
@@ -1848,12 +1863,13 @@ fn voter(
         applier.store().application_base().execution_position
     };
     println!(
-        "recovered promise={:?} records={} payloads={} executed={} history={} frontier={} position={}",
+        "recovered promise={:?} records={} payloads={} executed={} history={} tails={} frontier={} position={}",
         recovered.promise.as_ref().map(|p| p.promised.number),
         recovered.records.len(),
         recovered.payloads.len(),
         recovered.executed.len(),
         recovered.history.len(),
+        recovered.tails,
         recovered.frontier.get(),
         executed_through.get(),
     );
@@ -1905,6 +1921,9 @@ fn voter(
         && recovered.history.is_empty()
         && recovered.syncs.is_empty()
         && recovered.frontier.get() == 0;
+    // Read before the records move into the follower below.
+    let resumable_sync = recovered.resumable_sync(&placed.replica).is_some();
+    let building = std::time::Instant::now();
     let machine = if placed.replica == ballot.leader && promised == ballot && fresh {
         let mut leader = Leader::new_sealed(
             LeaderConfig {
@@ -1924,7 +1943,9 @@ fn voter(
         leader.set_learning(LearningMode::Full);
         coord_daemon::Machine::Leader(Box::new(leader))
     } else {
-        let mut follower = Follower::recover_with_syncs(
+        // The records and payloads move into the follower (task-d116):
+        // nothing reads them after it.
+        let mut follower = coord_storage::protocol::recover_follower(
             FollowerConfig {
                 identity,
                 quorum,
@@ -1932,31 +1953,14 @@ fn voter(
                 frontend: collector,
                 capacity,
             },
-            recovered.promise.clone(),
-            recovered.seal,
-            recovered.records.clone(),
-            recovered.payloads.clone(),
-            recovered.syncs.clone(),
+            std::mem::take(&mut recovered),
             executed_through,
-        )
-        // The executed identities whose dependency rows a trim removed
-        // first: they are older than every surviving one, and they are
-        // the executed answer for what a live record may still name.
-        // Both in execution order, so the last one replayed is the last
-        // command this replica executed (task-d12).
-        .restore_execution(
-            executed_through,
-            recovered
-                .history
-                .iter()
-                .copied()
-                .chain(recovered.executed.iter().map(|(c, _)| *c)),
-        )
-        .restore_nothing_history(recovered.nothing_history.iter().copied())
-        .restore_payloads(recovered.payloads.clone());
+        );
         follower.set_learning(LearningMode::Full);
         coord_daemon::Machine::Follower(Box::new(follower))
     };
+    phases.follower = building.elapsed();
+    phases.follower_rss = resident_mib();
     let ingress = coord_daemon::Ingress::new(
         m,
         placed.replica,
@@ -2026,7 +2030,7 @@ fn voter(
     // before it stopped. Its selection is published by nobody -- never a
     // different one (task-26) -- and the next campaign's recovery reads
     // what the voters that received it kept.
-    if recovered.resumable_sync(&placed.replica).is_some() && promised != ballot {
+    if resumable_sync && promised != ballot {
         println!(
             "this voter had bound the selection of ballot {} and does not take it up: \
              it campaigns again",
@@ -2180,6 +2184,30 @@ fn short(bytes: &[u8; 16]) -> String {
     bytes[..4].iter().map(|b| format!("{b:02x}")).collect()
 }
 
+/// What `voter()` times of its own steps for the `boot` line (task-d116):
+/// the protocol read, and building the machine from it (for a follower,
+/// `recover_with_syncs` through `restore_payloads`), each with the
+/// resident set at its end, so the read's and the follower's share of
+/// `voter_ms` and of the boot's peak are told apart.
+#[derive(Clone, Copy, Debug, Default)]
+struct VoterPhases {
+    protocol_read: std::time::Duration,
+    protocol_read_rss: Option<u64>,
+    follower: std::time::Duration,
+    follower_rss: Option<u64>,
+    /// Keys' tails below the window the read handed over.
+    tails: usize,
+}
+
+/// This process's resident set in MiB, from `/proc/self/status` (Linux);
+/// `None` where there is none.
+fn resident_mib() -> Option<u64> {
+    let status = std::fs::read_to_string("/proc/self/status").ok()?;
+    let line = status.lines().find(|l| l.starts_with("VmRSS:"))?;
+    let kib: u64 = line.split_whitespace().nth(1)?.parse().ok()?;
+    Some(kib / 1024)
+}
+
 /// The startup report's `boot` line: how long each step before the
 /// runtime starts took, in milliseconds, with the sizes of what the
 /// attach indexed (#245; the lead on #185 asked what grows with history
@@ -2188,6 +2216,7 @@ fn short(bytes: &[u8; 16]) -> String {
 fn boot_line(
     phases: &store::BootPhases,
     replayed: Option<&coord_storage::Replayed>,
+    voter_phases: &VoterPhases,
     voter: std::time::Duration,
     total: std::time::Duration,
 ) -> String {
@@ -2215,12 +2244,18 @@ fn boot_line(
         "boot journal_open_ms={:.1} projection_open_ms={:.1} baseline_ms={:.1} guard_scan_ms={:.1} \
 attach_ms={:.1} intake_index_ms={intake:.1} intake_entries={entries} key_index_ms={keys:.1} \
 key_versions={versions} recovery_replay_ms={recovery:.1} recovery_rows={rows} \
-replay_ms={replay:.1}{tails} voter_ms={:.1} total_ms={:.1}",
+replay_ms={replay:.1}{tails} protocol_read_ms={:.1} protocol_read_rss_mib={} follower_ms={:.1} \
+follower_rss_mib={} restore_tails={} voter_ms={:.1} total_ms={:.1}",
         ms(phases.journal_open),
         ms(phases.projection_open),
         ms(phases.baseline),
         ms(phases.guard_scan),
         ms(phases.attach),
+        ms(voter_phases.protocol_read),
+        voter_phases.protocol_read_rss.unwrap_or(0),
+        ms(voter_phases.follower),
+        voter_phases.follower_rss.unwrap_or(0),
+        voter_phases.tails,
         ms(voter),
         ms(total),
     )

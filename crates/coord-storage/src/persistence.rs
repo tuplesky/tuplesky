@@ -334,6 +334,21 @@ pub trait Persistence {
         budget: crate::views::ViewBudget,
     ) -> Result<crate::protocol::RecoveredProtocol, EngineError>;
 
+    /// [`Persistence::recovered`], reading only what a follower of
+    /// `capacity` keeps (task-d116, [`crate::protocol::read_protocol_kept`]):
+    /// the records not executed, the last `capacity` executed, each key's
+    /// tails below them, and every executed identity. A store with no
+    /// bounded read reads everything, which builds the same follower.
+    fn recovered_kept(
+        &self,
+        epoch: coord_types::ids::ConfigurationEpoch,
+        budget: crate::views::ViewBudget,
+        capacity: usize,
+    ) -> Result<crate::protocol::RecoveredProtocol, EngineError> {
+        let _ = capacity;
+        self.recovered(epoch, budget)
+    }
+
     /// The replica's consensus machine is now at `ballot`, so what this
     /// coordinator records from here on is stamped with the ballot the
     /// transition was actually made under.
@@ -437,6 +452,22 @@ impl<E: coord_store_api::engine::LocalEngine> Persistence for crate::worker::Sto
             ),
         })?;
         crate::protocol::read_protocol(gated.view(), epoch, budget)
+    }
+
+    fn recovered_kept(
+        &self,
+        epoch: coord_types::ids::ConfigurationEpoch,
+        budget: crate::views::ViewBudget,
+        capacity: usize,
+    ) -> Result<crate::protocol::RecoveredProtocol, EngineError> {
+        let gated = Persistence::reader(self).snapshot().map_err(|e| match e {
+            crate::view::ViewError::Engine(e) => e,
+            other => EngineError::new(
+                coord_store_api::engine::ErrorClass::Busy,
+                format!("no snapshot to recover from: {other:?}"),
+            ),
+        })?;
+        crate::protocol::read_protocol_kept(gated.view(), epoch, budget, capacity)
     }
 }
 
@@ -745,6 +776,21 @@ impl<J: coord_journal_api::JournalEngine, E: coord_store_api::engine::LocalEngin
             )
         })?;
         crate::protocol::read_protocol(&cut, epoch, budget)
+    }
+
+    fn recovered_kept(
+        &self,
+        epoch: coord_types::ids::ConfigurationEpoch,
+        budget: crate::views::ViewBudget,
+        capacity: usize,
+    ) -> Result<crate::protocol::RecoveredProtocol, EngineError> {
+        let cut = self.store.recovery_cut(self.domain).map_err(|e| {
+            EngineError::new(
+                coord_store_api::engine::ErrorClass::Corrupt,
+                format!("no authoritative recovery cut: {e:?}"),
+            )
+        })?;
+        crate::protocol::read_protocol_kept(&cut, epoch, budget, capacity)
     }
 }
 
