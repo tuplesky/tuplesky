@@ -102,6 +102,10 @@ BALLOT = re.compile(r"ballot (\d+)")
 # `[:no-client "throw+: {:type :ns/kind, ... :error \"why\"}"]`
 SLINGSHOT = re.compile(r':type :[\w.-]+/([\w-]+).*?:error \\?"([^"\\]*)')
 RECOVERED = re.compile(r"^recovered .*\bexecuted=(\d+)")
+# The position the boot executed through. Since task-d116's bounded read,
+# `executed=` counts only the retained records with an execution, so the
+# position is the count; older lines without it fall back to `executed=`.
+RECOVERED_POSITION = re.compile(r"^recovered .*\bposition=(\d+)")
 # A local checkpoint's publication (task-d55), with what it held the domain
 # thread (`loop_ms`, task-d51; absent before it) and how long it took.
 CHECKPOINT = re.compile(r"^checkpoint represented=\d+ .*\btook_ms=(\d+)")
@@ -543,7 +547,7 @@ def parse_voter(lines) -> Voter:
                 base = {}
             boot = {}
             continue
-        m = RECOVERED.match(line)
+        m = RECOVERED_POSITION.match(line) or RECOVERED.match(line)
         if m:
             v.executed = m[1]
             if v.boot_rows:

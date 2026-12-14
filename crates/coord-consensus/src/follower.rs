@@ -1576,6 +1576,16 @@ impl Follower {
         for c in &executed {
             let _ = self.table.retire(c);
         }
+        // A resumed selection queued what the table did not hold then
+        // (`resume_sync`). A bounded read (task-d116) leaves out the
+        // records of commands executed below its window, so an entry
+        // naming one was queued, and would keep asking for a payload the
+        // sweep below forgets. Executed now, it is dropped, as a read of
+        // the whole history never queued it.
+        let table = &self.table;
+        self.sync_pending
+            .retain(|c, _| table.phase_of(c) < Some(Phase::Commit));
+        self.table.watch_raises(!self.sync_pending.is_empty());
         self.sweep_history();
         // What is not forgotten yet is dropped as the table forgets it,
         // as if it had executed after the restart (task-d111's cut (d)).

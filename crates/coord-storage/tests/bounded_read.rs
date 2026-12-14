@@ -847,3 +847,97 @@ fn the_checks_catch_a_missing_tail_an_extra_record_and_unrestricted_keys() {
     extra.records.push((*r, record.clone()));
     assert!(handover_differs(&extra, &model).is_some());
 }
+
+/// A durable Sync, resumed at the restart, naming a command executed
+/// below the window that is no tail (#420 review): the bounded read hands
+/// no record of it, so the resumed selection queued it as not installed,
+/// and the follower held it as unexecuted work and asked for its payload
+/// for good. Restored, the follower is the full read's: nothing pending,
+/// nothing asked.
+fn a_resumed_sync_naming_history(mut store: Store, seed: u64) {
+    use coord_consensus::recovery::{SyncDecision, SyncEntry};
+    use coord_consensus::rows::{PromiseRecordV1, SyncRecordV1, promise_update, sync_update};
+    use coord_core::{DeterministicMachine, Event};
+
+    let mut model = run(&mut store, seed, 40, 40);
+    let (_, bounded, _) = store.reads();
+    let handed: BTreeSet<CommandId> = bounded.records.iter().map(|(c, _)| *c).collect();
+    let (below, record) = model
+        .moved
+        .values()
+        .find(|(c, _)| !handed.contains(c) && !model.tails.values().any(|t| t.contains(c)))
+        .cloned()
+        .expect("an executed command below the window that is no tail");
+    let (window, window_record) = model.moved.values().next_back().cloned().unwrap();
+    let synced = Ballot {
+        epoch: epoch(),
+        number: 2,
+        leader: ReplicaId([1; 16]),
+    };
+    let entry = |command: CommandId, record: &CommandRecord| SyncEntry {
+        command,
+        phase: Phase::Commit,
+        deps: record.deps.clone(),
+        path: record.path,
+        paths: record.paths.clone(),
+        seqnum: 1,
+        admission: record.payload,
+    };
+    let decision = SyncDecision {
+        ballot: synced,
+        source_ballot: ballot(),
+        entries: [
+            (below, entry(below, &record)),
+            (window, entry(window, &window_record)),
+        ]
+        .into(),
+        reproposed: BTreeSet::new(),
+        counted: BTreeMap::new(),
+        nothing: BTreeSet::new(),
+    };
+    store.protocol(vec![
+        promise_update(
+            epoch(),
+            &PromiseRecordV1 {
+                promised: synced,
+                synced,
+            },
+        )
+        .unwrap(),
+        sync_update(epoch(), &SyncRecordV1 { decision }).unwrap(),
+    ]);
+    store.materialize();
+    store.restart();
+    check(&store, &mut model, &format!("seed {seed}, a resumed Sync"));
+    let (full, bounded, _) = store.reads();
+    assert_eq!(full.syncs.len(), 1, "the Sync is read");
+    assert_eq!(bounded.syncs, full.syncs, "both reads hand the Sync");
+    assert!(!bounded.records.iter().any(|(c, _)| *c == below));
+    let (mut full, mut bounded) = (restored(full), restored(bounded));
+    for follower in [&mut full, &mut bounded] {
+        follower.step(Event::Boot {
+            boot_id: boot(0x77),
+            incarnation: inc(),
+        });
+    }
+    // The run's last command is accepted, not committed: both hold it.
+    assert_eq!(full.holds_unexecuted(), bounded.holds_unexecuted());
+    assert!(!bounded.missing_payloads().contains(&below));
+    assert_eq!(full.missing_payloads(), bounded.missing_payloads());
+    let asked = |f: &mut Follower| format!("{:?}", f.request_payloads(ReplicaId([1; 16])));
+    assert_eq!(asked(&mut full), asked(&mut bounded), "payloads asked");
+}
+
+#[test]
+fn a_resumed_sync_naming_history_below_the_window_asks_for_nothing_under_the_journaled_store() {
+    for seed in 1..=4 {
+        a_resumed_sync_naming_history(Store::journaled(), seed);
+    }
+}
+
+#[test]
+fn a_resumed_sync_naming_history_below_the_window_asks_for_nothing_under_the_worker() {
+    for seed in 1..=4 {
+        a_resumed_sync_naming_history(Store::worker(), seed);
+    }
+}

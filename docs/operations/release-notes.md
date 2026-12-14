@@ -17,6 +17,11 @@ restore.
   first boot after a decided record was deleted or rewritten into a later
   epoch, until the attach rebuilds them) reads every decided record once,
   as before.
+- **What stays bounded.** The records the read hands to the follower, not
+  the rows it reads to find them. The recent window is found by reading
+  `decided_v1` down from the top, past the records of other epochs: where
+  most of the history was rewritten into a later epoch, that read can go
+  through all of `decided_v1`, as before this step.
 - **What to watch.** The `boot` line adds `protocol_read_ms`,
   `protocol_read_rss_mib`, `follower_ms`, `follower_rss_mib` and
   `restore_tails` (the keys' latest commands below the recent window that
@@ -24,7 +29,10 @@ restore.
 - **Fixed on the way.** A restarted follower could hold a decided nothing
   as still lacking its payload when the command's record was gone and it
   was among the recent window, and ask peers for a payload that doesn't
-  exist (a debug assertion caught it in a test).
+  exist (a debug assertion caught it in a test). And a restart that
+  resumed a Sync naming a command executed below the recent window held it
+  as not yet installed, and asked peers for its payload for good, since
+  the read now leaves that command's record out (review of this step).
 
 ## After alpha-rc1: each key's latest commands are kept for the restart
 

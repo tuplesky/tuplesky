@@ -287,8 +287,9 @@ pub fn recover_follower(
 /// executed and the follower forgets nearly all of them.
 ///
 /// * **The records:** the commands not executed, as before; the decided
-///   records of the recent window, the top `window` positions (one range
-///   of `decided_v1`); and each key's tails of this epoch below it, from
+///   records of the recent window, the top `window` of this epoch that
+///   the follower retires, read down from the top of `decided_v1`; and
+///   each key's tails of this epoch below it, from
 ///   the recovery map (point 2), each handed with only the keys whose
 ///   tails name it, so `restore` counts it for those keys alone and
 ///   builds every key's `last` as the full read does.
@@ -297,6 +298,13 @@ pub fn recover_follower(
 /// * **The identities:** every executed command, in position order, from
 ///   `execution_v1`. This and their restore are what still grow with
 ///   history.
+///
+/// The window bounds the records handed over, not the rows read. The
+/// scan down `decided_v1` passes over records of other epochs, so where
+/// this epoch's records are sparse among records rewritten into a later
+/// one, it reads down through those, as far as the whole of `decided_v1`.
+/// It cannot stop at the first record of an older epoch: an older
+/// rewrite may sit above more of this epoch's.
 ///
 /// Tails the map does not keep past the last stale record (a store with
 /// no map, the reference one; or a cut above a stale record not yet

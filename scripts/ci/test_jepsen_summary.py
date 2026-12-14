@@ -157,6 +157,16 @@ class ParseTests(unittest.TestCase):
             v = js.parse_voter([start("10:00:00"), boot, at(50, 2, 400), start("10:01:10"), boot, at(10, 1, 50)])
             self.assertIsNone(js.sampled_cost(v, path))
 
+    def test_a_boots_executed_count_is_its_position(self):
+        # Since task-d116 `executed=` counts the retained records with an
+        # execution; the position is what the boot executed through.
+        bounded = ("recovered promise=Some(1) records=40 payloads=12 executed=31 "
+                   "history=31 tails=9 frontier=88762 position=88762\n")
+        self.assertEqual(js.parse_voter([bounded]).executed, "88762")
+        # A line from before `position=`: its `executed=`.
+        older = "recovered promise=Some(1) records=10 payloads=10 executed=9 history=0\n"
+        self.assertEqual(js.parse_voter([older]).executed, "9")
+
     def test_voter_counts_sum_each_boots_highest(self):
         v = js.parse_voter(VOTER.splitlines(keepends=True))
         self.assertEqual(v.boots, 2)
