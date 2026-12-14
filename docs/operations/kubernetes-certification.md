@@ -131,12 +131,49 @@ Run against three voters on one host, at the commit this document ships in:
 | Watch replay, live handover, progress, resume | passes |
 | Time-to-live expiry | passes |
 | Concurrent writers on one key | passes |
+| 128 watches served at once on one edge | passes |
 
-Fourteen of fourteen. That is not a compatibility claim: it is this
+Fifteen of fifteen. That is not a compatibility claim: it is this
 profile, these operations, this pin, on one host. What it does mean is
 that every row this suite states now holds, so the next thing to widen
 is the suite -- regional outage, restore, adapter and API-server
 restart, and the k3s control plane the workflow's second job runs.
+
+### What does not pass: a range holding more than 10,000 keys
+
+Any read of a range that holds more than 10,000 live keys is refused as
+`command rejected: view too large` (`ResourceExhausted`), whatever page
+it asks for: a list with a limit of 500 fails the same as an unlimited
+one, and so does a count. The execution path builds a read's view over
+the whole range it names before the planner pages it, and that view is
+charged against the schema's budget of 10,000 rows and 16 MiB
+(`coord_storage::views::ViewBudget::SCHEMA`), which is part of the
+replicated schema, the same on every voter. Checked against three
+voters with 10,001 keys under one prefix.
+
+For Kubernetes this bounds every resource type: an API server lists
+`/registry/pods/` (and every other type) across all namespaces, so a
+cluster with more than 10,000 objects of one type -- pods, events,
+leases -- cannot list or re-list that type through this edge. The edge
+pages a list correctly up to that bound (a page of 10,000 asked as
+10,001, a page ending in a key of the maximum length); paging past it
+needs the view to load only the rows a page returns and count the rest
+without loading them, which is a change to the replicated read path.
+
+### The k3s control plane
+
+The workflow's second job runs k3s on the edge and the profile in
+`scripts/e2e/kubernetes-profile.sh` through the API server: create,
+optimistic update and a refused stale one, a paged list, a watch from a
+resource version, a two-replica deployment scheduled and its status
+stored, the control plane's leases, and a namespace deleted. Its first
+run found four things between k3s and a ready API server, all fixed:
+the edge refused the API server's list page (10,000, which Kine asks
+for as 10,001); a watch connection allowed sixteen streams, so thirteen
+of k3s's watches opened and the rest waited until the edge withdrew
+them all; the edge's request pool refused a call when its 64 slots were
+busy, where an etcd client expects to wait; and the edge gave up at
+start when a voter answered that it could not bind yet.
 
 ### What was fixed to get here
 
