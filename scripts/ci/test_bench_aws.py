@@ -130,6 +130,19 @@ class PlanTests(unittest.TestCase):
         self.assertLess(len(text.encode()), 16 * 1024)
 
 
+    def test_a_fractional_run_waits_as_long_as_its_hosts_live(self):
+        p = plan(max_hours=0.75)
+        self.assertEqual(p["max_minutes"], 45)
+        self.assertIn("MAX_MINUTES='45'", ba.user_data(p, p["hosts"][0], KEY))
+        # The live job's wait reads the plan's minutes, not whole hours.
+        wf = os.path.join(os.path.dirname(ba.__file__), "..", "..", ".github", "workflows", "benchmark.yml")
+        with open(wf) as f:
+            text = f.read()
+        self.assertIn("jq -er '.max_minutes' \"$BENCH/plan.json\"", text)
+        self.assertIn("max_minutes * 60", text)
+        self.assertNotIn("MAX_HOURS%", text)
+
+
 class PolicyTests(unittest.TestCase):
     """The role's policies as docs/operations/aws-benchmark.md gives them."""
 

@@ -426,7 +426,10 @@ jobs:
           # Its log as it grows, until it writes `done`; a dropped
           # connection only delays the next read.
           offset=0 status="" chunk=$RUNNER_TEMP/control-log-chunk
-          deadline=$(( $(date +%s) + ${MAX_HOURS%.*} * 3600 + 1800 ))
+          # The hosts shut down max_minutes after boot, before this
+          # launch, so this outlasts them; the plan holds the number.
+          max_minutes=$(jq -er '.max_minutes' "$BENCH/plan.json")
+          deadline=$(( $(date +%s) + max_minutes * 60 + 600 ))
           while [ "$(date +%s)" -lt "$deadline" ]; do
             sleep 30
             # shellcheck disable=SC2086

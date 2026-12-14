@@ -162,6 +162,9 @@ def make_plan(run_id, shape, regions, nodes, node_type, control_type, max_hours,
         "run_id": run_id,
         "shape": shape,
         "max_hours": max_hours,
+        # Every host shuts itself down this long after boot; the live job's
+        # wait for the control host reads the same number.
+        "max_minutes": int(round(max_hours * 60)),
         "expires": (now + dt.timedelta(hours=max_hours, minutes=SLACK_MINUTES)).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "regions": [{"name": r, "cidr": region_cidr(i),
                      "subnets": [{"index": k, "cidr": subnet_cidr(i, k)} for k in sorted(subnets.get(i, {0}))]}
@@ -179,7 +182,7 @@ def hosts_block(plan: dict) -> str:
 def user_data(plan: dict, host: dict, public_key: str) -> str:
     with open(os.path.join(HERE, "bench_host_init.sh"), encoding="utf-8") as f:
         text = f.read()
-    minutes = int(round(plan["max_hours"] * 60))
+    minutes = plan["max_minutes"]
     for k, v in (("NAME", host["name"]), ("ROLE", host["role"]), ("MAX_MINUTES", str(minutes)),
                  ("HOSTS", hosts_block(plan)), ("PUBKEY", public_key.strip())):
         if "'" in v and k != "HOSTS" and k != "PUBKEY":
