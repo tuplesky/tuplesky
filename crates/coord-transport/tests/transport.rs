@@ -3401,6 +3401,116 @@ async fn an_end_that_sends_one_frame_a_stream_is_sent_one_either_way() {
     }
 }
 
+/// Frames numbered from `from`, `n` of them, and what each carries.
+fn numbered_from(from: usize, n: usize) -> (Vec<Vec<u8>>, Vec<Vec<u8>>) {
+    let said: Vec<Vec<u8>> = (from..from + n)
+        .map(|i| format!("frame-{i}").into_bytes())
+        .collect();
+    let frames = said.iter().map(|p| evidence_frame(p).unwrap()).collect();
+    (frames, said)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_peer_stream_carries_consecutive_turns_until_its_linger_passes() {
+    // task-d129: a turn that comes within the linger of the last goes on
+    // the stream the last left open; once the linger passes with nothing
+    // queued, the stream is finished, and the next turn opens the next.
+    // The idle stream outlives no receiver's frame timeout: the linger
+    // is at most half of it, so the connection stays.
+    let lingering = Limits {
+        stream_linger: Duration::from_secs(1),
+        ..limits()
+    };
+    let (_f, a, mut b) = linked(lingering, limits()).await;
+    for turn in 0..3 {
+        let (frames, said) = numbered_from(turn * 4, 4);
+        assert!(
+            a.send_many(dest(1, Lane::Control), DOMAIN, frames)
+                .iter()
+                .all(Result::is_ok)
+        );
+        assert_eq!(payloads(&mut b, 4).await, said, "turn {turn}");
+    }
+    assert_eq!(
+        (a.peer_traffic().sent_frames, a.peer_traffic().sent_streams),
+        (12, 1)
+    );
+    assert_eq!(b.peer_traffic().received_streams, 1);
+    // Past the linger (and past half the frame timeout it is held to):
+    // finished, nothing closed, and the next turn takes a new stream.
+    tokio::time::sleep(Duration::from_millis(1800)).await;
+    let (frames, said) = numbered_from(12, 2);
+    assert!(
+        a.send_many(dest(1, Lane::Control), DOMAIN, frames)
+            .iter()
+            .all(Result::is_ok)
+    );
+    assert_eq!(payloads(&mut b, 2).await, said);
+    assert_eq!(a.peer_traffic().sent_streams, 2);
+    assert_eq!(a.peer_traffic().sent_lost, 0);
+
+    // No linger: each turn its own stream, as before task-d129.
+    let at_once = Limits {
+        stream_linger: Duration::ZERO,
+        ..limits()
+    };
+    let (_f, a, mut b) = linked(at_once, limits()).await;
+    for turn in 0..3 {
+        let (frames, said) = numbered_from(turn * 4, 4);
+        assert!(
+            a.send_many(dest(1, Lane::Control), DOMAIN, frames)
+                .iter()
+                .all(Result::is_ok)
+        );
+        assert_eq!(payloads(&mut b, 4).await, said, "turn {turn}");
+    }
+    assert_eq!(a.peer_traffic().sent_streams, 3);
+    assert_eq!(b.peer_traffic().received_streams, 3);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stream_kept_across_turns_rotates_within_what_any_receiver_reads() {
+    // task-d129 against a receiver that grants only `0x0020`'s bound
+    // (this build's receiver reads exactly that, as the release before
+    // it did): six hundred frames over sixty turns on one lane, with the
+    // sender at the bound's 256 frames a stream. The sender finishes a
+    // stream at 256 and opens the next, so no stream carries more, every
+    // frame is delivered, and nothing closes. A turn split across two
+    // streams is ordered within each, not across them, as ever.
+    let most = coord_transport::MAX_FRAMES_PER_STREAM;
+    let lingering = Limits {
+        stream_frames: most,
+        stream_bytes: 1 << 20,
+        stream_linger: Duration::from_secs(1),
+        ..limits()
+    };
+    let (_f, a, mut b) = linked(lingering, limits()).await;
+    for turn in 0..60 {
+        let (frames, said) = numbered_from(turn * 10, 10);
+        assert!(
+            a.send_many(dest(1, Lane::Control), DOMAIN, frames)
+                .iter()
+                .all(Result::is_ok)
+        );
+        assert_eq!(
+            sorted(payloads(&mut b, 10).await),
+            sorted(said),
+            "turn {turn}"
+        );
+    }
+    let (out, heard) = (a.peer_traffic(), b.peer_traffic());
+    assert_eq!((out.sent_frames, out.sent_lost), (600, 0));
+    // 256, 256 and the 88 left: three streams, the last still open.
+    assert_eq!(out.sent_streams, 3);
+    assert_eq!((heard.received_frames, heard.received_streams), (600, 3));
+    assert!(
+        timeout(Duration::from_millis(1800), b.next_event())
+            .await
+            .is_err(),
+        "nothing more, and no close"
+    );
+}
+
 /// A raw peer that offers several frames a stream, or not, negotiated
 /// with `acceptor`.
 async fn raw_peer(
@@ -3621,6 +3731,66 @@ impl Relay {
     fn cut(&self) {
         self.open.store(false, std::sync::atomic::Ordering::SeqCst);
     }
+}
+
+/// task-d129 (#410 review): a write that times out on a stream kept
+/// across turns leaves every byte on that stream counted against both
+/// budgets until the stream stops, those of the earlier turn included:
+/// QUIC may still be delivering them, so the credit is not free yet.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_write_that_times_out_on_a_kept_stream_keeps_its_earlier_turns_counted() {
+    let mut lingering = Limits {
+        handshake_timeout: Duration::from_secs(3),
+        frame_timeout: Duration::from_millis(800),
+        stream_linger: Duration::from_millis(300),
+        ..limits()
+    };
+    lingering.lanes[Lane::Control.index()].send_window = 4096;
+    let f = fixture(&[PeerRole::Voter, PeerRole::Voter]);
+    let a = bind_with(&f, 0, lingering);
+    let b = bind_with(&f, 1, limits());
+    let relay = Relay::to(b.local_addr().unwrap()).await;
+    a.connect(
+        relay.addr,
+        &f.ids[1].name,
+        PeerRole::Voter,
+        Some(inc(1)),
+        Lane::Control,
+        f.ids[1].expected(),
+    )
+    .await
+    .unwrap();
+    // Nothing more passes either way: what is written stays QUIC's.
+    relay.cut();
+    let first = evidence_frame(&[1u8; 1000]).unwrap();
+    let first_len = first.len();
+    assert!(a.send(dest(1, Lane::Control), DOMAIN, first).is_ok());
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    // Past the send window: its write cannot finish, and times out.
+    assert!(
+        a.send(
+            dest(1, Lane::Control),
+            DOMAIN,
+            evidence_frame(&[2u8; 16_000]).unwrap()
+        )
+        .is_ok()
+    );
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while a.peer_traffic().sent_lost_streams == 0 {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the second write never timed out"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let out = a.peer_traffic();
+    assert_eq!((out.sent_streams, out.sent_lost_streams), (1, 1), "{out:?}");
+    let (destination, _) = a.budget_of(r(1), inc(1)).expect("still linked");
+    let (node, _) = a.node_budget();
+    assert!(
+        destination >= first_len && node >= first_len,
+        "the first turn's {first_len} bytes are still QUIC's: destination {destination}, node {node}"
+    );
 }
 
 /// A voter killed and started again under the same incarnation has its
