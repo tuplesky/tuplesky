@@ -249,11 +249,14 @@ time_limit=${IN_TIME_LIMIT:-$time_limit}
 # The wipe must fall inside the workload, or the run never wipes and its
 # report would still read as a wipe cell's.
 if [ -n "$wipe_leader" ]; then
-  if ! [[ $time_limit =~ ^[0-9]+$ ]] || (( wipe_leader >= 10#$time_limit )); then
+  if ! [[ $time_limit =~ ^[0-9]{1,6}$ ]] || (( wipe_leader >= 10#$time_limit )); then
     echo "::error::wipe-leader:$wipe_leader falls outside the workload of '$time_limit' s; SECS must be less than the time limit" >&2
     exit 1
   fi
 fi
+# Exported base 10 (090 is 90), since the job's arithmetic on TIME_LIMIT
+# would read a leading zero as octal.
+if [[ $time_limit =~ ^[0-9]{1,6}$ ]]; then time_limit=$(( 10#$time_limit )); fi
 concurrency=${IN_CONCURRENCY:-$concurrency}
 # A comma-separated list is a sweep: each count is a step. A sweep's step
 # CLIENTS@RATE offers RATE operations a second to that many clients, an

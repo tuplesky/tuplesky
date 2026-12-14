@@ -868,7 +868,7 @@ jobs:
                 continue
               fi
               if ! head -n 1 "$store/barrier.txt" | grep -q '^result=caught-up '; then
-                echo "::error::$label: not every voter reached the highest executed position at the barrier: $(awk '/^node=/ && !(/ fresh=yes/ && / gap=0 /) {sub(/^node=/, ""); printf "%s%s", sep, $0; sep="; "}' "$store/barrier.txt") ($(head -n 1 "$store/barrier.txt"))"
+                echo "::error::$label: not every voter reached the highest executed position at the barrier: $(awk '/^node=/ && !/ wiped=yes/ && !(/ fresh=yes/ && / gap=0 /) {sub(/^node=/, ""); printf "%s%s", sep, $0; sep="; "}' "$store/barrier.txt") ($(head -n 1 "$store/barrier.txt"))"
                 bad=1
               fi
             done

@@ -2893,8 +2893,11 @@ def leader_loop_split(path: str, top: int = 25) -> list[str]:
 
 # The nemesis operations that are not faults: the quiescent barrier at
 # the end of a run (jepsen.tuplesky.barrier), which runs after the final
-# reads and so must not count as the final heal or end a throughput window.
-NOT_FAULTS = {":barrier"}
+# reads and so must not count as the final heal or end a throughput window;
+# and --activate-after's feature activation (jepsen.tuplesky.db), asked
+# under load on its own schedule and deferred while a voter is down, which
+# heals nothing and must not end the window either (a wipe run's above all).
+NOT_FAULTS = {":barrier", ":activate"}
 
 
 def fault_ops(ops: list[Op]) -> list[Op]:

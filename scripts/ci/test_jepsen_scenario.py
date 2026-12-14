@@ -33,6 +33,13 @@ class WipeLeaderTests(unittest.TestCase):
         code, settings, _ = scenario("wipe-leader:08", "30")
         self.assertEqual(code, 0)
         self.assertEqual(settings["WIPE_LEADER"], "8")
+        # The time limit too: the job's $((TIME_LIMIT + 1200)) reads 090
+        # as bad octal and 020 as 16.
+        for limit, exported in (("090", "90"), ("020", "20")):
+            code, settings, _ = scenario("wipe-leader:10", limit)
+            self.assertEqual((code, settings["TIME_LIMIT"]), (0, exported), limit)
+        code, settings, _ = scenario("", "090")
+        self.assertEqual((code, settings["TIME_LIMIT"]), (0, "90"))
 
     def test_zero_is_refused_however_written(self):
         for nemesis in ("wipe-leader:0", "wipe-leader:00", "wipe-leader:000"):

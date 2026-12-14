@@ -37,8 +37,9 @@ LOG = "".join(
 )
 
 # The wipe cell (#313 T9), shared with the pairs' and sweeps' tests:
-# successes at +1, +14 and +21 s, the leader wiped at +4 to +5 s, and no
-# heal, so every report's window runs to +21 s: 3 `ok` in 21 s.
+# successes at +1, +14 and +21 s, the leader wiped at +4 to +5 s, a late
+# activation at +10 to +11 s deferred for the wiped n1 (not a fault), and
+# no heal, so every report's window runs to +21 s: 3 `ok` in 21 s.
 WIPE_LOG = "".join(
     [
         "2026-09-27 10:00:00,000{GMT}\tINFO\t[jepsen test runner] jepsen.core: Running test\n",
@@ -46,6 +47,8 @@ WIPE_LOG = "".join(
         file_line("10:00:01", "jepsen worker 0", "0\t:ok\t:txn\t[[:append 1 1]]"),
         file_line("10:00:04", "jepsen nemesis", ":nemesis\t:info\t:wipe-leader\tnil"),
         file_line("10:00:05", "jepsen nemesis", ':nemesis\t:info\t:wipe-leader\t{:wiped "n1"}'),
+        file_line("10:00:10", "jepsen nemesis", ":nemesis\t:info\t:activate\t#{:early-proposal}"),
+        file_line("10:00:11", "jepsen nemesis", ':nemesis\t:info\t:activate\t{:deferred ["n1"]}'),
         file_line("10:00:13", "jepsen worker 0", "0\t:invoke\t:txn\t[[:append 1 2]]"),
         file_line("10:00:14", "jepsen worker 0", "0\t:ok\t:txn\t[[:append 1 2]]"),
         file_line("10:00:20", "jepsen worker 0", "0\t:invoke\t:txn\t[[:r 1 nil]]"),
