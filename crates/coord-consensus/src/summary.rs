@@ -88,18 +88,22 @@ impl ServedReport {
 /// ledger forgets the command. Slots are local, as
 /// [`crate::commands`]'s are: none leaves the slab or outlives the call
 /// that read it.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 struct LedgerSlab {
     index: crate::digest::DigestMap<CommandId, u32>,
-    slots: Vec<Option<(CommandId, Option<CommandRecord>, Option<LocalJournalSeq>)>>,
+    slots: Vec<Option<LedgerSlot>>,
     free: Vec<u32>,
-    record_count: usize,
+    /// How many slots hold a record (the rest hold only a sequence).
+    records: usize,
 }
 
-impl Default for LedgerSlab {
-    fn default() -> Self {
-        Self::new()
-    }
+/// One command's place in the ledger: its durable record, if it has one,
+/// and the journal sequence it was last written or removed at, if any.
+#[derive(Clone, Debug)]
+struct LedgerSlot {
+    command: CommandId,
+    record: Option<CommandRecord>,
+    sequence: Option<LocalJournalSeq>,
 }
 
 impl LedgerSlab {
@@ -108,26 +112,40 @@ impl LedgerSlab {
             index: crate::digest::map(),
             slots: Vec::new(),
             free: Vec::new(),
-            record_count: 0,
+            records: 0,
         }
     }
 
-    fn alloc(&mut self, entry: (CommandId, Option<CommandRecord>, Option<LocalJournalSeq>)) -> u32 {
-        if let Some(slot) = self.free.pop() {
-            self.slots[slot as usize] = Some(entry);
-            slot
-        } else {
-            let slot = self.slots.len() as u32;
-            self.slots.push(Some(entry));
-            slot
-        }
+    /// The slot of `command`, taken if it has none.
+    fn slot(&mut self, command: CommandId) -> &mut LedgerSlot {
+        let slot = match self.index.get(&command) {
+            Some(&slot) => slot,
+            None => {
+                let entry = LedgerSlot {
+                    command,
+                    record: None,
+                    sequence: None,
+                };
+                let slot = match self.free.pop() {
+                    Some(slot) => {
+                        self.slots[slot as usize] = Some(entry);
+                        slot
+                    }
+                    None => {
+                        self.slots.push(Some(entry));
+                        u32::try_from(self.slots.len() - 1).expect("fewer than 2^32 slots")
+                    }
+                };
+                self.index.insert(command, slot);
+                slot
+            }
+        };
+        self.slots[slot as usize].as_mut().expect("indexed")
     }
 
     fn get(&self, command: &CommandId) -> Option<&CommandRecord> {
         let &slot = self.index.get(command)?;
-        self.slots[slot as usize]
-            .as_ref()
-            .and_then(|(_, r, _)| r.as_ref())
+        self.slots[slot as usize].as_ref()?.record.as_ref()
     }
 
     fn contains_key(&self, command: &CommandId) -> bool {
@@ -135,11 +153,11 @@ impl LedgerSlab {
     }
 
     fn len(&self) -> usize {
-        self.record_count
+        self.records
     }
 
     fn is_empty(&self) -> bool {
-        self.record_count == 0
+        self.records == 0
     }
 
     /// Every durable record in identity order, as the ordered map this
@@ -150,87 +168,71 @@ impl LedgerSlab {
             .slots
             .iter()
             .flatten()
-            .filter_map(|(c, r, _)| r.as_ref().map(|r| (c, r)))
+            .filter_map(|s| s.record.as_ref().map(|r| (&s.command, r)))
             .collect();
         sorted.sort_unstable_by_key(|(c, _)| *c);
         sorted.into_iter()
     }
 
-    fn insert_record(&mut self, command: CommandId, record: CommandRecord) {
-        if let Some(&slot) = self.index.get(&command) {
-            let entry = self.slots[slot as usize].as_mut().expect("indexed");
-            if entry.1.is_none() {
-                self.record_count += 1;
-            }
-            entry.1 = Some(record);
-        } else {
-            let slot = self.alloc((command, Some(record), None));
-            self.index.insert(command, slot);
-            self.record_count += 1;
-        }
+    /// Set `command`'s record, leaving its sequence as it is.
+    fn set_record(&mut self, command: CommandId, record: Option<CommandRecord>) {
+        let slot = self.slot(command);
+        let delta = (record.is_some() as isize) - (slot.record.is_some() as isize);
+        slot.record = record;
+        self.records = self.records.wrapping_add_signed(delta);
     }
 
+    /// A batch at `journal_seq` made `record` (or its removal, `None`)
+    /// durable: taken unless a later batch already wrote the command.
+    /// Distinct batches never share a sequence.
     fn apply_durable(
         &mut self,
         command: CommandId,
         journal_seq: LocalJournalSeq,
         record: Option<CommandRecord>,
     ) {
-        if let Some(&slot) = self.index.get(&command) {
-            let entry = self.slots[slot as usize].as_mut().expect("indexed");
-            if entry.2.is_some_and(|seen| seen > journal_seq) {
-                return;
-            }
-            entry.2 = Some(journal_seq);
-            match (entry.1.is_some(), record.is_some()) {
-                (false, true) => self.record_count += 1,
-                (true, false) => self.record_count -= 1,
-                _ => {}
-            }
-            entry.1 = record;
-        } else {
-            let has_rec = record.is_some();
-            let slot = self.alloc((command, record, Some(journal_seq)));
-            self.index.insert(command, slot);
-            if has_rec {
-                self.record_count += 1;
-            }
+        let slot = self.slot(command);
+        if slot.sequence.is_some_and(|seen| seen > journal_seq) {
+            return;
         }
+        slot.sequence = Some(journal_seq);
+        self.set_record(command, record);
     }
 
-    fn remove_both(&mut self, command: &CommandId) {
+    /// Forget `command`: its record and its sequence.
+    fn remove(&mut self, command: &CommandId) {
         if let Some(slot) = self.index.remove(command) {
-            if let Some((_, rec, _)) = self.slots[slot as usize].take() {
-                if rec.is_some() {
-                    self.record_count -= 1;
-                }
+            if let Some(LedgerSlot {
+                record: Some(_), ..
+            }) = self.slots[slot as usize].take()
+            {
+                self.records -= 1;
             }
             self.free.push(slot);
         }
     }
 
+    /// Forget every command `keep` does not keep. `keep` is a predicate
+    /// on the command alone, so the slots' order changes nothing.
     fn retain(&mut self, keep: impl Fn(&CommandId) -> bool) {
-        for idx in 0..self.slots.len() {
-            let drop_it = self.slots[idx]
-                .as_ref()
-                .is_some_and(|(c, _, _)| !keep(c));
-            if drop_it {
-                if let Some((c, rec, _)) = self.slots[idx].take() {
-                    self.index.remove(&c);
-                    if rec.is_some() {
-                        self.record_count -= 1;
-                    }
-                    self.free.push(idx as u32);
-                }
-            }
+        let dropped: Vec<CommandId> = self
+            .slots
+            .iter()
+            .flatten()
+            .filter(|s| !keep(&s.command))
+            .map(|s| s.command)
+            .collect();
+        for command in &dropped {
+            self.remove(command);
         }
     }
 }
 
 impl Extend<(CommandId, CommandRecord)> for LedgerSlab {
-    fn extend<T: IntoIterator<Item = (CommandId, CommandRecord)>>(&mut self, iter: T) {
-        for (c, r) in iter {
-            self.insert_record(c, r);
+    /// Set each command's record, leaving its sequence as it is.
+    fn extend<T: IntoIterator<Item = (CommandId, CommandRecord)>>(&mut self, rows: T) {
+        for (command, record) in rows {
+            self.set_record(command, Some(record));
         }
     }
 }
@@ -590,7 +592,7 @@ impl DurableLedger {
     /// [`DurableLedger::retain`] would: and the retry key bound to it
     /// with no payload here, if any, for the owner to unbind.
     pub fn forget(&mut self, command: &CommandId) -> Option<RetryKey> {
-        self.records.remove_both(command);
+        self.records.remove(command);
         self.bare_bindings.remove(command)
     }
 
