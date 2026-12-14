@@ -1688,9 +1688,10 @@ impl<J: JournalEngine, E: LocalEngine> JournaledStore<J, E> {
         // Whether the image's tails and the projection's stale records are
         // this build's through their stamps, read before the replay moves
         // either (review on #417): if not, an older build lowered records
-        // after them, and the tails are rebuilt below whatever they say.
-        let tails_covered = crate::tails::covers(
-            &image.map,
+        // after them, and the tails are rebuilt below whatever they say,
+        // kept past the projection's gap.
+        let tails_covered = crate::tails::image_covered(&image.map)?;
+        let tails_gap = crate::tails::projection_gap(
             &state.reader.snapshot()?,
             meta.stamp.journal_seq().get(),
         )?;
@@ -1712,7 +1713,8 @@ impl<J: JournalEngine, E: LocalEngine> JournaledStore<J, E> {
         state.replayed.through = state.frontiers.materialized();
         state.replayed.took = started.elapsed();
         let started = Instant::now();
-        state.replayed.tails_rebuilt = Self::rebuild_tails(&state, tails_covered)?;
+        state.replayed.tails_rebuilt =
+            Self::rebuild_tails(&state, tails_covered && tails_gap.is_none(), tails_gap)?;
         state.replayed.tails_rebuild = started.elapsed();
         state.replayed.recovery_rows = state.gate.recovery().len();
         // Replay moved the projection forward, so the application
@@ -1815,15 +1817,23 @@ impl<J: JournalEngine, E: LocalEngine> JournaledStore<J, E> {
     /// decided records (task-d116; design Section 17.18, point 2), unless
     /// the map's are kept past the projection's last stale record and the
     /// image and the projection were `covered` by a build that keeps them:
-    /// after the replay, before the domain serves anything. Returns the
-    /// rows rebuilt, if it rebuilt them.
-    fn rebuild_tails(domain: &Domain<E>, covered: bool) -> Result<Option<usize>, JournaledError> {
+    /// after the replay, before the domain serves anything. They are kept
+    /// past the projection's `gap` too, which its next commit writes as a
+    /// stale record if the replay has not. Returns the rows rebuilt, if it
+    /// rebuilt them.
+    fn rebuild_tails(
+        domain: &Domain<E>,
+        covered: bool,
+        gap: Option<u64>,
+    ) -> Result<Option<usize>, JournaledError> {
         let snapshot = domain.reader.snapshot()?;
         let map = domain.gate.recovery().clone();
         if covered && crate::tails::kept(&map, &snapshot)? {
             return Ok(None);
         }
-        let past = crate::tails::stale_at(&snapshot)?.unwrap_or(0);
+        let past = crate::tails::stale_at(&snapshot)?
+            .unwrap_or(0)
+            .max(gap.unwrap_or(0));
         let fold = crate::tails::Fold::of_view(&snapshot)?;
         let rows = fold.rows().len();
         domain.gate.amend_recovery(fold.into_delta(&map, past));
@@ -4695,6 +4705,8 @@ fn project<E: LocalEngine>(
     held: &mut Option<IndexDelta>,
 ) -> Result<Option<Result<(), CommitFailure>>, JournaledError> {
     let mut tx = engine.begin_write()?;
+    // The stamp this commit starts from (task-d116's coverage mark).
+    let before = meta.stamp.journal_seq().get();
     let index = gate.index();
     let mut assigner = Assigner::new(&index);
     // The protocol rows and pending payloads go to the recovery map, read
@@ -4776,7 +4788,21 @@ fn project<E: LocalEngine>(
     }
     meta.write(&mut tx)?;
     // This build keeps each key's tails, and wrote the stale records of
-    // what it lowered (task-d116): `tails::covers` reads it at the attach.
+    // what it lowered (task-d116): `tails::projection_gap` reads it at the
+    // attach. If a build that doesn't keep them committed since this
+    // build's last commit, its records up to `before` may have changed a
+    // decided record with no stale record: that gap is written as one
+    // first, in this transaction, so moving the mark past it doesn't hide
+    // it from an attach from an older image (review on #417, round 2).
+    if let Some(gap) = crate::tails::projection_gap(&tx, before)? {
+        let stale = crate::tails::stale_at(&tx)?.unwrap_or(0).max(gap);
+        let update = crate::tails::stale_update(stale);
+        tx.put(
+            update.collection,
+            &update.key,
+            update.value.as_deref().expect("a put"),
+        )?;
+    }
     let (key, value) = crate::tails::through_row(meta.stamp.journal_seq().get());
     tx.put(Collection::MetaV1.id(), key, &value)?;
     // A reader that pins a snapshot between the commit making its rows

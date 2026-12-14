@@ -2987,7 +2987,36 @@ fn each_keys_tails_are_rebuilt_at_attach_only_when_the_image_does_not_keep_them(
         .unwrap();
         tx.commit_durable().unwrap();
     }
-    let upgraded = reopen(journal, engine, image);
+    let mut upgraded = reopen(journal, engine, image.clone());
     assert!(upgraded.replayed(A).unwrap().tails_rebuilt.is_some());
     check(&upgraded, &[1, 4]);
+
+    // Then one commit of this build, which moves the coverage mark past
+    // the gap, and another attach from the same image, with no image
+    // published between (review on #417, round 2): the gap was written
+    // as a stale record in that commit, so the image's tails, kept below
+    // it, are rebuilt again.
+    let mut barriers = BarrierAllocator::new(inc(), BootId([0x99; 16]));
+    let barrier = barriers.allocate();
+    upgraded
+        .submit(Submission {
+            domain: A,
+            ballot: ballot(10),
+            kind: TransitionKind::Protocol,
+            batch: PersistBatch {
+                barrier,
+                base: None,
+                updates: promise(10),
+            },
+        })
+        .unwrap();
+    upgraded.flush().unwrap();
+    check(&upgraded, &[1, 4]);
+    let (journal, mut engines) = upgraded.into_parts();
+    let again = reopen(journal, engines.pop().unwrap().1, image);
+    assert!(
+        again.replayed(A).unwrap().tails_rebuilt.is_some(),
+        "the gap outlives the commit that moved the coverage past it"
+    );
+    check(&again, &[1, 4]);
 }

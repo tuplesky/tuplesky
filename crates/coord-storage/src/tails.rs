@@ -215,34 +215,48 @@ pub fn through_row(seq: u64) -> (&'static [u8], [u8; 8]) {
     (meta_fields::TAILS_THROUGH, seq.to_be_bytes())
 }
 
-/// Whether an attach can trust `image`'s tails and `projection`'s stale
-/// records, before it replays anything: the image's mark covers the
-/// image's stamp, and the projection was last committed by a build that
-/// keeps them, at `projection_seq`, its stamp. Either short means an
-/// older build lowered records after them (review on #417), and the
-/// attach rebuilds them whatever the stale record says.
-pub fn covers<V: OrderedRead>(
-    image: &RecoveryMap,
-    projection: &V,
-    projection_seq: u64,
-) -> Result<bool, EngineError> {
+/// Whether `image`'s tails were kept through its stamp: its mark covers
+/// it. An image an older build published after them carries the mark
+/// short (review on #417), and the attach rebuilds them whatever the
+/// stale record says. Nothing durable is owed: the same image fails this
+/// again at the next attach.
+pub fn image_covered(image: &RecoveryMap) -> Result<bool, EngineError> {
     let Some(mark) = image.row(Collection::ProtocolV1.id(), &kept_key()) else {
         return Ok(false);
     };
     let (_, covered) = decode_kept(mark)?;
-    if covered != image.stamp() {
-        return Ok(false);
-    }
-    let through = projection
+    Ok(covered == image.stamp())
+}
+
+/// The coverage mark `projection` holds ([`meta_fields::TAILS_THROUGH`]).
+pub fn through<V: OrderedRead>(projection: &V) -> Result<Option<u64>, EngineError> {
+    projection
         .get(Collection::MetaV1.id(), meta_fields::TAILS_THROUGH)?
         .map(|bytes| {
             <[u8; 8]>::try_from(bytes.as_slice())
                 .map(u64::from_be_bytes)
                 .map_err(|_| corrupt("a tails coverage mark of the wrong length"))
         })
-        .transpose()?;
-    // An empty projection holds no record an older build lowered.
-    Ok(through == Some(projection_seq) || (projection_seq == 0 && through.is_none()))
+        .transpose()
+}
+
+/// The gap in `projection`'s coverage, if a build that doesn't keep the
+/// tails committed after this build's last commit: the projection's stamp
+/// `stamp`, the last record that build may have lowered without writing
+/// its stale record. `None` when this build's last commit is the stamp,
+/// or the projection is empty.
+///
+/// The first commit of this build over a gap writes it as a stale record
+/// (`journaled::project`), in the same transaction that moves the coverage
+/// mark past it, so a later attach from an older image still rebuilds
+/// (review on #417, round 2).
+pub fn projection_gap<V: OrderedRead>(
+    projection: &V,
+    stamp: u64,
+) -> Result<Option<u64>, EngineError> {
+    let through = through(projection)?;
+    let covered = through == Some(stamp) || (stamp == 0 && through.is_none());
+    Ok((!covered).then_some(stamp))
 }
 
 /// The update recording that the tails can't be kept from the record at
