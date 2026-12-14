@@ -3,6 +3,38 @@
 What an operator should know about a build before running it. The
 newest entry comes first.
 
+## After alpha-rc1: a client that stops reading no longer stalls the domain
+
+Alpha's limit "clients are trusted" is gone (#312 finding 2). A bound
+client that stopped reading its connection used to stall the domain
+loop, and with it the voter's writes, votes and elections, for about
+10 s for each frame it blocked.
+
+- **Watch output is written off the domain loop.** Each live watch has
+  a worker that writes its frames. The loop hands a worker one batch at
+  a time and doesn't pump a watch whose worker is still writing: what
+  the watch is owed waits in its hub queue, which closes it as a slow
+  consumer when it overflows. A watch whose write fails ends, and the
+  client resumes from the last revision it received.
+- **Answers are written off the loop too.** An answer the loop decides
+  on the spot, such as a refusal, a binding's acknowledgement or a
+  retained result, now goes to the shared writer that writes released
+  results, which polls each answer on its own.
+- **One deadline per frame.** A frame's wait for room under the send
+  budgets now counts against its frame deadline (10 s by default),
+  together with its write and, for an answer, the client's
+  acknowledgement of it. An answer still unacknowledged at the deadline
+  is reset, and so is a stream whose frame fails or misses its deadline
+  partway, so the client reads a failure rather than a truncated frame
+  and a normal end. A frame waiting for room stops waiting at once when
+  the client stops its stream or the connection closes.
+- **What a slow client still costs.** Its own watches and answers wait
+  up to one deadline per frame, and while they wait they hold their
+  bytes of the send budgets. A client that keeps many frames waiting can
+  still slow other clients' answers on the same node, up to one deadline
+  each. The transport's budgets bound the bytes a node holds, not each
+  client's share of them.
+
 ## After alpha-rc1: a compaction deletes the versions below its floor
 
 A `Compact` used to raise the retention floor and delete nothing, so
@@ -34,7 +66,7 @@ read them all. Each node now collects below the floor in the background
 
 ## After alpha-rc1: a voter asks for catch-up until a donor answers
 
-Alpha limit 11 is answered (#312 finding 3, #390, task-d146).
+Alpha limit 10 is answered (#312 finding 3, #390, task-d146).
 
 - **A donor says when it has nothing.** A voter asked for executed
   history past its own frontier answers with its frontier and no
@@ -78,7 +110,7 @@ Alpha limit 11 is answered (#312 finding 3, #390, task-d146).
 A range read loads only the rows its page returns and counts the rest
 without loading them (#390). Alpha refused any read of a range holding
 more than 10,000 live keys as "view too large", whatever its page size,
-and a count-only read the same way (alpha limit 13, found by T5's
+and a count-only read the same way (alpha limit 12, found by T5's
 Kubernetes certification, #394). So with more than 10,000 objects of
 one type, Kubernetes could not list or re-list that type through the
 edge.
@@ -163,7 +195,8 @@ bytes, not only by count (#312 finding 5).
 
 ## After alpha-rc1: a caller proves its address before it takes a place
 
-Alpha limit 12 is answered (the owner's ruling, 2026-12-13, #390).
+Alpha's limit on a flood of connections without a client certificate
+is answered (the owner's ruling, 2026-12-13, #390).
 
 - **QUIC Retry.** Every endpoint, on both planes, answers a connection
   attempt whose address is not yet validated with a QUIC Retry, which
@@ -287,30 +320,25 @@ These are the limits alpha ships with. Each has its own entry below.
    host resumed from suspend answers for what was left of one allowance.
    Past it the frontend refuses binds and holds output. See "a voter's
    policy is bounded in staleness".
-5. **Clients are trusted.** An authenticated client that stops reading
-   can stall the domain loop for about 10 s for each frame it blocks. An
-   abusive authenticated client is out of alpha's scope. Connections
-   without a client certificate are bounded before they bind. See
-   "clients are trusted".
-6. **History grows without bound.** Nothing reclaims executed history,
+5. **History grows without bound.** Nothing reclaims executed history,
    on disk, in memory or at boot. See "history grows without bound".
-7. **Restore every voter from the same backup.** A voter restored alone,
+6. **Restore every voter from the same backup.** A voter restored alone,
    or from an older copy, isn't supported, and nothing catches one
    restored from an older copy. A successor's genesis names the backup
    it restores, so `coordd init` refuses to make a voter under it
    (task-d144). See "restore every voter".
-8. **After a payload is lost with every voter that held it, the domain
+7. **After a payload is lost with every voter that held it, the domain
    can stay without a leader.** Where a selection's order check couldn't
    read the order, the rule that decides such a command as nothing stays
    off, and if every selection meets that case, no voter leads until the
    lost storage, or every voter, is restored. See "a command whose
    payload is lost with its holders".
-9. **Durability.** Acknowledged writes survive process crashes and modeled power loss (fsync semantics, tested with fault-injecting storage under the journal and the projection, #210–#212). Not validated with real power cuts, lying storage devices or on-disk bit rot. Damage found in the journal at recovery is refused rather than repaired, and the node recovers from its peers. The projection is derived from the journal: a last projection commit that fails its checksums is rolled back, reported and replayed from the journal; an unreadable projection is rebuilt from the node's own baseline and journal under `replay` (the default after alpha-rc1), and refused under `strict` (alpha's default). No background scrubbing.
+8. **Durability.** Acknowledged writes survive process crashes and modeled power loss (fsync semantics, tested with fault-injecting storage under the journal and the projection, #210–#212). Not validated with real power cuts, lying storage devices or on-disk bit rot. Damage found in the journal at recovery is refused rather than repaired, and the node recovers from its peers. The projection is derived from the journal: a last projection commit that fails its checksums is rolled back, reported and replayed from the journal; an unreadable projection is rebuilt from the node's own baseline and journal under `replay` (the default after alpha-rc1), and refused under `strict` (alpha's default). No background scrubbing.
    See [Alpha: durability](#alpha-durability).
-10. **No rolling upgrade from a build before #320.** Stop every voter,
-    then start them all on the new build. See "a voter's policy is
-    bounded in staleness".
-11. **A restarted voter that holds no work, and whose catch-up asks all
+9. **No rolling upgrade from a build before #320.** Stop every voter,
+   then start them all on the new build. See "a voter's policy is
+   bounded in staleness".
+10. **A restarted voter that holds no work, and whose catch-up asks all
     go unanswered, waits for traffic.** After it starts it asks the
     leader twice, then each other voter in turn, a second apart. If that
     whole round brings no page, no donor has said it holds more, and the
@@ -320,7 +348,7 @@ These are the limits alpha ships with. Each has its own entry below.
     See "a restarted voter's catch-up". Builds after alpha-rc1 ask until
     a donor answers, and ask again when a link comes back; see "a voter
     asks for catch-up until a donor answers".
-12. **A flood of connections without a client certificate can turn
+11. **A flood of connections without a client certificate can turn
     other certificate-less clients away.** Such connections share 64
     places before they bind. A place is held for at most 5 s while the
     connection sends `Hello` and its `Bind`; once the gate passes the
@@ -328,11 +356,11 @@ These are the limits alpha ships with. Each has its own entry below.
     while a session is established. A party that keeps opening them can
     hold every place, and other clients without a certificate are
     refused while it does. Clients with a certificate,
-    and the voters' own traffic, are not affected. See "clients are
-    trusted". Builds after alpha-rc1 make a caller prove its address
-    first and limit the places one address holds; see "a caller proves
-    its address before it takes a place".
-13. **A range read over more than 10,000 live keys fails.** It is
+    and the voters' own traffic, are not affected. See "connections
+    without a client certificate". Builds after alpha-rc1 make a caller
+    prove its address first and limit the places one address holds; see
+    "a caller proves its address before it takes a place".
+12. **A range read over more than 10,000 live keys fails.** It is
     refused as "view too large", whatever its page size, and a
     count-only read is refused the same way: the read loads every live
     key in the range into one view, held to the schema's budget of
@@ -343,7 +371,7 @@ These are the limits alpha ships with. Each has its own entry below.
     range can fail below 10,000 keys. Builds after alpha-rc1 load only
     the page and count the rest; see "range reads past 10,000 keys are
     served", and its upgrade steps.
-14. **A large frame toward the end that accepted its connection moves
+13. **A large frame toward the end that accepted its connection moves
     256 KiB a stream per round trip.** QUIC fixes how much a peer may
     send on each stream before the receiver grants more, and the
     accepting end announces it in the handshake, before it knows which
@@ -631,21 +659,11 @@ so, the probe goes on every 10 s until one answers, and a voter probes
 again when a link comes back and once a minute while it holds nothing.
 See "a voter asks for catch-up until a donor answers".
 
-## Alpha: clients are trusted (#312 finding 2)
+## Alpha: connections without a client certificate (#334)
 
-Alpha assumes trusted, authenticated clients. A bound client that stops
-reading its connection can stall the domain loop for about 10 s for
-each frame it blocks. The stall clears when the write times out, or on a
-restart. Connections without a client certificate are bounded before
-they bind (#334).
-
-Beta fixes the stall (the owner's ruling, 2026-12-13, #369): delivery
-to clients moves to bounded workers off the domain loop, one deadline
-covers a request's admission, open and write, and a closed connection
-cancels its work.
-
+Connections without a client certificate are bounded before they bind.
 Those bounds hold what an unauthenticated party can take, not who else
-gets in. Connections without a client certificate share 64 places
+gets in. Such connections share 64 places
 before their first bind is answered, with small limits and one small
 `Bind`. The 5 s bind deadline covers sending `Hello` and the `Bind`;
 a bind the gate passes keeps its place until the runtime answers it,
@@ -656,6 +674,10 @@ a certificate don't take these places and still connect. Builds after
 alpha-rc1 add QUIC Retry, so a client must prove its address before it
 takes a place, and a limit of 8 places per address; see "a caller
 proves its address before it takes a place".
+
+Alpha also assumed trusted, authenticated clients: one that stopped
+reading could stall the domain loop. That is fixed after alpha-rc1 (see
+"a client that stops reading no longer stalls the domain").
 
 ## Alpha: a voter's policy is bounded in staleness (#320)
 
