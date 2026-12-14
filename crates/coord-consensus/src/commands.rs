@@ -259,19 +259,20 @@ pub struct TableWaits {
     pub oldest: Option<(CommandId, TableWait)>,
 }
 
-/// The command table's records in one vector of slots, reached through a
-/// digest index (task-d128, TIP-0001 P2a): a lookup is one probe of the
-/// index and one load, where the ordered map walked a tree of 32-byte
-/// keys. A slot is local to this replica and to this process: it never
-/// leaves the slab, in a frame, a record, a row or an image, and nothing
-/// holds one past the call that read it, so a freed slot is reused
-/// without a generation. Every walk a caller sees is in identity order
-/// ([`CommandSlab::iter`]), so `digest.rs`'s rule holds.
+/// The command table's records in one vector, reached through a digest
+/// index (task-d128, TIP-0001 P2a): a lookup is one probe of the index
+/// and one load, where the ordered map walked a tree of 32-byte keys.
+/// The vector is kept dense: a removal moves the last record into the
+/// hole and re-points its index entry, so a walk costs the records held
+/// now, never the most ever held. A position is local to this replica
+/// and to this process: it never leaves the slab, in a frame, a record,
+/// a row or an image, and nothing holds one past the call that read it.
+/// Every walk a caller sees is in identity order ([`CommandSlab::iter`]),
+/// so `digest.rs`'s rule holds.
 #[derive(Clone, Debug)]
 struct CommandSlab {
     index: DigestMap<CommandId, u32>,
-    slots: Vec<Option<(CommandId, CommandRecord)>>,
-    free: Vec<u32>,
+    slots: Vec<(CommandId, CommandRecord)>,
 }
 
 impl Default for CommandSlab {
@@ -285,39 +286,38 @@ impl CommandSlab {
         Self {
             index: digest::map(),
             slots: Vec::new(),
-            free: Vec::new(),
         }
     }
 
     fn get(&self, command: &CommandId) -> Option<&CommandRecord> {
         let &slot = self.index.get(command)?;
-        self.slots[slot as usize].as_ref().map(|(_, r)| r)
+        Some(&self.slots[slot as usize].1)
     }
 
     fn get_mut(&mut self, command: &CommandId) -> Option<&mut CommandRecord> {
         let &slot = self.index.get(command)?;
-        self.slots[slot as usize].as_mut().map(|(_, r)| r)
+        Some(&mut self.slots[slot as usize].1)
     }
 
     fn contains_key(&self, command: &CommandId) -> bool {
         self.index.contains_key(command)
     }
 
+    /// Append `command`'s record and index it.
+    fn push(&mut self, command: CommandId, record: CommandRecord) -> u32 {
+        let slot = u32::try_from(self.slots.len()).expect("fewer than 2^32 records");
+        self.slots.push((command, record));
+        self.index.insert(command, slot);
+        slot
+    }
+
     fn insert(&mut self, command: CommandId, record: CommandRecord) -> Option<CommandRecord> {
-        if let Some(&slot) = self.index.get(&command) {
-            let slot_entry = self.slots[slot as usize].as_mut().expect("indexed slot");
-            Some(core::mem::replace(&mut slot_entry.1, record))
-        } else {
-            let slot = if let Some(slot) = self.free.pop() {
-                self.slots[slot as usize] = Some((command, record));
-                slot
-            } else {
-                let slot = self.slots.len() as u32;
-                self.slots.push(Some((command, record)));
-                slot
-            };
-            self.index.insert(command, slot);
-            None
+        match self.index.get(&command) {
+            Some(&slot) => Some(core::mem::replace(&mut self.slots[slot as usize].1, record)),
+            None => {
+                self.push(command, record);
+                None
+            }
         }
     }
 
@@ -326,37 +326,29 @@ impl CommandSlab {
         command: CommandId,
         f: impl FnOnce() -> CommandRecord,
     ) -> &mut CommandRecord {
-        let slot = if let Some(&slot) = self.index.get(&command) {
-            slot
-        } else {
-            let record = f();
-            let slot = if let Some(slot) = self.free.pop() {
-                self.slots[slot as usize] = Some((command, record));
-                slot
-            } else {
-                let slot = self.slots.len() as u32;
-                self.slots.push(Some((command, record)));
-                slot
-            };
-            self.index.insert(command, slot);
-            slot
+        let slot = match self.index.get(&command) {
+            Some(&slot) => slot,
+            None => self.push(command, f()),
         };
-        &mut self.slots[slot as usize].as_mut().expect("indexed").1
+        &mut self.slots[slot as usize].1
     }
 
+    /// Remove `command`'s record: the last record takes its place.
     fn remove(&mut self, command: &CommandId) -> Option<CommandRecord> {
-        let slot = self.index.remove(command)?;
-        let (_, record) = self.slots[slot as usize].take().expect("indexed");
-        self.free.push(slot);
+        let slot = self.index.remove(command)? as usize;
+        let (_, record) = self.slots.swap_remove(slot);
+        if let Some((moved, _)) = self.slots.get(slot) {
+            self.index.insert(*moved, slot as u32);
+        }
         Some(record)
     }
 
     fn len(&self) -> usize {
-        self.index.len()
+        self.slots.len()
     }
 
     fn is_empty(&self) -> bool {
-        self.index.is_empty()
+        self.slots.is_empty()
     }
 
     /// Every record in identity order, as the ordered map this slab
@@ -371,12 +363,12 @@ impl CommandSlab {
     /// Every record in slot order, for a count or a minimum over a total
     /// key only: nothing that follows from it may depend on the order.
     fn unordered(&self) -> impl Iterator<Item = (&CommandId, &CommandRecord)> {
-        self.slots.iter().flatten().map(|(c, r)| (c, r))
+        self.slots.iter().map(|(c, r)| (c, r))
     }
 
     /// Every record in slot order: for counts only.
     fn values(&self) -> impl Iterator<Item = &CommandRecord> {
-        self.slots.iter().flatten().map(|(_, r)| r)
+        self.slots.iter().map(|(_, r)| r)
     }
 }
 
@@ -2017,6 +2009,55 @@ pub(crate) mod tests {
 
     use super::*;
     use crate::learner::Learner;
+
+    /// task-d128 (#403 review): the table's slab against the ordered
+    /// map it replaced, over random inserts and removals. After every
+    /// step its records and their order agree, every record is reached
+    /// through the index, and no slot is a hole.
+    #[test]
+    fn the_command_slab_answers_as_the_map_did_and_stays_dense() {
+        use alloc::collections::BTreeMap;
+        let placeholder = |seq: u64| CommandRecord {
+            phase: Phase::Start,
+            deps: Vec::new(),
+            keys: Vec::new(),
+            payload: None,
+            paths: Vec::new(),
+            synced_seq: Some(seq),
+            path: crate::graph::empty_path(),
+        };
+        let mut slab = CommandSlab::new();
+        let mut map: BTreeMap<CommandId, CommandRecord> = BTreeMap::new();
+        let mut state = 0x2545_f491_4f6c_dd1d_u64;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        for step in 0..20_000u64 {
+            let c = id((next() % 64) as u32);
+            match next() % 4 {
+                0 => {
+                    let r = placeholder(step);
+                    assert_eq!(slab.insert(c, r.clone()), map.insert(c, r), "step {step}");
+                }
+                1 => {
+                    slab.or_insert_with(c, || placeholder(step)).synced_seq = Some(step + 1);
+                    map.entry(c).or_insert_with(|| placeholder(step)).synced_seq = Some(step + 1);
+                }
+                _ => assert_eq!(slab.remove(&c), map.remove(&c), "step {step}"),
+            }
+            assert!(
+                slab.iter().map(|(c, r)| (*c, r.clone())).eq(map.clone()),
+                "step {step}"
+            );
+            assert_eq!((slab.len(), slab.index.len()), (map.len(), map.len()));
+            for (at, (c, _)) in slab.slots.iter().enumerate() {
+                assert_eq!(slab.index.get(c), Some(&(at as u32)), "step {step}");
+            }
+        }
+    }
 
     fn id(n: u32) -> CommandId {
         let mut bytes = [0u8; 32];
