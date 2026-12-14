@@ -1178,8 +1178,10 @@ of lines. `scripts/ci/jepsen_summary.py` reads the test's store
   latter with whether coordd had already exited and whether its log kept
   the stop line (one written while the disk was full may be lost). The
   barrier holds every voter, the restarted one included, to the highest
-  position. The job fails a run whose fill was refused or that shows no
-  cleanup, and warns where coordd was still running at the cleanup. The
+  position. The job fails a run whose fill was refused or left space
+  free, that shows no cleanup, or that kept no barrier.txt
+  (`scripts/ci/jepsen_disk_check.py`), and warns where coordd was still
+  running at the cleanup. The
   fill counts as a fault's start; the cleanup is no final heal, so the
   throughput runs to the last operation. etcd and SwiftPaxos are as for
   `lag-follower`;

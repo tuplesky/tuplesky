@@ -856,10 +856,12 @@ jobs:
           # wiped=yes row, the leader it wiped: a run that wiped no voter
           # (none led a ballot in the logs at the wipe) or two proves
           # nothing about the cell and fails the job. A disk-full cell's run
-          # (FILL_DISK) must show the fill's cleanup and restart in
-          # jepsen.log; a fill refused, or never cleaned up, proves nothing
-          # and fails the job. A voter still running at the cleanup is
-          # warned: the full disk never stopped it within the hold.
+          # (FILL_DISK) must show in jepsen.log a fill that left no space
+          # free and the cleanup's restart, and must keep a barrier.txt, so
+          # the caught-up check below holds the restarted voter; anything
+          # less proves nothing and fails the job (jepsen_disk_check.py). A
+          # voter still running at the cleanup is warned: the full disk
+          # never stopped it within the hold.
           barriers() {
             local r label store bad=0 warned=0 wiped
             for r in "$@"; do
@@ -877,16 +879,8 @@ jobs:
                   bad=1
                 fi
               fi
-              if [ -n "$FILL_DISK" ]; then
-                if grep -q ':fill-disk.*:refused' "$store/jepsen.log" 2>/dev/null; then
-                  echo "::error::$label: the disk-full cell's fill was refused: $(grep -o ':refused "[^"]*"' "$store/jepsen.log" | head -n 1)"
-                  bad=1
-                elif ! grep -q ':clear-disk.*{:node' "$store/jepsen.log" 2>/dev/null; then
-                  echo "::error::$label: a disk-full cell's run shows no cleanup and restart in jepsen.log, at +${FILL_DISK%%:*} plus ${FILL_DISK##*:} s"
-                  bad=1
-                elif grep -q ':clear-disk.*:exited false' "$store/jepsen.log"; then
-                  echo "::warning::$label: the filled voter's coordd was still running at the cleanup; the full disk did not stop it within ${FILL_DISK##*:} s"
-                fi
+              if [ -n "$FILL_DISK" ] && ! python3 "$ci/jepsen_disk_check.py" "$store" "$label"; then
+                bad=1
               fi
               if [ ! -f "$store/barrier.txt" ]; then
                 if [ "$warned" = 0 ]; then
