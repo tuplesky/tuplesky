@@ -6456,9 +6456,11 @@ async fn a_watch_consumer_that_stops_reading_holds_up_no_write_and_no_election()
         unread.push((send, recv));
     }
 
-    // Well inside one frame deadline: a write that waited on the stalled
-    // watches' writes would take at least that long.
-    const BOUND: Duration = Duration::from_secs(5);
+    // Inside one frame deadline (10 s): a write that waited on the stalled
+    // watches' writes would take at least that long (11 s before #312
+    // finding 2). Not tighter: on a loaded host a write here can take
+    // about 5.3 s with no stalled watch at all.
+    const BOUND: Duration = Duration::from_secs(8);
     let value = vec![0x77; 1024 * 1024 - 1024];
     let mut sequence = 0;
     let mut write = async |what: &str| {
