@@ -32,7 +32,9 @@ use crate::frames::{
     KIND_PEER_EVIDENCE, MAX_FRAMES_PER_STREAM, PEER_EVIDENCE_VERSION, read_admitted,
     read_frame_within,
 };
-use crate::gate::{BIND_REFUSED, BIND_UNAVAILABLE, BindCheck, BindGate};
+use crate::gate::{
+    AddressPlace, AddressPlaces, BIND_REFUSED, BIND_UNAVAILABLE, BindCheck, BindGate,
+};
 use crate::identity::{BoundIdentity, IdentityBinder, role_class};
 use crate::lane::{self, Lane, LaneLimits, lane_of_hello, role_lanes};
 use crate::sched::{Datagrams, FairQueue, LaneStats, PeerTraffic, QueueError, Queued};
@@ -645,8 +647,15 @@ struct Peer {
 
 /// What an API connection without a certificate holds until it binds.
 struct Unbound {
-    _place: OwnedSemaphorePermit,
+    _place: Place,
     lane: LaneLimits,
+}
+
+/// A place under [`Limits::max_unbound`], and one of its address's under
+/// [`Limits::max_unbound_per_address`] (task-d122, #390).
+struct Place {
+    _cap: OwnedSemaphorePermit,
+    _address: AddressPlace,
 }
 
 impl Peer {
@@ -684,7 +693,7 @@ impl Peer {
     /// Hold a connection without a certificate unbound (task-d122): at
     /// its `place` under the unbound cap, and at the floor until its
     /// `BindAck` raises it to `lane`.
-    fn hold_unbound(&self, place: OwnedSemaphorePermit, lane: LaneLimits) {
+    fn hold_unbound(&self, place: Place, lane: LaneLimits) {
         *self.unbound.lock().unwrap() = Some(Unbound {
             _place: place,
             lane,
@@ -755,6 +764,8 @@ struct Traffic {
     received_bytes: AtomicU64,
     received_streams: AtomicU64,
     refused_voter_names: AtomicU64,
+    retries: AtomicU64,
+    refused_per_address: AtomicU64,
     /// QUIC's own counts of the connections already closed (task-d61,
     /// task-d70); those still open are read from the connections
     /// themselves.
@@ -838,6 +849,8 @@ impl Traffic {
             received_bytes: load(&self.received_bytes),
             received_streams: load(&self.received_streams),
             refused_voter_names: load(&self.refused_voter_names),
+            retries: load(&self.retries),
+            refused_per_address: load(&self.refused_per_address),
         }
     }
 }
@@ -1108,6 +1121,9 @@ struct Shared {
     /// Places for API connections without a certificate that have not
     /// bound (task-d122; [`Limits::max_unbound`]).
     unbound: Arc<Semaphore>,
+    /// The places under `unbound` each address holds (#390;
+    /// [`Limits::max_unbound_per_address`]).
+    address_places: AddressPlaces,
     /// The check a first bind passes before the runtime sees it
     /// (task-d122; [`Transport::set_bind_gate`]).
     gate: std::sync::RwLock<Option<Arc<dyn BindGate>>>,
@@ -1794,6 +1810,7 @@ impl Transport {
             traffic: Traffic::default(),
             accept_permits: Arc::new(Semaphore::new(limits.max_connections.max(1))),
             unbound: Arc::new(Semaphore::new(limits.max_unbound)),
+            address_places: AddressPlaces::new(limits.max_unbound_per_address),
             gate: std::sync::RwLock::new(None),
             fresh_until: AtomicU64::new(u64::MAX),
             epoch: Instant::now(),
@@ -2585,6 +2602,19 @@ async fn close_connection(
 
 async fn accept_loop(endpoint: quinn::Endpoint, shared: Arc<Shared>) {
     while let Some(incoming) = endpoint.accept().await {
+        // An attempt proves its address before it is given anything
+        // (#390; [`Limits::retry`]): a Retry holds no state here, so an
+        // attempt from an address its sender does not hold ends at it.
+        // One that comes back with the Retry's token is validated.
+        if shared.limits.retry && !incoming.remote_address_validated() {
+            match incoming.retry() {
+                Ok(()) => Traffic::add(&shared.traffic.retries, 1),
+                // Not a state a Retry may answer: refused, as one is
+                // when the endpoint is full.
+                Err(e) => e.into_incoming().refuse(),
+            }
+            continue;
+        }
         let Ok(permit) = shared.accept_permits.clone().try_acquire_owned() else {
             incoming.refuse();
             continue;
@@ -2711,7 +2741,7 @@ struct Negotiated {
     lane: Lane,
     identity: BoundIdentity,
     control: ControlStream,
-    unbound: Option<(OwnedSemaphorePermit, Instant)>,
+    unbound: Option<(Place, Instant)>,
 }
 
 /// The longest `Close` frame, length field included: the header, the
@@ -2827,14 +2857,27 @@ async fn negotiate_incoming(
         },
     };
     // Without a certificate the caller is nobody yet (task-d122): it
-    // takes a place under the unbound cap or is closed now, and one
-    // deadline, from here, covers its `Hello` and its bind.
+    // takes a place under the unbound cap, and one of its address's
+    // (#390), or is closed now, and one deadline, from here, covers its
+    // `Hello` and its bind.
     let unbound = match certs {
         Some(_) => None,
-        None => match shared.unbound.clone().try_acquire_owned() {
-            Ok(place) => Some((place, Instant::now() + shared.limits.bind_deadline)),
-            Err(_) => return Err((CloseReason::Rejected("unbound".into()), None)),
-        },
+        None => {
+            let Some(address) = shared.address_places.take(conn.remote_address().ip()) else {
+                Traffic::add(&shared.traffic.refused_per_address, 1);
+                return Err((CloseReason::Rejected("unbound per address".into()), None));
+            };
+            match shared.unbound.clone().try_acquire_owned() {
+                Ok(cap) => Some((
+                    Place {
+                        _cap: cap,
+                        _address: address,
+                    },
+                    Instant::now() + shared.limits.bind_deadline,
+                )),
+                Err(_) => return Err((CloseReason::Rejected("unbound".into()), None)),
+            }
+        }
     };
     let wait = || {
         unbound
