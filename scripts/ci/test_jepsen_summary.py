@@ -293,6 +293,35 @@ class SummaryTests(unittest.TestCase):
         self.assertIn("| `:pause` | 3 |  | 9.0 |", gaps)
         self.assertIn("| `:start-partition` | 21 |  | 10.0 |", gaps)
 
+    def test_the_disk_full_cell(self):
+        # The fill at +5 s, the cleanup and restart at +12 s, the clients
+        # running on to +21 s: the cleanup is no final heal, and the fill
+        # is a fault's start.
+        at = lambda s: datetime.datetime(2026, 9, 27, 10, 0, s)
+        op = lambda s, w, t="ok": js.Op(at(s), f"jepsen worker {w}", str(w), t, ":txn", "", "")
+        nem = lambda s, f, v="": js.Op(at(s), "jepsen nemesis", ":nemesis", "info", f, v, "")
+        client = [op(0, 1, "invoke"), op(1, 1), op(6, 1, "invoke"), op(9, 1), op(20, 1, "invoke"), op(21, 1)]
+        nemesis = [nem(4, ":fill-disk"), nem(5, ":fill-disk", '{:node "n1", :size 2147483648, :free-after 0}'),
+                   nem(11, ":clear-disk"), nem(12, ":clear-disk", '{:node "n1", :exited true, :stop-line true}')]
+        self.assertIsNone(js.final_heal(nemesis))
+        gaps = "\n".join(js.domain_gaps(client, nemesis, at(0)))
+        self.assertIn("| `:fill-disk` | 5 |", gaps)
+        text = "\n".join(js.disk_section(nemesis, at(0)))
+        self.assertIn("- filled at +5 s: `{:node \"n1\", :size 2147483648, :free-after 0}`", text)
+        self.assertIn("- cleaned up and restarted at +12 s: `{:node \"n1\", :exited true, :stop-line true}`", text)
+        self.assertNotIn("**", text.replace("**Disk-full cell:**", ""))
+
+    def test_a_disk_full_cell_that_tested_nothing_says_so(self):
+        at = lambda s: datetime.datetime(2026, 9, 27, 10, 0, s)
+        nem = lambda s, f, v="": js.Op(at(s), "jepsen nemesis", ":nemesis", "info", f, v, "")
+        refused = [nem(5, ":fill-disk", '{:node "n1", :refused "the store is on overlay, not a tmpfs"}'),
+                   nem(12, ":clear-disk", ":nothing-filled")]
+        self.assertIn("**The fill was refused**", "\n".join(js.disk_section(refused, at(0))))
+        running = [nem(5, ":fill-disk", '{:node "n1", :free-after 0}'),
+                   nem(12, ":clear-disk", '{:node "n1", :exited false, :stop-line false}')]
+        self.assertIn("**coordd was still running at the cleanup**", "\n".join(js.disk_section(running, at(0))))
+        self.assertEqual(js.disk_section([nem(5, ":kill", ":all")], at(0)), [])
+
     def test_the_domains_gap_after_a_wipe(self):
         # The wipe cell (#313 T9): the leader wiped at +5 s; the first ok of
         # an operation invoked after it, through a survivor, at +14 s.

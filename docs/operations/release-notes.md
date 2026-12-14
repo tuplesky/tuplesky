@@ -30,8 +30,56 @@ loop, and with it the voter's writes, votes and elections, for about
   up to one deadline per frame, and while they wait they hold their
   bytes of the send budgets. A client that keeps many frames waiting can
   still slow other clients' answers on the same node, up to one deadline
-  each; budgets that count each client's resident bytes are #312
-  finding 5's (#390).
+  each. The transport's budgets bound the bytes a node holds, not each
+  client's share of them.
+
+## After alpha-rc1: the journal deletes the files a checkpoint retired
+
+A voter's journal directory no longer grows for as long as it runs. Each
+recovery checkpoint retires the journal's prefix it represents, and the
+journal now deletes the files that held only that prefix (task-d141).
+In alpha-rc1 nothing deleted them.
+
+- **How large it stays.** The engine purges once its append files
+  pass 1 GiB, deleting the oldest down to the first one a record still
+  needs, so the directory holds about 1 GiB plus what was journaled
+  since the last checkpoint. It is the engine's threshold, not a
+  setting.
+- **The cost.** A purge runs on the journal's writer after a
+  retirement, so the group after it waits for it. It copies the few
+  records still live in the oldest files, syncing each write, deletes
+  the files and syncs the directory. Its time is in the checkpoint's
+  `retire` phase.
+- **After a crash.** A purge whose directory sync didn't happen can
+  leave some deleted files in place. The journal reads the same records
+  over them, and its next open or purge deletes them again.
+- **Upgrading.** A journal alpha-rc1 grew is purged at the first
+  checkpoint after the upgrade, down to the size above.
+
+## After alpha-rc1: queued frames count against the transport's budgets
+
+A node's transport now bounds the frames it holds in its queues by
+bytes, not only by count (#312 finding 5).
+
+- **Sending.** A frame queued for another node takes its length from a
+  queued budget, 64 MiB per destination and 512 MiB per node, and keeps
+  it until it is sent. A destination whose queue is at its bytes is
+  refused as a full queue, and the node handles that as it already
+  handled a queue at its depth. The control lane keeps its
+  2 MiB reserve. Before, a destination that stopped reading could hold
+  its queue's depth in frames whatever their size: about 1 GiB of 4 MiB
+  frames on the control lane.
+- **Receiving.** A request or a peer's frame read off the network keeps
+  its share of the 64 MiB receive budget until the node's loop takes it,
+  not only while it is read. Before, the frames waiting for the loop,
+  up to 1,024 a lane, were counted by number alone. A frame delivered on
+  a connection this node dialed is still counted by number, since its
+  caller may be waiting for an answer on that connection.
+- **What is left.** A watch frame's budget is still given back once
+  QUIC has taken it, so the bytes QUIC holds unacknowledged are bounded
+  by each connection's send window (16 MiB on the watch and bulk lanes)
+  times the open connections. A frame sent to several voters is still
+  copied once for each of them, and each copy is counted.
 
 ## After alpha-rc1: a caller proves its address before it takes a place
 
@@ -216,6 +264,24 @@ These are the limits alpha ships with. Each has its own entry below.
     the first at the first page's revision, so a paged list of a range
     that is changing can fail below 10,000 keys. Beta reads only the
     page and counts the rest without loading it (#390).
+13. **A large frame toward the end that accepted its connection moves
+    256 KiB a stream per round trip.** QUIC fixes how much a peer may
+    send on each stream before the receiver grants more, and the
+    accepting end announces it in the handshake, before it knows which
+    lane the connection is for. So every accepted connection keeps the
+    smallest lane's 256 KiB, where its lane would allow 3 MiB (unary)
+    or 8 MiB (watch, bulk). The receiver grants more as it reads, so
+    nothing stalls, but over a WAN a 4 MiB frame takes about 16 round
+    trips. It applies to requests and collector submissions to a
+    frontend, and between voters, to frames from the voter that dialed
+    the connection to the one that accepted it. Either voter may dial:
+    when both do at once the lower replica's connection is kept, and
+    after a restart the higher one's dial can be the only connection,
+    so the slow direction can change. The dialing end and the other
+    limits (stream counts, the connection's window, the send window)
+    take the lane's. quinn 0.11 can't raise this window on
+    a live connection; the owner's ruling (2026-12-14, #390) is to state
+    it here and propose that change upstream (#312 finding 4).
 
 Alpha is not at performance parity with etcd. The owner ruled that the
 gap does not block alpha.

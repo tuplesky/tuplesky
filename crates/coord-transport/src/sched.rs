@@ -18,6 +18,9 @@ pub struct Queued {
     pub frame: Vec<u8>,
     /// When it was queued.
     pub enqueued: Instant,
+    /// Its bytes held against the queued budgets until it is admitted in
+    /// flight (#312 finding 5), where the queue has them.
+    pub resident: Option<crate::budget::Resident>,
 }
 
 /// Why a frame was refused at the queue.
@@ -68,6 +71,9 @@ impl FairQueue {
 
     /// Queue a frame for its group, or hand it back with why not, so a
     /// caller that means to offer it again need not have kept a copy.
+    // The frame comes back whole, its budget hold with it, so that a
+    // refusal costs no allocation: boxing it would cost one a frame.
+    #[allow(clippy::result_large_err)]
     pub fn push_or_return(&mut self, queued: Queued) -> Result<(), (QueueError, Queued)> {
         match self.groups.get_mut(&queued.group) {
             Some(q) => {
