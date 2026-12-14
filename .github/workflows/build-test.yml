@@ -113,9 +113,11 @@ jobs:
   protocol-sim-rule-on:
     # task-d121's rule, as alpha's genesis turns it on: task-d30's
     # simulator once more with `PROTOCOL_SIM_DECIDE_NOTHING=1`, at the
-    # Test step's 12 seeds per row and size and in its profile, so with
-    # the debug checks on. A job of its own, so the Rust jobs' time stays
-    # as it was. The sweep's rule-on runs are `protocol-sim-sweep.yml`'s.
+    # Test step's 12 seeds per row and size and in its profile, the
+    # `checked` profile (task-d132: optimized, with `coord-core`'s and
+    # `coord-consensus`'s debug checks on). A job of its own, so the Rust
+    # jobs' time stays as it was. The sweep's rule-on runs are
+    # `protocol-sim-sweep.yml`'s.
     name: protocol sim (rule on)
     runs-on: ubuntu-24.04
     # 90, as the Rust jobs: its simulator step took 54 minutes on #341's
@@ -133,11 +135,11 @@ jobs:
         with:
           key: protocol-sim-rule-on
       - name: Build the simulator
-        run: cargo test --locked -p coord-consensus --test protocol_sim --no-run
+        run: cargo test --locked --profile checked -p coord-consensus --test protocol_sim --no-run
       - name: Every row with the rule on
         env:
           PROTOCOL_SIM_DECIDE_NOTHING: "1"
-        run: cargo test --locked -p coord-consensus --test protocol_sim
+        run: cargo test --locked --profile checked -p coord-consensus --test protocol_sim
 
   negative-controls:
     # task-j05 step 7: each guard of the journal-first boundary removed in

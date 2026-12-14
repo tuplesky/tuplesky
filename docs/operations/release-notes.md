@@ -8,7 +8,7 @@ newest entry comes first.
 A range read loads only the rows its page returns and counts the rest
 without loading them (#390). Alpha refused any read of a range holding
 more than 10,000 live keys as "view too large", whatever its page size,
-and a count-only read the same way (alpha's limit 13, found by T5's
+and a count-only read the same way (alpha limit 13, found by T5's
 Kubernetes certification, #394). So with more than 10,000 objects of
 one type, Kubernetes could not list or re-list that type through the
 edge.
@@ -42,6 +42,35 @@ edge.
      the same position. If one is behind, start the voters again on the
      older build, let it catch up, and go back to step 2.
   4. Start every voter on the new build, then the clients.
+
+## After alpha-rc1: a caller proves its address before it takes a place
+
+Alpha limit 12 is answered (the owner's ruling, 2026-12-13, #390).
+
+- **QUIC Retry.** Every endpoint, on both planes, answers a connection
+  attempt whose address is not yet validated with a QUIC Retry, which
+  holds no state. Only an attempt that comes back with the Retry's token
+  takes a connection place, gets a TLS handshake and, without a client
+  certificate, one of the 64 places before binding. A party that sends
+  from addresses it does not hold gets no further than the Retry. Before
+  this, such attempts could hold connection places for the 5 s
+  handshake timeout, certificate holders' included.
+- **A limit per address.** One address holds at most 8 of the 64 places
+  before binding: an IPv4 address as itself, an IPv6 address by its
+  /64. A ninth from it is refused as soon as its handshake shows no
+  certificate, the way one past the 64 is. Clients with a certificate
+  don't take these places, so the limit doesn't touch them.
+- **The cost.** Every new connection takes one more round trip. A
+  connection already open is unchanged.
+- **What is left.** A party with eight addresses (eight /64s on IPv6),
+  each answering what is sent to it, can still hold every place before
+  binding while it keeps them. An attempt that answers the Retry and
+  then stalls its handshake holds a connection place for the handshake
+  timeout; there is no limit per address there, because voters and
+  load generators dial many connections at once from one address.
+- **Counts.** The transport counts the Retries it sends and the
+  connections it refuses for their address (`PeerTraffic::retries`,
+  `PeerTraffic::refused_per_address`).
 
 ## After alpha-rc1: the projection cache defaults to 32 MiB
 
@@ -181,7 +210,20 @@ These are the limits alpha ships with. Each has its own entry below.
     hold every place, and other clients without a certificate are
     refused while it does. Clients with a certificate,
     and the voters' own traffic, are not affected. See "clients are
-    trusted".
+    trusted". Builds after alpha-rc1 make a caller prove its address
+    first and limit the places one address holds; see "a caller proves
+    its address before it takes a place".
+13. **A range read over more than 10,000 live keys fails.** It is
+    refused as "view too large", whatever its page size, and a
+    count-only read is refused the same way: the read loads every live
+    key in the range into one view, held to the schema's budget of
+    10,000 rows and 16 MiB. So with more than 10,000 objects of one
+    type, Kubernetes cannot list or re-list that type through this edge
+    (found by T5's certification, #394). A read at an explicit revision
+    is also charged the keys live now, so a paged list of a changing
+    range can fail below 10,000 keys. Builds after alpha-rc1 load only
+    the page and count the rest; see "range reads past 10,000 keys are
+    served", and its upgrade steps.
 
 Alpha is not at performance parity with etcd. The owner ruled that the
 gap does not block alpha.
@@ -463,9 +505,10 @@ a bind the gate passes keeps its place until the runtime answers it,
 which can take longer while its session is established. A party that opens
 them as fast as they close can hold every place, and other clients
 without a certificate are refused while it does. Clients that present
-a certificate don't take these places and still connect. Beta adds QUIC
-Retry, so a client must prove its address before it takes a place, and
-a limit of places per address.
+a certificate don't take these places and still connect. Builds after
+alpha-rc1 add QUIC Retry, so a client must prove its address before it
+takes a place, and a limit of 8 places per address; see "a caller
+proves its address before it takes a place".
 
 ## Alpha: a voter's policy is bounded in staleness (#320)
 
