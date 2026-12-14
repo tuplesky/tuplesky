@@ -3735,7 +3735,17 @@ async fn raw_peer(
     acceptor: &mut Transport,
     batched: bool,
 ) -> (quinn::Endpoint, quinn::Connection, quinn::SendStream) {
-    let client = raw_client(f, &f.ids[1], ALPN_PEER);
+    raw_peer_with(f, acceptor, batched, quinn::TransportConfig::default()).await
+}
+
+/// [`raw_peer`], its QUIC set by `transport`.
+async fn raw_peer_with(
+    f: &Fixture,
+    acceptor: &mut Transport,
+    batched: bool,
+    transport: quinn::TransportConfig,
+) -> (quinn::Endpoint, quinn::Connection, quinn::SendStream) {
+    let client = raw_client_with(f, &f.ids[1], ALPN_PEER, Arc::new(transport));
     let conn = client
         .connect(acceptor.local_addr().unwrap(), &f.ids[0].name)
         .unwrap()
@@ -3947,6 +3957,77 @@ impl Relay {
     /// Nothing passes from here on, either way.
     fn cut(&self) {
         self.open.store(false, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+/// A peer frame whose write misses its deadline ends its stream in a
+/// reset, not a normal end (#406 flake). QUIC may already have taken part
+/// of the frame, and a stream that ends normally inside a frame is one
+/// the peer reads as truncated, a violation it closes the whole
+/// connection for.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_peer_frame_its_write_deadline_cut_short_is_reset_not_finished() {
+    let f = fixture(&[PeerRole::Voter, PeerRole::Voter]);
+    let mut acceptor = bind_with(
+        &f,
+        0,
+        Limits {
+            frame_timeout: Duration::from_millis(500),
+            ..limits()
+        },
+    );
+    // The peer grants 64 KiB a stream and reads nothing until the write
+    // has missed its deadline.
+    let mut transport = quinn::TransportConfig::default();
+    transport.stream_receive_window(quinn::VarInt::from_u32(64 * 1024));
+    let (_client, conn, _control) = raw_peer_with(&f, &mut acceptor, false, transport).await;
+    acceptor
+        .send(
+            dest(1, Lane::Control),
+            DOMAIN,
+            evidence_frame(&vec![3u8; 200 * 1024]).unwrap(),
+        )
+        .unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while acceptor.peer_traffic().sent_lost_streams == 0 {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the write never missed its deadline"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let mut recv = timeout(Duration::from_secs(5), conn.accept_uni())
+        .await
+        .expect("the stream was opened")
+        .unwrap();
+    let (part, reset) = read_until_end(&mut recv).await;
+    assert!(reset, "the stream ended normally after {part} bytes");
+
+    // The connection still carries frames, and once the peer has the
+    // reset, the reset stream's bytes are given back (#419 review: quinn
+    // forgets an acknowledged reset without waking a waiter). That they
+    // stay counted while the reset is not yet acknowledged is
+    // a_write_that_times_out_on_a_kept_stream_keeps_its_earlier_turns_counted.
+    let next = evidence_frame(&[4u8; 1000]).unwrap();
+    let next_len = next.len();
+    acceptor.send(dest(1, Lane::Control), DOMAIN, next).unwrap();
+    let mut recv = timeout(Duration::from_secs(5), conn.accept_uni())
+        .await
+        .expect("the next stream was opened")
+        .unwrap();
+    assert_eq!(read_until_end(&mut recv).await, (next_len, false));
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let (destination, _) = acceptor.budget_of(r(1), inc(1)).expect("still linked");
+        let (node, _) = acceptor.node_budget();
+        if (destination, node) == (0, 0) {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "still counted: destination {destination}, node {node}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
     }
 }
 
@@ -4323,10 +4404,21 @@ async fn an_answer_is_read_while_deliveries_wait_for_the_caller() {
     // under its own) nor by the connection's flow-control window (a
     // delivery is read whole and gives its budget back, so its bytes do
     // not sit unread in QUIC's window) (#406 review).
+    //
+    // The small budget fits one delivery, and the deliveries stay within
+    // it plus the unary connection's 8 MiB window: 9 of them, 7.9 MiB.
+    // Past that, the budget and the window can wait on each other. A
+    // reader holds the budget for its frame from the frame's header on,
+    // and with the budget full, the window can fill with the bytes of
+    // frames still waiting for it, so the holder's own remaining bytes
+    // cannot arrive until a frame deadline ends it. With 12 (10.5 MiB)
+    // that happened under load (#406 flake). With defaults, the 64
+    // streams a unary connection may open hold at most 56 MiB, within the
+    // 64 MiB budget, so every frame under way holds its share.
     let mut small = limits();
     small.budget.receive_bytes = 1024 * 1024;
     small.budget.control_reserve = 0;
-    for (caller, deliveries) in [(small, 12), (limits(), 82)] {
+    for (caller, deliveries) in [(small, 9), (limits(), 82)] {
         let (waited, taken) = answer_behind_deliveries(caller, deliveries).await;
         assert!(
             waited < Duration::from_secs(2),
