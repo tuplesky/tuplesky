@@ -69,7 +69,7 @@ pending.
 |---|---|
 | `fmt [--check]` | rustfmt and gofmt |
 | `lint` | clippy with `-D warnings`, `cargo doc`, `go vet` |
-| `test [--extended]` | nextest (or cargo test), doctests, Go tests; extended adds a release build |
+| `test [--extended]` | nextest (or cargo test), doctests, Go tests; the protocol simulator and the capped-`Sync` progress test in the `checked` profile (below); extended adds a release build |
 | `check-deps [--offline]` | exact pins, roles, test-only isolation, core boundary, forbidden crates, Git sources, feature audit, `go mod verify`, cargo-deny |
 | `check-tools [--install] [--skip-npm]` | verify (and optionally install) the checksummed tool manifest |
 | `check-docs [--render]` | run `scripts/ci/check_docs.py` |
@@ -80,6 +80,47 @@ pending.
 | `store-bench` | measures one state engine under the experiment workload, in release, into a fresh run root (task-s04) |
 | `store-compare` | paired, order-alternated engine comparison; semantics are checked first and a difference disqualifies the cost figures (task-s04) |
 | `ci` | the pull-request sequence |
+
+### The checked profile (task-d132)
+
+Two suites were nearly all of a pull request's test time in the test
+profile: task-d30's protocol simulator (`coord-consensus`'s
+`protocol_sim`, 76.7% of the x86_64 Test step's test-seconds on the
+`04260e0` baseline, run 48982826840) and the capped-`Sync` progress test
+(`activation`'s
+`a_leader_crash_right_after_a_capped_sync_is_followed_by_a_campaign_that_completes`,
+9.5%). `cargo xtask test` runs them in the workspace's `checked` profile
+and every other test in the test profile, so each test runs once:
+
+* **The profile** (`Cargo.toml`) inherits `release` without its thin LTO
+  and single codegen unit, and keeps `debug-assertions` and
+  `overflow-checks` on for `coord-core` and `coord-consensus` (package
+  overrides). `Outbox::walk`'s check against the indexed release, the
+  machines' asserts and the simulator's own debug checks all still run.
+  A named profile rather than overrides of `dev` or `release`, because
+  every other test stays unoptimized and `release` stays the profile a
+  release ships.
+* **The passes.** With nextest, the first pass runs the workspace with
+  the two suites filtered out (`not (<filter>)`), and the second runs the
+  same filter with `--cargo-profile checked`, one invocation per suite,
+  each with `--no-tests=fail`: a suite renamed out of the filter still
+  runs in the first pass, and the second fails for want of it. The
+  `cargo test` fallback does the same with target selection: the
+  workspace without `coord-consensus`, then `coord-consensus`'s test
+  targets from `cargo metadata` without `protocol_sim` (and `--skip` the
+  progress test), then the two suites under `--profile checked`. Every
+  pass runs even if an earlier one fails.
+* **Seeds.** No seed, row or `rule × fence` cell changes: the Test step,
+  the `protocol sim (rule on)` job (`--profile checked` too) and the
+  weekly sweep run the same seeds as before. The weekly sweep keeps its
+  own profiles (`--release`, and `--release` with `coord-consensus`'s
+  debug assertions for its `checked` jobs); retiring a test is
+  task-d143's, not this profile's.
+* **What it still catches.** Built in the `checked` profile, the
+  simulator fails with `Outbox::release`'s walk check inverted, with
+  `commands.rs`'s at-ACCEPT debug assert inverted, and with
+  `VoteSet::learned_by`'s dependency check (`same_set`, task-d34)
+  removed (task-d132's PR records the runs).
 
 The three `store-*` commands run the test-only `store-experiment` harness of
 `crates/coord-store-bench`. They are evidence, not a gate: they are

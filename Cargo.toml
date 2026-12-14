@@ -165,3 +165,27 @@ lto = "thin"
 
 [profile.dev]
 debug = 1
+
+# The checked profile (task-d132): optimized, with `debug_assertions` and
+# overflow checks kept on in the two crates whose asserts the protocol
+# simulator exists to reach (`coord-core`'s `Outbox::walk` check, the
+# machines' asserts and the simulator's own debug checks in
+# `coord-consensus` and its tests). `cargo xtask test` runs `protocol_sim`
+# and the capped-`Sync` progress test in it, and every other test in the
+# test profile. A named profile rather than package overrides of `dev` or
+# `release`: `dev` stays unoptimized for every other test, and `release`
+# stays the profile a release ships. It inherits `release` without its
+# whole-program optimization (thin LTO, one codegen unit), which would
+# cost CI build time and buys a test run nothing.
+[profile.checked]
+inherits = "release"
+lto = false
+codegen-units = 16
+
+[profile.checked.package.coord-core]
+debug-assertions = true
+overflow-checks = true
+
+[profile.checked.package.coord-consensus]
+debug-assertions = true
+overflow-checks = true

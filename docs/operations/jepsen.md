@@ -1161,7 +1161,30 @@ of lines. `scripts/ci/jepsen_summary.py` reads the test's store
   counts as a fault's start, so the domain's gap after it (below) is the
   time the survivors took to serve again. The run has no final heal, so
   its throughput runs to the last operation. It takes no other fault,
-  and etcd and SwiftPaxos are as for `lag-follower`;
+  and etcd and SwiftPaxos are as for `lag-follower`.
+  `nemesis: fill-disk:SECS:HOLD` is the disk-full cell (`--fill-disk`):
+  SECS into the workload the filesystem under the voter leading the
+  highest ballot (the first node when no log names one) is filled until
+  a write fails with ENOSPC, and HOLD seconds later the fill is deleted
+  and that voter's coordd killed if it still runs and started again, as
+  an operator cleaning up a full disk would. SECS plus HOLD must be less
+  than the time limit. For this cell every node's `/opt` is a 2 GiB
+  tmpfs of its own whatever `store` says, and the harness fills only
+  such a filesystem (`jepsen.tuplesky.disk` refuses any other, so the
+  runner's disk is never filled). A full disk is meant to stop the voter
+  (the journal fails stop on ENOSPC), and storage failures are not
+  recovered automatically: the restart is the recovery. The summary's
+  "Disk-full cell" lines give the fill's and the cleanup's values, the
+  latter with whether coordd had already exited and whether its log kept
+  the stop line (one written while the disk was full may be lost). The
+  barrier holds every voter, the restarted one included, to the highest
+  position. The job fails a run whose fill was refused or left space
+  free, that shows no cleanup, or that kept no barrier.txt
+  (`scripts/ci/jepsen_disk_check.py`), and warns where coordd was still
+  running at the cleanup. The
+  fill counts as a fault's start; the cleanup is no final heal, so the
+  throughput runs to the last operation. etcd and SwiftPaxos are as for
+  `lag-follower`;
 * the commonest reasons an operation was not `ok`, and the faults in
   order;
 * each node back serving after each fault: the seconds from each

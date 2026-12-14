@@ -31,7 +31,8 @@ enum Cmd {
     },
     /// Clippy with warnings denied, plus `go vet`.
     Lint,
-    /// Run the Rust test suites (nextest when installed) and Go tests.
+    /// Run the Rust test suites (nextest when installed) and Go tests; the
+    /// protocol simulator and the capped-`Sync` progress test in the `checked` profile.
     Test {
         /// Also build release artifacts; used by scheduled/manual full runs.
         #[arg(long)]
@@ -263,30 +264,87 @@ fn lint(root: &Path) -> Result<()> {
     run(&go_dir(root), "go", &["vet", "./..."])
 }
 
+/// The package whose two suites run in the checked profile (task-d132).
+const CHECKED_PACKAGE: &str = "coord-consensus";
+/// task-d30's protocol simulator: every test in the binary.
+const CHECKED_SIMULATOR: &str = "protocol_sim";
+/// The capped-`Sync` progress test: one test of `activation`.
+const CHECKED_PROGRESS_BINARY: &str = "activation";
+const CHECKED_PROGRESS_TEST: &str =
+    "a_leader_crash_right_after_a_capped_sync_is_followed_by_a_campaign_that_completes";
+
+/// `cargo xtask test`. Two suites, task-d30's protocol simulator and the
+/// capped-`Sync` progress test, run in the `checked` profile (task-d132):
+/// optimized, with `coord-core`'s and `coord-consensus`'s debug assertions
+/// on. In the test profile they were nearly all of a pull request's test
+/// time. Every other test runs in the test profile, as before. The first
+/// pass leaves out exactly what the second runs (one filterset, negated),
+/// so each test runs once. A suite renamed out of the filter still runs,
+/// in the first pass, and the second pass then fails for want of it. Every
+/// pass runs even if an earlier one fails.
 fn test(root: &Path, extended: bool) -> Result<()> {
+    let mut failed = Vec::new();
     if has_program("cargo", &["nextest", "--version"]) {
-        run(
-            root,
-            "cargo",
-            &[
-                "nextest",
-                "run",
-                "--workspace",
-                "--locked",
-                "--no-fail-fast",
-            ],
-        )?;
+        let checked = format!(
+            "binary_id({CHECKED_PACKAGE}::{CHECKED_SIMULATOR}) or \
+             (binary_id({CHECKED_PACKAGE}::{CHECKED_PROGRESS_BINARY}) and test(={CHECKED_PROGRESS_TEST}))"
+        );
+        let unchecked = format!("not ({checked})");
+        let nextest = |args: &[&str]| -> Result<()> {
+            let mut all = vec!["nextest", "run", "--locked", "--no-fail-fast"];
+            all.extend_from_slice(args);
+            run(root, "cargo", &all)
+        };
+        note(&mut failed, nextest(&["--workspace", "-E", &unchecked]));
+        // One invocation per suite, so each fails on its own if it matches
+        // nothing.
+        note(
+            &mut failed,
+            nextest(&[
+                "--cargo-profile",
+                "checked",
+                "--no-tests=fail",
+                "-p",
+                CHECKED_PACKAGE,
+                "--test",
+                CHECKED_SIMULATOR,
+            ]),
+        );
+        let progress = format!("test(={CHECKED_PROGRESS_TEST})");
+        note(
+            &mut failed,
+            nextest(&[
+                "--cargo-profile",
+                "checked",
+                "--no-tests=fail",
+                "-p",
+                CHECKED_PACKAGE,
+                "--test",
+                CHECKED_PROGRESS_BINARY,
+                "-E",
+                &progress,
+            ]),
+        );
         // nextest does not run doctests.
-        run(root, "cargo", &["test", "--workspace", "--locked", "--doc"])?;
+        note(
+            &mut failed,
+            run(root, "cargo", &["test", "--workspace", "--locked", "--doc"]),
+        );
     } else {
         eprintln!("cargo-nextest not installed (see tools/manifest.toml); using cargo test");
-        run(
-            root,
-            "cargo",
-            &["test", "--workspace", "--locked", "--no-fail-fast"],
-        )?;
+        cargo_test_split(root, &mut failed)?;
     }
-    run(&go_dir(root), "go", &["test", "-count=1", "./..."])?;
+    note(
+        &mut failed,
+        run(&go_dir(root), "go", &["test", "-count=1", "./..."]),
+    );
+    if !failed.is_empty() {
+        bail!(
+            "{} test pass(es) failed:\n{}",
+            failed.len(),
+            failed.join("\n")
+        );
+    }
     if extended {
         // Extended runs build the release profile as well. No long-running
         // qualification campaigns are registered yet; this command does not
@@ -298,6 +356,111 @@ fn test(root: &Path, extended: bool) -> Result<()> {
         )?;
         eprintln!("extended: release build verified; no extended campaigns registered yet");
     }
+    Ok(())
+}
+
+/// Record a failed pass and go on to the next.
+fn note(failed: &mut Vec<String>, result: Result<()>) {
+    if let Err(err) = result {
+        eprintln!("error: {err:#}");
+        failed.push(format!("{err:#}"));
+    }
+}
+
+/// The `cargo test` fallback of `test`'s two passes. libtest can't leave
+/// out a binary, so the first pass names `coord-consensus`'s test targets
+/// one by one, from `cargo metadata`, all but the simulator.
+fn cargo_test_split(root: &Path, failed: &mut Vec<String>) -> Result<()> {
+    let base = ["test", "--locked", "--no-fail-fast"];
+    let cargo = |args: &[&str]| -> Result<()> {
+        let mut all = base.to_vec();
+        all.extend_from_slice(args);
+        run(root, "cargo", &all)
+    };
+    note(
+        failed,
+        cargo(&["--workspace", "--exclude", CHECKED_PACKAGE]),
+    );
+    let mut targets = Vec::new();
+    let metadata: serde_json::Value = serde_json::from_str(&output(
+        root,
+        "cargo",
+        &["metadata", "--no-deps", "--format-version", "1", "--locked"],
+    )?)
+    .context("parsing cargo metadata")?;
+    let package = metadata["packages"]
+        .as_array()
+        .and_then(|ps| ps.iter().find(|p| p["name"] == CHECKED_PACKAGE))
+        .with_context(|| format!("no package {CHECKED_PACKAGE} in cargo metadata"))?;
+    for target in package["targets"].as_array().into_iter().flatten() {
+        let is_test = target["kind"]
+            .as_array()
+            .is_some_and(|ks| ks.iter().any(|k| k == "test"));
+        let name = target["name"].as_str().unwrap_or_default();
+        if is_test && name != CHECKED_SIMULATOR {
+            targets.push(name.to_owned());
+        }
+    }
+    if !targets.iter().any(|t| t == CHECKED_PROGRESS_BINARY) {
+        bail!("{CHECKED_PACKAGE} has no test target {CHECKED_PROGRESS_BINARY}");
+    }
+    let mut first = vec!["-p", CHECKED_PACKAGE, "--lib", "--bins"];
+    for t in &targets {
+        first.extend(["--test", t.as_str()]);
+    }
+    first.extend(["--", "--skip", CHECKED_PROGRESS_TEST, "--exact"]);
+    note(failed, cargo(&first));
+    note(failed, cargo(&["-p", CHECKED_PACKAGE, "--doc"]));
+    note(
+        failed,
+        cargo(&[
+            "--profile",
+            "checked",
+            "-p",
+            CHECKED_PACKAGE,
+            "--test",
+            CHECKED_SIMULATOR,
+        ]),
+    );
+    // `--exact` with a name that matches nothing runs no test and passes.
+    let listed = output(
+        root,
+        "cargo",
+        &[
+            "test",
+            "--locked",
+            "--profile",
+            "checked",
+            "-p",
+            CHECKED_PACKAGE,
+            "--test",
+            CHECKED_PROGRESS_BINARY,
+            "--",
+            "--exact",
+            CHECKED_PROGRESS_TEST,
+            "--list",
+        ],
+    )?;
+    if !listed
+        .lines()
+        .any(|l| l == format!("{CHECKED_PROGRESS_TEST}: test"))
+    {
+        bail!("{CHECKED_PROGRESS_BINARY} has no test {CHECKED_PROGRESS_TEST}");
+    }
+    note(
+        failed,
+        cargo(&[
+            "--profile",
+            "checked",
+            "-p",
+            CHECKED_PACKAGE,
+            "--test",
+            CHECKED_PROGRESS_BINARY,
+            "--",
+            "--exact",
+            CHECKED_PROGRESS_TEST,
+        ]),
+    );
     Ok(())
 }
 

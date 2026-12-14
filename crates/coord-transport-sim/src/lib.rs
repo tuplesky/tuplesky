@@ -289,6 +289,13 @@ struct Node {
     by_link: BTreeMap<(ReplicaId, ReplicaIncarnation, Lane), ConnectionHandle>,
     /// Bytes this node may hold in flight across every destination.
     node_budget: Budget,
+    /// Bytes of frames queued across every destination.
+    node_queued: Budget,
+    /// Bytes of frames queued for each replica, across its lanes, held
+    /// from the queue until the frame is handed to a stream, as
+    /// production's link holds them until it is admitted in flight (#312
+    /// finding 5).
+    queued: BTreeMap<(ReplicaId, ReplicaIncarnation), Budget>,
     stalled: BTreeSet<Lane>,
     /// Frames this node handed to QUIC, per lane (message-level view).
     sent: Vec<(Lane, Vec<u8>)>,
@@ -392,6 +399,11 @@ impl Node {
                 config.limits.budget.node_bytes,
                 config.limits.budget.control_reserve,
             ),
+            node_queued: Budget::new(
+                config.limits.budget.node_queued_bytes,
+                config.limits.budget.control_reserve,
+            ),
+            queued: BTreeMap::new(),
             stalled: BTreeSet::new(),
             sent: Vec::new(),
         }
@@ -1230,6 +1242,14 @@ impl PacketWorld {
             .get(&(replica, incarnation, lane))
             .ok_or(coord_transport::SendError::NotConnected)?;
         let node_budget = &node.node_budget;
+        let node_queued = &node.node_queued;
+        let limits = &node.limits;
+        let queued = node
+            .queued
+            .entry((replica, incarnation))
+            .or_insert_with(|| {
+                Budget::new(limits.budget.queued_bytes, limits.budget.control_reserve)
+            });
         let c = node
             .connections
             .get_mut(&ch)
@@ -1244,10 +1264,15 @@ impl PacketWorld {
                 return Err(coord_transport::SendError::TooLarge { bytes, limit });
             }
         }
+        let Some(resident) = coord_transport::Resident::try_new(queued, node_queued, lane, bytes)
+        else {
+            return Err(coord_transport::SendError::QueueFull { lane });
+        };
         match c.pending_opens.push(Queued {
             group,
             frame: frame.clone(),
             enqueued: now,
+            resident: Some(resident),
         }) {
             Ok(()) => {}
             Err(QueueError::GroupFull) => {
