@@ -4002,6 +4002,33 @@ async fn a_peer_frame_its_write_deadline_cut_short_is_reset_not_finished() {
         .unwrap();
     let (part, reset) = read_until_end(&mut recv).await;
     assert!(reset, "the stream ended normally after {part} bytes");
+
+    // The connection still carries frames, and once the peer has the
+    // reset, the reset stream's bytes are given back (#419 review: quinn
+    // forgets an acknowledged reset without waking a waiter). That they
+    // stay counted while the reset is not yet acknowledged is
+    // a_write_that_times_out_on_a_kept_stream_keeps_its_earlier_turns_counted.
+    let next = evidence_frame(&[4u8; 1000]).unwrap();
+    let next_len = next.len();
+    acceptor.send(dest(1, Lane::Control), DOMAIN, next).unwrap();
+    let mut recv = timeout(Duration::from_secs(5), conn.accept_uni())
+        .await
+        .expect("the next stream was opened")
+        .unwrap();
+    assert_eq!(read_until_end(&mut recv).await, (next_len, false));
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let (destination, _) = acceptor.budget_of(r(1), inc(1)).expect("still linked");
+        let (node, _) = acceptor.node_budget();
+        if (destination, node) == (0, 0) {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "still counted: destination {destination}, node {node}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
 }
 
 /// task-d129 (#410 review): a write that times out on a stream kept

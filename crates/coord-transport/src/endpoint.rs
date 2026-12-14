@@ -2613,19 +2613,38 @@ impl OpenStream {
             open,
             ..
         } = self;
-        if reset {
-            let _ = send.reset(VarInt::from_u32(0));
-        } else {
+        if !reset {
             let _ = send.finish();
+            let stopped = send.stopped();
+            tokio::spawn(async move {
+                let _permits = permits;
+                let _open = open;
+                let _ = stopped.await;
+            });
+            return;
         }
-        let stopped = send.stopped();
+        let _ = send.reset(VarInt::from_u32(0));
         tokio::spawn(async move {
             let _permits = permits;
             let _open = open;
-            let _ = stopped.await;
+            // quinn forgets a reset stream once the peer acknowledges the
+            // reset, and wakes no one waiting on it (#419 review): a
+            // waiter that began before the acknowledgement would wait for
+            // the connection. Each fresh look sees the stream gone, so
+            // look again, backing off, until it is gone, stopped or its
+            // connection lost.
+            let mut every = RESET_RECHECK_FIRST;
+            while timeout(every, send.stopped()).await.is_err() {
+                every = (every * 2).min(RESET_RECHECK_MOST);
+            }
         });
     }
 }
+
+/// How soon a reset stream is first looked at again, and the longest
+/// between looks after (see [`OpenStream::reset`]).
+const RESET_RECHECK_FIRST: Duration = Duration::from_millis(20);
+const RESET_RECHECK_MOST: Duration = Duration::from_secs(1);
 
 /// Wait for `bytes` of `budget`, finishing `open` first if they are not
 /// free now: the open stream's bytes are only given back once it is
