@@ -211,11 +211,10 @@ These are the limits alpha ships with. Each has its own entry below.
 5. **History grows without bound.** Nothing reclaims executed history,
    on disk, in memory or at boot. See "history grows without bound".
 6. **Restore every voter from the same backup.** A voter restored alone,
-   or from an older copy, or `init`ed beside restored voters, isn't
-   supported. A restored majority holds against one `init`ed voter, but
-   a majority `init`ed with the genesis's first voter among them serves
-   an empty state, and nothing catches that or a voter restored from an
-   older copy. See "restore every voter".
+   or from an older copy, isn't supported, and nothing catches one
+   restored from an older copy. A successor's genesis names the backup
+   it restores, so `coordd init` refuses to make a voter under it
+   (task-d144). See "restore every voter".
 7. **After a payload is lost with every voter that held it, the domain
    can stay without a leader.** Where a selection's order check couldn't
    read the order, the rule that decides such a command as nothing stays
@@ -329,6 +328,13 @@ A domain is restored as a new cluster, every voter from the same backup,
 with the same fencing attestation, as the disaster-recovery runbook
 says. Alpha doesn't support any other way back:
 
+- **A successor's genesis names the backup it restores** (task-d144):
+  the abandoned cluster and the backup's root, at protocol version 3.
+  Under it `coordd init` creates no store, and `coordd restore` refuses
+  any other backup, or a genesis that names none. A build from before
+  the marker refuses such a manifest. The cases below need a second
+  manifest signed for the successor without the marker, which the
+  runbook says not to sign.
 - **A voter `init`ed beside restored voters** starts below the backup's
   boundary, and no peer can bring it past. Beside a restored majority it
   can't lead: asked to campaign, it is refused as behind, and a restored

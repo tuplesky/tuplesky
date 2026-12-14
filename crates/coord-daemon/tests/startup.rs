@@ -61,6 +61,7 @@ fn manifest(domain: u8) -> GenesisManifest {
         admin: hex(&[0xa; 16]),
         protocol_version: 1,
         features: Vec::new(),
+        restores: None,
     }
 }
 
