@@ -326,9 +326,18 @@ fn a_proposal_before_the_payload_is_held_against_an_invisible_placeholder() {
         f.table().conflicts(&[CONSERVATIVE_KEY.to_vec()]).is_empty(),
         "a conflicting command initialized now cannot see the placeholder"
     );
-    // A duplicate proposal converges without change.
+    // A duplicate proposal converges without change, and says what the
+    // held copy waits on: c2's own payload.
     assert!(f.step(peer(0, p2.clone())).is_empty());
     assert_eq!(f.held().len(), 1);
+    assert_eq!(
+        f.take_rejections(),
+        vec![FollowerRejection::HeldWaiting {
+            command: c2,
+            on: c2,
+            phase: None
+        }]
+    );
     // c2's payload arrives: initialized (deps computed without the
     // placeholder), voted, but the leader's order needs c1 at ACCEPT.
     let effects = f.step(e2);

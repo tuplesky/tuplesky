@@ -124,6 +124,25 @@ pub enum FollowerRejection {
     BatchFailed(CommandId),
     /// A proposal for another ballot or from a non-leader.
     ForeignProposal,
+    /// The leader's proposal of a command arrived again while this
+    /// replica still holds the first copy unadopted, and what the held
+    /// proposal waits on: the command itself (its payload, or facts to
+    /// rebind), or a dependency not yet at ACCEPT here, with its phase
+    /// here (`None`: unknown). Said so that a held proposal the leader
+    /// keeps sending names what stops it.
+    HeldWaiting {
+        /// Command.
+        command: CommandId,
+        /// What it waits on.
+        on: CommandId,
+        /// `on`'s phase here.
+        phase: Option<Phase>,
+    },
+    /// The leader's proposal of a command arrived again while this
+    /// replica held the first copy with nothing left to wait on and
+    /// nothing due to look at it again: a wake-up was missed. It is
+    /// looked at, and adopted, now.
+    HeldUnexamined(CommandId),
     /// Another voter's fast acknowledgement, not counted (task-d98). Only
     /// a build from before task-d74 sends one to a follower. Counted with
     /// a proposal that left before the leader's batch was durable, it
@@ -7550,9 +7569,33 @@ impl Follower {
             return Vec::new();
         }
         let command = proposal.command;
-        if self.held.contains_key(&command) {
-            // Duplicate proposal of one still held: nothing acknowledged yet.
-            return Vec::new();
+        if let Some(held) = self.held.get(&command) {
+            // Duplicate proposal of one still held: nothing acknowledged
+            // yet. The leader sends a proposal again only while it lacks
+            // this replica's adoption, and a service command's is sent
+            // again for as long as it stays unlearned, so what keeps the
+            // first copy held is said: an operator, and a test whose
+            // quorum stops committing, can see what it waits on.
+            return match self.held_blocker(&command, held) {
+                Some(on) => {
+                    let phase = self.table.phase_of(&on);
+                    self.rejections
+                        .push(FollowerRejection::HeldWaiting { command, on, phase });
+                    Vec::new()
+                }
+                // Nothing to wait on: it is adopted once it is looked at,
+                // and only a change the table noted for what it waited on
+                // looks at it again. With that change missed, the leader's
+                // copies were dropped here for as long as it led, and a
+                // quorum of this replica and the leader committed nothing
+                // more. Looked at now.
+                None => {
+                    self.rejections
+                        .push(FollowerRejection::HeldUnexamined(command));
+                    self.held_check.insert(command);
+                    self.advance_pending()
+                }
+            };
         }
         // A nothing against what this replica decided, either way round,
         // stops it before anything is acknowledged again, a duplicate of
