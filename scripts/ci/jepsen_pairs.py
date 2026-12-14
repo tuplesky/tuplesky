@@ -286,7 +286,7 @@ def read_run(label: str, store: str) -> Run:
         ops = js.parse_ops(f.readlines())
     client = [o for o in ops if not o.process.startswith(":")]
     nemesis = js.fault_ops(ops)
-    heal = nemesis[-1].at if nemesis else None
+    heal = js.final_heal(nemesis)
     oks, secs, latencies = js.throughput(client, heal)
     if secs > 0:
         run.ok_per_s = oks / secs

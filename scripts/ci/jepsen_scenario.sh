@@ -199,6 +199,20 @@ if [[ ",$nemesis," == *,lag-follower:* ]]; then
   fi
   lag_follower=${BASH_REMATCH[1]} nemesis=none
 fi
+# wipe-leader:SECS, alone, is #313 T9's wipe cell (jepsen.tuplesky's
+# --wipe-leader): SECS into the workload the voter leading the highest
+# ballot is killed and its store deleted, and it stays down for good; the
+# voters left must elect and serve, and the barrier holds them. etcd's
+# faults are none; SwiftPaxos keeps its own, so a dispatch skips it.
+wipe_leader=""
+if [[ ",$nemesis," == *,wipe-leader:* ]]; then
+  # Base 10, so 060 is 60 s and 00 is zero, not octal or a string.
+  if ! [[ $nemesis =~ ^wipe-leader:([0-9]{1,6})$ ]] || (( 10#${BASH_REMATCH[1]} == 0 )); then
+    echo "::error::$nemesis: wipe-leader:SECS is a cell of its own, with a positive whole SECS and no other fault, such as wipe-leader:60" >&2
+    exit 1
+  fi
+  wipe_leader=$(( 10#${BASH_REMATCH[1]} )) nemesis=none
+fi
 # A partition among the faults may carry TupleSky's partition options,
 # partition:TARGETS[:LO-HI[/EVERY]] (jepsen.tuplesky's --partition-targets
 # and --partition-seconds), such as partition:follower:5-10/60: one voter
@@ -232,6 +246,17 @@ swiftpaxos=${IN_SWIFTPAXOS:-$swiftpaxos}
 swiftpaxos_beside=false
 if [ "$swiftpaxos" = beside ]; then swiftpaxos_beside=true; fi
 time_limit=${IN_TIME_LIMIT:-$time_limit}
+# The wipe must fall inside the workload, or the run never wipes and its
+# report would still read as a wipe cell's.
+if [ -n "$wipe_leader" ]; then
+  if ! [[ $time_limit =~ ^[0-9]{1,6}$ ]] || (( wipe_leader >= 10#$time_limit )); then
+    echo "::error::wipe-leader:$wipe_leader falls outside the workload of '$time_limit' s; SECS must be less than the time limit" >&2
+    exit 1
+  fi
+fi
+# Exported base 10 (090 is 90), since the job's arithmetic on TIME_LIMIT
+# would read a leading zero as octal.
+if [[ $time_limit =~ ^[0-9]{1,6}$ ]]; then time_limit=$(( 10#$time_limit )); fi
 concurrency=${IN_CONCURRENCY:-$concurrency}
 # A comma-separated list is a sweep: each count is a step. A sweep's step
 # CLIENTS@RATE offers RATE operations a second to that many clients, an
@@ -373,8 +398,13 @@ if [ "$swiftpaxos_beside" = true ]; then
   for step in ${sweep:-$concurrency}; do
     swiftpaxos_steps+="${swiftpaxos_steps:+ }$(raise_register "$step")"
   done
-  if [ "$nemesis" != none ]; then
-    echo "::error::swiftpaxos beside runs without faults; give nemesis none, not $nemesis" >&2
+  # lag-follower and wipe-leader set nemesis to none for the harness, but
+  # they are faults all the same.
+  faults_asked=$nemesis
+  if [ -n "$lag_follower" ]; then faults_asked=lag-follower:$lag_follower; fi
+  if [ -n "$wipe_leader" ]; then faults_asked=wipe-leader:$wipe_leader; fi
+  if [ "$faults_asked" != none ]; then
+    echo "::error::swiftpaxos beside runs without faults; give nemesis none, not $faults_asked" >&2
     exit 1
   fi
   # Beside the one run or each sweep step; a pair job's loop has no place
@@ -634,6 +664,9 @@ esac
 if [ -n "$lag_follower" ]; then
   tuplesky_suffix+=", a follower killed at 10 s and started cut off for $lag_follower s with no traffic"
 fi
+if [ -n "$wipe_leader" ]; then
+  tuplesky_suffix+=", the leader killed at $wipe_leader s and its store wiped for good"
+fi
 
 tuplesky_suffix+=", admission $admission/s a frontend"
 
@@ -682,5 +715,6 @@ out=${GITHUB_ENV:-/dev/stdout}
   echo "PARTITION_TARGETS=$partition_targets"
   echo "PARTITION_SECONDS=$partition_seconds"
   echo "LAG_FOLLOWER=$lag_follower"
+  echo "WIPE_LEADER=$wipe_leader"
   echo "TUPLESKY_SUFFIX=$tuplesky_suffix"
 } >> "$out"
