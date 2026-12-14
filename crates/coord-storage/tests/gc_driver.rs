@@ -324,9 +324,15 @@ fn a_pass_on_a_snapshot_before_the_compact_is_published_does_not_spend_the_wake(
     assert!(!domain.store().maintenance_out());
     assert_eq!(domain.store().reader().kv_floors().1, rev(8));
     assert_eq!(
+        driver.done_at(),
+        Some(KvRevision::ZERO),
+        "the batch's commit has landed, and no pass has found it done yet"
+    );
+    assert_eq!(
         driver.turn(domain.store_mut()).unwrap(),
         GcTurn::Done(rev(8))
     );
+    assert_eq!(driver.done_at(), Some(rev(8)));
     assert_eq!(
         event_revisions(&domain)
             .into_iter()

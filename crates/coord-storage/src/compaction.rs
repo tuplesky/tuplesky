@@ -504,6 +504,13 @@ impl GcDriver {
         }
     }
 
+    /// The floor under which the last pass found nothing left to delete,
+    /// with no batch out: collection is complete through it. `None` until
+    /// a pass has found that this boot.
+    pub fn done_at(&self) -> Option<KvRevision> {
+        self.done_at
+    }
+
     /// One turn. Almost always two comparisons. Every reader in `coordd`
     /// takes one snapshot for its whole read, so no hold is needed.
     ///

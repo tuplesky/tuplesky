@@ -1122,8 +1122,16 @@ pub struct Gc {
     /// it is served from the index. It is not progress: the first batch
     /// under a floor already sets it to that floor while rows below it
     /// remain, and a pass that only keeps rows doesn't move it. The
-    /// collection under a floor is done once `batches` stops rising.
+    /// counters can't say a collection is complete either: a batch is
+    /// counted when it is queued, and on a quiet domain it waits for the
+    /// next record, so a flat `batches` only means no further batch was
+    /// queued. `done` is the completion signal.
     pub collected: u64,
+    /// The floor under which the driver's last pass found nothing left to
+    /// delete, with no batch out: collection is complete through it. Zero
+    /// until a pass has found that this boot.
+    #[serde(default)]
+    pub done: u64,
 }
 
 /// Why the domain loop lowered what its events left queued (task-d73),

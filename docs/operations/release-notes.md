@@ -23,12 +23,14 @@ read them all. Each node now collects below the floor in the background
   projection holds. A storage failure stops the node, as before.
 - **Upgrading.** A node from alpha-rc1 collects below the floor its
   domain already has, a batch a turn, starting at its first boot.
-- **What to watch.** The `gc` block of the metrics line: `batches` and
-  `rows_deleted` since the boot, the `floor`, and `collected`, the floor
-  of the newest batch the key index has taken. `collected` is not
-  progress: the first batch under a new floor sets it to that floor while
-  rows below it remain. A collection is done once `batches` stops rising
-  with the floor unchanged.
+- **What to watch.** The `gc` block of the metrics line. `done` is the
+  floor under which the last pass found nothing left to delete, with no
+  batch out: collection is complete through it (zero until a pass has
+  found that since the boot). `batches` and `rows_deleted` count batches
+  when they are queued, and on a quiet domain a batch waits for the next
+  record, so a flat `batches` only means no further batch was queued.
+  `collected`, the floor of the newest batch the key index has taken, is
+  not progress either: the first batch under a new floor sets it.
 
 ## After alpha-rc1: a voter asks for catch-up until a donor answers
 

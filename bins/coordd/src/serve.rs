@@ -2296,6 +2296,7 @@ impl<P: Persistence + LocalBaseline> Domain<P> {
                     rows_deleted: self.gc.rows_deleted,
                     floor: floor.get(),
                     collected: collected.get(),
+                    done: self.gc.done_at().map_or(0, |done| done.get()),
                 }
             },
             table: {

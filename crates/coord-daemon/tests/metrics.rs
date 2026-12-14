@@ -523,6 +523,7 @@ fn a_rendered_snapshot_carries_no_secret_or_key_shaped_text() {
                 rows_deleted: 9000,
                 floor: 4100,
                 collected: 4000,
+                done: 4000,
             },
             flushes: Flushes {
                 flushes: 900,
