@@ -9478,6 +9478,21 @@ async fn voters_killed_mid_write_keep_every_answer(
                 node.said()
             );
         }
+        // The pair must commit again on its own: a leader whose policy
+        // never turns fresh is a quorum that stopped committing, and both
+        // voters' lines say why (the follower names what a held proposal
+        // waits on), not only the one a caller dials.
+        if !pair[0].waits_until(60, policy_fresh) {
+            panic!(
+                "voters {} and {} never turned fresh\n-- voter {} --\n{}\n-- voter {} --\n{}",
+                a + 1,
+                b + 1,
+                a + 1,
+                pair[0].said(),
+                b + 1,
+                pair[1].said()
+            );
+        }
         // A fresh reader session for each pair.
         let session = [0x6b + u8::try_from(pair_index).expect("three pairs"); 16];
         let reader = Caller::bind(&pair[0], &cluster.ca, &cluster.ring, session).await;
