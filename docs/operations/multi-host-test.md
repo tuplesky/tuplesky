@@ -374,6 +374,10 @@ again.
   drive a domain on other hosts; this runbook covers Kine and the
   certification suite.
 
+The throughput comparison with etcd on real hosts is a workflow of its own,
+which stands its hosts up on EC2 and runs the Jepsen job's steps there:
+[aws-benchmark.md](aws-benchmark.md).
+
 ## Rehearsed on one machine
 
 `scripts/e2e/multi-host-local.sh RUN_DIR` follows steps 2 to 10 with the three
