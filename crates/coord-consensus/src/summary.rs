@@ -81,12 +81,179 @@ impl ServedReport {
     }
 }
 
+/// The durable ledger's records and the journal sequence each was last
+/// written at, in one vector reached through a digest index (task-d128,
+/// TIP-0001 P2a). A slot holds a command's sequence while its record is
+/// removed, as the two ordered maps this replaces did, until the ledger
+/// forgets the command. The vector is kept dense: forgetting moves the
+/// last slot into the hole and re-points its index entry, so a sweep
+/// walks what the ledger holds now, never the largest backlog it has
+/// held (#403 review). Positions are local, as [`crate::commands`]'s
+/// are: none leaves the slab or outlives the call that read it.
+#[derive(Clone, Debug, Default)]
+struct LedgerSlab {
+    index: crate::digest::DigestMap<CommandId, u32>,
+    slots: Vec<LedgerSlot>,
+    /// How many slots hold a record (the rest hold only a sequence).
+    records: usize,
+}
+
+/// One command's place in the ledger: its durable record, if it has one,
+/// and the journal sequence it was last written or removed at, if any.
+#[derive(Clone, Debug)]
+struct LedgerSlot {
+    command: CommandId,
+    record: Option<CommandRecord>,
+    sequence: Option<LocalJournalSeq>,
+}
+
+impl LedgerSlot {
+    /// Replace the record: how the ledger's record count moves with it.
+    fn replace(&mut self, record: Option<CommandRecord>) -> isize {
+        let delta = (record.is_some() as isize) - (self.record.is_some() as isize);
+        self.record = record;
+        delta
+    }
+}
+
+impl LedgerSlab {
+    fn new() -> Self {
+        Self {
+            index: crate::digest::map(),
+            slots: Vec::new(),
+            records: 0,
+        }
+    }
+
+    /// The slot of `command`, taken if it has none.
+    fn slot(&mut self, command: CommandId) -> &mut LedgerSlot {
+        let slot = match self.index.get(&command) {
+            Some(&slot) => slot as usize,
+            None => {
+                let slot = self.slots.len();
+                self.slots.push(LedgerSlot {
+                    command,
+                    record: None,
+                    sequence: None,
+                });
+                self.index
+                    .insert(command, u32::try_from(slot).expect("fewer than 2^32 slots"));
+                slot
+            }
+        };
+        &mut self.slots[slot]
+    }
+
+    fn get(&self, command: &CommandId) -> Option<&CommandRecord> {
+        let &slot = self.index.get(command)?;
+        self.slots[slot as usize].record.as_ref()
+    }
+
+    fn contains_key(&self, command: &CommandId) -> bool {
+        self.get(command).is_some()
+    }
+
+    fn len(&self) -> usize {
+        self.records
+    }
+
+    fn is_empty(&self) -> bool {
+        self.records == 0
+    }
+
+    /// Every durable record in identity order, as the ordered map this
+    /// slab replaced gave them (task-d128): a recovery report's entries
+    /// and every other walk a caller sees. A cold path's cost: one sort.
+    fn iter(&self) -> impl Iterator<Item = (&CommandId, &CommandRecord)> {
+        let mut sorted: Vec<(&CommandId, &CommandRecord)> = self
+            .slots
+            .iter()
+            .filter_map(|s| s.record.as_ref().map(|r| (&s.command, r)))
+            .collect();
+        sorted.sort_unstable_by_key(|(c, _)| *c);
+        sorted.into_iter()
+    }
+
+    /// Set `command`'s record, leaving its sequence as it is.
+    fn set_record(&mut self, command: CommandId, record: Option<CommandRecord>) {
+        let delta = self.slot(command).replace(record);
+        self.records = self.records.wrapping_add_signed(delta);
+    }
+
+    /// A batch at `journal_seq` made `record` (or its removal, `None`)
+    /// durable: taken unless a later batch already wrote the command.
+    /// Distinct batches never share a sequence. A removal keeps the
+    /// sequence, so an older completion arriving later is still ignored.
+    fn apply_durable(
+        &mut self,
+        command: CommandId,
+        journal_seq: LocalJournalSeq,
+        record: Option<CommandRecord>,
+    ) {
+        let slot = self.slot(command);
+        if slot.sequence.is_some_and(|seen| seen > journal_seq) {
+            return;
+        }
+        slot.sequence = Some(journal_seq);
+        let delta = slot.replace(record);
+        self.records = self.records.wrapping_add_signed(delta);
+    }
+
+    /// Forget the slot at `slot`: the last slot takes its place.
+    fn remove_at(&mut self, slot: usize) {
+        let gone = self.slots.swap_remove(slot);
+        self.index.remove(&gone.command);
+        if gone.record.is_some() {
+            self.records -= 1;
+        }
+        if let Some(moved) = self.slots.get(slot) {
+            self.index.insert(moved.command, slot as u32);
+        }
+    }
+
+    /// Forget `command`: its record and its sequence.
+    fn remove(&mut self, command: &CommandId) {
+        if let Some(&slot) = self.index.get(command) {
+            self.remove_at(slot as usize);
+        }
+    }
+
+    /// Forget every command `keep` does not keep, in one walk of what the
+    /// ledger holds. `keep` is a predicate on the command alone, so the
+    /// slots' order changes nothing.
+    fn retain(&mut self, keep: impl Fn(&CommandId) -> bool) {
+        let mut slot = 0;
+        while slot < self.slots.len() {
+            if keep(&self.slots[slot].command) {
+                slot += 1;
+            } else {
+                // The last slot moves here, and is looked at next.
+                self.remove_at(slot);
+            }
+        }
+    }
+
+    /// How many slots the ledger holds, records and sequences alike:
+    /// what a sweep walks.
+    #[cfg(test)]
+    fn slots(&self) -> usize {
+        self.slots.len()
+    }
+}
+
+impl Extend<(CommandId, CommandRecord)> for LedgerSlab {
+    /// Set each command's record, leaving its sequence as it is.
+    fn extend<T: IntoIterator<Item = (CommandId, CommandRecord)>>(&mut self, rows: T) {
+        for (command, record) in rows {
+            self.set_record(command, Some(record));
+        }
+    }
+}
+
 /// Command records as they are durable, tracked by the actor itself.
 #[derive(Clone, Debug, Default)]
 pub struct DurableLedger {
-    records: BTreeMap<CommandId, CommandRecord>,
-    /// Journal sequence each durable record was written at.
-    sequences: BTreeMap<CommandId, LocalJournalSeq>,
+    records: LedgerSlab,
     /// Records a batch in flight writes, by its barrier: usually one, and
     /// several for a Sync that demotes what it leaves out (task-d11).
     staged: BTreeMap<BarrierId, Vec<(CommandId, CommandRecord)>>,
@@ -139,10 +306,9 @@ pub struct DurableLedger {
 
 impl DurableLedger {
     /// Empty ledger.
-    pub const fn new() -> Self {
+    pub fn new() -> Self {
         DurableLedger {
-            records: BTreeMap::new(),
-            sequences: BTreeMap::new(),
+            records: LedgerSlab::new(),
             staged: BTreeMap::new(),
             removals: BTreeMap::new(),
             swept_at: 0,
@@ -158,9 +324,10 @@ impl DurableLedger {
 
     /// A ledger seeded from durable rows (after a crash).
     pub fn restore(rows: impl IntoIterator<Item = (CommandId, CommandRecord)>) -> Self {
+        let mut records = LedgerSlab::new();
+        records.extend(rows);
         DurableLedger {
-            records: rows.into_iter().collect(),
-            sequences: BTreeMap::new(),
+            records,
             staged: BTreeMap::new(),
             removals: BTreeMap::new(),
             swept_at: 0,
@@ -193,26 +360,13 @@ impl DurableLedger {
         journal_seq: LocalJournalSeq,
     ) -> Option<CommandId> {
         for command in self.removals.remove(&barrier).unwrap_or_default() {
-            match self.sequences.get(&command) {
-                Some(seen) if *seen > journal_seq => {}
-                _ => {
-                    self.sequences.insert(command, journal_seq);
-                    self.records.remove(&command);
-                }
-            }
+            self.records.apply_durable(command, journal_seq, None);
         }
         let staged = self.staged.remove(&barrier)?;
         let first = staged.first().map(|(c, _)| *c);
         for (command, record) in staged {
-            match self.sequences.get(&command) {
-                // Strictly older completions are ignored; distinct batches
-                // never share a journal sequence.
-                Some(seen) if *seen > journal_seq => {}
-                _ => {
-                    self.sequences.insert(command, journal_seq);
-                    self.records.insert(command, record);
-                }
-            }
+            self.records
+                .apply_durable(command, journal_seq, Some(record));
         }
         first
     }
@@ -362,8 +516,7 @@ impl DurableLedger {
     /// batches are untouched: what is not durable yet is not the ledger's
     /// to forget.
     pub fn retain(&mut self, keep: impl Fn(&CommandId) -> bool) {
-        self.records.retain(|c, _| keep(c));
-        self.sequences.retain(|c, _| keep(c));
+        self.records.retain(&keep);
         self.owed.retain(|c| keep(c));
         self.bare_bindings.retain(|c, _| keep(c));
     }
@@ -453,7 +606,6 @@ impl DurableLedger {
     /// with no payload here, if any, for the owner to unbind.
     pub fn forget(&mut self, command: &CommandId) -> Option<RetryKey> {
         self.records.remove(command);
-        self.sequences.remove(command);
         self.bare_bindings.remove(command)
     }
 
@@ -1126,7 +1278,9 @@ mod tests {
                 );
                 if ledger.sweep_due(THRESHOLD) {
                     sweeps += 1;
-                    looked += ledger.len() as u64;
+                    // A sweep walks every slot, sequence-only ones and
+                    // all, so that is what it is charged (#403 review).
+                    looked += ledger.records.slots() as u64;
                     ledger.swept();
                 }
             }
@@ -1143,6 +1297,79 @@ mod tests {
     /// sweeps, each paid for by the executions since the last, and once
     /// the backlog has drained the ledger is back under the threshold.
     /// Counting growth alone, the ledger held all 2,000 for good.
+    /// task-d128 (#403 review): the ledger's slab against the two
+    /// ordered maps it replaced, over random completions, removals,
+    /// forgets and sweeps. After every step its records, their order,
+    /// its count and each command's sequence agree, every slot is
+    /// reached through the index, and no slot is a hole.
+    #[test]
+    fn the_ledger_slab_answers_as_the_two_maps_did_and_stays_dense() {
+        use alloc::collections::BTreeMap;
+        let all = rows(0, 48);
+        let mut slab = LedgerSlab::new();
+        let mut records: BTreeMap<CommandId, CommandRecord> = BTreeMap::new();
+        let mut sequences: BTreeMap<CommandId, LocalJournalSeq> = BTreeMap::new();
+        let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        for step in 0..20_000u64 {
+            let (c, r) = all[(next() % 48) as usize].clone();
+            let seq = LocalJournalSeq::new(1 + next() % 4_000).unwrap();
+            match next() % 8 {
+                0..=3 => {
+                    let record = (next() % 3 != 0).then_some(r);
+                    if sequences.get(&c).is_none_or(|seen| *seen <= seq) {
+                        sequences.insert(c, seq);
+                        match &record {
+                            Some(r) => records.insert(c, r.clone()),
+                            None => records.remove(&c),
+                        };
+                    }
+                    slab.apply_durable(c, seq, record);
+                }
+                4 => {
+                    records.insert(c, r.clone());
+                    slab.set_record(c, Some(r));
+                }
+                5 | 6 => {
+                    records.remove(&c);
+                    sequences.remove(&c);
+                    slab.remove(&c);
+                }
+                _ => {
+                    let cut = next() % 48;
+                    records.retain(|c, _| number(c) >= cut);
+                    sequences.retain(|c, _| number(c) >= cut);
+                    slab.retain(|c| number(c) >= cut);
+                }
+            }
+            assert!(
+                slab.iter()
+                    .map(|(c, r)| (*c, r.clone()))
+                    .eq(records.clone()),
+                "step {step}: records"
+            );
+            assert_eq!(slab.len(), records.len(), "step {step}");
+            let held: alloc::collections::BTreeSet<CommandId> =
+                records.keys().chain(sequences.keys()).copied().collect();
+            assert_eq!(
+                slab.slots(),
+                held.len(),
+                "step {step}: a hole or a stray slot"
+            );
+            for c in &held {
+                let &at = slab.index.get(c).expect("indexed");
+                let slot = &slab.slots[at as usize];
+                assert_eq!(slot.command, *c, "step {step}: index");
+                assert_eq!(slot.sequence, sequences.get(c).copied(), "step {step}");
+            }
+        }
+    }
+
     #[test]
     fn a_drained_backlog_is_reclaimed_by_its_executions() {
         const CAPACITY: u64 = 8;
@@ -1154,7 +1381,9 @@ mod tests {
             ledger.executed(rows(0, 1)[0].0);
             if ledger.sweep_due(THRESHOLD) {
                 sweeps += 1;
-                looked += ledger.len() as u64;
+                // A sweep walks every slot, sequence-only ones and
+                // all, so that is what it is charged (#403 review).
+                looked += ledger.records.slots() as u64;
                 let forgotten = executed.saturating_sub(CAPACITY);
                 ledger.retain(|c| number(c) >= forgotten);
                 ledger.swept();
