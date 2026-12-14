@@ -601,7 +601,8 @@ pub struct PublishPhases {
     pub sync: Duration,
     /// Appending the pointer, synced, and materializing it.
     pub append: Duration,
-    /// Retiring the prefix the pointer represents.
+    /// Retiring the prefix the pointer represents, and deleting the
+    /// journal's storage that held only it (task-d141).
     pub retire: Duration,
     /// For a pointer published on the journal worker (task-d66), from
     /// its queueing to its group being taken back: the wait for a group
@@ -1188,7 +1189,10 @@ struct Retired {
 /// it carries represents: only after the append, and only if it succeeded
 /// (Section 17.16.3, steps 3 and 4). On whichever thread has the journal.
 /// A retirement that fails leaves the pointer standing and the prefix to
-/// a later one.
+/// a later one. After a retirement the journal deletes the storage that
+/// held only retired records ([`JournalEngine::purge_retired`],
+/// task-d141), timed with the last retirement; a purge that fails has
+/// fail-stopped the journal, and the next append says so.
 fn write_group<J: JournalEngine>(
     journal: &mut J,
     group: &GroupWrite,
@@ -1207,6 +1211,11 @@ fn write_group<J: JournalEngine>(
                 retired: ok,
                 took: started.elapsed(),
             });
+        }
+        if let Some(last) = retired.iter_mut().rev().find(|r| r.retired) {
+            let started = Instant::now();
+            let _ = journal.purge_retired();
+            last.took += started.elapsed();
         }
     }
     GroupWritten {
@@ -2208,12 +2217,13 @@ impl<J: JournalEngine, E: LocalEngine> JournaledStore<J, E> {
         let stream = self.domains.get(&domain).expect("attached").origin.stream;
         let started = Instant::now();
         let lap = Lap::start(clock);
-        let retired = self
-            .journal
-            .as_mut()
-            .expect(HELD)
-            .retire_prefix(stream, pointer)
-            .is_ok();
+        let journal = self.journal.as_mut().expect(HELD);
+        let retired = journal.retire_prefix(stream, pointer).is_ok();
+        // The files that held only the retired prefix (task-d141). A purge
+        // that fails has fail-stopped the journal: the next append says so.
+        if retired {
+            let _ = journal.purge_retired();
+        }
         phases.retire = started.elapsed();
         thread.retire = lapped(lap);
         phases.thread = timed.then_some(thread);

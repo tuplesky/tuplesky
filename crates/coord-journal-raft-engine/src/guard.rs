@@ -90,12 +90,12 @@
 //!   answers `NotInitialized` (#211 re-review).
 //!
 //! **What it refuses that a crash can leave:**
-//! * a purge writes several batches to the `.rewrite` queue before it
-//!   syncs, so a crash inside one can leave a torn batch with another after
-//!   it. That is refused too; nothing in it is lost, since the append files
-//!   it rewrites are kept until it syncs, but the voter is recovered from
-//!   its peers. The journal's `maintain()`, which purges, has no production
-//!   caller yet, so this can't happen today;
+//! * nothing a purge leaves: it writes several batches to the `.rewrite`
+//!   queue before it syncs, so a crash inside the run could leave a torn
+//!   batch with another after it, which this guard would refuse. The
+//!   guard's writer syncs a rewrite file after each write
+//!   ([`GuardedWriter`], task-d141), so a rewrite file, like an append
+//!   file, has at most one unfinished write;
 //! * where a broken batch's header doesn't decode, the bytes after it are
 //!   searched, so a tenant's payload holding a whole batch's shape, in a
 //!   write torn inside its header's sector, is refused. So is a payload
@@ -132,8 +132,9 @@ use std::fmt;
 use std::io::{self, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
-use raft_engine::env::{FileSystem, Handle, Permission};
+use raft_engine::env::{FileSystem, Handle, Permission, WriteExt};
 
 /// Sector size the torn-write test splits at: the smallest a device
 /// writes atomically.
@@ -203,12 +204,40 @@ pub fn tail_refusal(e: &io::Error) -> Option<&TailRefused> {
 /// a torn tail.
 pub struct TailGuard<F: FileSystem> {
     inner: Arc<F>,
+    /// Set while the journal purges: a rewrite file's writes are then
+    /// synced one by one ([`GuardedWriter`]).
+    purging: Arc<AtomicBool>,
+    /// The lowest sequence of each queue (`QUEUE_SUFFIXES`' order) the
+    /// engine has read a file of (task-d141). Its open reads every file it
+    /// keeps, and only those: the files before a gap in a queue's sequence
+    /// it skips unread (`pipe_builder.rs`).
+    first_read: std::sync::Mutex<[Option<u64>; 2]>,
 }
 
 impl<F: FileSystem> TailGuard<F> {
     /// Guard `inner`.
     pub fn new(inner: Arc<F>) -> Self {
-        TailGuard { inner }
+        TailGuard {
+            inner,
+            purging: Arc::default(),
+            first_read: std::sync::Mutex::default(),
+        }
+    }
+
+    /// The lowest sequence of the queue whose files end in `suffix` that
+    /// the engine has read a file of, if it has read one (task-d141).
+    /// Right after the engine's open, every file of the queue below it is
+    /// one the engine skipped.
+    pub fn first_read(&self, suffix: &str) -> Option<u64> {
+        let queue = QUEUE_SUFFIXES.iter().position(|s| *s == suffix)?;
+        self.first_read
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)[queue]
+    }
+
+    /// Mark the start or the end of a purge (task-d141).
+    pub fn set_purging(&self, purging: bool) {
+        self.purging.store(purging, Ordering::SeqCst);
     }
 
     fn handle(&self, path: &Path, inner: F::Handle) -> GuardedHandle<F> {
@@ -230,7 +259,7 @@ pub struct GuardedHandle<F: FileSystem> {
 impl<F: FileSystem> FileSystem for TailGuard<F> {
     type Handle = GuardedHandle<F>;
     type Reader = F::Reader;
-    type Writer = F::Writer;
+    type Writer = GuardedWriter<F>;
 
     fn create<P: AsRef<Path>>(&self, path: P) -> io::Result<Self::Handle> {
         let inner = self.inner.create(path.as_ref())?;
@@ -270,11 +299,86 @@ impl<F: FileSystem> FileSystem for TailGuard<F> {
     }
 
     fn new_reader(&self, handle: Arc<Self::Handle>) -> io::Result<Self::Reader> {
+        if let Some((seq, suffix)) = handle
+            .path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .and_then(parse_log_name)
+            && let Some(queue) = QUEUE_SUFFIXES.iter().position(|s| *s == suffix)
+        {
+            let mut first = self
+                .first_read
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            first[queue] = Some(first[queue].map_or(seq, |f| f.min(seq)));
+        }
         self.inner.new_reader(handle.inner.clone())
     }
 
     fn new_writer(&self, handle: Arc<Self::Handle>) -> io::Result<Self::Writer> {
-        self.inner.new_writer(handle.inner.clone())
+        let rewrite = handle
+            .path
+            .file_name()
+            .is_some_and(|n| n.to_string_lossy().ends_with(REWRITE_SUFFIX));
+        Ok(GuardedWriter {
+            inner: self.inner.new_writer(handle.inner.clone())?,
+            sync_each_write: rewrite.then(|| (handle.inner.clone(), self.purging.clone())),
+        })
+    }
+}
+
+/// Suffix of the engine's rewrite-queue files.
+const REWRITE_SUFFIX: &str = ".rewrite";
+
+/// A writer under [`TailGuard`]. While the journal purges, a rewrite
+/// file's is synced after each write (task-d141).
+///
+/// The engine's purge writes its rewrite batches with no sync between
+/// them, and syncs once they are all written (`purge.rs`'s
+/// `rewrite_memtables`). A crash inside that run could leave a torn batch
+/// with a whole one after it, which the guard refuses as damage, and the
+/// voter would stay down over a purge that lost nothing: the append files
+/// those batches copy are deleted only after the run's sync. Synced
+/// write by write, a rewrite file has at most one unfinished write, its
+/// last, as an append file does under the adapter's synced groups, and
+/// the guard's rules hold for both queues. The cost is a sync a rewrite
+/// batch (at most 128 KiB), during a purge only. Outside one the engine
+/// writes a rewrite file only to give it its header, which it syncs
+/// itself.
+pub struct GuardedWriter<F: FileSystem> {
+    inner: F::Writer,
+    sync_each_write: Option<(Arc<F::Handle>, Arc<AtomicBool>)>,
+}
+
+impl<F: FileSystem> io::Write for GuardedWriter<F> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let n = self.inner.write(buf)?;
+        if let Some((handle, purging)) = &self.sync_each_write
+            && purging.load(Ordering::SeqCst)
+        {
+            handle.sync()?;
+        }
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+impl<F: FileSystem> Seek for GuardedWriter<F> {
+    fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+        self.inner.seek(pos)
+    }
+}
+
+impl<F: FileSystem> WriteExt for GuardedWriter<F> {
+    fn truncate(&mut self, offset: usize) -> io::Result<()> {
+        self.inner.truncate(offset)
+    }
+
+    fn allocate(&mut self, offset: usize, size: usize) -> io::Result<()> {
+        self.inner.allocate(offset, size)
     }
 }
 
@@ -357,10 +461,14 @@ fn later_file(path: &Path, seq: u64, suffix: &str) -> io::Result<bool> {
         return Ok(false);
     };
     for entry in std::fs::read_dir(dir)? {
-        let name = entry?.file_name();
+        let entry = entry?;
+        let name = entry.file_name();
+        // Only a regular file is one the engine reads (`pipe_builder.rs`
+        // skips anything else), so only one counts as a later file.
         if let Some((other, other_suffix)) = name.to_str().and_then(parse_log_name)
             && other_suffix == suffix
             && other > seq
+            && entry.path().is_file()
         {
             return Ok(true);
         }

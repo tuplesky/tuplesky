@@ -2586,6 +2586,8 @@ An indeterminate append/sync blocks dependent effects/admission. Definite guard 
 
 Bound backlog, retained bytes, per-domain transitions, memory indexes, rewrite and writer CPU. Do not let hot domains exhaust shared admission. Engine purge suggestions do not authorize loss of required history; Section 17.16 governs eligibility. Maintenance/checkpoints are budgeted and benchmarked. Under pressure backpressure, never evict unresolved acceptance state.
 
+**The journal engine's contract, as the storage claim states it (task-d141).** A failed sync inside a write panics in the pinned engine; the adapter turns that into a fail-stop (the appender's `ended`, the poisoned mutex), and a reopen validates every retained record. A purge runs after each retirement (`purge_retired`): it copies what is still live in the oldest files to the rewrite queue, syncing each rewrite write, deletes the files, and syncs the journal's directory before it returns, so a purge that returned has deleted its files for good. A crash before that sync can leave any of the deleted files in place: the engine reads the files after the last gap in their sequence, and their entries are retired by compactions it reads after them or held by the rewrite, so the reopen recovers the same retained records. Each rewrite write is synced so that a crash inside a purge leaves at most one unfinished write in the rewrite queue, as in the append queue, which is what the tail guard admits. A failed purge or directory sync fail-stops the journal like a failed write.
+
 <a id="s17-16"></a>
 ### 17.16 Replay and checkpoint correctness
 

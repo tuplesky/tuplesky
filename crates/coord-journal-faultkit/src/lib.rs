@@ -55,11 +55,12 @@
 //!   file's entry as durable when the first counted operation after that
 //!   sync begins. A crash at that sync loses the entry.
 //!
-//! A file the kit first sees already on disk has a durable entry. A delete
-//! is modelled as standing once it returns, which is kinder than a real
-//! filesystem: a purged file whose delete no directory sync covered can
-//! come back after a power loss. raft-engine syncs no directory after a
-//! purge, so that case is named, not modelled.
+//! A file the kit first sees already on disk has a durable entry. A
+//! delete is durable only once a directory sync covers it too (task-d141):
+//! until then a crash puts the file back as its crash image, under the
+//! name its durable entry has. raft-engine syncs no directory after a
+//! purge; the journal adapter's `maintain` syncs it once the purge
+//! returns, and a rotation's directory sync covers it as well.
 //!
 //! # Sync after a failed sync
 //!
@@ -291,6 +292,9 @@ pub struct Shared {
     /// The directory of a rotated file that has had its first sync: the
     /// pinned engine syncs it next, outside the kit.
     rotation_synced: Mutex<Option<PathBuf>>,
+    /// Files deleted since a directory sync last covered their directory
+    /// (task-d141), by the path a crash puts them back at.
+    deleted: Mutex<Files>,
 }
 
 impl Shared {
@@ -359,16 +363,36 @@ impl Shared {
             .collect()
     }
 
+    /// The deleted files a crash now would put back: deleted since a
+    /// directory sync last covered them (task-d141).
+    pub fn unsynced_deletes(&self) -> Vec<PathBuf> {
+        self.deleted.lock().unwrap().keys().cloned().collect()
+    }
+
     /// Freeze, then rewrite every tracked file on disk as its crash image
     /// under `tail`. Each file draws its own subset from `tail`'s seed and
     /// its position among the tracked files, so one seed covers every file.
     /// A file whose entry no directory sync covered is removed, or put
-    /// back under the name it was renamed from. Call it once the journal
-    /// that used this file system is dropped; the next journal opens the
-    /// files with a fresh [`FaultFs`].
+    /// back under the name it was renamed from. A file deleted since a
+    /// directory sync last covered it comes back, as its crash image
+    /// (task-d141). Call it once the journal that used this file system
+    /// is dropped; the next journal opens the files with a fresh
+    /// [`FaultFs`].
     pub fn materialize(&self, tail: Tail) -> io::Result<()> {
         self.crash();
         let files = self.files.lock().unwrap();
+        let deleted = self.deleted.lock().unwrap();
+        // Deleted files first: a live file of the same name, created
+        // since, is what the directory shows, and is written after.
+        for (i, (path, images)) in deleted.iter().enumerate() {
+            let images = images.lock().unwrap();
+            let tail = match tail {
+                Tail::Seeded(seed) => Tail::Seeded(seed ^ ((i as u64 + 1) << 40)),
+                Tail::SeededSectors(seed) => Tail::SeededSectors(seed ^ ((i as u64 + 1) << 40)),
+                other => other,
+            };
+            std::fs::write(path, apply_tail(&images, tail))?;
+        }
         for (i, (path, images)) in files.iter().enumerate() {
             let images = images.lock().unwrap();
             let tail = match tail {
@@ -403,13 +427,18 @@ impl Shared {
         Some(self.ops.fetch_add(1, Ordering::SeqCst) + 1)
     }
 
-    /// A directory sync of `dir` covered every entry in it.
+    /// A directory sync of `dir` covered every entry in it, deletions
+    /// among them.
     fn entries_durable(&self, dir: &Path) {
         for (path, images) in self.files.lock().unwrap().iter() {
             if path.parent() == Some(dir) {
                 images.lock().unwrap().entry = Entry::Durable;
             }
         }
+        self.deleted
+            .lock()
+            .unwrap()
+            .retain(|path, _| path.parent() != Some(dir));
     }
 
     /// Whether `dir` holds a tracked log file other than `except`.
@@ -867,6 +896,10 @@ impl FileSystem for FaultFs {
         let inner = self.inner.create(path)?;
         // A created file starts empty, whatever the path held before, and
         // its entry isn't durable until a directory sync covers it.
+        // raft-engine never reuses a file's name, so which of a deleted
+        // file and a new one of its name a crash would leave is not
+        // modelled: it leaves neither.
+        self.shared.deleted.lock().unwrap().remove(path);
         let rotated = path
             .parent()
             .is_some_and(|dir| self.shared.holds_another(dir, path));
@@ -902,7 +935,19 @@ impl FileSystem for FaultFs {
         let path = path.as_ref();
         let n = self.shared.begin_dir()?;
         self.inner.delete(path)?;
-        self.shared.files.lock().unwrap().remove(path);
+        // Until a directory sync covers the delete, a crash undoes it: the
+        // file comes back where its durable entry is. A file created since
+        // the last sync had no durable entry, so it stays gone.
+        if let Some(images) = self.shared.files.lock().unwrap().remove(path) {
+            let back = match &images.lock().unwrap().entry {
+                Entry::Durable => Some(path.to_path_buf()),
+                Entry::RenamedFrom(from) => Some(from.clone()),
+                Entry::Created => None,
+            };
+            if let Some(back) = back {
+                self.shared.deleted.lock().unwrap().insert(back, images);
+            }
+        }
         self.shared.record(Op::Dir {
             what: format!("delete {}", name(path)),
         });
