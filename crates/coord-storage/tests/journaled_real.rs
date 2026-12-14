@@ -117,6 +117,12 @@ fn executed(tag: u8, position: u64) -> [StoreUpdate; 2] {
 type Rows = Vec<(u16, Vec<u8>, Vec<u8>)>;
 
 /// Every row of every registered collection, in collection and key order.
+///
+/// Each key's tails (task-d116) are left out: a store that has lowered a
+/// record they can't follow holds them stale until its next attach
+/// rebuilds them, and one that attached since holds them rebuilt, so the
+/// two differ while both are right. An attached store's are checked
+/// against its own decided records instead ([`attached_rows`]).
 fn rows<E: coord_store_api::engine::LocalEngine>(
     store: &JournaledStore<RaftEngineJournal, E>,
     domain: DomainId,
@@ -139,6 +145,10 @@ fn rows<E: coord_store_api::engine::LocalEngine>(
                 )
                 .unwrap();
             for row in &page.rows {
+                if collection == Collection::ProtocolV1 && coord_storage::tails::in_region(&row.key)
+                {
+                    continue;
+                }
                 out.push((collection.id().0, row.key.clone(), row.value.clone()));
             }
             match page.rows.last() {
@@ -148,6 +158,30 @@ fn rows<E: coord_store_api::engine::LocalEngine>(
         }
     }
     out
+}
+
+/// [`rows`] of a store that has just attached: its tails are kept, and
+/// they are the fold of its decided records (task-d116).
+fn attached_rows<E: coord_store_api::engine::LocalEngine>(
+    store: &JournaledStore<RaftEngineJournal, E>,
+    domain: DomainId,
+) -> Vec<(u16, Vec<u8>, Vec<u8>)> {
+    let gated = store.reader(domain).unwrap().recovery_snapshot().unwrap();
+    let (projection, map) = (gated.view().view(), gated.view().map());
+    assert!(
+        coord_storage::tails::kept(map, projection).unwrap(),
+        "an attach leaves each key's tails kept"
+    );
+    let fold = coord_storage::tails::Fold::of_view(projection).unwrap();
+    let held: std::collections::BTreeMap<Vec<u8>, Vec<u8>> = coord_storage::tails::kept_rows(map)
+        .map(|(k, v)| (k.to_vec(), v.to_vec()))
+        .collect();
+    assert_eq!(
+        &held,
+        fold.rows(),
+        "the tails are the fold of the decided records"
+    );
+    rows(store, domain)
 }
 
 /// Journal a fixed workload of protocol transitions and application
@@ -250,7 +284,7 @@ fn run(dir: &Path, materialize_inline: bool) -> Vec<(u16, Vec<u8>, Vec<u8>)> {
     let recovered = next.frontiers(A).unwrap();
     assert_eq!(recovered.materialized(), recovered.durable());
     assert_eq!(next.status(A), Some(DomainStatus::Ready));
-    rows(&next, A)
+    attached_rows(&next, A)
 }
 
 /// One history of `steps` steps, written by a store over a real journal in
@@ -506,12 +540,18 @@ fn command(step: u64) -> coord_types::CommandId {
     coord_types::CommandId(Digest32([step as u8; 32]))
 }
 
-fn dependency(phase: coord_consensus::Phase) -> coord_consensus::CommandRecord {
+/// Step `step`'s record: a member of one key, depending on the step
+/// before, so each key's tails (task-d116) follow the chain.
+fn dependency(phase: coord_consensus::Phase, step: u64) -> coord_consensus::CommandRecord {
     coord_consensus::CommandRecord {
         phase,
-        deps: Vec::new(),
+        deps: if step > 1 {
+            vec![command(step - 1)]
+        } else {
+            Vec::new()
+        },
         keys: vec![b"k".to_vec()],
-        payload: None,
+        payload: Some(Digest32([0x5; 32])),
         paths: Vec::new(),
         path: Digest32([0x6; 32]),
         synced_seq: None,
@@ -533,7 +573,7 @@ fn protocol_updates(step: u64) -> Vec<StoreUpdate> {
             key: step.to_be_bytes().to_vec(),
             value: Some(vec![step as u8; 24]),
         },
-        dependency_update(epoch, &command(step), &dependency(Phase::PreAccept)).unwrap(),
+        dependency_update(epoch, &command(step), &dependency(Phase::PreAccept, step)).unwrap(),
         proposal_update(
             epoch,
             &command(step),
@@ -548,7 +588,12 @@ fn protocol_updates(step: u64) -> Vec<StoreUpdate> {
     ];
     if step > 1 {
         updates.push(
-            dependency_update(epoch, &command(step - 1), &dependency(Phase::Accept)).unwrap(),
+            dependency_update(
+                epoch,
+                &command(step - 1),
+                &dependency(Phase::Accept, step - 1),
+            )
+            .unwrap(),
         );
     }
     if step > 2 && step % 2 == 1 {
@@ -742,7 +787,7 @@ fn crash_matrix(replay: Option<DurableCadence>) {
         let recovered = next.frontiers(A).unwrap();
         assert_eq!(recovered.materialized(), recovered.durable());
         assert_eq!(next.status(A), Some(DomainStatus::Ready));
-        rows(&next, A)
+        attached_rows(&next, A)
     };
 
     // Under the replay profile the workload ends on working commits that
@@ -1032,7 +1077,7 @@ fn a_crash_anywhere_around_a_publication_under_the_replay_profile_continues_the_
                 "k={k} tail={tail:?}: the journal lost a record the crashed run materialized"
             );
             assert_eq!(
-                Some(&unstamped(rows(&next, A))),
+                Some(&unstamped(attached_rows(&next, A))),
                 reference.get(&head),
                 "k={k} tail={tail:?}: the recovered projection is the journal's state at {head}"
             );

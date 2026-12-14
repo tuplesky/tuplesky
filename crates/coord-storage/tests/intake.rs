@@ -1508,6 +1508,18 @@ fn a_commit_lowered_as_one_batch_writes_what_lowering_a_row_at_a_time_writes() {
     );
 }
 
+/// How many `protocol_v1` rows `all` holds: each key's tails' rows
+/// (task-d116) if `tails`, else every other.
+fn protocol_rows(all: &AllRows, tails: bool) -> usize {
+    all[Collection::ALL
+        .iter()
+        .position(|c| *c == Collection::ProtocolV1)
+        .unwrap()]
+    .iter()
+    .filter(|(k, _)| coord_storage::tails::in_region(k) == tails)
+    .count()
+}
+
 /// How many rows `all` holds in `collection`.
 fn rows_in(all: &AllRows, collection: Collection) -> usize {
     all[Collection::ALL
@@ -1545,10 +1557,12 @@ fn a_payload_and_its_execution_in_one_commit_lower_as_one_batch_as_a_row_at_a_ti
             rows_in(&rows, Collection::PayloadV1),
             rows_in(&rows, Collection::PendingPayloadV1),
             rows_in(&rows, Collection::DecidedV1),
-            rows_in(&rows, Collection::ProtocolV1),
+            protocol_rows(&rows, false),
+            protocol_rows(&rows, true),
         ],
-        [1, 1, 0, 1, 0],
-        "executed rows, payloads moved, none pending, decided records moved, none left by command"
+        [1, 1, 0, 1, 0, 2],
+        "executed rows, payloads moved, none pending, decided records moved, none left by command, \
+         the key's tail and its record (task-d116)"
     );
 }
 
@@ -1576,10 +1590,12 @@ fn a_late_dependency_row_after_an_execution_in_one_commit_lowers_as_one_batch_as
             rows_in(&rows, Collection::PayloadV1),
             rows_in(&rows, Collection::PendingPayloadV1),
             rows_in(&rows, Collection::DecidedV1),
-            rows_in(&rows, Collection::ProtocolV1),
+            protocol_rows(&rows, false),
+            protocol_rows(&rows, true),
         ],
-        [1, 1, 0, 1, 0],
-        "executed rows, payloads moved, none pending, decided records moved, none left by command"
+        [1, 1, 0, 1, 0, 2],
+        "executed rows, payloads moved, none pending, decided records moved, none left by command, \
+         the key's tail and its record (task-d116)"
     );
 }
 
@@ -1608,10 +1624,29 @@ fn a_decided_record_moved_in_the_commit_that_wrote_it_lowers_as_one_batch_as_a_r
             rows_in(&rows, Collection::PayloadV1),
             rows_in(&rows, Collection::PendingPayloadV1),
             rows_in(&rows, Collection::DecidedV1),
-            rows_in(&rows, Collection::ProtocolV1),
+            protocol_rows(&rows, false),
+            protocol_rows(&rows, true),
         ],
-        [2, 2, 0, 2, 0],
-        "executed rows, payloads moved, none pending, decided records moved, none left by command"
+        [2, 2, 0, 2, 0, 2],
+        "executed rows, payloads moved, none pending, decided records moved, none left by command, \
+         the key's tail and its record (task-d116)"
+    );
+    // The second command depends on the first: it is the key's one tail
+    // (task-d116), and the first's record has gone from the map.
+    let protocol = &rows[Collection::ALL
+        .iter()
+        .position(|c| *c == Collection::ProtocolV1)
+        .unwrap()];
+    let tails = protocol
+        .iter()
+        .find(|(k, _)| *k == coord_storage::tails::tails_key(epoch().to_be_bytes(), b"k"))
+        .map(|(_, v)| coord_storage::tails::decode_tails(v).unwrap());
+    assert_eq!(
+        tails,
+        Some(vec![coord_storage::tails::Tail {
+            position: ExecutionPosition::new(2).unwrap(),
+            command: c2,
+        }])
     );
 }
 

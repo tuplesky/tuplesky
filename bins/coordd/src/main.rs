@@ -2203,11 +2203,18 @@ fn boot_line(
                 ms(r.took),
             )
         });
+    // Each key's tails, rebuilt only when the map's were not kept
+    // (task-d116): `tails_rebuilt` is absent otherwise.
+    let tails = replayed
+        .and_then(|r| r.tails_rebuilt.map(|n| (n, r.tails_rebuild)))
+        .map_or_else(String::new, |(n, took)| {
+            format!(" tails_rebuild_ms={:.1} tails_rebuilt={n}", ms(took))
+        });
     format!(
         "boot journal_open_ms={:.1} projection_open_ms={:.1} baseline_ms={:.1} guard_scan_ms={:.1} \
 attach_ms={:.1} intake_index_ms={intake:.1} intake_entries={entries} key_index_ms={keys:.1} \
 key_versions={versions} recovery_replay_ms={recovery:.1} recovery_rows={rows} \
-replay_ms={replay:.1} voter_ms={:.1} total_ms={:.1}",
+replay_ms={replay:.1}{tails} voter_ms={:.1} total_ms={:.1}",
         ms(phases.journal_open),
         ms(phases.projection_open),
         ms(phases.baseline),

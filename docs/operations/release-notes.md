@@ -3,6 +3,25 @@
 What an operator should know about a build before running it. The
 newest entry comes first.
 
+## After alpha-rc1: each key's latest commands are kept for the restart
+
+The first step of a restart that reads only what it keeps (task-d116).
+Each key's latest executed commands, the ones a restarted voter resumes
+the key's path log from, are now kept in the recovery map as their
+records move, and carried by the local image. The restart still reads
+every record until the second step lands.
+
+- **Upgrading.** The first boot on this build rebuilds them from the
+  decided records it already holds: no wipe, and no format change. It
+  takes about one read of every decided record, once.
+- **Afterwards.** A later change to a decided record that they can't
+  follow (a rewrite into a later epoch, which a membership change makes,
+  or a delete) makes the next boot rebuild them again, once.
+- **What to watch.** The `boot` line shows `tails_rebuild_ms` and
+  `tails_rebuilt` (rows) only on a boot that rebuilt them. A store whose
+  decided records don't decode, or a kept tail with no record, stops the
+  node as a corrupt store, as any other storage failure does.
+
 ## After alpha-rc1: a compaction deletes the versions below its floor
 
 A `Compact` used to raise the retention floor and delete nothing, so

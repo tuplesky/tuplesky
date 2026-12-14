@@ -144,6 +144,16 @@ impl Frontier {
         self.diverting.store(true, Ordering::Release);
     }
 
+    /// Lay `delta` over the recovery map at its own stamp: an attach's
+    /// rebuild of each key's tails (task-d116), before the domain serves
+    /// anything, so no view has pinned the map it changes.
+    pub(crate) fn amend_recovery(&self, delta: crate::recovery_map::RecoveryDelta) {
+        self.versions().clear();
+        let mut map = self.recovery_mut();
+        let stamp = map.stamp();
+        map.publish(delta, stamp);
+    }
+
     /// Whether the recovery map stands in for the projection's rows of
     /// its collections (the journaled store).
     pub fn diverting(&self) -> bool {

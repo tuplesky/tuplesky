@@ -226,6 +226,11 @@ pub mod meta_fields {
     /// names a new generation. A checkpoint image carries it with the
     /// other metadata, so a node reinstalled from its own image keeps it.
     pub const STORE_INSTANCE: &[u8] = b"store_instance";
+    /// The journal sequence of the last record whose lowering could not
+    /// keep each key's tails in the recovery map (task-d116): eight bytes,
+    /// big-endian. An attach whose map was last rebuilt below it rebuilds
+    /// them from `decided_v1`. Node-private, as the rest of `meta_v1`.
+    pub const TAILS_STALE_AT: &[u8] = b"tails_stale_at";
 }
 
 #[cfg(test)]

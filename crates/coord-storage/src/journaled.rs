@@ -874,6 +874,14 @@ pub struct Replayed {
     pub recovery_replay: Duration,
     /// Rows in the recovery map once the attach is done.
     pub recovery_rows: usize,
+    /// Each key's tails rows the attach rebuilt from `decided_v1`
+    /// (task-d116), if it rebuilt them: the map's were not kept past the
+    /// projection's last stale record, or it had none (an image an alpha
+    /// build published, or none at all).
+    pub tails_rebuilt: Option<usize>,
+    /// How long that rebuild took: it grows with history, and runs only
+    /// after a change to a decided record the lowering could not follow.
+    pub tails_rebuild: Duration,
 }
 
 impl Replayed {
@@ -1666,6 +1674,8 @@ impl<J: JournalEngine, E: LocalEngine> JournaledStore<J, E> {
                 recovery_from: baseline,
                 recovery_replay: Duration::ZERO,
                 recovery_rows: 0,
+                tails_rebuilt: None,
+                tails_rebuild: Duration::ZERO,
             },
             checkpoint: None,
             held_since: None,
@@ -1690,9 +1700,12 @@ impl<J: JournalEngine, E: LocalEngine> JournaledStore<J, E> {
             self.limits,
             self.profile,
         )?;
-        state.replayed.recovery_rows = state.gate.recovery().len();
         state.replayed.through = state.frontiers.materialized();
         state.replayed.took = started.elapsed();
+        let started = Instant::now();
+        state.replayed.tails_rebuilt = Self::rebuild_tails(&state)?;
+        state.replayed.tails_rebuild = started.elapsed();
+        state.replayed.recovery_rows = state.gate.recovery().len();
         // Replay moved the projection forward, so the application
         // frontiers have to describe the recovered history rather than
         // the projection as it was found. Leaving them at the pre-replay
@@ -1789,6 +1802,24 @@ impl<J: JournalEngine, E: LocalEngine> JournaledStore<J, E> {
     /// names, which the replay brings from the image's frontier to the
     /// projection's: so those rows are there, and a row the lowering would
     /// write to it is dropped, not read back.
+    /// Rebuild each key's tails in the recovery map from the projection's
+    /// decided records (task-d116; design Section 17.18, point 2), unless
+    /// the map's are kept past the projection's last stale record: after
+    /// the replay, before the domain serves anything. Returns the rows
+    /// rebuilt, if it rebuilt them.
+    fn rebuild_tails(domain: &Domain<E>) -> Result<Option<usize>, JournaledError> {
+        let snapshot = domain.reader.snapshot()?;
+        let map = domain.gate.recovery().clone();
+        if crate::tails::kept(&map, &snapshot)? {
+            return Ok(None);
+        }
+        let past = crate::tails::stale_at(&snapshot)?.unwrap_or(0);
+        let fold = crate::tails::Fold::of_view(&snapshot)?;
+        let rows = fold.rows().len();
+        domain.gate.amend_recovery(fold.into_delta(&map, past));
+        Ok(Some(rows))
+    }
+
     fn replay_recovery(
         journal: &J,
         domain: &mut Domain<E>,
