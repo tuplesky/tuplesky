@@ -398,8 +398,13 @@ if [ "$swiftpaxos_beside" = true ]; then
   for step in ${sweep:-$concurrency}; do
     swiftpaxos_steps+="${swiftpaxos_steps:+ }$(raise_register "$step")"
   done
-  if [ "$nemesis" != none ]; then
-    echo "::error::swiftpaxos beside runs without faults; give nemesis none, not $nemesis" >&2
+  # lag-follower and wipe-leader set nemesis to none for the harness, but
+  # they are faults all the same.
+  faults_asked=$nemesis
+  if [ -n "$lag_follower" ]; then faults_asked=lag-follower:$lag_follower; fi
+  if [ -n "$wipe_leader" ]; then faults_asked=wipe-leader:$wipe_leader; fi
+  if [ "$faults_asked" != none ]; then
+    echo "::error::swiftpaxos beside runs without faults; give nemesis none, not $faults_asked" >&2
     exit 1
   fi
   # Beside the one run or each sweep step; a pair job's loop has no place

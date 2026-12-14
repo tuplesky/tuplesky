@@ -8,11 +8,12 @@ import unittest
 SCRIPT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "jepsen_scenario.sh")
 
 
-def scenario(nemesis, time_limit=""):
-    """Runs the script for the faults scenario; returns (exit code, settings, stderr)."""
+def scenario(nemesis, time_limit="", name="faults", **inputs):
+    """Runs the script for a scenario (faults by default) with these inputs
+    (IN_*); returns (exit code, settings, stderr)."""
     with tempfile.NamedTemporaryFile("r", suffix=".env") as out:
-        env = {"PATH": os.environ["PATH"], "SCENARIO": "faults", "IN_NEMESIS": nemesis,
-               "IN_TIME_LIMIT": time_limit, "GITHUB_ENV": out.name}
+        env = {"PATH": os.environ["PATH"], "SCENARIO": name, "IN_NEMESIS": nemesis,
+               "IN_TIME_LIMIT": time_limit, "GITHUB_ENV": out.name, **inputs}
         done = subprocess.run(["bash", SCRIPT], env=env, capture_output=True, text=True)
         settings = dict(line.split("=", 1) for line in out.read().splitlines() if "=" in line)
     return done.returncode, settings, done.stderr
@@ -64,6 +65,17 @@ class WipeLeaderTests(unittest.TestCase):
             code, _, err = scenario(nemesis)
             self.assertEqual(code, 1, nemesis)
             self.assertIn("cell of its own", err)
+
+    def test_no_wipe_beside_swiftpaxos(self):
+        # SwiftPaxos beside runs fault-free; the wipe (and the lag cell)
+        # set the harness's nemesis to none but are faults all the same.
+        sweep = {"IN_CONCURRENCY": "10,20", "IN_SWIFTPAXOS": "beside"}
+        for nemesis in ("wipe-leader:60", "lag-follower:10", "kill"):
+            code, _, err = scenario(nemesis, name="throughput", **sweep)
+            self.assertEqual(code, 1, nemesis)
+            self.assertIn(f"swiftpaxos beside runs without faults; give nemesis none, not {nemesis}", err)
+        code, settings, _ = scenario("none", name="throughput", **sweep)
+        self.assertEqual((code, settings["SWIFTPAXOS_BESIDE"]), (0, "true"))
 
     def test_no_wipe_without_the_cell(self):
         code, settings, _ = scenario("")
