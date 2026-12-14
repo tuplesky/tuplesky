@@ -212,6 +212,11 @@ pub struct CatchUpPaths {
     pub stale_unasked: u64,
     /// Pages of which nothing was taken.
     pub empty: u64,
+    /// Answers to this replica's latest ask that carry no command and say
+    /// the donor executed no further than where it asked from (#312
+    /// finding 3): positive evidence that the donor has nothing past it,
+    /// where silence was only the absence of a page.
+    pub level: u64,
     /// Pages taken in part: an entry out of place or not whole ended
     /// them, or the page was past this replica's own bounds, a page's
     /// commands and bytes. Cut at those bounds, the chain goes on at once
@@ -252,6 +257,7 @@ impl CatchUpPaths {
         self.taken_stale += other.taken_stale;
         self.stale_unasked += other.stale_unasked;
         self.empty += other.empty;
+        self.level += other.level;
         self.cut_short += other.cut_short;
         self.stopped_ballot += other.stopped_ballot;
         self.stopped_stale += other.stopped_stale;

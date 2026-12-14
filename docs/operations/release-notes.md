@@ -33,6 +33,47 @@ loop, and with it the voter's writes, votes and elections, for about
   each. The transport's budgets bound the bytes a node holds, not each
   client's share of them.
 
+## After alpha-rc1: a voter asks for catch-up until a donor answers
+
+Alpha limit 10 is answered (#312 finding 3, #390, task-d146).
+
+- **A donor says when it has nothing.** A voter asked for executed
+  history past its own frontier answers with its frontier and no
+  command, where it used to answer nothing. Silence now only ever means
+  an ask or an answer was lost.
+- **The probe ends on an answer, not on silence.** A voter probes after
+  it starts, whatever it holds. Before, a round of every voter with no
+  page ended the probe, so a restarted voter holding nothing whose asks
+  were all lost stayed behind until the next write. Now it goes on
+  asking, every 10 s after the first round, until a donor answers with a
+  page or with its frontier.
+- **A link that comes back reopens the probe.** When both of a voter's
+  links to another voter are held again after they were not, it probes
+  again within a second, whatever it holds. Links that keep coming back
+  never hold an ask off. Before, a voter healed from a
+  partition asked again only if it held work it could not execute and
+  its frontier stood still: one that crept up on the leader's re-sends a
+  few commands at a time counted as keeping up, and took about 105 s to
+  reach the leader in run 47479902317 (alpha-rc1's Jepsen pass, #356).
+- **A level check.** A voter level with the others and holding nothing
+  asks once a minute, so a voter that fell behind with nothing to show
+  it finds out within a minute even if no link went down.
+- **Asks that cannot go are not counted.** An ask the voter would not
+  send, while it is not synchronized with an election's winner for
+  instance, no longer counts as one gone unanswered.
+- **The cost.** One small ask and answer after each reconnect, and one a
+  minute from an idle follower. The catch-up paths line gains `level=`,
+  the answers that said a donor had nothing past the ask.
+- **Upgrade.** A voter on an older build takes the new answer as an
+  empty page, which also ends its check of what it executed since it
+  booted against a donor's, so move voters to the new build together. A
+  donor on an older build still answers nothing, so a newer voter asking
+  it probes every 10 s until a newer donor answers.
+- **What is left.** A voter whose links never dropped, holding less
+  than a page and executing the leader's re-sends a few at a time,
+  still counts as keeping up until its frontier stands still for a
+  second.
+
 ## After alpha-rc1: range reads past 10,000 keys are served
 
 A range read loads only the rows its page returns and counts the rest
@@ -273,7 +314,9 @@ These are the limits alpha ships with. Each has its own entry below.
     voter holds no work it can't execute, it stops asking until it does,
     which the next command gives it. In a domain with no writes it stays
     behind until one comes. A voter that holds such work keeps asking.
-    See "a restarted voter's catch-up".
+    See "a restarted voter's catch-up". Builds after alpha-rc1 ask until
+    a donor answers, and ask again when a link comes back; see "a voter
+    asks for catch-up until a donor answers".
 11. **A flood of connections without a client certificate can turn
     other certificate-less clients away.** Such connections share 64
     places before they bind. A place is held for at most 5 s while the
@@ -579,8 +622,10 @@ behind voter's frontend, which can't confirm that its store holds what
 the domain committed, refuses binds as stale (see "a voter's policy is
 bounded in staleness").
 
-The fix is planned for beta: positive evidence of each donor's frontier,
-a bounded periodic retry, and asking again on reconnect.
+Builds after alpha-rc1 fix it: a donor with nothing past the ask says
+so, the probe goes on every 10 s until one answers, and a voter probes
+again when a link comes back and once a minute while it holds nothing.
+See "a voter asks for catch-up until a donor answers".
 
 ## Alpha: connections without a client certificate (#334)
 

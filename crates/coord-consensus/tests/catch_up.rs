@@ -1741,6 +1741,62 @@ fn every_silent_end_of_an_ask_or_a_page_is_counted() {
     );
 }
 
+/// #312 finding 3: a donor with nothing past the ask answers with no
+/// command and its own frontier, where it was silent. Answering the
+/// latest ask, at where it asked from or below, that counts as `level`:
+/// the evidence `coordd`'s pacer ends a probe on. It changes nothing
+/// else -- no page taken, no chain, nothing in hand -- and one answering
+/// an earlier ask is ignored as any page not where the voter asked from.
+/// A page with no command and a frontier past the ask is still `empty`.
+#[test]
+fn a_donors_word_that_it_has_nothing_past_the_ask_is_counted_as_level() {
+    let (mut cluster, _) = left_behind(5);
+    cluster.serve = false;
+    let after = cluster.follower(4).executed_through();
+    cluster.ask(4);
+    let before = paths(&cluster);
+    let counts = cluster.follower(4).catch_up_counts();
+    let level =
+        |after: ExecutionPosition, through: ExecutionPosition| ProtocolMessage::CatchUpPage {
+            ballot: ballot0(),
+            after,
+            through,
+            entries: Vec::new(),
+        };
+    // At the ask, from the leader and from another voter.
+    cluster.deliver_page(4, 0, &level(after, after));
+    cluster.deliver_page(4, 1, &level(after, after));
+    // Answering where r4 did not ask from.
+    let elsewhere = after.checked_next().unwrap();
+    cluster.deliver_page(4, 0, &level(elsewhere, elsewhere));
+    // From a stranger.
+    cluster.deliver_page(4, 9, &level(after, after));
+    let now = paths(&cluster);
+    assert_eq!(
+        (
+            now.level - before.level,
+            now.ignored_after - before.ignored_after,
+            now.dropped_sender - before.dropped_sender,
+            now.empty - before.empty
+        ),
+        (2, 1, 1, 0),
+        "{now:?}"
+    );
+    assert_eq!(cluster.follower(4).catch_up_counts(), counts);
+    assert!(!cluster.follower(4).catching_up());
+    assert!(!cluster.follower(4).catch_up_chain_open());
+    assert_eq!(cluster.follower(4).executed_through(), after);
+    // No command, but a frontier past the ask: not level.
+    let ahead = ExecutionPosition::new(after.get() + 5).unwrap();
+    cluster.deliver_page(4, 0, &level(after, ahead));
+    let now = paths(&cluster);
+    assert_eq!(
+        (now.level - before.level, now.empty - before.empty),
+        (2, 1),
+        "{now:?}"
+    );
+}
+
 impl Cluster {
     /// A page from r0 at `after` of its first `n` commands, as if r0 had
     /// executed no further: taken whole, it is not followed by an ask.
