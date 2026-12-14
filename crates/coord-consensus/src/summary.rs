@@ -107,6 +107,15 @@ struct LedgerSlot {
     sequence: Option<LocalJournalSeq>,
 }
 
+impl LedgerSlot {
+    /// Replace the record: how the ledger's record count moves with it.
+    fn replace(&mut self, record: Option<CommandRecord>) -> isize {
+        let delta = (record.is_some() as isize) - (self.record.is_some() as isize);
+        self.record = record;
+        delta
+    }
+}
+
 impl LedgerSlab {
     fn new() -> Self {
         Self {
@@ -167,9 +176,7 @@ impl LedgerSlab {
 
     /// Set `command`'s record, leaving its sequence as it is.
     fn set_record(&mut self, command: CommandId, record: Option<CommandRecord>) {
-        let slot = self.slot(command);
-        let delta = (record.is_some() as isize) - (slot.record.is_some() as isize);
-        slot.record = record;
+        let delta = self.slot(command).replace(record);
         self.records = self.records.wrapping_add_signed(delta);
     }
 
@@ -188,7 +195,8 @@ impl LedgerSlab {
             return;
         }
         slot.sequence = Some(journal_seq);
-        self.set_record(command, record);
+        let delta = slot.replace(record);
+        self.records = self.records.wrapping_add_signed(delta);
     }
 
     /// Forget the slot at `slot`: the last slot takes its place.
@@ -1314,7 +1322,7 @@ mod tests {
             match next() % 8 {
                 0..=3 => {
                     let record = (next() % 3 != 0).then_some(r);
-                    if !sequences.get(&c).is_some_and(|seen| *seen > seq) {
+                    if sequences.get(&c).is_none_or(|seen| *seen <= seq) {
                         sequences.insert(c, seq);
                         match &record {
                             Some(r) => records.insert(c, r.clone()),
