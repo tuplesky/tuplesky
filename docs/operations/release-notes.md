@@ -201,8 +201,11 @@ bytes, not only by count (#312 finding 5).
   a connection's window can fill with the bytes of frames still waiting
   for a share, so a frame holding one cannot get the rest of its bytes.
   The frame deadline (10 s) then ends the wait and closes that
-  connection. It takes more frames under way at once than the budget and
-  that window hold together: with defaults, 64 MiB plus 4 to 16 MiB.
+  connection. The wait can come whenever frames waiting for receive
+  credit fill a connection's window. The 64 MiB budget is shared by
+  every connection's readers and includes the control lane's 2 MiB
+  reserve, so the credit left for one connection can be far less, and
+  no total of frames under way is safe.
 
 ## After alpha-rc1: a caller proves its address before it takes a place
 
