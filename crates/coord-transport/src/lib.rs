@@ -47,7 +47,7 @@ pub mod lane;
 pub mod sched;
 pub mod udp;
 
-pub use budget::{Budget, BudgetError, BudgetLimits};
+pub use budget::{Budget, BudgetError, BudgetLimits, Resident};
 pub use config::{
     ALPN_API, ALPN_PEER, AckFrequency, Class, ClientIdentity, Congestion, Limits, LocalIdentity,
     Reordering, TlsProfile,

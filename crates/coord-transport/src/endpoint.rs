@@ -25,12 +25,12 @@ use rustls_pki_types::{CertificateDer, PrivateKeyDer};
 use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, mpsc};
 use tokio::time::{timeout, timeout_at};
 
-use crate::budget::{Budget, BudgetError, BytesPermit, Opens};
+use crate::budget::{Budget, BudgetError, BytesPermit, Opens, Resident};
 use crate::config::{ALPN_API, ALPN_PEER, Class, Limits, LocalIdentity, TlsProfile};
 use crate::frames::{
     Admit, CAPABILITY_FRAMES_PER_STREAM, ControlStream, FrameError, FrameStream,
     KIND_PEER_EVIDENCE, MAX_FRAMES_PER_STREAM, PEER_EVIDENCE_VERSION, read_admitted,
-    read_frame_within,
+    read_frame_held, read_frame_within,
 };
 use crate::gate::{
     AddressPlace, AddressPlaces, BIND_REFUSED, BIND_UNAVAILABLE, BindCheck, BindGate,
@@ -544,7 +544,9 @@ pub enum SendError {
         /// Bytes the lane may hold at most.
         limit: usize,
     },
-    /// The destination's queue for this group and lane is at its depth.
+    /// The destination's queue for this group and lane is at its depth,
+    /// or the bytes queued for the destination or the node are at their
+    /// budget ([`crate::BudgetLimits::queued_bytes`]).
     QueueFull {
         /// Lane.
         lane: Lane,
@@ -643,6 +645,15 @@ struct Peer {
     unbound: Mutex<Option<Unbound>>,
     /// Woken when the connection binds.
     bound: Notify,
+}
+
+/// An event waiting for the runtime, with the receive budget its frame
+/// holds until the runtime takes it (#312 finding 5): a frame read whole
+/// is still resident while it waits in a lane's queue, so the budget, and
+/// not only the queue's depth, bounds what the queues hold.
+struct Emitted {
+    event: TransportEvent,
+    _held: Option<BytesPermit>,
 }
 
 /// What an API connection without a certificate holds until it binds.
@@ -947,6 +958,11 @@ impl PathReading {
 /// Everything shared by the lanes to one destination.
 struct Link {
     budget: Budget,
+    /// Bytes of frames queued for this destination and not yet in flight
+    /// (#312 finding 5; [`BudgetLimits::queued_bytes`]).
+    ///
+    /// [`BudgetLimits::queued_bytes`]: crate::BudgetLimits::queued_bytes
+    queued: Budget,
     opens: Opens,
     lanes: [Mutex<LaneState>; 4],
     notify: [Notify; 4],
@@ -966,6 +982,7 @@ impl Link {
                 limits.budget.destination_bytes,
                 limits.budget.control_reserve,
             ),
+            queued: Budget::new(limits.budget.queued_bytes, limits.budget.control_reserve),
             opens: Opens::new(limits.budget.max_opens),
             lanes: [
                 lane_state(&limits.lanes[0]),
@@ -1108,12 +1125,24 @@ struct Shared {
     capabilities: Vec<u16>,
     limits: Limits,
     binder: Arc<dyn IdentityBinder>,
-    events: [mpsc::Sender<TransportEvent>; 4],
+    events: [mpsc::Sender<Emitted>; 4],
     peers: Mutex<HashMap<ConnectionId, Arc<Peer>>>,
     links: Mutex<HashMap<LinkKey, Arc<Link>>>,
     node_budget: Arc<Budget>,
-    /// Bytes of frames being received, across every stream (task-d26).
+    /// Bytes of frames being received, across every stream (task-d26),
+    /// held until the runtime takes the event that carries the frame
+    /// (#312 finding 5).
     receive_budget: Budget,
+    /// Bytes of frames queued across every destination and not yet in
+    /// flight (#312 finding 5).
+    node_queued: Budget,
+    /// Bytes of answers being read by [`Transport::request`], apart from
+    /// `receive_budget` (#406 review): the frames that budget holds wait
+    /// for the runtime, which may be the caller now waiting on this
+    /// answer and taking no events until it comes, so an answer read
+    /// under the same budget could wait on frames only its own caller
+    /// can free. As large as `receive_bytes`, with the same reserve.
+    reply_budget: Budget,
     next: AtomicU64,
     /// What went between this node and its peers (task-d62).
     traffic: Traffic,
@@ -1224,12 +1253,21 @@ impl Shared {
     /// will, is dropped rather than wait on the runtime with its accept
     /// permit held.
     fn try_emit(&self, event: TransportEvent) {
-        let _ = self.events[event.lane().index()].try_send(event);
+        let _ = self.events[event.lane().index()].try_send(Emitted { event, _held: None });
     }
 
     async fn emit(&self, event: TransportEvent) {
+        self.emit_held(event, None).await;
+    }
+
+    /// [`Self::emit`], with the receive budget the event's frame was read
+    /// under: it stays held while the event waits for the runtime, and
+    /// while this waits for room in the queue (#312 finding 5).
+    async fn emit_held(&self, event: TransportEvent, held: Option<BytesPermit>) {
         // A closed receiver means the runtime is gone; dropping is fine.
-        let _ = self.events[event.lane().index()].send(event).await;
+        let _ = self.events[event.lane().index()]
+            .send(Emitted { event, _held: held })
+            .await;
     }
 
     /// Which link a connection belongs to.
@@ -1404,7 +1442,7 @@ impl Shared {
 pub struct Transport {
     endpoint: quinn::Endpoint,
     shared: Arc<Shared>,
-    events: [mpsc::Receiver<TransportEvent>; 4],
+    events: [mpsc::Receiver<Emitted>; 4],
     lane_transport: [Arc<quinn::TransportConfig>; 4],
     socket_buffers: crate::udp::SocketBuffers,
 }
@@ -1806,6 +1844,11 @@ impl Transport {
                 limits.budget.control_reserve,
             )),
             receive_budget: Budget::new(limits.budget.receive_bytes, limits.budget.control_reserve),
+            node_queued: Budget::new(
+                limits.budget.node_queued_bytes,
+                limits.budget.control_reserve,
+            ),
+            reply_budget: Budget::new(limits.budget.receive_bytes, limits.budget.control_reserve),
             next: AtomicU64::new(1),
             traffic: Traffic::default(),
             accept_permits: Arc::new(Semaphore::new(limits.max_connections.max(1))),
@@ -2003,13 +2046,14 @@ impl Transport {
     /// `None` once the endpoint is gone.
     pub async fn next_event(&mut self) -> Option<TransportEvent> {
         let [c, u, w, b] = &mut self.events;
-        tokio::select! {
+        let emitted = tokio::select! {
             biased;
             e = c.recv() => e,
             e = u.recv() => e,
             e = w.recv() => e,
             e = b.recv() => e,
-        }
+        };
+        emitted.map(|e| e.event)
     }
 
     /// Whether an event is waiting to be taken (task-d115, lever 8). A
@@ -2021,7 +2065,7 @@ impl Transport {
 
     /// The next event of one lane only; other lanes are left untouched.
     pub async fn next_event_in(&mut self, lane: Lane) -> Option<TransportEvent> {
-        self.events[lane.index()].recv().await
+        self.events[lane.index()].recv().await.map(|e| e.event)
     }
 
     /// Open a `lane` connection to `addr` as `local_role`, expecting the
@@ -2144,10 +2188,23 @@ impl Transport {
                         });
                     }
                 }
+                // Its bytes are held from here until they are admitted
+                // in flight (#312 finding 5): a queue at its bytes is
+                // full, whatever its count.
+                let Some(resident) =
+                    Resident::try_new(&link.queued, &self.shared.node_queued, lane, bytes)
+                else {
+                    state.stats.refused += 1;
+                    return Err(Refused {
+                        error: SendError::QueueFull { lane },
+                        frame,
+                    });
+                };
                 let result = state.queue.push_or_return(Queued {
                     group,
                     frame,
                     enqueued: now,
+                    resident: Some(resident),
                 });
                 match result {
                     Ok(()) => {
@@ -2345,12 +2402,14 @@ impl Transport {
         let left = until.saturating_duration_since(tokio::time::Instant::now());
         // The answer is a frame being received like any other (Codex
         // review): many small questions must not each hold a class-limit
-        // answer outside the receive budget.
+        // answer outside a budget. Its own budget, not the one the frames
+        // waiting for the runtime hold (#406 review): this caller may be
+        // the runtime, and takes no event while it waits here.
         match read_frame_within(
             &mut recv,
             left,
             true,
-            Some((&self.shared.receive_budget, lane)),
+            Some((&self.shared.reply_budget, lane)),
         )
         .await
         {
@@ -2396,6 +2455,32 @@ impl Transport {
         Some((link.budget.in_flight(), link.budget.peak()))
     }
 
+    /// Bytes queued for a replica and not yet in flight now, and the most
+    /// ever (#312 finding 5).
+    pub fn queued_of(
+        &self,
+        replica: ReplicaId,
+        incarnation: ReplicaIncarnation,
+    ) -> Option<(usize, usize)> {
+        let link = self
+            .shared
+            .links
+            .lock()
+            .unwrap()
+            .get(&LinkKey::Replica(replica, incarnation))
+            .cloned()?;
+        Some((link.queued.in_flight(), link.queued.peak()))
+    }
+
+    /// Bytes queued across every destination and not yet in flight now,
+    /// and the most ever (#312 finding 5).
+    pub fn node_queued(&self) -> (usize, usize) {
+        (
+            self.shared.node_queued.in_flight(),
+            self.shared.node_queued.peak(),
+        )
+    }
+
     /// Destination links currently held (one per replica link or API
     /// connection with an active lane). Diagnostic: an idle link is
     /// removed, so this does not grow with connection churn.
@@ -2403,7 +2488,10 @@ impl Transport {
         self.shared.links.lock().unwrap().len()
     }
 
-    /// Bytes of frames being received now, and the most ever (task-d26).
+    /// Bytes of frames being received now, and the most ever (task-d26):
+    /// frames being read, and requests and peer frames waiting for the
+    /// runtime (#312 finding 5). Answers [`Transport::request`] reads are
+    /// held under a budget of their own and are not counted here.
     pub fn receive_budget(&self) -> (usize, usize) {
         (
             self.shared.receive_budget.in_flight(),
@@ -2470,7 +2558,7 @@ async fn acquire_finishing(
     bytes: usize,
     open: &mut Option<OpenStream>,
 ) -> Result<BytesPermit, BudgetError> {
-    if let Some(permit) = budget.try_acquire(lane, bytes)? {
+    if let Some(permit) = budget.try_acquire(lane, bytes) {
         return Ok(permit);
     }
     if let Some(stream) = open.take() {
@@ -2538,7 +2626,7 @@ async fn sender_loop(shared: Arc<Shared>, link: Arc<Link>, peer: Arc<Peer>) {
             ),
             None => (most_frames, most_bytes),
         };
-        let (batch, rotate) = {
+        let (mut batch, rotate) = {
             let mut state = link.lanes[idx].lock().unwrap();
             if state.peer.as_ref().is_none_or(|p| p.id != peer.id) {
                 return;
@@ -2606,6 +2694,11 @@ async fn sender_loop(shared: Arc<Shared>, link: Arc<Link>, peer: Arc<Peer>) {
         else {
             continue;
         };
+        // In flight now: the batch's queued bytes are counted there from
+        // here (#312 finding 5).
+        for q in &mut batch {
+            q.resident = None;
+        }
         // A batch is lost whole: a refused stream loses every frame in
         // it, and they are counted as frames lost, so a saturated peer
         // does not read as a quiet one.
@@ -3300,9 +3393,9 @@ async fn read_uni(
     // after it is a violation, as it always was.
     if !peer.batched {
         let mut recv = recv;
-        match read_frame_within(&mut recv, shared.limits.frame_timeout, true, budget).await {
-            Ok(frame) => {
-                let _ = deliver_peer_frame(&shared, &peer, frame).await;
+        match read_frame_held(&mut recv, shared.limits.frame_timeout, true, budget).await {
+            Ok((frame, held)) => {
+                let _ = deliver_peer_frame(&shared, &peer, frame, held).await;
             }
             Err(FrameError::Stream(_)) => {}
             Err(e) => close_on(&peer, frame_reason(e)),
@@ -3312,8 +3405,11 @@ async fn read_uni(
     let mut stream = FrameStream::new(recv);
     let mut read = 0usize;
     loop {
-        match stream.next_frame(shared.limits.frame_timeout, budget).await {
-            Ok(Some(frame)) => {
+        match stream
+            .next_frame_held(shared.limits.frame_timeout, budget)
+            .await
+        {
+            Ok(Some((frame, held))) => {
                 read += 1;
                 if read > MAX_FRAMES_PER_STREAM {
                     close_on(
@@ -3324,7 +3420,7 @@ async fn read_uni(
                     );
                     return;
                 }
-                if !deliver_peer_frame(&shared, &peer, frame).await {
+                if !deliver_peer_frame(&shared, &peer, frame, held).await {
                     return;
                 }
             }
@@ -3350,6 +3446,7 @@ async fn deliver_peer_frame(
     shared: &Shared,
     peer: &Peer,
     frame: coord_types::wire_v1::Frame,
+    held: Option<BytesPermit>,
 ) -> bool {
     // The frame reader checks lengths and class limits, not what the
     // frame is. A peer stream carries peer evidence of a version this
@@ -3376,19 +3473,22 @@ async fn deliver_peer_frame(
         return false;
     };
     shared
-        .emit(TransportEvent::PeerFrame {
-            connection: peer.id,
-            lane: peer.lane,
-            provenance: PeerProvenance::from_transport(
-                replica,
-                incarnation,
-                peer.identity.role,
-                peer.id.0,
-            ),
-            kind: frame.kind,
-            version: frame.version,
-            payload: frame.payload,
-        })
+        .emit_held(
+            TransportEvent::PeerFrame {
+                connection: peer.id,
+                lane: peer.lane,
+                provenance: PeerProvenance::from_transport(
+                    replica,
+                    incarnation,
+                    peer.identity.role,
+                    peer.id.0,
+                ),
+                kind: frame.kind,
+                version: frame.version,
+                payload: frame.payload,
+            },
+            held,
+        )
         .await;
     true
 }
@@ -3475,7 +3575,16 @@ async fn read_delivery(
     mut recv: RecvStream,
     permit: tokio::sync::OwnedSemaphorePermit,
 ) {
-    let _held = permit;
+    let _reader = permit;
+    // A delivery gives its receive budget back once it is read, and does
+    // not keep it while it waits for the runtime, as a request or a peer
+    // frame does (#406 review). It arrives on a connection this side
+    // dialed, so the runtime waiting on it is the caller, which may be
+    // awaiting an answer on the same connection and taking no events
+    // meanwhile: deliveries held unread would fill the connection's
+    // flow-control window, and the answer could not arrive. Deliveries
+    // stay bounded as before, by the lane's event queue and its readers,
+    // and come only from a node this side chose to dial.
     match read_frame_within(
         &mut recv,
         shared.limits.frame_timeout,
@@ -3522,8 +3631,8 @@ async fn read_request(
     mut recv: RecvStream,
     permit: tokio::sync::OwnedSemaphorePermit,
 ) {
-    let _held = permit;
-    match read_frame_within(
+    let _reader = permit;
+    match read_frame_held(
         &mut recv,
         shared.limits.frame_timeout,
         true,
@@ -3531,7 +3640,7 @@ async fn read_request(
     )
     .await
     {
-        Ok(frame) => {
+        Ok((frame, held)) => {
             let received = Instant::now();
             // Decode here, at the boundary, and accept only what a client
             // may open a request stream with. Emitting an undecodable
@@ -3618,21 +3727,24 @@ async fn read_request(
                 return;
             }
             shared
-                .emit(TransportEvent::ApiRequest {
-                    connection: peer.id,
-                    lane: peer.lane,
-                    identity: peer.identity.clone(),
-                    frame,
-                    responder: Responder {
-                        send,
+                .emit_held(
+                    TransportEvent::ApiRequest {
+                        connection: peer.id,
                         lane: peer.lane,
-                        link: shared.link(Shared::link_key(&peer)),
-                        node: shared.node_budget.clone(),
-                        deadline: shared.limits.frame_timeout,
-                        received,
-                        binding: BindHold::NONE,
+                        identity: peer.identity.clone(),
+                        frame,
+                        responder: Responder {
+                            send,
+                            lane: peer.lane,
+                            link: shared.link(Shared::link_key(&peer)),
+                            node: shared.node_budget.clone(),
+                            deadline: shared.limits.frame_timeout,
+                            received,
+                            binding: BindHold::NONE,
+                        },
                     },
-                })
+                    held,
+                )
                 .await;
         }
         Err(FrameError::Stream(_)) => {}

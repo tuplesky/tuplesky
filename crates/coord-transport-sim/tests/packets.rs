@@ -991,3 +991,61 @@ fn a_lost_first_flight_is_sent_again_sooner_at_the_paths_initial_round_trip() {
         "at the path's 70 ms it goes again at least twice as soon: {paths} ms against {quinns} ms"
     );
 }
+
+#[test]
+fn a_replicas_lanes_share_one_queued_budget_as_in_production() {
+    // Production holds a destination's queued bytes in its link, across
+    // the replica's lanes (#312 finding 5; #406 review). A frame queued
+    // on one lane leaves the other lane only what is left.
+    let f = fixture(&[PeerRole::Voter, PeerRole::Voter]);
+    let mut limits = Limits::default();
+    limits.budget.queued_bytes = 64 * 1024;
+    limits.budget.control_reserve = 0;
+    for lane in [Lane::Control, Lane::Bulk] {
+        limits.lanes[lane.index()].max_uni_streams = 1;
+    }
+    let (mut w, expected) = registered_world(&f, 13, limits);
+    for lane in [Lane::Control, Lane::Bulk] {
+        w.connect(
+            0,
+            1,
+            PeerRole::Voter,
+            Some(inc()),
+            lane,
+            "node-1",
+            expected[1].clone(),
+        )
+        .unwrap();
+    }
+    assert!(w.run_until(20_000, |w| w.connections(0) == 2 && w.connections(1) == 2));
+    let frame = |fill: u8| evidence_frame(&vec![fill; 40 * 1024]).unwrap();
+    // Node 1 stops reading both lanes, and each lane's one stream is
+    // taken: what is sent next stays queued.
+    w.stall(1, Lane::Control);
+    w.stall(1, Lane::Bulk);
+    for lane in [Lane::Control, Lane::Bulk] {
+        w.send(0, r(1), inc(), lane, DOMAIN, frame(0)).unwrap();
+    }
+    w.run_until(2_000, |_| false);
+    w.send(0, r(1), inc(), Lane::Bulk, DOMAIN, frame(1))
+        .unwrap();
+    assert!(
+        matches!(
+            w.send(0, r(1), inc(), Lane::Control, DOMAIN, frame(2)),
+            Err(SendError::QueueFull {
+                lane: Lane::Control
+            })
+        ),
+        "the second lane found the replica's queued bytes spent"
+    );
+    // Once bulk drains and its queued frame goes to a stream, the
+    // control frame is admitted.
+    w.resume(1, Lane::Bulk);
+    assert!(w.run_until(60_000, |w| {
+        w.visible_outcome()
+            .get(&(1, r(0), Lane::Bulk))
+            .is_some_and(|v| v.len() == 2)
+    }));
+    w.send(0, r(1), inc(), Lane::Control, DOMAIN, frame(2))
+        .unwrap();
+}
