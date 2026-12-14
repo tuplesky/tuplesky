@@ -2590,21 +2590,61 @@ impl OpenStream {
     /// and its slot taken, until the peer acknowledges every byte on it
     /// or the stream ends otherwise, as each stream's did before.
     fn finish(self) {
+        self.end(false)
+    }
+
+    /// Reset the stream: a write on it failed or missed its deadline, so
+    /// it may end inside a frame (#406 flake). quinn finishes a stream
+    /// that is only dropped, and a finished stream ending inside a frame
+    /// is one the peer reads as truncated, a violation it closes the whole
+    /// connection for, answers in flight on it included. A reset is a
+    /// lost stream to the peer, and nothing more. Frames of earlier turns
+    /// on the stream that QUIC has not yet delivered are lost with it, as
+    /// they would be with the connection. The bytes stay counted and the
+    /// slot taken until the stream ends, as with [`OpenStream::finish`].
+    fn reset(self) {
+        self.end(true)
+    }
+
+    fn end(self, reset: bool) {
         let OpenStream {
             mut send,
             permits,
             open,
             ..
         } = self;
-        let _ = send.finish();
-        let stopped = send.stopped();
+        if !reset {
+            let _ = send.finish();
+            let stopped = send.stopped();
+            tokio::spawn(async move {
+                let _permits = permits;
+                let _open = open;
+                let _ = stopped.await;
+            });
+            return;
+        }
+        let _ = send.reset(VarInt::from_u32(0));
         tokio::spawn(async move {
             let _permits = permits;
             let _open = open;
-            let _ = stopped.await;
+            // quinn forgets a reset stream once the peer acknowledges the
+            // reset, and wakes no one waiting on it (#419 review): a
+            // waiter that began before the acknowledgement would wait for
+            // the connection. Each fresh look sees the stream gone, so
+            // look again, backing off, until it is gone, stopped or its
+            // connection lost.
+            let mut every = RESET_RECHECK_FIRST;
+            while timeout(every, send.stopped()).await.is_err() {
+                every = (every * 2).min(RESET_RECHECK_MOST);
+            }
         });
     }
 }
+
+/// How soon a reset stream is first looked at again, and the longest
+/// between looks after (see [`OpenStream::reset`]).
+const RESET_RECHECK_FIRST: Duration = Duration::from_millis(20);
+const RESET_RECHECK_MOST: Duration = Duration::from_secs(1);
 
 /// Wait for `bytes` of `budget`, finishing `open` first if they are not
 /// free now: the open stream's bytes are only given back once it is
@@ -2829,15 +2869,15 @@ async fn sender_loop(shared: Arc<Shared>, link: Arc<Link>, peer: Arc<Peer>) {
         )
         .await;
         if !matches!(written, Ok(Ok(()))) {
-            // The batch is lost, and the stream is finished with it. QUIC
-            // may still be delivering what earlier turns wrote on it, and
-            // may have taken a prefix of this batch, so the stream keeps
-            // its slot and every batch's bytes, this one's included,
-            // counted until the peer acknowledges or stops it, as a
-            // stream finished whole does (#410 review).
+            // The batch is lost, and the stream is reset with it: QUIC may
+            // have taken a prefix of this batch, and a stream finished
+            // there would end inside a frame (#406 flake). The stream
+            // keeps its slot and every batch's bytes, this one's included,
+            // counted until it ends, as a stream finished whole does
+            // (#410 review).
             lost();
             stream.permits.push((dest_permit, node_permit));
-            stream.finish();
+            stream.reset();
             continue;
         }
         stream.frames += frames as usize;

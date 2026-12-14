@@ -187,11 +187,25 @@ bytes, not only by count (#312 finding 5).
   up to 1,024 a lane, were counted by number alone. A frame delivered on
   a connection this node dialed is still counted by number, since its
   caller may be waiting for an answer on that connection.
+- **A write cut short.** A frame whose write misses its deadline now
+  resets its stream. Before, the stream ended normally inside the frame,
+  and the receiving node closed the whole connection for the truncated
+  frame.
 - **What is left.** A watch frame's budget is still given back once
   QUIC has taken it, so the bytes QUIC holds unacknowledged are bounded
   by each connection's send window (16 MiB on the watch and bulk lanes)
   times the open connections. A frame sent to several voters is still
-  copied once for each of them, and each copy is counted.
+  copied once for each of them, and each copy is counted. The receive
+  budget and a connection's flow-control window can wait on each other:
+  a frame takes its share from its header on, and with the budget full,
+  a connection's window can fill with the bytes of frames still waiting
+  for a share, so a frame holding one cannot get the rest of its bytes.
+  The frame deadline (10 s) then ends the wait and closes that
+  connection. The wait can come whenever frames waiting for receive
+  credit fill a connection's window. The 64 MiB budget is shared by
+  every connection's readers and includes the control lane's 2 MiB
+  reserve, so the credit left for one connection can be far less, and
+  no total of frames under way is safe.
 
 ## After alpha-rc1: a caller proves its address before it takes a place
 
