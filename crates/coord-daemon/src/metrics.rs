@@ -715,6 +715,9 @@ pub struct Cost {
     /// history sweep forgets (task-d110).
     #[serde(default)]
     pub history: History,
+    /// What the GC driver collected (task-d114).
+    #[serde(default)]
+    pub gc: Gc,
     /// How many events the domain loop took between its flushes, by
     /// plane (task-d102): a batched round's frame is cut at a flush, so
     /// this is what a turn can hold.
@@ -1105,6 +1108,34 @@ pub struct History {
     /// The largest of those maps.
     #[serde(default)]
     pub largest_map: u64,
+}
+
+/// What the GC driver collected since this boot (task-d114, design
+/// Section 17.5.1).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Gc {
+    /// Batches queued to ride a projection commit.
+    pub batches: u64,
+    /// Rows those batches delete. A batch whose commit did not land is
+    /// counted all the same, and planned again.
+    pub rows_deleted: u64,
+    /// The retention floor the published key index shows.
+    pub floor: u64,
+    /// The effective floor of the newest GC batch whose removals the
+    /// key index has published (`KvIndex::collected`): a read at or above
+    /// it is served from the index. It is not progress: the first batch
+    /// under a floor already sets it to that floor while rows below it
+    /// remain, and a pass that only keeps rows doesn't move it. The
+    /// counters can't say a collection is complete either: a batch is
+    /// counted when it is queued, and on a quiet domain it waits for the
+    /// next record, so a flat `batches` only means no further batch was
+    /// queued. `done` is the completion signal.
+    pub collected: u64,
+    /// The floor under which the driver's last pass found nothing left to
+    /// delete, with no batch out: collection is complete through it. Zero
+    /// until a pass has found that this boot.
+    #[serde(default)]
+    pub done: u64,
 }
 
 /// Why the domain loop lowered what its events left queued (task-d73),

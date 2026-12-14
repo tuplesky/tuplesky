@@ -330,6 +330,14 @@ impl<R: SnapshotSource> GatedReader<R> {
         self.frontier.index_executed_len()
     }
 
+    /// The retention floor of the newest commit published, and the floor
+    /// its key index has been collected down to (task-d114): what the GC
+    /// driver checks each turn, with no snapshot pinned.
+    pub fn kv_floors(&self) -> (coord_types::ids::KvRevision, coord_types::ids::KvRevision) {
+        let index = self.frontier.kv_index();
+        (index.floor(), index.collected())
+    }
+
     /// Pin a snapshot and verify its stamp against the completed frontier,
     /// without the recovery map: the projection's rows alone.
     pub fn projection_snapshot(&self) -> Result<GatedView<R::View>, ViewError> {
