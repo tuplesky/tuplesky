@@ -225,9 +225,12 @@ These are the limits alpha ships with. Each has its own entry below.
     nothing stalls, but over a WAN a 4 MiB frame takes about 16 round
     trips. It applies to requests and collector submissions to a
     frontend, and between voters, to frames from the voter that dialed
-    to the one that accepted (the lower replica dials). The dialing end
-    and the other limits (stream counts, the connection's window, the
-    send window) take the lane's. quinn 0.11 can't raise this window on
+    the connection to the one that accepted it. Either voter may dial:
+    when both do at once the lower replica's connection is kept, and
+    after a restart the higher one's dial can be the only connection,
+    so the slow direction can change. The dialing end and the other
+    limits (stream counts, the connection's window, the send window)
+    take the lane's. quinn 0.11 can't raise this window on
     a live connection; the owner's ruling (2026-12-14, #390) is to state
     it here and propose that change upstream (#312 finding 4).
 
