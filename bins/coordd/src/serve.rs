@@ -1137,7 +1137,7 @@ pub struct Domain<P: Persistence> {
     /// The task that writes the answers each hand-off carries
     /// ([`drive_answers`], task-d129): started at the first hand-off, and
     /// ended once this domain is dropped and it has written what it holds.
-    answer_writer: Option<tokio::sync::mpsc::UnboundedSender<Vec<(Responder, Vec<u8>)>>>,
+    answer_writer: Option<tokio::sync::mpsc::UnboundedSender<Answers>>,
     /// Dials out after the first ones, one task each (task-d03). A dial is
     /// mostly waiting -- an absent voter costs a whole handshake timeout
     /// -- so it runs beside the loop rather than inside it, and ends with
@@ -1795,6 +1795,9 @@ async fn unless_ready<F: std::future::Future>(work: F, before_waiting: impl FnOn
     }
 }
 
+/// The answers one hand-off carries: each caller's responder and frame.
+type Answers = Vec<(Responder, Vec<u8>)>;
+
 /// Write every answer the loop hands off, on one task (task-d129).
 ///
 /// Each answer is its own future, polled once as it arrives: most are
@@ -1805,9 +1808,7 @@ async fn unless_ready<F: std::future::Future>(work: F, before_waiting: impl FnOn
 /// deadline at the latest, as it did as a task of its own. The task ends
 /// once its domain has dropped the sender and it has written what it
 /// holds.
-async fn drive_answers(
-    mut answers: tokio::sync::mpsc::UnboundedReceiver<Vec<(Responder, Vec<u8>)>>,
-) {
+async fn drive_answers(mut answers: tokio::sync::mpsc::UnboundedReceiver<Answers>) {
     type Writing = std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>;
     let mut writing: Vec<Writing> = Vec::new();
     let mut open = true;
