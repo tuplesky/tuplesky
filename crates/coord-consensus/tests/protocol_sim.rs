@@ -2780,6 +2780,14 @@ impl Sim {
             // An empty page is no page: `coordd`'s donor leaves the ask
             // unanswered and counts why (`Node::serve_catch_up`, Astra on
             // #336), and the asker asks again.
+            //
+            // Since #312 finding 3 `coordd`'s donor answers an ask past
+            // its frontier with that frontier and no command. The
+            // simulator leaves it out: the follower only counts it
+            // (`CatchUpPaths::level`, pinned in `tests/catch_up.rs`), and
+            // only `coordd`'s pacer reads the count, which this
+            // simulator's own asking stands in for. Sent, the extra
+            // frames moved the pinned seeds off the moments they pin.
             let Some(page) = self.page(msg.to, b, after) else {
                 return;
             };

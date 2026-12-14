@@ -22,7 +22,7 @@ use coord_core::capability::{AdmissionReceipt, AttestedAdmission, VerifierToken}
 use coord_core::effect::{BootId, PeerId};
 use coord_core::event::{AdmittedRequest, PeerProvenance};
 use coord_core::outbox::BarrierAllocator;
-use coord_daemon::catch_up::Pacer;
+use coord_daemon::catch_up::{LEVEL_CHECK, PROBE_RETRY, Pacer};
 use coord_daemon::mailbox::{Ingress, IngressBudget};
 use coord_daemon::node::{Machine, Node, Outbound};
 use coord_daemon::voter::{Origin, Voter};
@@ -520,6 +520,18 @@ impl Cluster {
         }
     }
 
+    /// `step` of simulated time for voter `i`'s catch-up pacer alone, as
+    /// `coordd`'s loop gives it a turn between seconds.
+    fn pace(&mut self, i: usize, step: Duration) {
+        self.now += step;
+        let now = self.now;
+        let mut pacer = std::mem::take(&mut self.pacers[i]);
+        let out = self.voters[i].catch_up(&mut pacer, now).expect("asked");
+        self.pacers[i] = pacer;
+        self.carry(i, out);
+        self.settle();
+    }
+
     /// One simulated second of load.
     fn second(&mut self) {
         for _ in 0..RATE {
@@ -527,6 +539,15 @@ impl Cluster {
             self.settle();
         }
         self.tick();
+    }
+
+    /// Whether voter `i`'s pacer has nothing to wake for before its next
+    /// level check (#312 finding 3): a level voter holding nothing asks
+    /// once every `LEVEL_CHECK`, and nothing sooner.
+    fn waits_for_the_level_check(&self, i: usize) -> bool {
+        self.pacers[i]
+            .next_deadline()
+            .is_some_and(|at| at > self.now && at <= self.now + LEVEL_CHECK)
     }
 
     fn executed_through(&self, i: usize) -> u64 {
@@ -611,11 +632,19 @@ fn a_follower_cut_off_for_thirty_seconds_serves_within_ten_of_the_heal() {
         let out = donor.serve_catch_up(from, at, ExecutionPosition::ZERO);
         assert!(out.peer.is_empty(), "{from:?} {at:?}");
     }
-    assert!(
-        donor
-            .serve_catch_up(r(2), ballot(), through)
-            .peer
-            .is_empty()
+    // Nothing past its frontier: answered with no command and that
+    // frontier (#312 finding 3), where it was silence.
+    let level = donor.serve_catch_up(r(2), ballot(), through).peer;
+    assert_eq!(level.len(), 1, "a donor level with the ask said nothing");
+    assert_eq!(level[0].0.replica, r(2));
+    assert_eq!(
+        coord_consensus::ProtocolMessage::decode(&level[0].1).expect("decoded"),
+        coord_consensus::ProtocolMessage::CatchUpPage {
+            ballot: ballot(),
+            after: through,
+            through,
+            entries: Vec::new(),
+        }
     );
     let after = donor.unserved;
     assert_eq!(
@@ -670,8 +699,8 @@ fn a_follower_cut_off_for_thirty_seconds_serves_within_ten_of_the_heal() {
 /// A voter that restarts behind holding nothing asks, whatever it holds,
 /// since nothing else would make it ask (task-d08). When that ask, or
 /// the page that answers it, is lost in a quiet cluster, it asks again
-/// until a page arrives; with nothing past it at any donor, it stops once
-/// every voter has been asked (#98, Codex on the carry's `catch_up.rs`).
+/// until a page arrives; level, it stops once a donor says it has nothing
+/// past it (#98, Codex on the carry's `catch_up.rs`; #312 finding 3).
 ///
 /// Two cases each. With the leader's traffic, the leader re-sends what
 /// the voter has not adopted, which gives it work to ask for. Muted, the
@@ -729,9 +758,193 @@ fn a_voter_restarted_behind_whose_first_ask_is_lost_still_catches_up_in_a_quiet_
                 asked,
                 "{what}: a level voter kept asking"
             );
-            assert_eq!(cluster.pacers[2].next_deadline(), None, "{what}");
+            assert!(cluster.waits_for_the_level_check(2), "{what}");
         }
     }
+}
+
+/// #312 finding 3: a voter restarted behind, holding nothing, whose every
+/// catch-up ask and page is lost for longer than a round of every voter
+/// -- the leader's other frames still flowing, or muted -- and then heals
+/// in a quiet domain with no new writes. A round with no answer used to
+/// end the probe, and with nothing held and no chain open the voter had
+/// no deadline and never asked again. Now silence slows the probe to one
+/// ask every `PROBE_RETRY` and never ends it, so the voter reaches the
+/// leader's frontier within that period of the heal, and asks a bounded
+/// number of times while cut off.
+#[test]
+fn a_voter_whose_every_ask_is_lost_for_rounds_catches_up_once_they_flow() {
+    for muted in [true, false] {
+        for lost_for in [8u32, 25] {
+            let what = format!("lost for {lost_for} ticks, muted {muted}");
+            let mut cluster = Cluster::new();
+            for _ in 0..2 {
+                cluster.second();
+            }
+            cluster.down = vec![2];
+            for _ in 0..5 {
+                cluster.second();
+            }
+            cluster.down.clear();
+            cluster.pacers[2] = Pacer::default();
+            assert!(
+                !cluster.voters[2].node().machine().holds_unexecuted(),
+                "{what}: r2 holds work, so this is not the quiet case"
+            );
+            let behind = cluster.executed_through(0) - cluster.executed_through(2);
+            assert!(behind >= 5 * RATE, "{what}: r2 is only {behind} behind");
+            cluster.cut = Some((2, 0));
+            cluster.mute = muted.then_some((0, 2));
+            for _ in 0..lost_for {
+                cluster.tick();
+            }
+            let asked = cluster.voters[2].node().machine().catch_up_paths().asked;
+            // Holding nothing (muted): a round of four a second apart,
+            // then one every `PROBE_RETRY`. With the leader's traffic it
+            // holds what the leader re-sends, and asks as a voter holding
+            // work does, once a second.
+            let lost_for = u64::from(lost_for);
+            let bound = if muted {
+                4 + lost_for / PROBE_RETRY.as_secs() + 1
+            } else {
+                lost_for + 1
+            };
+            assert!(
+                (4..=bound).contains(&asked),
+                "{what}: {asked} asks while cut off, bound {bound}"
+            );
+            assert!(
+                cluster.executed_through(2) < cluster.executed_through(0),
+                "{what}: r2 caught up while cut off"
+            );
+            cluster.cut = None;
+            for _ in 0..PROBE_RETRY.as_secs() + 2 {
+                cluster.tick();
+            }
+            assert_eq!(
+                cluster.executed_through(2),
+                cluster.executed_through(0),
+                "{what}: r2 stayed behind after the heal ({:?}, deadline {:?})",
+                cluster.voters[2].node().machine().catch_up_paths(),
+                cluster.pacers[2].next_deadline()
+            );
+            // Level, and told so: no more asks until the level check.
+            let asked = cluster.voters[2].node().machine().catch_up_paths().asked;
+            for _ in 0..20 {
+                cluster.tick();
+            }
+            assert_eq!(
+                cluster.voters[2].node().machine().catch_up_paths().asked,
+                asked,
+                "{what}: a level voter kept asking"
+            );
+            assert!(cluster.waits_for_the_level_check(2), "{what}");
+        }
+    }
+}
+
+/// #312 finding 3, asking again when a link comes back: a voter level
+/// with the others is cut off while the domain goes on, and heals into a
+/// quiet domain where the leader has nothing left for it to adopt. It
+/// holds nothing, so nothing showed it was behind: it stayed there until
+/// a write came. Told its links came back, it probes, and is level
+/// within a few seconds; told nothing, the level check finds it within a
+/// minute.
+#[test]
+fn a_voter_healed_into_a_quiet_domain_asks_again_when_its_links_return() {
+    for reconnect in [true, false] {
+        let what = format!("reconnect told {reconnect}");
+        let mut cluster = Cluster::new();
+        for _ in 0..2 {
+            cluster.second();
+        }
+        // r2 level, its probe answered.
+        for _ in 0..5 {
+            cluster.tick();
+        }
+        assert_eq!(cluster.executed_through(2), cluster.executed_through(0));
+        assert!(cluster.waits_for_the_level_check(2), "{what}");
+        cluster.down = vec![2];
+        for _ in 0..5 {
+            cluster.second();
+        }
+        cluster.down.clear();
+        cluster.mute = Some((0, 2));
+        assert!(
+            !cluster.voters[2].node().machine().holds_unexecuted(),
+            "{what}: r2 holds work, so this is not the quiet case"
+        );
+        assert!(cluster.executed_through(2) < cluster.executed_through(0));
+        if reconnect {
+            let now = cluster.now;
+            cluster.pacers[2].reconnected(now);
+        }
+        for _ in 0..3 {
+            cluster.tick();
+        }
+        assert_eq!(
+            cluster.executed_through(2) == cluster.executed_through(0),
+            reconnect,
+            "{what}: {} of {}",
+            cluster.executed_through(2),
+            cluster.executed_through(0)
+        );
+        for _ in 0..LEVEL_CHECK.as_secs() {
+            cluster.tick();
+        }
+        assert_eq!(
+            cluster.executed_through(2),
+            cluster.executed_through(0),
+            "{what}: the level check did not find r2 behind"
+        );
+    }
+}
+
+/// Astra on #409: links that keep coming back must never hold an ask
+/// off. The same quiet heal, the leader muted, with a peer's links coming
+/// back every half second and the voter's loop turning every quarter: r2
+/// asks within a second and a quarter of the heal and is level within
+/// five. Before, each return started its one-second window over, and
+/// after 70 simulated seconds it had asked nothing and stood at 41 of
+/// 141.
+#[test]
+fn a_voter_whose_links_keep_coming_back_still_asks_on_time() {
+    let mut cluster = Cluster::new();
+    for _ in 0..2 {
+        cluster.second();
+    }
+    for _ in 0..5 {
+        cluster.tick();
+    }
+    cluster.down = vec![2];
+    for _ in 0..5 {
+        cluster.second();
+    }
+    cluster.down.clear();
+    cluster.mute = Some((0, 2));
+    assert!(cluster.executed_through(2) < cluster.executed_through(0));
+    let asked = cluster.voters[2].node().machine().catch_up_paths().asked;
+    let quarter = Duration::from_millis(250);
+    let mut first = None;
+    for i in 0..20u32 {
+        if i % 2 == 0 {
+            let now = cluster.now;
+            cluster.pacers[2].reconnected(now);
+        }
+        cluster.pace(2, quarter);
+        let now_asked = cluster.voters[2].node().machine().catch_up_paths().asked;
+        if first.is_none() && now_asked > asked {
+            first = Some(quarter * (i + 1));
+        }
+    }
+    let first = first.expect("r2 never asked while its links kept coming back");
+    assert!(first <= quarter * 5, "r2 first asked after {first:?}");
+    assert_eq!(
+        cluster.executed_through(2),
+        cluster.executed_through(0),
+        "r2 not level after 5 s of returns ({:?})",
+        cluster.voters[2].node().machine().catch_up_paths()
+    );
 }
 
 /// A chain's later ask or page lost in a quiet domain (#226 review): the
@@ -788,7 +1001,7 @@ fn a_voter_whose_chain_loses_any_ask_or_page_still_catches_up_in_a_quiet_cluster
                     asked,
                     "{what}: a level voter kept asking"
                 );
-                assert_eq!(cluster.pacers[2].next_deadline(), None, "{what}");
+                assert!(cluster.waits_for_the_level_check(2), "{what}");
             }
         }
     }
@@ -860,7 +1073,7 @@ fn a_voter_whose_chain_loses_every_answer_for_a_round_still_catches_up_in_a_quie
                 asked,
                 "{what}: a level voter kept asking"
             );
-            assert_eq!(cluster.pacers[2].next_deadline(), None, "{what}");
+            assert!(cluster.waits_for_the_level_check(2), "{what}");
         }
     }
 }

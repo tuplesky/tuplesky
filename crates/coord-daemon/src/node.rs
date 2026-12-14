@@ -550,6 +550,15 @@ impl Machine {
         }
     }
 
+    /// Whether an ask for catch-up made now would be published (#312
+    /// finding 3). A leader asks for nothing.
+    pub fn can_ask_catch_up(&self) -> bool {
+        match self {
+            Machine::Leader(_) => false,
+            Machine::Follower(m) => m.can_ask_catch_up(),
+        }
+    }
+
     /// Whether this replica's catch-up chain is owed more (#226 review).
     /// A leader asks for nothing.
     pub fn catch_up_chain_open(&self) -> bool {
@@ -903,7 +912,10 @@ pub struct Unserved {
     pub ballot: u64,
     /// While this node is halted or diverged.
     pub stopped: u64,
-    /// After this node's own frontier: nothing executed past it.
+    /// After this node's own frontier: nothing executed past it. Since
+    /// #312 finding 3 these are answered, with no command and this node's
+    /// frontier, rather than left silent; still counted here, as asks
+    /// served no page.
     pub nothing_after: u64,
     /// With no executed order readable from this node's rows. No longer
     /// counted since task-d113's step 2, which reads a range of the rows
@@ -1652,6 +1664,21 @@ impl<P: Persistence> Node<P> {
         )
     }
 
+    /// Answers to this node's catch-up asks since it started, through
+    /// every role it held (#312 finding 3): the pages it took and the
+    /// answers that a donor had nothing past where it asked from. The
+    /// pacer ends a probe on a change in this count, never on silence.
+    ///
+    /// Read on every pass of the loop, so it adds the two counts it needs
+    /// rather than every path.
+    pub fn catch_up_answers_since_start(&self) -> u64 {
+        let machine = self.machine();
+        self.catch_up_before.0
+            + self.catch_up_before.2.level
+            + machine.catch_up_counts().0
+            + machine.catch_up_paths().level
+    }
+
     /// What this node did with relayed payloads since it started, through
     /// every follower role it held (task-d102, #224 review).
     pub fn relay_taken_since_start(&self) -> coord_consensus::RelayTaken {
@@ -2371,6 +2398,10 @@ impl<P: Persistence> Node<P> {
     /// Answer `from`'s ask for what this node executed after `after`, at
     /// `ballot` (task-d08).
     ///
+    /// An ask at or past this node's frontier is answered with no command
+    /// and that frontier (#312 finding 3), so that the requester has
+    /// evidence of a donor with nothing more rather than silence.
+    ///
     /// Answered only to a voter of this configuration other than this
     /// one, at a ballot of this node's epoch, by a donor that has not
     /// itself stopped (`Machine::serves_catch_up_at`, task-d81): a page
@@ -2402,7 +2433,24 @@ impl<P: Persistence> Node<P> {
         let epoch = identity.epoch;
         let through = machine.executed_through();
         if after >= through {
+            // Nothing past the ask: said, with this node's frontier and no
+            // command (#312 finding 3). Silent, as before, it read the same
+            // at the requester as an ask or a page lost, and a probe nobody
+            // answered was taken for one nobody had more for.
             self.unserved.nothing_after += 1;
+            out.peer.push((
+                PeerId {
+                    replica: from,
+                    incarnation: coord_types::ids::ReplicaIncarnation::ZERO,
+                },
+                coord_consensus::ProtocolMessage::CatchUpPage {
+                    ballot,
+                    after,
+                    through,
+                    entries: Vec::new(),
+                }
+                .encode(),
+            ));
             return out;
         }
         let started = std::time::Instant::now();
