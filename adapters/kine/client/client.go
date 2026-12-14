@@ -93,6 +93,10 @@ type Outcome struct {
 type PoolLimits struct {
 	// MaxStreams is the concurrent request streams in flight.
 	MaxStreams int
+	// MaxWait bounds how long a call waits for one of them when all are
+	// in flight, before it is refused with ErrPoolExhausted (default: the
+	// frame timeout).
+	MaxWait time.Duration
 }
 
 // Config configures a Client.
@@ -204,6 +208,9 @@ func withDefaults(cfg Config) Config {
 	}
 	if cfg.Limits.MaxStreams <= 0 {
 		cfg.Limits.MaxStreams = 64
+	}
+	if cfg.Limits.MaxWait <= 0 {
+		cfg.Limits.MaxWait = cfg.FrameTimeout
 	}
 	if cfg.BindingMargin == 0 {
 		cfg.BindingMargin = 5 * time.Second
@@ -650,13 +657,30 @@ func (c *Client) Close() {
 // outcome. A stream reset or a timeout is an explicit unknown outcome,
 // never a silent success; the connection is dropped so the next call
 // warm-reconnects with the same identity.
+//
+// The pool never holds more than MaxStreams requests in flight. A call
+// that finds it full waits for a slot, for at most MaxWait (a frame
+// timeout by default) and never past its context, and is then refused with ErrPoolExhausted,
+// having sent nothing. Waiting is what an etcd client expects of its
+// server: a Kubernetes API server starting up lists and watches every
+// resource type at once, far past 64, and a refusal there fails those
+// calls instead of queuing them behind the rest.
 func (c *Client) Do(ctx context.Context, frame []byte) (Outcome, error) {
 	select {
 	case c.sem <- struct{}{}:
-		defer func() { <-c.sem }()
 	default:
-		return Outcome{}, ErrPoolExhausted
+		wait := time.NewTimer(c.cfg.Limits.MaxWait)
+		select {
+		case c.sem <- struct{}{}:
+			wait.Stop()
+		case <-wait.C:
+			return Outcome{}, ErrPoolExhausted
+		case <-ctx.Done():
+			wait.Stop()
+			return Outcome{}, ctx.Err()
+		}
 	}
+	defer func() { <-c.sem }()
 	conn, err := c.connect(ctx)
 	if err != nil {
 		return Outcome{}, err

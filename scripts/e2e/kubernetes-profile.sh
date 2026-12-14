@@ -52,17 +52,20 @@ listed=$(kubectl -n "$NS" get configmaps --chunk-size=5 -o name | wc -l)
 
 echo "== watch from a resource version =="
 from=$(kubectl -n "$NS" get configmaps -o jsonpath='{.metadata.resourceVersion}')
-( kubectl -n "$NS" get configmaps --watch --watch-only \
-    --resource-version="$from" -o name > "$RUN_DIR/watch.out" 2>&1 & echo $! > "$RUN_DIR/watch.pid" )
+# `kubectl get` has no flag that names the resource version a watch
+# starts from, so the watch is the API's own, through --raw: each event
+# is one JSON object naming the object it is about.
+( kubectl get --raw "/api/v1/namespaces/$NS/configmaps?watch=1&resourceVersion=$from" \
+    > "$RUN_DIR/watch.out" 2>&1 & echo $! > "$RUN_DIR/watch.pid" )
 sleep 3
 kubectl -n "$NS" create configmap watched --from-literal=v=1 >/dev/null
 for _ in $(seq 1 30); do
-  grep -q "configmap/watched" "$RUN_DIR/watch.out" && break
+  grep -q '"name":"watched"' "$RUN_DIR/watch.out" && break
   sleep 1
 done
 kill "$(cat "$RUN_DIR/watch.pid")" 2>/dev/null || true
-grep -q "configmap/watched" "$RUN_DIR/watch.out" \
-  || fail "a watch from a resource version never saw the new object"
+grep -q '"name":"watched"' "$RUN_DIR/watch.out" \
+  || { cat "$RUN_DIR/watch.out" >&2; fail "a watch from a resource version never saw the new object"; }
 
 echo "== a workload is scheduled and its status is stored =="
 kubectl -n "$NS" create deployment web --image=registry.k8s.io/pause:3.10 --replicas=2

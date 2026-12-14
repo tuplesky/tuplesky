@@ -468,7 +468,7 @@ func TestStreamPoolIsBounded(t *testing.T) {
 	b.hang.Store(true)
 	addr, stop := runServer(t, cert, &b)
 	defer stop()
-	c := New(addr, Config{TLS: clientTLS(pool), Cluster: [16]byte{1}, Domain: [16]byte{2}, Limits: PoolLimits{MaxStreams: 2}, FrameTimeout: 2 * time.Second})
+	c := New(addr, Config{TLS: clientTLS(pool), Cluster: [16]byte{1}, Domain: [16]byte{2}, Limits: PoolLimits{MaxStreams: 2, MaxWait: 500 * time.Millisecond}, FrameTimeout: 3 * time.Second})
 	inst := instance()
 	// Fill the two stream slots with hanging requests, then a third is
 	// refused rather than opening more.
@@ -482,12 +482,70 @@ func TestStreamPoolIsBounded(t *testing.T) {
 		}(inv.Frame)
 	}
 	time.Sleep(300 * time.Millisecond)
+	// A third waits for a slot, never opening a third stream, and is
+	// refused once MaxWait passes with none free.
 	inv, _ := inst.Allocate([]byte("h"), command(3), 0)
+	began := time.Now()
 	if _, err := c.Do(context.Background(), inv.Frame); err != ErrPoolExhausted {
 		t.Fatalf("expected pool exhausted, got %v", err)
 	}
+	if waited := time.Since(began); waited < 400*time.Millisecond {
+		t.Fatalf("refused after %v, without waiting for a slot", waited)
+	}
+	// It never waits past its own context.
+	inv, _ = inst.Allocate([]byte("h"), command(4), 0)
+	short, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancel()
+	if _, err := c.Do(short, inv.Frame); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("expected the caller's deadline, got %v", err)
+	}
+	if n := b.requests.Load(); n != 2 {
+		t.Fatalf("the server saw %d requests with two slots held", n)
+	}
 	stop()
 	wg.Wait()
+}
+
+// A call that finds the pool full is served once a slot frees, rather
+// than refused: a burst past MaxStreams queues behind the calls in flight.
+func TestAFullPoolQueuesTheNextCall(t *testing.T) {
+	cert, pool := testCert(t)
+	var b serverBehavior
+	b.hang.Store(true)
+	addr, stop := runServer(t, cert, &b)
+	defer stop()
+	c := New(addr, Config{TLS: clientTLS(pool), Cluster: [16]byte{1}, Domain: [16]byte{2}, Limits: PoolLimits{MaxStreams: 1}, FrameTimeout: 5 * time.Second})
+	inst := instance()
+	held, release := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	inv, _ := inst.Allocate([]byte("h"), command(1), 0)
+	go func() {
+		defer close(done)
+		_, _ = c.Do(held, inv.Frame)
+	}()
+	time.Sleep(300 * time.Millisecond)
+	b.hang.Store(false)
+	next, _ := inst.Allocate([]byte("n"), command(2), 0)
+	result := make(chan error, 1)
+	go func() {
+		_, err := c.Do(context.Background(), next.Frame)
+		result <- err
+	}()
+	select {
+	case err := <-result:
+		t.Fatalf("the second call returned %v while the only slot was held", err)
+	case <-time.After(300 * time.Millisecond):
+	}
+	release()
+	<-done
+	select {
+	case err := <-result:
+		if err != nil {
+			t.Fatalf("the queued call: %v", err)
+		}
+	case <-time.After(4 * time.Second):
+		t.Fatal("the queued call was not served once the slot freed")
+	}
 }
 
 type staticTokens string

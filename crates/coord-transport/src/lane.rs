@@ -131,10 +131,20 @@ impl LaneLimits {
         queue_depth: 64,
         max_groups: 64,
     };
-    /// Watch: few long streams, one revision batch at a time.
+    /// Watch: long streams, one revision batch at a time.
+    ///
+    /// Every watch holds one stream of the connection for as long as it
+    /// lasts, and a cancel takes one more for its moment. A Kubernetes API
+    /// server watches each resource type, custom resources included, and
+    /// its storage edge carries all of them on one watch connection: k3s
+    /// alone opens about seventy. Sixteen left a server that came up with
+    /// thirteen of them served and the rest waiting for stream credit that
+    /// never came (kubernetes-certification run 49162094924). A stream
+    /// costs the frontend only its state until its watch sends; what the
+    /// watch queues is bounded per watch by the hub, not by this count.
     pub const WATCH: LaneLimits = LaneLimits {
         max_uni_streams: 0,
-        max_bidi_streams: 16,
+        max_bidi_streams: 1024,
         stream_receive_window: 8 * 1024 * 1024 + 64 * 1024,
         receive_window: 16 * 1024 * 1024,
         send_window: 16 * 1024 * 1024,
