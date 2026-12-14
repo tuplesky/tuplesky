@@ -142,6 +142,14 @@ These are the limits alpha ships with. Each has its own entry below.
     refused while it does. Clients with a certificate,
     and the voters' own traffic, are not affected. See "clients are
     trusted".
+13. **A range read over more than 10,000 live keys fails.** It is
+    refused as "view too large", whatever its page size, and a
+    count-only read is refused the same way: the read loads every live
+    key in the range into one view, and a view is held to the schema's
+    budget of 10,000 rows and 16 MiB, the same on every voter. So no
+    Kubernetes resource type can hold more than 10,000 objects, since
+    listing it reads them all (found by T5's certification, #394). Beta
+    reads only the page and counts the rest without loading it (#390).
 
 Alpha is not at performance parity with etcd. The owner ruled that the
 gap does not block alpha.
