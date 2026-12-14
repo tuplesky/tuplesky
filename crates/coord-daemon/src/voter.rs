@@ -465,10 +465,8 @@ impl<P: Persistence> Voter<P> {
             self.fenced_at
                 .map_or(self.ballot, |fence| highest(fence, self.ballot)),
         );
-        for event in refused {
-            self.fenced += 1;
-            out.absorb(self.node.on_storage(event, &self.ballot)?);
-        }
+        self.fenced += refused.len() as u64;
+        out.absorb(self.node.on_fence_refused(refused, &self.ballot)?);
         Ok(out)
     }
 

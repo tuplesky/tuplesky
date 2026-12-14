@@ -131,10 +131,20 @@ impl LaneLimits {
         queue_depth: 64,
         max_groups: 64,
     };
-    /// Watch: few long streams, one revision batch at a time.
+    /// Watch: long streams, one revision batch at a time.
+    ///
+    /// Every watch holds one stream of the connection for as long as it
+    /// lasts, and a cancel takes one more for its moment. A Kubernetes API
+    /// server watches each resource type, custom resources included, and
+    /// its storage edge carries all of them on one watch connection: k3s
+    /// alone opens about seventy. Sixteen left a server that came up with
+    /// thirteen of them served and the rest waiting for stream credit that
+    /// never came (kubernetes-certification run 49162094924). A stream
+    /// costs the frontend only its state until its watch sends; what the
+    /// watch queues is bounded per watch by the hub, not by this count.
     pub const WATCH: LaneLimits = LaneLimits {
         max_uni_streams: 0,
-        max_bidi_streams: 16,
+        max_bidi_streams: 1024,
         stream_receive_window: 8 * 1024 * 1024 + 64 * 1024,
         receive_window: 16 * 1024 * 1024,
         send_window: 16 * 1024 * 1024,
@@ -243,10 +253,19 @@ fn varint(v: u64) -> Result<VarInt, String> {
 
 /// Apply a lane's limits to an accepted connection (the acceptor learns
 /// the lane from `Hello`, after the handshake).
+///
+/// The send window is raised too (#312 finding 4): an accepted
+/// connection starts at the handshake floor's, the least of every
+/// lane's, and without this a watch or bulk connection's sends stayed
+/// capped at the control lane's 4 MiB in flight for its life.
+/// The per-stream receive window is a transport parameter sent in the
+/// handshake, before the lane is known, so it stays the floor's; quinn
+/// has no way to raise it afterwards.
 pub fn apply_to_connection(conn: &quinn::Connection, limits: &LaneLimits) {
     conn.set_max_concurrent_uni_streams(VarInt::from_u32(limits.max_uni_streams));
     conn.set_max_concurrent_bi_streams(VarInt::from_u32(limits.max_bidi_streams));
     if let Ok(w) = VarInt::from_u64(limits.receive_window) {
         conn.set_receive_window(w);
     }
+    conn.set_send_window(limits.send_window);
 }

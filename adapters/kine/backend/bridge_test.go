@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/tls"
 	"errors"
+	"github.com/tuplesky/tuplesky/adapters/kine/wire"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -65,6 +66,10 @@ type bridgeOptions struct {
 	// accountingPages bounds DbSize.
 	accountingPages int
 	accountingPage  uint32
+	// listPage is the native page size of a List (0: the schema's bound).
+	listPage uint32
+	// startWait bounds Start's binding loop (0: the default).
+	startWait time.Duration
 	// syncTimeout bounds WaitForSyncTo.
 	syncTimeout time.Duration
 	// teardownDelay widens the window in which a terminated watch is
@@ -109,6 +114,8 @@ func startBridge(t *testing.T, opts bridgeOptions) *bridge {
 		ClientInstance:         [16]byte{4},
 		AccountingPageLimit:    opts.accountingPage,
 		AccountingMaxPages:     opts.accountingPages,
+		ListPageLimit:          opts.listPage,
+		StartWait:              opts.startWait,
 		SyncTimeout:            opts.syncTimeout,
 		WatchTeardownDelay:     opts.teardownDelay,
 		WatchReconnectAttempts: opts.reconnectAttempts,
@@ -245,6 +252,55 @@ func TestStartBindsSessionAndCreatesHealthKeyIdempotently(t *testing.T) {
 
 // A wrong token, a mismatched session and a missing session all fail
 // Start closed.
+// A frontend that can't bind yet -- a voter not yet fresh since it
+// started -- is bound again until it can, and Start then succeeds; it
+// is not a refusal of the credential.
+func TestStartWaitsOutAFrontendThatCannotBindYet(t *testing.T) {
+	br := startBridge(t, bridgeOptions{noStart: true, session: &testSession})
+	br.domain.UnavailableBinds.Store(3)
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	if err := br.backend.Start(ctx); err != nil {
+		t.Fatalf("start: %v", err)
+	}
+	if n := br.domain.Binds.Load(); n < 4 {
+		t.Fatalf("bound %d times, want the three refusals and one acknowledgement", n)
+	}
+	create(t, br.cli, "/registry/after-wait", "v", 0)
+}
+
+// StartWait bounds the whole binding loop, the attempt in flight
+// included: a bind the frontend never answers ends at the deadline, not
+// a frame timeout later, and Start does not succeed after it.
+func TestStartWaitBoundsTheBindInFlight(t *testing.T) {
+	br := startBridge(t, bridgeOptions{noStart: true, session: &testSession, startWait: 400 * time.Millisecond})
+	br.domain.UnavailableBinds.Store(1)
+	br.domain.SilentBinds.Store(1)
+	began := time.Now()
+	err := br.backend.Start(context.Background())
+	if status.Code(err) != codes.Unavailable {
+		t.Fatalf("start past its wait: %v", err)
+	}
+	if took := time.Since(began); took > 1500*time.Millisecond {
+		t.Fatalf("start took %v with a wait of 400ms (the frame timeout is 3s)", took)
+	}
+	if n := br.domain.Binds.Load(); n < 2 {
+		t.Fatalf("the frontend saw %d binds; the deadline must cut the second, in-flight one", n)
+	}
+}
+
+// The caller's cancellation during a backoff is the answer, not the
+// frontend's last "unavailable".
+func TestStartReturnsTheCallersCancellation(t *testing.T) {
+	br := startBridge(t, bridgeOptions{noStart: true, session: &testSession})
+	br.domain.UnavailableBinds.Store(1000)
+	ctx, cancel := context.WithCancel(context.Background())
+	time.AfterFunc(250*time.Millisecond, cancel)
+	if err := br.backend.Start(ctx); status.Code(err) != codes.Canceled {
+		t.Fatalf("start cancelled during its backoff: %v", err)
+	}
+}
+
 func TestStartFailsClosedOnIdentityProblems(t *testing.T) {
 	br := startBridge(t, bridgeOptions{tokens: staticTokens("wrong"), noStart: true})
 	if err := br.backend.Start(ctxT(t)); status.Code(err) != codes.Unauthenticated {
@@ -403,6 +459,103 @@ func TestListCountPaginationAndHistoricalReads(t *testing.T) {
 	}
 	if _, err := br.cli.Get(ctxT(t), prefix+"a", clientv3.WithRev(2)); !errors.Is(err, rpctypes.ErrCompacted) {
 		t.Fatalf("compacted get: %v", err)
+	}
+}
+
+// An API server lists in pages of 10,000, and Kine asks the backend for
+// one more than that to learn whether more follow: above the schema's
+// page bound. A List wanting more than one native page reads as many
+// pages as it needs at one revision, and never reports the native page's
+// bound as the end of the list.
+func TestListBeyondOneNativePageReadsPagesAtOneRevision(t *testing.T) {
+	// The API server's own page, against the schema's page bound.
+	whole := startBridge(t, bridgeOptions{})
+	prefix := "/registry/pods/"
+	for _, k := range []string{"a", "b", "c"} {
+		create(t, whole.cli, prefix+k, "v-"+k, 0)
+	}
+	end := clientv3.GetPrefixRangeEnd(prefix)
+	apiPage := get(t, whole.cli, prefix, clientv3.WithRange(end), clientv3.WithLimit(10_000))
+	if len(apiPage.Kvs) != 3 || apiPage.More || apiPage.Count != 3 {
+		t.Fatalf("a page of 10,000 %+v", apiPage)
+	}
+
+	// Native pages of two, so five keys take three of them.
+	br := startBridge(t, bridgeOptions{listPage: 2})
+	for _, k := range []string{"a", "b", "c", "d", "e"} {
+		create(t, br.cli, prefix+k, "v-"+k, 0)
+	}
+	create(t, br.cli, "/registry/secrets/x", "s", 0)
+	lists := func() (n int) {
+		for _, e := range br.trace() {
+			if e.Op == "List" {
+				n++
+			}
+		}
+		return n
+	}
+	keys := func(r *clientv3.GetResponse) (out []string) {
+		for _, kv := range r.Kvs {
+			out = append(out, strings.TrimPrefix(string(kv.Key), prefix))
+		}
+		return out
+	}
+
+	br.resetTrace()
+	all := get(t, br.cli, prefix, clientv3.WithRange(end))
+	if got := strings.Join(keys(all), ","); got != "a,b,c,d,e" || all.More || all.Count != 5 || all.Header.Revision != 7 {
+		t.Fatalf("unlimited list %q %+v", got, all)
+	}
+	if n := lists(); n != 3 {
+		t.Fatalf("unlimited list took %d native reads, want 3", n)
+	}
+
+	// A limit of 3 reaches the backend as 4: two full pages, and Kine
+	// keeps 3 and says more follow.
+	br.resetTrace()
+	three := get(t, br.cli, prefix, clientv3.WithRange(end), clientv3.WithLimit(3))
+	if got := strings.Join(keys(three), ","); got != "a,b,c" || !three.More || three.Count != 5 {
+		t.Fatalf("limit 3 %q %+v", got, three)
+	}
+	if n := lists(); n != 2 {
+		t.Fatalf("limit 3 took %d native reads, want 2", n)
+	}
+
+	big := get(t, br.cli, prefix, clientv3.WithRange(end), clientv3.WithLimit(10_000))
+	if got := strings.Join(keys(big), ","); got != "a,b,c,d,e" || big.More || big.Count != 5 {
+		t.Fatalf("a page of 10,000 in native pages of two %q %+v", got, big)
+	}
+
+	// Later pages are read at the first page's revision: a historical
+	// list across pages sees that revision only, and a write after the
+	// list's revision is not in a list pinned before it.
+	update(t, br.cli, prefix+"e", "v-e2", 6, 0)
+	hist := get(t, br.cli, prefix, clientv3.WithRange(end), clientv3.WithRev(4))
+	if got := strings.Join(keys(hist), ","); got != "a,b,c" || hist.Count != 3 {
+		t.Fatalf("historical list %q %+v", got, hist)
+	}
+	pinned := get(t, br.cli, prefix, clientv3.WithRange(end), clientv3.WithRev(7))
+	if v := string(pinned.Kvs[len(pinned.Kvs)-1].Value); len(pinned.Kvs) != 5 || v != "v-e" {
+		t.Fatalf("list pinned at 7 read e as %q (%d items)", v, len(pinned.Kvs))
+	}
+}
+
+// A page that ends in a key of the maximum length continues at the end
+// of that key's prefix, not at the key and a zero byte, which would be
+// one byte over the bound: no valid key sorts between the two.
+func TestAPageEndingInAMaximumLengthKeyContinues(t *testing.T) {
+	br := startBridge(t, bridgeOptions{listPage: 1, accountingPage: 1, accountingPages: 64})
+	prefix := "/registry/long/"
+	long := prefix + strings.Repeat("a", wire.MaxKeyBytes-len(prefix))
+	create(t, br.cli, long, "l", 0)
+	create(t, br.cli, prefix+"b", "b", 0)
+	end := clientv3.GetPrefixRangeEnd(prefix)
+	all := get(t, br.cli, prefix, clientv3.WithRange(end))
+	if len(all.Kvs) != 2 || string(all.Kvs[0].Key) != long || string(all.Kvs[1].Key) != prefix+"b" || all.More {
+		t.Fatalf("list across a maximum-length key: %d items, more %v", len(all.Kvs), all.More)
+	}
+	if _, err := br.backend.DbSize(ctxT(t)); err != nil {
+		t.Fatalf("accounting across a maximum-length key: %v", err)
 	}
 }
 

@@ -95,6 +95,14 @@ type Server struct {
 	CrossSessionRefusals atomic.Uint64
 	// Binds handled.
 	Binds atomic.Int64
+	// UnavailableBinds answers this many Binds as a frontend that can't
+	// bind yet does (a voter whose barrier is not fresh since it
+	// started): a Close saying "bind unavailable", before the token is
+	// read.
+	UnavailableBinds atomic.Int64
+	// SilentBinds never answers this many Binds, after any unavailable
+	// ones: the client's own wait has to end them.
+	SilentBinds atomic.Int64
 }
 
 // SelfSigned makes a TLS 1.3 server identity for `name` and the pool that
@@ -314,6 +322,15 @@ func (s *Server) handle(stream *quic.Stream, bound *boundSession) {
 	case uint16(wire.KindBind):
 		s.Binds.Add(1)
 		s.record(Logged{Kind: "bind"})
+		if s.UnavailableBinds.Add(-1) >= 0 {
+			out, _ = wire.Encode(wire.Close{Code: 2, Reason: []byte("bind unavailable")})
+			break
+		}
+		s.UnavailableBinds.Store(0)
+		if s.SilentBinds.Add(-1) >= 0 {
+			return
+		}
+		s.SilentBinds.Store(0)
 		bind, err := wire.DecodeBind(frame)
 		session, expires, ok := s.admit(err, bind)
 		if ok {

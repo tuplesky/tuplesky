@@ -599,6 +599,9 @@ fn a_refused_command_is_recorded_as_executed() {
     )
     .unwrap();
     assert_eq!(recovered.history, vec![first, window, mismatch]);
+    // A refusal is no nothing's execution: its digest covers the
+    // revision it ran at (#328's item 6).
+    assert!(recovered.nothing_history.is_empty());
 }
 
 #[test]
@@ -706,6 +709,20 @@ fn a_decided_nothing_executes_as_its_canonical_refusal() {
     );
     assert!(recovered.executed.contains(&(nothing, outcome.position)));
     assert!(recovered.payloads.iter().all(|(c, _)| *c != nothing));
+    // Its record answers for it, so it is no history to read as nothing.
+    assert!(recovered.nothing_history.is_empty());
+    // Read under a later epoch, whose decided records these aren't, both
+    // commands are history, and the executed row alone says which one
+    // was a decided nothing (#328's item 6): the tombstone a restart
+    // rebuilds once the record is gone.
+    let later = coord_storage::protocol::read_protocol(
+        gated.view(),
+        ConfigurationEpoch::new(2).unwrap(),
+        ViewBudget::default(),
+    )
+    .unwrap();
+    assert_eq!(later.history, vec![first, nothing]);
+    assert_eq!(later.nothing_history, vec![nothing]);
     // A donor serves it in a catch-up page with no payload, on its decided
     // record and the canonical digest together. The write before it comes
     // with its payload.
