@@ -139,33 +139,32 @@ that every row this suite states now holds, so the next thing to widen
 is the suite -- regional outage, restore, adapter and API-server
 restart, and the k3s control plane the workflow's second job runs.
 
-### What does not pass: a range holding more than 10,000 keys
+### A range holding more than 10,000 keys
 
-Any read of a range that holds more than 10,000 live keys is refused as
-`command rejected: view too large` (`ResourceExhausted`), whatever page
-it asks for: a list with a limit of 500 fails the same as an unlimited
-one, and so does a count. The execution path builds a read's view over
-the whole range it names before the planner pages it, and that view is
-charged against the schema's budget of 10,000 rows and 16 MiB
-(`coord_storage::views::ViewBudget::SCHEMA`), which is part of the
-replicated schema, the same on every voter. Checked against three
-voters with 10,001 keys under one prefix.
+The alpha build refused any read of a range holding more than 10,000
+live keys as `command rejected: view too large` (`ResourceExhausted`),
+whatever page it asked for: a list with a limit of 500 failed the same
+as an unlimited one, and so did a count. Checked against three voters
+with 10,001 keys under one prefix. The execution path built a read's
+view over the whole range it named before the planner paged it, and
+that view is charged against the schema's budget of 10,000 rows and
+16 MiB (`coord_storage::views::ViewBudget::SCHEMA`), which is part of
+the replicated schema, the same on every voter. A read at an explicit
+revision was charged the rows live now as well, so a paged list of a
+changing range could fail sooner.
 
-10,000 is a ceiling, not a guarantee. A read at an explicit revision
-charges both the rows live now and the rows live at that revision, so
-it can be refused sooner: a prefix with 5,001 keys now and 5,001 at
-revision R needs 10,002 rows. The edge reads every page after the
-first at the first page's revision, so a paged list of a range that is
-changing can fail below 10,000 keys.
-
-For Kubernetes this bounds every resource type: an API server lists
+For Kubernetes that bounded every resource type: an API server lists
 `/registry/pods/` (and every other type) across all namespaces, so a
-cluster with more than 10,000 objects of one type -- pods, events,
-leases -- cannot list or re-list that type through this edge. Below the
-ceiling the edge pages a list correctly (a page of 10,000 asked as
-10,001, a page ending in a key of the maximum length); paging past it
-needs the view to load only the rows a page returns and count the rest
-without loading them, which is a change to the replicated read path.
+cluster with more than 10,000 objects of one type could not list or
+re-list that type through this edge.
+
+Since #390 the view holds only the rows a page returns and counts the
+rest of the range without loading them, and a read at a revision is
+charged only the rows it returns there
+(`coord-storage/tests/apply.rs`,
+`a_range_past_the_view_budget_returns_its_page_and_counts_the_rest`).
+A page is still held to the budget, so a page of 10,000 large objects
+can be refused by its bytes; the API server's pages of 500 are not.
 
 ### The k3s control plane
 

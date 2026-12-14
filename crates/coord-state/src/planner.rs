@@ -11,7 +11,7 @@ use coord_types::ids::{KvRevision, LeaseAuthorityEpoch, LeaseGeneration, LeaseId
 use coord_types::logical_v1::{
     BranchOp, CanonicalOperation, Compare, CompareOperand, CompareResult, CompareTarget,
     DeleteRangeOp, KeyRange, KineCreateOp, KineDeleteOp, KineUpdateOp, LogicalRequest, PutOp,
-    RangeOp, limits,
+    RangeOp,
 };
 
 use crate::internal::InternalCommand;
@@ -24,7 +24,7 @@ use crate::plan::{
 use crate::policy::{
     Action, Authorization, GrantKind, GrantRecord, GrantState, KeyInterval, SessionRecord,
 };
-use crate::view::{KvEntry, ReadView};
+use crate::view::{KvEntry, ReadView, page_rows};
 
 /// Why no plan was produced. Nothing was changed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -419,6 +419,31 @@ impl Overlay<'_> {
         }
         out.into_iter().collect()
     }
+
+    /// Live keys in `range` once this request's own writes are applied,
+    /// from `base`, the count of the range in the view's base. Every key
+    /// the request writes is in the view (a put's key is loaded whole), so
+    /// whether the base held it is known.
+    fn count(&self, range: &KeyRange, base: u64) -> Result<u64, PlanError> {
+        let in_range = |k: &[u8]| match &range.range_end {
+            None => k == range.key.as_slice(),
+            Some(end) => k >= range.key.as_slice() && k < end.as_slice(),
+        };
+        let mut count = base;
+        for (k, e) in &self.changed {
+            if !in_range(k) {
+                continue;
+            }
+            let held = self.view.current.contains_key(k);
+            count = match (held, e.is_some()) {
+                (false, true) => count.checked_add(1),
+                (true, false) => count.checked_sub(1),
+                _ => Some(count),
+            }
+            .ok_or(PlanError::ViewInconsistent)?;
+        }
+        Ok(count)
+    }
 }
 
 fn response_cost(items: &[RangeItem]) -> usize {
@@ -485,12 +510,26 @@ fn read(
     r: &RangeOp,
     limits: &PlanLimits,
 ) -> Result<Outcome, PlanError> {
-    let items: Vec<RangeItem> = match r.revision {
-        None => overlay
-            .select(&r.range)
-            .into_iter()
-            .map(|(key, entry)| RangeItem { key, entry })
-            .collect(),
+    // A range the builder loaded only in part is read below the first key
+    // it left out, and counted from the count it took (#390).
+    let window = view.window(r.revision, &r.range);
+    let loaded = match window {
+        Some(w) => KeyRange::interval(r.range.key.clone(), w.rest.clone()),
+        None => r.range.clone(),
+    };
+    let (items, count): (Vec<RangeItem>, u64) = match r.revision {
+        None => {
+            let items: Vec<RangeItem> = overlay
+                .select(&loaded)
+                .into_iter()
+                .map(|(key, entry)| RangeItem { key, entry })
+                .collect();
+            let count = match window {
+                Some(w) => overlay.count(&r.range, w.count)?,
+                None => items.len() as u64,
+            };
+            (items, count)
+        }
         Some(rev) => {
             if rev > view.kv_revision {
                 return Ok(Outcome::ErrFutureRevision);
@@ -499,21 +538,27 @@ fn read(
                 return Ok(Outcome::ErrCompacted);
             }
             let hist = view.historical_at(rev).ok_or(PlanError::ViewIncomplete)?;
-            let in_range = |k: &[u8]| match &r.range.range_end {
-                None => k == r.range.key.as_slice(),
-                Some(end) => k >= r.range.key.as_slice() && k < end.as_slice(),
+            let in_range = |k: &[u8]| match &loaded.range_end {
+                None => k == loaded.key.as_slice(),
+                Some(end) => k >= loaded.key.as_slice() && k < end.as_slice(),
             };
-            hist.entries
+            let items: Vec<RangeItem> = hist
+                .entries
                 .iter()
                 .filter(|(k, _)| in_range(k))
                 .map(|(k, e)| RangeItem {
                     key: k.clone(),
                     entry: e.clone(),
                 })
-                .collect()
+                .collect();
+            let count = window.map_or(items.len() as u64, |w| w.count);
+            (items, count)
         }
     };
-    let count = items.len() as u64;
+    // The page must lie wholly below the first key left out.
+    if window.is_some() && (items.len() as u64) < u64::from(page_rows(r)).min(count) {
+        return Err(PlanError::ViewIncomplete);
+    }
     if r.count_only {
         return Ok(Outcome::Range {
             items: Vec::new(),
@@ -523,12 +568,8 @@ fn read(
     }
     // Zero selects the schema maximum page (`RangeOp` contract), never an
     // unbounded page.
-    let limit = if r.limit == 0 {
-        limits::MAX_PAGE_LIMIT as usize
-    } else {
-        r.limit as usize
-    };
-    let more = items.len() > limit;
+    let limit = page_rows(r) as usize;
+    let more = count > limit as u64;
     let mut items: Vec<RangeItem> = items.into_iter().take(limit).collect();
     if r.keys_only {
         for item in &mut items {
