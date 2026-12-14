@@ -318,8 +318,11 @@ These are the limits alpha ships with. Each has its own entry below.
    default, the same for every voter) has passed since it last confirmed
    it, so a revocation it hasn't seen can take that long to reach it. A
    host resumed from suspend answers for what was left of one allowance.
-   Past it the frontend refuses binds and holds output. See "a voter's
-   policy is bounded in staleness".
+   Past it the frontend refuses binds and holds output. A result kept
+   from an earlier request (a retry or a resolve) and a watch's replay
+   of history wait instead for a confirmation asked after the caller's
+   request, so only binds and live output have the 5 s bound (#390,
+   task-d145). See "a voter's policy is bounded in staleness".
 5. **History grows without bound.** Nothing reclaims executed history,
    on disk, in memory or at boot. See "history grows without bound".
 6. **Restore every voter from the same backup.** A voter restored alone,
@@ -697,6 +700,16 @@ its store holds everything the domain had committed. Design
   A node is stale at boot until its first ask is confirmed, after a
   heal until it has caught up, and whenever it is cut off from a
   quorum for longer than the allowance.
+- **Retained results and watch history wait for a cut** (#312 finding
+  1, task-d145). A retry or a resolve answered from what an earlier
+  request produced, and a watch that replays history, are answered by a
+  voter only once its store has reached the answer to an ask sent after
+  the request arrived: a revocation the domain completed before the
+  request is then seen first. The voter asks at once, so a healthy
+  domain adds one ask's round trip. A voter cut off from its leader
+  answers them as a stale voter does once the allowance from the
+  request has run: pending, or the watch closed as source-lost. Binds,
+  live results and live watch output keep the allowance's bound.
 - **A process with no voter** (`role = "frontend"`) is never fresh and
   refuses every bind.
 - **Suspend.** The allowance runs on the monotonic clock, which does

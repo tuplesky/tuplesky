@@ -1939,13 +1939,30 @@ impl Caller {
 
     /// A put that acknowledges every result through `ack_through`.
     fn put_acking(&self, sequence: u64, key: &[u8], value: &[u8], ack_through: u64) -> Vec<u8> {
+        self.put_with(sequence, key, value, ack_through, false)
+    }
+
+    /// A put whose result carries the value it replaced: what it
+    /// produced is then something only a reader of `key` may have.
+    fn put_returning_previous(&self, sequence: u64, key: &[u8], value: &[u8]) -> Vec<u8> {
+        self.put_with(sequence, key, value, 0, true)
+    }
+
+    fn put_with(
+        &self,
+        sequence: u64,
+        key: &[u8],
+        value: &[u8],
+        ack_through: u64,
+        prev_kv: bool,
+    ) -> Vec<u8> {
         let mut logical = coord_types::logical_v1::LogicalRequest::new(
             coord_types::ids::NamespaceId([0x5e; 16]),
             coord_types::logical_v1::CanonicalOperation::Put(coord_types::logical_v1::PutOp {
                 key: key.to_vec(),
                 value: value.to_vec(),
                 lease: None,
-                prev_kv: false,
+                prev_kv,
             }),
         );
         logical.canonicalize();
@@ -2533,6 +2550,270 @@ async fn a_read_retried_after_a_restart_gets_its_retained_result() {
         again.outcome, first.outcome,
         "a read retried after a restart was not given its retained result"
     );
+}
+
+/// A follower cut off from the domain answers a retry or a resolve of a
+/// read it executed only past a cut (#312 finding 1, task-d145).
+///
+/// Its policy stays fresh for the allowance after its leader last
+/// confirmed it, and a revocation the domain completed in that time is
+/// not in it. A live result answered then is within the stated bound;
+/// one retained from the past is not, since the caller asked after the
+/// revocation. So a frame naming a past invocation waits for an answer
+/// to a freshness ask sent after it arrived. Cut off, none comes, and
+/// once the allowance from its arrival has run the follower answers as
+/// a stale voter does: nothing of the result.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cut_off_follower_answers_a_retry_only_past_a_cut() {
+    let dir = workspace("retry-cut");
+    let cluster = three_voters(&dir);
+    for config in &cluster.configs {
+        assert_eq!(run(config, &["init"]).code, Some(0));
+    }
+    let mut running: Vec<Running> = cluster.configs.iter().map(|c| start(c)).collect();
+    for node in &running {
+        assert!(
+            node.waits_to_say("voters submittable=2 of 2"),
+            "{}",
+            node.said()
+        );
+    }
+    assert!(
+        running[0].waits_to_say("this voter leads ballot 0"),
+        "voter 1 does not lead the genesis ballot:\n{}",
+        running[0].said()
+    );
+    let caller = Caller::bind(&running[1], &cluster.ca, &cluster.ring, [0x51; 16]).await;
+    ask(&caller.connection, &caller.put(1, b"k", b"v"))
+        .await
+        .expect("the follower answered the write");
+    // What this put produced is the value it replaced, which only a
+    // caller the policy lets read `k` may have. A plain put's result
+    // discloses nothing the gate protects, and a read is the leader's to
+    // serve.
+    let read = caller.put_returning_previous(2, b"k", b"w");
+    let first = response_of(
+        &ask(&caller.connection, &read)
+            .await
+            .expect("the follower answered the put"),
+    );
+    assert!(
+        matches!(first.outcome, coord_types::wire_v1::OutcomeV1::Ok { .. }),
+        "the put was answered {first:?}"
+    );
+    let resolve =
+        coord_types::wire_v1::MessageV1::ResolveRequest(coord_types::wire_v1::ResolveRequestV1 {
+            retry_key: caller.invocation(2),
+            command_id: first.command_id,
+        })
+        .encode()
+        .expect("bounded");
+
+    // The others go away. The follower's policy is still fresh by the
+    // allowance: what it last said of it is that.
+    let follower = running.remove(1);
+    drop(running);
+    assert!(
+        policy_fresh(&follower.said()),
+        "the follower turned stale before it was asked, so this is not the case under test\n{}",
+        follower.said()
+    );
+    let asked = std::time::Instant::now();
+    let (retry, resolved) = tokio::join!(
+        ask(&caller.connection, &read),
+        ask(&caller.connection, &resolve)
+    );
+    let took = asked.elapsed();
+    for (what, answer) in [("retry", retry), ("resolve", resolved)] {
+        let answer = response_of(
+            &answer.unwrap_or_else(|| panic!("the {what} was not answered\n{}", follower.said())),
+        );
+        assert_eq!(answer.command_id, first.command_id);
+        assert!(
+            !matches!(answer.outcome, coord_types::wire_v1::OutcomeV1::Ok { .. }),
+            "a cut-off follower answered a {what} with the result after {took:?}: {answer:?}\n{}",
+            follower.said()
+        );
+    }
+}
+
+/// A watch opened on a cut-off follower replays nothing of its history
+/// until a cut (#312 finding 1, task-d145).
+///
+/// History below the frontier was produced before the caller asked, as
+/// a retained result was, so a revocation the domain completed before
+/// then must be in this voter's policy first. Cut off, no cut comes, and
+/// once the allowance from the open has run the watch is pumped as a
+/// stale voter pumps one: closed, with nothing of the value.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cut_off_follower_replays_a_watch_only_past_a_cut() {
+    let dir = workspace("watch-cut");
+    let cluster = three_voters(&dir);
+    for config in &cluster.configs {
+        assert_eq!(run(config, &["init"]).code, Some(0));
+    }
+    let mut running: Vec<Running> = cluster.configs.iter().map(|c| start(c)).collect();
+    for node in &running {
+        assert!(
+            node.waits_to_say("voters submittable=2 of 2"),
+            "{}",
+            node.said()
+        );
+    }
+    let caller = Caller::bind(&running[1], &cluster.ca, &cluster.ring, [0x52; 16]).await;
+    ask(&caller.connection, &caller.put(1, b"w", b"history"))
+        .await
+        .expect("the follower answered the write");
+    // A second revision, so a watch can start above 1 and still have
+    // history to replay.
+    ask(&caller.connection, &caller.put(2, b"x", b"later"))
+        .await
+        .expect("the follower answered the second write");
+
+    let follower = running.remove(1);
+    drop(running);
+    assert!(
+        policy_fresh(&follower.said()),
+        "the follower turned stale before it was asked, so this is not the case under test\n{}",
+        follower.said()
+    );
+    // Four watches at once, all opened while the policy is fresh: the
+    // written key's history, a key nothing matches (with progress asked
+    // for and without), and that key from revision 2, which is still
+    // history. Each must end with
+    // one source-lost close naming where it resumes, and nothing else,
+    // whether or not anything it matches happened (Astra on #418).
+    // (watch id, key, start revision, progress, resume point named)
+    type Case = (u64, &'static [u8], u64, bool, Option<u64>);
+    let cases: [Case; 4] = [
+        (9, b"w", 1, false, Some(0)),
+        (10, b"absent", 1, true, Some(0)),
+        (11, b"absent", 1, false, Some(0)),
+        (12, b"absent", 2, false, Some(1)),
+    ];
+    let watches = cases.map(|(watch_id, key, start, progress, resume)| {
+        let connection = caller.connection.clone();
+        let open = coord_types::wire_v1::MessageV1::WatchOpen(coord_types::wire_v1::WatchOpenV1 {
+            watch_id,
+            namespace: coord_types::ids::NamespaceId(REQUEST_NAMESPACE),
+            key: coord_types::wire_v1::BoundedBytes::new(key.to_vec()).expect("bounded"),
+            range_end: None,
+            start_revision: Some(coord_types::ids::KvRevision::new(start).expect("nonzero")),
+            prev_kv: false,
+            progress_notify: progress,
+        })
+        .encode()
+        .expect("bounded");
+        async move {
+            let (mut send, mut recv) = connection.open_bi().await.expect("a stream for the watch");
+            send.write_all(&open).await.expect("the open is written");
+            send.finish().expect("the open is complete");
+            // Everything the stream carries until the follower ends it,
+            // within the allowance and then some.
+            let mut reader = coord_types::wire_v1::FrameReader::new();
+            let mut frames = Vec::new();
+            let ended = tokio::time::timeout(Duration::from_secs(15), async {
+                let mut buf = [0u8; 4096];
+                while let Ok(Some(n)) = recv.read(&mut buf).await {
+                    reader.push(&buf[..n]).expect("within the reader bound");
+                    while let Some(frame) = reader.next_frame().expect("a frame") {
+                        frames.push(frame);
+                    }
+                }
+            })
+            .await
+            .is_ok();
+            (watch_id, resume, ended, frames)
+        }
+    });
+    let watches = watches.map(tokio::spawn);
+    // A fifth, cancelled by its caller while it waits: the cancel is
+    // answered `Cancelled` on its own stream, and the watch's stream
+    // ends with nothing on it, not a source-lost close for a
+    // subscription the caller already ended (Astra on #418).
+    let (mut send, mut recv) = caller
+        .connection
+        .open_bi()
+        .await
+        .expect("a stream for the watch");
+    let open = coord_types::wire_v1::MessageV1::WatchOpen(coord_types::wire_v1::WatchOpenV1 {
+        watch_id: 13,
+        namespace: coord_types::ids::NamespaceId(REQUEST_NAMESPACE),
+        key: coord_types::wire_v1::BoundedBytes::new(b"w".to_vec()).expect("bounded"),
+        range_end: None,
+        start_revision: Some(coord_types::ids::KvRevision::new(1).expect("nonzero")),
+        prev_kv: false,
+        progress_notify: false,
+    })
+    .encode()
+    .expect("bounded");
+    send.write_all(&open).await.expect("the open is written");
+    send.finish().expect("the open is complete");
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let cancel = coord_types::wire_v1::MessageV1::WatchClose(coord_types::wire_v1::WatchCloseV1 {
+        watch_id: 13,
+        reason: coord_types::wire_v1::WatchCloseReasonV1::Cancelled,
+        last_complete_revision: None,
+    })
+    .encode()
+    .expect("bounded");
+    let acknowledged = ask(&caller.connection, &cancel)
+        .await
+        .unwrap_or_else(|| panic!("the cancel was not answered\n{}", follower.said()));
+    assert!(
+        matches!(
+            coord_types::wire_v1::decode(&acknowledged),
+            Ok(coord_types::wire_v1::MessageV1::WatchClose(close))
+                if close.watch_id == 13
+                    && close.reason == coord_types::wire_v1::WatchCloseReasonV1::Cancelled
+        ),
+        "the cancel was answered {acknowledged:?}"
+    );
+    let mut carried = Vec::new();
+    let ended = tokio::time::timeout(Duration::from_secs(15), async {
+        let mut buf = [0u8; 4096];
+        while let Ok(Some(n)) = recv.read(&mut buf).await {
+            carried.extend_from_slice(&buf[..n]);
+        }
+    })
+    .await
+    .is_ok();
+    assert!(
+        ended && carried.is_empty(),
+        "the cancelled watch's stream ended={ended} carrying {} bytes\n{}",
+        carried.len(),
+        follower.said()
+    );
+    for watch in watches {
+        let (watch_id, resume, ended, frames) = watch.await.expect("the watch's task");
+        assert!(
+            ended,
+            "watch {watch_id}'s stream did not end within the bound: {frames:?}\n{}",
+            follower.said()
+        );
+        let decoded: Vec<_> = frames
+            .iter()
+            .map(|frame| coord_types::wire_v1::decode(frame).expect("a decodable watch frame"))
+            .collect();
+        match decoded.as_slice() {
+            [coord_types::wire_v1::MessageV1::WatchClose(close)] => {
+                assert_eq!(close.watch_id, watch_id);
+                assert_eq!(
+                    close.reason,
+                    coord_types::wire_v1::WatchCloseReasonV1::SourceLost
+                );
+                assert_eq!(
+                    close.last_complete_revision.map(|r| r.get()),
+                    resume,
+                    "watch {watch_id} names another resume point"
+                );
+            }
+            other => panic!(
+                "watch {watch_id} got {other:?}, not one source-lost close\n{}",
+                follower.said()
+            ),
+        }
+    }
 }
 
 /// A session that only reads keeps being served past its window.
