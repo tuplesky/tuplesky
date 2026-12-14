@@ -299,7 +299,7 @@ pub fn kept_in<V: OrderedRead>(view: &V) -> Result<bool, EngineError> {
     let Some(past) = view.get(Collection::ProtocolV1.id(), &kept_key())? else {
         return Ok(false);
     };
-    let past = decode_kept(&past)?;
+    let (past, _) = decode_kept(&past)?;
     Ok(stale_at(view)?.is_none_or(|stale| stale <= past))
 }
 
