@@ -347,11 +347,19 @@ jobs:
           fi
           if [ -z "$TEST" ] && [ -n "$SLICE" ]; then
             # Every test the simulator lists, sorted; this slice takes
-            # those whose index is `SLICE - 1` modulo `SLICES`.
-            mapfile -t all < <(cargo test --locked --release \
+            # those whose index is `SLICE - 1` modulo `SLICES`. The list
+            # is taken in a checked assignment with `pipefail`: read
+            # through `mapfile < <(...)`, a listing that failed after some
+            # names would pass as a short list (#405 review).
+            set -o pipefail
+            if ! listed=$(cargo test --locked --release \
                 --config 'profile.release.package.coord-consensus.debug-assertions=true' \
                 -p coord-consensus --test protocol_sim -- --list \
-                | sed -n 's/: test$//p' | LC_ALL=C sort)
+                | sed -n 's/: test$//p' | LC_ALL=C sort); then
+              echo "::error::listing protocol_sim's tests failed"
+              exit 1
+            fi
+            mapfile -t all <<< "$listed"
             if [ "${#all[@]}" -lt "$SLICES" ]; then
               echo "::error::protocol_sim lists ${#all[@]} tests, fewer than the $SLICES slices"
               exit 1
