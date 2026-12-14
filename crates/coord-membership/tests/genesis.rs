@@ -1320,6 +1320,17 @@ fn a_successors_genesis_names_its_backup_at_a_version_of_its_own() {
             backup: "5a5a".into(),
         },
         coord_membership::RestoreMarker::new(successor.cluster_id().unwrap(), &root),
+        // The same bytes in uppercase: `restore` compares the marker as
+        // written, so only its lowercase spelling is a marker (#399
+        // review).
+        coord_membership::RestoreMarker {
+            abandoned: marker.abandoned.to_uppercase(),
+            backup: marker.backup.clone(),
+        },
+        coord_membership::RestoreMarker {
+            abandoned: marker.abandoned.clone(),
+            backup: marker.backup.to_uppercase(),
+        },
     ] {
         let mut named = successor.clone();
         named.restores = Some(broken);
