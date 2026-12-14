@@ -23,9 +23,12 @@ read them all. Each node now collects below the floor in the background
   projection holds. A storage failure stops the node, as before.
 - **Upgrading.** A node from alpha-rc1 collects below the floor its
   domain already has, a batch a turn, starting at its first boot.
-- **What to watch.** The `gc` block of the metrics line: `batches`,
-  `rows_deleted`, `floor`, and `collected` (the floor the index has been
-  collected down to).
+- **What to watch.** The `gc` block of the metrics line: `batches` and
+  `rows_deleted` since the boot, the `floor`, and `collected`, the floor
+  of the newest batch the key index has taken. `collected` is not
+  progress: the first batch under a new floor sets it to that floor while
+  rows below it remain. A collection is done once `batches` stops rising
+  with the floor unchanged.
 
 ## After alpha-rc1: a voter asks for catch-up until a donor answers
 

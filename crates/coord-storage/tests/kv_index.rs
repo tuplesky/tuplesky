@@ -553,6 +553,16 @@ fn read_with_takes(
     view: &impl OrderedRead,
     index: &std::sync::RwLock<KvIndex>,
     at: u64,
+    between: impl FnMut(&mut KvIndex),
+) -> (Answered, usize) {
+    read_through(view, index, at, std::ops::Bound::Excluded(b"l"), between)
+}
+
+fn read_through(
+    view: &impl OrderedRead,
+    index: &std::sync::RwLock<KvIndex>,
+    at: u64,
+    upper: std::ops::Bound<&[u8]>,
     mut between: impl FnMut(&mut KvIndex),
 ) -> (Answered, usize) {
     let mut takes = 0;
@@ -568,7 +578,7 @@ fn read_with_takes(
         view,
         NS,
         b"k",
-        std::ops::Bound::Excluded(b"l".as_slice()),
+        upper,
         rev(at),
         |key, chosen| -> Result<bool, coord_store_api::engine::EngineError> {
             assert!(
@@ -675,4 +685,53 @@ fn a_read_lets_publications_through_between_its_takes_and_answers_the_same() {
         assert_eq!(index.collected(), rev(2 * N as u64));
     });
     assert_eq!(answered, expected);
+}
+
+/// task-d114 (review on #414): a take visits at most [`TAKE_KEYS`] of the
+/// index's keys, kept or not. A read below most keys' first version
+/// visits them all in bounded takes, not in one hold of the lock.
+#[test]
+fn a_sparse_read_visits_a_bounded_number_of_keys_a_take() {
+    use coord_storage::kv_index::TAKE_KEYS;
+    const N: usize = 16 * TAKE_KEYS;
+    let mut d = Domain::open(ModelEngine::new());
+    let key = |i: usize| format!("k{i:04}").into_bytes();
+    for i in 0..N {
+        d.run(NS, put_op(&key(i), b"v"));
+    }
+    let gated = d.worker().reader().snapshot().unwrap();
+    let view = gated.view();
+    let index = std::sync::RwLock::new(KvIndex::build(view).unwrap());
+    let (answered, takes) = read_with_takes(view, &index, 1, |_| {});
+    assert_eq!(answered, vec![(key(0), Some(b"v".to_vec()))]);
+    assert!(takes > N / TAKE_KEYS, "{takes} takes for {N} keys");
+}
+
+/// task-d114 (review on #414): a range whose inclusive end is the last
+/// key of a full take ends there, rather than starting a take past it.
+#[test]
+fn a_full_last_take_through_an_inclusive_end_ends_the_read() {
+    use coord_storage::kv_index::TAKE_KEYS;
+    let mut d = Domain::open(ModelEngine::new());
+    let key = |i: usize| format!("k{i:04}").into_bytes();
+    for i in 0..TAKE_KEYS + 3 {
+        d.run(NS, put_op(&key(i), b"v"));
+    }
+    let gated = d.worker().reader().snapshot().unwrap();
+    let view = gated.view();
+    let index = std::sync::RwLock::new(KvIndex::build(view).unwrap());
+    for last in [TAKE_KEYS - 1, 2 * TAKE_KEYS] {
+        let end = key(last.min(TAKE_KEYS + 2));
+        let (answered, _) = read_through(
+            view,
+            &index,
+            (TAKE_KEYS + 3) as u64,
+            std::ops::Bound::Included(end.as_slice()),
+            |_| {},
+        );
+        let expected: Answered = (0..=last.min(TAKE_KEYS + 2))
+            .map(|i| (key(i), Some(b"v".to_vec())))
+            .collect();
+        assert_eq!(answered, expected);
+    }
 }

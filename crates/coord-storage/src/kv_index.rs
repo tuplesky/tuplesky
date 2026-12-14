@@ -265,6 +265,64 @@ impl KvIndex {
             })
     }
 
+    /// [`KvIndex::newest_at`] for one take of a bounded read (task-d114):
+    /// it visits at most `max` of the index's keys from `start`, whatever
+    /// their versions, and returns the ones with a version at or below
+    /// `at`, the last key it visited, and whether it reached `upper`. A
+    /// read at a revision below most keys' first version visits as many
+    /// keys a take as one that keeps them all (review on #414).
+    pub fn newest_at_bounded(
+        &self,
+        namespace: NamespaceId,
+        start: Bound<&[u8]>,
+        upper: Bound<&[u8]>,
+        at: KvRevision,
+        max: usize,
+    ) -> Take {
+        let past_upper = |key: &[u8]| match upper {
+            Bound::Included(u) => key > u,
+            Bound::Excluded(u) => key >= u,
+            Bound::Unbounded => false,
+        };
+        let lower = match start {
+            Bound::Included(k) if past_upper(k) => return Take::past_end(),
+            Bound::Included(k) => Bound::Included((namespace, k.to_vec())),
+            // Past an inclusive end, or at an exclusive one, nothing is
+            // left: the range below would start past its end.
+            Bound::Excluded(k)
+                if past_upper(k) || matches!(upper, Bound::Included(u) if k >= u) =>
+            {
+                return Take::past_end();
+            }
+            Bound::Excluded(k) => Bound::Excluded((namespace, k.to_vec())),
+            Bound::Unbounded => Bound::Included((namespace, Vec::new())),
+        };
+        let upper = match upper {
+            Bound::Included(k) => Bound::Included((namespace, k.to_vec())),
+            Bound::Excluded(k) => Bound::Excluded((namespace, k.to_vec())),
+            Bound::Unbounded => match next_namespace(namespace) {
+                Some(next) => Bound::Excluded((next, Vec::new())),
+                None => Bound::Unbounded,
+            },
+        };
+        let mut found = Vec::new();
+        let mut last = None;
+        let mut visited = 0;
+        for ((_, key), versions) in self.keys.range((lower, upper)).take(max) {
+            visited += 1;
+            let n = versions.partition_point(|v| v.revision <= at);
+            if n > 0 {
+                found.push((key.clone(), versions[n - 1]));
+            }
+            last = Some(key);
+        }
+        Take {
+            found,
+            last: last.cloned(),
+            done: visited < max,
+        }
+    }
+
     /// Whether the event row (`key`, `value`), below `floor`, stays when
     /// compaction collects below it: it is its key's newest version at or
     /// below the floor, and a put. That is the version a read at or above
@@ -468,13 +526,35 @@ fn scan_events<V: OrderedRead>(
     }
 }
 
+/// One take of a bounded read ([`KvIndex::newest_at_bounded`]).
+#[derive(Debug, Default)]
+pub struct Take {
+    /// The keys visited that have a version at or below the read's
+    /// revision, with that version, in key order.
+    pub found: Vec<(Vec<u8>, Version)>,
+    /// The last key visited, kept or not: the next take starts after it.
+    pub last: Option<Vec<u8>>,
+    /// Whether the take reached the end of the range.
+    pub done: bool,
+}
+
+impl Take {
+    fn past_end() -> Self {
+        Take {
+            done: true,
+            ..Take::default()
+        }
+    }
+}
+
 /// What a key holds at a revision: its entry, or nothing (never written,
 /// or deleted).
 pub type Chosen = Option<coord_state::KvEntry>;
 
-/// Keys whose versions a read copies from the index under one hold of
-/// its lock (task-d114): the read drops the lock before it fetches their
-/// event rows, so a slow read doesn't hold off a publication.
+/// Keys of the index a read visits under one hold of its lock
+/// (task-d114), whether it keeps them or not: the read drops the lock
+/// before it fetches their event rows, so a slow read doesn't hold off a
+/// publication.
 pub const TAKE_KEYS: usize = 256;
 
 /// Hand each key of `namespace` in `[lower, upper)` with what it holds at
@@ -518,6 +598,10 @@ where
     let mut taken: std::collections::VecDeque<(Vec<u8>, Version)> =
         std::collections::VecDeque::new();
     let mut index_done = false;
+    // The last key a take visited, kept or not: the next take starts
+    // after it. `handed` is the last key handed on, for the overlay's
+    // order and the fallback to the view.
+    let mut visited: Option<Vec<u8>> = None;
     let mut handed: Option<Vec<u8>> = None;
     // The view's event rows the index didn't cover at the first take, up
     // to `at`: each key's newest version among them. A later take may
@@ -535,18 +619,17 @@ where
                     return from_view(view, namespace, lower, upper, at, handed.as_deref(), each);
                 }
             };
-            let start = match &handed {
-                Some(key) => successor(key),
-                None => lower.to_vec(),
+            let start = match &visited {
+                Some(key) => Bound::Excluded(key.as_slice()),
+                None => Bound::Included(lower),
             };
-            taken.extend(
-                index
-                    .newest_at(namespace, &start, upper, through.min(at))
-                    .take(TAKE_KEYS)
-                    .map(|(key, version)| (key.to_vec(), version)),
-            );
+            let take = index.newest_at_bounded(namespace, start, upper, through.min(at), TAKE_KEYS);
             drop(index);
-            index_done = taken.len() < TAKE_KEYS;
+            taken.extend(take.found);
+            index_done = take.done;
+            if take.last.is_some() {
+                visited = take.last;
+            }
             if overlay.is_none() {
                 let laid = if through >= at {
                     BTreeMap::new()
@@ -563,6 +646,12 @@ where
                 };
                 overlay = Some(laid.into_iter().peekable());
             }
+        }
+        // A take that visited keys and kept none: the next one comes
+        // before any key of the overlay is handed on, since its keys may
+        // come first.
+        if taken.is_empty() && !index_done {
+            continue;
         }
         let overlay = overlay.as_mut().expect("the first take lays it");
         let (key, version) = match (taken.front(), overlay.peek()) {
@@ -582,14 +671,6 @@ where
             return Ok(());
         }
     }
-}
-
-/// The smallest key after `key`.
-fn successor(key: &[u8]) -> Vec<u8> {
-    let mut next = Vec::with_capacity(key.len() + 1);
-    next.extend_from_slice(key);
-    next.push(0);
-    next
 }
 
 /// Each key of `namespace` in `[lower, upper)` and after `after`, with its

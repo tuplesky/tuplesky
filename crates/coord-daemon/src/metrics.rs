@@ -1117,8 +1117,12 @@ pub struct Gc {
     pub rows_deleted: u64,
     /// The retention floor the published key index shows.
     pub floor: u64,
-    /// The floor the index has been collected down to: its versions
-    /// below it are gone with their rows.
+    /// The effective floor of the newest GC batch whose removals the
+    /// key index has published (`KvIndex::collected`): a read at or above
+    /// it is served from the index. It is not progress: the first batch
+    /// under a floor already sets it to that floor while rows below it
+    /// remain, and a pass that only keeps rows doesn't move it. The
+    /// collection under a floor is done once `batches` stops rising.
     pub collected: u64,
 }
 
