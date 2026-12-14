@@ -87,6 +87,23 @@ pub struct Limits {
     ///
     /// [`CloseCode::Timeout`]: crate::CloseCode::Timeout
     pub bind_deadline: Duration,
+    /// Places under `max_unbound` that callers from one address may hold
+    /// at once (#390). An address is an IPv4 address or an IPv6 /64, the
+    /// block one host is usually given; an IPv4 address carried in IPv6
+    /// counts as itself. One beyond it is closed as `max_unbound`'s are,
+    /// so a flood from one address holds at most this many places, and
+    /// holding all of them takes `max_unbound / max_unbound_per_address`
+    /// addresses that each answer packets sent to them (see `retry`).
+    pub max_unbound_per_address: usize,
+    /// Whether a connection attempt must prove its address before the
+    /// endpoint spends anything on it (#390). With it, an attempt whose
+    /// address is not yet validated is answered with a QUIC Retry, which
+    /// costs the endpoint no state and the caller one round trip; only
+    /// an attempt that comes back with the Retry's token takes a place
+    /// under `max_connections`, gets a TLS handshake and, without a
+    /// certificate, a place under `max_unbound`. A party that sends from
+    /// addresses it does not hold gets no further than the Retry.
+    pub retry: bool,
     /// Depth of each lane's owned event queue; that lane's readers wait
     /// when it is full while the other lanes keep flowing.
     pub event_queue: usize,
@@ -319,6 +336,8 @@ impl Default for Limits {
             keep_alive: Duration::from_secs(5),
             max_unbound: 64,
             bind_deadline: Duration::from_secs(5),
+            max_unbound_per_address: 8,
+            retry: true,
             event_queue: 1024,
             max_inflight: 64,
             lanes: LaneLimits::DEFAULTS,

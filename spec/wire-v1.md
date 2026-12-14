@@ -119,8 +119,9 @@ difference after the ALPN and `Hello` are known:
   certificate and can do nothing until a `Bind` is acknowledged. Until
   then such a connection is held to what binding needs (task-d122):
   - the acceptor admits a bounded number of them at once, apart from
-    certificate holders, and closes one that has not sent a `Bind` whose
-    token verifies within a deadline of its TLS handshake;
+    certificate holders, and a smaller number from any one address (an
+    IPv4 address or an IPv6 /64), and closes one that has not sent a
+    `Bind` whose token verifies within a deadline of its TLS handshake;
   - it keeps the stream limits and windows the acceptor advertised at the
     handshake, raised to its lane's only once its `BindAck` is written;
     an acknowledgement that is not written whole within the frame
