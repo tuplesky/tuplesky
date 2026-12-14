@@ -206,11 +206,15 @@ fn refused_as_too_large<P: Persistence>(
 
 fn reads_over_the_byte_budget_are_refused<P: Persistence>(mut applier: Applier<P>) {
     let mut seq = seed(&mut applier);
-    // An interval: one row asked for, every row in it loaded.
+    // An interval whose page holds every row in it: the schema's largest
+    // page. (A smaller page loads only its own rows, #390.)
     let interval = refused_as_too_large(
         &mut applier,
         seq,
-        CanonicalOperation::Range(read(KeyRange::interval(b"big/".to_vec(), b"big0".to_vec()))),
+        CanonicalOperation::Range(RangeOp {
+            limit: 0,
+            ..read(KeyRange::interval(b"big/".to_vec(), b"big0".to_vec()))
+        }),
     );
     seq += 1;
     // The same rows as exact keys, each its own touch of the view.

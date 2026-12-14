@@ -3,6 +3,35 @@
 What an operator should know about a build before running it. The
 newest entry comes first.
 
+## After alpha-rc1: range reads past 10,000 keys are served
+
+A range read loads only the rows its page returns and counts the rest
+without loading them (#390). Alpha refused any read of a range holding
+more than 10,000 live keys as "view too large", whatever its page size,
+and a count-only read the same way (alpha's limit 13, found by T5's
+Kubernetes certification, #394). So with more than 10,000 objects of
+one type, Kubernetes could not list or re-list that type through the
+edge.
+
+- **What a read is charged.** The keys its page returns, at most the
+  schema's 10,000 rows and 16 MiB. A page of 10,000 large values can
+  still be refused by the bytes; a smaller page is not. The count reads
+  every live key of the range a page at a time, so a count of a large
+  range costs reads in proportion to its size, but no more memory than
+  a page.
+- **A read at an explicit revision** is charged only the keys it
+  returns at that revision. Alpha charged it the keys live now as well,
+  so a paged list of a changing range could fail below 10,000 keys.
+- **Still loaded whole.** A range delete, and every range read in a
+  transaction that deletes a range, load all of their keys, as alpha
+  did: a delete earlier in a transaction can remove keys a later read's
+  page would hold.
+- **No rolling upgrade from a build before this.** A read that an older
+  build refuses as too large is answered by this one, so two voters on
+  either side of the change can record different results for the same
+  command, and catch-up stops on the difference. Stop every voter, then
+  start them all on the new build.
+
 ## After alpha-rc1: the projection cache defaults to 32 MiB
 
 A voter whose config sets no `[state] cache_bytes` now gives the
@@ -142,23 +171,6 @@ These are the limits alpha ships with. Each has its own entry below.
     refused while it does. Clients with a certificate,
     and the voters' own traffic, are not affected. See "clients are
     trusted".
-13. **A range read over more than 10,000 live keys fails.** It is
-    refused as "view too large", whatever its page size, and a
-    count-only read is refused the same way: the read loads every live
-    key in the range into one view, and a view is held to the schema's
-    budget of 10,000 rows and 16 MiB, the same on every voter. So with
-    more than 10,000 objects of one type, Kubernetes cannot list or
-    re-list that type across all namespaces through this edge. A create
-    can still succeed past that point, since it reads only its own key,
-    so the first sign can be a failed re-list (found by T5's
-    certification, #394).
-    10,000 is a ceiling, not a guarantee: a read at an explicit
-    revision is charged both the keys live now and the keys live at
-    that revision, so 5,001 keys now and 5,001 at revision R are
-    refused (10,002 rows). The Kubernetes edge reads every page after
-    the first at the first page's revision, so a paged list of a range
-    that is changing can fail below 10,000 keys. Beta reads only the
-    page and counts the rest without loading it (#390).
 
 Alpha is not at performance parity with etcd. The owner ruled that the
 gap does not block alpha.
