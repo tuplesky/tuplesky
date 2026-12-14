@@ -2727,6 +2727,63 @@ async fn a_cut_off_follower_replays_a_watch_only_past_a_cut() {
         }
     });
     let watches = watches.map(tokio::spawn);
+    // A fifth, cancelled by its caller while it waits: the cancel is
+    // answered `Cancelled` on its own stream, and the watch's stream
+    // ends with nothing on it, not a source-lost close for a
+    // subscription the caller already ended (Astra on #418).
+    let (mut send, mut recv) = caller
+        .connection
+        .open_bi()
+        .await
+        .expect("a stream for the watch");
+    let open = coord_types::wire_v1::MessageV1::WatchOpen(coord_types::wire_v1::WatchOpenV1 {
+        watch_id: 13,
+        namespace: coord_types::ids::NamespaceId(REQUEST_NAMESPACE),
+        key: coord_types::wire_v1::BoundedBytes::new(b"w".to_vec()).expect("bounded"),
+        range_end: None,
+        start_revision: Some(coord_types::ids::KvRevision::new(1).expect("nonzero")),
+        prev_kv: false,
+        progress_notify: false,
+    })
+    .encode()
+    .expect("bounded");
+    send.write_all(&open).await.expect("the open is written");
+    send.finish().expect("the open is complete");
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let cancel = coord_types::wire_v1::MessageV1::WatchClose(coord_types::wire_v1::WatchCloseV1 {
+        watch_id: 13,
+        reason: coord_types::wire_v1::WatchCloseReasonV1::Cancelled,
+        last_complete_revision: None,
+    })
+    .encode()
+    .expect("bounded");
+    let acknowledged = ask(&caller.connection, &cancel)
+        .await
+        .unwrap_or_else(|| panic!("the cancel was not answered\n{}", follower.said()));
+    assert!(
+        matches!(
+            coord_types::wire_v1::decode(&acknowledged),
+            Ok(coord_types::wire_v1::MessageV1::WatchClose(close))
+                if close.watch_id == 13
+                    && close.reason == coord_types::wire_v1::WatchCloseReasonV1::Cancelled
+        ),
+        "the cancel was answered {acknowledged:?}"
+    );
+    let mut carried = Vec::new();
+    let ended = tokio::time::timeout(Duration::from_secs(15), async {
+        let mut buf = [0u8; 4096];
+        while let Ok(Some(n)) = recv.read(&mut buf).await {
+            carried.extend_from_slice(&buf[..n]);
+        }
+    })
+    .await
+    .is_ok();
+    assert!(
+        ended && carried.is_empty(),
+        "the cancelled watch's stream ended={ended} carrying {} bytes\n{}",
+        carried.len(),
+        follower.said()
+    );
     for watch in watches {
         let (watch_id, resume, ended, frames) = watch.await.expect("the watch's task");
         assert!(

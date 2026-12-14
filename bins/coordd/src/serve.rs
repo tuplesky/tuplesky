@@ -6136,14 +6136,35 @@ impl<P: Persistence + LocalBaseline> Domain<P> {
         // empty replay would otherwise stay open, or get progress (Astra
         // on #418).
         if let Some(&(arrival, resume)) = self.watch_cuts.get(&(connection, watch_id)) {
+            // Cancelled by its caller while it waited, which was
+            // answered `Cancelled` on the caller's own stream: nothing
+            // more is said on this one, and the frontend forgets it so
+            // the worker ends the stream now (Astra on #418).
+            if !self
+                .frontend
+                .frontend
+                .dispatcher()
+                .holds_watch(connection, watch_id)
+            {
+                self.watch_cuts.remove(&(connection, watch_id));
+                self.frontend
+                    .frontend
+                    .cancel_watch(connection, watch_id, hub);
+                return Vec::new();
+            }
             if !self.recency.cut(arrival) {
                 if arrival.elapsed() <= self.recency.allowance {
                     return Vec::new();
                 }
                 self.watch_cuts.remove(&(connection, watch_id));
-                self.frontend
+                // Ended here, if it is still a subscription at all.
+                if !self
                     .frontend
-                    .cancel_watch(connection, watch_id, hub);
+                    .frontend
+                    .cancel_watch(connection, watch_id, hub)
+                {
+                    return Vec::new();
+                }
                 let close = MessageV1::WatchClose(coord_types::wire_v1::WatchCloseV1 {
                     watch_id,
                     reason: coord_types::wire_v1::WatchCloseReasonV1::SourceLost,
