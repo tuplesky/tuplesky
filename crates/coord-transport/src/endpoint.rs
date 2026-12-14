@@ -1136,6 +1136,13 @@ struct Shared {
     /// Bytes of frames queued across every destination and not yet in
     /// flight (#312 finding 5).
     node_queued: Budget,
+    /// Bytes of answers being read by [`Transport::request`], apart from
+    /// `receive_budget` (#406 review): the frames that budget holds wait
+    /// for the runtime, which may be the caller now waiting on this
+    /// answer and taking no events until it comes, so an answer read
+    /// under the same budget could wait on frames only its own caller
+    /// can free. As large as `receive_bytes`, with the same reserve.
+    reply_budget: Budget,
     next: AtomicU64,
     /// What went between this node and its peers (task-d62).
     traffic: Traffic,
@@ -1841,6 +1848,7 @@ impl Transport {
                 limits.budget.node_queued_bytes,
                 limits.budget.control_reserve,
             ),
+            reply_budget: Budget::new(limits.budget.receive_bytes, limits.budget.control_reserve),
             next: AtomicU64::new(1),
             traffic: Traffic::default(),
             accept_permits: Arc::new(Semaphore::new(limits.max_connections.max(1))),
@@ -2394,12 +2402,14 @@ impl Transport {
         let left = until.saturating_duration_since(tokio::time::Instant::now());
         // The answer is a frame being received like any other (Codex
         // review): many small questions must not each hold a class-limit
-        // answer outside the receive budget.
+        // answer outside a budget. Its own budget, not the one the frames
+        // waiting for the runtime hold (#406 review): this caller may be
+        // the runtime, and takes no event while it waits here.
         match read_frame_within(
             &mut recv,
             left,
             true,
-            Some((&self.shared.receive_budget, lane)),
+            Some((&self.shared.reply_budget, lane)),
         )
         .await
         {

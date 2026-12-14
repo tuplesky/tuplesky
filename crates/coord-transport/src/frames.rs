@@ -260,9 +260,9 @@ impl FrameStream {
     ) -> Result<Option<(Frame, Option<BytesPermit>)>, FrameError> {
         let mut held = None;
         loop {
-            if let Some(frame) = reader.next_frame().map_err(FrameError::Wire)? {
-                return Ok(Some((frame, held)));
-            }
+            // The budget is taken before a complete frame is handed out,
+            // so a frame that is only its header, already whole once the
+            // header is in, holds its length too (#406 review).
             let len = reader
                 .pending_frame_len()
                 .transpose()
@@ -274,6 +274,9 @@ impl FrameStream {
                         .await
                         .map_err(FrameError::Budget)?,
                 );
+            }
+            if let Some(frame) = reader.next_frame().map_err(FrameError::Wire)? {
+                return Ok(Some((frame, held)));
             }
             // Under a budget, the rest of this frame's header, then the
             // rest of this frame: never into the next one.

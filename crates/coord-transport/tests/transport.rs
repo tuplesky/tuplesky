@@ -3851,3 +3851,104 @@ async fn a_stalled_destination_is_refused_at_its_queued_bytes_and_control_keeps_
     assert_eq!(a.queued_of(r(1), inc(1)).unwrap().0, 0);
     assert_eq!(a.node_queued().0, 0);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_answer_is_read_while_deliveries_wait_for_the_caller() {
+    // A caller that waits on its answer takes no events meanwhile, so the
+    // deliveries waiting for it keep their receive budget. The answer is
+    // read under a budget of its own and is not held behind them (#406
+    // review).
+    let f = fixture(&[PeerRole::Voter, PeerRole::Client]);
+    let mut node = bind(&f, 0);
+    let mut l = limits();
+    l.budget.receive_bytes = 1024 * 1024;
+    l.budget.control_reserve = 0;
+    let caller = bind_with(&f, 1, l);
+    let connection = asked_on(&f, &caller, &node).await;
+    let at_node = match event(&mut node).await {
+        TransportEvent::Connected { connection, .. } => connection,
+        other => panic!("{other:?}"),
+    };
+    let delivery = encode_frame(
+        KIND_SESSION_BIND_ACK,
+        SESSION_BIND_VERSION,
+        &vec![1u8; 900 * 1024],
+    )
+    .unwrap();
+    node.send(Destination::Connection(at_node), DOMAIN, delivery)
+        .unwrap();
+    let started = std::time::Instant::now();
+    while caller.receive_budget().0 < 900 * 1024 {
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "the delivery never arrived"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    let question = encode_frame(KIND_SESSION_BIND, SESSION_BIND_VERSION, b"q").unwrap();
+    let started = std::time::Instant::now();
+    let answered = tokio::join!(
+        caller.request(connection, question, Duration::from_secs(5)),
+        async {
+            loop {
+                if let TransportEvent::ApiRequest { responder, .. } = event(&mut node).await {
+                    responder
+                        .respond(
+                            encode_frame(
+                                KIND_SESSION_BIND_ACK,
+                                SESSION_BIND_VERSION,
+                                &vec![2u8; 200 * 1024],
+                            )
+                            .unwrap(),
+                        )
+                        .await
+                        .unwrap();
+                    return;
+                }
+            }
+        }
+    )
+    .0;
+    let answer = answered.expect("the answer was read");
+    assert_eq!(answer.payload.len(), 200 * 1024);
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "the answer waited {:?}",
+        started.elapsed()
+    );
+    // The delivery still waits, holding its budget.
+    assert!(caller.receive_budget().0 >= 900 * 1024);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_empty_frame_on_a_batched_stream_holds_its_header_until_taken() {
+    // A frame that is only its header is whole as soon as its header is
+    // in. It still takes its length from the receive budget before it is
+    // handed out, and keeps it while it waits (#406 review).
+    let f = fixture(&[PeerRole::Voter, PeerRole::Voter]);
+    let mut acceptor = bind(&f, 0);
+    let (_client, conn, _control) = raw_peer(&f, &mut acceptor, true).await;
+    let mut uni = conn.open_uni().await.unwrap();
+    for _ in 0..2 {
+        uni.write_all(&evidence_frame(&[]).unwrap()).await.unwrap();
+    }
+    uni.finish().unwrap();
+    let started = std::time::Instant::now();
+    while acceptor.receive_budget().0 < 2 * HEADER_LEN {
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "{} bytes held by two empty frames",
+            acceptor.receive_budget().0
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(acceptor.receive_budget().0, 2 * HEADER_LEN);
+    for _ in 0..2 {
+        match event(&mut acceptor).await {
+            TransportEvent::PeerFrame { payload, .. } => assert!(payload.is_empty()),
+            other => panic!("{other:?}"),
+        }
+    }
+    assert_eq!(acceptor.receive_budget().0, 0);
+}
