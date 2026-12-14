@@ -2103,3 +2103,97 @@ fn deciding_a_nothing_is_on_only_under_both_switches() {
         "the follower it became selects under it"
     );
 }
+
+/// #328's item 8: what `settle::nothing_record` costs the settle read
+/// (`RecordReads::read`), which asks it for a half-held command whose key
+/// holds no record of it. Run by hand, in release:
+///
+/// `cargo test --release -p coord-daemon --test node -- --ignored --nocapture
+/// the_nothing_probe_costs`
+///
+/// A lone journaled leader executes `EXECUTED` puts, so the index's
+/// executed part holds that many. Then, for `HALF` commands it has not
+/// executed (the common case: half held until their record appears),
+/// each read is timed apart: the retry-record lookup the read always made,
+/// and the probe it adds. An unexecuted command's probe is the index's
+/// in-memory lookup alone, with no row read, so it is timed against the
+/// lookup on the same engine; on `ModelEngine` that lookup is itself in
+/// memory, so the ratio is an upper bound on what the probe adds to a
+/// read from a disk engine. A command the index does hold (an executed
+/// refusal, which writes no record under its key) costs one more row
+/// read, timed too.
+#[test]
+#[ignore = "a measurement, run by hand in release"]
+fn the_nothing_probe_costs() {
+    const EXECUTED: u64 = 20_000;
+    const HALF: u64 = 256;
+    const ROUNDS: u32 = 200;
+    let mut node = grouped_lone_leader(BootId([0x38; 16]));
+    let mut next = 1;
+    while next <= EXECUTED {
+        let to = (next + 31).min(EXECUTED);
+        admit_and_flush(&mut node, next..=to);
+        next = to + 1;
+    }
+    let reader = node.applier().store().reader();
+    let gated = reader.snapshot().expect("a view");
+    let executed = node.machine().executed_through().get();
+    assert!(executed >= EXECUTED, "{executed} executed");
+    let unexecuted: Vec<(coord_types::CommandId, RetryKey)> = (0..HALF)
+        .map(|i| {
+            let key = retry_key_of(1_000_000 + i);
+            let mut id = [0u8; 32];
+            id[..8].copy_from_slice(&(0xfeed_0000 + i).to_be_bytes());
+            (coord_types::CommandId(Digest32(id)), key)
+        })
+        .collect();
+    let time = |f: &mut dyn FnMut()| {
+        let start = std::time::Instant::now();
+        for _ in 0..ROUNDS {
+            f();
+        }
+        start.elapsed().as_nanos() as f64 / f64::from(ROUNDS) / HALF as f64
+    };
+    let mut found = 0usize;
+    let lookup = time(&mut || {
+        for (_, key) in &unexecuted {
+            found += usize::from(
+                coord_storage::retry::lookup(gated.view(), key)
+                    .unwrap()
+                    .is_some(),
+            );
+        }
+    });
+    let probe = time(&mut || {
+        for (command, _) in &unexecuted {
+            found += usize::from(coord_daemon::settle::nothing_record(&gated, command).is_some());
+        }
+    });
+    assert_eq!(found, 0, "none of them is executed");
+    // An executed command's probe: its candidate's row is read, and its
+    // digest isn't the nothing's.
+    let executed_ids: Vec<coord_types::CommandId> = coord_storage::protocol::executed_near(
+        gated.view(),
+        &[coord_types::ids::ExecutionPosition::new(EXECUTED / 2).unwrap()],
+        HALF / 2,
+        coord_storage::ViewBudget::default(),
+    )
+    .unwrap()
+    .into_iter()
+    .map(|(command, _)| command)
+    .collect();
+    assert!(executed_ids.len() as u64 >= HALF, "{}", executed_ids.len());
+    let probe_hit = time(&mut || {
+        for command in &executed_ids {
+            found += usize::from(coord_daemon::settle::nothing_record(&gated, command).is_some());
+        }
+    }) * HALF as f64
+        / executed_ids.len() as f64;
+    assert_eq!(found, 0, "no put reads as a nothing");
+    println!(
+        "nothing_record probe, {executed} executed in the index, {HALF} half-held commands, \
+         {ROUNDS} rounds, ns per command: retry lookup {lookup:.0}, probe of an unexecuted \
+         command {probe:.0} ({:.1}% of the lookup), probe of an executed one {probe_hit:.0}",
+        probe / lookup * 100.0
+    );
+}
