@@ -85,7 +85,9 @@ pub use policy::{
     Action, AdmissionReceiptV1, Authorization, GrantKind, GrantRecord, GrantState, KeyInterval,
     PolicyRule, SessionRecord, TrustRule,
 };
-pub use view::{HistoricalView, KvEntry, ReadView, historical_revisions};
+pub use view::{
+    HistoricalView, KvEntry, RangeWindow, ReadView, historical_revisions, page_rows, paged_ranges,
+};
 
 /// Crate role marker used by the dependency-policy check.
 pub const CRATE_ROLE: &str = "core";

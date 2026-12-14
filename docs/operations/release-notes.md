@@ -33,6 +33,46 @@ loop, and with it the voter's writes, votes and elections, for about
   each. The transport's budgets bound the bytes a node holds, not each
   client's share of them.
 
+## After alpha-rc1: range reads past 10,000 keys are served
+
+A range read loads only the rows its page returns and counts the rest
+without loading them (#390). Alpha refused any read of a range holding
+more than 10,000 live keys as "view too large", whatever its page size,
+and a count-only read the same way (alpha limit 12, found by T5's
+Kubernetes certification, #394). So with more than 10,000 objects of
+one type, Kubernetes could not list or re-list that type through the
+edge.
+
+- **What a read is charged.** The keys its page returns, at most the
+  schema's 10,000 rows and 16 MiB. A page of 10,000 large values can
+  still be refused by the bytes; a smaller page is not. The count reads
+  every live key of the range a page at a time, so a count of a large
+  range costs reads in proportion to its size, but no more memory than
+  a page.
+- **A read at an explicit revision** is charged only the keys it
+  returns at that revision. Alpha charged it the keys live now as well,
+  so a paged list of a changing range could fail below 10,000 keys.
+- **Still loaded whole.** A range delete, and every range read in a
+  transaction that deletes a range, load all of their keys, as alpha
+  did: a delete earlier in a transaction can remove keys a later read's
+  page would hold.
+- **Upgrading: stop every client, then bring every voter to the same
+  position.** A read that an older build refuses as too large, this
+  build answers. The refusal is a recorded result. A voter that executes
+  such a command on this build, after the others executed it on the
+  older one, records a different result, and its catch-up stops on the
+  difference (#400 review). Stopping every voter first is not enough on
+  its own: a voter that was behind executes what it missed on the build
+  it restarts on. So:
+  1. Stop every client and edge, so that nothing new is submitted, and
+     give the domain a few seconds to execute what it holds.
+  2. Stop every voter cleanly.
+  3. On each voter, run `coordd --config <node.toml> backup --out <dir>`
+     and read its `recovery_point position=` line. Every voter must show
+     the same position. If one is behind, start the voters again on the
+     older build, let it catch up, and go back to step 2.
+  4. Start every voter on the new build, then the clients.
+
 ## After alpha-rc1: the journal deletes the files a checkpoint retired
 
 A voter's journal directory no longer grows for as long as it runs. Each
@@ -249,20 +289,14 @@ These are the limits alpha ships with. Each has its own entry below.
 12. **A range read over more than 10,000 live keys fails.** It is
     refused as "view too large", whatever its page size, and a
     count-only read is refused the same way: the read loads every live
-    key in the range into one view, and a view is held to the schema's
-    budget of 10,000 rows and 16 MiB, the same on every voter. So with
-    more than 10,000 objects of one type, Kubernetes cannot list or
-    re-list that type across all namespaces through this edge. A create
-    can still succeed past that point, since it reads only its own key,
-    so the first sign can be a failed re-list (found by T5's
-    certification, #394).
-    10,000 is a ceiling, not a guarantee: a read at an explicit
-    revision is charged both the keys live now and the keys live at
-    that revision, so 5,001 keys now and 5,001 at revision R are
-    refused (10,002 rows). The Kubernetes edge reads every page after
-    the first at the first page's revision, so a paged list of a range
-    that is changing can fail below 10,000 keys. Beta reads only the
-    page and counts the rest without loading it (#390).
+    key in the range into one view, held to the schema's budget of
+    10,000 rows and 16 MiB. So with more than 10,000 objects of one
+    type, Kubernetes cannot list or re-list that type through this edge
+    (found by T5's certification, #394). A read at an explicit revision
+    is also charged the keys live now, so a paged list of a changing
+    range can fail below 10,000 keys. Builds after alpha-rc1 load only
+    the page and count the rest; see "range reads past 10,000 keys are
+    served", and its upgrade steps.
 13. **A large frame toward the end that accepted its connection moves
     256 KiB a stream per round trip.** QUIC fixes how much a peer may
     send on each stream before the receiver grants more, and the
