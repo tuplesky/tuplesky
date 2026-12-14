@@ -3058,6 +3058,12 @@ The engine's contract is written where the storage claim is: a failed sync panic
 
 **Acceptance:** The three items above pass. The first PR that calls `maintain()` in `coordd` names this task as done.
 
+**Done (Dec 13), with the first caller.** `maintain()` syncs the directory once its purge has deleted anything, and `JournalEngine::purge_retired` runs it after every retirement, on the journal's writer (`write_group`) and in `publish_checkpoint`. The fault kit keeps a deleted file until a directory sync covers it, and puts it back at a crash. `coord-journal-faultkit`'s `tests/purge.rs` crashes at every operation of a workload that retires and purges, in two shapes, and reopens with every acknowledged record and the same retained ones; brings back all of the purged files, and every subset of them; and `coord-storage`'s `retired_journal_files_get_deleted_and_the_journal_stays_bounded` holds the journal to two files over eight publications on both publication paths. Two things the tests found:
+- **A crash inside a purge's rewrite was refused.** The engine writes its rewrite batches with no sync between them and syncs at the end, so a crash could leave a torn batch with a whole one after it, which the tail guard refuses as damage, and the voter would stay down over a purge that lost nothing. The guard's writer now syncs each rewrite write while the journal purges (`GuardedWriter`), so a rewrite file has at most one unfinished write, as an append file does. With it off, the wide shape's crash matrix fails ("a whole batch follows the broken one").
+- **Files before a gap leak.** Where a crash brings back only some of the purged files, the engine skips the ones before the last gap in the sequence and never deletes them. The open now deletes them once the journal has validated: the regular files of each queue below the lowest file the engine read at its open, which the tail guard records (the open reads every file it keeps and none it skips), so a directory or other entry named like a log file is never counted (review on #392).
+
+The purge threshold stays the engine's default, 1 GiB of append files.
+
 **Review boundary:** The journal's wrapper, its faultkit and the contract's text.
 
 <a id="task-d142"></a>

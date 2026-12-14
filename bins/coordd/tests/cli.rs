@@ -1756,21 +1756,52 @@ impl Caller {
     /// last thing it said about its policy is that: "voters submittable"
     /// says a node holds its submission links, not that its policy is
     /// current.
+    ///
+    /// A fresh policy can lapse between that line and the bind: a test
+    /// that has just killed this voter's leader binds while the voter
+    /// still last said fresh, and the voter goes stale once the
+    /// allowance passes without a confirmation. The voter then refuses
+    /// the bind as unavailable, which tells a client to try again, so
+    /// the caller does that, on a new connection, until the policy is
+    /// fresh again or a minute has passed.
     async fn bind(daemon: &Running, ca: &Ca, ring: &coord_sts::KeyRing, session: [u8; 16]) -> Self {
-        assert!(
-            daemon.waits_until(60, policy_fresh),
-            "the voter's policy never turned fresh\n{}",
-            daemon.said()
-        );
-        let (endpoint, connection, control, control_recv) = Self::negotiated(daemon, ca).await;
         let token = service_token(ring, session);
         let bind = coord_session::bind_frame(token.as_bytes()).expect("bind frame");
-        let answer = try_ask(&connection, &bind).await.unwrap_or_else(|e| {
-            panic!(
-                "the binding's connection was lost: {e:?}\n{}",
+        let deadline = std::time::Instant::now() + Duration::from_secs(60);
+        let (endpoint, connection, control, control_recv, answer) = loop {
+            assert!(
+                daemon.waits_until(60, policy_fresh),
+                "the voter's policy never turned fresh\n{}",
                 daemon.said()
-            )
-        });
+            );
+            let (endpoint, connection, control, control_recv) = Self::negotiated(daemon, ca).await;
+            let answered = try_ask(&connection, &bind).await;
+            // A refusal ends the bind stream unanswered and closes the
+            // connection after it, so the read can see either first.
+            let closed = match &answered {
+                Err(lost) => Some(lost.clone()),
+                Ok(None) => tokio::time::timeout(Duration::from_secs(3), connection.closed())
+                    .await
+                    .ok(),
+                Ok(Some(_)) => None,
+            };
+            let unavailable = matches!(
+                &closed,
+                Some(quinn::ConnectionError::ApplicationClosed(close))
+                    if close.reason[..] == b"bind unavailable"[..]
+            );
+            if unavailable && std::time::Instant::now() < deadline {
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                continue;
+            }
+            let answer = answered.unwrap_or_else(|e| {
+                panic!(
+                    "the binding's connection was lost: {e:?}\n{}",
+                    daemon.said()
+                )
+            });
+            break (endpoint, connection, control, control_recv, answer);
+        };
         let answer = answer
             .unwrap_or_else(|| panic!("the daemon did not answer the binding:\n{}", daemon.said()));
         let ack = coord_session::decode_bind_ack(&answer).expect("a binding acknowledgement");
