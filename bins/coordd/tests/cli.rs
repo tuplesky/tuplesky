@@ -5187,6 +5187,15 @@ async fn a_backup_restores_a_new_cluster_and_refuses_to_restore_the_old_one() {
     let verified = run(&path, &["verify", "--dir", out.to_str().unwrap()]);
     assert_eq!(verified.code, Some(0), "{}", verified.err);
     assert!(verified.out.contains("backup verified chunks="));
+    // And it prints what a successor's genesis names of it (#390).
+    assert!(
+        verified.out.contains(&format!(
+            "successor genesis restores abandoned={} backup=",
+            hex(&CLUSTER)
+        )),
+        "the verification did not say what a successor's genesis names:\n{}",
+        verified.out
+    );
 
     // And from a machine that is a voter of no cluster: the recovery
     // host's certificate need not be one the committed configuration
@@ -5286,8 +5295,59 @@ async fn a_backup_restores_a_new_cluster_and_refuses_to_restore_the_old_one() {
         refused.out
     );
 
-    // The real one. Planning writes nothing and says what will be lost.
+    // A successor's genesis names the backup it restores (#390). Under
+    // one that doesn't, the restore is refused before anything is
+    // written, and the refusal says what to name.
     let attestation = fencing_file(&dir, "fencing.json", CLUSTER, new_cluster, &root);
+    let restore_args = [
+        "restore",
+        "--dir",
+        out.to_str().unwrap(),
+        "--fencing",
+        attestation.to_str().unwrap(),
+    ];
+    let unnamed = run(&new_path, &restore_args);
+    assert_eq!(unnamed.code, Some(2), "{}", unnamed.out);
+    assert!(
+        unnamed.err.contains("\"restores\"") && unnamed.err.contains(&hex(&CLUSTER)),
+        "the refusal did not say what the genesis must name:\n{}",
+        unnamed.err
+    );
+    assert!(
+        !new_dir.join("state").exists(),
+        "a refused restore made a store"
+    );
+    // Nor under one naming another backup.
+    let mut other = manifest.clone();
+    other["root"] = serde_json::json!(vec![0x5au8; 32]);
+    mark_successor(&new_dir, &other);
+    let elsewhere = run(&new_path, &restore_args);
+    assert_eq!(elsewhere.code, Some(2), "{}", elsewhere.out);
+    assert!(
+        elsewhere.err.contains("names a restore from cluster"),
+        "{}",
+        elsewhere.err
+    );
+    assert!(
+        !new_dir.join("state").exists(),
+        "a refused restore made a store"
+    );
+    mark_successor(&new_dir, &manifest);
+    // Under the successor's genesis, `init` makes no store: it would be
+    // an empty voter below the backup's boundary.
+    let inited = run(&new_path, &["init"]);
+    assert_eq!(inited.code, Some(2), "{}", inited.out);
+    assert!(
+        inited.err.contains("coordd restore"),
+        "the refusal did not say what makes this store:\n{}",
+        inited.err
+    );
+    assert!(
+        !new_dir.join("state").exists(),
+        "a refused init made a store"
+    );
+
+    // The real one. Planning writes nothing and says what will be lost.
     let planned = run(
         &new_path,
         &[
@@ -5348,17 +5408,12 @@ async fn a_backup_restores_a_new_cluster_and_refuses_to_restore_the_old_one() {
 
     // Restoring a second time onto the same node is refused: a restore
     // writes a whole cluster's state and has nothing to merge with.
-    let again = run(
-        &new_path,
-        &[
-            "restore",
-            "--dir",
-            out.to_str().unwrap(),
-            "--fencing",
-            attestation.to_str().unwrap(),
-        ],
-    );
+    let again = run(&new_path, &restore_args);
     assert_eq!(again.code, Some(2), "{}", again.out);
+    // And `init` finds nothing to finish.
+    let inited = run(&new_path, &["init"]);
+    assert_eq!(inited.code, Some(2), "{}", inited.out);
+    assert!(inited.err.contains("already initialized"), "{}", inited.err);
 }
 
 /// One backup restores every voter of a three-voter successor, and the
@@ -5427,6 +5482,7 @@ async fn successor_with_inited(name: &str, inited: &[usize]) -> MixedSuccessor {
     let new_dir = workspace(&format!("{name}-successor"));
     let new_cluster = [0xc8u8; 16];
     let cluster = three_voters_of(&new_dir, new_cluster);
+    mark_successor(&new_dir, &manifest);
     let attestation = fencing_file(
         &dir,
         "fencing.json",
@@ -5436,6 +5492,17 @@ async fn successor_with_inited(name: &str, inited: &[usize]) -> MixedSuccessor {
     );
     for (n, config) in cluster.configs.iter().enumerate() {
         let made = if inited.contains(&(n + 1)) {
+            // The successor's genesis refuses `init` (#390), so this
+            // voter is `init`ed under one signed without the marker.
+            let refused = run(config, &["init"]);
+            assert_eq!(
+                refused.code,
+                Some(2),
+                "voter {} was init'ed under the successor's genesis:\n{}",
+                n + 1,
+                refused.out
+            );
+            use_unmarked_genesis(config);
             run(config, &["init"])
         } else {
             run(
@@ -5731,6 +5798,7 @@ async fn a_restore_that_stopped_before_its_pin_is_finished_by_init() {
         coord_types::wire_v1::PeerRole::Voter,
     );
     genesis_of_cluster(&new_dir, new_cluster, &new_ca.node_spki);
+    mark_successor(&new_dir, &manifest);
     let _ = sts_keys(&new_dir);
     let new_path = config_only(&new_dir);
     let attestation = fencing_file(
@@ -5852,6 +5920,42 @@ fn fencing_file(
     )
     .expect("write");
     path
+}
+
+/// Mark `dir`'s genesis as the successor of the backup `backup` (its
+/// `backup.json`), as the runbook's step 2 has an operator sign it: the
+/// manifest names the abandoned cluster and the backup's root, at the
+/// marker's protocol version (#390). The manifest as it was is kept
+/// beside it as `genesis-unmarked.json`, for [`use_unmarked_genesis`].
+fn mark_successor(dir: &Path, backup: &serde_json::Value) {
+    let bytes = |value: &serde_json::Value| -> Vec<u8> {
+        serde_json::from_value(value.clone()).expect("an array of bytes")
+    };
+    let source: [u8; 16] = bytes(&backup["source"]).try_into().expect("16 bytes");
+    let root: [u8; 32] = bytes(&backup["root"]).try_into().expect("32 bytes");
+    let unmarked = dir.join("genesis-unmarked.json");
+    if !unmarked.exists() {
+        std::fs::copy(dir.join("genesis.json"), &unmarked).expect("keep the unmarked manifest");
+    }
+    let mut manifest = read_genesis(dir);
+    manifest.restores = Some(coord_membership::RestoreMarker::new(
+        coord_types::ids::ClusterId(source),
+        &coord_types::identity::Digest32(root),
+    ));
+    manifest.protocol_version = coord_membership::RESTORE_PROTOCOL_VERSION;
+    let signed = coord_membership::sign_genesis_pem(&manifest, &admin_key(dir)).expect("signed");
+    std::fs::write(dir.join("genesis.json"), signed.0).expect("write manifest");
+}
+
+/// Point the node configured at `config` at the successor's genesis as
+/// it was before [`mark_successor`] marked it: an admin who also signed
+/// one without the marker, the only way left to `init` a voter beside
+/// restored ones.
+fn use_unmarked_genesis(config: &Path) {
+    let text = std::fs::read_to_string(config).expect("config");
+    let pointed = text.replace("/genesis.json\"", "/genesis-unmarked.json\"");
+    assert_ne!(pointed, text, "the configuration names no genesis.json");
+    std::fs::write(config, pointed).expect("config");
 }
 
 /// Copy a backup directory, for the tampering case.
