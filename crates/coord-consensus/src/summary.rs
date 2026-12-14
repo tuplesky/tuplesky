@@ -230,6 +230,64 @@ impl DurableLedger {
         self.staged.remove(&barrier).unwrap_or_default()
     }
 
+    /// [`DurableLedger::durable`], first clearing task-d124's note of an
+    /// execution over a failed row for each command the batch writes
+    /// again ([`CommandTable::row_written`]). The leader's storage arm and
+    /// the follower's both come here (#349 follow-up), so a note made in
+    /// one role is cleared in the other.
+    pub fn durable_noting(
+        &mut self,
+        barrier: BarrierId,
+        journal_seq: LocalJournalSeq,
+        table: &mut crate::commands::CommandTable,
+    ) -> Option<CommandId> {
+        if table.executed_over_failed_any() {
+            for c in self.staged_commands(&barrier) {
+                table.row_written(&c);
+            }
+        }
+        self.durable(barrier, journal_seq)
+    }
+
+    /// [`DurableLedger::failed_rows`], noting for task-d124's check each
+    /// command whose newest row the failed batch held
+    /// ([`CommandTable::row_failed`]): an execution of it not yet durable
+    /// is over a row the journal will not hold. The leader's storage arm
+    /// and the follower's both come here (#349 follow-up).
+    ///
+    /// The test is on the rows, not on the table's record, which an
+    /// executed command may no longer have (protocol_sim row 22, five
+    /// voters, seed 391). The rows are read only with debug assertions,
+    /// where the check is kept.
+    pub fn failed_noting(
+        &mut self,
+        barrier: BarrierId,
+        table: &mut crate::commands::CommandTable,
+    ) -> Vec<(CommandId, CommandRecord)> {
+        let newest: Vec<Option<CommandRecord>> = if cfg!(debug_assertions) {
+            self.staged
+                .get(&barrier)
+                .map(|batch| batch.iter().map(|(c, _)| self.newest(c).cloned()).collect())
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        let rows = self.failed_rows(barrier);
+        for ((c, _), was) in rows.iter().zip(&newest) {
+            let same = match (was, self.newest(c)) {
+                (Some(a), Some(b)) => {
+                    a.payload == b.payload && crate::vote::same_set(&a.deps, &b.deps)
+                }
+                (None, None) => true,
+                _ => false,
+            };
+            if !same {
+                table.row_failed(*c);
+            }
+        }
+        rows
+    }
+
     /// The commands the batch under `barrier` writes, while it is in
     /// flight.
     pub fn staged_commands(&self, barrier: &BarrierId) -> Vec<CommandId> {

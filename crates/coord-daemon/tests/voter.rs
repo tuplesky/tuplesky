@@ -564,6 +564,12 @@ struct Stamped {
     /// How many batches the queue holds, as the journaled store bounds
     /// it: past this, a submission is refused as full.
     room: Option<usize>,
+    /// Take an execution group's batches without making them durable, as
+    /// a queue a lowering left behind holds them (#349 follow-up).
+    hold_applications: bool,
+    /// Refuse what is held at the next fence, as the journaled store
+    /// refuses queued work stamped below its new promise.
+    refuse_held_at_fence: bool,
 }
 
 impl coord_storage::Persistence for Stamped {
@@ -616,7 +622,13 @@ impl coord_storage::Persistence for Stamped {
         {
             return Err(coord_storage::Refused::QueueFull);
         }
-        if self.hold {
+        if self.hold
+            || (self.hold_applications
+                && matches!(
+                    kind,
+                    coord_storage::journaled::TransitionKind::Application { .. }
+                ))
+        {
             self.held.push(batch.barrier);
             return Ok(());
         }
@@ -641,12 +653,31 @@ impl coord_storage::Persistence for Stamped {
     fn follow_ballot(&mut self, ballot: Ballot) {
         self.ballot = Some(ballot);
     }
+    /// Held back, an execution group's batches never reach the reference
+    /// store, so a group can be opened over it: nothing of it is planned
+    /// against a base that store would have to count.
+    fn chains_applications(&self) -> bool {
+        self.hold_applications
+    }
     fn fence(
         &mut self,
         promised: Ballot,
     ) -> Result<Vec<coord_core::event::StorageEvent>, coord_store_api::engine::EngineError> {
         self.fences.push(promised);
-        coord_storage::Persistence::fence(&mut self.inner, promised)
+        let mut refused = Vec::new();
+        if self.refuse_held_at_fence {
+            refused.extend(self.held.drain(..).map(|barrier_id| {
+                coord_core::event::StorageEvent::Failed {
+                    barrier_id,
+                    error: coord_core::event::StorageError::DefinitelyNotCommitted,
+                }
+            }));
+        }
+        refused.extend(coord_storage::Persistence::fence(
+            &mut self.inner,
+            promised,
+        )?);
+        Ok(refused)
     }
 }
 
@@ -682,6 +713,8 @@ fn stamped_at(me: u8, at: Option<coord_types::ids::ExecutionPosition>) -> Voter<
             hold: false,
             held: Vec::new(),
             room: None,
+            hold_applications: false,
+            refuse_held_at_fence: false,
         },
         alloc,
     )
@@ -1231,6 +1264,8 @@ fn the_store_records_under_the_ballot_the_voter_is_at() {
             hold: false,
             held: Vec::new(),
             room: None,
+            hold_applications: false,
+            refuse_held_at_fence: false,
         },
         alloc,
     )
@@ -2900,6 +2935,64 @@ fn a_committed_nothing_is_owed_the_flush_that_executes_it() {
         before.get() + 1,
         "the nothing took one position"
     );
+}
+
+/// An execution group's batch the fence refuses is the applier's, not
+/// the machine's (#349 follow-up): the group is lost, the applier
+/// refuses every later use, and the voter stops, to restart from its
+/// journal, as a group a lowering meets definitely not journaled does.
+///
+/// `Voter::fence` journals what is queued first, so the store here
+/// holds the group's batch back, as a lowering's uncertain head would,
+/// and refuses it at the fence. Handed to the machine, as every refusal
+/// was, the barrier was one it never made: the voter served on, and the
+/// applier still counted the group as on its way to the journal.
+#[test]
+fn an_execution_group_the_fence_refuses_stops_the_voter() {
+    let mut voter = stamped(2);
+    let applier = voter.node_mut().applier_mut();
+    applier.store_mut().hold_applications = true;
+    assert!(applier.begin_group());
+    applier
+        .apply_nothing(coord_types::CommandId(Digest32([0x4e; 32])))
+        .expect("applied in the group");
+    assert_eq!(applier.store().held.len(), 1, "the group's batch is held");
+    assert!(!voter.node().applier().lost());
+    voter
+        .node_mut()
+        .applier_mut()
+        .store_mut()
+        .refuse_held_at_fence = true;
+    let higher = Ballot {
+        epoch: epoch(),
+        number: 1,
+        leader: r(1),
+    };
+    let stopped = voter.on_peer(
+        PeerProvenance::from_local_voter(r(1), inc()),
+        coord_consensus::ProtocolMessage::NewLeader {
+            ballot: higher,
+            executed: coord_types::ids::ExecutionPosition::ZERO,
+            store: coord_types::ids::StoreInstanceId(r(1).0),
+        }
+        .encode(),
+    );
+    assert_eq!(
+        voter.node().applier().store().fences.last(),
+        Some(&higher),
+        "the store was fenced at the new promise"
+    );
+    match stopped {
+        Err(coord_daemon::DriveError::Engine(said)) => {
+            assert!(said.contains("execution group"), "{said}");
+        }
+        other => panic!("the voter served on past a lost group: {other:?}"),
+    }
+    assert!(voter.node().applier().lost(), "the applier kept the group");
+    assert!(matches!(
+        voter.node_mut().applier_mut().settle(),
+        Err(coord_storage::ApplyError::AfterGroupLost)
+    ));
 }
 
 /// A Sync whose row becomes durable in the flush that also installs a

@@ -75,6 +75,14 @@ pub struct RecoveredProtocol {
     /// retired latest -- failed the execution guard on every restart.
     /// This is the executed answer for them.
     pub history: Vec<CommandId>,
+    /// The commands of `history` executed as a decided nothing
+    /// (task-d121): their executed row holds the canonical refusal's
+    /// digest and no revision, which no other execution writes
+    /// ([`crate::retry::decided_nothing_digest`]). Their dependency rows
+    /// are gone, so the row is the only place a restart reads that they
+    /// were decided as nothing, and a submission of one is refused as
+    /// decided rather than answered `Forgotten` (#328's item 6).
+    pub nothing_history: Vec<CommandId>,
     /// The durable execution frontier: how far this store has actually
     /// executed, whatever protocol rows survive.
     pub frontier: ExecutionPosition,
@@ -90,6 +98,7 @@ impl Default for RecoveredProtocol {
             payloads: Vec::new(),
             executed: Vec::new(),
             history: Vec::new(),
+            nothing_history: Vec::new(),
             frontier: ExecutionPosition::ZERO,
         }
     }
@@ -230,6 +239,8 @@ pub fn read_protocol<V: OrderedRead>(
     let mut in_order: Vec<CommandId> = Vec::new();
     let mut by_position: std::collections::BTreeMap<ExecutionPosition, CommandId> =
         std::collections::BTreeMap::new();
+    let mut nothings: std::collections::BTreeSet<CommandId> = std::collections::BTreeSet::new();
+    let nothing_digest = crate::retry::decided_nothing_digest();
     scan_executions(
         view,
         Bound::Unbounded,
@@ -242,6 +253,9 @@ pub fn read_protocol<V: OrderedRead>(
             executions.insert(row.command, position);
             by_position.insert(position, row.command);
             in_order.push(row.command);
+            if row.executed.result_digest == nothing_digest && row.executed.revision.is_none() {
+                nothings.insert(row.command);
+            }
             Ok(())
         },
     )?;
@@ -336,6 +350,11 @@ pub fn read_protocol<V: OrderedRead>(
         .into_iter()
         .filter(|c| !known.contains(c))
         .collect();
+    let nothing_history: Vec<CommandId> = history
+        .iter()
+        .filter(|c| nothings.contains(c))
+        .copied()
+        .collect();
     let frontier = crate::lowering::DurableMeta::read(view)?
         .frontier
         .execution_position;
@@ -347,6 +366,7 @@ pub fn read_protocol<V: OrderedRead>(
         payloads,
         executed,
         history,
+        nothing_history,
         frontier,
     })
 }

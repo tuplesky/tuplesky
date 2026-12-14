@@ -1823,6 +1823,7 @@ fn voter(
                 .copied()
                 .chain(recovered.executed.iter().map(|(c, _)| *c)),
         )
+        .restore_nothing_history(recovered.nothing_history.iter().copied())
         .restore_payloads(recovered.payloads.clone());
         follower.set_learning(LearningMode::Full);
         coord_daemon::Machine::Follower(Box::new(follower))

@@ -842,6 +842,15 @@ impl Cluster {
             ExecutionPosition::new(self.nodes[i].executed.len() as u64).unwrap(),
             self.nodes[i].executed.iter().copied(),
         )
+        // As `coordd` reads them from the executed rows (#328's item 6):
+        // what executed as a decided nothing.
+        .restore_nothing_history(
+            self.nodes[i]
+                .executed_as
+                .iter()
+                .filter(|(_, nothing)| *nothing)
+                .map(|(c, _)| *c),
+        )
         // As `coordd` restores a voter: the payload rows go back in after
         // the execution frontier.
         .restore_payloads(payload_rows(&self.nodes[i].storage));
@@ -12384,6 +12393,96 @@ fn a_submission_is_held_over_an_accepted_nothing_and_refused_over_a_committed_on
         !payload_rows(&cluster.nodes[1].storage)
             .iter()
             .any(|(c, _)| *c == d)
+    );
+}
+
+/// #328's item 6: the tombstone of an executed nothing outlasts its
+/// dependency row. A restart reads which commands of the history executed
+/// as nothing from their executed rows (`coordd`'s `read_protocol`;
+/// `executed_as` here), so a submission of one after its row is gone is
+/// still refused as `DecidedNothing`, from this one voter, which its
+/// collector takes as definite. Before, the tombstone was rebuilt only
+/// from the dependency row, and the submission was answered `Forgotten`.
+///
+/// Control (by mutation): with the harness's `restore_nothing_history`
+/// taken out, as `coordd` was, the restarted table holds D as history
+/// but not as decided, and the test fails there.
+#[test]
+fn a_decided_nothing_is_refused_after_a_restart_past_its_dependency_row() {
+    let mut cluster = Cluster::new(3);
+    let d = cluster.admit_at(1, 1, &[1]);
+    install_sync(
+        &mut cluster,
+        ballot(1, 2),
+        vec![sync_entry(
+            d,
+            Phase::Commit,
+            coord_consensus::NOTHING_ADMISSION,
+        )],
+    );
+    cluster.settle();
+    assert!(
+        executed_as_nothing(&cluster, 1, &d),
+        "D executed as nothing"
+    );
+    // Its dependency row goes, as the history's trim takes it.
+    cluster.crash(1);
+    let row = dependency_rows(&cluster.nodes[1].storage)
+        .into_iter()
+        .find(|(c, _)| *c == d)
+        .map(|(_, r)| r)
+        .expect("the nothing's row");
+    let mut delete = coord_consensus::rows::dependency_update(epoch(), &d, &row).unwrap();
+    delete.value = None;
+    let barrier = BarrierId {
+        node_generation: ReplicaIncarnation::new(1).unwrap(),
+        boot_id: BootId([0x6d; 16]),
+        sequence: 1,
+    };
+    cluster.nodes[1].storage.submit(PersistBatch {
+        barrier,
+        base: None,
+        updates: vec![delete],
+    });
+    cluster.nodes[1].storage.complete(barrier).unwrap();
+    assert!(
+        !dependency_rows(&cluster.nodes[1].storage)
+            .iter()
+            .any(|(c, _)| *c == d)
+    );
+    cluster.revive(1, quorum(ballot(1, 2)));
+    assert!(
+        cluster.nodes[1].follower().table().retired(&d),
+        "D is history after the restart"
+    );
+    assert!(cluster.nodes[1].follower().table().decided_nothing(&d));
+
+    cluster.frontend.clear();
+    let _ = cluster.nodes[1].follower_mut().take_rejections();
+    assert_eq!(cluster.admit_at(1, 1, &[1]), d);
+    assert_eq!(
+        cluster.nodes[1].follower_mut().take_rejections(),
+        vec![FollowerRejection::DecidedNothing(d)]
+    );
+    let refusals: Vec<_> = cluster
+        .frontend
+        .iter()
+        .filter_map(|(from, m)| match m {
+            ProtocolMessage::Refused {
+                command, refusal, ..
+            } if *command == d => Some((*from, *refusal)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        refusals,
+        vec![(r(1), coord_consensus::SubmissionRefusal::DecidedNothing)]
+    );
+    assert!(
+        !payload_rows(&cluster.nodes[1].storage)
+            .iter()
+            .any(|(c, _)| *c == d),
+        "the payload is not taken"
     );
 }
 
