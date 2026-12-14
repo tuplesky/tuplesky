@@ -186,6 +186,7 @@ impl ModelEngine {
         s.fail_begin_write = false;
         s.fail_write_at = None;
         s.writes_in_txn = 0;
+        s.snapshot_errors.clear();
     }
 
     /// Crash and reopen: everything not durable is lost.

@@ -454,6 +454,15 @@ fn apply<E: LocalEngine>(engine: &mut E, updates: &[StoreUpdate]) {
     tx.commit_durable().unwrap();
 }
 
+/// `rows` without the metadata row that marks each key's tails stale
+/// (task-d116): a trim's delete of a decided record marks them, as the
+/// protocol state it is.
+fn untailed(rows: Vec<(Vec<u8>, Vec<u8>)>) -> Vec<(Vec<u8>, Vec<u8>)> {
+    rows.into_iter()
+        .filter(|(k, _)| k.as_slice() != meta_fields::TAILS_STALE_AT)
+        .collect()
+}
+
 fn rows_of<E: LocalEngine>(engine: &E, collection: Collection) -> Vec<(Vec<u8>, Vec<u8>)> {
     let view = engine.reader().snapshot().unwrap();
     let mut out = Vec::new();
@@ -1026,7 +1035,7 @@ fn trimming_leaves_public_mvcc_common_state_and_the_local_journal_stamp_untouche
     let common: Vec<Vec<(Vec<u8>, Vec<u8>)>> = Collection::ALL
         .iter()
         .filter(|c| **c != Collection::ProtocolV1 && **c != Collection::DecidedV1)
-        .map(|c| rows_of(&engine, *c))
+        .map(|c| untailed(rows_of(&engine, *c)))
         .collect();
     let exported = export_shared(
         &engine.reader().snapshot().unwrap(),
@@ -1043,7 +1052,7 @@ fn trimming_leaves_public_mvcc_common_state_and_the_local_journal_stamp_untouche
     let after: Vec<Vec<(Vec<u8>, Vec<u8>)>> = Collection::ALL
         .iter()
         .filter(|c| **c != Collection::ProtocolV1 && **c != Collection::DecidedV1)
-        .map(|c| rows_of(&engine, *c))
+        .map(|c| untailed(rows_of(&engine, *c)))
         .collect();
     assert_eq!(
         common, after,
@@ -1228,11 +1237,20 @@ fn a_decided_record_of_an_epoch_above_the_floors_is_kept() {
 #[test]
 fn a_corrupt_protocol_or_execution_record_stops_the_trim_without_deleting_anything() {
     let e = epoch(EPOCH);
+    // The lowering decodes a record it moves or rewrites after its
+    // command's execution (task-d116), so a corrupt one of an executed
+    // command never gets past it: the dependency row is a command's not
+    // executed, and the decided row one written by position.
     for (collection, key, value) in [
         (
             Collection::ProtocolV1,
-            dependency_key(e, &command(1)),
+            dependency_key(e, &command(4)),
             b"not a dependency record".to_vec(),
+        ),
+        (
+            Collection::DecidedV1,
+            codecs::position_key(pos(1)).to_vec(),
+            codecs::decided_value(e.to_be_bytes(), b"not a dependency record"),
         ),
         (
             Collection::ExecutionV1,

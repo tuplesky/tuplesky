@@ -132,6 +132,7 @@ pub mod recovery_map;
 pub mod retry;
 pub mod speculate;
 pub mod sync;
+pub mod tails;
 pub mod view;
 pub mod views;
 pub mod watch;

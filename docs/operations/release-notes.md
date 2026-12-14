@@ -3,6 +3,31 @@
 What an operator should know about a build before running it. The
 newest entry comes first.
 
+## After alpha-rc1: each key's latest commands are kept for the restart
+
+The first step of a restart that reads only what it keeps (task-d116).
+Each key's latest executed commands, the ones a restarted voter resumes
+the key's path log from, are now kept in the recovery map as their
+records move, and carried by the local image. The restart still reads
+every record until the second step lands.
+
+- **Upgrading.** The first boot on this build rebuilds them from the
+  decided records it already holds: no wipe, and no format change. It
+  takes about one read of every decided record.
+- **Afterwards.** A later change to a decided record that they can't
+  follow (a rewrite into a later epoch, which a membership change makes,
+  or a delete) makes the next boot rebuild them again.
+- **Rolling back and upgrading again.** An earlier build carries them
+  without keeping them. The first boot back on this build finds that the
+  image or the store was written past them and rebuilds them.
+- **How often.** Each of these rebuilds is kept by the next checkpoint
+  the node publishes. Until then, every restart from the same checkpoint
+  reads the decided records again.
+- **What to watch.** The `boot` line shows `tails_rebuild_ms` and
+  `tails_rebuilt` (rows) only on a boot that rebuilt them. A store whose
+  decided records don't decode, or a kept tail with no record, stops the
+  node as a corrupt store, as any other storage failure does.
+
 ## After alpha-rc1: a client that stops reading no longer stalls the domain
 
 Alpha's limit "clients are trusted" is gone (#312 finding 2). A bound
