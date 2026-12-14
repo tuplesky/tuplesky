@@ -19,6 +19,7 @@
 
 mod backup;
 mod cpu;
+mod delivery;
 mod election;
 mod enroll;
 mod genesis;
