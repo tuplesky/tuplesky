@@ -26,6 +26,31 @@ In alpha-rc1 nothing deleted them.
 - **Upgrading.** A journal alpha-rc1 grew is purged at the first
   checkpoint after the upgrade, down to the size above.
 
+## After alpha-rc1: queued frames count against the transport's budgets
+
+A node's transport now bounds the frames it holds in its queues by
+bytes, not only by count (#312 finding 5).
+
+- **Sending.** A frame queued for another node takes its length from a
+  queued budget, 64 MiB per destination and 512 MiB per node, and keeps
+  it until it is sent. A destination whose queue is at its bytes is
+  refused as a full queue, and the node handles that as it already
+  handled a queue at its depth. The control lane keeps its
+  2 MiB reserve. Before, a destination that stopped reading could hold
+  its queue's depth in frames whatever their size: about 1 GiB of 4 MiB
+  frames on the control lane.
+- **Receiving.** A request or a peer's frame read off the network keeps
+  its share of the 64 MiB receive budget until the node's loop takes it,
+  not only while it is read. Before, the frames waiting for the loop,
+  up to 1,024 a lane, were counted by number alone. A frame delivered on
+  a connection this node dialed is still counted by number, since its
+  caller may be waiting for an answer on that connection.
+- **What is left.** A watch frame's budget is still given back once
+  QUIC has taken it, so the bytes QUIC holds unacknowledged are bounded
+  by each connection's send window (16 MiB on the watch and bulk lanes)
+  times the open connections. A frame sent to several voters is still
+  copied once for each of them, and each copy is counted.
+
 ## After alpha-rc1: a caller proves its address before it takes a place
 
 Alpha limit 12 is answered (the owner's ruling, 2026-12-13, #390).
