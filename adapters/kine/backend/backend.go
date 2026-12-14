@@ -93,6 +93,9 @@ type Config struct {
 	// AccountingMaxPages bounds the scan; beyond it DbSize fails rather
 	// than reporting a partial number.
 	AccountingMaxPages int
+	// StartWait bounds how long Start keeps binding again while the
+	// frontend answers that it can't bind yet (default 60s).
+	StartWait time.Duration
 	// ListPageLimit is the most items one native read of a List asks for
 	// (default and ceiling: the schema's page bound). A List wanting more
 	// is read in pages of this size at one revision.
@@ -163,6 +166,9 @@ func New(cfg Config) (*Backend, error) {
 	if cfg.AccountingMaxPages <= 0 {
 		cfg.AccountingMaxPages = 64
 	}
+	if cfg.StartWait <= 0 {
+		cfg.StartWait = 60 * time.Second
+	}
 	if cfg.ListPageLimit == 0 {
 		cfg.ListPageLimit = wire.MaxPageLimit
 	}
@@ -197,9 +203,29 @@ var _ server.Backend = (*Backend)(nil)
 // Start connects and binds the frontend session, validates it against
 // the configuration and creates the health key idempotently. A second
 // Start keeps the instance (no new identity) and finds the key present.
+//
+// A frontend that can't bind yet says so, and says nothing about the
+// credential: a voter answers that way until its barrier has been fresh
+// once since it started (#320), which can be a moment after the domain
+// itself is serving. Start binds again, backing off, for up to StartWait
+// and never past its context; every other refusal ends it at once.
 func (b *Backend) Start(ctx context.Context) error {
-	if err := b.cfg.Client.Connect(ctx); err != nil {
-		return mapClientError(err)
+	give := time.Now().Add(b.cfg.StartWait)
+	backoff := 100 * time.Millisecond
+	for {
+		err := b.cfg.Client.Connect(ctx)
+		if err == nil {
+			break
+		}
+		if !errors.Is(err, client.ErrBindUnavailable) || !time.Now().Add(backoff).Before(give) {
+			return mapClientError(err)
+		}
+		select {
+		case <-time.After(backoff):
+		case <-ctx.Done():
+			return mapClientError(err)
+		}
+		backoff = min(2*backoff, 2*time.Second)
 	}
 	b.mu.Lock()
 	err := b.adoptBindingLocked()

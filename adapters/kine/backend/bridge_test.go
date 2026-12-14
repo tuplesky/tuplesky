@@ -248,6 +248,23 @@ func TestStartBindsSessionAndCreatesHealthKeyIdempotently(t *testing.T) {
 
 // A wrong token, a mismatched session and a missing session all fail
 // Start closed.
+// A frontend that can't bind yet -- a voter not yet fresh since it
+// started -- is bound again until it can, and Start then succeeds; it
+// is not a refusal of the credential.
+func TestStartWaitsOutAFrontendThatCannotBindYet(t *testing.T) {
+	br := startBridge(t, bridgeOptions{noStart: true, session: &testSession})
+	br.domain.UnavailableBinds.Store(3)
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	if err := br.backend.Start(ctx); err != nil {
+		t.Fatalf("start: %v", err)
+	}
+	if n := br.domain.Binds.Load(); n < 4 {
+		t.Fatalf("bound %d times, want the three refusals and one acknowledgement", n)
+	}
+	create(t, br.cli, "/registry/after-wait", "v", 0)
+}
+
 func TestStartFailsClosedOnIdentityProblems(t *testing.T) {
 	br := startBridge(t, bridgeOptions{tokens: staticTokens("wrong"), noStart: true})
 	if err := br.backend.Start(ctxT(t)); status.Code(err) != codes.Unauthenticated {
