@@ -210,7 +210,11 @@ impl RecoveryMap {
         if let Some(Ok((past, covered))) = self.row(protocol, &kept).map(crate::tails::decode_kept)
             && covered != stamp
         {
-            self.put(protocol, &kept, Some(&crate::tails::encode_kept(past, stamp)));
+            self.put(
+                protocol,
+                &kept,
+                Some(&crate::tails::encode_kept(past, stamp)),
+            );
         }
     }
 

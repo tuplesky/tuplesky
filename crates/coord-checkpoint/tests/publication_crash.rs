@@ -206,7 +206,8 @@ fn update(collection: Collection, key: Vec<u8>, value: Vec<u8>) -> StoreUpdate {
 /// Every row the steps write, through the recovery map (task-d117), in
 /// collection and key order. The stamp's and the baseline's own rows
 /// (`meta_v1`, `checkpoint_v1`) are left out: they say where the node is,
-/// not what it holds, and differ with where a boot started.
+/// not what it holds, and differ with where a boot started. So is the
+/// tails' kept mark, which names the map's stamp (task-d116).
 fn rows<J: coord_journal_api::engine::JournalEngine, E: LocalEngine>(
     store: &JournaledStore<J, E>,
 ) -> Rows {
@@ -229,6 +230,11 @@ fn rows<J: coord_journal_api::engine::JournalEngine, E: LocalEngine>(
                 )
                 .unwrap();
             for row in &page.rows {
+                if collection == Collection::ProtocolV1
+                    && row.key == coord_storage::tails::kept_key()
+                {
+                    continue;
+                }
                 out.push((collection.id().0, row.key.clone(), row.value.clone()));
             }
             match page.rows.last() {

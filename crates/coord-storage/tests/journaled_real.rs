@@ -939,7 +939,8 @@ fn a_crash_anywhere_around_a_publication_under_the_replay_profile_continues_the_
     let unstamped = |mut rows: Rows| {
         rows.retain(|(c, key, _)| {
             !(*c == Collection::MetaV1.id().0
-                && key.as_slice() == coord_store_api::registry::meta_fields::APPLIED_STAMP)
+                && (key.as_slice() == coord_store_api::registry::meta_fields::APPLIED_STAMP
+                    || key.as_slice() == coord_store_api::registry::meta_fields::TAILS_THROUGH))
         });
         rows
     };

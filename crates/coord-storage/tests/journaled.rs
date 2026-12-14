@@ -1114,15 +1114,18 @@ fn regrouped(journal: &mut ModelJournal, prefix: usize, forms: &[Form]) {
 }
 
 /// The projection's rows but its stamp, which names the last record by
-/// its sequence and digest: those differ between the two forms, and
-/// nothing else may.
+/// its sequence and digest, and the tails' coverage, which is that sequence
+/// (task-d116): those differ between the two forms, and nothing else
+/// may.
 fn rows_but_the_stamp(engine: &ModelEngine) -> Vec<(u16, Vec<u8>, Vec<u8>)> {
     let meta = coord_store_api::registry::Collection::MetaV1.id().0;
     engine
         .durable_rows()
         .into_iter()
         .filter(|(c, k, _)| {
-            !(*c == meta && k.as_slice() == coord_store_api::registry::meta_fields::APPLIED_STAMP)
+            !(*c == meta
+                && (k.as_slice() == coord_store_api::registry::meta_fields::APPLIED_STAMP
+                    || k.as_slice() == coord_store_api::registry::meta_fields::TAILS_THROUGH))
         })
         .collect()
 }
@@ -2553,8 +2556,9 @@ fn a_commit_writes_each_meta_key_once_with_its_last_value() {
     );
     assert_eq!(one, each, "one commit leaves what a commit a command does");
     assert_eq!(replayed, each, "replay leaves what a commit a command does");
-    // The three keys once each, and the stamp and the frontier.
-    assert_eq!(meta_writes, 3 + 2, "meta rows written by the one commit");
+    // The three keys once each, and the stamp, the frontier and the
+    // tails' coverage (task-d116).
+    assert_eq!(meta_writes, 3 + 3, "meta rows written by the one commit");
 }
 
 /// The retry window (task-d117, step 3): a journaled store writes no
@@ -2929,7 +2933,11 @@ fn each_keys_tails_are_rebuilt_at_attach_only_when_the_image_does_not_keep_them(
             .map(|t| t.command)
             .collect::<Vec<_>>()
         };
-        assert_eq!(named(&older.map), vec![command(3)], "the older build's image");
+        assert_eq!(
+            named(&older.map),
+            vec![command(3)],
+            "the older build's image"
+        );
     }
     let upgraded = reopen(journal, engine, older);
     assert!(upgraded.replayed(A).unwrap().tails_rebuilt.is_some());
