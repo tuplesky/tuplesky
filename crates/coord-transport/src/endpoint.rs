@@ -311,10 +311,10 @@ impl Responder {
     ///
     /// A reply is traffic like any other: it is admitted under the
     /// destination and node budgets first, and the bytes stay counted
-    /// against both until the peer acknowledges them. Writing straight to
-    /// the stream would let concurrent unary requests, or many API
-    /// connections, hand window after window to QUIC outside the caps
-    /// this lane exists to enforce.
+    /// against both until the peer acknowledges them, within the answer's
+    /// one deadline. Writing straight to the stream would let concurrent
+    /// unary requests, or many API connections, hand window after window
+    /// to QUIC outside the caps this lane exists to enforce.
     ///
     /// The returned future owns the connection's first-bind obligations
     /// from the moment it is made, not from its first poll: an
@@ -362,6 +362,13 @@ impl Responder {
 
     /// [`respond`]'s write, with the first-bind guard already chosen.
     ///
+    /// One deadline covers the whole answer (#312 finding 2): waiting
+    /// for room under the budgets, the write, the finish and the peer's
+    /// acknowledgement of the bytes. Admission used to wait outside it,
+    /// for as long as the budgets stayed full, so an answer's wait had no
+    /// bound at all. A stream the peer stops, or a connection that
+    /// closes, ends the wait for room at once.
+    ///
     /// [`respond`]: Responder::respond
     async fn write_response(
         mut self,
@@ -370,20 +377,11 @@ impl Responder {
         _unacknowledged: Option<BindHold>,
     ) -> Result<(), SendError> {
         let bytes = frame.len();
-        let started = tokio::time::Instant::now();
-        let held = match &acknowledging {
-            Some(_) => timeout_at(started + self.deadline, self.admit(bytes))
-                .await
-                .map_err(|_| SendError::Timeout)??,
-            None => self.admit(bytes).await?,
-        };
+        let until = tokio::time::Instant::now() + self.deadline;
+        let (dest, node) = self.admit_by(bytes, until).await?;
         if let Some(acknowledging) = &acknowledging {
             acknowledging.raise();
         }
-        let until = match &acknowledging {
-            Some(_) => started + self.deadline,
-            None => tokio::time::Instant::now() + self.deadline,
-        };
         timeout_at(until, async {
             self.send
                 .write_all(&frame)
@@ -398,12 +396,19 @@ impl Responder {
         if let Some(acknowledging) = acknowledging {
             acknowledging.written();
         }
-        let (dest, node) = held;
-        let stopped = self.send.stopped();
+        // The bytes stay counted until the peer acknowledges them, and
+        // no later than the deadline: an answer still unacknowledged
+        // then is reset, so QUIC stops sending it and it is no longer in
+        // flight. A caller that leaves its answers unacknowledged holds
+        // the budgets for one deadline, not for as long as its connection
+        // lasts.
+        let mut send = self.send;
+        let stopped = send.stopped();
         tokio::spawn(async move {
-            let _dest = dest;
-            let _node = node;
-            let _ = stopped.await;
+            if timeout_at(until, stopped).await.is_err() {
+                let _ = send.reset(VarInt::from_u32(0));
+            }
+            drop((dest, node));
         });
         Ok(())
     }
@@ -429,11 +434,16 @@ impl Responder {
     ///
     /// [`respond`]: Responder::respond
     pub async fn push(&mut self, frame: &[u8]) -> Result<(), SendError> {
-        let (dest, node) = self.admit(frame.len()).await?;
-        let written = timeout(self.deadline, self.send.write_all(frame))
+        // One deadline for the frame's admission and its write (#312
+        // finding 2): a frame waiting for room under budgets other
+        // streams hold is waiting as surely as one waiting on the
+        // consumer's flow control, and it is bounded the same way.
+        let until = tokio::time::Instant::now() + self.deadline;
+        let held = self.admit_by(frame.len(), until).await?;
+        let written = timeout_at(until, self.send.write_all(frame))
             .await
             .map_err(|_| SendError::Timeout)?;
-        drop((dest, node));
+        drop(held);
         written.map_err(|e| SendError::Stream(e.to_string()))
     }
 
@@ -445,6 +455,29 @@ impl Responder {
         self.send
             .finish()
             .map_err(|e| SendError::Stream(e.to_string()))
+    }
+
+    /// [`Responder::admit`] by `until`, or not at all (#312 finding 2).
+    ///
+    /// The deadline passing ends the wait for room, and so does the peer
+    /// stopping the stream or the connection closing: nothing written
+    /// after either would be read, so waiting on would only hold a place
+    /// in the budgets' queues that another stream could use.
+    async fn admit_by(
+        &self,
+        bytes: usize,
+        until: tokio::time::Instant,
+    ) -> Result<(crate::budget::BytesPermit, crate::budget::BytesPermit), SendError> {
+        let stopped = self.send.stopped();
+        tokio::select! {
+            biased;
+            admitted = timeout_at(until, self.admit(bytes)) => {
+                admitted.map_err(|_| SendError::Timeout)?
+            }
+            _ = stopped => Err(SendError::Stream(
+                "stopped by the peer, or its connection closed, while it waited for room".into(),
+            )),
+        }
     }
 
     /// Admit `bytes` under the destination and node budgets.
