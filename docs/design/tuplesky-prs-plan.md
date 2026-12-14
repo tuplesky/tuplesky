@@ -5497,7 +5497,15 @@ Nearly all of the step is history the follower reads, builds and then forgets in
 - **A decided nothing whose record is gone, in the window,** left the follower's index of adopted commands lacking a payload stale after `restore_nothing_history`, under the full read as under the bounded one (a debug assertion in `held_missing`). `restore_nothing_history` now re-reads the index for each command it marks.
 - **The boot line** adds `protocol_read_ms`, `protocol_read_rss_mib`, `follower_ms`, `follower_rss_mib` and `restore_tails`; the `recovered` line adds `tails=`. The allocator's in-use bytes are not on it yet.
 - **Tests** (`crates/coord-storage/tests/bounded_read.rs`): over both stores, 12 seeds each, a history past the window with the restriction's example, two tails of one key, a record with no keys, decided nothings, executed commands whose row was deleted, decided records deleted later (stale tails, folded until the next attach), restarts, and pending and accepted records. At every sixth command the read hands over what a model of the rule says, and the follower it builds answers as the full read's (records, tombstones, each command's phase and forgotten and retired state, each key's path head, log, committed tails and conflicts, readiness, payloads wanted, the history maps). Negative controls: a missing tail and unrestricted keys fail both checks, an extra record the hand-over. Mutants caught: the restriction, the tails, the window one short or one long, a window by positions, reading stale kept tails.
-- **Not done here:** the protocol simulator's fold check, a Sync row and a rewrite into a later epoch in the equality test, and the readings at 20,000, 132,500 and 300,000 commands.
+- **Read locally (Dec 14),** `boot.sh`'s setup (132,500 operations of the bar's mix, 88,762 commands executed), voter 2 restarted alone, base `main` at 719f9bb9 (two boots) against this build (three):
+
+  | | `voter_ms` | `protocol_read_ms` | `follower_ms` | Peak resident set | `total_ms` |
+  |---|---:|---:|---:|---:|---:|
+  | Base | 1,134 to 1,200 | - | - | 429 to 434 MiB | 2,816 to 2,893 |
+  | This build | 66 to 71 | 38 to 40 | 26 to 32 | 140 to 144 MiB | 1,884 to 2,055 |
+
+  The `recovered` line reads `records=1000 payloads=1000 executed=1000 history=87762 tails=0`: the window, and every other identity. Each boot also rebuilt the tails (`tails_rebuild_ms` 95 to 106, two rows), because a boot stopped this soon publishes no image to carry the kept mark; a voter that runs to its next checkpoint doesn't. The peak is read from `VmHWM` just before the stop.
+- **Not done here:** the protocol simulator's fold check, a Sync row and a rewrite into a later epoch in the equality test, and the readings at 20,000 and 300,000 commands.
 
 **The step.** A design first, and no code before its review.
 1. **The boot line splits the step:** the protocol read, building the follower, and the rest, each timed, with the resident set at each.
