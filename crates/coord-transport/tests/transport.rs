@@ -3733,6 +3733,66 @@ impl Relay {
     }
 }
 
+/// task-d129 (#410 review): a write that times out on a stream kept
+/// across turns leaves every byte on that stream counted against both
+/// budgets until the stream stops, those of the earlier turn included:
+/// QUIC may still be delivering them, so the credit is not free yet.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_write_that_times_out_on_a_kept_stream_keeps_its_earlier_turns_counted() {
+    let mut lingering = Limits {
+        handshake_timeout: Duration::from_secs(3),
+        frame_timeout: Duration::from_millis(800),
+        stream_linger: Duration::from_millis(300),
+        ..limits()
+    };
+    lingering.lanes[Lane::Control.index()].send_window = 4096;
+    let f = fixture(&[PeerRole::Voter, PeerRole::Voter]);
+    let a = bind_with(&f, 0, lingering);
+    let b = bind_with(&f, 1, limits());
+    let relay = Relay::to(b.local_addr().unwrap()).await;
+    a.connect(
+        relay.addr,
+        &f.ids[1].name,
+        PeerRole::Voter,
+        Some(inc(1)),
+        Lane::Control,
+        f.ids[1].expected(),
+    )
+    .await
+    .unwrap();
+    // Nothing more passes either way: what is written stays QUIC's.
+    relay.cut();
+    let first = evidence_frame(&[1u8; 1000]).unwrap();
+    let first_len = first.len();
+    assert!(a.send(dest(1, Lane::Control), DOMAIN, first).is_ok());
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    // Past the send window: its write cannot finish, and times out.
+    assert!(
+        a.send(
+            dest(1, Lane::Control),
+            DOMAIN,
+            evidence_frame(&[2u8; 16_000]).unwrap()
+        )
+        .is_ok()
+    );
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while a.peer_traffic().sent_lost_streams == 0 {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the second write never timed out"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let out = a.peer_traffic();
+    assert_eq!((out.sent_streams, out.sent_lost_streams), (1, 1), "{out:?}");
+    let (destination, _) = a.budget_of(r(1), inc(1)).expect("still linked");
+    let (node, _) = a.node_budget();
+    assert!(
+        destination >= first_len && node >= first_len,
+        "the first turn's {first_len} bytes are still QUIC's: destination {destination}, node {node}"
+    );
+}
+
 /// A voter killed and started again under the same incarnation has its
 /// link back within the peer plane's idle timeout, not the transport's
 /// default (task-d82).

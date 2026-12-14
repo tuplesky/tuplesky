@@ -2493,10 +2493,11 @@ async fn acquire_finishing(
 /// the wire is unchanged and a peer on an earlier build reads it too.
 ///
 /// A write that fails or times out loses its own batch, counted as
-/// lost, and drops the stream, which QUIC finishes: the batches written
-/// on it before are already QUIC's, delivered as a finished stream's
-/// are, or lost with the connection as they were before. A stream that
-/// ends inside a frame closes the connection, as it always did.
+/// lost, and finishes the stream: the batches written on it before are
+/// already QUIC's, delivered as a finished stream's are, or lost with
+/// the connection as they were before, and their bytes stay counted
+/// until the stream stops. A stream that ends inside a frame closes the
+/// connection, as it always did.
 async fn sender_loop(shared: Arc<Shared>, link: Arc<Link>, peer: Arc<Peer>) {
     let lane = peer.lane;
     let idx = lane.index();
@@ -2677,8 +2678,15 @@ async fn sender_loop(shared: Arc<Shared>, link: Arc<Link>, peer: Arc<Peer>) {
         )
         .await;
         if !matches!(written, Ok(Ok(()))) {
-            // The stream goes with its batch; QUIC finishes it.
+            // The batch is lost, and the stream is finished with it. QUIC
+            // may still be delivering what earlier turns wrote on it, and
+            // may have taken a prefix of this batch, so the stream keeps
+            // its slot and every batch's bytes, this one's included,
+            // counted until the peer acknowledges or stops it, as a
+            // stream finished whole does (#410 review).
             lost();
+            stream.permits.push((dest_permit, node_permit));
+            stream.finish();
             continue;
         }
         stream.frames += frames as usize;
