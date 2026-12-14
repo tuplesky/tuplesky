@@ -959,23 +959,29 @@ fn the_hold_holds_nothing_without_a_materializer() {
     assert_eq!(unpipelined.store.projection_commit_due(), None);
 }
 
-/// Records held when the node crashes are in the journal, and the next
-/// attach replays them as it replays any working commit (task-d86).
-#[test]
-fn records_held_at_a_crash_are_replayed_from_the_journal() {
-    let profile = ProjectionProfile::Replay(never());
-    let (mut world, handle) = held(hold(100, std::time::Duration::from_secs(3600)));
-    let _durable = world.projection_durable();
+/// Two records committed through a hold of `profile`, then two more
+/// journaled and held, never committed: the world just before a crash
+/// (task-d86).
+fn two_committed_two_held(profile: ProjectionProfile) -> World {
+    let (mut world, handle) = held_under(profile, hold(100, std::time::Duration::from_secs(3600)));
     journal_and_hand_off(&mut world, 2);
     world.store.request_projection_commit();
     world.store.hand_off().unwrap();
     assert!(handle.run());
     world.store.hand_off().unwrap();
-    // Two more journaled and held, never committed.
     journal_and_hand_off(&mut world, 2);
     assert!(!world.store.lent(A));
     assert_eq!(world.store.unmaterialized(A), 2);
     drop(handle);
+    world
+}
+
+/// Records held when the node crashes are in the journal, and the next
+/// attach replays them as it replays any working commit (task-d86).
+#[test]
+fn records_held_at_a_crash_are_replayed_from_the_journal() {
+    let profile = ProjectionProfile::Replay(never());
+    let world = two_committed_two_held(profile);
     let next = crash_and_attach(world, profile, RecoveryImage::initial()).unwrap();
     assert_recovered(&next, 4);
 }
@@ -985,24 +991,14 @@ fn records_held_at_a_crash_are_replayed_from_the_journal() {
 /// the attach replays the held ones (task-d86's next step).
 #[test]
 fn records_held_at_a_crash_under_strict_are_replayed_from_the_journal() {
-    let (mut world, handle) = held_under(
-        ProjectionProfile::Strict,
-        hold(100, std::time::Duration::from_secs(3600)),
+    let profile = ProjectionProfile::Strict;
+    let world = two_committed_two_held(profile);
+    assert_eq!(
+        world.projection_durable(),
+        world.materialized(),
+        "the commit the hold let out is durable"
     );
-    journal_and_hand_off(&mut world, 2);
-    world.store.request_projection_commit();
-    world.store.hand_off().unwrap();
-    assert!(handle.run());
-    world.store.hand_off().unwrap();
-    let durable = world.projection_durable();
-    assert_eq!(durable, world.materialized());
-    // Two more journaled and held, never committed.
-    journal_and_hand_off(&mut world, 2);
-    assert!(!world.store.lent(A));
-    assert_eq!(world.store.unmaterialized(A), 2);
-    drop(handle);
-    let next =
-        crash_and_attach(world, ProjectionProfile::Strict, RecoveryImage::initial()).unwrap();
+    let next = crash_and_attach(world, profile, RecoveryImage::initial()).unwrap();
     assert_eq!(
         next.replayed(A).expect("attached").records(),
         2,
