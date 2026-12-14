@@ -36,6 +36,7 @@ on:
       jepsen-ref:
         # The default is a commit, not a branch, so a push to the fork
         # never changes what an undispatched run tests: tuplesky/jepsen's
+        # claude/fill-disk at 0d524a5: --fill-disk, the disk-full cell, on
         # claude/wipe-leader at cb9d2db: --wipe-leader, #313 T9's wipe
         # cell, which wipes only a leader a voter's log names, and a wiped
         # voter's missing store not breaking the log snarf, on
@@ -56,7 +57,7 @@ on:
         # and the no-traffic cell (45480058610, 45482504015, 45484606315,
         # 45486698038).
         description: Branch, tag or commit of tuplesky/jepsen to run
-        default: cb9d2db6b727097b942dd4ab84f6d4f629b2357f
+        default: 0d524a53c9c462bcfab60ec2d270b1714afc0e70
       scenario:
         description: "faults (kill, pause, partition at 20/s), throughput (no faults, unthrottled, register), wan (three simulated regions, packet faults), wan-throughput, or service (wr at about 80% reads, 1000 uniform keys, 300/s from 4 clients, no faults; etcd at the same rate)"
         type: choice
@@ -66,7 +67,7 @@ on:
         description: "append, wr, register, register-etcd-mix (register drawn as etcd's register test's runs draw their own: the first n threads read, every other mixes write and cas, 100 operations a key; the default from jepsen-ref 50b71de2's successor), register-etcd-mix:QUIRKS (drawn with these of that mix's first generator's differences from etcd's expression: on-threads, process-limit, jitter, comma-separated, or first for all three; none for etcd's literal expression, gen/reserve, whose reader split here depends on timing), or register-swiftpaxos-mix (register with TupleSky's and etcd's operations drawn as SwiftPaxos's register test draws its own: n readers in each key's group of 2n, the rest writing, no cas); empty for the scenario's"
         default: ""
       nemesis:
-        description: "Comma-separated faults (kill, pause, partition, packet), or none; empty for the scenario's. Not clock: the containers share this runner's clock. TupleSky's partitions can be partition:TARGETS[:LO-HI[/EVERY]], TARGETS any, one or follower (a voter not leading), such as partition:follower:5-10/60; etcd and SwiftPaxos get plain partitions. lag-follower:SECS alone is TupleSky's no-traffic cell (#313 T4): a follower killed 10 s in and left down, then after the final reads started cut off for SECS with no client running, healed, and held to the end-of-run barrier; etcd runs with no faults, and SwiftPaxos with its own setting (skip it). wipe-leader:SECS alone is TupleSky's wipe cell (#313 T9): the leader killed SECS in and its store deleted, down for good, the voters left held to the barrier; etcd and SwiftPaxos as for lag-follower."
+        description: "Comma-separated faults (kill, pause, partition, packet), or none; empty for the scenario's. Not clock: the containers share this runner's clock. TupleSky's partitions can be partition:TARGETS[:LO-HI[/EVERY]], TARGETS any, one or follower (a voter not leading), such as partition:follower:5-10/60; etcd and SwiftPaxos get plain partitions. lag-follower:SECS alone is TupleSky's no-traffic cell (#313 T4): a follower killed 10 s in and left down, then after the final reads started cut off for SECS with no client running, healed, and held to the end-of-run barrier; etcd runs with no faults, and SwiftPaxos with its own setting (skip it). wipe-leader:SECS alone is TupleSky's wipe cell (#313 T9): the leader killed SECS in and its store deleted, down for good, the voters left held to the barrier; etcd and SwiftPaxos as for lag-follower. fill-disk:SECS:HOLD alone is TupleSky's disk-full cell: the leader's filesystem (every node's /opt a 2 GiB tmpfs for it, whatever store says) filled SECS in until a write fails, then HOLD s later the fill deleted and the voter restarted, every voter held to the barrier; etcd and SwiftPaxos as for lag-follower."
         default: ""
       wan:
         description: "The network between the nodes: none, regions, regions:AB/AC/BC (three regions with those round trips in ms, such as regions:70/80/140), or one-way milliseconds between every two; +lossPERCENT and +jitterPERCENT after add standing loss and jitter between the nodes (regions:70/80/140+loss1), and +inorder keeps the jittered packets in order (regions:70/80/140+jitter10+inorder); @local after puts each client beside the node it talks to, for every system (@first, the default, beside the first node); empty for the scenario's"
@@ -175,7 +176,7 @@ env:
   # Scheduled runs have no inputs; these are the dispatch defaults. The
   # load, faults and network come from the scenario, in each job's first
   # step (scripts/ci/jepsen_scenario.sh); a non-empty input overrides it.
-  JEPSEN_REF: ${{ inputs.jepsen-ref || 'cb9d2db6b727097b942dd4ab84f6d4f629b2357f' }}
+  JEPSEN_REF: ${{ inputs.jepsen-ref || '0d524a53c9c462bcfab60ec2d270b1714afc0e70' }}
   SCENARIO: ${{ inputs.scenario || 'faults' }}
   IN_WORKLOAD: ${{ inputs.workload }}
   IN_NEMESIS: ${{ inputs.nemesis }}
@@ -480,6 +481,11 @@ jobs:
         run: |
           up=()
           if [ "$STORE" = tmpfs ]; then up=(--tmpfs /opt); fi
+          # The disk-full cell fills one node's /opt, so each is a tmpfs of
+          # its own, 2 GiB, which the fill can take whole without reaching
+          # the runner's disk or the other nodes (jepsen.tuplesky.disk
+          # refuses anything else).
+          if [ -n "$FILL_DISK" ]; then up=(--tmpfs /opt:rw,exec,size=2g); fi
           # A profiled job runs the nodes on this runner's own Ubuntu,
           # whose glibc keeps frame pointers (Debian's does not), so a
           # call graph's frame-pointer walk leaves libc's allocator for its
@@ -649,6 +655,13 @@ jobs:
               exit 1
             fi
             voter+=(--wipe-leader "$WIPE_LEADER")
+          fi
+          if [ -n "$FILL_DISK" ]; then
+            if ! grep -q -- '--fill-disk' src/jepsen/tuplesky.clj; then
+              echo "::error::tuplesky/jepsen@$JEPSEN_REF has no --fill-disk; dispatch with a jepsen-ref that has it, or other faults"
+              exit 1
+            fi
+            voter+=(--fill-disk "$FILL_DISK")
           fi
           if [ -n "$READ_RATIO" ]; then
             if ! grep -q -- '--read-ratio' src/jepsen/tuplesky.clj; then
@@ -842,7 +855,11 @@ jobs:
           # cell's run (WIPE_LEADER) must hold barrier.txt with exactly one
           # wiped=yes row, the leader it wiped: a run that wiped no voter
           # (none led a ballot in the logs at the wipe) or two proves
-          # nothing about the cell and fails the job.
+          # nothing about the cell and fails the job. A disk-full cell's run
+          # (FILL_DISK) must show the fill's cleanup and restart in
+          # jepsen.log; a fill refused, or never cleaned up, proves nothing
+          # and fails the job. A voter still running at the cleanup is
+          # warned: the full disk never stopped it within the hold.
           barriers() {
             local r label store bad=0 warned=0 wiped
             for r in "$@"; do
@@ -858,6 +875,17 @@ jobs:
                 if [ "$wiped" != 1 ]; then
                   echo "::error::$label: a wipe cell's run must wipe exactly one voter, the leader, at +$WIPE_LEADER s; barrier.txt lists $wiped wiped (the nemesis's :wipe-leader op in jepsen.log says why)"
                   bad=1
+                fi
+              fi
+              if [ -n "$FILL_DISK" ]; then
+                if grep -q ':fill-disk.*:refused' "$store/jepsen.log" 2>/dev/null; then
+                  echo "::error::$label: the disk-full cell's fill was refused: $(grep -o ':refused "[^"]*"' "$store/jepsen.log" | head -n 1)"
+                  bad=1
+                elif ! grep -q ':clear-disk.*{:node' "$store/jepsen.log" 2>/dev/null; then
+                  echo "::error::$label: a disk-full cell's run shows no cleanup and restart in jepsen.log, at +${FILL_DISK%%:*} plus ${FILL_DISK##*:} s"
+                  bad=1
+                elif grep -q ':clear-disk.*:exited false' "$store/jepsen.log"; then
+                  echo "::warning::$label: the filled voter's coordd was still running at the cleanup; the full disk did not stop it within ${FILL_DISK##*:} s"
                 fi
               fi
               if [ ! -f "$store/barrier.txt" ]; then
