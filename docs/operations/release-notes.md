@@ -16,10 +16,12 @@ bytes, not only by count (#312 finding 5).
   2 MiB reserve. Before, a destination that stopped reading could hold
   its queue's depth in frames whatever their size: about 1 GiB of 4 MiB
   frames on the control lane.
-- **Receiving.** A frame read off the network keeps its share of the
-  64 MiB receive budget until the node's loop takes it, not only while
-  it is read. Before, the frames waiting for the loop, up to 1,024 a
-  lane, were counted by number alone.
+- **Receiving.** A request or a peer's frame read off the network keeps
+  its share of the 64 MiB receive budget until the node's loop takes it,
+  not only while it is read. Before, the frames waiting for the loop,
+  up to 1,024 a lane, were counted by number alone. A frame delivered on
+  a connection this node dialed is still counted by number, since its
+  caller may be waiting for an answer on that connection.
 - **What is left.** A watch frame's budget is still given back once
   QUIC has taken it, so the bytes QUIC holds unacknowledged are bounded
   by each connection's send window (16 MiB on the watch and bulk lanes)

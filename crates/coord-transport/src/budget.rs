@@ -26,10 +26,15 @@ pub struct BudgetLimits {
     pub max_opens: usize,
     /// Bytes of frames being received, across every stream and
     /// connection (task-d26). A frame's whole length is taken once its
-    /// header arrives and given back once it is read, so a stream waits
-    /// for room before reading its payload rather than holding part of
-    /// it: partly arrived frames no longer each hold up to their class
-    /// limit beside every other. The control reserve applies here too.
+    /// header arrives, so a stream waits for room before reading its
+    /// payload rather than holding part of it: partly arrived frames no
+    /// longer each hold up to their class limit beside every other. A
+    /// request or a peer frame keeps it until the runtime takes the event
+    /// that carries it (#312 finding 5); a delivery on a connection this
+    /// side dialed gives it back once it is read. An answer
+    /// [`crate::Transport::request`] reads is held under a second budget
+    /// of the same size, apart from this one. The control reserve applies
+    /// to both.
     pub receive_bytes: usize,
     /// Bytes of frames queued for one destination and not yet admitted
     /// in flight (#312 finding 5). A frame takes its length from this

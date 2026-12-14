@@ -3852,18 +3852,16 @@ async fn a_stalled_destination_is_refused_at_its_queued_bytes_and_control_keeps_
     assert_eq!(a.node_queued().0, 0);
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn an_answer_is_read_while_deliveries_wait_for_the_caller() {
-    // A caller that waits on its answer takes no events meanwhile, so the
-    // deliveries waiting for it keep their receive budget. The answer is
-    // read under a budget of its own and is not held behind them (#406
-    // review).
+/// `deliveries` of 900 KiB to a caller bound with `limits` that takes
+/// none of them, then a 200 KiB answer to its question: how long the
+/// answer took, and the deliveries the caller then takes.
+async fn answer_behind_deliveries(
+    limits_of_caller: Limits,
+    deliveries: usize,
+) -> (Duration, usize) {
     let f = fixture(&[PeerRole::Voter, PeerRole::Client]);
     let mut node = bind(&f, 0);
-    let mut l = limits();
-    l.budget.receive_bytes = 1024 * 1024;
-    l.budget.control_reserve = 0;
-    let caller = bind_with(&f, 1, l);
+    let mut caller = bind_with(&f, 1, limits_of_caller);
     let connection = asked_on(&f, &caller, &node).await;
     let at_node = match event(&mut node).await {
         TransportEvent::Connected { connection, .. } => connection,
@@ -3875,16 +3873,19 @@ async fn an_answer_is_read_while_deliveries_wait_for_the_caller() {
         &vec![1u8; 900 * 1024],
     )
     .unwrap();
-    node.send(Destination::Connection(at_node), DOMAIN, delivery)
-        .unwrap();
+    let mut sent = 0;
     let started = std::time::Instant::now();
-    while caller.receive_budget().0 < 900 * 1024 {
-        assert!(
-            started.elapsed() < Duration::from_secs(5),
-            "the delivery never arrived"
-        );
-        tokio::time::sleep(Duration::from_millis(20)).await;
+    while sent < deliveries {
+        match node.send(Destination::Connection(at_node), DOMAIN, delivery.clone()) {
+            Ok(()) => sent += 1,
+            Err(SendError::QueueFull { .. }) => {
+                assert!(started.elapsed() < Duration::from_secs(20), "{sent} sent");
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            Err(e) => panic!("{e:?}"),
+        }
     }
+    tokio::time::sleep(Duration::from_millis(500)).await;
 
     let question = encode_frame(KIND_SESSION_BIND, SESSION_BIND_VERSION, b"q").unwrap();
     let started = std::time::Instant::now();
@@ -3910,15 +3911,42 @@ async fn an_answer_is_read_while_deliveries_wait_for_the_caller() {
         }
     )
     .0;
+    let waited = started.elapsed();
     let answer = answered.expect("the answer was read");
     assert_eq!(answer.payload.len(), 200 * 1024);
-    assert!(
-        started.elapsed() < Duration::from_secs(2),
-        "the answer waited {:?}",
-        started.elapsed()
-    );
-    // The delivery still waits, holding its budget.
-    assert!(caller.receive_budget().0 >= 900 * 1024);
+    let mut taken = 0;
+    while taken < deliveries {
+        match timeout(Duration::from_secs(10), event(&mut caller)).await {
+            Ok(TransportEvent::ApiDelivery { frame, .. }) => {
+                assert_eq!(frame.payload.len(), 900 * 1024);
+                taken += 1;
+            }
+            Ok(_) => {}
+            Err(_) => break,
+        }
+    }
+    (waited, taken)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_answer_is_read_while_deliveries_wait_for_the_caller() {
+    // A caller that waits on its answer takes no events meanwhile. The
+    // deliveries waiting for it on the same connection must not hold the
+    // answer back: neither by the receive budget (the answer is read
+    // under its own) nor by the connection's flow-control window (a
+    // delivery is read whole and gives its budget back, so its bytes do
+    // not sit unread in QUIC's window) (#406 review).
+    let mut small = limits();
+    small.budget.receive_bytes = 1024 * 1024;
+    small.budget.control_reserve = 0;
+    for (caller, deliveries) in [(small, 12), (limits(), 82)] {
+        let (waited, taken) = answer_behind_deliveries(caller, deliveries).await;
+        assert!(
+            waited < Duration::from_secs(2),
+            "behind {deliveries} deliveries the answer waited {waited:?}"
+        );
+        assert_eq!(taken, deliveries);
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]

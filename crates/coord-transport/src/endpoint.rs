@@ -2488,7 +2488,10 @@ impl Transport {
         self.shared.links.lock().unwrap().len()
     }
 
-    /// Bytes of frames being received now, and the most ever (task-d26).
+    /// Bytes of frames being received now, and the most ever (task-d26):
+    /// frames being read, and requests and peer frames waiting for the
+    /// runtime (#312 finding 5). Answers [`Transport::request`] reads are
+    /// held under a budget of their own and are not counted here.
     pub fn receive_budget(&self) -> (usize, usize) {
         (
             self.shared.receive_budget.in_flight(),
@@ -3428,7 +3431,16 @@ async fn read_delivery(
     permit: tokio::sync::OwnedSemaphorePermit,
 ) {
     let _reader = permit;
-    match read_frame_held(
+    // A delivery gives its receive budget back once it is read, and does
+    // not keep it while it waits for the runtime, as a request or a peer
+    // frame does (#406 review). It arrives on a connection this side
+    // dialed, so the runtime waiting on it is the caller, which may be
+    // awaiting an answer on the same connection and taking no events
+    // meanwhile: deliveries held unread would fill the connection's
+    // flow-control window, and the answer could not arrive. Deliveries
+    // stay bounded as before, by the lane's event queue and its readers,
+    // and come only from a node this side chose to dial.
+    match read_frame_within(
         &mut recv,
         shared.limits.frame_timeout,
         true,
@@ -3436,29 +3448,26 @@ async fn read_delivery(
     )
     .await
     {
-        Ok((frame, held)) => {
+        Ok(frame) => {
             shared
-                .emit_held(
-                    TransportEvent::ApiDelivery {
-                        connection: peer.id,
-                        lane: peer.lane,
-                        // The same binding the connection was admitted
-                        // under, not anything the frame says.
-                        provenance: peer.identity.replica.and_then(|replica| {
-                            peer.identity.incarnation.map(|incarnation| {
-                                PeerProvenance::from_transport(
-                                    replica,
-                                    incarnation,
-                                    peer.identity.role,
-                                    peer.id.0,
-                                )
-                            })
-                        }),
-                        identity: peer.identity.clone(),
-                        frame,
-                    },
-                    held,
-                )
+                .emit(TransportEvent::ApiDelivery {
+                    connection: peer.id,
+                    lane: peer.lane,
+                    // The same binding the connection was admitted
+                    // under, not anything the frame says.
+                    provenance: peer.identity.replica.and_then(|replica| {
+                        peer.identity.incarnation.map(|incarnation| {
+                            PeerProvenance::from_transport(
+                                replica,
+                                incarnation,
+                                peer.identity.role,
+                                peer.id.0,
+                            )
+                        })
+                    }),
+                    identity: peer.identity.clone(),
+                    frame,
+                })
                 .await;
         }
         Err(FrameError::Stream(_)) => {}
