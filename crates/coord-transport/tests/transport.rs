@@ -3698,3 +3698,156 @@ async fn a_voter_restarted_under_its_incarnation_is_linked_again_within_the_peer
         "r1 restarted was not linked to r0 within {bound:?} of its kill"
     );
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn frames_waiting_for_the_runtime_keep_their_receive_budget() {
+    // A frame read whole used to give its receive budget back as its read
+    // returned, and then wait in the lane's event queue, so the queues
+    // held up to their depth in frames whatever the budget said (#312
+    // finding 5). The budget now goes with the event until the runtime
+    // takes it: frames past it wait unread, and each arrives once the
+    // runtime takes one ahead of it.
+    let f = fixture(&[PeerRole::Voter, PeerRole::Voter]);
+    let mut l = limits();
+    l.frame_timeout = Duration::from_secs(20);
+    l.budget.receive_bytes = 1024 * 1024;
+    l.budget.control_reserve = 0;
+    let mut acceptor = bind_with(&f, 0, l);
+    let (_client, conn, _control) = negotiated(
+        &f,
+        &f.ids[1],
+        ALPN_PEER,
+        &mut acceptor,
+        PeerRole::Voter,
+        &[],
+    )
+    .await;
+    const STREAMS: usize = 6;
+    const PAYLOAD: usize = 400 * 1024;
+    let mut writers = Vec::new();
+    for i in 0..STREAMS {
+        let conn = conn.clone();
+        writers.push(tokio::spawn(async move {
+            let frame = evidence_frame(&vec![i as u8; PAYLOAD]).unwrap();
+            let mut uni = conn.open_uni().await.unwrap();
+            uni.write_all(&frame).await.unwrap();
+            uni.finish().unwrap();
+        }));
+    }
+    // Nothing is taken: what was read waits in the queue, and holds its
+    // budget while it does.
+    tokio::time::sleep(Duration::from_millis(800)).await;
+    let (held, _) = acceptor.receive_budget();
+    assert!(
+        held >= 2 * PAYLOAD,
+        "{held} bytes held by the frames waiting in the queue"
+    );
+    assert!(held <= 1024 * 1024, "{held} bytes held past the budget");
+    let mut arrived = 0;
+    while arrived < STREAMS {
+        match timeout(Duration::from_secs(20), event(&mut acceptor)).await {
+            Ok(TransportEvent::PeerFrame { payload, .. }) => {
+                assert_eq!(payload.len(), PAYLOAD);
+                arrived += 1;
+            }
+            Ok(TransportEvent::Closed { reason, .. }) => panic!("{reason:?}"),
+            Ok(_) => {}
+            Err(_) => panic!("{arrived} of {STREAMS} frames arrived"),
+        }
+    }
+    for w in writers {
+        w.await.unwrap();
+    }
+    let (held, peak) = acceptor.receive_budget();
+    assert_eq!(held, 0, "a frame taken kept its budget");
+    assert!(
+        peak <= 1024 * 1024,
+        "the budget held {peak} bytes at its peak"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stalled_destination_is_refused_at_its_queued_bytes_and_control_keeps_its_reserve() {
+    // The queue of a destination that stopped reading held up to its
+    // depth in frames, whatever their size (#312 finding 5). A frame now
+    // holds its bytes from the queue until they are in flight, so the
+    // queue is refused at its bytes long before its depth, and the
+    // control lane still has the reserve.
+    const QUEUED: usize = 128 * 1024;
+    const RESERVE: usize = 32 * 1024;
+    let f = fixture(&[PeerRole::Voter, PeerRole::Voter]);
+    let mut l = tight_limits();
+    l.lanes[Lane::Bulk.index()].queue_depth = 64;
+    l.budget.control_reserve = RESERVE;
+    l.budget.destination_bytes = 64 * 1024;
+    l.budget.node_bytes = 128 * 1024;
+    l.budget.queued_bytes = QUEUED;
+    l.budget.node_queued_bytes = 4 * QUEUED;
+    let a = bind_with(&f, 0, l);
+    let mut b = bind_with(&f, 1, l);
+    connect_lane(&a, &b, &f.ids[1], Lane::Control).await;
+    connect_lane(&a, &b, &f.ids[1], Lane::Bulk).await;
+    for lane in [Lane::Control, Lane::Bulk] {
+        assert!(matches!(
+            event_in(&mut b, lane).await,
+            TransportEvent::Connected { .. }
+        ));
+    }
+    // b never reads its bulk lane again.
+    let mut admitted = 0;
+    let refused = loop {
+        match a.send(dest(1, Lane::Bulk), DOMAIN, bulk_frame(0xbb)) {
+            Ok(()) => admitted += 1,
+            Err(SendError::QueueFull { lane: Lane::Bulk }) => break true,
+            Err(e) => panic!("{e:?}"),
+        }
+        if admitted > 200 {
+            break false;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    };
+    assert!(refused, "bulk was never refused after {admitted} frames");
+    let bulk = a.stats(r(1), inc(1), Lane::Bulk).unwrap();
+    assert!(
+        bulk.queued < 64,
+        "refused at {} queued frames, its depth",
+        bulk.queued
+    );
+    let (queued, peak) = a.queued_of(r(1), inc(1)).unwrap();
+    assert!(
+        peak <= QUEUED - RESERVE,
+        "bulk held {peak} queued bytes, past its share"
+    );
+    assert!(
+        queued + 21 * 1024 > QUEUED - RESERVE,
+        "refused with {queued} bytes queued"
+    );
+    assert_eq!(a.node_queued().0, queued);
+    // Control is still admitted, and arrives.
+    a.send(
+        dest(1, Lane::Control),
+        DOMAIN,
+        evidence_frame(b"vote-while-bulk-stalls").unwrap(),
+    )
+    .unwrap();
+    match event_in(&mut b, Lane::Control).await {
+        TransportEvent::PeerFrame { payload, .. } => {
+            assert_eq!(payload, b"vote-while-bulk-stalls");
+        }
+        other => panic!("{other:?}"),
+    }
+    // Draining bulk at b lets the backlog through, and gives the queued
+    // bytes back.
+    let mut drained = 0;
+    while drained < admitted {
+        match timeout(Duration::from_secs(5), b.next_event_in(Lane::Bulk)).await {
+            Ok(Some(TransportEvent::PeerFrame {
+                lane: Lane::Bulk, ..
+            })) => drained += 1,
+            Ok(Some(_)) => {}
+            other => panic!("{other:?}"),
+        }
+    }
+    assert_eq!(a.queued_of(r(1), inc(1)).unwrap().0, 0);
+    assert_eq!(a.node_queued().0, 0);
+}

@@ -3,6 +3,7 @@
 
 use std::time::Duration;
 
+use crate::budget::BytesPermit;
 use coord_types::wire_v1::{Frame, FrameReader, HEADER_LEN, WireError, encode_frame};
 use quinn::RecvStream;
 use tokio::time::timeout;
@@ -106,6 +107,20 @@ pub async fn read_frame_within(
     exact_stream: bool,
     budget: ReceiveBudget<'_>,
 ) -> Result<Frame, FrameError> {
+    read_frame_held(recv, deadline, exact_stream, budget)
+        .await
+        .map(|(frame, _)| frame)
+}
+
+/// [`read_frame_within`], handing back the frame's hold on `budget` with
+/// it, so the bytes stay counted for as long as the frame is kept, not
+/// only while it is read (#312 finding 5). `None` without a budget.
+pub async fn read_frame_held(
+    recv: &mut RecvStream,
+    deadline: Duration,
+    exact_stream: bool,
+    budget: ReceiveBudget<'_>,
+) -> Result<(Frame, Option<BytesPermit>), FrameError> {
     timeout(deadline, read_frame_inner(recv, exact_stream, budget, None))
         .await
         .map_err(|_| FrameError::Timeout)?
@@ -128,6 +143,7 @@ pub async fn read_admitted(
     )
     .await
     .map_err(|_| FrameError::Timeout)?
+    .map(|(frame, _)| frame)
 }
 
 async fn read_frame_inner(
@@ -135,20 +151,19 @@ async fn read_frame_inner(
     exact_stream: bool,
     budget: ReceiveBudget<'_>,
     admit: Option<Admit>,
-) -> Result<Frame, FrameError> {
+) -> Result<(Frame, Option<BytesPermit>), FrameError> {
     let mut reader = FrameReader::new();
     let mut buf = vec![0u8; CHUNK];
-    let mut _held = None;
+    let mut held = None;
     let mut admitted = admit.is_none();
     loop {
         if !admitted && let Some(admit) = admit {
             admitted = admit.check(&reader)?;
         }
-        if let (None, Some((budget, lane)), Some(len)) =
-            (&_held, budget, reader.pending_frame_len())
+        if let (None, Some((budget, lane)), Some(len)) = (&held, budget, reader.pending_frame_len())
         {
             let len = len.map_err(FrameError::Wire)?;
-            _held = Some(
+            held = Some(
                 budget
                     .acquire(lane, len)
                     .await
@@ -159,7 +174,7 @@ async fn read_frame_inner(
         // frame holds its permit (Codex review): a read of a whole chunk
         // first would leave each waiting stream holding up to a chunk of
         // payload the budget never counted.
-        let want = match (&_held, budget) {
+        let want = match (&held, budget) {
             (None, Some(_)) => HEADER_LEN.saturating_sub(reader.pending()).max(1),
             _ if !admitted => HEADER_LEN.saturating_sub(reader.pending()).max(1),
             _ => CHUNK,
@@ -175,7 +190,7 @@ async fn read_frame_inner(
                     Err(e) => return Err(FrameError::Stream(e.to_string())),
                 }
             }
-            return Ok(frame);
+            return Ok((frame, held));
         }
         match recv.read(&mut buf[..want]).await {
             Ok(Some(n)) => reader.push(&buf[..n]).map_err(FrameError::Wire)?,
@@ -217,6 +232,18 @@ impl FrameStream {
         deadline: Duration,
         budget: ReceiveBudget<'_>,
     ) -> Result<Option<Frame>, FrameError> {
+        self.next_frame_held(deadline, budget)
+            .await
+            .map(|next| next.map(|(frame, _)| frame))
+    }
+
+    /// [`Self::next_frame`], handing back the frame's hold on `budget`
+    /// with it (#312 finding 5; see [`read_frame_held`]).
+    pub async fn next_frame_held(
+        &mut self,
+        deadline: Duration,
+        budget: ReceiveBudget<'_>,
+    ) -> Result<Option<(Frame, Option<BytesPermit>)>, FrameError> {
         timeout(
             deadline,
             Self::inner(&mut self.recv, &mut self.reader, &mut self.buf, budget),
@@ -230,18 +257,18 @@ impl FrameStream {
         reader: &mut FrameReader,
         buf: &mut [u8],
         budget: ReceiveBudget<'_>,
-    ) -> Result<Option<Frame>, FrameError> {
-        let mut _held = None;
+    ) -> Result<Option<(Frame, Option<BytesPermit>)>, FrameError> {
+        let mut held = None;
         loop {
             if let Some(frame) = reader.next_frame().map_err(FrameError::Wire)? {
-                return Ok(Some(frame));
+                return Ok(Some((frame, held)));
             }
             let len = reader
                 .pending_frame_len()
                 .transpose()
                 .map_err(FrameError::Wire)?;
-            if let (None, Some((budget, lane)), Some(len)) = (&_held, budget, len) {
-                _held = Some(
+            if let (None, Some((budget, lane)), Some(len)) = (&held, budget, len) {
+                held = Some(
                     budget
                         .acquire(lane, len)
                         .await

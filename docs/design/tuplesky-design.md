@@ -1665,8 +1665,9 @@ Every resource a node holds for a domain has a stated limit, and the limit belon
 | Memory | Sync binding | the selection and one encoding of it; the frame size is counted from that encoding |
 | Memory | Catch-up window | one page: 125 commands and 1 MiB, or one larger command; the next page is asked ahead only while one page is in hand, and waits outside the table, so a voter holds at most two pages beside it: 250 commands and 2 MiB, or two of its largest commands (task-d25). Both bounds are checked where a page is taken, whatever the donor sent |
 | Memory | Collector | `limits.max_outstanding_per_session` entries per session, and undelivered bytes of that many requests of `limits.max_request_bytes` plus 128 KiB each |
-| Memory | Transport send | 16 MiB in flight per destination and 64 MiB per node, 2 MiB of each reserved for the control lane |
-| Memory | Transport receive | 64 MiB of frames being received per node, the same control reserve; a frame takes its whole length once its header is in and waits for room before its payload is read |
+| Memory | Transport send | 16 MiB in flight per destination and 64 MiB per node, 2 MiB of each reserved for the control lane; beside it, 64 MiB of frames queued per destination and 512 MiB per node, the same reserve: a frame takes its length when it is queued, or is refused as a full queue, and keeps it until it is admitted in flight (#312 finding 5). A fan-out queues a copy per destination, each counted |
+| Memory | Transport receive | 64 MiB of frames being received per node, the same control reserve; a frame takes its whole length once its header is in, waits for room before its payload is read, and keeps it until the runtime takes the event that carries it, so frames waiting in a lane's event queue, or in a reader waiting for room in it, are counted (#312 finding 5) |
+| Memory | Transport acknowledgement | a watch frame's send budget is given back once QUIC has taken it, so what QUIC holds unacknowledged is bounded by each connection's send window (16 MiB on the watch and bulk lanes) times the open connections, not by the node budget |
 | Memory | Executor working set | the view budget (schema: 10,000 rows, 16 MiB of what the command reads) plus one page of stored history (256 rows, 16 MiB) at a time; plan limits (schema): 8 MiB response, 4,096 events per revision, 4,096 deleted keys, 128 lease attachments; speculation 64 commands and 4 MiB |
 | Durable protocol | One row | the store envelope, 2 MiB and 20 KiB; a Sync fits one row and one frame or the campaign is refused by name |
 | Durable protocol | Journal record | 4 MiB and 4,096 updates |
@@ -1674,7 +1675,7 @@ Every resource a node holds for a domain has a stated limit, and the limit belon
 | Application | Response | 8 MiB (schema); `limits.max_response_bytes` is what this node buffers per subscription and must cover it |
 | Application | Stored history | the revisions above the replicated compaction floor (task-14) |
 | Single message | Frame | per class: API 3 MiB, protocol evidence 4 MiB, watch, observer and collector evidence 8 MiB and 64 KiB, snapshot 1 MiB and 64 KiB, configuration 256 KiB, negotiation and read fence 64 KiB |
-| Queue | Transport lanes | per lane and group: control 256, unary 64, bulk 64, watch 16 frames; 1,024 events per lane to the runtime |
+| Queue | Transport lanes | per lane and group: control 256, unary 64, bulk 64, watch 16 frames, and the queued bytes above; 1,024 events per lane to the runtime, and the receive budget above |
 | Queue | Storage writer | one batch of at most 8 MiB |
 | Temporary files | Checkpoint images | one image being written beside the published one, under a pending name; a crash's leftovers and every superseded image are removed at the next reclaim |
 | Rate | Admission | `limits.max_admitted_per_second` new requests per frontend, a second's worth as a burst; a retry of an outstanding request takes nothing |

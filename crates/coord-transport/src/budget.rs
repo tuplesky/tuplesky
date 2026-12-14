@@ -31,6 +31,16 @@ pub struct BudgetLimits {
     /// it: partly arrived frames no longer each hold up to their class
     /// limit beside every other. The control reserve applies here too.
     pub receive_bytes: usize,
+    /// Bytes of frames queued for one destination and not yet admitted
+    /// in flight (#312 finding 5). A frame takes its length from this
+    /// budget when it is queued, or is refused as
+    /// [`crate::SendError::QueueFull`], and keeps it until the destination
+    /// and node budgets admit it in flight, so the queue's frame counts
+    /// are no longer its only bound. The control reserve applies here too.
+    pub queued_bytes: usize,
+    /// Bytes of frames queued across every destination, as
+    /// `queued_bytes` (#312 finding 5).
+    pub node_queued_bytes: usize,
 }
 
 impl Default for BudgetLimits {
@@ -41,6 +51,8 @@ impl Default for BudgetLimits {
             control_reserve: 2 * 1024 * 1024,
             max_opens: 512,
             receive_bytes: 64 * 1024 * 1024,
+            queued_bytes: 64 * 1024 * 1024,
+            node_queued_bytes: 512 * 1024 * 1024,
         }
     }
 }
@@ -116,6 +128,35 @@ impl Budget {
         Ok(())
     }
 
+    /// `bytes` of budget for `lane` if there is room now, without
+    /// waiting; `None` if there is not or the lane could never hold them.
+    pub fn try_acquire(&self, lane: Lane, bytes: usize) -> Option<BytesPermit> {
+        self.check(lane, bytes).ok()?;
+        let n = bytes as u32;
+        let shared = match lane {
+            Lane::Control => None,
+            _ => Some(self.shared.clone().try_acquire_many_owned(n).ok()?),
+        };
+        let all = self.all.clone().try_acquire_many_owned(n).ok()?;
+        Some(self.permit(all, shared, bytes))
+    }
+
+    fn permit(
+        &self,
+        all: OwnedSemaphorePermit,
+        shared: Option<OwnedSemaphorePermit>,
+        bytes: usize,
+    ) -> BytesPermit {
+        let now = self.counters.in_flight.fetch_add(bytes, Ordering::SeqCst) + bytes;
+        self.counters.peak.fetch_max(now, Ordering::SeqCst);
+        BytesPermit {
+            _all: all,
+            _shared: shared,
+            bytes,
+            counters: self.counters.clone(),
+        }
+    }
+
     /// Wait for `bytes` of budget for `lane`.
     pub async fn acquire(&self, lane: Lane, bytes: usize) -> Result<BytesPermit, BudgetError> {
         self.check(lane, bytes)?;
@@ -136,18 +177,32 @@ impl Budget {
             .acquire_many_owned(n)
             .await
             .expect("budget semaphore never closes");
-        let now = self.counters.in_flight.fetch_add(bytes, Ordering::SeqCst) + bytes;
-        self.counters.peak.fetch_max(now, Ordering::SeqCst);
-        Ok(BytesPermit {
-            _all: all,
-            _shared: shared,
-            bytes,
-            counters: self.counters.clone(),
+        Ok(self.permit(all, shared, bytes))
+    }
+}
+
+/// A queued frame's hold on its destination's and the node's queued
+/// budgets ([`BudgetLimits::queued_bytes`]): taken when the frame is
+/// queued, it goes with the frame until the frame is admitted in flight.
+#[derive(Debug)]
+pub struct Resident {
+    _destination: BytesPermit,
+    _node: BytesPermit,
+}
+
+impl Resident {
+    /// `bytes` of both budgets for `lane` if both have room now.
+    pub fn try_new(destination: &Budget, node: &Budget, lane: Lane, bytes: usize) -> Option<Self> {
+        let destination = destination.try_acquire(lane, bytes)?;
+        let node = node.try_acquire(lane, bytes)?;
+        Some(Resident {
+            _destination: destination,
+            _node: node,
         })
     }
 }
 
-/// Bytes held in flight; released when dropped.
+/// Bytes held against a [`Budget`]; released when dropped.
 #[derive(Debug)]
 pub struct BytesPermit {
     _all: OwnedSemaphorePermit,
@@ -185,5 +240,42 @@ impl Opens {
             .acquire_owned()
             .await
             .expect("opens semaphore never closes")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn try_acquire_takes_what_fits_now_and_keeps_the_reserve() {
+        let budget = Budget::new(100, 20);
+        let a = budget.try_acquire(Lane::Unary, 60).unwrap();
+        // 20 left of the shared 80: the reserve is not the bulk lane's.
+        assert!(budget.try_acquire(Lane::Bulk, 30).is_none());
+        let b = budget.try_acquire(Lane::Bulk, 20).unwrap();
+        // Control may still take the reserve.
+        let c = budget.try_acquire(Lane::Control, 20).unwrap();
+        assert!(budget.try_acquire(Lane::Control, 1).is_none());
+        assert_eq!(budget.in_flight(), 100);
+        drop((a, b, c));
+        assert_eq!(budget.in_flight(), 0);
+        assert_eq!(budget.peak(), 100);
+        // Never more than the lane may hold, room or not.
+        assert!(budget.try_acquire(Lane::Unary, 81).is_none());
+    }
+
+    #[test]
+    fn a_resident_frame_holds_both_budgets_or_neither() {
+        let destination = Budget::new(100, 0);
+        let node = Budget::new(50, 0);
+        let a = Resident::try_new(&destination, &node, Lane::Unary, 40).unwrap();
+        assert_eq!((destination.in_flight(), node.in_flight()), (40, 40));
+        // The node has 10 left: refused, and the destination's share is
+        // given back at once.
+        assert!(Resident::try_new(&destination, &node, Lane::Unary, 20).is_none());
+        assert_eq!((destination.in_flight(), node.in_flight()), (40, 40));
+        drop(a);
+        assert_eq!((destination.in_flight(), node.in_flight()), (0, 0));
     }
 }

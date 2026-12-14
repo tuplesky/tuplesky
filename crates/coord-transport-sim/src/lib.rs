@@ -263,6 +263,10 @@ struct Conn {
     /// Bytes this destination may hold in flight (checked, as production
     /// checks, before a frame is admitted).
     budget: Budget,
+    /// Bytes of frames queued for this destination, held from the queue
+    /// until the frame is handed to a stream, as production holds them
+    /// until it is admitted in flight (#312 finding 5).
+    queued: Budget,
     timeout: Option<Instant>,
     connection_id: u64,
     reported_closed: bool,
@@ -289,6 +293,8 @@ struct Node {
     by_link: BTreeMap<(ReplicaId, ReplicaIncarnation, Lane), ConnectionHandle>,
     /// Bytes this node may hold in flight across every destination.
     node_budget: Budget,
+    /// Bytes of frames queued across every destination.
+    node_queued: Budget,
     stalled: BTreeSet<Lane>,
     /// Frames this node handed to QUIC, per lane (message-level view).
     sent: Vec<(Lane, Vec<u8>)>,
@@ -392,6 +398,10 @@ impl Node {
                 config.limits.budget.node_bytes,
                 config.limits.budget.control_reserve,
             ),
+            node_queued: Budget::new(
+                config.limits.budget.node_queued_bytes,
+                config.limits.budget.control_reserve,
+            ),
             stalled: BTreeSet::new(),
             sent: Vec::new(),
         }
@@ -446,6 +456,10 @@ impl Node {
                                     ),
                                     budget: Budget::new(
                                         self.limits.budget.destination_bytes,
+                                        self.limits.budget.control_reserve,
+                                    ),
+                                    queued: Budget::new(
+                                        self.limits.budget.queued_bytes,
                                         self.limits.budget.control_reserve,
                                     ),
                                     timeout: None,
@@ -1203,6 +1217,10 @@ impl PacketWorld {
                     node.limits.budget.destination_bytes,
                     node.limits.budget.control_reserve,
                 ),
+                queued: Budget::new(
+                    node.limits.budget.queued_bytes,
+                    node.limits.budget.control_reserve,
+                ),
                 timeout: None,
                 connection_id: id,
                 reported_closed: false,
@@ -1230,6 +1248,7 @@ impl PacketWorld {
             .get(&(replica, incarnation, lane))
             .ok_or(coord_transport::SendError::NotConnected)?;
         let node_budget = &node.node_budget;
+        let node_queued = &node.node_queued;
         let c = node
             .connections
             .get_mut(&ch)
@@ -1244,10 +1263,16 @@ impl PacketWorld {
                 return Err(coord_transport::SendError::TooLarge { bytes, limit });
             }
         }
+        let Some(resident) =
+            coord_transport::Resident::try_new(&c.queued, node_queued, lane, bytes)
+        else {
+            return Err(coord_transport::SendError::QueueFull { lane });
+        };
         match c.pending_opens.push(Queued {
             group,
             frame: frame.clone(),
             enqueued: now,
+            resident: Some(resident),
         }) {
             Ok(()) => {}
             Err(QueueError::GroupFull) => {
