@@ -2870,6 +2870,14 @@ fn a_held_proposal_is_adopted_when_a_relayed_copy_brings_its_payload() {
     let effects = f.step(peer(0, relayed(plain, payload)));
     assert_eq!(f.relayed_taken(), 1);
     assert!(f.held().is_empty(), "adopted once the payload came");
+    // The copy cleared what the hold waited on: no missed wake-up is
+    // reported for it (Astra on #416).
+    assert!(
+        !f.take_rejections()
+            .iter()
+            .any(|r| matches!(r, FollowerRejection::HeldUnexamined(_))),
+        "a healthy delivery reported as a missed wake-up"
+    );
     assert_eq!(f.table().phase_of(&c1), Some(Phase::Accept));
     assert!(
         effects.iter().any(|e| matches!(e, Effect::Persist(_))),

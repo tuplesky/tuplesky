@@ -7296,20 +7296,23 @@ impl Follower {
             self.relayed_not_taken = self.relayed_not_taken.saturating_add(1);
             false
         };
-        let mut effects = self.on_proposal(from, proposal);
+        // A proposal held for want of its payload, whose payload this copy
+        // brought: the hold is examined at once, as a `PayloadResponse`
+        // has it examined. Left, it waited on itself for ever (task-d102's
+        // frames sweep, row 1 at 3 voters, seed 11). Not through
+        // `on_proposal`, whose every check `takes` has made: there this
+        // copy is a duplicate of one held whose blocker it just cleared,
+        // and would be reported as a missed wake-up (Astra on #416).
+        let mut effects = if took && held {
+            self.advance_pending()
+        } else {
+            self.on_proposal(from, proposal)
+        };
         // No room for the command: the proposal is held, and the payload
         // it brought is kept with it rather than asked for again (the
         // follower trap on #185).
         if let Some(payload) = kept {
             self.keep_relayed(command, seqnum, payload);
-        }
-        // A proposal held for want of its payload, whose payload this copy
-        // brought: `on_proposal` returns at a duplicate of one held, so the
-        // hold is examined here, as a `PayloadResponse` has it examined.
-        // Left, it waited on itself for ever (task-d102's frames sweep,
-        // row 1 at 3 voters, seed 11).
-        if took && held {
-            effects.extend(self.advance_pending());
         }
         if let Some(payload) = over_nothing.filter(|_| known) {
             effects.extend(self.on_payload(command, payload));
