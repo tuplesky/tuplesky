@@ -486,6 +486,10 @@ pub struct GcDriver {
     /// batch out. `None` at boot, so a boot whose cursors are behind
     /// collects.
     done_at: Option<KvRevision>,
+    /// The floor a failed pass ran under: the driver tries again once
+    /// the published floor passes it, not before (review on #414). Kept
+    /// apart from `done_at`, which says collection is complete.
+    failed_at: Option<KvRevision>,
     budget: GcBudget,
     off: bool,
     /// Batches queued since this boot.
@@ -515,7 +519,10 @@ impl GcDriver {
     /// takes one snapshot for its whole read, so no hold is needed.
     ///
     /// An error leaves the rows and their cursors as they are, and the
-    /// driver sleeps until the floor rises again: the caller says it.
+    /// caller says it. A busy snapshot is tried again on the next turn.
+    /// Any other failure isn't, until the floor rises again, so a node
+    /// whose store can't plan doesn't say so every turn. A failure never
+    /// moves [`GcDriver::done_at`].
     pub fn turn<P: crate::Persistence>(&mut self, store: &mut P) -> Result<GcTurn, EngineError> {
         if self.off {
             return Ok(GcTurn::Off);
@@ -525,7 +532,8 @@ impl GcDriver {
         }
         let reader = store.reader();
         let (floor, _) = reader.kv_floors();
-        if self.done_at.is_some_and(|done| floor <= done) {
+        let asleep = |at: Option<KvRevision>| at.is_some_and(|at| floor <= at);
+        if asleep(self.done_at) || asleep(self.failed_at) {
             return Ok(GcTurn::Idle);
         }
         let planned = reader
@@ -539,7 +547,9 @@ impl GcDriver {
         let plan = match planned {
             Ok(plan) => plan,
             Err(e) => {
-                self.done_at = Some(floor);
+                if e.class != ErrorClass::Busy {
+                    self.failed_at = Some(floor);
+                }
                 return Err(e);
             }
         };
@@ -562,7 +572,7 @@ impl GcDriver {
                 Ok(GcTurn::Off)
             }
             Err(e) => {
-                self.done_at = Some(floor);
+                self.failed_at = Some(floor);
                 Err(e)
             }
         }

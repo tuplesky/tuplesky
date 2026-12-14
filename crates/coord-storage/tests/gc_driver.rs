@@ -341,3 +341,59 @@ fn a_pass_on_a_snapshot_before_the_compact_is_published_does_not_spend_the_wake(
         0
     );
 }
+
+/// Review on #414: a failed pass never reads as a completed collection.
+/// It doesn't move `done_at`, and the driver tries again once the floor
+/// rises.
+#[test]
+fn a_failed_pass_does_not_read_as_done() {
+    let mut domain = journaled();
+    let mut client = Client { seq: 0 };
+    let mut driver = GcDriver::new(GcBudget {
+        max_examined: 4,
+        max_deletes: 4,
+        max_revisions: 1,
+    });
+    assert_eq!(
+        driver.turn(domain.store_mut()).unwrap(),
+        GcTurn::Done(KvRevision::ZERO)
+    );
+    for i in 0..5u32 {
+        client.put(&mut domain, b"hot", &i.to_be_bytes());
+    }
+    client.compact(&mut domain, 5);
+    assert!(matches!(
+        driver.turn(domain.store_mut()).unwrap(),
+        GcTurn::Queued(1)
+    ));
+    client.put(&mut domain, b"rider", b"1");
+    assert!(!domain.store().maintenance_out());
+
+    // The next pass's scan fails: no completion, and no pass until the
+    // floor rises.
+    domain
+        .store()
+        .store()
+        .projection(DOMAIN)
+        .unwrap()
+        .inject_iterator_error(0);
+    assert!(driver.turn(domain.store_mut()).is_err());
+    assert_eq!(driver.done_at(), Some(KvRevision::ZERO));
+    assert_eq!(driver.turn(domain.store_mut()).unwrap(), GcTurn::Idle);
+    assert_eq!(driver.done_at(), Some(KvRevision::ZERO));
+    assert!(
+        event_revisions(&domain).contains(&2),
+        "rows below the floor remain"
+    );
+
+    // A higher floor: the collection resumes from its cursors and ends.
+    client.compact(&mut domain, 6);
+    let mut turns = 0u32;
+    while driver.turn(domain.store_mut()).unwrap() != GcTurn::Done(rev(6)) {
+        turns += 1;
+        assert!(turns < 50, "the collection never finished");
+        client.put(&mut domain, b"rider", &turns.to_be_bytes());
+    }
+    assert_eq!(driver.done_at(), Some(rev(6)));
+    assert!(event_revisions(&domain).iter().all(|r| *r >= 5));
+}
