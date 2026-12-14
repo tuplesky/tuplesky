@@ -929,6 +929,13 @@ impl Collector {
         self.bindings.contains_key(key)
     }
 
+    /// Whether `key`'s outcome is retained here for retries and
+    /// resolution: a frame naming it is answered from what the command
+    /// produced, not from anything still to happen.
+    pub fn retains(&self, key: &RetryKey) -> bool {
+        self.resolved.contains_key(key)
+    }
+
     /// Retry keys bound to a command here: being collected, or retained.
     pub fn bound(&self) -> usize {
         self.bindings.len()
