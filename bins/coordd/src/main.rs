@@ -315,6 +315,120 @@ fn finish_initialization(
     Ok(directory)
 }
 
+/// `coordd init` under a restored successor's genesis, one that names the
+/// backup it restores (#390).
+///
+/// Such a node's store is made by `coordd restore` and by nothing else.
+/// An `init`ed one would start empty, below the backup's boundary, and a
+/// majority of them with the genesis's first voter among them is a new,
+/// empty cluster that serves a state without the restored keys. So `init`
+/// creates no store here. It only finishes a restore that stopped before
+/// its pin, as it finishes an initialization: the store must be there,
+/// unpinned, and hold a restore receipt from the cluster the genesis
+/// names as abandoned.
+fn init_restored(
+    config: &Config,
+    placed: &membership::Placed,
+    marker: &coord_membership::RestoreMarker,
+) -> ExitCode {
+    let names = format!(
+        "this node's genesis names a restore from cluster {} of backup {}",
+        marker.abandoned, marker.backup
+    );
+    let refused = |why: String| {
+        eprintln!("{why}");
+        ExitCode::from(2)
+    };
+    let opened = store::open_storage(
+        config,
+        store::Intent::Serve,
+        placed.membership.cluster(),
+        placed.membership.domain(),
+        placed.replica,
+        placed.incarnation,
+    );
+    let mut opened = match opened {
+        Ok(opened) => opened,
+        Err(store::StoreError::NotInitialized { .. }) => {
+            return refused(format!(
+                "{names}: its store is made by `coordd restore` with that backup, \
+                 not by `coordd init`, which would make an empty voter below the \
+                 backup's boundary"
+            ));
+        }
+        Err(e) => return refused(e.to_string()),
+    };
+    if genesis::unfinished(&mut opened.generation) != Some(true) {
+        return refused(format!(
+            "{names}, and this node's store is already initialized: there is \
+             nothing for `coordd init` to finish"
+        ));
+    }
+    let receipt = {
+        use coord_store_api::engine::{LocalEngine, SnapshotSource};
+        opened
+            .generation
+            .engine()
+            .reader()
+            .snapshot()
+            .map_err(|e| e.to_string())
+            .and_then(|view| coord_checkpoint::restored_baseline(&view).map_err(|e| e.to_string()))
+    };
+    match receipt {
+        Ok(Some(receipt)) if Some(receipt.source) == marker.abandoned_id() => {}
+        Ok(Some(receipt)) => {
+            return refused(format!(
+                "{names}, and this node's store was restored from cluster {}",
+                coord_membership::genesis::hex_id(receipt.source.as_bytes())
+            ));
+        }
+        Ok(None) => {
+            return refused(format!(
+                "{names}, and this node's store holds no restore: it was not made \
+                 by `coordd restore`"
+            ));
+        }
+        Err(e) => return refused(format!("this node's restore receipt cannot be read: {e}")),
+    }
+    match finish_initialization(config, placed, opened) {
+        Ok(directory) => {
+            println!("initialized {}", directory.display());
+            ExitCode::SUCCESS
+        }
+        Err(e) => refused(e),
+    }
+}
+
+/// Whether this node's genesis names the restore being planned: a
+/// successor's genesis names the backup it restores and the cluster its
+/// attestation abandons, and a restore under any other is refused
+/// (#390). Without the marker, `coordd init` would make an empty voter
+/// under the same genesis as the restored ones.
+fn genesis_names(
+    manifest: &coord_membership::GenesisManifest,
+    plan: &coord_checkpoint::RestorePlan,
+) -> Result<(), String> {
+    let expected = coord_membership::RestoreMarker::new(plan.source, &plan.backup);
+    match &manifest.restores {
+        Some(named) if *named == expected => Ok(()),
+        Some(named) => Err(format!(
+            "this restore is refused: this node's genesis names a restore from \
+             cluster {} of backup {}, and this one is from cluster {} of backup {}",
+            named.abandoned, named.backup, expected.abandoned, expected.backup
+        )),
+        None => Err(format!(
+            "this restore is refused: this node's genesis does not name it. A \
+             successor's genesis manifest names the backup it restores, at \
+             protocol version {}, so that `coordd init` refuses to make an empty \
+             voter beside restored ones: \"restores\": {{\"abandoned\": \"{}\", \
+             \"backup\": \"{}\"}}",
+            coord_membership::RESTORE_PROTOCOL_VERSION,
+            expected.abandoned,
+            expected.backup
+        )),
+    }
+}
+
 /// The genesis check a backup's open and attach run on the generation
 /// each would select (Codex review on #212): the backup is taken under
 /// the genesis the store was initialized with.
@@ -388,6 +502,13 @@ fn report_backup(manifest: &coord_checkpoint::BackupManifestV1) {
         manifest.boundary.kv_revision.get(),
         manifest.boundary.retention_floor.get(),
         hex16(&manifest.root.0),
+    );
+    // What a successor's genesis manifest names of this backup, whole,
+    // in the manifest's own encoding (#390).
+    let marker = coord_membership::RestoreMarker::new(manifest.source, &manifest.root);
+    println!(
+        "successor genesis restores abandoned={} backup={}",
+        marker.abandoned, marker.backup
     );
 }
 
@@ -464,6 +585,10 @@ fn restore(
             return ExitCode::from(2);
         }
     };
+    if let Err(e) = genesis_names(&placed.manifest, &plan) {
+        eprintln!("{e}");
+        return ExitCode::from(2);
+    }
     println!(
         "restore source={} successor={} configuration={}",
         short(&plan.source.0),
@@ -856,6 +981,9 @@ fn main() -> ExitCode {
     );
 
     if let Some(Command::Init) = cli.command {
+        if let Some(marker) = &placed.manifest.restores {
+            return init_restored(&config, &placed, marker);
+        }
         let opened = store::open_storage(
             &config,
             store::Intent::Initialize,

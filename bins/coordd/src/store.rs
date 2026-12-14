@@ -1859,6 +1859,7 @@ namespace = "5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e"
             admin: hex(&[0xa; 16]),
             protocol_version: coord_membership::FEATURES_PROTOCOL_VERSION,
             features: vec!["release-at-execution".into(), "decided-nothing".into()],
+            restores: None,
         };
         let rows = crate::genesis_feature_rows(&manifest, REPLICA).expect("rows");
         assert_eq!(rows.len(), 2, "this voter's support row and the record");
@@ -2847,6 +2848,7 @@ namespace = "5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e"
             admin: hex(&[0xa; 16]),
             protocol_version: 1,
             features: Vec::new(),
+            restores: None,
         }
     }
 

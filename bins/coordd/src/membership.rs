@@ -490,6 +490,7 @@ mod tests {
             admin: hex_id(&[9; 16]),
             protocol_version: 1,
             features: Vec::new(),
+            restores: None,
         })
         .expect("membership")
     }
