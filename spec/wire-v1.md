@@ -168,7 +168,10 @@ capability identifier; the acceptor admits it only for the dialing role.
 
 Each lane is a separate connection with its own stream limits, windows and
 queues; a peer pair therefore holds at most one connection per admitted
-lane and direction.
+lane and direction. The acceptor learns the lane from `Hello`, after the
+handshake, so the per-stream receive window it advertised there, the
+least of every lane's, stays for the connection's life; its stream limits
+and connection windows are raised to the lane's (#312 finding 4).
 
 Several frames a stream (task-d61): on the peer plane, a `Hello` may offer
 capability `0x0020` and the acceptor grants it in `HelloAck` when it offers

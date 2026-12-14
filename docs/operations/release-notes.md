@@ -44,6 +44,94 @@ Alpha limit 11 is answered (#312 finding 3, #390, task-d146).
   still counts as keeping up until its frontier stands still for a
   second.
 
+## After alpha-rc1: range reads past 10,000 keys are served
+
+A range read loads only the rows its page returns and counts the rest
+without loading them (#390). Alpha refused any read of a range holding
+more than 10,000 live keys as "view too large", whatever its page size,
+and a count-only read the same way (alpha limit 13, found by T5's
+Kubernetes certification, #394). So with more than 10,000 objects of
+one type, Kubernetes could not list or re-list that type through the
+edge.
+
+- **What a read is charged.** The keys its page returns, at most the
+  schema's 10,000 rows and 16 MiB. A page of 10,000 large values can
+  still be refused by the bytes; a smaller page is not. The count reads
+  every live key of the range a page at a time, so a count of a large
+  range costs reads in proportion to its size, but no more memory than
+  a page.
+- **A read at an explicit revision** is charged only the keys it
+  returns at that revision. Alpha charged it the keys live now as well,
+  so a paged list of a changing range could fail below 10,000 keys.
+- **Still loaded whole.** A range delete, and every range read in a
+  transaction that deletes a range, load all of their keys, as alpha
+  did: a delete earlier in a transaction can remove keys a later read's
+  page would hold.
+- **Upgrading: stop every client, then bring every voter to the same
+  position.** A read that an older build refuses as too large, this
+  build answers. The refusal is a recorded result. A voter that executes
+  such a command on this build, after the others executed it on the
+  older one, records a different result, and its catch-up stops on the
+  difference (#400 review). Stopping every voter first is not enough on
+  its own: a voter that was behind executes what it missed on the build
+  it restarts on. So:
+  1. Stop every client and edge, so that nothing new is submitted, and
+     give the domain a few seconds to execute what it holds.
+  2. Stop every voter cleanly.
+  3. On each voter, run `coordd --config <node.toml> backup --out <dir>`
+     and read its `recovery_point position=` line. Every voter must show
+     the same position. If one is behind, start the voters again on the
+     older build, let it catch up, and go back to step 2.
+  4. Start every voter on the new build, then the clients.
+
+## After alpha-rc1: the journal deletes the files a checkpoint retired
+
+A voter's journal directory no longer grows for as long as it runs. Each
+recovery checkpoint retires the journal's prefix it represents, and the
+journal now deletes the files that held only that prefix (task-d141).
+In alpha-rc1 nothing deleted them.
+
+- **How large it stays.** The engine purges once its append files
+  pass 1 GiB, deleting the oldest down to the first one a record still
+  needs, so the directory holds about 1 GiB plus what was journaled
+  since the last checkpoint. It is the engine's threshold, not a
+  setting.
+- **The cost.** A purge runs on the journal's writer after a
+  retirement, so the group after it waits for it. It copies the few
+  records still live in the oldest files, syncing each write, deletes
+  the files and syncs the directory. Its time is in the checkpoint's
+  `retire` phase.
+- **After a crash.** A purge whose directory sync didn't happen can
+  leave some deleted files in place. The journal reads the same records
+  over them, and its next open or purge deletes them again.
+- **Upgrading.** A journal alpha-rc1 grew is purged at the first
+  checkpoint after the upgrade, down to the size above.
+
+## After alpha-rc1: queued frames count against the transport's budgets
+
+A node's transport now bounds the frames it holds in its queues by
+bytes, not only by count (#312 finding 5).
+
+- **Sending.** A frame queued for another node takes its length from a
+  queued budget, 64 MiB per destination and 512 MiB per node, and keeps
+  it until it is sent. A destination whose queue is at its bytes is
+  refused as a full queue, and the node handles that as it already
+  handled a queue at its depth. The control lane keeps its
+  2 MiB reserve. Before, a destination that stopped reading could hold
+  its queue's depth in frames whatever their size: about 1 GiB of 4 MiB
+  frames on the control lane.
+- **Receiving.** A request or a peer's frame read off the network keeps
+  its share of the 64 MiB receive budget until the node's loop takes it,
+  not only while it is read. Before, the frames waiting for the loop,
+  up to 1,024 a lane, were counted by number alone. A frame delivered on
+  a connection this node dialed is still counted by number, since its
+  caller may be waiting for an answer on that connection.
+- **What is left.** A watch frame's budget is still given back once
+  QUIC has taken it, so the bytes QUIC holds unacknowledged are bounded
+  by each connection's send window (16 MiB on the watch and bulk lanes)
+  times the open connections. A frame sent to several voters is still
+  copied once for each of them, and each copy is counted.
+
 ## After alpha-rc1: a caller proves its address before it takes a place
 
 Alpha limit 12 is answered (the owner's ruling, 2026-12-13, #390).
@@ -178,11 +266,10 @@ These are the limits alpha ships with. Each has its own entry below.
 6. **History grows without bound.** Nothing reclaims executed history,
    on disk, in memory or at boot. See "history grows without bound".
 7. **Restore every voter from the same backup.** A voter restored alone,
-   or from an older copy, or `init`ed beside restored voters, isn't
-   supported. A restored majority holds against one `init`ed voter, but
-   a majority `init`ed with the genesis's first voter among them serves
-   an empty state, and nothing catches that or a voter restored from an
-   older copy. See "restore every voter".
+   or from an older copy, isn't supported, and nothing catches one
+   restored from an older copy. A successor's genesis names the backup
+   it restores, so `coordd init` refuses to make a voter under it
+   (task-d144). See "restore every voter".
 8. **After a payload is lost with every voter that held it, the domain
    can stay without a leader.** Where a selection's order check couldn't
    read the order, the rule that decides such a command as nothing stays
@@ -219,20 +306,32 @@ These are the limits alpha ships with. Each has its own entry below.
 13. **A range read over more than 10,000 live keys fails.** It is
     refused as "view too large", whatever its page size, and a
     count-only read is refused the same way: the read loads every live
-    key in the range into one view, and a view is held to the schema's
-    budget of 10,000 rows and 16 MiB, the same on every voter. So with
-    more than 10,000 objects of one type, Kubernetes cannot list or
-    re-list that type across all namespaces through this edge. A create
-    can still succeed past that point, since it reads only its own key,
-    so the first sign can be a failed re-list (found by T5's
-    certification, #394).
-    10,000 is a ceiling, not a guarantee: a read at an explicit
-    revision is charged both the keys live now and the keys live at
-    that revision, so 5,001 keys now and 5,001 at revision R are
-    refused (10,002 rows). The Kubernetes edge reads every page after
-    the first at the first page's revision, so a paged list of a range
-    that is changing can fail below 10,000 keys. Beta reads only the
-    page and counts the rest without loading it (#390).
+    key in the range into one view, held to the schema's budget of
+    10,000 rows and 16 MiB. So with more than 10,000 objects of one
+    type, Kubernetes cannot list or re-list that type through this edge
+    (found by T5's certification, #394). A read at an explicit revision
+    is also charged the keys live now, so a paged list of a changing
+    range can fail below 10,000 keys. Builds after alpha-rc1 load only
+    the page and count the rest; see "range reads past 10,000 keys are
+    served", and its upgrade steps.
+14. **A large frame toward the end that accepted its connection moves
+    256 KiB a stream per round trip.** QUIC fixes how much a peer may
+    send on each stream before the receiver grants more, and the
+    accepting end announces it in the handshake, before it knows which
+    lane the connection is for. So every accepted connection keeps the
+    smallest lane's 256 KiB, where its lane would allow 3 MiB (unary)
+    or 8 MiB (watch, bulk). The receiver grants more as it reads, so
+    nothing stalls, but over a WAN a 4 MiB frame takes about 16 round
+    trips. It applies to requests and collector submissions to a
+    frontend, and between voters, to frames from the voter that dialed
+    the connection to the one that accepted it. Either voter may dial:
+    when both do at once the lower replica's connection is kept, and
+    after a restart the higher one's dial can be the only connection,
+    so the slow direction can change. The dialing end and the other
+    limits (stream counts, the connection's window, the send window)
+    take the lane's. quinn 0.11 can't raise this window on
+    a live connection; the owner's ruling (2026-12-14, #390) is to state
+    it here and propose that change upstream (#312 finding 4).
 
 Alpha is not at performance parity with etcd. The owner ruled that the
 gap does not block alpha.
@@ -280,6 +379,13 @@ A domain is restored as a new cluster, every voter from the same backup,
 with the same fencing attestation, as the disaster-recovery runbook
 says. Alpha doesn't support any other way back:
 
+- **A successor's genesis names the backup it restores** (task-d144):
+  the abandoned cluster and the backup's root, at protocol version 3.
+  Under it `coordd init` creates no store, and `coordd restore` refuses
+  any other backup, or a genesis that names none. A build from before
+  the marker refuses such a manifest. The cases below need a second
+  manifest signed for the successor without the marker, which the
+  runbook says not to sign.
 - **A voter `init`ed beside restored voters** starts below the backup's
   boundary, and no peer can bring it past. Beside a restored majority it
   can't lead: asked to campaign, it is refused as behind, and a restored

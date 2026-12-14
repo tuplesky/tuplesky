@@ -75,7 +75,9 @@ coordd --config <coordd.toml> verify --dir <backup/>
 
 This recomputes every chunk digest and the artifact root, checks the
 backup manifest binds that exact root, and prints the boundary and the
-time the snapshot was pinned. A backup index that has been repointed at
+time the snapshot was pinned. Its last line,
+`successor genesis restores abandoned=<hex> backup=<hex>`, is what the
+successor's genesis manifest names in step 2. A backup index that has been repointed at
 different bytes fails here.
 
 Verification reads no store and needs no cluster: any configuration
@@ -107,6 +109,21 @@ configuration (`<successor.toml>` below) of each voter the restore will
 fill: every voter of the successor (step 5). Do **not** run `coordd
 init` on any of them: the restore creates each voter's first generation
 itself, and a voter that already has one is refused.
+
+The successor's manifest also names the backup it restores, from the
+line `verify` printed, and carries protocol version 3 (task-d144):
+
+```json
+"protocol_version": 3,
+"restores": { "abandoned": "<hex>", "backup": "<hex>" }
+```
+
+Under that manifest `coordd init` creates no store, so a voter can't be
+brought up empty beside restored ones by mistake, and `coordd restore`
+refuses any other backup. A restore under a manifest that doesn't name
+its backup is refused, and the refusal prints the entry to add. Sign one
+manifest for the successor, with the entry: a second one signed without
+it is a genesis under which `init` works again.
 
 Restoring under the old cluster's identity is refused, and it is worth
 knowing why it is refused rather than merely discouraged: callers hold
@@ -180,13 +197,15 @@ coordd --config <successor.toml> restore --dir <backup/> --fencing <fencing.json
 The same invocation without `--plan`, on the same node.
 
 Run it on every voter of the successor, with the same backup, the same
-attestation and each voter's own configuration: a voter brought up with
-`coordd init` instead starts below the backup's boundary, and until
-task-d32 no peer can bring it past, since a backup carries no record of
-how each restored command was decided.
+attestation and each voter's own configuration. `coordd init` under the
+successor's genesis is refused (step 2): a voter brought up with it
+would start below the backup's boundary, and until task-d32 no peer
+can bring it past, since a backup carries no record of how each
+restored command was decided.
 
 Check every voter once they are all up. A voter brought up with
-`coordd init` by mistake does not show from outside the cluster: every
+`coordd init` under a manifest without the `restores` entry does not
+show from outside the cluster: every
 voter's `voters submittable=` line counts all its peers, and puts are
 answered. It shows only on that voter:
 
@@ -207,8 +226,8 @@ part in the genesis ballot, so a genesis leader brought up with `coordd
 init`, which comes back leading that ballot with no election, leads
 nobody: the restored voters elect one of themselves.
 
-A majority brought up with `coordd init` is different only when the
-genesis's first voter is among them. Those voters are a new, empty
+A majority brought up with `coordd init`, under such a manifest, is
+different only when the genesis's first voter is among them. Those voters are a new, empty
 cluster, and nothing tells them apart from one: they serve, a key the
 backup holds reads as absent, and revisions start again from 1. Only
 the restored voter shows anything, refusing their ballot and staying

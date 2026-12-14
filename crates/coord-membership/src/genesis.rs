@@ -77,6 +77,52 @@ pub struct GenesisManifest {
     /// at start instead.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub features: Vec<String>,
+    /// The backup this cluster is restored from, when it is a restore's
+    /// successor (design Section 10.2; #390).
+    ///
+    /// A successor's voters are filled by `coordd restore` and by nothing
+    /// else. A voter brought up with `coordd init` instead starts empty,
+    /// below the backup's boundary, and a majority of such voters that
+    /// includes the genesis's first one is a new, empty cluster that
+    /// serves. Named here, under the admin's signature, `init` refuses to
+    /// create a store under this manifest, and `restore` refuses a backup
+    /// or an attestation other than the one named. Left out of the
+    /// serialized manifest when absent, so a manifest that names none
+    /// keeps its digest. A manifest that names one carries
+    /// [`RESTORE_PROTOCOL_VERSION`], which a build from before this field
+    /// refuses, rather than drop the marker and `init` an empty voter.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub restores: Option<RestoreMarker>,
+}
+
+/// What a restored successor's genesis names of its backup: the
+/// cluster the backup came from, which the fencing attestation names
+/// as abandoned, and the backup's root, as `backup.json` gives them
+/// (`source` and `root`), each in lowercase hex.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RestoreMarker {
+    /// The abandoned cluster's identity (lowercase hex, 16 bytes).
+    pub abandoned: String,
+    /// The backup's root (lowercase hex, 32 bytes).
+    pub backup: String,
+}
+
+impl RestoreMarker {
+    /// The marker for a backup from `abandoned` with root `backup`.
+    pub fn new(abandoned: ClusterId, backup: &Digest32) -> Self {
+        Self {
+            abandoned: hex(abandoned.as_bytes()),
+            backup: hex(&backup.0),
+        }
+    }
+    /// The abandoned cluster.
+    pub fn abandoned_id(&self) -> Option<ClusterId> {
+        Some(ClusterId(unhex(&self.abandoned)?))
+    }
+    /// The backup's root.
+    pub fn backup_root(&self) -> Option<Digest32> {
+        Some(Digest32(unhex(&self.backup)?))
+    }
 }
 
 /// Why a manifest was rejected.
@@ -104,6 +150,14 @@ pub enum GenesisError {
         /// The manifest's version.
         version: u32,
     },
+    /// A manifest that names the backup it restores carries
+    /// [`RESTORE_PROTOCOL_VERSION`], and only such a manifest does.
+    RestoreVersion {
+        /// The manifest's version.
+        version: u32,
+        /// Whether it names a backup.
+        names_backup: bool,
+    },
     /// A feature the manifest names can't be active from genesis.
     Feature {
         /// The name as the manifest gives it.
@@ -123,11 +177,24 @@ pub const PROTOCOL_VERSION: u32 = 1;
 /// [`PROTOCOL_VERSION`], with its encoding and pin unchanged.
 pub const FEATURES_PROTOCOL_VERSION: u32 = 2;
 
+/// The protocol version of a restored successor's genesis manifest, one
+/// that names the backup it restores ([`GenesisManifest::restores`]),
+/// whether or not it also names features. A build from before the
+/// marker accepts only [`PROTOCOL_VERSION`] and
+/// [`FEATURES_PROTOCOL_VERSION`], so it refuses such a manifest at `init`
+/// and at start, rather than drop the marker and create an empty voter
+/// beside restored ones (#390).
+pub const RESTORE_PROTOCOL_VERSION: u32 = 3;
+
 /// The genesis protocol versions this build reads: what a `coordd`
 /// built from this source passes to [`verify_genesis`], and what
 /// [`sign_genesis`] checks a manifest against before it signs. A caller
 /// modelling another build passes that build's versions instead.
-pub const SUPPORTED_PROTOCOL_VERSIONS: &[u32] = &[PROTOCOL_VERSION, FEATURES_PROTOCOL_VERSION];
+pub const SUPPORTED_PROTOCOL_VERSIONS: &[u32] = &[
+    PROTOCOL_VERSION,
+    FEATURES_PROTOCOL_VERSION,
+    RESTORE_PROTOCOL_VERSION,
+];
 
 fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
@@ -235,11 +302,24 @@ impl GenesisManifest {
     ///   refuses ([`GenesisError::Feature`] otherwise).
     /// - A manifest naming none carries [`PROTOCOL_VERSION`]
     ///   ([`GenesisError::VersionWithoutFeatures`] otherwise).
+    /// - A manifest naming the backup it restores carries
+    ///   [`RESTORE_PROTOCOL_VERSION`], with or without features, and one
+    ///   naming none never does ([`GenesisError::RestoreVersion`]).
     pub fn check_protocol(&self, supported: &[u32]) -> Result<(), GenesisError> {
         if !supported.contains(&self.protocol_version) {
             return Err(GenesisError::UnsupportedProtocol {
                 version: self.protocol_version,
             });
+        }
+        let names_backup = self.restores.is_some();
+        if names_backup != (self.protocol_version == RESTORE_PROTOCOL_VERSION) {
+            return Err(GenesisError::RestoreVersion {
+                version: self.protocol_version,
+                names_backup,
+            });
+        }
+        if names_backup {
+            return Ok(());
         }
         match self.features.first() {
             Some(first) if self.protocol_version != FEATURES_PROTOCOL_VERSION => {
@@ -277,6 +357,13 @@ impl GenesisManifest {
             if Self::voter(seed).is_none() {
                 return Err(GenesisError::Invalid);
             }
+        }
+        if let Some(marker) = &self.restores
+            && (marker.abandoned_id().is_none()
+                || marker.backup_root().is_none()
+                || marker.abandoned_id() == self.cluster_id())
+        {
+            return Err(GenesisError::Invalid);
         }
         self.check_protocol(supported)?;
         self.genesis_features()?;

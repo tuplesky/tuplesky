@@ -176,7 +176,10 @@ impl LaneLimits {
     /// The most restrictive limits across lanes: what an accepted
     /// connection starts with before `Hello` names its lane. QUIC stream
     /// and window credit can only be raised once advertised, so the
-    /// acceptor advertises the floor and raises to the lane afterwards.
+    /// acceptor advertises the floor and raises to the lane afterwards:
+    /// stream counts and the connection's windows. The per-stream receive
+    /// window stays the floor's (#312 finding 4; see
+    /// [`apply_to_connection`]).
     pub fn floor(lanes: &[LaneLimits; 4]) -> LaneLimits {
         let mut out = lanes[0];
         for l in &lanes[1..] {

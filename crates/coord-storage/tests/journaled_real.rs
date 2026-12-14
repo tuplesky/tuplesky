@@ -1043,3 +1043,101 @@ fn a_crash_anywhere_around_a_publication_under_the_replay_profile_continues_the_
         "some crashes came after the pointer was durable"
     );
 }
+
+/// task-d141: retired journal files get deleted. Each publication retires
+/// the prefix its pointer represents, and the journal then deletes the
+/// files that held only retired records, so over many publications its
+/// files stay as few as the purge threshold and the unretired tail need,
+/// on both paths a publication takes: on the calling thread, and queued
+/// for the next group the store writes (task-d66), which is `coordd`'s.
+#[test]
+fn retired_journal_files_get_deleted_and_the_journal_stays_bounded() {
+    use coord_journal_api::CheckpointPointerV1;
+    const STEPS: u64 = 20;
+    const CYCLES: u64 = 8;
+    let options = JournalOptions {
+        target_file_size_bytes: 4 * 1024,
+        purge_threshold_bytes: 16 * 1024,
+        ..JournalOptions::default()
+    };
+    let log_files = |dir: &Path| {
+        std::fs::read_dir(dir)
+            .unwrap()
+            .filter(|e| {
+                let name = e.as_ref().unwrap().file_name();
+                let name = name.to_string_lossy();
+                name.ends_with(".raftlog") || name.ends_with(".rewrite")
+            })
+            .count()
+    };
+    for queued in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let journal_dir = dir.path().join("journal");
+        let journal = RaftEngineJournal::create(&journal_dir, identity(), &options).unwrap();
+        let (backend, _) = FaultBackend::new(Vec::new(), FaultPlan::default());
+        let engine = RedbEngine::create_on_backend(backend, CACHE).unwrap();
+        let mut store = JournaledStore::open(
+            journal,
+            CLUSTER,
+            REPLICA,
+            inc(),
+            FIRST_BOOT,
+            JournalLimits::default(),
+        )
+        .unwrap();
+        store.attach(A, shard(), engine).unwrap();
+        let mut barriers = BarrierAllocator::new(inc(), FIRST_BOOT);
+        let mut files = Vec::new();
+        for cycle in 0..CYCLES {
+            assert!(materialize_range(
+                &mut store,
+                &mut barriers,
+                cycle * STEPS + 1..=(cycle + 1) * STEPS
+            ));
+            let pointer = CheckpointPointerV1 {
+                origin: store.origin(A).unwrap(),
+                represented: store.frontiers(A).unwrap().materialized(),
+                format: coord_journal_api::frontier::LOCAL_CHECKPOINT_FORMAT_V1,
+                manifest_digest: Digest32([0x5a; 32]),
+                checkpoint_id: Digest32([cycle as u8; 32]),
+            };
+            let published = if queued {
+                store.queue_checkpoint(A, &pointer).unwrap();
+                store.flush().unwrap();
+                store
+                    .take_published(A)
+                    .expect("the group carried it")
+                    .unwrap()
+            } else {
+                store.publish_checkpoint(A, &pointer).unwrap()
+            };
+            assert!(published.retired, "queued {queued}, cycle {cycle}");
+            files.push(log_files(&journal_dir));
+        }
+        let purged = store.journal().stats().unwrap().purged_files;
+        // Each cycle writes about four of these files' worth of records:
+        // without the purge the journal would hold some thirty-four.
+        assert!(
+            purged >= 3 * CYCLES,
+            "queued {queued}: {purged} files purged; files after each cycle {files:?}"
+        );
+        assert!(
+            files.iter().all(|&n| n <= 6),
+            "queued {queued}: files after each cycle {files:?}"
+        );
+        // The journal keeps every record the last pointer did not retire,
+        // and reopens.
+        let head = store.frontiers(A).unwrap().durable();
+        drop(store);
+        let reopened =
+            RaftEngineJournal::open_existing(&journal_dir, identity(), &options).unwrap();
+        let stream = coord_journal_api::engine::JournalEngine::mappings(&reopened)
+            .unwrap()
+            .1[0]
+            .stream;
+        assert_eq!(
+            coord_journal_api::engine::JournalEngine::durable_head(&reopened, stream).unwrap(),
+            head
+        );
+    }
+}

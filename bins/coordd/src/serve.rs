@@ -9612,6 +9612,7 @@ unserved_order_above=25 unserved_no_snapshot=26 unserved_first_row=27";
             admin: hex(&[0xa; 16]),
             protocol_version: 1,
             features: Vec::new(),
+            restores: None,
         };
         coord_membership::membership::Membership::from_genesis(&manifest).expect("membership")
     }

@@ -23,7 +23,7 @@
 //! chain anywhere in the retained suffix refuses the open rather than
 //! letting the head be vouched for and extended.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -83,8 +83,10 @@ pub enum RecoveryPolicy {
 pub struct JournalOptions {
     /// Target size of one log file.
     pub target_file_size_bytes: u64,
-    /// Total size above which the engine suggests compaction (never acted
-    /// on automatically).
+    /// Total size of the append files above which a purge
+    /// ([`RaftEngineJournal::maintain`]) rewrites what is still live in
+    /// the oldest and deletes them. Its suggestions to compact streams are
+    /// never acted on.
     pub purge_threshold_bytes: u64,
     /// Recovery mode.
     pub recovery: RecoveryPolicy,
@@ -167,6 +169,8 @@ pub struct WriteStats {
     pub syncs: u64,
     /// Synced compactions issued.
     pub compactions: u64,
+    /// Log files the engine's purge deleted ([`RaftEngineJournal::maintain`]).
+    pub purged_files: u64,
 }
 
 /// Recovered or maintained state of one stream.
@@ -197,6 +201,8 @@ impl StreamState {
 
 struct Inner<F: FileSystem> {
     engine: Engine<TailGuard<F>>,
+    /// The engine's file system, kept to mark a purge (task-d141).
+    guard: Arc<TailGuard<F>>,
     identity: JournalIdentityV1,
     high_water: StreamHighWater,
     mappings: BTreeMap<StorageStreamId, StreamMappingV1>,
@@ -211,6 +217,9 @@ struct Inner<F: FileSystem> {
 pub struct RaftEngineJournal<F: FileSystem = DefaultFileSystem> {
     inner: Mutex<Inner<F>>,
     dir: PathBuf,
+    /// The file system under the guard, for the directory sync after a
+    /// purge (task-d141).
+    file_system: Arc<F>,
 }
 
 fn redact(e: &dyn fmt::Display) -> String {
@@ -506,9 +515,9 @@ impl<F: FileSystem + DirSync> RaftEngineJournal<F> {
         }
         let existed = existing_ancestor(dir);
         std::fs::create_dir_all(dir)?;
+        let guard = Arc::new(TailGuard::new(file_system.clone()));
         let engine =
-            Engine::open_with_file_system(cfg, Arc::new(TailGuard::new(file_system.clone())))
-                .map_err(engine_open_error)?;
+            Engine::open_with_file_system(cfg, guard.clone()).map_err(engine_open_error)?;
         sync_created_dirs(&*file_system, dir, existed.as_deref())?;
         if !engine.is_empty() {
             return Err(OpenError::Corrupt(
@@ -540,17 +549,19 @@ impl<F: FileSystem + DirSync> RaftEngineJournal<F> {
             .map_err(|e| OpenError::Engine(redact(&e)))?;
         Ok(Self::assemble(
             engine,
+            guard,
             row,
             StreamHighWater::NONE,
             BTreeMap::new(),
             BTreeMap::new(),
             options,
             dir,
+            file_system,
         ))
     }
 }
 
-impl<F: FileSystem> RaftEngineJournal<F> {
+impl<F: FileSystem + DirSync> RaftEngineJournal<F> {
     /// [`RaftEngineJournal::open_existing`] over a caller-provided file
     /// system.
     pub fn open_existing_with_file_system(
@@ -569,8 +580,9 @@ impl<F: FileSystem> RaftEngineJournal<F> {
         if !has_engine_files(dir)? {
             return Err(OpenError::NotInitialized);
         }
-        let engine = Engine::open_with_file_system(cfg, Arc::new(TailGuard::new(file_system)))
-            .map_err(engine_open_error)?;
+        let guard = Arc::new(TailGuard::new(file_system.clone()));
+        let engine =
+            Engine::open_with_file_system(cfg, guard.clone()).map_err(engine_open_error)?;
         // The engine's open can write the last file's header with no sync:
         // where that header did not read, recovery truncates the file to
         // nothing and the writer writes a new one (`pipe_builder.rs`,
@@ -693,23 +705,38 @@ impl<F: FileSystem> RaftEngineJournal<F> {
                 },
             );
         }
+        // Only once the journal has validated: an open that refuses it
+        // leaves every file where it was.
+        remove_stale_files(&guard, dir, &*file_system)?;
         Ok(Self::assemble(
-            engine, row, high_water, mappings, streams, options, dir,
+            engine,
+            guard,
+            row,
+            high_water,
+            mappings,
+            streams,
+            options,
+            dir,
+            file_system,
         ))
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn assemble(
         engine: Engine<TailGuard<F>>,
+        guard: Arc<TailGuard<F>>,
         identity: JournalIdentityV1,
         high_water: StreamHighWater,
         mappings: BTreeMap<StorageStreamId, StreamMappingV1>,
         streams: BTreeMap<StorageStreamId, StreamState>,
         options: &JournalOptions,
         dir: &Path,
+        file_system: Arc<F>,
     ) -> Self {
         RaftEngineJournal {
             inner: Mutex::new(Inner {
                 engine,
+                guard,
                 identity,
                 high_water,
                 mappings,
@@ -720,6 +747,7 @@ impl<F: FileSystem> RaftEngineJournal<F> {
                 fail_stop: None,
             }),
             dir: dir.to_path_buf(),
+            file_system,
         }
     }
 
@@ -757,25 +785,6 @@ impl<F: FileSystem> RaftEngineJournal<F> {
         Ok(self.lock()?.receipts.iter().cloned().collect())
     }
 
-    /// Run the engine's physical purge and report the streams it suggests
-    /// compacting. Suggestions are diagnostics only: logical history is
-    /// retired solely through [`JournalEngine::retire_prefix`] under a
-    /// durable checkpoint pointer.
-    pub fn maintain(&self) -> Result<Vec<StorageStreamId>, JournalError> {
-        let mut inner = self.lock()?;
-        match inner.engine.purge_expired_files() {
-            Ok(regions) => Ok(regions
-                .into_iter()
-                .filter_map(|r| StorageStreamId::from_durable(r).ok())
-                .collect()),
-            Err(e) => {
-                let err = classify_engine(&e);
-                inner.fail_stop = Some(format!("purge failed: {err}"));
-                Err(fail_stop_error(&format!("purge failed: {err}")))
-            }
-        }
-    }
-
     fn lock(&self) -> Result<MutexGuard<'_, Inner<F>>, JournalError> {
         let inner = self
             .inner
@@ -786,6 +795,137 @@ impl<F: FileSystem> RaftEngineJournal<F> {
         }
         Ok(inner)
     }
+}
+
+impl<F: FileSystem + DirSync> RaftEngineJournal<F> {
+    /// Run the engine's physical purge, make its deletions durable, and
+    /// report the streams it suggests compacting.
+    ///
+    /// The purge deletes the log files whose every entry is retired or
+    /// rewritten, after rewriting what is still live in them to the
+    /// rewrite queue, each write synced ([`crate::guard::GuardedWriter`]).
+    /// It unlinks the files with no directory
+    /// sync, so this syncs the journal's directory once it returns
+    /// (task-d141): a purge that returned has deleted its files for good.
+    /// A crash before that sync can leave any of them in place, and a
+    /// reopen over them recovers the same retained records: the engine
+    /// skips the files before a gap in the sequence, and the entries of
+    /// the ones it reads were retired by compactions it reads after them,
+    /// or were rewritten to the same values.
+    ///
+    /// Suggestions are diagnostics only: logical history is retired solely
+    /// through [`JournalEngine::retire_prefix`] under a durable checkpoint
+    /// pointer, and the purge deletes nothing a stream still holds.
+    ///
+    /// A failed purge or directory sync fail-stops the journal, as a
+    /// failed write does: what the engine holds is then uncertain, and
+    /// only a fresh open recovers it.
+    pub fn maintain(&self) -> Result<Vec<StorageStreamId>, JournalError> {
+        let mut inner = self.lock()?;
+        // For the count only: where either listing fails, the directory is
+        // synced all the same (#392 review), so a listing that keeps
+        // failing costs a sync a purge, never a deletion left undurable.
+        let before = log_files(&self.dir).ok();
+        inner.guard.set_purging(true);
+        let purge = inner.engine.purge_expired_files();
+        inner.guard.set_purging(false);
+        let regions = match purge {
+            Ok(regions) => regions,
+            Err(e) => {
+                let err = classify_engine(&e);
+                inner.fail_stop = Some(format!("purge failed: {err}"));
+                return Err(fail_stop_error(&format!("purge failed: {err}")));
+            }
+        };
+        // A file listed before and gone now was deleted by the purge; a
+        // rewrite file it created is not one. Where a listing fails, the
+        // directory is synced all the same.
+        let purged = before
+            .zip(log_files(&self.dir).ok())
+            .map(|(before, after)| before.difference(&after).count() as u64);
+        if purged != Some(0) {
+            if let Err(e) = self.file_system.sync_dir(&self.dir) {
+                let reason = format!("directory sync after a purge failed: {}", redact(&e));
+                inner.fail_stop = Some(reason.clone());
+                return Err(fail_stop_error(&reason));
+            }
+            inner.stats.purged_files += purged.unwrap_or(0);
+        }
+        Ok(regions
+            .into_iter()
+            .filter_map(|r| StorageStreamId::from_durable(r).ok())
+            .collect())
+    }
+}
+
+/// Delete the log files the engine skipped at its open, and sync the
+/// directory (task-d141).
+///
+/// The engine reads, of each queue, the files after the last gap in
+/// their sequence (`pipe_builder.rs`), and leaves the ones before it on
+/// disk, unread and unopened. Only a purge's deletions that a crash undid
+/// in part can leave such a gap here: the files before it held entries
+/// the purge had already retired or rewritten, and no purge would delete
+/// them again, since the engine no longer knows them.
+///
+/// Which files those are is the engine's answer, not a second reading of
+/// the directory: the open reads every file it keeps and none it skips,
+/// so each queue's lowest file the engine read
+/// ([`TailGuard::first_read`]) is its first live one. Only a regular file
+/// of the queue's name below it goes, and a queue the engine read no file
+/// of loses nothing. Anything else, a directory named like a log file
+/// included, is left alone (#392 review). It runs once the journal has
+/// validated, so an open that refuses the directory deletes nothing.
+fn remove_stale_files<F: FileSystem + DirSync>(
+    guard: &TailGuard<F>,
+    dir: &Path,
+    fs: &F,
+) -> Result<(), OpenError> {
+    let mut stale = Vec::new();
+    for suffix in ENGINE_FILE_SUFFIXES {
+        let Some(first) = guard.first_read(suffix) else {
+            continue;
+        };
+        for entry in std::fs::read_dir(dir)? {
+            let entry = entry?;
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            if let Some(seq) = name.strip_suffix(suffix)
+                && seq.len() == 16
+                && seq.bytes().all(|b| b.is_ascii_digit())
+                && let Ok(seq) = seq.parse::<u64>()
+                && seq < first
+                && entry.path().is_file()
+            {
+                stale.push(entry.path());
+            }
+        }
+    }
+    if stale.is_empty() {
+        return Ok(());
+    }
+    stale.sort();
+    for path in &stale {
+        fs.delete(path)?;
+    }
+    fs.sync_dir(dir)?;
+    Ok(())
+}
+
+/// The engine's log files in `dir`, by name.
+fn log_files(dir: &Path) -> std::io::Result<BTreeSet<std::ffi::OsString>> {
+    let mut names = BTreeSet::new();
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        if ENGINE_FILE_SUFFIXES
+            .iter()
+            .any(|s| name.to_string_lossy().ends_with(s))
+        {
+            names.insert(name);
+        }
+    }
+    Ok(names)
 }
 
 impl<F: FileSystem> Inner<F> {
@@ -856,7 +996,7 @@ impl<F: FileSystem> Inner<F> {
     }
 }
 
-impl<F: FileSystem> JournalEngine for RaftEngineJournal<F> {
+impl<F: FileSystem + DirSync> JournalEngine for RaftEngineJournal<F> {
     fn append_group(&mut self, group: &GroupWrite) -> Result<GroupReceipt, JournalFailure> {
         let mut inner = self.lock().map_err(JournalFailure::Indeterminate)?;
         if group.is_empty() {
@@ -1119,6 +1259,12 @@ impl<F: FileSystem> JournalEngine for RaftEngineJournal<F> {
             s.first = target;
         }
         Ok(())
+    }
+
+    /// [`RaftEngineJournal::maintain`], whose suggestions are dropped:
+    /// nothing acts on them.
+    fn purge_retired(&mut self) -> Result<(), JournalError> {
+        self.maintain().map(|_| ())
     }
 
     fn mappings(&self) -> Result<(StreamHighWater, Vec<StreamMappingV1>), JournalError> {
