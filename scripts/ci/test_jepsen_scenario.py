@@ -1,4 +1,4 @@
-"""Tests for jepsen_scenario.sh's wipe cell: python3 -m unittest test_jepsen_scenario (from scripts/ci)."""
+"""Tests for jepsen_scenario.sh's wipe and disk-full cells: python3 -m unittest test_jepsen_scenario (from scripts/ci)."""
 
 import os
 import subprocess
@@ -81,6 +81,44 @@ class WipeLeaderTests(unittest.TestCase):
         code, settings, _ = scenario("")
         self.assertEqual(code, 0)
         self.assertEqual(settings["WIPE_LEADER"], "")
+
+
+
+class FillDiskTests(unittest.TestCase):
+    def test_a_fill_and_its_cleanup_inside_the_workload(self):
+        code, settings, _ = scenario("fill-disk:60:30")
+        self.assertEqual(code, 0)
+        self.assertEqual(settings["FILL_DISK"], "60:30")
+        self.assertEqual(settings["NEMESIS"], "none")
+        self.assertIn("the leader's disk filled at 60 s, cleaned up and restarted 30 s later",
+                      settings["TUPLESKY_SUFFIX"])
+        code, settings, _ = scenario("fill-disk:060:08")
+        self.assertEqual((code, settings["FILL_DISK"]), (0, "60:8"))
+
+    def test_the_cleanup_must_fall_inside_the_workload(self):
+        code, settings, _ = scenario("fill-disk:200:99")
+        self.assertEqual((code, settings["FILL_DISK"]), (0, "200:99"))
+        for nemesis, limit in (("fill-disk:200:100", ""), ("fill-disk:20:10", "30"), ("fill-disk:20:10", "020")):
+            code, _, err = scenario(nemesis, limit)
+            self.assertEqual(code, 1, (nemesis, limit))
+            self.assertIn("SECS plus HOLD must be less than the time limit", err)
+
+    def test_a_fill_is_a_cell_of_its_own(self):
+        for nemesis in ("fill-disk:60:30,kill", "kill,fill-disk:60:30", "fill-disk:60", "fill-disk:0:30",
+                        "fill-disk:60:0", "fill-disk:60:30:1", "fill-disk:"):
+            code, _, err = scenario(nemesis)
+            self.assertEqual(code, 1, nemesis)
+            self.assertIn("cell of its own", err)
+
+    def test_no_fill_beside_swiftpaxos(self):
+        sweep = {"IN_CONCURRENCY": "10,20", "IN_SWIFTPAXOS": "beside"}
+        code, _, err = scenario("fill-disk:60:30", name="throughput", **sweep)
+        self.assertEqual(code, 1)
+        self.assertIn("give nemesis none, not fill-disk:60:30", err)
+
+    def test_no_fill_without_the_cell(self):
+        code, settings, _ = scenario("")
+        self.assertEqual((code, settings["FILL_DISK"]), (0, ""))
 
 
 if __name__ == "__main__":

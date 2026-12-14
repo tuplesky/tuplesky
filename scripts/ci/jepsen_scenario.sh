@@ -213,6 +213,23 @@ if [[ ",$nemesis," == *,wipe-leader:* ]]; then
   fi
   wipe_leader=$(( 10#${BASH_REMATCH[1]} )) nemesis=none
 fi
+# fill-disk:SECS:HOLD, alone, is the disk-full cell (jepsen.tuplesky's
+# --fill-disk): SECS into the workload the filesystem under the voter
+# leading the highest ballot is filled until a write fails, and HOLD
+# seconds later the fill is deleted and that voter restarted; the barrier
+# holds it with the others. Each node's /opt is then a 2 GiB tmpfs,
+# whatever the store input says, so the fill never reaches the runner's
+# disk. etcd's faults are none; SwiftPaxos keeps its own, so a dispatch
+# skips it.
+fill_disk=""
+if [[ ",$nemesis," == *,fill-disk:* ]]; then
+  if ! [[ $nemesis =~ ^fill-disk:([0-9]{1,6}):([0-9]{1,6})$ ]] ||
+     (( 10#${BASH_REMATCH[1]} == 0 || 10#${BASH_REMATCH[2]} == 0 )); then
+    echo "::error::$nemesis: fill-disk:SECS:HOLD is a cell of its own, with positive whole SECS and HOLD and no other fault, such as fill-disk:60:30" >&2
+    exit 1
+  fi
+  fill_disk=$(( 10#${BASH_REMATCH[1]} )):$(( 10#${BASH_REMATCH[2]} )) nemesis=none
+fi
 # A partition among the faults may carry TupleSky's partition options,
 # partition:TARGETS[:LO-HI[/EVERY]] (jepsen.tuplesky's --partition-targets
 # and --partition-seconds), such as partition:follower:5-10/60: one voter
@@ -251,6 +268,14 @@ time_limit=${IN_TIME_LIMIT:-$time_limit}
 if [ -n "$wipe_leader" ]; then
   if ! [[ $time_limit =~ ^[0-9]{1,6}$ ]] || (( wipe_leader >= 10#$time_limit )); then
     echo "::error::wipe-leader:$wipe_leader falls outside the workload of '$time_limit' s; SECS must be less than the time limit" >&2
+    exit 1
+  fi
+fi
+# The fill and its cleanup must both fall inside the workload, or the
+# voter is never restarted before the barrier.
+if [ -n "$fill_disk" ]; then
+  if ! [[ $time_limit =~ ^[0-9]{1,6}$ ]] || (( ${fill_disk%%:*} + ${fill_disk##*:} >= 10#$time_limit )); then
+    echo "::error::fill-disk:$fill_disk ends outside the workload of '$time_limit' s; SECS plus HOLD must be less than the time limit" >&2
     exit 1
   fi
 fi
@@ -398,11 +423,12 @@ if [ "$swiftpaxos_beside" = true ]; then
   for step in ${sweep:-$concurrency}; do
     swiftpaxos_steps+="${swiftpaxos_steps:+ }$(raise_register "$step")"
   done
-  # lag-follower and wipe-leader set nemesis to none for the harness, but
+  # lag-follower, wipe-leader and fill-disk set nemesis to none for the harness, but
   # they are faults all the same.
   faults_asked=$nemesis
   if [ -n "$lag_follower" ]; then faults_asked=lag-follower:$lag_follower; fi
   if [ -n "$wipe_leader" ]; then faults_asked=wipe-leader:$wipe_leader; fi
+  if [ -n "$fill_disk" ]; then faults_asked=fill-disk:$fill_disk; fi
   if [ "$faults_asked" != none ]; then
     echo "::error::swiftpaxos beside runs without faults; give nemesis none, not $faults_asked" >&2
     exit 1
@@ -668,6 +694,10 @@ if [ -n "$wipe_leader" ]; then
   tuplesky_suffix+=", the leader killed at $wipe_leader s and its store wiped for good"
 fi
 
+if [ -n "$fill_disk" ]; then
+  tuplesky_suffix+=", the leader's disk filled at ${fill_disk%%:*} s, cleaned up and restarted ${fill_disk##*:} s later"
+fi
+
 tuplesky_suffix+=", admission $admission/s a frontend"
 
 out=${GITHUB_ENV:-/dev/stdout}
@@ -716,5 +746,6 @@ out=${GITHUB_ENV:-/dev/stdout}
   echo "PARTITION_SECONDS=$partition_seconds"
   echo "LAG_FOLLOWER=$lag_follower"
   echo "WIPE_LEADER=$wipe_leader"
+  echo "FILL_DISK=$fill_disk"
   echo "TUPLESKY_SUFFIX=$tuplesky_suffix"
 } >> "$out"

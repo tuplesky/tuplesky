@@ -2910,8 +2910,9 @@ def final_heal(nemesis: list[Op]):
     """When the final heal completed, which ends the workload's window: the
     last fault operation, unless it starts a fault. The wipe cell (#313 T9)
     heals nothing, so its window runs to the last operation, and this is
-    None. The one rule for the summary, the pairs and the sweeps."""
-    if not nemesis or nemesis[-1].f in FAULT_STARTS:
+    None; so does the disk-full cell, whose cleanup and restart fall
+    within the workload (MID_RUN_HEALS). The one rule for the summary, the pairs and the sweeps."""
+    if not nemesis or nemesis[-1].f in FAULT_STARTS or nemesis[-1].f in MID_RUN_HEALS:
         return None
     return nemesis[-1].at
 
@@ -3215,7 +3216,34 @@ def partitions(client: list[Op], nemesis: list[Op], nodes: list[str], start, sto
 
 # The nemesis operations that start a fault; the wipe cell's (#313 T9)
 # among them, so the domain's gap after it is the survivors' election.
-FAULT_STARTS = (":kill", ":pause", ":start-partition", ":start-packet", ":wipe-leader")
+FAULT_STARTS = (":kill", ":pause", ":start-partition", ":start-packet", ":wipe-leader", ":fill-disk")
+
+# The disk-full cell's cleanup and restart (--fill-disk): within the
+# workload, the clients running on after it, so no final heal.
+MID_RUN_HEALS = (":clear-disk",)
+
+
+def disk_section(nemesis: list[Op], start) -> list[str]:
+    """The disk-full cell (--fill-disk): what the fill did to the voter's
+    filesystem, and at the cleanup whether its coordd had already stopped,
+    from the nemesis operations' completions; nothing without the cell."""
+    done = {o.f: o for o in nemesis if o.f in (":fill-disk", ":clear-disk") and o.value}
+    if not done:
+        return []
+    out = ["**Disk-full cell:**"]
+    for f, what in ((":fill-disk", "filled"), (":clear-disk", "cleaned up and restarted")):
+        o = done.get(f)
+        if o is None:
+            out.append(f"- never {what}")
+            continue
+        out.append(f"- {what} at +{(o.at - start).seconds} s: `{clip(o.value, 160)}`")
+    fill, clear = done.get(":fill-disk"), done.get(":clear-disk")
+    if fill is not None and ":refused" in fill.value:
+        out.append("- **The fill was refused**, so the cell tested nothing; see its reason above.")
+    elif clear is not None and ":exited false" in clear.value:
+        out.append("- **coordd was still running at the cleanup**: the full disk did not stop it within the hold.")
+    out.append("")
+    return out
 
 
 def domain_gaps(client: list[Op], nemesis: list[Op], start) -> list[str]:
@@ -3649,6 +3677,7 @@ def summarize(store: str, nodes: list[str], title: str, profile: str | None = No
                 out.append("")
 
         out.extend(barrier_section(read_barrier(store)))
+        out.extend(disk_section(nemesis, start))
 
         fails = collections.Counter(reason(o) for o in done if o.type != "ok" and o.error)
         if fails:
