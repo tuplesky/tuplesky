@@ -5314,7 +5314,7 @@ From #245's merge (the lead and review, on #245 and #185 [6829224686](https://gi
 - **A view pinned below the index's floor** builds an index of its own from the event rows, scanning every one on each call: about 3 s a million rows.
 - **At boot** the index costs 2.6 µs a retained version, and the event rows are part of the file redb checks at open (#185 [6829224686](https://github.com/tuplesky/tuplesky/pull/185#issuecomment-6829224686)).
 
-**Design step (Dec 13): [Section 17.5.1](tuplesky-design.md#s17-5-1).** The batch is a projection-only commit that rides the materializer's next commit, not a journal record. `coordd` needs no `RetentionHolds`, because every read takes one isolated snapshot. `plan_gc`'s event pass gets a revision budget. The index answers down to `collected`, and a read copies its versions in bounded takes. The code is one PR after this step's review.
+**Design step (Dec 13): [Section 17.5.1](tuplesky-design.md#s17-5-1).** The batch rides the materializer's next commit that carries records: it is not a journal record and never a commit of its own, and a failed or uncertain commit loses it, to be planned again after the restart (the owner's rule of 2026-12-14: storage failures stop and restart, with no repair in place). `coordd` needs no `RetentionHolds`, because every read takes one isolated snapshot. `plan_gc`'s event pass gets a revision budget. The index answers down to `collected`, and a read copies its versions in bounded takes. The code is one PR after this step's review.
 
 **The step.** A GC driver in the domain loop:
 - **At most one bounded `plan_gc` batch a turn** (`GcBudget`), under the effective floor: the replicated `RETENTION_FLOOR` lowered by the `RetentionHolds` of pinned views and watches.
