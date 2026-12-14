@@ -968,9 +968,13 @@ pub struct HandOffs {
     /// Before the loop waits: no event waiting on either plane and nothing
     /// more the voter can do.
     pub idle: u64,
-    /// Before a caller's answer waits for room on its stream.
+    /// Before a caller's answer waits for room on its stream. None since
+    /// #312 finding 2: the loop no longer writes an answer itself, and
+    /// the field stays so the snapshot keeps its shape.
     pub answer: u64,
-    /// Before a watch's stream is opened or written to.
+    /// Before a watch's stream is opened or written to. None since #312
+    /// finding 2: watch output is written off the loop, and the field
+    /// stays so the snapshot keeps its shape.
     pub watch: u64,
 }
 

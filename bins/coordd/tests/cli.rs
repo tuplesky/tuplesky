@@ -6249,6 +6249,145 @@ async fn a_watch_is_served_the_revisions_that_follow_it() {
     );
 }
 
+/// A watch consumer that stops reading holds up no other caller's write
+/// and no election (#312 finding 2).
+///
+/// The domain loop used to write each watch's frames itself, and a write
+/// waits on the consumer's flow control for up to the frame deadline
+/// (10 s), then on the budgets with no deadline at all. A client that
+/// opened a watch and stopped reading held up the loop that runs the
+/// voter: every other caller's write, the voter's votes, its elections.
+/// The output is written by a worker for each watch now, off the loop.
+///
+/// The stalled client opens enough watches on voter 3, a follower, that
+/// once each has a revision of about 1 MiB in its 1.25 MB stream window
+/// and a second waiting to be written, its connection's budget is spent
+/// (14 MiB): later frames, and its own answers, wait for room too. A
+/// healthy client on the same voter writes to the watched key throughout.
+/// Each write is answered well inside one frame deadline, voter 3 takes
+/// the lead when it is asked to and the writes go on under it, and the
+/// stalled client's own request ends within its deadline rather than
+/// waiting for room for as long as the budget stays spent.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_watch_consumer_that_stops_reading_holds_up_no_write_and_no_election() {
+    let dir = workspace("stalled-watch");
+    let cluster = three_voters(&dir);
+    for config in &cluster.configs {
+        assert_eq!(run(config, &["init"]).code, Some(0));
+    }
+    let running: Vec<Running> = cluster.configs.iter().map(|c| start(c)).collect();
+    for node in &running {
+        assert!(
+            node.waits_to_say("voters submittable=2 of 2"),
+            "{}",
+            node.said()
+        );
+    }
+    let said = || {
+        format!(
+            "-- 1 --\n{}\n-- 2 --\n{}\n-- 3 --\n{}",
+            running[0].said(),
+            running[1].said(),
+            running[2].said()
+        )
+    };
+    let stalled = Caller::bind(&running[2], &cluster.ca, &cluster.ring, [0x61; 16]).await;
+    let healthy = Caller::bind(&running[2], &cluster.ca, &cluster.ring, [0x62; 16]).await;
+
+    // Watches the stalled client opens and never reads: their receiving
+    // halves are kept, unread, so the daemon's writes find no room.
+    const WATCHES: u64 = 16;
+    let mut unread = Vec::new();
+    for watch_id in 1..=WATCHES {
+        let (mut send, recv) = stalled
+            .connection
+            .open_bi()
+            .await
+            .expect("a stream for the watch");
+        let open = coord_types::wire_v1::MessageV1::WatchOpen(coord_types::wire_v1::WatchOpenV1 {
+            watch_id,
+            namespace: coord_types::ids::NamespaceId(REQUEST_NAMESPACE),
+            key: coord_types::wire_v1::BoundedBytes::new(b"w".to_vec()).expect("bounded"),
+            range_end: None,
+            start_revision: Some(coord_types::ids::KvRevision::new(1).expect("nonzero")),
+            prev_kv: false,
+            progress_notify: false,
+        })
+        .encode()
+        .expect("bounded");
+        send.write_all(&open).await.expect("the open is written");
+        send.finish().expect("the open is complete");
+        unread.push((send, recv));
+    }
+
+    // Well inside one frame deadline: a write that waited on the stalled
+    // watches' writes would take at least that long.
+    const BOUND: Duration = Duration::from_secs(5);
+    let value = vec![0x77; 1024 * 1024 - 1024];
+    let mut sequence = 0;
+    let mut write = async |what: &str| {
+        sequence += 1;
+        let started = std::time::Instant::now();
+        let answer = ask(&healthy.connection, &healthy.put(sequence, b"w", &value))
+            .await
+            .unwrap_or_else(|| panic!("no answer to write {sequence} {what}\n{}", said()));
+        let took = started.elapsed();
+        assert!(
+            matches!(
+                response_of(&answer).outcome,
+                coord_types::wire_v1::OutcomeV1::Ok { .. }
+            ),
+            "write {sequence} {what} did not execute"
+        );
+        assert!(
+            took < BOUND,
+            "write {sequence} {what} took {took:?}\n{}",
+            said()
+        );
+    };
+    // Two revisions fill every watch's window and leave a frame waiting
+    // on each, which spends the stalled connection's budget; the rest
+    // are written while they wait.
+    for _ in 0..6 {
+        write("beside the stalled watches").await;
+    }
+
+    // The stalled client's own request: its answer needs room on the
+    // spent budget, and ends within its deadline either way.
+    let started = std::time::Instant::now();
+    let own = tokio::time::timeout(
+        Duration::from_secs(25),
+        try_ask(&stalled.connection, &stalled.put(1, b"own", b"v")),
+    )
+    .await;
+    assert!(
+        own.is_ok(),
+        "the stalled client's own request was still waiting after {:?}\n{}",
+        started.elapsed(),
+        said()
+    );
+
+    // An election on the voter the stalled watches are served from.
+    let asked = std::process::Command::new("kill")
+        .args(["-USR1", &running[2].child.id().to_string()])
+        .status()
+        .expect("kill runs");
+    assert!(asked.success());
+    let started = std::time::Instant::now();
+    assert!(
+        running[2].waits_until(10, |said| said.contains("this voter leads ballot 1")),
+        "voter 3 did not take the lead it was asked to within 10 s\n{}",
+        said()
+    );
+    let elected = started.elapsed();
+    for _ in 0..4 {
+        write("under the new leader").await;
+    }
+    eprintln!("voter 3 led {elected:?} after it was asked");
+    drop(unread);
+}
+
 /// Two callers asking at the same time are both served by a quorum.
 ///
 /// One caller at a time is the shape every earlier test has: ask, wait,
