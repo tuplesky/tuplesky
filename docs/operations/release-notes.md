@@ -119,11 +119,29 @@ These are the limits alpha ships with. Each has its own entry below.
    off, and if every selection meets that case, no voter leads until the
    lost storage, or every voter, is restored. See "a command whose
    payload is lost with its holders".
-9. **Durability.** Acknowledged writes survive process crashes and modeled power loss (fsync semantics, tested with a fault-injecting filesystem). Not validated with real power cuts, lying storage devices or on-disk bit rot. Damage found at recovery is refused rather than repaired, and the node recovers from its peers. No background scrubbing.
+9. **Durability.** Acknowledged writes survive process crashes and modeled power loss (fsync semantics, tested with fault-injecting storage under the journal and the projection, #210–#212). Not validated with real power cuts, lying storage devices or on-disk bit rot. Damage found in the journal at recovery is refused rather than repaired, and the node recovers from its peers. The projection is derived from the journal: a last projection commit that fails its checksums is rolled back, reported and replayed from the journal; an unreadable projection is rebuilt from the node's own baseline and journal under `replay` (the default after alpha-rc1), and refused under `strict` (alpha's default). No background scrubbing.
    See [Alpha: durability](#alpha-durability).
 10. **No rolling upgrade from a build before #320.** Stop every voter,
     then start them all on the new build. See "a voter's policy is
     bounded in staleness".
+11. **A restarted voter that holds no work, and whose catch-up asks all
+    go unanswered, waits for traffic.** After it starts it asks the
+    leader twice, then each other voter in turn, a second apart. If that
+    whole round brings no page, no donor has said it holds more, and the
+    voter holds no work it can't execute, it stops asking until it does,
+    which the next command gives it. In a domain with no writes it stays
+    behind until one comes. A voter that holds such work keeps asking.
+    See "a restarted voter's catch-up".
+12. **A flood of connections without a client certificate can turn
+    other certificate-less clients away.** Such connections share 64
+    places before they bind. A place is held for at most 5 s while the
+    connection sends `Hello` and its `Bind`; once the gate passes the
+    bind, it is held until the runtime answers it, which can take longer
+    while a session is established. A party that keeps opening them can
+    hold every place, and other clients without a certificate are
+    refused while it does. Clients with a certificate,
+    and the voters' own traffic, are not affected. See "clients are
+    trusted".
 
 Alpha is not at performance parity with etcd. The owner ruled that the
 gap does not block alpha.
@@ -199,7 +217,7 @@ learner under a new generation isn't built.
 
 ## Alpha: durability
 
-Acknowledged writes survive process crashes and modeled power loss (fsync semantics, tested with a fault-injecting filesystem). Not validated with real power cuts, lying storage devices or on-disk bit rot. Damage found at recovery is refused rather than repaired, and the node recovers from its peers. No background scrubbing.
+Acknowledged writes survive process crashes and modeled power loss (fsync semantics, tested with fault-injecting storage under the journal and the projection, #210–#212). Not validated with real power cuts, lying storage devices or on-disk bit rot. Damage found in the journal at recovery is refused rather than repaired, and the node recovers from its peers. The projection is derived from the journal: a last projection commit that fails its checksums is rolled back, reported and replayed from the journal; an unreadable projection is rebuilt from the node's own baseline and journal under `replay` (the default after alpha-rc1), and refused under `strict` (alpha's default). No background scrubbing.
 
 What a damaged voter does, case by case (design
 [Section 5.4](../design/tuplesky-design.md#s5-4) and its failure table):
@@ -355,6 +373,35 @@ it twice.
 
 Design [4.9](../design/tuplesky-design.md#s4-9) states the check.
 
+## Alpha: a restarted voter's catch-up (#312 finding 3)
+
+A voter asks its peers for executed history it lacks: after it starts,
+whatever it holds, and whenever it holds work it isn't executing and its
+frontier stands still for a second. It asks the leader twice, then the
+other voters in turn, the leader among them, a second apart.
+
+A voter that holds unexecuted work keeps asking, round after round, for
+as long as its frontier stands still. One that holds none, as a voter
+restarted behind may, asks only to probe: a donor with nothing past the
+voter's frontier answers nothing, so silence reads as nothing to fetch,
+and once a whole round brings no page the probe ends. The exception is a
+chain a donor has said it has more for: a voter holding no work asks on
+every 10 s until it is served.
+
+So if every probe of a restarted voter that holds no work is lost, for
+example to a partition that heals just after the round, and no donor had
+answered with more, the voter stays where it is until it next holds work
+it can't execute.
+Any later command does that, and it asks again. In a domain with no
+writes, it stays behind, and serves nothing it hasn't executed, until
+one comes. Nothing is lost: the other voters go on serving, and the
+behind voter's frontend, which can't confirm that its store holds what
+the domain committed, refuses binds as stale (see "a voter's policy is
+bounded in staleness").
+
+The fix is planned for beta: positive evidence of each donor's frontier,
+a bounded periodic retry, and asking again on reconnect.
+
 ## Alpha: clients are trusted (#312 finding 2)
 
 Alpha assumes trusted, authenticated clients. A bound client that stops
@@ -362,6 +409,23 @@ reading its connection can stall the domain loop for about 10 s for
 each frame it blocks. The stall clears when the write times out, or on a
 restart. Connections without a client certificate are bounded before
 they bind (#334).
+
+Beta fixes the stall (the owner's ruling, 2026-12-13, #369): delivery
+to clients moves to bounded workers off the domain loop, one deadline
+covers a request's admission, open and write, and a closed connection
+cancels its work.
+
+Those bounds hold what an unauthenticated party can take, not who else
+gets in. Connections without a client certificate share 64 places
+before their first bind is answered, with small limits and one small
+`Bind`. The 5 s bind deadline covers sending `Hello` and the `Bind`;
+a bind the gate passes keeps its place until the runtime answers it,
+which can take longer while its session is established. A party that opens
+them as fast as they close can hold every place, and other clients
+without a certificate are refused while it does. Clients that present
+a certificate don't take these places and still connect. Beta adds QUIC
+Retry, so a client must prove its address before it takes a place, and
+a limit of places per address.
 
 ## Alpha: a voter's policy is bounded in staleness (#320)
 

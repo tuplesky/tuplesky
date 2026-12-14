@@ -243,10 +243,19 @@ fn varint(v: u64) -> Result<VarInt, String> {
 
 /// Apply a lane's limits to an accepted connection (the acceptor learns
 /// the lane from `Hello`, after the handshake).
+///
+/// The send window is raised too (#312 finding 4): an accepted
+/// connection starts at the handshake floor's, the least of every
+/// lane's, and without this a watch or bulk connection's sends stayed
+/// capped at the control lane's 4 MiB in flight for its life.
+/// The per-stream receive window is a transport parameter sent in the
+/// handshake, before the lane is known, so it stays the floor's; quinn
+/// has no way to raise it afterwards.
 pub fn apply_to_connection(conn: &quinn::Connection, limits: &LaneLimits) {
     conn.set_max_concurrent_uni_streams(VarInt::from_u32(limits.max_uni_streams));
     conn.set_max_concurrent_bi_streams(VarInt::from_u32(limits.max_bidi_streams));
     if let Ok(w) = VarInt::from_u64(limits.receive_window) {
         conn.set_receive_window(w);
     }
+    conn.set_send_window(limits.send_window);
 }

@@ -2690,8 +2690,8 @@ The fresh-until instant can only be early: the loop's own check may find the pro
 - The certificate-presence tests, `coord-session`'s binding and Kine interop tests, and `coordd`'s bind tests stay green.
 
 **Left over.** In places, the cap times the deadline; in memory, an unbound connection's floor; in CPU, one TLS handshake and one token check an attempt. No QUIC Retry and no limit per address: QUIC Retry is a separate follow-up.
-- **A flood holds the places.** A flood can still hold the 64 places and turn other certificate-less clients away for as long as it keeps them. QUIC Retry is the follow-up.
-- **`TokenGate` copies the JWKS.** It verifies with a clone of the frontend's binding configuration (its keys, issuer and audience), taken when `serve` installs the gate. A PR that rotates keys must replace both copies.
+- **A flood holds the places.** A flood can still hold the 64 places and turn other certificate-less clients away for as long as it keeps them. The owner's ruling (2026-12-13, #369): stated as an alpha limit in the release notes now, and built for beta as QUIC Retry (a client proves its address before it takes a place) and a limit of places per address.
+- **`TokenGate` copies the JWKS.** Done: the frontend and the gate share one `SharedBindingConfig`, so a rotation through `BoundFrontend::set_jwks` reaches both (#334 review, #369).
 
 <a id="task-d123"></a>
 ### task-d123: Follow an acceptance's dependencies in the path check where the member took the leader's path
