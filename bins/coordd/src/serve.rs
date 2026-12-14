@@ -1251,7 +1251,7 @@ impl CatchUpCounts {
 asked_ahead={} taken_ahead={} declined_unbooted={} declined_busy={} declined_stopped={} declined_unsynced={} \
 declined_donor={} dropped_ballot={} dropped_unsynced={} dropped_sender={} \
 ignored_busy={} ignored_stopped={} ignored_campaign={} ignored_after={} taken_stale={} \
-stale_unasked={} empty={} cut_short={} stopped_ballot={} stopped_stale={} stopped_undecided={} \
+stale_unasked={} empty={} level={} cut_short={} stopped_ballot={} stopped_stale={} stopped_undecided={} \
 served={served} \
 serve_us={} serve_longest_us={} unserved_sender={} \
 unserved_ballot={} unserved_stopped={} unserved_nothing_after={} unserved_no_order={} \
@@ -1274,6 +1274,7 @@ unserved_order_above={} unserved_no_snapshot={} unserved_first_row={}",
             p.taken_stale,
             p.stale_unasked,
             p.empty,
+            p.level,
             p.cut_short,
             p.stopped_ballot,
             p.stopped_stale,
@@ -3184,6 +3185,7 @@ impl<P: Persistence + LocalBaseline> Domain<P> {
         self.links_moved = false;
         self.links_checked = Some(now);
         let mut returned = Vec::new();
+        let mut relinked = false;
         if let Some(plane) = &mut self.plane {
             for i in 0..plane.peers.len() {
                 // A voter whose control lane came back is welcomed into
@@ -3199,7 +3201,9 @@ impl<P: Persistence + LocalBaseline> Domain<P> {
                 // transfer to it would stay down.
                 let held =
                     control && plane.holds_lane(&plane.peers[i], coord_transport::Lane::Bulk);
-                plane.redial.observe(i, held, now);
+                if plane.redial.observe(i, held, now) == crate::redial::Change::Returned {
+                    relinked = true;
+                }
             }
             for i in plane.redial.due(now) {
                 let peer = plane.peers[i].clone();
@@ -3279,6 +3283,13 @@ impl<P: Persistence + LocalBaseline> Domain<P> {
             self.dialling.insert(task.id(), (Plane::Collector, i));
         }
         links.report(api);
+        // A voter whose links to another voter came back, both lanes,
+        // probes for executed history again (#312 finding 3): it heard
+        // nothing while they were down, and may be behind with nothing
+        // held to show it.
+        if relinked && matches!(self.backing, Backing::Voting(_)) {
+            self.catch_up.reconnected(now);
+        }
         // A voter that was away when this one won its ballot never heard
         // the campaign, and is told now (task-d01).
         if let Backing::Voting(voter) = &self.backing {
@@ -7810,6 +7821,7 @@ mod tests {
             taken_stale: 28,
             stale_unasked: 29,
             empty: 15,
+            level: 37,
             cut_short: 16,
             stopped_ballot: 17,
             stopped_stale: 18,
@@ -7844,7 +7856,7 @@ mod tests {
 asked_ahead=32 taken_ahead=33 declined_unbooted=3 declined_busy=4 declined_stopped=5 declined_unsynced=6 \
 declined_donor=7 dropped_ballot=8 dropped_unsynced=9 dropped_sender=10 \
 ignored_busy=11 ignored_stopped=12 ignored_campaign=13 ignored_after=14 taken_stale=28 \
-stale_unasked=29 empty=15 cut_short=16 stopped_ballot=17 stopped_stale=18 stopped_undecided=36 \
+stale_unasked=29 empty=15 level=37 cut_short=16 stopped_ballot=17 stopped_stale=18 stopped_undecided=36 \
 served=19 \
 serve_us=34 serve_longest_us=35 unserved_sender=20 \
 unserved_ballot=21 unserved_stopped=22 unserved_nothing_after=23 unserved_no_order=24 \

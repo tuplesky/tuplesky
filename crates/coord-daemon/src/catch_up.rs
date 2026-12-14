@@ -14,15 +14,24 @@
 //! holds a page or more), asks the
 //! leader; one that is not answered asks the other voters in turn. A
 //! voter asks after it starts, whatever it holds, since a restart can
-//! leave it behind holding nothing, and goes on asking until a page
-//! arrives or every voter has been asked: a donor with nothing past its
-//! frontier answers nothing, so a lost ask or page looks the same as
-//! nothing to fetch (#98, Codex on the carry). A voter whose chain of
-//! asks is open -- a donor said it had more than the voter executed --
-//! asks on after such a round too, every [`CHAIN_RETRY`] (task-d25
-//! review): there the silence was lost frames. The machine asks again at
-//! once when a full page is executed, so the pacer is the floor for an
-//! ask nobody answered, not the rate a voter catches up at.
+//! leave it behind holding nothing -- it probes -- and goes on asking
+//! until a donor answers (#312 finding 3). A donor with nothing past the
+//! ask says so, with its frontier and no command, so silence is always
+//! an ask or an answer lost: after a round of every voter with no answer
+//! the probe goes on every [`PROBE_RETRY`], and never ends on silence.
+//! Before, a donor with nothing to give answered nothing, so a round
+//! with no page read as nothing to fetch and ended the probe, and a voter
+//! whose probes were all lost stayed behind in a quiet domain (#98, Codex
+//! on the carry; #312 finding 3). A voter probes again when a link to
+//! another voter comes back ([`Pacer::reconnected`]), since it heard
+//! nothing while the link was down, and once every [`LEVEL_CHECK`] while
+//! it is level and holds nothing. A voter whose chain of asks is open --
+//! a donor said it had more than the voter executed -- asks on after a
+//! round with no page too, every [`CHAIN_RETRY`] (task-d25 review). An
+//! ask the machine would not send is not counted (#312 finding 3). The
+//! machine asks again at once when a full page is executed, so the pacer
+//! is the floor for an ask nobody answered, not the rate a voter catches
+//! up at.
 //!
 //! "Less than a page", not "not at all" (task-d94): a voter restarted
 //! behind, holding pre-acceptances the others decided long ago, executes
@@ -71,6 +80,21 @@ pub const LEADER_ASKS: u32 = 2;
 /// until some arrived. It asks on at this period until a page reaches a
 /// frontier or it executes as far as the chain was owed.
 pub const CHAIN_RETRY: Duration = Duration::from_secs(10);
+
+/// How often a voter probing with nothing held asks once a round of every
+/// voter brought no answer (#312 finding 3): [`CHAIN_RETRY`]'s period.
+/// Silence is an ask or an answer lost, never a donor with nothing past
+/// the ask, which says so, so the probe goes on at this period until an
+/// answer comes.
+pub const PROBE_RETRY: Duration = CHAIN_RETRY;
+
+/// How long a voter level with a donor, holding nothing, waits before it
+/// probes again (#312 finding 3). A voter can fall behind with no sign it
+/// can see -- the leader's frames to it lost, with no link going down and
+/// nothing left in the leader's table for it -- and in a domain with no
+/// writes nothing else would show it. One ask a minute, answered with a
+/// few bytes, bounds how long that lasts.
+pub const LEVEL_CHECK: Duration = Duration::from_secs(60);
 
 /// What a voter holds at the start of a window, at least, to count as
 /// behind while it moves (#98, 6807495802): two pages. A follower keeping
@@ -288,8 +312,16 @@ pub struct Standing<B: Fn() -> usize> {
     /// its donor's frontier, and none has reached one since (#226 review).
     pub chain: bool,
     /// Catch-up pages taken since the machine started
-    /// (`Machine::catch_up_counts`): one more is an ask answered.
+    /// (`Machine::catch_up_counts`).
     pub pages: u64,
+    /// Answers to its asks since the node started, through every role
+    /// (`Node::catch_up_answers_since_start`): pages taken, and donors'
+    /// word that they have nothing past the ask (#312 finding 3). One
+    /// more is an ask answered.
+    pub answers: u64,
+    /// Whether an ask made now would be sent (`Machine::can_ask_catch_up`):
+    /// one that would not is neither made nor counted (#312 finding 3).
+    pub can_ask: bool,
     /// Whether it leads: a leader has nobody to catch up from.
     pub leads: bool,
 }
@@ -313,42 +345,63 @@ pub struct Pacer {
     /// How many windows in a row, each ended by a page's progress, found
     /// the voter moving without closing its gap (#236 review).
     behind_windows: u8,
-    /// When the last ask went, if one is outstanding.
+    /// When the last ask went, if one is outstanding, or when the last
+    /// turn that would have asked could not ([`Standing::can_ask`]).
     asked: Option<Instant>,
+    /// Whether `asked` is a turn that could not ask: the next ask does not
+    /// count it as unanswered (#312 finding 3).
+    declined: bool,
     /// Asks gone unanswered since the window last began.
     unanswered: u32,
     /// Whether the last turn found a voter that may have to ask: one
     /// that holds work (or has not asked since it started), does not
     /// lead, and has no page in hand. Only such a voter has a deadline
-    /// ([`Pacer::next_deadline`]).
+    /// ([`Pacer::next_deadline`]), the level check's apart.
     wanting: bool,
-    /// Whether the asks this voter makes after it starts, whatever it
-    /// holds, are done with. A voter restarted behind can hold nothing at
-    /// all -- its catch-up state is not durable, and a page's command the
-    /// donor kept no row of leaves no row here either until it executes
-    /// -- so it asks whatever it holds. A donor with nothing past its
-    /// frontier answers nothing, and so does a lost ask or page, so the
-    /// probe is done once a page arrives, or once every voter has been
-    /// asked with none arriving: before, it was done the moment it went,
-    /// and a voter whose probe was lost in a quiet cluster never asked
-    /// again (#98, Codex on the carry).
+    /// Whether this voter has positive evidence that it is level with a
+    /// donor (#312 finding 3): an answer to its probe, a page or a donor's
+    /// word that it has nothing past where the voter asked from, with no
+    /// chain left open. Until then it probes: it asks whatever it holds.
+    ///
+    /// A voter restarted behind can hold nothing at all -- its catch-up
+    /// state is not durable, and a page's command the donor kept no row of
+    /// leaves no row here either until it executes -- so it asks whatever
+    /// it holds. Before, a donor with nothing past an ask answered
+    /// nothing, so a lost ask or page and a donor level with the voter
+    /// looked the same, and the probe ended once every voter had been
+    /// asked with nothing coming back: a voter whose probes were all lost
+    /// stayed behind in a quiet domain until a write came (#98, then #312
+    /// finding 3). Now the probe ends only on an answer.
     probed: bool,
-    /// The pages taken when the probe's first ask went: a different count
-    /// later is a page that answered it.
-    probe_pages: Option<u64>,
+    /// The answers the voter had when the probe's first ask went
+    /// ([`Standing::answers`]): a different count later is an answer.
+    probe_answers: Option<u64>,
+    /// The answers the voter had when a round of every voter went
+    /// unanswered while it probed: from then on, holding nothing, it asks
+    /// once every [`PROBE_RETRY`] rather than every [`UNANSWERED`], until
+    /// an answer comes.
+    probe_silent: Option<u64>,
+    /// When the probe last ended on an answer: [`LEVEL_CHECK`] later, a
+    /// voter holding nothing probes again.
+    level_at: Option<Instant>,
+    /// When the level check is next due, as the last turn saw it: only for
+    /// a probed voter that does not lead and has no page in hand.
+    level_due: Option<Instant>,
     /// The pages taken when a round of every voter went unanswered while
     /// the chain was open: from then on the open chain asks once every
     /// [`CHAIN_RETRY`] rather than every [`UNANSWERED`], until a page
     /// arrives.
     chain_given_up: Option<u64>,
-    /// Whether the last turn found the voter asking at [`CHAIN_RETRY`]'s
-    /// period: its deadline is that far from its last ask.
+    /// Whether the last turn found the voter asking at the longer period,
+    /// [`CHAIN_RETRY`]'s or [`PROBE_RETRY`]'s: its deadline is that far
+    /// from its last ask.
     retrying: bool,
     /// The frontier as the last turn saw it, and when it last moved:
     /// task-d08's still frontier, for a voter holding less than a page.
     seen: Option<ExecutionPosition>,
     moved: Option<Instant>,
-    /// Asks made (diagnostic).
+    /// Asks made (diagnostic): asks that went, not turns that could not
+    /// ask.
     pub asks: u64,
 }
 
@@ -365,25 +418,52 @@ impl Pacer {
         leader: ReplicaId,
         voters: &[ReplicaId],
     ) -> Option<ReplicaId> {
-        // The probe is answered by a page that reached its donor's
-        // frontier, not by the first page: a chain's later ask or page
-        // lost in a quiet domain left a voter holding nothing that never
-        // asked again (#226 review). So while the chain is open the voter
-        // asks as one holding work, until a page reaches a frontier or a
-        // round of every voter brings none; then at [`CHAIN_RETRY`]'s
-        // period.
-        let chain = standing.chain && self.chain_given_up != Some(standing.pages);
-        // An open chain a round brought no page for still owes this voter
-        // what a donor had: it asks on, at a longer period (task-d25
-        // review).
-        let retrying = standing.chain && !chain && !standing.holds && self.probed;
+        // The probe is answered by an answer that leaves no chain open:
+        // a page that reached its donor's frontier, or a donor's word
+        // that it has nothing past the ask (#312 finding 3). Not by the
+        // first page: a chain's later ask or page lost in a quiet domain
+        // left a voter holding nothing that never asked again (#226
+        // review). So while the chain is open the voter asks as one
+        // holding work, until a page reaches a frontier or a round of
+        // every voter brings none; then at [`CHAIN_RETRY`]'s period.
         if !self.probed
             && !standing.busy
             && !standing.chain
-            && self.probe_pages.is_some_and(|p| p != standing.pages)
+            && self
+                .probe_answers
+                .is_some_and(|answers| answers != standing.answers)
         {
             self.probed = true;
+            self.probe_answers = None;
+            self.probe_silent = None;
+            self.level_at = Some(now);
         }
+        // Level for [`LEVEL_CHECK`] with nothing held: it probes again, in
+        // case it fell behind without a sign this voter could see.
+        if self.probed
+            && !standing.holds
+            && !standing.busy
+            && !standing.leads
+            && !standing.chain
+            && self
+                .level_at
+                .is_some_and(|at| now.saturating_duration_since(at) >= LEVEL_CHECK)
+        {
+            self.probed = false;
+            self.level_at = None;
+        }
+        self.level_due = if self.probed && !standing.busy && !standing.leads {
+            self.level_at.map(|at| at + LEVEL_CHECK)
+        } else {
+            None
+        };
+        let chain = standing.chain && self.chain_given_up != Some(standing.pages);
+        // An open chain a round brought no page for still owes this voter
+        // what a donor had: it asks on, at a longer period (task-d25
+        // review). So does a probe a round brought no answer for.
+        let retrying = !standing.holds
+            && ((standing.chain && !chain && self.probed)
+                || (!self.probed && self.probe_silent == Some(standing.answers)));
         let holds = standing.holds || !self.probed || chain || retrying;
         self.wanting = holds && !standing.leads && !standing.busy;
         self.retrying = retrying;
@@ -438,6 +518,7 @@ impl Pacer {
             }
             self.moving_behind = false;
             self.asked = None;
+            self.declined = false;
             self.unanswered = 0;
             return None;
         }
@@ -462,13 +543,25 @@ impl Pacer {
             if now.saturating_duration_since(moved) < STILL_FOR {
                 self.still = Some((standing.executed, moved));
                 self.asked = None;
+                self.declined = false;
                 self.unanswered = 0;
                 return None;
             }
         }
-        if self.asked.is_some() {
+        // An ask the machine would not send -- it is not synchronized at
+        // its ballot while an election runs, say -- is not made, and not
+        // counted (#312 finding 3): counted, it went unanswered, and a
+        // round of them ended the probe. The deadline moves on all the
+        // same, so the loop does not spin on it.
+        if !standing.can_ask {
+            self.asked = Some(now);
+            self.declined = true;
+            return None;
+        }
+        if self.asked.is_some() && !self.declined {
             self.unanswered = self.unanswered.saturating_add(1);
         }
+        self.declined = false;
         // Moved on before anything else, so the deadline moves past this
         // turn whether or not there is anyone to ask.
         self.asked = Some(now);
@@ -481,44 +574,66 @@ impl Pacer {
         };
         self.asks += 1;
         // This ask finishes a round of every voter (the leader
-        // [`LEADER_ASKS`] times, then each of the others) with no page:
-        // nothing is past this voter anywhere.
+        // [`LEADER_ASKS`] times, then each of the others) with no answer.
         let round = self.unanswered as usize + 1 >= LEADER_ASKS as usize + others.len();
-        if standing.holds {
-            self.probed = true;
-        } else {
-            // A probe, or an open chain: done once a page reaches a
-            // donor's frontier, or once a round brings no page.
-            self.probe_pages.get_or_insert(standing.pages);
+        if !self.probed {
+            // A probe: done once an answer comes, however long that takes.
+            // A round with none slows it down, never ends it.
+            self.probe_answers.get_or_insert(standing.answers);
             if round {
-                self.probed = true;
-                if chain {
-                    self.chain_given_up = Some(standing.pages);
-                }
+                self.probe_silent = Some(standing.answers);
             }
         }
-        // A voter that holds nothing, is done probing and owes its chain
-        // nothing has no more reason to wake for this one. One whose open
-        // chain a round brought nothing for wakes at the longer period.
-        self.retrying = standing.chain
-            && !standing.holds
-            && self.probed
-            && self.chain_given_up == Some(standing.pages);
+        if round && chain && !standing.holds {
+            self.chain_given_up = Some(standing.pages);
+        }
+        // A voter that holds nothing, is level and owes its chain nothing
+        // has no more reason to wake for this one. One whose open chain or
+        // probe a round brought nothing for wakes at the longer period.
+        self.retrying = !standing.holds
+            && ((standing.chain && self.probed && self.chain_given_up == Some(standing.pages))
+                || (!self.probed && self.probe_silent == Some(standing.answers)));
         self.wanting = standing.holds || !self.probed || standing.chain;
         Some(donor)
     }
 
+    /// A link to another voter came back (#312 finding 3): what this voter
+    /// knew of its standing may be out of date, since it heard nothing
+    /// while the link was down. It probes again, from the leader, once
+    /// [`STILL_FOR`] has passed, whatever it holds, until a donor answers.
+    /// Before, a voter cut off and healed asked again only if it held
+    /// work it could not execute, and one that crept through the leader's
+    /// re-sends a few commands at a time counted as keeping up.
+    pub fn reconnected(&mut self, now: Instant) {
+        self.probed = false;
+        self.probe_answers = None;
+        self.probe_silent = None;
+        self.level_at = None;
+        self.level_due = None;
+        self.chain_given_up = None;
+        self.retrying = false;
+        self.asked = None;
+        self.declined = false;
+        self.unanswered = 0;
+        if let Some(at) = self.seen {
+            self.still = Some((at, now));
+        }
+        self.wanting = true;
+    }
+
     /// When the loop has to give this voter a turn even if nothing
     /// arrives: the moment a still frontier has been still long enough to
-    /// ask, or an ask has gone unanswered long enough to ask again.
-    /// `None` for a voter with nothing to ask for.
+    /// ask, or an ask has gone unanswered long enough to ask again, or,
+    /// for a voter level with nothing to ask for, its next level check.
+    /// `None` for a voter with a page in hand, or one that has never been
+    /// level and has nothing to ask for.
     ///
     /// A follower with held work and no traffic is exactly the voter this
     /// is for: nothing else wakes an idle loop, and a healthy follower has
     /// no election deadline either.
     pub fn next_deadline(&self) -> Option<Instant> {
         if !self.wanting {
-            return None;
+            return self.level_due;
         }
         let period = if self.retrying {
             CHAIN_RETRY
@@ -560,6 +675,8 @@ mod tests {
             busy: false,
             chain: false,
             pages: 0,
+            answers: 0,
+            can_ask: true,
             leads: false,
         }
     }
@@ -754,6 +871,8 @@ mod tests {
                 busy: false,
                 chain: false,
                 pages: 0,
+                answers: 0,
+                can_ask: true,
                 leads: false,
             };
             assert_eq!(
@@ -917,12 +1036,18 @@ mod tests {
             Some(r(1))
         );
         assert_eq!(pacer.next_deadline(), Some(t + UNANSWERED));
-        // Nothing held: nothing to wake for.
-        pacer.due(t, standing(5, false), r(3), r(1), &voters);
-        assert_eq!(pacer.next_deadline(), None);
+        // Answered, nothing held: nothing to wake for before the level
+        // check.
+        let answered = Standing {
+            answers: 1,
+            ..standing(5, false)
+        };
+        pacer.due(t, answered, r(3), r(1), &voters);
+        assert_eq!(pacer.next_deadline(), Some(t + LEVEL_CHECK));
         // A page in hand makes progress by execution, not by the clock.
         let busy = Standing {
             busy: true,
+            answers: 1,
             ..standing(5, true)
         };
         pacer.due(t, busy, r(3), r(1), &voters);
@@ -936,11 +1061,12 @@ mod tests {
     }
 
     /// A voter asks after it starts, whatever it holds, since a restart
-    /// can leave it behind holding nothing (task-d08), until a page
-    /// arrives: an ask or page lost leaves the probe owed (#98, Codex on
-    /// the carry). Then it asks only when it holds work.
+    /// can leave it behind holding nothing (task-d08), until a donor
+    /// answers: an ask or page lost leaves the probe owed (#98, Codex on
+    /// the carry). Then it asks only when it holds work, or at the level
+    /// check.
     #[test]
-    fn a_started_voter_asks_whatever_it_holds_until_a_page_arrives() {
+    fn a_started_voter_asks_whatever_it_holds_until_a_donor_answers() {
         let voters = [r(1), r(2), r(3)];
         let t0 = Instant::now();
         let mut pacer = Pacer::default();
@@ -960,16 +1086,30 @@ mod tests {
             Some(r(1))
         );
         // A page arrives: the probe is answered, and a voter holding
-        // nothing has nothing more to ask for.
+        // nothing has nothing more to ask for until the level check.
         let answered = Standing {
             pages: 1,
+            answers: 1,
             ..standing(5, false)
         };
         let t = t + UNANSWERED;
         assert_eq!(pacer.due(t, answered, r(3), r(1), &voters), None);
-        assert_eq!(pacer.next_deadline(), None);
+        let level = t;
+        assert_eq!(pacer.next_deadline(), Some(level + LEVEL_CHECK));
         let t = t + UNANSWERED * 3;
         assert_eq!(pacer.due(t, answered, r(3), r(1), &voters), None);
+        // At the level check it probes again, the leader first, and a
+        // donor's word that it has nothing past the ask ends that probe.
+        let t = level + LEVEL_CHECK;
+        assert_eq!(pacer.due(t, answered, r(3), r(1), &voters), Some(r(1)));
+        assert_eq!(pacer.next_deadline(), Some(t + UNANSWERED));
+        let level_again = Standing {
+            answers: 2,
+            ..answered
+        };
+        let t = t + UNANSWERED / 10;
+        assert_eq!(pacer.due(t, level_again, r(3), r(1), &voters), None);
+        assert_eq!(pacer.next_deadline(), Some(t + LEVEL_CHECK));
     }
 
     /// A page that leaves the chain open does not end the probe, and an
@@ -994,6 +1134,7 @@ mod tests {
         // nothing held, nothing in hand, the chain open.
         let open = Standing {
             pages: 1,
+            answers: 1,
             chain: true,
             ..standing(130, false)
         };
@@ -1025,13 +1166,15 @@ mod tests {
         // A page reaches a frontier: closed, and nothing more is asked.
         let closed = Standing {
             pages: 2,
+            answers: 2,
             ..standing(140, false)
         };
         assert_eq!(pacer.due(t, closed, r(3), r(1), &voters), None);
-        assert_eq!(pacer.next_deadline(), None);
+        assert_eq!(pacer.next_deadline(), Some(t + LEVEL_CHECK));
         // A page that arrives with the chain still open asks again.
         let reopened = Standing {
             pages: 3,
+            answers: 3,
             chain: true,
             ..standing(265, false)
         };
@@ -1043,25 +1186,176 @@ mod tests {
         );
     }
 
-    /// With nothing past it at any donor, nobody answers the probe: it is
-    /// done once every voter has been asked, the leader first, and an
-    /// idle voter level with the others then has no deadline (#98).
+    /// A probe nobody answers is never taken for a voter level with the
+    /// others (#312 finding 3): a donor with nothing past the ask says
+    /// so, so silence is an ask or an answer lost. After a round of every
+    /// voter, the leader first, it asks on every [`PROBE_RETRY`], turn by
+    /// turn, until an answer comes. Before, the round ended the probe and
+    /// the voter, holding nothing, had no deadline and asked no more.
     #[test]
-    fn a_probe_nobody_answers_ends_once_every_voter_was_asked() {
+    fn a_probe_nobody_answers_goes_on_at_the_retry_period() {
         let voters = [r(1), r(2), r(3)];
         let t0 = Instant::now();
         let mut pacer = Pacer::default();
         pacer.due(t0, standing(5, false), r(3), r(1), &voters);
         let mut t = t0 + STILL_FOR;
         let mut asked = Vec::new();
-        for _ in 0..10 {
+        for _ in 0..40 {
             if let Some(donor) = pacer.due(t, standing(5, false), r(3), r(1), &voters) {
-                asked.push(donor);
+                asked.push((t - t0, donor));
             }
             t += UNANSWERED;
         }
+        let s = |n: u64| Duration::from_secs(n);
+        assert_eq!(
+            asked,
+            vec![
+                (s(1), r(1)),
+                (s(2), r(1)),
+                (s(3), r(1)),
+                (s(4), r(2)),
+                (s(14), r(1)),
+                (s(24), r(2)),
+                (s(34), r(1)),
+            ],
+            "a round, then one ask every {PROBE_RETRY:?}"
+        );
+        let last = t0 + s(34);
+        assert_eq!(pacer.next_deadline(), Some(last + PROBE_RETRY));
+        // An answer, from the last donor asked, that it has nothing past
+        // the ask: the probe is done.
+        let answered = Standing {
+            answers: 1,
+            ..standing(5, false)
+        };
+        assert_eq!(pacer.due(t, answered, r(3), r(1), &voters), None);
+        assert_eq!(pacer.next_deadline(), Some(t + LEVEL_CHECK));
+        assert_eq!(
+            pacer.due(t + PROBE_RETRY, answered, r(3), r(1), &voters),
+            None
+        );
+    }
+
+    /// An ask the machine would not send -- not synchronized at its
+    /// ballot while an election runs -- is neither made nor counted (#312
+    /// finding 3), and its deadline moves on so the loop does not spin.
+    /// Counted, a round of them went unanswered, and the leader, once
+    /// the voter could ask again, was skipped for the others.
+    #[test]
+    fn an_ask_the_machine_cannot_send_is_not_counted() {
+        let voters = [r(1), r(2), r(3)];
+        let t0 = Instant::now();
+        let mut pacer = Pacer::default();
+        let unsynced = Standing {
+            can_ask: false,
+            ..standing(5, false)
+        };
+        pacer.due(t0, unsynced, r(3), r(1), &voters);
+        let mut t = t0 + STILL_FOR;
+        for _ in 0..8 {
+            assert_eq!(pacer.due(t, unsynced, r(3), r(1), &voters), None);
+            assert_eq!(pacer.next_deadline(), Some(t + UNANSWERED));
+            t += UNANSWERED;
+        }
+        assert_eq!(pacer.asks, 0);
+        // Synchronized again: the leader first, twice, then the others,
+        // at the probe's first period.
+        let mut asked = Vec::new();
+        for _ in 0..4 {
+            asked.extend(pacer.due(t, standing(5, false), r(3), r(1), &voters));
+            t += UNANSWERED;
+        }
         assert_eq!(asked, vec![r(1), r(1), r(1), r(2)]);
-        assert_eq!(pacer.next_deadline(), None);
+        assert_eq!(pacer.asks, 4);
+    }
+
+    /// A link that comes back reopens the probe (#312 finding 3): a voter
+    /// level and holding nothing, or creeping through the leader's
+    /// re-sends with a few commands held, asks the leader a second after
+    /// the link returns, and goes on until a donor answers. Before, it
+    /// asked only if it held work it could not execute and its frontier
+    /// stood still: run 47479902317's n4 asked once after the heal, got
+    /// no answer, and crept to the leader's position over 105 s.
+    #[test]
+    fn a_link_that_comes_back_reopens_the_probe() {
+        let voters = [r(1), r(2), r(3)];
+        let t0 = Instant::now();
+        // Level, holding nothing.
+        let mut level = Pacer::default();
+        level.due(t0, standing(5, false), r(3), r(1), &voters);
+        assert_eq!(
+            level.due(t0 + STILL_FOR, standing(5, false), r(3), r(1), &voters),
+            Some(r(1))
+        );
+        let answered = Standing {
+            answers: 1,
+            ..standing(5, false)
+        };
+        let t = t0 + STILL_FOR * 2;
+        assert_eq!(level.due(t, answered, r(3), r(1), &voters), None);
+        assert_eq!(level.next_deadline(), Some(t + LEVEL_CHECK));
+        let back = t + Duration::from_secs(5);
+        level.reconnected(back);
+        assert_eq!(level.next_deadline(), Some(back + STILL_FOR));
+        assert_eq!(level.due(back, answered, r(3), r(1), &voters), None);
+        assert_eq!(
+            level.due(back + STILL_FOR, answered, r(3), r(1), &voters),
+            Some(r(1))
+        );
+        // Unanswered: again, until an answer.
+        assert_eq!(
+            level.due(back + STILL_FOR * 2, answered, r(3), r(1), &voters),
+            Some(r(1))
+        );
+        let again = Standing {
+            answers: 2,
+            ..answered
+        };
+        let t = back + STILL_FOR * 3;
+        assert_eq!(level.due(t, again, r(3), r(1), &voters), None);
+        assert_eq!(level.next_deadline(), Some(t + LEVEL_CHECK));
+
+        // Creeping on re-sends, a command every 250 ms with three held:
+        // a follower keeping up, to the pacer, which never asks.
+        let tick = Duration::from_millis(250);
+        let mut creeping = Pacer {
+            probed: true,
+            ..Pacer::default()
+        };
+        let creep = |i: u64| Standing {
+            answers: 1,
+            ..held(5 + i, 3)
+        };
+        for i in 0..40u64 {
+            assert_eq!(
+                creeping.due(t0 + tick * i as u32, creep(i), r(3), r(1), &voters),
+                None
+            );
+        }
+        // The link comes back: it asks within the second, and again each
+        // second until a donor answers.
+        let back = t0 + tick * 40;
+        creeping.reconnected(back);
+        let asked: Vec<_> = (40..60u64)
+            .filter_map(|i| {
+                creeping
+                    .due(t0 + tick * i as u32, creep(i), r(3), r(1), &voters)
+                    .map(|donor| (i, donor))
+            })
+            .collect();
+        assert_eq!(asked.first(), Some(&(44, r(1))), "{asked:?}");
+        assert!(asked.len() >= 4, "{asked:?}");
+        let answered = |i: u64| Standing {
+            answers: 2,
+            ..held(5 + i, 3)
+        };
+        for i in 60..120u64 {
+            assert_eq!(
+                creeping.due(t0 + tick * i as u32, answered(i), r(3), r(1), &voters),
+                None,
+                "asked again at {i} after an answer"
+            );
+        }
     }
 
     #[test]
@@ -1074,6 +1368,7 @@ mod tests {
         pacer.due(t0 + STILL_FOR, standing(5, false), r(3), r(1), &voters);
         let answered = Standing {
             pages: 1,
+            answers: 1,
             ..standing(5, false)
         };
         let t = t0 + STILL_FOR * 3;

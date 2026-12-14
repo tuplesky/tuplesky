@@ -5018,6 +5018,22 @@ impl Follower {
                     .is_none_or(|through| self.learner.executed_through() < through))
     }
 
+    /// Whether an ask for catch-up made now would be published
+    /// (`Self::request_catch_up`): this replica has booted, has not
+    /// stopped, is synchronized at its ballot and has no page in hand.
+    /// The caller's pacer counts an ask only when it goes (#312 finding
+    /// 3): one declined here, while an election runs for instance, was
+    /// counted as unanswered and could end the probe that a restarted
+    /// voter's catch-up depends on.
+    pub fn can_ask_catch_up(&self) -> bool {
+        self.boot.is_some()
+            && self.outbox.is_some()
+            && self.halted.is_none()
+            && self.diverged.is_none()
+            && !self.catch_up.busy()
+            && self.ballots.synced() == self.config.quorum.ballot()
+    }
+
     /// Whether a catch-up page is in hand (task-d08).
     pub fn catching_up(&self) -> bool {
         self.catch_up.busy()
@@ -5259,6 +5275,22 @@ impl Follower {
             *path(&mut self.catch_up.paths) += 1;
             self.rejections
                 .push(FollowerRejection::CatchUpDropped { from, ballot });
+            return Vec::new();
+        }
+        // A donor with nothing past where this replica asked from answers
+        // with no command and its own frontier (#312 finding 3): positive
+        // evidence that it has nothing more, where its silence before
+        // could as well have been an ask or a page lost. It changes
+        // nothing here -- not the chain, not the comparison after a boot,
+        // which another donor may still answer -- and counts as an answer
+        // only to this replica's latest ask: the caller's pacer reads the
+        // count to end its probe.
+        if entries.is_empty() && through <= after {
+            if self.catch_up.asked_after == Some(after) {
+                self.catch_up.paths.level += 1;
+            } else {
+                self.catch_up.paths.ignored_after += 1;
+            }
             return Vec::new();
         }
         let executed = self.learner.executed_through();
