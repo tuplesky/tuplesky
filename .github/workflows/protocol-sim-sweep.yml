@@ -35,10 +35,16 @@
 # (task-d107), and each learning pass passed over against every accepted
 # command (#269). The `checked` job runs them, in release with
 # `coord-consensus`'s debug assertions on: every row at
-# `checked_seeds` (400 by default; about 30 minutes on four cores), and
-# the rows with storage steps (`rows_with_storage_steps_learn_once_a_step`,
-# rows 1, 9, 21 and 23 handed one step of storage events at once, which
-# no other row does) at `seeds`.
+# `checked_seeds` (400 by default), and the rows with storage steps
+# (`rows_with_storage_steps_learn_once_a_step`, rows 1, 9, 21 and 23
+# handed one step of storage events at once, which no other row does) at
+# `seeds`. Every row took 97 to 107 of its 120 minutes in one job, so it
+# runs in `slices` jobs (task-d132): each lists the simulator's tests,
+# sorts them and runs every one whose index is its slice modulo the
+# count, so the slices run every test once between them, whatever is
+# added or renamed. The profile is the same as before: turning
+# `coord-core`'s debug assertions on too would add `Outbox::walk`'s check
+# and its cost (#383 review).
 #
 # task-d121's rule (`PROTOCOL_SIM_DECIDE_NOTHING=1`), which alpha's
 # genesis turns on, runs in a sweep of its own: every job above, sweep
@@ -54,7 +60,8 @@
 # the seeds, by a fixed hash of the seed (`Fence::BySeed`), so every job
 # reaches both schedules. The `fence_off` input of a dispatch runs every
 # job with the fence off (`PROTOCOL_SIM_FENCE=0`), and its jobs' names
-# say so. With `checked_test` it narrows the `every row` job to one test:
+# say so. With `checked_test` it narrows the `every row` jobs to one test,
+# which the first slice runs and the others skip:
 # #313's T2 leg is a dispatch with `fence_off`, `checked_seeds` at 1,854
 # and `checked_test` at `row_21_a_payload_batch_failed_under_a_later_vote`,
 # which reaches row 21's seed 1853 at three voters unfenced, with debug
@@ -278,7 +285,7 @@ jobs:
             --exact "$ROW" --nocapture
 
   checked:
-    name: ${{ matrix.test == '' && inputs.checked_test || matrix.name }} (debug checks${{ inputs.fence_off && ', fence off' || '' }}, rule ${{ (inputs.decide_nothing || github.event.label.name == 'run-sweep-rule-on' || github.event.schedule == '41 4 * * 3') && 'on' || 'off' }})
+    name: ${{ matrix.test == '' && inputs.checked_test || matrix.name }}${{ matrix.slice && format(', slice {0} of {1}', matrix.slice, matrix.slices) || '' }} (debug checks${{ inputs.fence_off && ', fence off' || '' }}, rule ${{ (inputs.decide_nothing || github.event.label.name == 'run-sweep-rule-on' || github.event.schedule == '41 4 * * 3') && 'on' || 'off' }})
     if: github.event_name != 'pull_request' || github.event.label.name == 'run-sweep' || github.event.label.name == 'run-sweep-rule-on'
     needs: preflight
     runs-on: ubuntu-24.04
@@ -286,9 +293,25 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
+        # `every row` in `slices` jobs; a change to the count changes
+        # every `slices` below and the list of `slice`s together.
         include:
           - name: every row
             test: ""
+            slice: 1
+            slices: 4
+          - name: every row
+            test: ""
+            slice: 2
+            slices: 4
+          - name: every row
+            test: ""
+            slice: 3
+            slices: 4
+          - name: every row
+            test: ""
+            slice: 4
+            slices: 4
           - name: storage steps
             test: rows_with_storage_steps_learn_once_a_step
     steps:
@@ -312,11 +335,35 @@ jobs:
         env:
           PROTOCOL_SIM_SEEDS: ${{ matrix.test == '' && (inputs.checked_seeds || '400') || (inputs.seeds || '1000') }}
           TEST: ${{ matrix.test || inputs.checked_test }}
+          SLICE: ${{ matrix.slice }}
+          SLICES: ${{ matrix.slices }}
         run: |
           if [ -n "$DECIDE_NOTHING" ]; then export PROTOCOL_SIM_DECIDE_NOTHING=1; fi
           if [ -n "$FENCE_OFF" ]; then export PROTOCOL_SIM_FENCE=0; fi
           set -- --nocapture
-          if [ -n "$TEST" ]; then
+          if [ -n "$TEST" ] && [ -n "$SLICE" ] && [ "$SLICE" != 1 ]; then
+            echo "checked_test names one test; slice 1 runs it, slice $SLICE has nothing to run"
+            exit 0
+          fi
+          if [ -z "$TEST" ] && [ -n "$SLICE" ]; then
+            # Every test the simulator lists, sorted; this slice takes
+            # those whose index is `SLICE - 1` modulo `SLICES`.
+            mapfile -t all < <(cargo test --locked --release \
+                --config 'profile.release.package.coord-consensus.debug-assertions=true' \
+                -p coord-consensus --test protocol_sim -- --list \
+                | sed -n 's/: test$//p' | LC_ALL=C sort)
+            if [ "${#all[@]}" -lt "$SLICES" ]; then
+              echo "::error::protocol_sim lists ${#all[@]} tests, fewer than the $SLICES slices"
+              exit 1
+            fi
+            mine=()
+            for i in "${!all[@]}"; do
+              if [ $(( i % SLICES )) -eq $(( SLICE - 1 )) ]; then mine+=("${all[$i]}"); fi
+            done
+            echo "slice $SLICE of $SLICES: ${#mine[@]} of ${#all[@]} tests"
+            printf '  %s\n' "${mine[@]}"
+            set -- --exact "${mine[@]}" --nocapture
+          elif [ -n "$TEST" ]; then
             # `--exact` with a name that matches nothing runs 0 tests and passes.
             if ! cargo test --locked --release \
                 --config 'profile.release.package.coord-consensus.debug-assertions=true' \
