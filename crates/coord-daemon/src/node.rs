@@ -58,14 +58,18 @@ pub enum Machine {
 }
 
 impl Machine {
+    /// The command table this machine holds, in either role.
+    pub fn table(&self) -> &coord_consensus::CommandTable {
+        match self {
+            Machine::Leader(m) => m.table(),
+            Machine::Follower(m) => m.table(),
+        }
+    }
+
     /// The commands this machine holds below EXECUTE: every one it may
     /// still execute, learned or not.
     fn unexecuted(&self) -> std::collections::BTreeSet<CommandId> {
-        let table = match self {
-            Machine::Leader(m) => m.table(),
-            Machine::Follower(m) => m.table(),
-        };
-        table
+        self.table()
             .records()
             .filter(|(_, record)| record.phase < coord_consensus::Phase::Executed)
             .map(|(command, _)| *command)

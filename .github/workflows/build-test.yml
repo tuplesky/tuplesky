@@ -74,6 +74,42 @@ jobs:
           rustc -Vv
           cargo tree --workspace --locked -e features --depth 1 | head -200
 
+  release-build:
+    # The release profile, as a release ships, in a recorded run (#313's
+    # T1b, carried to #369): the Test step builds the test profile only,
+    # so without this job a release build had only been run by hand. On
+    # the weekly and manual full runs only, beside the Rust jobs, so a
+    # pull request's time stays as it was.
+    name: release build (${{ matrix.arch }})
+    if: inputs.full
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-24.04
+          - arch: aarch64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
+        with:
+          persist-credentials: false
+      - name: Install the exact Rust toolchain from rust-toolchain.toml
+        run: |
+          rustup show active-toolchain || rustup toolchain install
+          cargo --version && rustc --version
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        with:
+          key: release-${{ matrix.arch }}
+      - name: Build the workspace in release
+        run: cargo build --workspace --release --locked
+      - name: Record the binaries built
+        run: |
+          rustc -Vv
+          find target/release -maxdepth 1 -type f -perm -u+x -printf '%f %s bytes\n' | sort
+
   protocol-sim-rule-on:
     # task-d121's rule, as alpha's genesis turns it on: task-d30's
     # simulator once more with `PROTOCOL_SIM_DECIDE_NOTHING=1`, at the
