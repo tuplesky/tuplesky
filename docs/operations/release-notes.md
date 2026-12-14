@@ -215,6 +215,24 @@ These are the limits alpha ships with. Each has its own entry below.
     the first at the first page's revision, so a paged list of a range
     that is changing can fail below 10,000 keys. Beta reads only the
     page and counts the rest without loading it (#390).
+14. **A large frame toward the end that accepted its connection moves
+    256 KiB a stream per round trip.** QUIC fixes how much a peer may
+    send on each stream before the receiver grants more, and the
+    accepting end announces it in the handshake, before it knows which
+    lane the connection is for. So every accepted connection keeps the
+    smallest lane's 256 KiB, where its lane would allow 3 MiB (unary)
+    or 8 MiB (watch, bulk). The receiver grants more as it reads, so
+    nothing stalls, but over a WAN a 4 MiB frame takes about 16 round
+    trips. It applies to requests and collector submissions to a
+    frontend, and between voters, to frames from the voter that dialed
+    the connection to the one that accepted it. Either voter may dial:
+    when both do at once the lower replica's connection is kept, and
+    after a restart the higher one's dial can be the only connection,
+    so the slow direction can change. The dialing end and the other
+    limits (stream counts, the connection's window, the send window)
+    take the lane's. quinn 0.11 can't raise this window on
+    a live connection; the owner's ruling (2026-12-14, #390) is to state
+    it here and propose that change upstream (#312 finding 4).
 
 Alpha is not at performance parity with etcd. The owner ruled that the
 gap does not block alpha.
