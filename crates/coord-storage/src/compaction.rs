@@ -538,7 +538,14 @@ impl GcDriver {
         }
         let planned = reader
             .snapshot()
-            .map_err(|_| EngineError::new(ErrorClass::Busy, "no durable view"))
+            .map_err(|e| match e {
+                // The engine's own class says whether to try again.
+                crate::view::ViewError::Engine(e) => e,
+                crate::view::ViewError::Quarantined => {
+                    EngineError::new(ErrorClass::Corrupt, "the projection is quarantined")
+                }
+                other => EngineError::new(ErrorClass::Busy, format!("no durable view: {other:?}")),
+            })
             .and_then(|gated| {
                 gated.with_kv_index(|index| {
                     plan_gc(gated.view(), index, &RetentionHolds::default(), self.budget)

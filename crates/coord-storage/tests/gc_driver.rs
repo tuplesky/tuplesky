@@ -397,3 +397,62 @@ fn a_failed_pass_does_not_read_as_done() {
     assert_eq!(driver.done_at(), Some(rev(6)));
     assert!(event_revisions(&domain).iter().all(|r| *r >= 5));
 }
+
+/// Review on #414: a snapshot's engine error keeps its class. A busy
+/// reader is tried again on the next turn; a storage error holds off the
+/// passes, and the log, until the floor rises.
+#[test]
+fn a_busy_snapshot_is_tried_again_and_a_storage_error_is_not() {
+    use coord_store_api::engine::ErrorClass;
+    let mut domain = journaled();
+    let mut client = Client { seq: 0 };
+    let mut driver = GcDriver::default();
+    for i in 0..5u32 {
+        client.put(&mut domain, b"hot", &i.to_be_bytes());
+    }
+    client.compact(&mut domain, 3);
+    let inject = |domain: &Domain, class| {
+        domain
+            .store()
+            .store()
+            .projection(DOMAIN)
+            .unwrap()
+            .inject_snapshot_error(class);
+    };
+
+    inject(&domain, ErrorClass::Busy);
+    let busy = driver.turn(domain.store_mut()).unwrap_err();
+    assert_eq!(busy.class, ErrorClass::Busy);
+    assert!(
+        matches!(driver.turn(domain.store_mut()).unwrap(), GcTurn::Queued(_)),
+        "a busy snapshot is tried again on the next turn"
+    );
+    client.put(&mut domain, b"rider", b"1");
+
+    // Floor 4, and the snapshot fails on storage: one attempt, then the
+    // driver waits for a higher floor.
+    client.compact(&mut domain, 4);
+    inject(&domain, ErrorClass::Io);
+    let io = driver.turn(domain.store_mut()).unwrap_err();
+    assert_eq!(io.class, ErrorClass::Io, "the engine's class is kept");
+    let taken = domain
+        .store()
+        .store()
+        .projection(DOMAIN)
+        .unwrap()
+        .snapshots();
+    for _ in 0..3 {
+        assert_eq!(driver.turn(domain.store_mut()).unwrap(), GcTurn::Idle);
+    }
+    assert_eq!(
+        domain
+            .store()
+            .store()
+            .projection(DOMAIN)
+            .unwrap()
+            .snapshots(),
+        taken,
+        "a pass was tried at the floor that failed"
+    );
+    assert_ne!(driver.done_at(), Some(rev(4)));
+}
