@@ -3,16 +3,21 @@
 //! `swift/client.go`).
 //!
 //! A vote set collects one ballot's acknowledgements for one command. It
-//! rejects votes from non-voters (observers), from outside the fixed fast
-//! set for the fast path, duplicates and wrong ballots, and binds the
-//! leader's proposal. Learning:
+//! rejects votes from non-voters (observers), fast acknowledgements from
+//! outside the ballot's fast quorum, duplicates, wrong ballots and votes
+//! under other admission facts, and binds the leader's proposal. Learning
+//! needs the proposal, and then (`spec/collector-v1.md`, *Evidence*):
 //!
-//! * fast: the leader's proposal plus fast-set members whose dependency
-//!   path digest equals the leader's (prototype client `accept`: checksum
-//!   equality), `fast_size` members in total including the leader;
-//! * slow: the leader's proposal plus `slow_size` adoption
-//!   acknowledgements, each a durable ACCEPT copy at the ballot, from any
-//!   voters, the leader's own included. Only adoptions count (task-d19).
+//! * fast: fast acknowledgements from voters the ballot's fast quorum may
+//!   hold (the fixed fast set under C2, any voter under C1) whose
+//!   dependency path digest and dependency set both equal the leader's,
+//!   `fast_size` in total including the leader. The prototype client's
+//!   `accept` compares the path alone (checksum equality). The set is
+//!   compared too (`[EXT: stricter]`, task-d34): a follower that recorded
+//!   the leader's path before its payload arrived acknowledges that path
+//!   beside its own local dependencies;
+//! * slow: `slow_size` adoption acknowledgements, each a durable ACCEPT
+//!   copy at the ballot, from any voters, the leader's own included. Only adoptions count (task-d19).
 //!   The prototype's `acceptFastAndSlowAck` also counts a fast
 //!   acknowledgement whose dependency set equals the leader's; that is
 //!   stricter here (`[EXT: stricter]` in the source mapping). At five

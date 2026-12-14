@@ -1,4 +1,4 @@
-# Collector contract, revision 3 (task-33, revised by task-c02 and task-c01)
+# Collector contract, revision 4 (task-33, revised by task-c02, task-c01 and task-d133)
 
 The collector is the trusted component that turns an admitted client
 request into a SwiftPaxos command, fans it out to the voters and
@@ -33,6 +33,16 @@ end: see *Dissemination*, and the admission rule it forced in
 *Submission and fan-out*. Nothing about evidence, learning or release
 moved -- a command is established on exactly the evidence it was
 before.
+
+**What revision 4 changed.** No rule, and no code. Revisions 1 to 3 said
+less than the code enforced. Their slow predicate counted fast
+acknowledgements whose dependencies equal the leader's, and the leader
+for its proposal, which the code stopped doing in task-d19. Their fast
+predicate compared paths without the dependency set, which the code
+added in task-d34. *Evidence* now states the code's rules, each with the
+function that enforces it and a test that fails without it (task-d133,
+TIP-0002's V0b). It also states two rules the code enforced that no
+revision mentioned: one admission per command, and C1's fast quorum.
 
 ## Roles and authority
 
@@ -198,25 +208,64 @@ is lost. The runtime derives its hold from the ceiling for that reason.
 
 ## Evidence
 
-Evidence is counted per **voter identity**, never per connection:
+Evidence is counted per **voter identity**, never per connection, into
+one vote set per command and ballot (`coord_consensus::VoteSet`). The
+collector routes each acknowledgement to the vote set of the command it
+names (`Collector::on_evidence`). Each rule below names the function
+that enforces it and a test that fails without it. Each test was checked
+by removing the rule alone and running the workspace's `coord-collector`
+and `coord-consensus` tests (task-d133).
 
-* the replica an acknowledgement claims must be the identity bound to the
-  connection it arrived on (`SenderMismatch` otherwise);
-* one identity contributes at most one fast and one adoption
-  acknowledgement per command and ballot; the same acknowledgement over
-  another connection is a duplicate and counts nothing;
-* non-voters (observers, strangers) and fast acknowledgements from outside
-  the ballot's fixed fast set are rejected, as are wrong-ballot,
-  wrong-command and forged-proposal acknowledgements;
-* `LeaderReply` is the leader's proposal (`FastAck` with a sequence
-  number) and is accepted only from the ballot's leader identity.
+**Counting a vote.** `Collector::on_evidence` applies E1 and E2, then
+`VoteSet::add` applies the rest. A vote refused by any rule counts
+nothing.
 
-The learning predicate over counted votes is the source one
-(`coord_consensus::VoteSet::learned`): fast when the leader proposal and
-path-equal fast-set members reach the fast size (leader included); slow
-when adopters (slow acknowledgements, or fast acknowledgements whose
-dependency set equals the leader's) plus the leader reach the slow
-majority.
+| Rule | Enforced by | Fails without it |
+|---|---|---|
+| E1. Only a link bound under a voter's role carries votes. An observer's or learner's link names a replica too, and may name any (`EvidenceError::NotAVoter`). | `Collector::on_evidence` | `coord-collector` `tests/refusal.rs::a_refusal_on_a_non_voter_link_is_not_counted_whatever_replica_it_names` (a refusal passes the same check before it is read) |
+| E2. The replica an acknowledgement claims is the identity bound to the connection it arrived on (`EvidenceError::SenderMismatch`). A `LeaderReply` names no replica and is read as its sender's. | `Collector::on_evidence` | `coord-collector` `tests/composition.rs::voter_identities_are_counted_rather_than_connections` |
+| E3. The replica is a voter of the ballot's configuration (`VoteError::NotAVoter`). | `VoteSet::add` | `tests/model.rs::learning_is_order_independent_and_rejects_non_c2_evidence` (`observer-r9-fast`) |
+| E4. The vote is for this ballot, epoch included (`VoteError::WrongBallot`). | `VoteSet::add` | same (`r2-wrong-ballot`, `r2-other-epoch`) |
+| E5. One command is one set of admission facts. A vote whose admission digest differs from the one already counted is refused (`VoteError::AdmissionConflict`). A `LeaderReply` carries no admission, so it counts under the admission this collector submitted. | `VoteSet::add`; `Collector::on_evidence` for `LeaderReply` | `tests/admission.rs::evidence_under_other_facts_is_not_counted`; `coord-collector` `tests/refusal.rs::a_stray_acknowledgement_under_the_digest_does_not_keep_the_nothing_from_being_answered` |
+| E6. The leader's proposal is its fast acknowledgement, with a sequence number. `LeaderReply` is that proposal. The leader's fast acknowledgement without a sequence number is refused (`VoteError::MissingSequence`), and so is anyone else's with one (`VoteError::ForgedProposal`). So a proposal is accepted only from the ballot's leader identity. | `VoteSet::add` | `tests/model.rs::learning_is_order_independent_and_rejects_non_c2_evidence` (`leader-without-seqnum`, `r1-forged-proposal`) |
+| E7. A fast acknowledgement counts only from a voter the ballot's fast quorum may hold: the fixed fast set under C2, any voter under C1 (`VoteError::NotInFastSet`). | `VoteSet::add` over `BallotConfiguration::fast_eligible` | same (`r2-fast-outside-fast-set`); `coord-collector` `tests/composition.rs::voter_identities_are_counted_rather_than_connections` |
+| E8. One identity contributes at most one fast acknowledgement (the leader's being its proposal) and one adoption acknowledgement per command and ballot. A second of either kind, over the same connection or another, is a duplicate (`VoteError::Duplicate`) and counts nothing. | `VoteSet::add` | `tests/model.rs::learning_is_order_independent_and_rejects_non_c2_evidence` (`leader-redelivered`, `r1-fast-redelivered`, `r2-slow-redelivered`); `coord-collector` `tests/composition.rs::voter_identities_are_counted_rather_than_connections` |
+
+`VoteSet::add` also refuses a vote for another command
+(`VoteError::WrongCommand`). The collector cannot hand it one, since it
+routes by the command the vote names. With the check removed, no test
+fails.
+
+**Learning.** The collector learns a command by `VoteSet::learned` over
+the votes counted. A learned command carries the leader's dependencies.
+Fast learning is preferred when both predicates hold. Once learned, a
+command stays learned: later votes never withdraw it, and the outcome is
+the same in every order the votes arrive in
+(`tests/model.rs::learning_is_order_independent_and_rejects_non_c2_evidence`
+explores every order).
+
+| Rule | Enforced by | Fails without it |
+|---|---|---|
+| L1. Nothing is learned without the leader's proposal, however many acknowledgements have arrived. | `VoteSet::learned`, `VoteSet::learned_by` | `tests/model.rs::learning_is_order_independent_and_rejects_non_c2_evidence` (`fast-path-with-invalid-evidence`: without the check, r1's and r2's adoptions learn the command in the orders where they arrive before the proposal) |
+| L2. **Fast:** the leader's proposal, plus fast acknowledgements from E7's voters whose dependency-path digest equals the proposal's **and** whose dependency set equals the proposal's (`same_set`, compared as sets), number `fast_size` together. That is `fast_size - 1` agreeing acknowledgements beside the leader. `fast_size` is the fast set's size under C2 and `3N/4 + 1` under C1. | `VoteSet::learned_by` | path: same (`slow-path-path-disagreement`) and `tests/model.rs::a_slow_decision_says_why_the_fast_path_missed_it`. Dependency set (task-d34): `tests/model.rs::a_fast_acknowledgement_with_the_leaders_path_and_other_dependencies_decides_nothing`. Count: `tests/model.rs::learning_is_order_independent_and_rejects_non_c2_evidence`, `coord-collector` `tests/composition.rs::the_collector_event_trace_is_frozen_for_go_reuse`. C1's size: `tests/model.rs::quorum_policy_matches_the_design_table` |
+| L3. **Slow:** the leader's proposal, plus `slow_size` (`N/2 + 1`) adoption acknowledgements (`SlowAck`) from any voters, the leader's own adoption among them. An adoption is a durable ACCEPT copy at the ballot. A fast acknowledgement never counts toward the slow majority, whatever its dependencies (task-d19). Neither does the leader's proposal by itself: the leader counts once its own adoption, published when its acceptance row is durable, has arrived. | `VoteSet::learned_by` over `VoteSet::learned_slow_by` | Fast acknowledgement counted as an adoption: `tests/model.rs::every_learned_decision_is_selected_by_every_recovering_majority`. Proposal counted as the leader's adoption: `tests/model.rs::a_slow_decision_counting_a_fast_ack_survives_recovery`, `coord-collector` `tests/composition.rs::the_leaders_reply_is_not_its_adoption_at_five_voters` and `a_fast_acknowledgement_is_not_counted_as_an_adoption` |
+
+Both predicates are stricter than the source's, and
+`spec/swiftpaxos-mapping.md` says why (`[EXT: stricter]`). The source's
+fast learning compares paths alone. Here a follower that recorded the
+leader's path before its payload arrived acknowledges that path beside
+its own local dependencies, and counting it would learn dependencies no
+member of the quorum recorded (task-d34). The source's slow learning
+counts a fast acknowledgement whose dependencies equal the leader's, and
+counts the leader for its proposal. At five voters a decision made that
+way is not always visible to recovery: no majority of reports need hold
+an ACCEPT copy of it (task-d19).
+
+What no test checks: under C1, a fast acknowledgement from a voter
+outside the configuration's `fast_set` (E7); narrowing C1 to the fast set
+fails no test. And `VoteSet::learned_slow_by`'s own check for the
+proposal, which only learning modes that call it directly rely on: the
+collector's `learned` makes L1's check first.
 
 ## Release
 
