@@ -239,16 +239,22 @@ fails.
 **Learning.** The collector learns a command by `VoteSet::learned` over
 the votes counted. A learned command carries the leader's dependencies.
 Fast learning is preferred when both predicates hold. Once learned, a
-command stays learned: later votes never withdraw it, and the outcome is
-the same in every order the votes arrive in
+command stays learned: later votes never withdraw it. For a fixed set of
+votes under one admission, the final outcome and the learned
+dependencies are the same in every arrival order, though which path
+learns it first may differ: a slow quorum completed before the last fast
+acknowledgement learns slow first, and fast follows
 (`tests/model.rs::learning_is_order_independent_and_rejects_non_c2_evidence`
-explores every order).
+explores every order). Across admissions the order matters: E5 binds the
+admission of the first vote counted, so a stray vote under other facts
+that arrives first keeps the matching votes from counting, and nothing
+is learned from them.
 
 | Rule | Enforced by | Fails without it |
 |---|---|---|
 | L1. Nothing is learned without the leader's proposal, however many acknowledgements have arrived. | `VoteSet::learned`, `VoteSet::learned_by` | `tests/model.rs::learning_is_order_independent_and_rejects_non_c2_evidence` (`fast-path-with-invalid-evidence`: without the check, r1's and r2's adoptions learn the command in the orders where they arrive before the proposal) |
 | L2. **Fast:** the leader's proposal, plus fast acknowledgements from E7's voters whose dependency-path digest equals the proposal's **and** whose dependency set equals the proposal's (`same_set`, compared as sets), number `fast_size` together. That is `fast_size - 1` agreeing acknowledgements beside the leader. `fast_size` is the fast set's size under C2 and `3N/4 + 1` under C1. | `VoteSet::learned_by` | path: same (`slow-path-path-disagreement`) and `tests/model.rs::a_slow_decision_says_why_the_fast_path_missed_it`. Dependency set (task-d34): `tests/model.rs::a_fast_acknowledgement_with_the_leaders_path_and_other_dependencies_decides_nothing`. Count: `tests/model.rs::learning_is_order_independent_and_rejects_non_c2_evidence`, `coord-collector` `tests/composition.rs::the_collector_event_trace_is_frozen_for_go_reuse`. C1's size: `tests/model.rs::quorum_policy_matches_the_design_table` |
-| L3. **Slow:** the leader's proposal, plus `slow_size` (`N/2 + 1`) adoption acknowledgements (`SlowAck`) from any voters, the leader's own adoption among them. An adoption is a durable ACCEPT copy at the ballot. A fast acknowledgement never counts toward the slow majority, whatever its dependencies (task-d19). Neither does the leader's proposal by itself: the leader counts once its own adoption, published when its acceptance row is durable, has arrived. | `VoteSet::learned_by` over `VoteSet::learned_slow_by` | Fast acknowledgement counted as an adoption: `tests/model.rs::every_learned_decision_is_selected_by_every_recovering_majority`. Proposal counted as the leader's adoption: `tests/model.rs::a_slow_decision_counting_a_fast_ack_survives_recovery`, `coord-collector` `tests/composition.rs::the_leaders_reply_is_not_its_adoption_at_five_voters` and `a_fast_acknowledgement_is_not_counted_as_an_adoption` |
+| L3. **Slow:** the leader's proposal, plus adoption acknowledgements (`SlowAck`) from any `slow_size` (`N/2 + 1`) voters, which may include the leader. An adoption is a durable ACCEPT copy at the ballot. A fast acknowledgement never counts toward the slow majority, whatever its dependencies (task-d19). Neither does the leader's proposal by itself: the leader counts toward the majority only once its own adoption, published when its acceptance row is durable, has arrived. | `VoteSet::learned_by` over `VoteSet::learned_slow_by` | Fast acknowledgement counted as an adoption: `tests/model.rs::every_learned_decision_is_selected_by_every_recovering_majority`. Proposal counted as the leader's adoption: `tests/model.rs::a_slow_decision_counting_a_fast_ack_survives_recovery`, `coord-collector` `tests/composition.rs::the_leaders_reply_is_not_its_adoption_at_five_voters` and `a_fast_acknowledgement_is_not_counted_as_an_adoption` |
 
 Both predicates are stricter than the source's, and
 `spec/swiftpaxos-mapping.md` says why (`[EXT: stricter]`). The source's

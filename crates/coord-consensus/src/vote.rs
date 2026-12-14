@@ -17,7 +17,7 @@
 //!   the leader's path before its payload arrived acknowledges that path
 //!   beside its own local dependencies;
 //! * slow: `slow_size` adoption acknowledgements, each a durable ACCEPT
-//!   copy at the ballot, from any voters, the leader's own included. Only adoptions count (task-d19).
+//!   copy at the ballot, from any voters, which may include the leader. Only adoptions count (task-d19).
 //!   The prototype's `acceptFastAndSlowAck` also counts a fast
 //!   acknowledgement whose dependency set equals the leader's; that is
 //!   stricter here (`[EXT: stricter]` in the source mapping). At five
