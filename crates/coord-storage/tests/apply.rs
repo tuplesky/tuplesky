@@ -242,20 +242,17 @@ fn a_view_too_large_to_build_is_a_rejection_and_never_blocks_successors() {
     let rows = ViewBudget::SCHEMA.max_rows + 1;
     seed_keys(&mut applier, rows);
     let before = applier.kv_revision().unwrap();
-    // A bounded read: the limit is one row, but the interval it is taken
-    // from is loaded first.
-    let doomed = req(CanonicalOperation::Range(RangeOp {
+    // A range delete loads every key of its interval (a read loads only
+    // its page, #390), and this one holds more than the view's budget.
+    let doomed = req(CanonicalOperation::DeleteRange(DeleteRangeOp {
         range: KeyRange::interval(vec![0], vec![0xff, 0xff, 0xff, 0xff]),
-        revision: None,
-        limit: 1,
-        count_only: false,
-        keys_only: false,
+        prev_kv: false,
     }));
     let (command, record) = payload(1, &doomed);
     let outcome = applier
         .apply_staged(command, &record)
         .expect("a result, not an error");
-    assert_eq!(outcome.revision, None, "a read writes nothing");
+    assert_eq!(outcome.revision, None, "a refusal writes nothing");
     assert_eq!(applier.kv_revision().unwrap(), before);
     // Retry-resolvable at the same position, with the same result.
     let again = applier.apply_staged(command, &record).unwrap();
@@ -825,4 +822,196 @@ fn a_restart_reads_a_nothing_without_a_payload_and_refuses_one_with() {
 
 fn applier_fresh() -> Applier<StoreWorker<ModelEngine>> {
     applier(ModelEngine::new())
+}
+
+/// What the applier answered command `seq`, from its retained response.
+fn answered(applier: &mut Applier<StoreWorker<ModelEngine>>, seq: u64) -> Outcome {
+    let gated = applier.store().reader().snapshot().unwrap();
+    let stored = coord_storage::retry::lookup(gated.view(), &retry_key(seq))
+        .unwrap()
+        .expect("retained");
+    drop(gated);
+    postcard::from_bytes::<Response>(&stored.response)
+        .unwrap()
+        .outcome
+}
+
+fn range(lower: &[u8], upper: &[u8], limit: u32, count_only: bool) -> RangeOp {
+    RangeOp {
+        range: KeyRange::interval(lower.to_vec(), upper.to_vec()),
+        revision: None,
+        limit,
+        count_only,
+        keys_only: false,
+    }
+}
+
+#[test]
+fn a_range_past_the_view_budget_returns_its_page_and_counts_the_rest() {
+    // Found by T5 (#394): every read of a range holding more live keys
+    // than the view's budget was refused as too large, a page of 500 and
+    // a count alike, because the view loaded the whole range before the
+    // planner paged it. It loads the page now and counts the rest.
+    let mut applier = applier(ModelEngine::new());
+    let total = ViewBudget::SCHEMA.max_rows + 5;
+    seed_keys(&mut applier, total);
+    let all = (&[0u8][..], &[0xffu8, 0xff, 0xff, 0xff][..]);
+    let key = |i: u32| i.to_be_bytes().to_vec();
+    let cases = [
+        (500, false, 500),
+        // Zero is the schema's largest page, the whole budget's rows.
+        (0, false, ViewBudget::SCHEMA.max_rows as usize),
+        (0, true, 0),
+    ];
+    for (seq, (limit, count_only, rows)) in (1u64..).zip(cases) {
+        let read = req(CanonicalOperation::Range(range(
+            all.0, all.1, limit, count_only,
+        )));
+        let (command, record) = payload(seq, &read);
+        applier.apply_staged(command, &record).unwrap();
+        let Outcome::Range { items, count, more } = answered(&mut applier, seq) else {
+            panic!("limit {limit}, count_only {count_only}: not a range result");
+        };
+        assert_eq!(count, u64::from(total), "every live key is counted");
+        assert_eq!(more, !count_only, "the page is not the whole range");
+        assert_eq!(items.len(), rows);
+        for (i, item) in (0u32..).zip(&items) {
+            assert_eq!(item.key, key(i), "the page is the range's first keys");
+        }
+    }
+    // The next page starts after the last key of the first: the last
+    // page of the range is what the rest held.
+    let next = req(CanonicalOperation::Range(range(
+        &key(ViewBudget::SCHEMA.max_rows),
+        all.1,
+        0,
+        false,
+    )));
+    let (command, record) = payload(4, &next);
+    applier.apply_staged(command, &record).unwrap();
+    let Outcome::Range { items, count, more } = answered(&mut applier, 4) else {
+        panic!("not a range result");
+    };
+    assert_eq!((count, more, items.len()), (5, false, 5));
+    assert_eq!(items[4].key, key(total - 1));
+}
+
+#[test]
+fn a_transaction_counts_its_own_writes_in_a_paged_range() {
+    let mut applier = applier(ModelEngine::new());
+    let total = ViewBudget::SCHEMA.max_rows + 5;
+    seed_keys(&mut applier, total);
+    let all = (&[0u8][..], &[0xffu8, 0xff, 0xff, 0xff][..]);
+    let write = |key: Vec<u8>| {
+        BranchOp::Put(PutOp {
+            key,
+            value: b"w".to_vec(),
+            lease: None,
+            prev_kv: false,
+        })
+    };
+    // A new key before the first page's keys, and a key the range already
+    // holds, past the page: the count gains one, and the page starts at
+    // the new key.
+    let txn = req(CanonicalOperation::Txn(TxnOp {
+        compares: Vec::new(),
+        success: vec![
+            write(vec![0, 0, 0]),
+            write((total - 1).to_be_bytes().to_vec()),
+            BranchOp::Range(range(all.0, all.1, 3, false)),
+            BranchOp::Range(range(all.0, all.1, 0, true)),
+        ],
+        failure: Vec::new(),
+    }));
+    let (command, record) = payload(1, &txn);
+    applier.apply_staged(command, &record).unwrap();
+    let Outcome::Txn { results, .. } = answered(&mut applier, 1) else {
+        panic!("not a transaction result");
+    };
+    let Outcome::Range { items, count, more } = &results[2] else {
+        panic!("not a range result: {:?}", results[2]);
+    };
+    assert_eq!((*count, *more), (u64::from(total) + 1, true));
+    let keys: Vec<_> = items.iter().map(|i| i.key.clone()).collect();
+    assert_eq!(
+        keys,
+        vec![
+            vec![0, 0, 0],
+            0u32.to_be_bytes().to_vec(),
+            1u32.to_be_bytes().to_vec()
+        ]
+    );
+    let Outcome::Range { count, items, .. } = &results[3] else {
+        panic!("not a range result: {:?}", results[3]);
+    };
+    assert_eq!((*count, items.len()), (u64::from(total) + 1, 0));
+}
+
+#[test]
+fn a_read_at_a_revision_loads_its_page_and_counts_the_rest() {
+    // A small budget stands in for the schema's: a read at revision R
+    // keeps only the keys its page returns, counts the rest at R, and is
+    // no longer charged for the keys live now as well.
+    let mut applier = applier(ModelEngine::new());
+    let key = |i: u32| format!("k{i:02}").into_bytes();
+    let mut seq = 0u64;
+    let mut apply = |applier: &mut Applier<StoreWorker<ModelEngine>>, request: &LogicalRequest| {
+        seq += 1;
+        let (command, record) = payload(seq, request);
+        applier.apply_staged(command, &record).unwrap();
+    };
+    for i in 0..30 {
+        apply(&mut applier, &put(&key(i), b"old"));
+    }
+    let at = applier.kv_revision().unwrap();
+    // After R: ten more keys, and the first five rewritten.
+    for i in 30..40 {
+        apply(&mut applier, &put(&key(i), b"new"));
+    }
+    for i in 0..5 {
+        apply(&mut applier, &put(&key(i), b"new"));
+    }
+    let budget = ViewBudget {
+        max_rows: 8,
+        max_bytes: ViewBudget::SCHEMA.max_bytes,
+    };
+    let read = |revision: Option<KvRevision>, limit: u32, count_only: bool| {
+        let mut r = range(b"k", b"l", limit, count_only);
+        r.revision = revision;
+        req(CanonicalOperation::Range(r))
+    };
+    let gated = applier.store().reader().snapshot().unwrap();
+    let outcome = |request: &LogicalRequest| {
+        let view = coord_storage::build_read_view(&gated, NS, ALICE, request, budget)
+            .expect("the page fits the budget");
+        coord_state::plan(request, &view, &coord_state::PlanLimits::default())
+            .unwrap()
+            .response
+            .outcome
+    };
+    for (revision, total, value) in [(Some(at), 30, &b"old"[..]), (None, 40, &b"new"[..])] {
+        let Outcome::Range { items, count, more } = outcome(&read(revision, 5, false)) else {
+            panic!("not a range result");
+        };
+        assert_eq!((count, more), (total, true), "at {revision:?}");
+        let keys: Vec<_> = items.iter().map(|i| i.key.clone()).collect();
+        assert_eq!(keys, (0..5).map(key).collect::<Vec<_>>());
+        assert!(
+            items.iter().all(|i| i.entry.value == value),
+            "at {revision:?}"
+        );
+        let Outcome::Range { items, count, more } = outcome(&read(revision, 0, true)) else {
+            panic!("not a range result");
+        };
+        assert_eq!(
+            (count, more, items.len()),
+            (total, false, 0),
+            "at {revision:?}"
+        );
+    }
+    // A page larger than the budget is still refused by it.
+    assert_eq!(
+        coord_storage::build_read_view(&gated, NS, ALICE, &read(Some(at), 9, false), budget),
+        Err(coord_storage::ViewBuildError::BudgetExceeded)
+    );
 }

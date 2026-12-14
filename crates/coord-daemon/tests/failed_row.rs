@@ -126,6 +126,7 @@ fn membership() -> Membership {
         admin: hex(&[0xa; 16]),
         protocol_version: 1,
         features: Vec::new(),
+        restores: None,
     };
     Membership::from_genesis(&manifest).expect("membership")
 }

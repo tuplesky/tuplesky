@@ -1413,6 +1413,7 @@ impl<P: Persistence> Voter<P> {
         pacer: &mut crate::catch_up::Pacer,
         now: std::time::Instant,
     ) -> Result<Outbound, DriveError> {
+        let answers = self.node.catch_up_answers_since_start();
         let machine = self.node.machine();
         let standing = crate::catch_up::Standing {
             executed: machine.executed_through(),
@@ -1421,6 +1422,8 @@ impl<P: Persistence> Voter<P> {
             busy: machine.catching_up(),
             chain: machine.catch_up_chain_open(),
             pages: machine.catch_up_counts().0,
+            answers,
+            can_ask: machine.can_ask_catch_up(),
             leads: machine.leads(),
         };
         let voters: Vec<ReplicaId> = machine.identity().voters.iter().copied().collect();

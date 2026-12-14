@@ -3226,8 +3226,10 @@ async fn negotiate_incoming(
         Ok(Ok(bytes)) => bytes,
         _ => return Err((CloseReason::Malformed("hello ack".into()), Some(send))),
     };
-    // The lane's stream limits and window apply from here on; for a
-    // connection without a certificate, from its `BindAck` (task-d122).
+    // The lane's stream limits and connection windows apply from here on;
+    // for a connection without a certificate, from its `BindAck`
+    // (task-d122). The per-stream receive window stays the handshake's
+    // (#312 finding 4).
     if unbound.is_none() {
         lane::apply_to_connection(conn, &shared.limits.lanes[lane.index()]);
     }

@@ -293,6 +293,7 @@ fn manifest_with_voter_keys(
         admin: hex(&PrincipalId([0xa; 16]).0),
         protocol_version: 1,
         features: Vec::new(),
+        restores: None,
     };
     (manifest, certs, keys)
 }
@@ -1218,4 +1219,125 @@ fn a_feature_that_cannot_be_active_from_genesis_is_refused() {
     // The caller's versions are read on every branch: a feature-bearing
     // manifest is refused by a caller that doesn't read its version.
     assert_eq!(verify_genesis(&signed, &pinned(&admin), &[99]), unsupported);
+}
+
+/// The builds from before a successor's genesis could name its backup.
+const BEFORE_RESTORE_MARKER: &[u32] = &[
+    coord_membership::PROTOCOL_VERSION,
+    coord_membership::FEATURES_PROTOCOL_VERSION,
+];
+
+/// A restored successor's genesis names the backup it restores, at a
+/// version of its own that a build from before the marker refuses, so
+/// no build drops the marker and `init`s an empty voter beside restored
+/// ones (#390). A manifest that names none keeps its digest.
+#[test]
+fn a_successors_genesis_names_its_backup_at_a_version_of_its_own() {
+    let admin = admin_key();
+    let mut issuer = build_issuer();
+    let (manifest, _) = manifest_with_voters(&mut issuer, &admin);
+    let value = serde_json::to_value(&manifest).unwrap();
+    assert!(
+        value.get("restores").is_none(),
+        "an absent marker is serialized, and every pinned digest moves"
+    );
+    let read: GenesisManifest = serde_json::from_value(value).unwrap();
+    assert_eq!(read.digest(), manifest.digest());
+
+    let abandoned = ClusterId([0x0b; 16]);
+    let root = Digest32([0x5a; 32]);
+    let marker = coord_membership::RestoreMarker::new(abandoned, &root);
+    assert_eq!(marker.abandoned_id(), Some(abandoned));
+    assert_eq!(marker.backup_root(), Some(root));
+    let mut successor = manifest.clone();
+    successor.restores = Some(marker.clone());
+    successor.protocol_version = coord_membership::RESTORE_PROTOCOL_VERSION;
+    assert_ne!(successor.digest(), manifest.digest());
+    let signed = sign_genesis(&successor, &admin.enc).unwrap();
+    let verified = verify_genesis(&signed, &pinned(&admin), THIS_BUILD).unwrap();
+    assert_eq!(verified.restores, Some(marker.clone()));
+
+    // With features too: the marker's version carries them as well.
+    let mut both = successor.clone();
+    both.features = vec!["release-at-execution".into()];
+    let signed = sign_genesis(&both, &admin.enc).unwrap();
+    assert_eq!(
+        verify_genesis(&signed, &pinned(&admin), THIS_BUILD).unwrap(),
+        both
+    );
+
+    // A build from before the marker drops the unknown key and is left
+    // with a version it doesn't read, so it pins nothing.
+    let signed = sign_genesis(&successor, &admin.enc).unwrap();
+    assert_eq!(
+        verify_genesis(&signed, &pinned(&admin), BEFORE_RESTORE_MARKER),
+        Err(GenesisError::UnsupportedProtocol {
+            version: coord_membership::RESTORE_PROTOCOL_VERSION,
+        })
+    );
+
+    // Each version has one meaning: the marker at another version, and
+    // the marker's version without it, are neither signed nor verified.
+    let mut low = successor.clone();
+    for version in [
+        coord_membership::PROTOCOL_VERSION,
+        coord_membership::FEATURES_PROTOCOL_VERSION,
+    ] {
+        low.protocol_version = version;
+        let refused = Err(GenesisError::RestoreVersion {
+            version,
+            names_backup: true,
+        });
+        assert_eq!(sign_genesis(&low, &admin.enc).map(|_| ()), refused);
+        let signed = sign_unchecked(&low, &admin.enc);
+        assert_eq!(
+            verify_genesis(&signed, &pinned(&admin), THIS_BUILD).map(|_| ()),
+            refused
+        );
+    }
+    let mut bare = manifest.clone();
+    bare.protocol_version = coord_membership::RESTORE_PROTOCOL_VERSION;
+    let refused = Err(GenesisError::RestoreVersion {
+        version: coord_membership::RESTORE_PROTOCOL_VERSION,
+        names_backup: false,
+    });
+    assert_eq!(sign_genesis(&bare, &admin.enc).map(|_| ()), refused);
+    let signed = sign_unchecked(&bare, &admin.enc);
+    assert_eq!(
+        verify_genesis(&signed, &pinned(&admin), THIS_BUILD).map(|_| ()),
+        refused
+    );
+
+    // A marker that doesn't parse, or that names the successor itself as
+    // abandoned, is no marker.
+    for broken in [
+        coord_membership::RestoreMarker {
+            abandoned: "0b".into(),
+            backup: marker.backup.clone(),
+        },
+        coord_membership::RestoreMarker {
+            abandoned: marker.abandoned.clone(),
+            backup: "5a5a".into(),
+        },
+        coord_membership::RestoreMarker::new(successor.cluster_id().unwrap(), &root),
+        // The same bytes in uppercase: `restore` compares the marker as
+        // written, so only its lowercase spelling is a marker (#399
+        // review).
+        coord_membership::RestoreMarker {
+            abandoned: marker.abandoned.to_uppercase(),
+            backup: marker.backup.clone(),
+        },
+        coord_membership::RestoreMarker {
+            abandoned: marker.abandoned.clone(),
+            backup: marker.backup.to_uppercase(),
+        },
+    ] {
+        let mut named = successor.clone();
+        named.restores = Some(broken);
+        let signed = sign_genesis(&named, &admin.enc).unwrap();
+        assert_eq!(
+            verify_genesis(&signed, &pinned(&admin), THIS_BUILD),
+            Err(GenesisError::Invalid)
+        );
+    }
 }
