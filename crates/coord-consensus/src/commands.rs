@@ -33,7 +33,7 @@ use coord_types::identity::Digest32;
 use coord_types::ids::Ballot;
 use serde::{Deserialize, Serialize};
 
-use crate::digest::{self, DigestSet};
+use crate::digest::{self, DigestMap, DigestSet};
 use crate::graph::{ClosureCursor, ClosureProgress, PathLog, Position, combined_path};
 use crate::phase::{GuardViolation, Phase, guard_accept, guard_commit, guard_execute};
 
@@ -259,10 +259,131 @@ pub struct TableWaits {
     pub oldest: Option<(CommandId, TableWait)>,
 }
 
+/// The command table's records in one vector of slots, reached through a
+/// digest index (task-d128, TIP-0001 P2a): a lookup is one probe of the
+/// index and one load, where the ordered map walked a tree of 32-byte
+/// keys. A slot is local to this replica and to this process: it never
+/// leaves the slab, in a frame, a record, a row or an image, and nothing
+/// holds one past the call that read it, so a freed slot is reused
+/// without a generation. Every walk a caller sees is in identity order
+/// ([`CommandSlab::iter`]), so `digest.rs`'s rule holds.
+#[derive(Clone, Debug)]
+struct CommandSlab {
+    index: DigestMap<CommandId, u32>,
+    slots: Vec<Option<(CommandId, CommandRecord)>>,
+    free: Vec<u32>,
+}
+
+impl Default for CommandSlab {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl CommandSlab {
+    fn new() -> Self {
+        Self {
+            index: digest::map(),
+            slots: Vec::new(),
+            free: Vec::new(),
+        }
+    }
+
+    fn get(&self, command: &CommandId) -> Option<&CommandRecord> {
+        let &slot = self.index.get(command)?;
+        self.slots[slot as usize].as_ref().map(|(_, r)| r)
+    }
+
+    fn get_mut(&mut self, command: &CommandId) -> Option<&mut CommandRecord> {
+        let &slot = self.index.get(command)?;
+        self.slots[slot as usize].as_mut().map(|(_, r)| r)
+    }
+
+    fn contains_key(&self, command: &CommandId) -> bool {
+        self.index.contains_key(command)
+    }
+
+    fn insert(&mut self, command: CommandId, record: CommandRecord) -> Option<CommandRecord> {
+        if let Some(&slot) = self.index.get(&command) {
+            let slot_entry = self.slots[slot as usize].as_mut().expect("indexed slot");
+            Some(core::mem::replace(&mut slot_entry.1, record))
+        } else {
+            let slot = if let Some(slot) = self.free.pop() {
+                self.slots[slot as usize] = Some((command, record));
+                slot
+            } else {
+                let slot = self.slots.len() as u32;
+                self.slots.push(Some((command, record)));
+                slot
+            };
+            self.index.insert(command, slot);
+            None
+        }
+    }
+
+    fn or_insert_with(
+        &mut self,
+        command: CommandId,
+        f: impl FnOnce() -> CommandRecord,
+    ) -> &mut CommandRecord {
+        let slot = if let Some(&slot) = self.index.get(&command) {
+            slot
+        } else {
+            let record = f();
+            let slot = if let Some(slot) = self.free.pop() {
+                self.slots[slot as usize] = Some((command, record));
+                slot
+            } else {
+                let slot = self.slots.len() as u32;
+                self.slots.push(Some((command, record)));
+                slot
+            };
+            self.index.insert(command, slot);
+            slot
+        };
+        &mut self.slots[slot as usize].as_mut().expect("indexed").1
+    }
+
+    fn remove(&mut self, command: &CommandId) -> Option<CommandRecord> {
+        let slot = self.index.remove(command)?;
+        let (_, record) = self.slots[slot as usize].take().expect("indexed");
+        self.free.push(slot);
+        Some(record)
+    }
+
+    fn len(&self) -> usize {
+        self.index.len()
+    }
+
+    fn is_empty(&self) -> bool {
+        self.index.is_empty()
+    }
+
+    /// Every record in identity order, as the ordered map this slab
+    /// replaced gave them: what a caller sees, or acts on in turn, is
+    /// never in slot order (task-d128). A cold path's cost: one sort.
+    fn iter(&self) -> impl Iterator<Item = (&CommandId, &CommandRecord)> {
+        let mut sorted: Vec<(&CommandId, &CommandRecord)> = self.unordered().collect();
+        sorted.sort_unstable_by_key(|(c, _)| *c);
+        sorted.into_iter()
+    }
+
+    /// Every record in slot order, for a count or a minimum over a total
+    /// key only: nothing that follows from it may depend on the order.
+    fn unordered(&self) -> impl Iterator<Item = (&CommandId, &CommandRecord)> {
+        self.slots.iter().flatten().map(|(c, r)| (c, r))
+    }
+
+    /// Every record in slot order: for counts only.
+    fn values(&self) -> impl Iterator<Item = &CommandRecord> {
+        self.slots.iter().flatten().map(|(_, r)| r)
+    }
+}
+
 /// The command table of one replica in one domain.
 #[derive(Clone, Debug, Default)]
 pub struct CommandTable {
-    records: BTreeMap<CommandId, CommandRecord>,
+    records: CommandSlab,
     keys: BTreeMap<Vec<u8>, KeyState>,
     /// Commands retired after executing: what this replica still
     /// remembers having executed, for the dependency guards.
@@ -326,7 +447,7 @@ pub struct CommandTable {
     /// Entered where a record reaches ACCEPT ([`CommandTable::accept`],
     /// [`CommandTable::restore`]); left lazily, by
     /// [`CommandTable::in_accept`].
-    accepted: BTreeSet<CommandId>,
+    accepted: DigestSet<CommandId>,
     /// Every command whose record is at COMMIT with its payload and every
     /// dependency executed: what the next command to execute is chosen
     /// from (task-d107). Exact: entered only when a record is examined
@@ -348,7 +469,7 @@ pub struct CommandTable {
     /// waiting on its next dependency not executed; nothing else looks at
     /// them. Left lazily: a waiter restored executed meanwhile is dropped
     /// when its dependency wakes it.
-    waiting: BTreeMap<CommandId, Vec<CommandId>>,
+    waiting: DigestMap<CommandId, Vec<CommandId>>,
     /// How many records hold their payload below EXECUTED (task-d107):
     /// whether this replica holds work it has not executed, without a
     /// walk of the table, whose executed records stay until reclaimed.
@@ -361,7 +482,7 @@ pub struct CommandTable {
     /// command, retired ones included, the cost `history` already pays
     /// (task-d71). Execution is one order at every voter, so a candidate
     /// reads it for every voter's.
-    execution_order: BTreeMap<CommandId, u64>,
+    execution_order: DigestMap<CommandId, u64>,
     /// How many of `execution_order`'s ordinals this replica's journal
     /// holds the execution of, once its owner tracks it
     /// ([`CommandTable::track_execution_durability`], task-d90). `None`:
@@ -384,14 +505,14 @@ pub struct CommandTable {
     /// lost group: no execution of these may be counted durable, which
     /// [`CommandTable::executions_durable_except`] asserts. Kept in the
     /// table so the check survives a change of role.
-    executed_over_failed: BTreeSet<CommandId>,
+    executed_over_failed: DigestSet<CommandId>,
 }
 
 impl CommandTable {
     /// Unbounded table.
     pub fn new() -> Self {
         CommandTable {
-            records: BTreeMap::new(),
+            records: CommandSlab::new(),
             keys: BTreeMap::new(),
             executed: digest::set(),
             retired: VecDeque::new(),
@@ -404,22 +525,22 @@ impl CommandTable {
             unretired: VecDeque::new(),
             raised: None,
             moved: None,
-            accepted: BTreeSet::new(),
+            accepted: digest::set(),
             ready: BTreeSet::new(),
-            waiting: BTreeMap::new(),
+            waiting: digest::map(),
             unexecuted: 0,
             #[cfg(test)]
             examined: core::cell::Cell::new(0),
-            execution_order: BTreeMap::new(),
+            execution_order: digest::map(),
             durable_executions: None,
-            executed_over_failed: BTreeSet::new(),
+            executed_over_failed: digest::set(),
         }
     }
 
     /// A table admitting at most `capacity` records (placeholders included).
     pub fn with_capacity(capacity: usize) -> Self {
         CommandTable {
-            records: BTreeMap::new(),
+            records: CommandSlab::new(),
             keys: BTreeMap::new(),
             executed: digest::set(),
             retired: VecDeque::new(),
@@ -432,15 +553,15 @@ impl CommandTable {
             unretired: VecDeque::new(),
             raised: None,
             moved: None,
-            accepted: BTreeSet::new(),
+            accepted: digest::set(),
             ready: BTreeSet::new(),
-            waiting: BTreeMap::new(),
+            waiting: digest::map(),
             unexecuted: 0,
             #[cfg(test)]
             examined: core::cell::Cell::new(0),
-            execution_order: BTreeMap::new(),
+            execution_order: digest::map(),
             durable_executions: None,
-            executed_over_failed: BTreeSet::new(),
+            executed_over_failed: digest::set(),
         }
     }
 
@@ -454,7 +575,7 @@ impl CommandTable {
         records: impl IntoIterator<Item = (CommandId, CommandRecord)>,
     ) -> Self {
         let mut table = CommandTable {
-            records: BTreeMap::new(),
+            records: CommandSlab::new(),
             keys: BTreeMap::new(),
             executed: digest::set(),
             retired: VecDeque::new(),
@@ -467,15 +588,15 @@ impl CommandTable {
             unretired: VecDeque::new(),
             raised: None,
             moved: None,
-            accepted: BTreeSet::new(),
+            accepted: digest::set(),
             ready: BTreeSet::new(),
-            waiting: BTreeMap::new(),
+            waiting: digest::map(),
             unexecuted: 0,
             #[cfg(test)]
             examined: core::cell::Cell::new(0),
-            execution_order: BTreeMap::new(),
+            execution_order: digest::map(),
             durable_executions: None,
-            executed_over_failed: BTreeSet::new(),
+            executed_over_failed: digest::set(),
         };
         let mut committed = Vec::new();
         for (c, r) in records {
@@ -497,7 +618,7 @@ impl CommandTable {
             table.examine(c);
         }
         let mut per_key: BTreeMap<Vec<u8>, Vec<CommandId>> = BTreeMap::new();
-        for (c, r) in &table.records {
+        for (c, r) in table.records.iter() {
             if r.payload.is_none() {
                 continue;
             }
@@ -508,7 +629,7 @@ impl CommandTable {
         for (key, members) in per_key {
             let depended: alloc::collections::BTreeSet<CommandId> = members
                 .iter()
-                .flat_map(|c| table.records[c].deps.iter().copied())
+                .flat_map(|c| table.records.get(c).expect("restored").deps.iter().copied())
                 .collect();
             let last = members
                 .iter()
@@ -517,7 +638,10 @@ impl CommandTable {
                 .max();
             let mut state = KeyState::default();
             if let Some(last) = last {
-                let digest = table.records[&last]
+                let digest = table
+                    .records
+                    .get(&last)
+                    .expect("restored")
                     .paths
                     .iter()
                     .find(|(k, _)| *k == key)
@@ -593,17 +717,15 @@ impl CommandTable {
     /// entry silently, so only catch-up could bring it in.
     pub fn expect_beyond_capacity(&mut self, command: CommandId) {
         self.raise(command);
-        self.records
-            .entry(command)
-            .or_insert_with(|| CommandRecord {
-                phase: Phase::Start,
-                deps: Vec::new(),
-                keys: Vec::new(),
-                payload: None,
-                paths: Vec::new(),
-                synced_seq: None,
-                path: crate::graph::empty_path(),
-            });
+        self.records.or_insert_with(command, || CommandRecord {
+            phase: Phase::Start,
+            deps: Vec::new(),
+            keys: Vec::new(),
+            payload: None,
+            paths: Vec::new(),
+            synced_seq: None,
+            path: crate::graph::empty_path(),
+        });
     }
 
     /// The commands this table holds undecided: in START, PRE-ACCEPT or
@@ -1202,9 +1324,11 @@ impl CommandTable {
     /// A table full of commands that cannot execute names, here, the one
     /// they are all behind.
     pub fn waits(&self, order: impl Fn(&CommandId) -> Option<u64>) -> TableWaits {
+        // A minimum over a total key (the identity breaks every tie):
+        // the slab's order cannot change it.
         let oldest = self
             .records
-            .iter()
+            .unordered()
             .filter(|(_, r)| r.phase < Phase::Executed)
             .min_by_key(|(c, _)| (order(c).map_or((1, 0), |s| (0, s)), **c))
             .map(|(command, record)| {
@@ -1288,14 +1412,21 @@ impl CommandTable {
         // since the learner asks on every vote and storage event
         // (task-d60, step 4).
         debug_assert!(
-            self.records
-                .iter()
-                .filter(|(_, r)| r.phase == Phase::Accept)
-                .map(|(c, _)| c)
-                .eq(self.accepted.iter()),
+            {
+                let expected: BTreeSet<&CommandId> = self
+                    .records
+                    .iter()
+                    .filter(|(_, r)| r.phase == Phase::Accept)
+                    .map(|(c, _)| c)
+                    .collect();
+                let actual: BTreeSet<&CommandId> = self.accepted.iter().collect();
+                expected == actual
+            },
             "the learner's set is not exactly the records at ACCEPT"
         );
-        self.accepted.iter().copied().collect()
+        let mut out: Vec<CommandId> = self.accepted.iter().copied().collect();
+        out.sort();
+        out
     }
 
     /// Make `command` the latest command on `key`: the next command
