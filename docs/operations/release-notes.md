@@ -142,6 +142,23 @@ These are the limits alpha ships with. Each has its own entry below.
     refused while it does. Clients with a certificate,
     and the voters' own traffic, are not affected. See "clients are
     trusted".
+13. **A range read over more than 10,000 live keys fails.** It is
+    refused as "view too large", whatever its page size, and a
+    count-only read is refused the same way: the read loads every live
+    key in the range into one view, and a view is held to the schema's
+    budget of 10,000 rows and 16 MiB, the same on every voter. So with
+    more than 10,000 objects of one type, Kubernetes cannot list or
+    re-list that type across all namespaces through this edge. A create
+    can still succeed past that point, since it reads only its own key,
+    so the first sign can be a failed re-list (found by T5's
+    certification, #394).
+    10,000 is a ceiling, not a guarantee: a read at an explicit
+    revision is charged both the keys live now and the keys live at
+    that revision, so 5,001 keys now and 5,001 at revision R are
+    refused (10,002 rows). The Kubernetes edge reads every page after
+    the first at the first page's revision, so a paged list of a range
+    that is changing can fail below 10,000 keys. Beta reads only the
+    page and counts the rest without loading it (#390).
 
 Alpha is not at performance parity with etcd. The owner ruled that the
 gap does not block alpha.
