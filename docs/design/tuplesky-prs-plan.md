@@ -4226,7 +4226,7 @@ The change, in two steps:
 ### task-d86: Fewer projection commits per command
 
 **Prerequisites:** task-d48, task-d52, task-d72.  
-**Design:** Section 17.3.4 (amended by this task only if a commit cadence reaches `strict`).
+**Design:** Section 17.3.4 (amended by this task's next step: the hold under `strict`).
 
 **Implement:** Locally the materializer is a fifth of each node, 54 to 60% of it in redb's commit and 8 to 10% in its freed-page bookkeeping (task-d72's profile), so its cost is per commit far more than per record. At the register row a commit holds about 2.4 commands (task-d75's counters).
 - **First, the runner's group sizes (#174 review):** commands an append and a commit at each voter, from the #173 carry's `metrics` lines (`executed`, `journal_appends`, `projection_commits`), with no new run. An append takes about 2.3 ms on the runner's disk, so groups may already be larger there than tmpfs's 2.2 and 2.4.
@@ -4241,7 +4241,7 @@ The change, in two steps:
   - **task-d75's settle read** (`settle_from_records`) finds an execution record only once a commit makes it visible. A half-established entry it finds no record for asks for the next commit, so an entry whose half was lost waits for no deferral.
 - **What it is expected to move (#174 review):** 0.15 to 0.3 ms of CPU an operation at the register row.
 - **Built: the commit hold (replay only, with a materializer).**
-  - **What it does:** a domain's records owed to the materializer are held for one larger commit until 32 are pending, 5 ms have passed since the first, or something that reads the projection asks (`[journal] projection_commit_records` and `projection_commit_ms`; zero for either holds nothing). It is refused under `strict`, so Section 17.3.4 is not amended.
+  - **What it does:** a domain's records owed to the materializer are held for one larger commit until 32 are pending, 5 ms have passed since the first, or something that reads the projection asks (`[journal] projection_commit_records` and `projection_commit_ms`; zero for either holds nothing). It was refused under `strict` until this task's next step (below), which amends Section 17.3.4.
   - **What asks:**
     - a barrier read due and not yet answerable;
     - a release published again (task-d100, step A);
@@ -4298,6 +4298,7 @@ The change, in two steps:
   - **The step:** first amend Section 17.3.4. Under `strict`, a commit may wait out the hold, and every commit it makes is still `Immediate`. `Materialized` and the gate still move only once that commit's sync returns. Whatever waits on a record asks for the commit, as under replay, so the hold bounds only what nobody waits on, and a crash replays at most the held records from the journal. Then lift the three checks, and flip `replay_profile.rs`'s refusal test into a strict hold test. Add strict-with-hold cells to task-j05's crash matrix, and run a strict faults run on the runner.
   - **Acceptance:** three pairs on the runner under `strict`. The materializer's CPU per operation and the servers' CPU fall, and the 1- and 5-caller p50 does not rise by more than the hold's wait.
   - **Deferred (Dec 12, the owner's call).** The code is small, but the step also needs Section 17.3.4's amendment and strict crash cells, and it helps only nodes that name `strict`, which is no longer the default (task-j06). task-d126, which helps both profiles, goes first. The step stays as written here for when `strict`'s cost is next read.
+  - **Taken (Dec 14, #390's milestone-1 work, after task-d126 through task-d130).** Section 17.3.4 is amended (the hold under `strict`). `hold_projection_commits` no longer refuses `strict` (`HoldUnderStrict` is gone), `held_hold` and the flush take the hold under either profile with a materializer, `JournalConfig::projection_commit_hold` no longer asks for `replay`, and `coordd` sets the hold under either profile. `replay_profile.rs`'s refusal test became `under_strict_the_hold_holds_and_every_commit_it_lets_out_is_durable`, beside `records_held_at_a_crash_under_strict_are_replayed_from_the_journal` and `the_hold_holds_nothing_without_a_materializer`. The runner's readings are recorded below when its pairs are read.
 
 **Acceptance:** The runner's group sizes and the reading recorded first. Model tests: a command planned after a deferred commit sees the earlier groups' writes, a retry is answered from a deferred group's binding, and a half-established entry's record is found within one commit. A local pair: commits a command and the materializer's CPU an operation fall, and no read, watch or event waits longer than the bound. The storage crash tests across a deferred commit, at every cut. Its runner pair is read in the batch job (task-d72).
 
