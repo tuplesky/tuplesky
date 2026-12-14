@@ -21,7 +21,10 @@
 //!   ([`versions_at`]).
 //!
 //! A version removed from the index (an event row compaction deleted)
-//! is superseded below the floor, so no read at or above the floor wants it.
+//! is superseded below the floor that compaction ran under, so no read at
+//! or above that floor wants it. The index keeps the highest such floor
+//! whose removals it has published ([`KvIndex::collected`]), and serves a
+//! read from its versions only at or above it (task-d114).
 
 use std::collections::BTreeMap;
 use std::num::NonZeroU32;
@@ -74,9 +77,21 @@ pub struct KvIndex {
     /// floor as any view would; below it, a view pinned before compaction
     /// may hold versions the index has dropped.
     floor: Option<KvRevision>,
+    /// The effective floor of the newest compaction batch whose removals
+    /// are published here (task-d114). A version the index dropped is
+    /// superseded at or below it, so the index answers every read at or
+    /// above it as any view would. An index built from a view's rows
+    /// takes the floor the view's last batch recorded: it isn't needed
+    /// there, since the index then holds what the view holds, but the
+    /// index the materializer keeps is then the one a build makes.
+    collected: Option<KvRevision>,
     versions: usize,
     key_bytes: usize,
 }
+
+/// `meta_v1` field a compaction batch writes its effective floor to when
+/// it deletes an event row (`compaction::GC_COLLECTED_FIELD`).
+pub const GC_COLLECTED_FIELD: &[u8] = b"gc_collected";
 
 impl KvIndex {
     /// Build the index from `view`'s event rows, through its KV revision.
@@ -94,6 +109,7 @@ impl KvIndex {
         index.publish(delta);
         index.through = through_of(view)?;
         index.floor = Some(codecs::read_retention_floor(view)?);
+        index.collected = collected_of(view)?;
         Ok(index)
     }
 
@@ -115,6 +131,7 @@ impl KvIndex {
         index.publish(delta);
         index.through = through_of(view)?.map(|t| t.min(floor));
         index.floor = Some(codecs::read_retention_floor(view)?);
+        index.collected = collected_of(view)?;
         Ok(index)
     }
 
@@ -172,6 +189,9 @@ impl KvIndex {
         if let Some(floor) = delta.floor {
             self.floor = Some(self.floor.map_or(floor, |f| f.max(floor)));
         }
+        if let Some(collected) = delta.collected {
+            self.collected = Some(self.collected.map_or(collected, |c| c.max(collected)));
+        }
     }
 
     /// Drop everything (a quarantined store; the next open rebuilds it).
@@ -187,6 +207,13 @@ impl KvIndex {
     /// The retention floor of the newest commit published.
     pub fn floor(&self) -> KvRevision {
         self.floor.unwrap_or(KvRevision::ZERO)
+    }
+
+    /// The effective floor of the newest compaction batch whose removals
+    /// are published (task-d114): the index answers a read at or above
+    /// it from its versions.
+    pub fn collected(&self) -> KvRevision {
+        self.collected.unwrap_or(KvRevision::ZERO)
     }
 
     /// Retained versions held.
@@ -236,6 +263,64 @@ impl KvIndex {
                 let n = versions.partition_point(|v| v.revision <= at);
                 (n > 0).then(|| (key.as_slice(), versions[n - 1]))
             })
+    }
+
+    /// [`KvIndex::newest_at`] for one take of a bounded read (task-d114):
+    /// it visits at most `max` of the index's keys from `start`, whatever
+    /// their versions, and returns the ones with a version at or below
+    /// `at`, the last key it visited, and whether it reached `upper`. A
+    /// read at a revision below most keys' first version visits as many
+    /// keys a take as one that keeps them all (review on #414).
+    pub fn newest_at_bounded(
+        &self,
+        namespace: NamespaceId,
+        start: Bound<&[u8]>,
+        upper: Bound<&[u8]>,
+        at: KvRevision,
+        max: usize,
+    ) -> Take {
+        let past_upper = |key: &[u8]| match upper {
+            Bound::Included(u) => key > u,
+            Bound::Excluded(u) => key >= u,
+            Bound::Unbounded => false,
+        };
+        let lower = match start {
+            Bound::Included(k) if past_upper(k) => return Take::past_end(),
+            Bound::Included(k) => Bound::Included((namespace, k.to_vec())),
+            // Past an inclusive end, or at an exclusive one, nothing is
+            // left: the range below would start past its end.
+            Bound::Excluded(k)
+                if past_upper(k) || matches!(upper, Bound::Included(u) if k >= u) =>
+            {
+                return Take::past_end();
+            }
+            Bound::Excluded(k) => Bound::Excluded((namespace, k.to_vec())),
+            Bound::Unbounded => Bound::Included((namespace, Vec::new())),
+        };
+        let upper = match upper {
+            Bound::Included(k) => Bound::Included((namespace, k.to_vec())),
+            Bound::Excluded(k) => Bound::Excluded((namespace, k.to_vec())),
+            Bound::Unbounded => match next_namespace(namespace) {
+                Some(next) => Bound::Excluded((next, Vec::new())),
+                None => Bound::Unbounded,
+            },
+        };
+        let mut found = Vec::new();
+        let mut last = None;
+        let mut visited = 0;
+        for ((_, key), versions) in self.keys.range((lower, upper)).take(max) {
+            visited += 1;
+            let n = versions.partition_point(|v| v.revision <= at);
+            if n > 0 {
+                found.push((key.clone(), versions[n - 1]));
+            }
+            last = Some(key);
+        }
+        Take {
+            found,
+            last: last.cloned(),
+            done: visited < max,
+        }
     }
 
     /// Whether the event row (`key`, `value`), below `floor`, stays when
@@ -294,6 +379,7 @@ pub struct KvDelta {
     removed: Vec<(NamespaceId, Vec<u8>, Version)>,
     through: Option<KvRevision>,
     floor: Option<KvRevision>,
+    collected: Option<KvRevision>,
 }
 
 impl KvDelta {
@@ -303,6 +389,7 @@ impl KvDelta {
             && self.removed.is_empty()
             && self.through.is_none()
             && self.floor.is_none()
+            && self.collected.is_none()
     }
 
     /// Take `update` into the delta, before it is written. A deleted event
@@ -339,6 +426,13 @@ impl KvDelta {
             let floor = KvRevision::new(codecs::decode_counter(value)?)
                 .map_err(|_| EngineError::new(ErrorClass::Corrupt, "retention floor"))?;
             self.floor = Some(self.floor.map_or(floor, |f| f.max(floor)));
+        } else if update.collection == Collection::MetaV1.id()
+            && update.key == GC_COLLECTED_FIELD
+            && let Some(value) = &update.value
+        {
+            let collected = KvRevision::new(codecs::decode_counter(value)?)
+                .map_err(|_| EngineError::new(ErrorClass::Corrupt, "collected floor"))?;
+            self.collected = Some(self.collected.map_or(collected, |c| c.max(collected)));
         }
         Ok(())
     }
@@ -366,6 +460,9 @@ impl KvDelta {
         if let Some(f) = later.floor {
             self.floor = Some(self.floor.map_or(f, |s| s.max(f)));
         }
+        if let Some(c) = later.collected {
+            self.collected = Some(self.collected.map_or(c, |s| s.max(c)));
+        }
     }
 }
 
@@ -373,6 +470,15 @@ fn decode_row(key: &[u8], value: &[u8]) -> Result<(NamespaceId, Vec<u8>, Version
     let (revision, ordinal) = codecs::decode_event_key(key)?;
     let record = codecs::decode_event(value)?;
     Ok((record.namespace, record.key, Version { revision, ordinal }))
+}
+
+fn collected_of<V: OrderedRead>(view: &V) -> Result<Option<KvRevision>, EngineError> {
+    match view.get(Collection::MetaV1.id(), GC_COLLECTED_FIELD)? {
+        Some(value) => KvRevision::new(codecs::decode_counter(&value)?)
+            .map(Some)
+            .map_err(|_| EngineError::new(ErrorClass::Corrupt, "collected floor")),
+        None => Ok(None),
+    }
 }
 
 fn through_of<V: OrderedRead>(view: &V) -> Result<Option<KvRevision>, EngineError> {
@@ -420,92 +526,207 @@ fn scan_events<V: OrderedRead>(
     }
 }
 
+/// One take of a bounded read ([`KvIndex::newest_at_bounded`]).
+#[derive(Debug, Default)]
+pub struct Take {
+    /// The keys visited that have a version at or below the read's
+    /// revision, with that version, in key order.
+    pub found: Vec<(Vec<u8>, Version)>,
+    /// The last key visited, kept or not: the next take starts after it.
+    pub last: Option<Vec<u8>>,
+    /// Whether the take reached the end of the range.
+    pub done: bool,
+}
+
+impl Take {
+    fn past_end() -> Self {
+        Take {
+            done: true,
+            ..Take::default()
+        }
+    }
+}
+
 /// What a key holds at a revision: its entry, or nothing (never written,
 /// or deleted).
 pub type Chosen = Option<coord_state::KvEntry>;
 
+/// Keys of the index a read visits under one hold of its lock
+/// (task-d114), whether it keeps them or not: the read drops the lock
+/// before it fetches their event rows, so a slow read doesn't hold off a
+/// publication.
+pub const TAKE_KEYS: usize = 256;
+
 /// Hand each key of `namespace` in `[lower, upper)` with what it holds at
-/// `at` to `each`, in key order, read through `index` and `view`'s event
-/// rows: the index's versions up to its [`KvIndex::through`], the view's
-/// own event rows above it (an overlay, or commits the index has not been
-/// handed yet). Each chosen version's event row is read as it is handed
-/// on, so `each` returning `false` (or an error) stops the read there: a
-/// caller's budget bounds the rows read, not only the rows kept.
+/// `at` to `each`, in key order, read through the index `take` lends and
+/// `view`'s event rows: the index's versions up to its
+/// [`KvIndex::through`], the view's own event rows above it (an overlay,
+/// or commits the index has not been handed yet). Each chosen version's
+/// event row is read as it is handed on, so `each` returning `false` (or
+/// an error) stops the read there: a caller's budget bounds the rows read,
+/// not only the rows kept.
 ///
-/// The index serves a read at `at` only at or above its
-/// [`KvIndex::floor`]. Below it, compaction may have removed a version
-/// that `view`, pinned before it, still holds; such a read takes every
-/// event row of `view` at or below `at` instead.
+/// The index is taken for [`TAKE_KEYS`] keys at a time and let go before
+/// their rows are read (task-d114), so a publication can land between two
+/// takes. What it changes is never a version this read chooses: what it
+/// adds is above the view, so above `at`, and what it removes is
+/// superseded at or below [`KvIndex::collected`].
+///
+/// The index serves a read at `at` only while `at` is at or above
+/// [`KvIndex::collected`]: below it, compaction has removed versions that
+/// `view`, pinned before, still holds. Such a read takes the view's own
+/// event rows at or below `at` instead, from the start or, when a batch
+/// published between two takes passed `at`, for the keys not handed on
+/// yet.
 ///
 /// A key whose newest version at or below `at` is a delete is reported
 /// with `None`; the caller decides whether to keep it.
-pub fn versions_at<V: OrderedRead, E: From<EngineError>>(
-    index: &KvIndex,
+pub fn versions_at<I, V, E>(
+    mut take: impl FnMut() -> I,
     view: &V,
     namespace: NamespaceId,
     lower: &[u8],
     upper: Bound<&[u8]>,
     at: KvRevision,
     mut each: impl FnMut(Vec<u8>, Chosen) -> Result<bool, E>,
-) -> Result<(), E> {
-    let usable = index.through().is_some() && at >= index.floor();
-    // The view's event rows the index doesn't cover, up to `at`: each
-    // key's newest version among them. They are above anything the index
-    // holds for this read, so they take its place.
-    let from = match index.through() {
-        _ if !usable => Some(Bound::Unbounded),
-        Some(t) if t >= at => None,
-        Some(t) => Some(Bound::Excluded(codecs::event_key(t, u32::MAX))),
-        None => Some(Bound::Unbounded),
-    };
+) -> Result<(), E>
+where
+    I: std::ops::Deref<Target = KvIndex>,
+    V: OrderedRead,
+    E: From<EngineError>,
+{
+    let mut taken: std::collections::VecDeque<(Vec<u8>, Version)> =
+        std::collections::VecDeque::new();
+    let mut index_done = false;
+    // The last key a take visited, kept or not: the next take starts
+    // after it. `handed` is the last key handed on, for the overlay's
+    // order and the fallback to the view.
+    let mut visited: Option<Vec<u8>> = None;
+    let mut handed: Option<Vec<u8>> = None;
+    // The view's event rows the index didn't cover at the first take, up
+    // to `at`: each key's newest version among them. A later take may
+    // cover some of them too, and the newer of the two is the key's.
+    let mut overlay: Option<
+        std::iter::Peekable<std::collections::btree_map::IntoIter<Vec<u8>, Version>>,
+    > = None;
+    loop {
+        if taken.is_empty() && !index_done {
+            let index = take();
+            let through = match index.through() {
+                Some(t) if at >= index.collected() => t,
+                _ => {
+                    drop(index);
+                    return from_view(view, namespace, lower, upper, at, handed.as_deref(), each);
+                }
+            };
+            let start = match &visited {
+                Some(key) => Bound::Excluded(key.as_slice()),
+                None => Bound::Included(lower),
+            };
+            let take = index.newest_at_bounded(namespace, start, upper, through.min(at), TAKE_KEYS);
+            drop(index);
+            taken.extend(take.found);
+            index_done = take.done;
+            if take.last.is_some() {
+                visited = take.last;
+            }
+            if overlay.is_none() {
+                let laid = if through >= at {
+                    BTreeMap::new()
+                } else {
+                    newest_in_view(
+                        view,
+                        namespace,
+                        lower,
+                        upper,
+                        Bound::Excluded(codecs::event_key(through, u32::MAX)),
+                        at,
+                        None,
+                    )?
+                };
+                overlay = Some(laid.into_iter().peekable());
+            }
+        }
+        // A take that visited keys and kept none: the next one comes
+        // before any key of the overlay is handed on, since its keys may
+        // come first.
+        if taken.is_empty() && !index_done {
+            continue;
+        }
+        let overlay = overlay.as_mut().expect("the first take lays it");
+        let (key, version) = match (taken.front(), overlay.peek()) {
+            (None, None) => return Ok(()),
+            (Some((k, _)), Some((o, _))) if k == o => {
+                let (key, indexed) = taken.pop_front().expect("peeked");
+                let (_, laid) = overlay.next().expect("peeked");
+                (key, indexed.max(laid))
+            }
+            (Some((k, _)), Some((o, _))) if k > o => overlay.next().expect("peeked"),
+            (Some(_), _) => taken.pop_front().expect("peeked"),
+            (None, Some(_)) => overlay.next().expect("peeked"),
+        };
+        handed = Some(key.clone());
+        let chosen = read_version(view, namespace, &key, version)?;
+        if !each(key, chosen)? {
+            return Ok(());
+        }
+    }
+}
+
+/// Each key of `namespace` in `[lower, upper)` and after `after`, with its
+/// newest version among `view`'s event rows from `from` through `at`.
+fn newest_in_view<V: OrderedRead>(
+    view: &V,
+    namespace: NamespaceId,
+    lower: &[u8],
+    upper: Bound<&[u8]>,
+    from: Bound<Vec<u8>>,
+    at: KvRevision,
+    after: Option<&[u8]>,
+) -> Result<BTreeMap<Vec<u8>, Version>, EngineError> {
     let in_range = |key: &[u8]| {
         key >= lower
+            && after.is_none_or(|a| key > a)
             && match upper {
                 Bound::Included(u) => key <= u,
                 Bound::Excluded(u) => key < u,
                 Bound::Unbounded => true,
             }
     };
-    let mut overlay: BTreeMap<Vec<u8>, Version> = BTreeMap::new();
-    if let Some(from) = from {
-        let to = Bound::Included(codecs::event_key(at, u32::MAX));
-        scan_events(view, from, to, |row_key, value| {
-            let (revision, ordinal) = codecs::decode_event_key(row_key)?;
-            let record = codecs::decode_event(value)?;
-            if record.namespace == namespace && in_range(&record.key) {
-                let version = Version { revision, ordinal };
-                let slot = overlay.entry(record.key).or_insert(version);
-                *slot = (*slot).max(version);
-            }
-            Ok(())
-        })?;
-    }
-    let covered = index.through().map_or(at, |t| t.min(at));
-    let mut indexed = usable
-        .then(|| index.newest_at(namespace, lower, upper, covered))
-        .into_iter()
-        .flatten()
-        .peekable();
-    let mut overlay = overlay.into_iter().peekable();
-    loop {
-        let (key, version) = match (indexed.peek(), overlay.peek()) {
-            (None, None) => return Ok(()),
-            (Some((k, _)), Some((o, _))) if *k == o.as_slice() => {
-                indexed.next();
-                overlay.next().expect("peeked")
-            }
-            (Some((k, _)), Some((o, _))) if *k > o.as_slice() => overlay.next().expect("peeked"),
-            (Some(_), _) => {
-                let (k, v) = indexed.next().expect("peeked");
-                (k.to_vec(), v)
-            }
-            (None, Some(_)) => overlay.next().expect("peeked"),
-        };
+    let mut newest: BTreeMap<Vec<u8>, Version> = BTreeMap::new();
+    let to = Bound::Included(codecs::event_key(at, u32::MAX));
+    scan_events(view, from, to, |row_key, value| {
+        let (revision, ordinal) = codecs::decode_event_key(row_key)?;
+        let record = codecs::decode_event(value)?;
+        if record.namespace == namespace && in_range(&record.key) {
+            let version = Version { revision, ordinal };
+            let slot = newest.entry(record.key).or_insert(version);
+            *slot = (*slot).max(version);
+        }
+        Ok(())
+    })?;
+    Ok(newest)
+}
+
+/// [`versions_at`] from `view`'s event rows alone, for the keys after
+/// `after`: a read the index can't serve.
+fn from_view<V: OrderedRead, E: From<EngineError>>(
+    view: &V,
+    namespace: NamespaceId,
+    lower: &[u8],
+    upper: Bound<&[u8]>,
+    at: KvRevision,
+    after: Option<&[u8]>,
+    mut each: impl FnMut(Vec<u8>, Chosen) -> Result<bool, E>,
+) -> Result<(), E> {
+    let newest = newest_in_view(view, namespace, lower, upper, Bound::Unbounded, at, after)?;
+    for (key, version) in newest {
         let chosen = read_version(view, namespace, &key, version)?;
         if !each(key, chosen)? {
-            return Ok(());
+            break;
         }
     }
+    Ok(())
 }
 
 /// What the event row of `version` says `key` holds.

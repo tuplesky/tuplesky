@@ -980,6 +980,8 @@ pub struct Domain<P: Persistence> {
     /// under the replay-backed profile, and when one was last asked for
     /// (task-j06). `None` under the strict profile.
     durable_projection: Option<(std::time::Duration, std::time::Instant)>,
+    /// The GC driver (task-d114, design Section 17.5.1).
+    gc: coord_storage::compaction::GcDriver,
     /// The other voters, where this process votes. `None` for a process
     /// that does not, and for a domain with nobody else in it.
     plane: Option<PeerPlane>,
@@ -2041,6 +2043,7 @@ impl<P: Persistence + LocalBaseline> Domain<P> {
             frontend,
             housekeeping: None,
             durable_projection: None,
+            gc: coord_storage::compaction::GcDriver::default(),
             plane: None,
             api_traffic: None,
             links: CollectorLinks::new(Vec::new()),
@@ -2284,6 +2287,16 @@ impl<P: Persistence + LocalBaseline> Domain<P> {
                     sweeps: ledger.sweeps(),
                     entries: maps.total() as u64,
                     largest_map: maps.largest() as u64,
+                }
+            },
+            gc: {
+                let (floor, collected) = voter.node().applier().store().reader().kv_floors();
+                coord_daemon::metrics::Gc {
+                    batches: self.gc.batches,
+                    rows_deleted: self.gc.rows_deleted,
+                    floor: floor.get(),
+                    collected: collected.get(),
+                    done: self.gc.done_at().map_or(0, |done| done.get()),
                 }
             },
             table: {
@@ -4289,11 +4302,23 @@ impl<P: Persistence + LocalBaseline> Domain<P> {
                 store.request_durable_projection();
             }
         }
+        self.collect();
         let Some(mut housekeeping) = self.housekeeping.take() else {
             return;
         };
         self.publish(&mut housekeeping);
         self.housekeeping = Some(housekeeping);
+    }
+
+    /// The GC driver's turn (task-d114, design Section 17.5.1): at most
+    /// one bounded `plan_gc` batch, queued to ride the projection's next
+    /// commit that carries records. A failure is said and left, as the
+    /// checkpoint's is: the rows stay, their cursors with them, and the
+    /// next floor tries again.
+    fn collect(&mut self) {
+        if let Err(e) = self.gc.turn(self.backing.applier_mut().store_mut()) {
+            eprintln!("the GC pass failed: {e}");
+        }
     }
 
     /// The local checkpoint's turn (task-j04, task-d51, task-d66):

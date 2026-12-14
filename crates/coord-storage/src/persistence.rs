@@ -258,6 +258,22 @@ pub trait Persistence {
         Ok(())
     }
 
+    /// Queue a GC batch (task-d114, design Section 17.5.1) to ride the
+    /// next projection commit that carries records. `Ok(false)` where the
+    /// store takes no batch this way: nothing journaled, nothing to ride.
+    fn queue_maintenance(
+        &mut self,
+        updates: Vec<coord_core::effect::StoreUpdate>,
+    ) -> Result<bool, EngineError> {
+        let _ = updates;
+        Ok(false)
+    }
+
+    /// Whether a GC batch is queued or riding a commit out (task-d114).
+    fn maintenance_out(&self) -> bool {
+        false
+    }
+
     /// Whether the projection holds working commits a crash would lose
     /// (task-j06). Never under the strict profile.
     fn projection_volatile(&self) -> bool {
@@ -670,6 +686,20 @@ impl<J: coord_journal_api::JournalEngine, E: coord_store_api::engine::LocalEngin
 
     fn sync_idle_projections(&mut self) -> Result<(), EngineError> {
         self.store.sync_idle_projections().map_err(engine)
+    }
+
+    fn queue_maintenance(
+        &mut self,
+        updates: Vec<coord_core::effect::StoreUpdate>,
+    ) -> Result<bool, EngineError> {
+        self.store
+            .queue_maintenance(self.domain, updates)
+            .map(|()| true)
+            .map_err(engine)
+    }
+
+    fn maintenance_out(&self) -> bool {
+        self.store.maintenance_out(self.domain)
     }
 
     fn projection_volatile(&self) -> bool {

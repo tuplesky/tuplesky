@@ -756,6 +756,13 @@ struct Domain<E: LocalEngine> {
     /// records back puts them back, as the caller's thread leaves them,
     /// so the records are due when they were and the ask stands.
     lent_spent: Option<LentSpent>,
+    /// A GC batch waiting for the next commit that carries records
+    /// (task-d114, design Section 17.5.1): it rides that commit, after
+    /// its records, and never makes a commit of its own.
+    maintenance: Vec<StoreUpdate>,
+    /// Whether the commit lent now carries a GC batch: its outcome,
+    /// whatever it is, ends the batch.
+    maintenance_lent: bool,
 }
 
 /// The ask and the hold's start a lent commit spent (#238 review).
@@ -1664,6 +1671,8 @@ impl<J: JournalEngine, E: LocalEngine> JournaledStore<J, E> {
             held_since: None,
             commit_asked: None,
             lent_spent: None,
+            maintenance: Vec::new(),
+            maintenance_lent: false,
             ask_cause: AskCause::Other,
         };
         let started = Instant::now();
@@ -3899,6 +3908,9 @@ impl<J: JournalEngine, E: LocalEngine> JournaledStore<J, E> {
             ));
         };
         let pending = std::mem::take(&mut state.pending);
+        // The batch ends with this commit, whatever its outcome: one that
+        // did not land is planned again from the cursors it left.
+        let maintenance = std::mem::take(&mut state.maintenance);
         let mut meta = state.meta;
         let mut failure: Option<&'static str> = None;
         // The records are already durable in the journal, so this list is
@@ -3912,6 +3924,7 @@ impl<J: JournalEngine, E: LocalEngine> JournaledStore<J, E> {
         let commit = match project(
             engine,
             &pending,
+            &maintenance,
             &mut meta,
             next,
             &state.gate,
@@ -4068,6 +4081,44 @@ impl<J: JournalEngine, E: LocalEngine> JournaledStore<J, E> {
         for state in self.domains.values_mut() {
             state.ask_for_commit(cause);
         }
+    }
+
+    /// Queue a GC batch for `domain` (task-d114, design Section 17.5.1):
+    /// its updates ride the next projection commit that carries records,
+    /// after them, in the same transaction, and the key index takes its
+    /// removals with the commit. It never makes a commit of its own, so on
+    /// a domain with nothing to commit it waits for the next record. The
+    /// commit's outcome ends it: one that did not land loses it, and the
+    /// next batch is planned from the cursors the projection holds.
+    ///
+    /// One batch at a time: refused while one is queued or lent
+    /// ([`JournaledStore::maintenance_out`]), since a second plan before
+    /// the first is published would read the same cursors.
+    pub fn queue_maintenance(
+        &mut self,
+        domain: DomainId,
+        updates: Vec<StoreUpdate>,
+    ) -> Result<(), JournaledError> {
+        let state = self
+            .domains
+            .get_mut(&domain)
+            .ok_or(JournaledError::UnknownDomain)?;
+        if !state.maintenance.is_empty() || state.maintenance_lent {
+            return Err(JournaledError::Quarantined(
+                "a GC batch queued while another is out",
+            ));
+        }
+        state.maintenance = updates;
+        Ok(())
+    }
+
+    /// Whether `domain` has a GC batch queued or riding a lent commit
+    /// (task-d114). Once it has none, the last batch's commit has been
+    /// taken back: published with it if it landed, dropped if not.
+    pub fn maintenance_out(&self, domain: DomainId) -> bool {
+        self.domains
+            .get(&domain)
+            .is_some_and(|state| !state.maintenance.is_empty() || state.maintenance_lent)
     }
 
     /// When the next held projection commit is due to go out
@@ -4343,9 +4394,12 @@ impl<J: JournalEngine, E: LocalEngine> JournaledStore<J, E> {
             });
             let records = std::mem::take(&mut state.pending);
             state.lent = Some(records.len());
+            let maintenance = std::mem::take(&mut state.maintenance);
+            state.maintenance_lent = !maintenance.is_empty();
             materializer.submit(MaterializeJob {
                 domain: *id,
                 engine,
+                maintenance,
                 next: state.frontiers.materialized().checked_next().ok(),
                 durable: state.commit_durably(profile, records.len()),
                 records,
@@ -4489,6 +4543,7 @@ fn take_back<E: LocalEngine>(
         .ok_or(JournaledError::UnknownDomain)?;
     state.engine = Some(engine);
     state.lent = None;
+    state.maintenance_lent = false;
     // The records go back in front of what was journaled meanwhile,
     // unless the projection conclusively took them.
     let spent = state.lent_spent.take();
@@ -4590,6 +4645,7 @@ fn take_back<E: LocalEngine>(
 fn project<E: LocalEngine>(
     engine: &mut E,
     pending: &[Durable],
+    maintenance: &[StoreUpdate],
     meta: &mut DurableMeta,
     next: Option<LocalJournalSeq>,
     gate: &Frontier,
@@ -4656,6 +4712,17 @@ fn project<E: LocalEngine>(
         // the checks above pass, so a commit they refuse writes nothing.
         if failure.is_none() {
             tx.apply_updates(lowered.updates())?;
+            // A GC batch rides after the records (task-d114). Its rows
+            // are event rows below the floor and the GC's own meta keys,
+            // which no record writes, so each is read as the transaction
+            // holds it, and the key index takes the batch's removals with
+            // the records' changes.
+            if !pending.is_empty() && !maintenance.is_empty() {
+                for update in maintenance {
+                    assigner.observe_kv(update, |key| tx.get(update.collection, key))?;
+                }
+                tx.apply_updates(maintenance)?;
+            }
         }
     }
     let mut delta = assigner.into_delta();
@@ -4801,6 +4868,8 @@ pub struct MaterializeJob<E: LocalEngine> {
     domain: DomainId,
     engine: E,
     records: Vec<Durable>,
+    /// A GC batch riding after the records (task-d114).
+    maintenance: Vec<StoreUpdate>,
     meta: DurableMeta,
     next: Option<LocalJournalSeq>,
     gate: Arc<Frontier>,
@@ -4828,6 +4897,7 @@ impl<E: LocalEngine> MaterializeJob<E> {
             domain,
             mut engine,
             records,
+            maintenance,
             mut meta,
             next,
             gate,
@@ -4838,6 +4908,7 @@ impl<E: LocalEngine> MaterializeJob<E> {
         let outcome = match project(
             &mut engine,
             &records,
+            &maintenance,
             &mut meta,
             next,
             &gate,

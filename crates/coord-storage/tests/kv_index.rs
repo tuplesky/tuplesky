@@ -526,7 +526,7 @@ fn a_historical_read_reads_versions_only_as_its_caller_takes_them() {
     };
     let mut taken = Vec::new();
     coord_storage::kv_index::versions_at(
-        &index,
+        || &index,
         &counting,
         NS,
         b"k",
@@ -541,4 +541,197 @@ fn a_historical_read_reads_versions_only_as_its_caller_takes_them() {
     .unwrap();
     assert_eq!(taken, vec![vec![b'k', 0], vec![b'k', 1], vec![b'k', 2]]);
     assert_eq!(counting.gets.get(), 3, "one point read a key taken");
+}
+
+/// Each key a read handed on, with the value it found.
+type Answered = Vec<(Vec<u8>, Option<Vec<u8>>)>;
+
+/// What a read at `at` hands on, key by key, with the index lent by
+/// `index` and a `between` step run at each take after the first. Every
+/// key's event rows are fetched with the index's lock free.
+fn read_with_takes(
+    view: &impl OrderedRead,
+    index: &std::sync::RwLock<KvIndex>,
+    at: u64,
+    between: impl FnMut(&mut KvIndex),
+) -> (Answered, usize) {
+    read_through(view, index, at, std::ops::Bound::Excluded(b"l"), between)
+}
+
+fn read_through(
+    view: &impl OrderedRead,
+    index: &std::sync::RwLock<KvIndex>,
+    at: u64,
+    upper: std::ops::Bound<&[u8]>,
+    mut between: impl FnMut(&mut KvIndex),
+) -> (Answered, usize) {
+    let mut takes = 0;
+    let mut out = Vec::new();
+    coord_storage::kv_index::versions_at(
+        || {
+            takes += 1;
+            if takes > 1 {
+                between(&mut index.write().unwrap());
+            }
+            index.read().unwrap()
+        },
+        view,
+        NS,
+        b"k",
+        upper,
+        rev(at),
+        |key, chosen| -> Result<bool, coord_store_api::engine::EngineError> {
+            assert!(
+                index.try_write().is_ok(),
+                "a row is fetched with the index's lock held"
+            );
+            out.push((key, chosen.map(|e| e.value)));
+            Ok(true)
+        },
+    )
+    .unwrap();
+    (out, takes)
+}
+
+/// task-d114: a read copies its versions from the index a bounded number
+/// of keys at a time and fetches their rows with the lock free, so a
+/// publication lands between two takes. One that adds versions above the
+/// read changes nothing it answers; one whose compaction floor passes the
+/// read's revision makes it finish from its view's own rows.
+#[test]
+fn a_read_lets_publications_through_between_its_takes_and_answers_the_same() {
+    use coord_storage::codecs;
+    use coord_storage::kv_index::{GC_COLLECTED_FIELD, KvDelta, TAKE_KEYS};
+    const N: usize = 2 * TAKE_KEYS + 88;
+    let mut d = Domain::open(ModelEngine::new());
+    let key = |i: usize| format!("k{i:04}").into_bytes();
+    for i in 0..N {
+        d.run(NS, put_op(&key(i), b"old"));
+    }
+    for i in 0..N {
+        d.run(NS, put_op(&key(i), b"new"));
+    }
+    let gated = d.worker().reader().snapshot().unwrap();
+    let view = gated.view();
+    let built = KvIndex::build(view).unwrap();
+    let expected: Answered = (0..N).map(|i| (key(i), Some(b"old".to_vec()))).collect();
+    let row = |revision: u64| {
+        let k = codecs::event_key(rev(revision), 0);
+        let v = view.get(Collection::EventsV1.id(), &k).unwrap().unwrap();
+        (k, v)
+    };
+
+    // Nothing published between the takes.
+    let index = std::sync::RwLock::new(built.clone());
+    let (answered, takes) = read_with_takes(view, &index, N as u64, |_| {});
+    assert_eq!(answered, expected);
+    assert!(takes >= 3, "{takes} takes");
+
+    // Each later take finds the index a commit further on: versions above
+    // the read's revision, as a materializer's commits add.
+    let index = std::sync::RwLock::new(built.clone());
+    let mut next = 2 * N as u64;
+    let (answered, _) = read_with_takes(view, &index, N as u64, |index| {
+        next += 1;
+        let mut delta = KvDelta::default();
+        let (_, v) = row(next - N as u64);
+        delta
+            .observe(
+                &coord_core::effect::StoreUpdate {
+                    collection: Collection::EventsV1.id(),
+                    key: codecs::event_key(rev(next), 0),
+                    value: Some(v.clone()),
+                },
+                |_| Ok(None),
+            )
+            .unwrap();
+        index.publish(delta);
+    });
+    assert_eq!(answered, expected);
+
+    // At the second take, a compaction batch under a floor above the read
+    // has published: the versions the read wants are gone from the index.
+    let index = std::sync::RwLock::new(built.clone());
+    let mut once = true;
+    let (answered, _) = read_with_takes(view, &index, N as u64, |index| {
+        if !std::mem::take(&mut once) {
+            return;
+        }
+        let mut delta = KvDelta::default();
+        for revision in 1..=N as u64 {
+            let (k, v) = row(revision);
+            delta
+                .observe(
+                    &coord_core::effect::StoreUpdate {
+                        collection: Collection::EventsV1.id(),
+                        key: k,
+                        value: None,
+                    },
+                    |_| Ok(Some(v)),
+                )
+                .unwrap();
+        }
+        delta
+            .observe(
+                &coord_core::effect::StoreUpdate {
+                    collection: Collection::MetaV1.id(),
+                    key: GC_COLLECTED_FIELD.to_vec(),
+                    value: Some(codecs::encode_counter(2 * N as u64).unwrap()),
+                },
+                |_| Ok(None),
+            )
+            .unwrap();
+        index.publish(delta);
+        assert_eq!(index.collected(), rev(2 * N as u64));
+    });
+    assert_eq!(answered, expected);
+}
+
+/// task-d114 (review on #414): a take visits at most [`TAKE_KEYS`] of the
+/// index's keys, kept or not. A read below most keys' first version
+/// visits them all in bounded takes, not in one hold of the lock.
+#[test]
+fn a_sparse_read_visits_a_bounded_number_of_keys_a_take() {
+    use coord_storage::kv_index::TAKE_KEYS;
+    const N: usize = 16 * TAKE_KEYS;
+    let mut d = Domain::open(ModelEngine::new());
+    let key = |i: usize| format!("k{i:04}").into_bytes();
+    for i in 0..N {
+        d.run(NS, put_op(&key(i), b"v"));
+    }
+    let gated = d.worker().reader().snapshot().unwrap();
+    let view = gated.view();
+    let index = std::sync::RwLock::new(KvIndex::build(view).unwrap());
+    let (answered, takes) = read_with_takes(view, &index, 1, |_| {});
+    assert_eq!(answered, vec![(key(0), Some(b"v".to_vec()))]);
+    assert!(takes > N / TAKE_KEYS, "{takes} takes for {N} keys");
+}
+
+/// task-d114 (review on #414): a range whose inclusive end is the last
+/// key of a full take ends there, rather than starting a take past it.
+#[test]
+fn a_full_last_take_through_an_inclusive_end_ends_the_read() {
+    use coord_storage::kv_index::TAKE_KEYS;
+    let mut d = Domain::open(ModelEngine::new());
+    let key = |i: usize| format!("k{i:04}").into_bytes();
+    for i in 0..TAKE_KEYS + 3 {
+        d.run(NS, put_op(&key(i), b"v"));
+    }
+    let gated = d.worker().reader().snapshot().unwrap();
+    let view = gated.view();
+    let index = std::sync::RwLock::new(KvIndex::build(view).unwrap());
+    for last in [TAKE_KEYS - 1, 2 * TAKE_KEYS] {
+        let end = key(last.min(TAKE_KEYS + 2));
+        let (answered, _) = read_through(
+            view,
+            &index,
+            (TAKE_KEYS + 3) as u64,
+            std::ops::Bound::Included(end.as_slice()),
+            |_| {},
+        );
+        let expected: Answered = (0..=last.min(TAKE_KEYS + 2))
+            .map(|i| (key(i), Some(b"v".to_vec())))
+            .collect();
+        assert_eq!(answered, expected);
+    }
 }
