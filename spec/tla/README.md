@@ -18,8 +18,8 @@ to screen #312's beta candidates. The plan entry is
 ## Running it
 
 The checkers are pinned in [`tools/manifest.toml`](../../tools/manifest.toml)
-(Apalache 0.63.0 and TLC from tla2tools 1.7.4, both Java tools; Java 17 or
-later on `PATH`):
+(Apalache 0.63.0 and TLC from tla2tools 1.7.4, both Java tools; Java 21 or
+later on `PATH`, since Apalache 0.63.0's classes are built for Java 21):
 
 ```sh
 python3 scripts/ci/install_tools.py --models   # apalache-mc and tlc into ~/.cargo/bin

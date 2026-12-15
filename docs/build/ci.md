@@ -139,8 +139,8 @@ duplicating the checks.
 `build-test.yml`'s `model (TLA+)` job checks the TLA+ model of recovery
 in [`spec/tla`](../../spec/tla/README.md). It installs the two pinned
 model checkers from `tools/manifest.toml` (`install_tools.py --models`:
-Apalache 0.63.0 and TLC from tla2tools 1.7.4, Java tools on the runner's
-Java 17), verifies them with `cargo xtask check-tools --models`, and runs
+Apalache 0.63.0 and TLC from tla2tools 1.7.4, Java tools; the job puts
+the runner's Java 21 on `PATH`, since Apalache 0.63.0's classes need it), verifies them with `cargo xtask check-tools --models`, and runs
 `scripts/ci/check_model.py`. The Rust jobs install and check the other
 tools only, so neither downloads the other's.
 

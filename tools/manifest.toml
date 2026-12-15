@@ -54,7 +54,8 @@ binary = "tools/mermaid/node_modules/.bin/mmdc"
 version_command = ["tools/mermaid/node_modules/.bin/mmdc", "--version"]
 version_pattern = "11.17.0"
 
-# The model checkers of task-d134 (spec/tla). Java tools (Java 17 or later),
+# The model checkers of task-d134 (spec/tla). Java tools (Java 21 or later:
+# Apalache 0.63.0's classes are built for Java 21),
 # one download for both platforms. Only the model job needs them: they are
 # installed by `install_tools.py --models` (or `--only`) and checked by
 # `cargo xtask check-tools --models`, and left out of both otherwise.

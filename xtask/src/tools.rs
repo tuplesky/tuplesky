@@ -98,7 +98,19 @@ pub(crate) fn check(root: &Path, install: bool, skip_npm: bool, models: bool) ->
                     ));
                 }
             }
-            _ => missing.push(format!(
+            Ok(o) => missing.push(format!(
+                "{}: `{}` failed ({}; expected {}): {}",
+                tool.name,
+                tool.version_command.join(" "),
+                o.status,
+                tool.version,
+                String::from_utf8_lossy(&o.stderr)
+                    .lines()
+                    .rfind(|l| !l.trim().is_empty())
+                    .unwrap_or("")
+                    .trim()
+            )),
+            Err(_) => missing.push(format!(
                 "{}: not installed (expected {})",
                 tool.name, tool.version
             )),

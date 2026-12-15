@@ -165,6 +165,11 @@ jobs:
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
         with:
           key: model
+      - name: Select Java 21 (Apalache 0.63.0 is built for Java 21)
+        # ubuntu-24.04 images carry Temurin 21 beside the default 17.
+        run: |
+          echo "JAVA_HOME=$JAVA_HOME_21_X64" >> "$GITHUB_ENV"
+          echo "$JAVA_HOME_21_X64/bin" >> "$GITHUB_PATH"
       - name: Install the checksummed model checkers (Apalache, TLC)
         run: |
           java -version
