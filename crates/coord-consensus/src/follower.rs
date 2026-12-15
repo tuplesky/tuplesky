@@ -5189,7 +5189,8 @@ impl Follower {
 
     /// Whether an ask for catch-up made now would be published
     /// (`Self::request_catch_up`): this replica has booted, has not
-    /// stopped, is synchronized at its ballot and has no page in hand.
+    /// stopped, has a catch-up ballot ([`Self::catch_up_ballot`]) and
+    /// has no page in hand.
     /// The caller's pacer counts an ask only when it goes (#312 finding
     /// 3): one declined here, while an election runs for instance, was
     /// counted as unanswered and could end the probe that a restarted
@@ -5200,7 +5201,26 @@ impl Follower {
             && self.halted.is_none()
             && self.diverged.is_none()
             && !self.catch_up.busy()
-            && self.ballots.synced() == self.config.quorum.ballot()
+            && self.catch_up_ballot().is_some()
+    }
+
+    /// The ballot this replica asks for catch-up at and takes a page
+    /// under (task-d08): the ballot it is active at, while it is
+    /// synchronized there too.
+    ///
+    /// Or while it holds a Sync behind an execution (task-d147), whatever
+    /// it synchronized to since: a Sync that became durable after a
+    /// higher promise is not activated (task-d30), so the ballot it is
+    /// synchronized at can stay ahead of the one it is active at, and the
+    /// held Sync, which waits for a command only catch-up brings, would
+    /// otherwise wait for ever (Astra on #422). Catch-up is not a voting
+    /// transition: a page is valid at the requester whatever ballot its
+    /// donor is at (`serves_catch_up_at`), and this one ballot, unchanged
+    /// until a Sync is activated, is only what an ask and its page are
+    /// matched by. Voting stays fenced by the ballots as it was.
+    fn catch_up_ballot(&self) -> Option<Ballot> {
+        let at = self.config.quorum.ballot();
+        (self.ballots.synced() == at || self.sync_behind_execution.is_some()).then_some(at)
     }
 
     /// Whether a catch-up page is in hand (task-d08).
@@ -5306,8 +5326,8 @@ impl Follower {
     ///
     /// Nothing is asked here while a page is in hand: the page asked
     /// ahead of it is this replica's own ask ([`Self::continue_catch_up`]),
-    /// never its caller's. Nor by a replica that is not synchronized at
-    /// its ballot, has stopped, or would ask itself or a peer that is not
+    /// never its caller's. Nor by a replica that has no catch-up ballot
+    /// ([`Self::catch_up_ballot`]), has stopped, or would ask itself or a peer that is not
     /// a voter of this configuration. Published under the promised
     /// ballot, as payload transfer is: it is not a voting transition.
     pub fn request_catch_up(&mut self, donor: ReplicaId) -> Vec<Effect> {
@@ -5377,7 +5397,7 @@ impl Follower {
         let ballot = self.config.quorum.ballot();
         let declined: Option<Path> = if self.halted.is_some() || self.diverged.is_some() {
             Some(|p| &mut p.declined_stopped)
-        } else if self.ballots.synced() != ballot {
+        } else if self.catch_up_ballot() != Some(ballot) {
             Some(|p| &mut p.declined_unsynced)
         } else if donor == self.config.identity.replica
             || !self.config.identity.voters.contains(&donor)
@@ -5412,8 +5432,8 @@ impl Follower {
 
     /// A catch-up page from `from` (task-d08).
     ///
-    /// Taken only from a voter of this configuration, answered at the
-    /// ballot this replica is synchronized at, following exactly where
+    /// Taken only from a voter of this configuration, answered at this
+    /// replica's catch-up ballot ([`Self::catch_up_ballot`]), following exactly where
     /// this replica asked from, and only when no page is in hand and no
     /// campaign of its own is running. Its commands are kept while they
     /// are contiguous and whole: a payload that rehashes to its identity,
@@ -5436,7 +5456,7 @@ impl Follower {
         let at = self.config.quorum.ballot();
         let dropped: Option<Path> = if ballot != at {
             Some(|p| &mut p.dropped_ballot)
-        } else if self.ballots.synced() != at {
+        } else if self.catch_up_ballot() != Some(at) {
             Some(|p| &mut p.dropped_unsynced)
         } else if from == self.config.identity.replica
             || !self.config.identity.voters.contains(&from)
@@ -5797,7 +5817,7 @@ impl Follower {
             .back()
             .map(|r| (r.command, r.donor.position));
         let ends = |entry: CatchUpEntry| Pulled::EndsWindow(alloc::boxed::Box::new(entry));
-        if ballot != self.config.quorum.ballot() || self.ballots.synced() != ballot {
+        if self.catch_up_ballot() != Some(ballot) {
             // The page was answered at a ballot this replica has left.
             return if previous.is_some() {
                 ends(entry)

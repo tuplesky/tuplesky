@@ -9,3 +9,4 @@ __pycache__/
 /docs/build/render/
 **/*.orig
 **/*.rej
+_apalache-out/

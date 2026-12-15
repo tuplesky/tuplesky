@@ -11920,20 +11920,16 @@ fn a_sync_over_an_unexecuted_omitted_dependency_waits_for_catch_up() {
             result_digest: Digest32([0x91; 32]),
         }],
     };
-    settle_collecting(&mut f, peer_event(r(0), page));
+    settle_collecting(&mut f, peer_event(r(0), page.clone()));
     assert_eq!(f.next_executable(), Some(x));
     assert_eq!(f.ballots().synced(), b2, "installed before x executed");
-    let effects = f
-        .applied(
-            x,
-            &AppliedOutcome {
-                position: pos(1),
-                revision: None,
-                result_digest: Digest32([0x91; 32]),
-                response: Vec::new(),
-            },
-        )
-        .unwrap();
+    let x_outcome = AppliedOutcome {
+        position: pos(1),
+        revision: None,
+        result_digest: Digest32([0x91; 32]),
+        response: Vec::new(),
+    };
+    let effects = f.applied(x, &x_outcome).unwrap();
     for e in durable_events(&effects) {
         settle_collecting(&mut f, e);
     }
@@ -11947,7 +11943,10 @@ fn a_sync_over_an_unexecuted_omitted_dependency_waits_for_catch_up() {
 
     // Held, then another ballot promised: dropped as superseded.
     let mut f = boot();
-    settle_collecting(&mut f, peer_event(r(0), ProtocolMessage::Sync(sync)));
+    settle_collecting(
+        &mut f,
+        peer_event(r(0), ProtocolMessage::Sync(sync.clone())),
+    );
     assert_eq!(f.sync_execution_wait(), Some((b3, x)));
     settle_collecting(
         &mut f,
@@ -11964,6 +11963,64 @@ fn a_sync_over_an_unexecuted_omitted_dependency_waits_for_catch_up() {
     assert!(
         f.take_rejections()
             .contains(&FollowerRejection::SyncSuperseded(b3))
+    );
+
+    // Astra on #422: b3's empty Sync row lands after b4's promise, so b3
+    // is synchronized and not activated (task-d30), and b4's Sync, over
+    // the same x, is held. The replica still asks, under the ballot it is
+    // active at, takes the page, executes x and installs b4.
+    let b4 = ballot(4, 0);
+    let mut f = boot();
+    let marker = f.step(peer_event(
+        r(0),
+        ProtocolMessage::Sync(SyncDecision {
+            ballot: b3,
+            source_ballot: b2,
+            entries: BTreeMap::new(),
+            reproposed: BTreeSet::new(),
+            counted: Default::default(),
+            nothing: Default::default(),
+        }),
+    ));
+    let promise = f.step(peer_event(
+        r(0),
+        ProtocolMessage::NewLeader {
+            ballot: b4,
+            executed: pos(1),
+            store: coord_types::ids::StoreInstanceId([0; 16]),
+        },
+    ));
+    for e in durable_events(&promise) {
+        settle_collecting(&mut f, e);
+    }
+    for e in durable_events(&marker) {
+        settle_collecting(&mut f, e);
+    }
+    assert_eq!(f.ballots().promised(), b4);
+    assert_eq!(f.ballots().synced(), b3);
+    assert_eq!(f.quorum().ballot(), b2);
+    let over_x = SyncDecision {
+        ballot: b4,
+        source_ballot: b3,
+        ..sync.clone()
+    };
+    settle_collecting(&mut f, peer_event(r(0), ProtocolMessage::Sync(over_x)));
+    assert_eq!(f.sync_execution_wait(), Some((b4, x)));
+    assert_eq!(f.ballots().synced(), b3);
+    assert!(f.can_ask_catch_up(), "{:?}", f.catch_up_paths());
+    assert_eq!(catch_up_asks(&f.request_catch_up(r(0))), vec![pos(0)]);
+    settle_collecting(&mut f, peer_event(r(0), page.clone()));
+    assert_eq!(f.next_executable(), Some(x), "{:?}", f.catch_up_paths());
+    let effects = f.applied(x, &x_outcome).unwrap();
+    for e in durable_events(&effects) {
+        settle_collecting(&mut f, e);
+    }
+    assert_eq!(f.executed_through(), pos(1));
+    assert_eq!(f.sync_execution_wait(), None);
+    assert_eq!(
+        f.ballots().synced(),
+        b4,
+        "b4 not installed after x executed"
     );
 }
 
