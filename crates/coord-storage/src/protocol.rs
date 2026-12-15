@@ -83,6 +83,17 @@ pub struct RecoveredProtocol {
     /// were decided as nothing, and a submission of one is refused as
     /// decided rather than answered `Forgotten` (#328's item 6).
     pub nothing_history: Vec<CommandId>,
+    /// Every executed identity, with its position, in position order: what
+    /// a restart restores as executed, so the last one restored is the
+    /// last command this replica executed (task-d12). Unlike `executed`
+    /// and `history` apart, one list in the order executed: under the
+    /// bounded read (task-d116) the identities without a record are spread
+    /// through history.
+    pub identities: Vec<(CommandId, ExecutionPosition)>,
+    /// How many of `records` are keys' tails below the recent window,
+    /// handed with only the keys whose tails name them (task-d116): zero
+    /// from the full read.
+    pub tails: usize,
     /// The durable execution frontier: how far this store has actually
     /// executed, whatever protocol rows survive.
     pub frontier: ExecutionPosition,
@@ -99,6 +110,8 @@ impl Default for RecoveredProtocol {
             executed: Vec::new(),
             history: Vec::new(),
             nothing_history: Vec::new(),
+            identities: Vec::new(),
+            tails: 0,
             frontier: ExecutionPosition::ZERO,
         }
     }
@@ -179,6 +192,272 @@ pub fn read_protocol<V: OrderedRead>(
     epoch: ConfigurationEpoch,
     budget: ViewBudget,
 ) -> Result<RecoveredProtocol, EngineError> {
+    let Live {
+        promise,
+        seal,
+        mut records,
+        syncs,
+    } = read_live(view, epoch, budget)?;
+    // Every executed row, in the order executed (task-d113, step 2: keyed
+    // by position, so no sort). The commands with a decided record of this
+    // epoch are the machine's executed answers; the rest are its history.
+    let mut executions: std::collections::BTreeMap<CommandId, ExecutionPosition> =
+        std::collections::BTreeMap::new();
+    let mut by_position: std::collections::BTreeMap<ExecutionPosition, CommandId> =
+        std::collections::BTreeMap::new();
+    let Identities { in_order, nothings } = read_identities(view, budget, |command, position| {
+        executions.insert(command, position);
+        by_position.insert(position, command);
+    })?;
+    // An executed command's decided record moved at its execution to
+    // `decided_v1`, under its position (task-d113, step 2, the bound). Those
+    // of this epoch are restored as its dependency row was before the move,
+    // so each key's latest command, which a key keeps naming after the
+    // command executes, comes back with its paths.
+    let epoch_bytes = epoch.to_be_bytes();
+    scan_rows(view, Collection::DecidedV1, budget, |key, value| {
+        let position = codecs::position_of(key)?;
+        let (decided_in, record) = codecs::split_decided(value)?;
+        if decided_in != epoch_bytes {
+            return Ok(());
+        }
+        let command = by_position
+            .get(&position)
+            .copied()
+            .ok_or_else(|| corrupt("a decided record at a position with no executed row"))?;
+        records.push((command, decode_dependency(record)?));
+        Ok(())
+    })?;
+    finish(
+        view,
+        records,
+        &executions,
+        None,
+        in_order,
+        &nothings,
+        promise,
+        seal,
+        syncs,
+        0,
+        budget,
+    )
+}
+
+/// The follower a restart builds from `recovered` (design Section 5.2):
+/// its ledger and table from the records, then every executed identity
+/// restored in execution order, so the last one restored is the last
+/// command this replica executed (task-d12), then the decided nothings
+/// and the payloads. With the bounded read (task-d116) the identities
+/// with no record are spread through history, not all older than every
+/// record, so one list in position order, not history then executed.
+///
+/// One place for coordd and for the tests that hold the bounded read to
+/// the full one: the follower each builds is the one compared.
+pub fn recover_follower(
+    config: coord_consensus::FollowerConfig,
+    recovered: RecoveredProtocol,
+    executed_through: ExecutionPosition,
+) -> coord_consensus::Follower {
+    let RecoveredProtocol {
+        promise,
+        seal,
+        records,
+        payloads,
+        syncs,
+        nothing_history,
+        identities,
+        ..
+    } = recovered;
+    coord_consensus::Follower::recover_with_syncs(
+        config,
+        promise,
+        seal,
+        records,
+        payloads.iter().map(|(c, p)| (*c, p.clone())),
+        syncs,
+        executed_through,
+    )
+    .restore_execution(executed_through, identities.iter().map(|(c, _)| *c))
+    .restore_nothing_history(nothing_history)
+    .restore_payloads(payloads)
+}
+
+/// Read only what a restarted follower keeps (task-d116; design Section
+/// 17.18, point 1), where [`read_protocol`] reads every record it ever
+/// executed and the follower forgets nearly all of them.
+///
+/// * **The records:** the commands not executed, as before; the decided
+///   records of the recent window, the top `window` of this epoch that
+///   the follower retires, read down from the top of `decided_v1`; and
+///   each key's tails of this epoch below it, from
+///   the recovery map (point 2), each handed with only the keys whose
+///   tails name it, so `restore` counts it for those keys alone and
+///   builds every key's `last` as the full read does.
+/// * **The payloads:** the pending ones and the window's. A tail below the
+///   window comes without one.
+/// * **The identities:** every executed command, in position order, from
+///   `execution_v1`. This and their restore are what still grow with
+///   history.
+///
+/// The window bounds the records handed over, not the rows read. The
+/// scan down `decided_v1` passes over records of other epochs, so where
+/// this epoch's records are sparse among records rewritten into a later
+/// one, it reads down through those, as far as the whole of `decided_v1`.
+/// It cannot stop at the first record of an older epoch: an older
+/// rewrite may sit above more of this epoch's.
+///
+/// Tails the map does not keep past the last stale record (a store with
+/// no map, the reference one; or a cut above a stale record not yet
+/// rebuilt) are folded from `decided_v1` here instead, which reads every
+/// decided record as the full read does.
+pub fn read_protocol_kept<V: OrderedRead>(
+    view: &V,
+    epoch: ConfigurationEpoch,
+    budget: ViewBudget,
+    window: usize,
+) -> Result<RecoveredProtocol, EngineError> {
+    let Live {
+        promise,
+        seal,
+        mut records,
+        syncs,
+    } = read_live(view, epoch, budget)?;
+    let Identities { in_order, nothings } = read_identities(view, budget, |_, _| {})?;
+    let command_at = |position: ExecutionPosition| {
+        in_order
+            .binary_search_by_key(&position, |(_, p)| *p)
+            .ok()
+            .map(|at| in_order[at].0)
+    };
+    // The window: the top `window` decided records of this epoch that the
+    // follower retires (those with a payload, a decided nothing's
+    // included), read down from the top of `decided_v1`, with any other
+    // record of the epoch among them. These are what its `recent`
+    // remembers after the restore, as after the full read.
+    let mut executions: std::collections::BTreeMap<CommandId, ExecutionPosition> =
+        std::collections::BTreeMap::new();
+    let epoch_bytes = epoch.to_be_bytes();
+    let mut retiring = 0usize;
+    let mut low: Option<ExecutionPosition> = None;
+    let mut resume: Option<Vec<u8>> = None;
+    'window: loop {
+        if window == 0 {
+            break;
+        }
+        let page = view.scan_page(
+            Collection::DecidedV1.id(),
+            &ScanRequest {
+                lower: Bound::Unbounded,
+                upper: Bound::Unbounded,
+                direction: Direction::Reverse,
+                resume_after: resume.take(),
+                max_rows: budget.max_rows.max(1).try_into().expect("non-zero"),
+                max_bytes: budget.max_bytes.max(1).try_into().expect("non-zero"),
+            },
+        )?;
+        for row in &page.rows {
+            let position = codecs::position_of(&row.key)?;
+            let (decided_in, record) = codecs::split_decided(&row.value)?;
+            if decided_in != epoch_bytes {
+                continue;
+            }
+            let command = command_at(position)
+                .ok_or_else(|| corrupt("a decided record at a position with no executed row"))?;
+            let record = decode_dependency(record)?;
+            if record.payload.is_some() {
+                retiring += 1;
+            }
+            executions.insert(command, position);
+            records.push((command, record));
+            low = Some(position);
+            if retiring == window {
+                break 'window;
+            }
+        }
+        match page.rows.last() {
+            Some(last) if !page.exhausted => resume = Some(last.key.clone()),
+            _ => {
+                // Fewer than `window`: the window is all of them, and
+                // nothing executed is below it.
+                low = in_order.first().map(|(_, p)| *p);
+                break;
+            }
+        }
+    }
+    // Each key's tails below the window, with the keys whose tails name
+    // them (design Section 17.18, point 2: the restriction).
+    // The first position of the window: everything executed below it is
+    // forgotten by the follower. With no window, that is everything.
+    let below = if window == 0 {
+        in_order.last().and_then(|(_, p)| p.checked_next().ok())
+    } else {
+        low
+    };
+    let held = if crate::tails::kept_in(view)? {
+        crate::tails::read_tails(view, epoch_bytes)?
+    } else {
+        crate::tails::read_tails(&crate::tails::Fold::of_view(view)?.into_map(), epoch_bytes)?
+    };
+    // Each tail's position, its decided value, and the keys naming it.
+    let mut tails: std::collections::BTreeMap<CommandId, (ExecutionPosition, Vec<u8>, Keys)> =
+        std::collections::BTreeMap::new();
+    for (key, named) in held {
+        for (tail, decided) in named {
+            if below.is_some_and(|below| tail.position >= below) {
+                // In the window: its record is there whole.
+                continue;
+            }
+            tails
+                .entry(tail.command)
+                .or_insert_with(|| (tail.position, decided, Vec::new()))
+                .2
+                .push(key.clone());
+        }
+    }
+    let count = tails.len();
+    for (command, (position, decided, keys)) in tails {
+        let (decided_in, record) = codecs::split_decided(&decided)?;
+        if decided_in != epoch_bytes {
+            return Err(corrupt("a key's tail kept under another epoch's record"));
+        }
+        let mut record = decode_dependency(record)?;
+        record.keys.retain(|k| keys.contains(k));
+        executions.insert(command, position);
+        records.push((command, record));
+    }
+    finish(
+        view,
+        records,
+        &executions,
+        below,
+        in_order,
+        &nothings,
+        promise,
+        seal,
+        syncs,
+        count,
+        budget,
+    )
+}
+
+/// A record's keys.
+type Keys = Vec<Vec<u8>>;
+
+/// What [`read_live`] reads.
+struct Live {
+    promise: Option<PromiseRecordV1>,
+    seal: Option<SealRecordV1>,
+    records: Vec<(CommandId, CommandRecord)>,
+    syncs: Vec<(Ballot, SyncDecision)>,
+}
+
+/// The epoch's live protocol state: its promise and seal, the dependency
+/// rows of the commands not executed, and the bound Sync selections.
+fn read_live<V: OrderedRead>(
+    view: &V,
+    epoch: ConfigurationEpoch,
+    budget: ViewBudget,
+) -> Result<Live, EngineError> {
     let promise = read_promise(view, epoch)?;
     let seal = match view.get(Collection::ProtocolV1.id(), &seal_key(epoch))? {
         None => None,
@@ -231,15 +510,31 @@ pub fn read_protocol<V: OrderedRead>(
             _ => break,
         }
     }
-    // Every executed row, in the order executed (task-d113, step 2: keyed
-    // by position, so no sort). The commands with a decided record of this
-    // epoch are the machine's executed answers; the rest are its history.
-    let mut executions: std::collections::BTreeMap<CommandId, ExecutionPosition> =
-        std::collections::BTreeMap::new();
-    let mut in_order: Vec<CommandId> = Vec::new();
-    let mut by_position: std::collections::BTreeMap<ExecutionPosition, CommandId> =
-        std::collections::BTreeMap::new();
-    let mut nothings: std::collections::BTreeSet<CommandId> = std::collections::BTreeSet::new();
+    Ok(Live {
+        promise,
+        seal,
+        records,
+        syncs,
+    })
+}
+
+/// Every executed identity [`read_identities`] read.
+struct Identities {
+    /// In position order.
+    in_order: Vec<(CommandId, ExecutionPosition)>,
+    /// Those executed as a decided nothing (task-d121).
+    nothings: std::collections::BTreeSet<CommandId>,
+}
+
+/// Every executed row, in the order executed (task-d113, step 2: keyed by
+/// position, so no sort), each also passed to `each`.
+fn read_identities<V: OrderedRead>(
+    view: &V,
+    budget: ViewBudget,
+    mut each: impl FnMut(CommandId, ExecutionPosition),
+) -> Result<Identities, EngineError> {
+    let mut in_order = Vec::new();
+    let mut nothings = std::collections::BTreeSet::new();
     let nothing_digest = crate::retry::decided_nothing_digest();
     scan_executions(
         view,
@@ -250,34 +545,37 @@ pub fn read_protocol<V: OrderedRead>(
             if position != row.executed.position {
                 return Err(corrupt("an executed row under another position's key"));
             }
-            executions.insert(row.command, position);
-            by_position.insert(position, row.command);
-            in_order.push(row.command);
+            each(row.command, position);
+            in_order.push((row.command, position));
             if row.executed.result_digest == nothing_digest && row.executed.revision.is_none() {
                 nothings.insert(row.command);
             }
             Ok(())
         },
     )?;
-    // An executed command's decided record moved at its execution to
-    // `decided_v1`, under its position (task-d113, step 2, the bound). Those
-    // of this epoch are restored as its dependency row was before the move,
-    // so each key's latest command, which a key keeps naming after the
-    // command executes, comes back with its paths.
-    let epoch_bytes = epoch.to_be_bytes();
-    scan_rows(view, Collection::DecidedV1, budget, |key, value| {
-        let position = codecs::position_of(key)?;
-        let (decided_in, record) = codecs::split_decided(value)?;
-        if decided_in != epoch_bytes {
-            return Ok(());
-        }
-        let command = by_position
-            .get(&position)
-            .copied()
-            .ok_or_else(|| corrupt("a decided record at a position with no executed row"))?;
-        records.push((command, decode_dependency(record)?));
-        Ok(())
-    })?;
+    Ok(Identities { in_order, nothings })
+}
+
+/// The rest of a read, from the records it hands over: their payloads,
+/// which are executed, and every other identity, its history.
+///
+/// `positions` names where each executed record executed. A record that
+/// executed below `below` is a key's tail below the window (task-d116):
+/// it comes without a payload, which the follower would forget anyway.
+#[allow(clippy::too_many_arguments)]
+fn finish<V: OrderedRead>(
+    view: &V,
+    mut records: Vec<(CommandId, CommandRecord)>,
+    executions: &std::collections::BTreeMap<CommandId, ExecutionPosition>,
+    below: Option<ExecutionPosition>,
+    in_order: Vec<(CommandId, ExecutionPosition)>,
+    nothings: &std::collections::BTreeSet<CommandId>,
+    promise: Option<PromiseRecordV1>,
+    seal: Option<SealRecordV1>,
+    syncs: Vec<(Ballot, SyncDecision)>,
+    tails: usize,
+    budget: ViewBudget,
+) -> Result<RecoveredProtocol, EngineError> {
     // In command order, as the rows were when they were keyed by command,
     // and one row a command: a rewrite stays in place under its intake key,
     // and a command's record moves once, so a second row of a command is a
@@ -300,6 +598,12 @@ pub fn read_protocol<V: OrderedRead>(
     let mut executed = Vec::new();
     for (command, record) in &records {
         let position = executions.get(command).copied();
+        if let (Some(position), Some(below)) = (position, below)
+            && position < below
+        {
+            executed.push((*command, position));
+            continue;
+        }
         if record.is_nothing() {
             // A decided nothing (task-d121) has no payload by decision: a
             // payload row beside it is two values of one command.
@@ -347,7 +651,8 @@ pub fn read_protocol<V: OrderedRead>(
     // after when its selection gives it nothing to follow.
     let known: std::collections::BTreeSet<CommandId> = records.iter().map(|(c, _)| *c).collect();
     let history: Vec<CommandId> = in_order
-        .into_iter()
+        .iter()
+        .map(|(c, _)| *c)
         .filter(|c| !known.contains(c))
         .collect();
     let nothing_history: Vec<CommandId> = history
@@ -367,6 +672,8 @@ pub fn read_protocol<V: OrderedRead>(
         executed,
         history,
         nothing_history,
+        identities: in_order,
+        tails,
         frontier,
     })
 }

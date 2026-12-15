@@ -1543,6 +1543,10 @@ impl Follower {
     ) -> Self {
         for c in nothings {
             self.table.restore_retired_nothing(&c);
+            // Restored as executed and still in the window, it was adopted
+            // and read as lacking its payload; a decided nothing has none
+            // to lack (task-d116's test found the index left stale).
+            self.note_lacking(c);
         }
         self
     }
@@ -1567,11 +1571,28 @@ impl Follower {
         let executed: Vec<CommandId> = executed.into_iter().collect();
         for c in &executed {
             self.table.restore_executed(c);
-            self.adopted.entry(*c).or_insert((u64::MAX, true));
+            // An identity whose record is gone (deleted at its execution,
+            // or by a trim, or left out of a bounded read) is history, not
+            // an adoption: adopted, it was read as lacking its payload and
+            // asked of peers, whose answer is refused as a duplicate, for
+            // good (#420 review).
+            if self.table.record(c).is_some() {
+                self.adopted.entry(*c).or_insert((u64::MAX, true));
+            }
         }
         for c in &executed {
             let _ = self.table.retire(c);
         }
+        // A resumed selection queued what the table did not hold then
+        // (`resume_sync`). A bounded read (task-d116) leaves out the
+        // records of commands executed below its window, so an entry
+        // naming one was queued, and would keep asking for a payload the
+        // sweep below forgets. Executed now, it is dropped, as a read of
+        // the whole history never queued it.
+        let table = &self.table;
+        self.sync_pending
+            .retain(|c, _| table.phase_of(c) < Some(Phase::Commit));
+        self.table.watch_raises(!self.sync_pending.is_empty());
         self.sweep_history();
         // What is not forgotten yet is dropped as the table forgets it,
         // as if it had executed after the restart (task-d111's cut (d)).

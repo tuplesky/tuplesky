@@ -285,11 +285,28 @@ pub fn stale_at<V: OrderedRead>(projection: &V) -> Result<Option<u64>, EngineErr
 /// Whether the map's tails are the fold of the projection's decided
 /// records: rebuilt past its last stale record.
 pub fn kept<V: OrderedRead>(map: &RecoveryMap, projection: &V) -> Result<bool, EngineError> {
-    let Some(past) = map.row(Collection::ProtocolV1.id(), &kept_key()) else {
+    kept_past(
+        map.row(Collection::ProtocolV1.id(), &kept_key()),
+        projection,
+    )
+}
+
+/// [`kept`] through a view that lays the map over the projection (a
+/// recovery cut, a snapshot with the map): the mark from its
+/// `protocol_v1`, the stale record from its metadata.
+pub fn kept_in<V: OrderedRead>(view: &V) -> Result<bool, EngineError> {
+    let mark = view.get(Collection::ProtocolV1.id(), &kept_key())?;
+    kept_past(mark.as_deref(), view)
+}
+
+/// Whether the kept `mark`, if any, is past the stale record `meta`
+/// holds: the tails are kept through every move there is.
+fn kept_past<V: OrderedRead>(mark: Option<&[u8]>, meta: &V) -> Result<bool, EngineError> {
+    let Some(mark) = mark else {
         return Ok(false);
     };
-    let (past, _) = decode_kept(past)?;
-    Ok(stale_at(projection)?.is_none_or(|stale| stale <= past))
+    let (past, _) = decode_kept(mark)?;
+    Ok(stale_at(meta)?.is_none_or(|stale| stale <= past))
 }
 
 /// The rows the tails are kept in, as the lowering reads and writes them.
@@ -485,6 +502,14 @@ impl Fold {
         &self.rows
     }
 
+    /// Its rows as a map's `protocol_v1` rows, to read as the map's are
+    /// ([`read_tails`]).
+    pub fn into_map(self) -> RecoveryMap {
+        let protocol = Collection::ProtocolV1.id();
+        RecoveryMap::from_rows(0, self.rows.into_iter().map(|(k, v)| (protocol, k, v)))
+            .expect("protocol_v1 is the map's")
+    }
+
     /// The changes that make `map`'s tails these and mark them kept past
     /// the stale record at `past` (zero for none).
     pub fn into_delta(self, map: &RecoveryMap, past: u64) -> RecoveryDelta {
@@ -523,4 +548,51 @@ pub fn kept_rows(map: &RecoveryMap) -> impl Iterator<Item = (&[u8], &[u8])> + '_
     map.rows()
         .filter(move |(collection, key, _)| *collection == protocol && is_tail_row(key))
         .map(|(_, key, value)| (key, value))
+}
+/// A key and its tails, each with its record's decided value.
+pub type KeyTails = (Vec<u8>, Vec<(Tail, Vec<u8>)>);
+
+/// The tails of `epoch`'s keys `view` holds, each key with its tails and
+/// their records, in key order: what a bounded restart hands `restore`
+/// below the window.
+pub fn read_tails<V: OrderedRead>(view: &V, epoch: [u8; 8]) -> Result<Vec<KeyTails>, EngineError> {
+    let prefix = tails_prefix(epoch);
+    let mut upper = prefix.clone();
+    // The prefix ends in the epoch's bytes; the next epoch's prefix bounds
+    // it (the region's epochs never reach `u64::MAX`).
+    let next = u64::from_be_bytes(epoch)
+        .checked_add(1)
+        .ok_or_else(|| corrupt("tails of the region's own epoch"))?;
+    upper.truncate(9);
+    upper.extend_from_slice(&next.to_be_bytes());
+    let mut out = Vec::new();
+    let mut resume: Option<Vec<u8>> = None;
+    loop {
+        let page = view.scan_page(
+            Collection::ProtocolV1.id(),
+            &ScanRequest {
+                lower: Bound::Included(prefix.clone()),
+                upper: Bound::Excluded(upper.clone()),
+                direction: Direction::Forward,
+                resume_after: resume.take(),
+                max_rows: 1024.try_into().expect("non-zero"),
+                max_bytes: (4 << 20).try_into().expect("non-zero"),
+            },
+        )?;
+        for row in &page.rows {
+            let key = row.key[prefix.len()..].to_vec();
+            let mut tails = Vec::new();
+            for tail in decode_tails(&row.value)? {
+                let bytes = view
+                    .get(Collection::ProtocolV1.id(), &record_key(tail.position))?
+                    .ok_or_else(|| corrupt("a key's tail with no record"))?;
+                tails.push((tail, decode_record(&bytes)?.1.to_vec()));
+            }
+            out.push((key, tails));
+        }
+        match page.rows.last() {
+            Some(last) if !page.exhausted => resume = Some(last.key.clone()),
+            _ => return Ok(out),
+        }
+    }
 }

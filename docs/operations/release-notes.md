@@ -3,13 +3,44 @@
 What an operator should know about a build before running it. The
 newest entry comes first.
 
+## After alpha-rc1: a restart reads only what the voter keeps
+
+The second step of task-d116. A restarted voter used to read every
+command it ever executed, with its decided record and its payload, build
+them into the follower and forget nearly all of it. It now reads the
+commands not executed, the last `command_table_capacity` it executed,
+each key's latest commands from the recovery map, and every executed
+identity. What still grows with history is the identities' read and
+restore.
+
+- **Upgrading.** Nothing to do. A boot whose kept tails are stale (the
+  first boot after a decided record was deleted or rewritten into a later
+  epoch, until the attach rebuilds them) reads every decided record once,
+  as before.
+- **What stays bounded.** The records the read hands to the follower, not
+  the rows it reads to find them. The recent window is found by reading
+  `decided_v1` down from the top, past the records of other epochs: where
+  most of the history was rewritten into a later epoch, that read can go
+  through all of `decided_v1`, as before this step.
+- **What to watch.** The `boot` line adds `protocol_read_ms`,
+  `protocol_read_rss_mib`, `follower_ms`, `follower_rss_mib` and
+  `restore_tails` (the keys' latest commands below the recent window that
+  the read handed over). The `recovered` line adds `tails=`.
+- **Fixed on the way.** A restarted follower could hold a decided nothing
+  as still lacking its payload when the command's record was gone and it
+  was among the recent window, and ask peers for a payload that doesn't
+  exist (a debug assertion caught it in a test). And a restart that
+  resumed a Sync naming a command executed below the recent window held it
+  as not yet installed, and asked peers for its payload for good, since
+  the read now leaves that command's record out (review of this step).
+
 ## After alpha-rc1: each key's latest commands are kept for the restart
 
 The first step of a restart that reads only what it keeps (task-d116).
 Each key's latest executed commands, the ones a restarted voter resumes
 the key's path log from, are now kept in the recovery map as their
-records move, and carried by the local image. The restart still reads
-every record until the second step lands.
+records move, and carried by the local image. The second step, above,
+reads them at a restart.
 
 - **Upgrading.** The first boot on this build rebuilds them from the
   decided records it already holds: no wipe, and no format change. It
