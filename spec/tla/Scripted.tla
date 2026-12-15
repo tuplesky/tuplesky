@@ -25,6 +25,7 @@ Do(s) ==
       [] s.a = "CatchUp" -> CatchUpStep(s.v, s.w)
       [] s.a = "Restart" -> Restart(s.v)
       [] s.a = "Campaign" -> CampaignFrom(s.v, s.b, s.q)
+      [] s.a = "Report" -> LateReport(s.v, s.b)
       [] s.a = "Install" -> Install(s.v, s.b)
       [] s.a = "InstallEntry" -> InstallEntry(s.v, s.c)
 

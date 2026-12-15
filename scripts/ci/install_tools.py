@@ -50,14 +50,7 @@ def fetch(url: str, cache: Path) -> bytes:
 
 
 def install_binary(tool: dict, plat: str, dest: Path, cache: Path) -> None:
-    downloads = [d for d in tool.get("download", []) if d["platform"] == plat]
-    if not downloads:
-        raise SystemExit(f"{tool['name']}: no download for platform {plat}")
-    d = downloads[0]
-    data = fetch(d["url"], cache)
-    digest = hashlib.sha256(data).hexdigest()
-    if digest != d["sha256"]:
-        raise SystemExit(f"{tool['name']}: checksum mismatch for {d['url']}: expected {d['sha256']}, got {digest}")
+    d, data = verified(tool, plat, cache)
     with tarfile.open(fileobj=io.BytesIO(data), mode="r:gz") as tar:
         member = tar.getmember(d["member"])
         if not member.isfile():
@@ -162,6 +155,11 @@ def main() -> int:
     if manifest.get("version") != 1:
         raise SystemExit("unsupported manifest version")
     plat = current_platform()
+    # Absolute, so the link and the wrapper name the tool wherever they
+    # are run from (Astra on #421: `--dest local/bin --opt local/opt`
+    # left a dangling link and a wrapper naming a relative jar).
+    dest = Path(args.dest).expanduser().resolve()
+    opt = Path(args.opt).expanduser().resolve()
     for tool in manifest["tool"]:
         if args.only and tool["name"] not in args.only:
             continue
@@ -173,12 +171,12 @@ def main() -> int:
                 install_npm(tool, root)
             continue
         if kind == "tree":
-            install_tree(tool, plat, Path(args.dest), Path(args.opt), Path(args.cache))
+            install_tree(tool, plat, dest, opt, Path(args.cache))
             continue
         if kind == "jar":
-            install_jar(tool, plat, Path(args.dest), Path(args.opt), Path(args.cache))
+            install_jar(tool, plat, dest, opt, Path(args.cache))
             continue
-        install_binary(tool, plat, Path(args.dest), Path(args.cache))
+        install_binary(tool, plat, dest, Path(args.cache))
     return 0
 
 

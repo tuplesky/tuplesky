@@ -141,6 +141,11 @@ VARIABLES
     edeps,
     \* @type: Int -> Set(Int);
     reporters,
+    \* The undecided records each voter's report for a ballot named, taken
+    \* when it promised: in the campaign's majority or later (task-d24's
+    \* report cut; Astra on #421).
+    \* @type: Int -> (Int -> Set(Int));
+    cut,
     \* The last command a ballot's leader ordered (0 for none).
     \* @type: Int -> Int;
     tail,
@@ -157,7 +162,7 @@ VARIABLES
     incompatible
 
 vars == <<rec, exec, row, prom, sync, copyKind, copyDeps, pending, propd, pdeps,
-          pnothing, accepted, bound, kind, edeps, reporters, tail, submitted,
+          pnothing, accepted, bound, kind, edeps, reporters, cut, tail, submitted,
           restarts, commitLinkRefusals, incompatible>>
 
 \* @type: {ph: Int, deps: Set(Int), bal: Int};
@@ -191,6 +196,7 @@ Init ==
     /\ kind = [b \in Ballots |-> [c \in Cmds |-> K_NONE]]
     /\ edeps = [b \in Ballots |-> [c \in Cmds |-> {}]]
     /\ reporters = [b \in Ballots |-> {}]
+    /\ cut = [v \in Voters |-> [b \in Ballots |-> {}]]
     /\ tail = [b \in Ballots |-> 0]
     /\ submitted = {}
     /\ restarts = 0
@@ -213,7 +219,7 @@ Propose(c) ==
         /\ pdeps' = [pdeps EXCEPT ![b][c] = IF tail[b] = 0 THEN {} ELSE {tail[b]}]
         /\ tail' = [tail EXCEPT ![b] = c]
         /\ UNCHANGED <<rec, exec, row, prom, sync, copyKind, copyDeps, pending, pnothing,
-                       accepted, bound, kind, edeps, reporters, restarts,
+                       accepted, bound, kind, edeps, reporters, cut, restarts,
                        commitLinkRefusals, incompatible>>
 
 \* A voter synchronized at b adopts b's proposal of a new command or a
@@ -230,7 +236,7 @@ Accept(v, b, c) ==
     /\ rec' = [rec EXCEPT ![v][c] = [ph |-> ACC, deps |-> pdeps[b][c], bal |-> b]]
     /\ accepted' = [accepted EXCEPT ![b][c] = @ \cup {v}]
     /\ UNCHANGED <<exec, row, prom, sync, copyKind, copyDeps, pending, propd, pdeps,
-                   pnothing, bound, kind, edeps, reporters, tail, submitted, restarts,
+                   pnothing, bound, kind, edeps, reporters, cut, tail, submitted, restarts,
                    commitLinkRefusals, incompatible>>
 
 \* A voter that accepted b's proposal learns that it was decided. (One
@@ -245,7 +251,7 @@ Commit(v, b, c) ==
     /\ c \notin ExecSet(v)
     /\ rec' = [rec EXCEPT ![v][c] = [ph |-> COM, deps |-> pdeps[b][c], bal |-> b]]
     /\ UNCHANGED <<exec, row, prom, sync, copyKind, copyDeps, pending, propd, pdeps,
-                   pnothing, accepted, bound, kind, edeps, reporters, tail, submitted,
+                   pnothing, accepted, bound, kind, edeps, reporters, cut, tail, submitted,
                    restarts, commitLinkRefusals, incompatible>>
 
 Execute(v, c) ==
@@ -255,7 +261,7 @@ Execute(v, c) ==
     /\ exec' = [exec EXCEPT ![v] = Append(@, c)]
     /\ row' = [row EXCEPT ![v][c] = rec[v][c].deps]
     /\ UNCHANGED <<rec, prom, sync, copyKind, copyDeps, pending, propd, pdeps, pnothing,
-                   accepted, bound, kind, edeps, reporters, tail, submitted, restarts,
+                   accepted, bound, kind, edeps, reporters, cut, tail, submitted, restarts,
                    commitLinkRefusals, incompatible>>
 
 \* Catch-up (task-d08): the next command of a peer's executed order,
@@ -272,7 +278,7 @@ CatchUpStep(v, w) ==
        /\ row' = [row EXCEPT ![v][c] = row[w][c]]
        /\ pending' = [pending EXCEPT ![v] = @ \ {c}]
     /\ UNCHANGED <<prom, sync, copyKind, copyDeps, propd, pdeps, pnothing, accepted,
-                   bound, kind, edeps, reporters, tail, submitted, restarts,
+                   bound, kind, edeps, reporters, cut, tail, submitted, restarts,
                    commitLinkRefusals, incompatible>>
 
 \* A commit is not written as a row: after a restart a voter holds its
@@ -287,7 +293,7 @@ Restart(v) ==
                     ELSE rec[v][c]]]
     /\ restarts' = restarts + 1
     /\ UNCHANGED <<exec, row, prom, sync, copyKind, copyDeps, pending, propd, pdeps,
-                   pnothing, accepted, bound, kind, edeps, reporters, tail, submitted,
+                   pnothing, accepted, bound, kind, edeps, reporters, cut, tail, submitted,
                    commitLinkRefusals, incompatible>>
 
 (***************************************************************************)
@@ -422,6 +428,9 @@ ReproposalDeps(repr, t0, c) ==
     IF Before(repr, c) # {} THEN {Max(Before(repr, c))}
     ELSE IF t0 = 0 THEN {} ELSE {t0}
 
+\* What v's report names undecided: its records below COMMIT.
+Undecided(v) == {c \in Cmds : rec[v][c].ph \in {PRE, ACC}}
+
 \* A campaign for b by its leader from the reports of the majority Q.
 CampaignFrom(cand, b, Q) ==
     /\ b \in Ballots
@@ -442,6 +451,8 @@ CampaignFrom(cand, b, Q) ==
                 /\ kind' = [kind EXCEPT ![b] = kd]
                 /\ edeps' = [edeps EXCEPT ![b] = ed]
                 /\ reporters' = [reporters EXCEPT ![b] = Q]
+                /\ cut' = [v \in Voters |-> IF v \in Q THEN [cut[v] EXCEPT ![b] = Undecided(v)]
+                                            ELSE cut[v]]
                 /\ propd' = [propd EXCEPT ![b] = {c \in Cmds : kd[c] # K_NONE}]
                 /\ pdeps' = [pdeps EXCEPT ![b] =
                                [c \in Cmds |-> IF c \in repr THEN ReproposalDeps(repr, t0, c)
@@ -454,11 +465,25 @@ CampaignFrom(cand, b, Q) ==
                   IF CommitLinkRefused(Q, cand) THEN commitLinkRefusals + 1
                   ELSE commitLinkRefusals
             /\ incompatible' = IF AnyIncompatible(Q) THEN incompatible + 1 ELSE incompatible
-            /\ UNCHANGED <<propd, pdeps, pnothing, bound, kind, edeps, reporters, tail>>
+            /\ UNCHANGED <<propd, pdeps, pnothing, bound, kind, edeps, reporters, cut, tail>>
     /\ UNCHANGED <<rec, exec, row, sync, copyKind, copyDeps, pending, accepted, submitted,
                    restarts>>
 
 Campaign(cand, b) == \E Q \in SUBSET Voters : CampaignFrom(cand, b, Q)
+
+\* A voter outside the campaign's majority promises its ballot after it
+\* bound, as a Sync it is sent asks (a voter installs only the ballot it
+\* promised). Its report goes to a candidate that has selected; it names
+\* what the voter holds undecided, which the Sync then releases if it does
+\* not name it (task-d24).
+LateReport(v, b) ==
+    /\ b \in bound
+    /\ Promises(v, LeaderOf(b), b)
+    /\ prom' = [prom EXCEPT ![v] = b]
+    /\ cut' = [cut EXCEPT ![v][b] = Undecided(v)]
+    /\ UNCHANGED <<rec, exec, row, sync, copyKind, copyDeps, pending, propd, pdeps,
+                   pnothing, accepted, bound, kind, edeps, reporters, tail, submitted,
+                   restarts, commitLinkRefusals, incompatible>>
 
 (***************************************************************************)
 (* Installing a Sync.                                                      *)
@@ -481,7 +506,7 @@ OmitsUnexecuted(v, b) ==
 
 Install(v, b) ==
     /\ b \in bound
-    /\ prom[v] <= b
+    /\ prom[v] = b
     /\ sync[v] < b
     /\ InstallerRule => ~OmitsUnexecuted(v, b)
     /\ LET merged == MergedIn(v, b)
@@ -496,10 +521,9 @@ Install(v, b) ==
                     ELSE {}]
            named == {c \in Cmds : nk[c] # K_NONE \/ kind[b][c] # K_NONE}
                     \cup UNION {nd[c] : c \in Cmds}
-           \* task-d24: only what this voter's report for b named.
-           released == IF v \in reporters[b]
-                       THEN {c \in Cmds : rec[v][c].ph \in {PRE, ACC} /\ c \notin named}
-                       ELSE {}
+           \* task-d24: only what this voter's report for b named, in the
+           \* campaign's majority or not.
+           released == {c \in cut[v][b] : rec[v][c].ph \in {PRE, ACC} /\ c \notin named}
            \* task-d11: an acceptance the copy does not carry as it stands.
            demoted == {c \in Cmds : /\ ~OwnLabel
                                     /\ c \notin released
@@ -518,7 +542,7 @@ Install(v, b) ==
     /\ prom' = [prom EXCEPT ![v] = b]
     /\ sync' = [sync EXCEPT ![v] = b]
     /\ UNCHANGED <<exec, row, propd, pdeps, pnothing, accepted, bound, kind, edeps,
-                   reporters, tail, submitted, restarts, commitLinkRefusals, incompatible>>
+                   reporters, cut, tail, submitted, restarts, commitLinkRefusals, incompatible>>
 
 \* A pending entry installs once its dependencies are at ACCEPT or
 \* executed here (task-d26). An ACCEPT entry's installation is this
@@ -534,7 +558,7 @@ InstallEntry(v, c) ==
                    ELSE accepted
     /\ pending' = [pending EXCEPT ![v] = @ \ {c}]
     /\ UNCHANGED <<exec, row, prom, sync, copyKind, copyDeps, propd, pdeps, pnothing,
-                   bound, kind, edeps, reporters, tail, submitted, restarts,
+                   bound, kind, edeps, reporters, cut, tail, submitted, restarts,
                    commitLinkRefusals, incompatible>>
 
 Next ==
@@ -545,6 +569,7 @@ Next ==
     \/ \E v, w \in Voters : CatchUpStep(v, w)
     \/ \E v \in Voters : Restart(v)
     \/ \E v \in Voters, b \in Ballots : Campaign(v, b)
+    \/ \E v \in Voters, b \in Ballots : LateReport(v, b)
     \/ \E v \in Voters, b \in Ballots : Install(v, b)
     \/ \E v \in Voters, c \in Cmds : InstallEntry(v, c)
 
