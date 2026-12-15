@@ -128,8 +128,8 @@ for the bounds; Apalache 0.63.0). CI's runner has 4 cores too.
 | `short`: task-d125 on, ballots 0-3, 12 steps | weekly | holds | 5.21M | 415 s |
 | `short-rule`: as `short`, rule on | weekly | not run locally | | |
 | `restarts`: a restart and catch-up, ballots 0-2, 14 steps | weekly | holds | 9.70M | 922 s (beside other runs) |
-| `three`: 3 commands, a restart and catch-up, ballots 0-2, 13 steps | weekly | holds | 18.89M | 2,131 s |
-| `three-rule`: as `three`, rule on | weekly | not run locally | | |
+| `three`: 3 commands, a restart and catch-up, ballots 0-2, 13 steps | weekly | holds | 18.34M | 2,583 s (beside other runs) |
+| `three-rule`: as `three`, rule on | weekly | holds | 18.34M | 2,609 s (beside other runs) |
 | `installer`: the installer-side rule alone (task-d125 off), 14 steps | weekly | holds | 4.26M | 280 s |
 | `w`: W alone (task-d125 off), 14 steps | weekly | holds | 4.24M | 299 s |
 
