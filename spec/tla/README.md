@@ -100,4 +100,51 @@ leaves it out and a witness keeps it to count refusals.
 
 ## Results
 
-RESULTS-TABLE
+Measured on a 4-core x86_64 host (TLC 2.19 from tla2tools 1.7.4, 4 workers
+for the bounds; Apalache 0.63.0). CI's runner has 4 cores too.
+
+| Run | Set | Outcome | States | Time |
+| --- | --- | --- | --- | --- |
+| Apalache type check of `Recovery.tla` | pr | OK | | 3 s |
+| Witnesses: seeds 507 and 2564 (rule off and on), #312's case under each candidate (11 TLC runs) | pr | as expected | 13 to 15 each | 1 to 2 s each |
+| Seed 507's shape, Apalache to length 14 (check off / on) | pr | violates `Safety` / holds | | 92 s / 105 s |
+| Seed 2564's shape, Apalache to length 13 (check off / on) | pr | violates `Safety` / holds | | 73 s / 90 s |
+| `find507`: task-d125 off, ballots 0-2, 14 steps | pr | violates `Safety` (507's shape, found unaided) | 0.64M when found | 16 s |
+| `deep`: task-d125 on, rule off, ballots 0-2, 14 steps | pr | holds (`Safety`, `Progress`) | 2.54M | 149 s |
+| `deep-rule`: as `deep`, rule on | pr | holds | 2.54M | 154 s |
+| `short`: task-d125 on, ballots 0-3, 12 steps | weekly | holds | 3.41M | 266 s |
+| `short-rule`: as `short`, rule on | weekly | not run locally | | |
+| `restarts`: a restart and catch-up, ballots 0-2, 14 steps | weekly | holds | 5.34M | 365 s |
+| `three`: 3 commands, a restart and catch-up, ballots 0-2, 13 steps | weekly | holds | 12.59M | 1,437 s |
+| `three-rule`: as `three`, rule on | weekly | not run locally | | |
+| `installer`: the installer-side rule alone (task-d125 off), 14 steps | weekly | holds | 2.54M | 150 s |
+| `w`: W alone (task-d125 off), 14 steps | weekly | holds | 2.53M | 180 s |
+
+The runs with task-d121's rule on reach exactly the states the runs with it
+off reach. In this model the rule never fires: an ACCEPT entry's dependency
+is always held by a reporter or committed by the candidate (the argument in
+design Section 4.9). Its cases come from the fast path and lost payloads,
+which the model leaves out.
+
+### The residual (TIP-0002 V0a)
+
+With task-d125's check on, no bounded behaviour re-proposes a decided
+command, decides one twice or executes two orders, and in every state some
+majority can bind a campaign. With the check off the same search finds seed
+507's shape unaided, so the bound reaches the shapes the residual extends.
+Design Section 4.9 gives the argument for any history, on this model's
+premises: the source holder of an ACCEPT entry holds its dependency as an
+entry, or the candidate executed it.
+
+### #312's candidates
+
+They were proposed for the case task-d125's check leaves: every voter that
+committed or executed the dependency lost for good, so every campaign of the
+others is refused. `lost507-on` shows it (seed 507's history with node 2, the
+only executor, gone: neither survivor can bind). Under the installer-side
+rule (`lost507-installer`) neither survivor installs node 2's Sync, and under
+W (`lost507-w`) node 1's acceptance of x keeps its own ballot: in both the
+survivors bind and carry x as it was decided. Each candidate alone, with
+task-d125's check off, keeps every bounded behaviour safe and leaves some
+majority able to lead (`installer`, `w`). Neither is built here: task-d134's
+plan entry records which one the screen picks.

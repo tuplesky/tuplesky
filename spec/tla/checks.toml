@@ -148,12 +148,12 @@ tool = "tlc"
 module = "MC"
 config = "bounds/find507.cfg"
 parallel = true
-minutes = 15
+minutes = 5
 expect = "violates:Safety"
 
 [[check]]
 name = "short"
-set = "pr"
+set = "weekly"
 tool = "tlc"
 module = "MC"
 config = "bounds/short.cfg"
@@ -163,7 +163,7 @@ expect = "holds"
 
 [[check]]
 name = "short-rule"
-set = "pr"
+set = "weekly"
 tool = "tlc"
 module = "MC"
 config = "bounds/short-rule.cfg"
@@ -173,22 +173,22 @@ expect = "holds"
 
 [[check]]
 name = "deep"
-set = "weekly"
+set = "pr"
 tool = "tlc"
 module = "MC"
 config = "bounds/deep.cfg"
 parallel = true
-minutes = 60
+minutes = 15
 expect = "holds"
 
 [[check]]
 name = "deep-rule"
-set = "weekly"
+set = "pr"
 tool = "tlc"
 module = "MC"
 config = "bounds/deep-rule.cfg"
 parallel = true
-minutes = 60
+minutes = 15
 expect = "holds"
 
 [[check]]
@@ -198,7 +198,7 @@ tool = "tlc"
 module = "MC"
 config = "bounds/restarts.cfg"
 parallel = true
-minutes = 60
+minutes = 20
 expect = "holds"
 
 [[check]]
@@ -228,7 +228,7 @@ tool = "tlc"
 module = "MC"
 config = "bounds/installer.cfg"
 parallel = true
-minutes = 60
+minutes = 15
 expect = "holds"
 
 [[check]]
@@ -238,5 +238,5 @@ tool = "tlc"
 module = "MC"
 config = "bounds/w.cfg"
 parallel = true
-minutes = 60
+minutes = 15
 expect = "holds"
