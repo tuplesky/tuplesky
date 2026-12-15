@@ -283,17 +283,23 @@ CatchUpStep(v, w) ==
 
 \* A commit is not written as a row: after a restart a voter holds its
 \* acceptance, and knows the commit only from its Sync row (task-d80).
+\* A voter that promised past its Sync rebuilds its report cut from the
+\* rows it restored undecided, as the code does: a commit it held at the
+\* cut and lost in the restart is in the cut again (Astra, #421 round 2).
 Restart(v) ==
     /\ restarts < MaxRestarts
     /\ \E c \in Cmds : rec[v][c].ph = COM /\ c \notin ExecSet(v) /\ copyKind[v][c] # K_COM
-    /\ rec' = [rec EXCEPT ![v] =
-                 [c \in Cmds |->
+    /\ LET r2 == [c \in Cmds |->
                     IF rec[v][c].ph = COM /\ c \notin ExecSet(v) /\ copyKind[v][c] # K_COM
                     THEN [rec[v][c] EXCEPT !.ph = ACC]
-                    ELSE rec[v][c]]]
+                    ELSE rec[v][c]]
+       IN /\ rec' = [rec EXCEPT ![v] = r2]
+          /\ cut' = IF prom[v] # sync[v]
+                    THEN [cut EXCEPT ![v][prom[v]] = {c \in Cmds : r2[c].ph \in {PRE, ACC}}]
+                    ELSE cut
     /\ restarts' = restarts + 1
     /\ UNCHANGED <<exec, row, prom, sync, copyKind, copyDeps, pending, propd, pdeps,
-                   pnothing, accepted, bound, kind, edeps, reporters, cut, tail, submitted,
+                   pnothing, accepted, bound, kind, edeps, reporters, tail, submitted,
                    commitLinkRefusals, incompatible>>
 
 (***************************************************************************)
