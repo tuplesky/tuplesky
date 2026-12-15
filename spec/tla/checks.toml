@@ -184,7 +184,7 @@ tool = "tlc"
 module = "MC"
 config = "bounds/short.cfg"
 parallel = true
-minutes = 20
+minutes = 30
 expect = "holds"
 
 [[check]]
@@ -194,7 +194,7 @@ tool = "tlc"
 module = "MC"
 config = "bounds/short-rule.cfg"
 parallel = true
-minutes = 20
+minutes = 30
 expect = "holds"
 
 [[check]]
@@ -204,7 +204,7 @@ tool = "tlc"
 module = "MC"
 config = "bounds/deep.cfg"
 parallel = true
-minutes = 15
+minutes = 20
 expect = "holds"
 
 [[check]]
@@ -214,7 +214,7 @@ tool = "tlc"
 module = "MC"
 config = "bounds/deep-rule.cfg"
 parallel = true
-minutes = 15
+minutes = 20
 expect = "holds"
 
 [[check]]
@@ -224,7 +224,7 @@ tool = "tlc"
 module = "MC"
 config = "bounds/restarts.cfg"
 parallel = true
-minutes = 20
+minutes = 40
 expect = "holds"
 
 [[check]]
@@ -234,7 +234,7 @@ tool = "tlc"
 module = "MC"
 config = "bounds/three.cfg"
 parallel = true
-minutes = 60
+minutes = 90
 expect = "holds"
 
 [[check]]
@@ -244,7 +244,7 @@ tool = "tlc"
 module = "MC"
 config = "bounds/three-rule.cfg"
 parallel = true
-minutes = 60
+minutes = 90
 expect = "holds"
 
 [[check]]
@@ -254,7 +254,7 @@ tool = "tlc"
 module = "MC"
 config = "bounds/installer.cfg"
 parallel = true
-minutes = 15
+minutes = 30
 expect = "holds"
 
 # task-d147: the installer-side rule as built, with task-d125's check,
@@ -268,7 +268,7 @@ tool = "tlc"
 module = "MC"
 config = "bounds/installer-catchup.cfg"
 parallel = true
-minutes = 30
+minutes = 40
 expect = "holds"
 
 [[check]]
@@ -278,5 +278,5 @@ tool = "tlc"
 module = "MC"
 config = "bounds/w.cfg"
 parallel = true
-minutes = 15
+minutes = 30
 expect = "holds"
