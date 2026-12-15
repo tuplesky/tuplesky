@@ -924,8 +924,60 @@ fn a_resumed_sync_naming_history(mut store: Store, seed: u64) {
     assert_eq!(full.holds_unexecuted(), bounded.holds_unexecuted());
     assert!(!bounded.missing_payloads().contains(&below));
     assert_eq!(full.missing_payloads(), bounded.missing_payloads());
-    let asked = |f: &mut Follower| format!("{:?}", f.request_payloads(ReplicaId([1; 16])));
-    assert_eq!(asked(&mut full), asked(&mut bounded), "payloads asked");
+    // Nothing is owed: every command the Sync names is executed or held
+    // with its payload. Compared with each other, two followers asking
+    // for the same executed command would pass.
+    for (name, follower) in [("full", &mut full), ("bounded", &mut bounded)] {
+        assert_eq!(
+            follower.request_payloads(ReplicaId([1; 16])),
+            Vec::new(),
+            "the {name} read's follower asks for payloads"
+        );
+    }
+}
+
+/// An executed command whose decided record is gone, with its identity
+/// among the last `capacity` executed (#420 review): the follower keeps it
+/// as recent history, and does not ask peers for a payload it has
+/// executed, whose answer it refuses as a duplicate.
+fn a_recent_identity_without_its_record(mut store: Store) {
+    use coord_core::{DeterministicMachine, Event};
+
+    let mut model = Model::default();
+    for sequence in 1..=8 {
+        let record = model.record(sequence, &[KEYS[0]], Vec::new());
+        model.commit(&mut store, sequence, record);
+        model.execute_next(&mut store);
+    }
+    model.delete_decided(&mut store, 7);
+    store.materialize();
+    store.restart();
+    check(&store, &mut model, "a recent identity without its record");
+    let (full, bounded, _) = store.reads();
+    for (name, recovered) in [("full", full), ("bounded", bounded)] {
+        let mut follower = restored(recovered);
+        follower.step(Event::Boot {
+            boot_id: boot(0x77),
+            incarnation: inc(),
+        });
+        assert!(!follower.holds_unexecuted(), "{name}");
+        assert_eq!(follower.missing_payloads(), Vec::new(), "{name}");
+        assert_eq!(
+            follower.request_payloads(ReplicaId([1; 16])),
+            Vec::new(),
+            "the {name} read's follower asks for payloads"
+        );
+    }
+}
+
+#[test]
+fn a_recent_identity_without_its_record_asks_for_nothing_under_the_journaled_store() {
+    a_recent_identity_without_its_record(Store::journaled());
+}
+
+#[test]
+fn a_recent_identity_without_its_record_asks_for_nothing_under_the_worker() {
+    a_recent_identity_without_its_record(Store::worker());
 }
 
 #[test]

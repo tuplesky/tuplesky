@@ -1571,7 +1571,14 @@ impl Follower {
         let executed: Vec<CommandId> = executed.into_iter().collect();
         for c in &executed {
             self.table.restore_executed(c);
-            self.adopted.entry(*c).or_insert((u64::MAX, true));
+            // An identity whose record is gone (deleted at its execution,
+            // or by a trim, or left out of a bounded read) is history, not
+            // an adoption: adopted, it was read as lacking its payload and
+            // asked of peers, whose answer is refused as a duplicate, for
+            // good (#420 review).
+            if self.table.record(c).is_some() {
+                self.adopted.entry(*c).or_insert((u64::MAX, true));
+            }
         }
         for c in &executed {
             let _ = self.table.retire(c);
