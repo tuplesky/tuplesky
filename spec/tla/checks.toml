@@ -1,0 +1,242 @@
+# Every run of the recovery model that CI makes (task-d134), with the outcome
+# it must have: "holds" (no error), or "violates:<Invariant>" for a witness,
+# whose history must still be found. scripts/ci/check_model.py runs them:
+# `--set pr` on every pull request, `--set all` in the weekly full run.
+# `minutes` is the run's limit; README.md records each run's time.
+
+[typecheck]
+modules = ["Recovery.tla"]
+
+# Seeds 19/3/507 and 19/3/2564's shapes (task-d125), replayed by TLC.
+[[check]]
+name = "seed507-off"
+set = "pr"
+tool = "tlc"
+module = "Seed507"
+config = "witness/seed507-off.cfg"
+expect = "violates:Safety"
+
+[[check]]
+name = "seed507-on"
+set = "pr"
+tool = "tlc"
+module = "Seed507"
+config = "witness/seed507-on.cfg"
+expect = "holds"
+
+[[check]]
+name = "seed507-off-rule"
+set = "pr"
+tool = "tlc"
+module = "Seed507"
+config = "witness/seed507-off-rule.cfg"
+expect = "violates:Safety"
+
+[[check]]
+name = "seed507-on-rule"
+set = "pr"
+tool = "tlc"
+module = "Seed507"
+config = "witness/seed507-on-rule.cfg"
+expect = "holds"
+
+[[check]]
+name = "seed2564-off"
+set = "pr"
+tool = "tlc"
+module = "Seed2564"
+config = "witness/seed2564-off.cfg"
+expect = "violates:Safety"
+
+[[check]]
+name = "seed2564-on"
+set = "pr"
+tool = "tlc"
+module = "Seed2564"
+config = "witness/seed2564-on.cfg"
+expect = "holds"
+
+# #312's case for the beta candidates: node 2, the only executor of x, lost
+# for good. With task-d125's check on the survivors cannot lead; under the
+# installer-side rule or W they lead without deciding x again.
+[[check]]
+name = "lost507-on"
+set = "pr"
+tool = "tlc"
+module = "Seed507"
+config = "witness/lost507-on.cfg"
+expect = "holds"
+
+[[check]]
+name = "lost507-installer"
+set = "pr"
+tool = "tlc"
+module = "Seed507"
+config = "witness/lost507-installer.cfg"
+expect = "holds"
+
+[[check]]
+name = "lost507-installer-off"
+set = "pr"
+tool = "tlc"
+module = "Seed507"
+config = "witness/lost507-installer-off.cfg"
+expect = "holds"
+
+[[check]]
+name = "lost507-w"
+set = "pr"
+tool = "tlc"
+module = "Seed507"
+config = "witness/lost507-w.cfg"
+expect = "holds"
+
+[[check]]
+name = "lost507-w-off"
+set = "pr"
+tool = "tlc"
+module = "Seed507"
+config = "witness/lost507-w-off.cfg"
+expect = "holds"
+
+# The same two seeds, checked symbolically by Apalache to the script's length.
+[[check]]
+name = "seed507-off-apalache"
+set = "pr"
+tool = "apalache"
+module = "Seed507"
+cinit = "CheckOff"
+invariant = "Safety"
+length = 14
+expect = "violates:Safety"
+
+[[check]]
+name = "seed507-on-apalache"
+set = "pr"
+tool = "apalache"
+module = "Seed507"
+cinit = "CheckOn"
+invariant = "SafeAndRefused"
+length = 14
+expect = "holds"
+
+[[check]]
+name = "seed2564-off-apalache"
+set = "pr"
+tool = "apalache"
+module = "Seed2564"
+cinit = "CheckOff"
+invariant = "Safety"
+length = 13
+expect = "violates:Safety"
+
+[[check]]
+name = "seed2564-on-apalache"
+set = "pr"
+tool = "apalache"
+module = "Seed2564"
+cinit = "CheckOn"
+invariant = "SafeAndRefused"
+length = 13
+expect = "holds"
+
+# Bounds: every behaviour of the model up to a number of steps.
+[[check]]
+name = "find507"
+set = "pr"
+tool = "tlc"
+module = "MC"
+config = "bounds/find507.cfg"
+parallel = true
+minutes = 15
+expect = "violates:Safety"
+
+[[check]]
+name = "short"
+set = "pr"
+tool = "tlc"
+module = "MC"
+config = "bounds/short.cfg"
+parallel = true
+minutes = 20
+expect = "holds"
+
+[[check]]
+name = "short-rule"
+set = "pr"
+tool = "tlc"
+module = "MC"
+config = "bounds/short-rule.cfg"
+parallel = true
+minutes = 20
+expect = "holds"
+
+[[check]]
+name = "deep"
+set = "weekly"
+tool = "tlc"
+module = "MC"
+config = "bounds/deep.cfg"
+parallel = true
+minutes = 60
+expect = "holds"
+
+[[check]]
+name = "deep-rule"
+set = "weekly"
+tool = "tlc"
+module = "MC"
+config = "bounds/deep-rule.cfg"
+parallel = true
+minutes = 60
+expect = "holds"
+
+[[check]]
+name = "restarts"
+set = "weekly"
+tool = "tlc"
+module = "MC"
+config = "bounds/restarts.cfg"
+parallel = true
+minutes = 60
+expect = "holds"
+
+[[check]]
+name = "three"
+set = "weekly"
+tool = "tlc"
+module = "MC"
+config = "bounds/three.cfg"
+parallel = true
+minutes = 60
+expect = "holds"
+
+[[check]]
+name = "three-rule"
+set = "weekly"
+tool = "tlc"
+module = "MC"
+config = "bounds/three-rule.cfg"
+parallel = true
+minutes = 60
+expect = "holds"
+
+[[check]]
+name = "installer"
+set = "weekly"
+tool = "tlc"
+module = "MC"
+config = "bounds/installer.cfg"
+parallel = true
+minutes = 60
+expect = "holds"
+
+[[check]]
+name = "w"
+set = "weekly"
+tool = "tlc"
+module = "MC"
+config = "bounds/w.cfg"
+parallel = true
+minutes = 60
+expect = "holds"

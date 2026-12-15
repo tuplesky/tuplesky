@@ -10,7 +10,7 @@ local authoring utilities excluded from the design package.
 |---|---|---|
 | `ci.yml` | `pull_request`, `push` to `main`, `merge_group: checks_requested`, `workflow_dispatch`, weekly `schedule` | Entry point: classify, documentation checks, conditional heavy jobs, stable `CI` gate |
 | `docs.yml` | `workflow_call` | Markdown links, task identifiers/anchors, plan graph consistency, Mermaid rendering with the pinned mermaid-cli |
-| `build-test.yml` | `workflow_call` with `full` | Rust (x86_64 and aarch64): format, clippy, dependency policy, tests; MSRV check; Go vet/test with race detector |
+| `build-test.yml` | `workflow_call` with `full` | Rust (x86_64 and aarch64): format, clippy, dependency policy, tests; MSRV check; Go vet/test with race detector; the TLA+ model of recovery (below) |
 | `kubernetes-certification.yml` | `workflow_dispatch`, weekly `schedule` | Storage-profile qualification through Kine; not part of `CI` |
 | `jepsen.yml` | `workflow_dispatch`, weekly `schedule`, `pull_request` touching the Jepsen harness | Jepsen test in a Docker cluster on the runner, through `coord-jepsen`, and an etcd baseline on a second runner ([jepsen.md](../operations/jepsen.md)); not part of `CI` |
 
@@ -71,7 +71,7 @@ pending.
 | `lint` | clippy with `-D warnings`, `cargo doc`, `go vet` |
 | `test [--extended]` | nextest (or cargo test), doctests, Go tests; the protocol simulator and the capped-`Sync` progress test in the `checked` profile (below); extended adds a release build |
 | `check-deps [--offline]` | exact pins, roles, test-only isolation, core boundary, forbidden crates, Git sources, feature audit, `go mod verify`, cargo-deny |
-| `check-tools [--install] [--skip-npm]` | verify (and optionally install) the checksummed tool manifest |
+| `check-tools [--install] [--skip-npm] [--models]` | verify (and optionally install) the checksummed tool manifest; `--models` the model checkers alone (Apalache, TLC) |
 | `check-docs [--render]` | run `scripts/ci/check_docs.py` |
 | `check-ci` | unit tests of the classifier, gate and documentation checker |
 | `msrv` | `cargo +1.90.0 check --workspace --locked` |
@@ -133,3 +133,22 @@ crate's ordinary tests.
 The Python scripts are the CI-owned implementations so the lightweight jobs
 never need the Rust toolchain; `xtask` delegates to them rather than
 duplicating the checks.
+
+### The model job (task-d134)
+
+`build-test.yml`'s `model (TLA+)` job checks the TLA+ model of recovery
+in [`spec/tla`](../../spec/tla/README.md). It installs the two pinned
+model checkers from `tools/manifest.toml` (`install_tools.py --models`:
+Apalache 0.63.0 and TLC from tla2tools 1.7.4, Java tools on the runner's
+Java 17), verifies them with `cargo xtask check-tools --models`, and runs
+`scripts/ci/check_model.py`. The Rust jobs install and check the other
+tools only, so neither downloads the other's.
+
+`spec/tla/checks.toml` lists every run with the outcome it must have:
+`holds`, or `violates:<invariant>` for a witness, whose history must still
+be found. A pull request runs the `pr` set: Apalache's type check, the
+witnesses (TLC replays each script; Apalache checks seeds 19/3/507 and
+19/3/2564's shapes symbolically) and the short bound. The weekly full run
+(`full: true`) runs every set, the deeper bounds included, under a longer
+timeout. The README records each run's states and time.
+

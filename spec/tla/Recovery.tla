@@ -1,0 +1,593 @@
+-------------------------------- MODULE Recovery --------------------------------
+(***************************************************************************)
+(* task-d134: a bounded model of the slow path, recovery selection, Sync  *)
+(* installation and catch-up, at one conflict key (CONSERVATIVE_KEY),     *)
+(* aimed at design Section 4.9's residual.                                 *)
+(*                                                                         *)
+(* What it keeps of the protocol (Section 4.9; task-d05, d10, d11, d24,   *)
+(* d26, d33, d77, d80, d121, d125):                                        *)
+(*  - a record per voter and command: phase (none, PRE-ACCEPT, ACCEPT,    *)
+(*    COMMIT) and dependencies;                                            *)
+(*  - execution in dependency order, and forgetting a command once the    *)
+(*    voter has executed `Window` commands past it (CommandTable::         *)
+(*    forgotten, a table's capacity scaled down);                          *)
+(*  - task-d10's bound: a voter promises no candidate more than `Window`   *)
+(*    executions behind its own;                                           *)
+(*  - a report: a voter's records, its pending Sync entries laid over     *)
+(*    records below COMMIT (`overlay_selected`), executed commands at     *)
+(*    COMMIT until forgotten, all labelled with its synchronized ballot;  *)
+(*  - selection by the source rule with the commit exception, carrying    *)
+(*    what the candidate executed (task-d77), the link check from each    *)
+(*    entry to a dependency it does not carry (task-d05, d33, d125), and  *)
+(*    task-d121's rule;                                                    *)
+(*  - a Sync's installation: the voter's own copy with the commits it     *)
+(*    holds merged in (task-d80); the marker releases undecided records   *)
+(*    the voter reported that the copy does not name (task-d24) and       *)
+(*    demotes acceptances it does not carry as they stand (task-d11);     *)
+(*    each entry installs once its dependencies are at ACCEPT or executed *)
+(*    (task-d26), and an ACCEPT entry's installation is an acceptance;    *)
+(*  - catch-up: a voter executes the next command of a peer's executed    *)
+(*    order under the peer's row (task-d08);                               *)
+(*  - a restart, which loses commits a voter holds only in memory.         *)
+(*                                                                         *)
+(* What it leaves out: the fast path and the possible-fast rule, payloads *)
+(* and admission digests, the network as a bag of frames (a campaign      *)
+(* reads its reports atomically), the early send, the frontiers, storage  *)
+(* prefixes and Section 5.4's axiom. spec/tla/README.md lists them.        *)
+(***************************************************************************)
+EXTENDS Integers, FiniteSets, Sequences
+
+CONSTANTS
+    \* @type: Int;
+    N,
+    \* @type: Int;
+    K,
+    \* @type: Int;
+    MaxBallot,
+    \* @type: Int;
+    Window,
+    \* @type: Int;
+    MaxRestarts,
+    \* task-d125's check (Follower::selection_gap's COMMIT link).
+    \* @type: Bool;
+    CommitLinkCheck,
+    \* task-d121's rule (decide_nothing).
+    \* @type: Bool;
+    DecideNothing,
+    \* Catch-up (task-d08) on or off, as protocol_sim's rows run it.
+    \* @type: Bool;
+    CatchUp,
+    \* Whether a campaign that does not bind is a step. It only raises the
+    \* promises of its majority, which disables steps and enables none, so
+    \* a bound run leaves it out; a witness keeps it to count refusals.
+    \* @type: Bool;
+    RefusedCampaigns,
+    \* #312's beta candidates for the case task-d125 leaves (every voter
+    \* that committed or executed the dependency lost for good).
+    \* The installer-side rule: a voter does not install a Sync with a
+    \* COMMIT entry whose dependency the Sync leaves out and the voter has
+    \* not executed.
+    \* @type: Bool;
+    InstallerRule,
+    \* W: a report labels an acceptance with the ballot it was accepted at,
+    \* not the reporter's synchronized ballot; a selection takes, for each
+    \* command, the acceptances at the highest label it reads; and the
+    \* marker no longer demotes (task-d11's hazard is the relabelling).
+    \* @type: Bool;
+    OwnLabel
+
+ASSUME K <= 4
+
+Voters == 0..(N - 1)
+Cmds == 1..K
+Ballots == 0..MaxBallot
+Maj == N \div 2 + 1
+LeaderOf(b) == b % N
+
+\* Record phases.
+NONE == 0
+PRE == 1
+ACC == 2
+COM == 3
+
+\* Selection kinds.
+K_NONE == 0
+K_ACC == 1
+K_COM == 2
+K_REPROP == 3
+K_NOTHING == 4
+
+VARIABLES
+    \* `bal`: the ballot a record at ACCEPT was accepted at (candidate W).
+    \* @type: Int -> (Int -> {ph: Int, deps: Set(Int), bal: Int});
+    rec,
+    \* Execution order, forgotten commands included.
+    \* @type: Int -> Seq(Int);
+    exec,
+    \* Dependency rows of executed commands, kept after forgetting
+    \* (Section 13.1, until task-d27's floor; nothing trims here).
+    \* @type: Int -> (Int -> Set(Int));
+    row,
+    \* @type: Int -> Int;
+    prom,
+    \* @type: Int -> Int;
+    sync,
+    \* The voter's own copy of the Sync it is synchronized to (task-d80):
+    \* entry kinds (K_ACC, K_COM or K_NONE) and dependencies.
+    \* @type: Int -> (Int -> Int);
+    copyKind,
+    \* @type: Int -> (Int -> Set(Int));
+    copyDeps,
+    \* Entries of that copy not installed yet (task-d26).
+    \* @type: Int -> Set(Int);
+    pending,
+    \* Proposals per ballot: Sync entries, re-proposals and new commands.
+    \* @type: Int -> Set(Int);
+    propd,
+    \* @type: Int -> (Int -> Set(Int));
+    pdeps,
+    \* Whether a ballot's proposal of a command is a nothing (task-d121).
+    \* @type: Int -> Set(Int);
+    pnothing,
+    \* Voters that accepted a ballot's proposal of a command.
+    \* @type: Int -> (Int -> Set(Int));
+    accepted,
+    \* Bound ballots, their selections and the voters that reported.
+    \* @type: Set(Int);
+    bound,
+    \* @type: Int -> (Int -> Int);
+    kind,
+    \* @type: Int -> (Int -> Set(Int));
+    edeps,
+    \* @type: Int -> Set(Int);
+    reporters,
+    \* The last command a ballot's leader ordered (0 for none).
+    \* @type: Int -> Int;
+    tail,
+    \* Commands a client submitted.
+    \* @type: Set(Int);
+    submitted,
+    \* @type: Int;
+    restarts,
+    \* Ghosts: campaigns refused by task-d125's check, and campaigns that
+    \* met two copies of one command under different dependencies.
+    \* @type: Int;
+    commitLinkRefusals,
+    \* @type: Int;
+    incompatible
+
+vars == <<rec, exec, row, prom, sync, copyKind, copyDeps, pending, propd, pdeps,
+          pnothing, accepted, bound, kind, edeps, reporters, tail, submitted,
+          restarts, commitLinkRefusals, incompatible>>
+
+\* @type: {ph: Int, deps: Set(Int), bal: Int};
+NoRec == [ph |-> NONE, deps |-> {}, bal |-> 0]
+
+ExecSet(v) == {exec[v][i] : i \in DOMAIN exec[v]}
+
+\* Position of c in v's execution order (0 when not executed).
+Pos(v, c) ==
+    LET is == {i \in DOMAIN exec[v] : exec[v][i] = c}
+    IN IF is = {} THEN 0 ELSE CHOOSE i \in is : TRUE
+
+Forgotten(v, c) == c \in ExecSet(v) /\ Len(exec[v]) - Pos(v, c) >= Window
+
+Decided(c, b) == Cardinality(accepted[b][c]) >= Maj
+
+Init ==
+    /\ rec = [v \in Voters |-> [c \in Cmds |-> NoRec]]
+    /\ exec = [v \in Voters |-> <<>>]
+    /\ row = [v \in Voters |-> [c \in Cmds |-> {}]]
+    /\ prom = [v \in Voters |-> 0]
+    /\ sync = [v \in Voters |-> 0]
+    /\ copyKind = [v \in Voters |-> [c \in Cmds |-> K_NONE]]
+    /\ copyDeps = [v \in Voters |-> [c \in Cmds |-> {}]]
+    /\ pending = [v \in Voters |-> {}]
+    /\ propd = [b \in Ballots |-> {}]
+    /\ pdeps = [b \in Ballots |-> [c \in Cmds |-> {}]]
+    /\ pnothing = [b \in Ballots |-> {}]
+    /\ accepted = [b \in Ballots |-> [c \in Cmds |-> {}]]
+    /\ bound = {0}
+    /\ kind = [b \in Ballots |-> [c \in Cmds |-> K_NONE]]
+    /\ edeps = [b \in Ballots |-> [c \in Cmds |-> {}]]
+    /\ reporters = [b \in Ballots |-> {}]
+    /\ tail = [b \in Ballots |-> 0]
+    /\ submitted = {}
+    /\ restarts = 0
+    /\ commitLinkRefusals = 0
+    /\ incompatible = 0
+
+(***************************************************************************)
+(* Normal operation at the leader's bound ballot.                         *)
+(***************************************************************************)
+
+\* The leader of a bound ballot it is synchronized at proposes a new
+\* command after the last one it ordered (one conflict key: a chain).
+Propose(c) ==
+    \E b \in bound :
+        LET l == LeaderOf(b) IN
+        /\ sync[l] = b /\ prom[l] = b
+        /\ c \notin submitted
+        /\ submitted' = submitted \cup {c}
+        /\ propd' = [propd EXCEPT ![b] = @ \cup {c}]
+        /\ pdeps' = [pdeps EXCEPT ![b][c] = IF tail[b] = 0 THEN {} ELSE {tail[b]}]
+        /\ tail' = [tail EXCEPT ![b] = c]
+        /\ UNCHANGED <<rec, exec, row, prom, sync, copyKind, copyDeps, pending, pnothing,
+                       accepted, bound, kind, edeps, reporters, restarts,
+                       commitLinkRefusals, incompatible>>
+
+\* A voter synchronized at b adopts b's proposal of a new command or a
+\* re-proposal (the slow path's acknowledgement), under guard_accept:
+\* every dependency at ACCEPT or above, or executed. A Sync's entries are
+\* adopted by installing them (InstallEntry).
+Accept(v, b, c) ==
+    /\ c \in propd[b]
+    /\ kind[b][c] \notin {K_ACC, K_COM}
+    /\ sync[v] = b /\ prom[v] = b
+    /\ rec[v][c].ph \in {NONE, PRE}
+    /\ c \notin ExecSet(v)
+    /\ \A d \in pdeps[b][c] : rec[v][d].ph >= ACC \/ d \in ExecSet(v)
+    /\ rec' = [rec EXCEPT ![v][c] = [ph |-> ACC, deps |-> pdeps[b][c], bal |-> b]]
+    /\ accepted' = [accepted EXCEPT ![b][c] = @ \cup {v}]
+    /\ UNCHANGED <<exec, row, prom, sync, copyKind, copyDeps, pending, propd, pdeps,
+                   pnothing, bound, kind, edeps, reporters, tail, submitted, restarts,
+                   commitLinkRefusals, incompatible>>
+
+\* A voter that accepted b's proposal learns that it was decided. (One
+\* that holds it below ACCEPT learns the decision through catch-up here:
+\* its restart then goes back to the acceptance it made durable.)
+Commit(v, b, c) ==
+    /\ c \in propd[b]
+    /\ Decided(c, b)
+    /\ sync[v] = b
+    /\ rec[v][c].ph = ACC /\ rec[v][c].bal = b
+    /\ c \notin pending[v]
+    /\ c \notin ExecSet(v)
+    /\ rec' = [rec EXCEPT ![v][c] = [ph |-> COM, deps |-> pdeps[b][c], bal |-> b]]
+    /\ UNCHANGED <<exec, row, prom, sync, copyKind, copyDeps, pending, propd, pdeps,
+                   pnothing, accepted, bound, kind, edeps, reporters, tail, submitted,
+                   restarts, commitLinkRefusals, incompatible>>
+
+Execute(v, c) ==
+    /\ rec[v][c].ph = COM
+    /\ c \notin ExecSet(v)
+    /\ \A d \in rec[v][c].deps : d \in ExecSet(v)
+    /\ exec' = [exec EXCEPT ![v] = Append(@, c)]
+    /\ row' = [row EXCEPT ![v][c] = rec[v][c].deps]
+    /\ UNCHANGED <<rec, prom, sync, copyKind, copyDeps, pending, propd, pdeps, pnothing,
+                   accepted, bound, kind, edeps, reporters, tail, submitted, restarts,
+                   commitLinkRefusals, incompatible>>
+
+\* Catch-up (task-d08): the next command of a peer's executed order,
+\* executed under the peer's row. A voter whose order is not a prefix of
+\* the peer's stops there (the OneOrder invariant reports it first).
+CatchUpStep(v, w) ==
+    /\ CatchUp
+    /\ v # w
+    /\ Len(exec[v]) < Len(exec[w])
+    /\ \A i \in DOMAIN exec[v] : exec[v][i] = exec[w][i]
+    /\ LET c == exec[w][Len(exec[v]) + 1] IN
+       /\ rec' = [rec EXCEPT ![v][c] = [ph |-> COM, deps |-> row[w][c], bal |-> sync[v]]]
+       /\ exec' = [exec EXCEPT ![v] = Append(@, c)]
+       /\ row' = [row EXCEPT ![v][c] = row[w][c]]
+       /\ pending' = [pending EXCEPT ![v] = @ \ {c}]
+    /\ UNCHANGED <<prom, sync, copyKind, copyDeps, propd, pdeps, pnothing, accepted,
+                   bound, kind, edeps, reporters, tail, submitted, restarts,
+                   commitLinkRefusals, incompatible>>
+
+\* A commit is not written as a row: after a restart a voter holds its
+\* acceptance, and knows the commit only from its Sync row (task-d80).
+Restart(v) ==
+    /\ restarts < MaxRestarts
+    /\ \E c \in Cmds : rec[v][c].ph = COM /\ c \notin ExecSet(v) /\ copyKind[v][c] # K_COM
+    /\ rec' = [rec EXCEPT ![v] =
+                 [c \in Cmds |->
+                    IF rec[v][c].ph = COM /\ c \notin ExecSet(v) /\ copyKind[v][c] # K_COM
+                    THEN [rec[v][c] EXCEPT !.ph = ACC]
+                    ELSE rec[v][c]]]
+    /\ restarts' = restarts + 1
+    /\ UNCHANGED <<exec, row, prom, sync, copyKind, copyDeps, pending, propd, pdeps,
+                   pnothing, accepted, bound, kind, edeps, reporters, tail, submitted,
+                   commitLinkRefusals, incompatible>>
+
+(***************************************************************************)
+(* Reports and selection.                                                 *)
+(***************************************************************************)
+
+\* What v's report says of c: a pending entry laid over a record below
+\* COMMIT; an executed command at COMMIT until it is forgotten (its record
+\* is gone then, and the report leaves it out).
+RepPh(v, c) ==
+    IF Forgotten(v, c) THEN NONE
+    ELSE IF c \in pending[v] THEN (IF copyKind[v][c] = K_COM THEN COM ELSE ACC)
+    ELSE rec[v][c].ph
+
+RepDeps(v, c) ==
+    IF c \in pending[v] /\ ~Forgotten(v, c) THEN copyDeps[v][c] ELSE rec[v][c].deps
+
+Src(Q) == LET ss == {sync[v] : v \in Q} IN CHOOSE s \in ss : \A t \in ss : t <= s
+
+\* The ballot an acceptance is reported under: the reporter's synchronized
+\* ballot, or under W, the acceptance's own (a pending entry is the
+\* synchronized ballot's).
+Label(v, c) ==
+    IF OwnLabel /\ c \notin pending[v] THEN rec[v][c].bal ELSE sync[v]
+
+AccCopies(Q, c) == {v \in Q : RepPh(v, c) = ACC}
+TopLabel(Q, c) ==
+    LET ls == {Label(v, c) : v \in AccCopies(Q, c)}
+    IN CHOOSE l \in ls : \A m \in ls : m <= l
+
+Held(Q, c) == {v \in Q : RepPh(v, c) >= PRE}
+ComSrc(Q, c) == {v \in Q : RepPh(v, c) = COM}
+\* An acceptance is labelled with its reporter's synchronized ballot, and
+\* is an entry only at the source.
+AccSrc(Q, c) ==
+    IF OwnLabel
+    THEN IF AccCopies(Q, c) = {} THEN {}
+         ELSE {v \in AccCopies(Q, c) : Label(v, c) = TopLabel(Q, c)}
+    ELSE {v \in Q : RepPh(v, c) = ACC /\ sync[v] = Src(Q)}
+CandHas(cand, d) == rec[cand][d].ph = COM \/ d \in ExecSet(cand)
+
+SelKind(Q, cand, c) ==
+    IF ComSrc(Q, c) # {} \/ (c \in ExecSet(cand) /\ Held(Q, c) # {})
+    THEN K_COM
+    ELSE IF AccSrc(Q, c) # {} THEN K_ACC
+    ELSE IF Held(Q, c) # {} THEN K_REPROP
+    ELSE K_NONE
+
+\* An entry's dependencies: a commit's, the candidate's row for what it
+\* executed (task-d77), or the eligible acceptance's.
+EntryDeps(Q, cand, c) ==
+    IF ComSrc(Q, c) # {} THEN RepDeps(CHOOSE v \in ComSrc(Q, c) : TRUE, c)
+    ELSE IF c \in ExecSet(cand) THEN row[cand][c]
+    ELSE IF AccSrc(Q, c) # {} THEN RepDeps(CHOOSE v \in AccSrc(Q, c) : TRUE, c)
+    ELSE {}
+
+\* Two copies of an entry under different dependencies: the campaign
+\* fails as IncompatibleAccepted.
+Incompatible(Q, c) ==
+    \E v, w \in ComSrc(Q, c) \cup AccSrc(Q, c) : RepDeps(v, c) # RepDeps(w, c)
+
+\* task-d121's rule, as far as this model holds the evidence: no report
+\* of Q holds d, and the candidate neither committed nor executed it.
+Unheld(Q, cand, d) == Held(Q, d) = {} /\ ~CandHas(cand, d)
+
+\* An unheld dependency of an acceptance may be decided as nothing,
+\* never one of a COMMIT entry.
+FinalKind(Q, cand, c) ==
+    LET k == SelKind(Q, cand, c) IN
+    IF /\ k = K_NONE /\ DecideNothing /\ Unheld(Q, cand, c)
+       /\ (\E e \in Cmds : SelKind(Q, cand, e) = K_ACC /\ c \in EntryDeps(Q, cand, e))
+       /\ ~(\E e \in Cmds : SelKind(Q, cand, e) = K_COM /\ c \in EntryDeps(Q, cand, e))
+    THEN K_NOTHING
+    ELSE k
+
+IsEntry(k) == k \in {K_ACC, K_COM}
+
+\* A link from entry e to a dependency d the selection does not carry
+\* (Follower::selection_gap). Otherwise the campaign is given up as Behind.
+LinkBinds(Q, cand, e, d) ==
+    LET ke == FinalKind(Q, cand, e)
+        kd == FinalKind(Q, cand, d)
+    IN \/ IsEntry(kd)
+       \/ CandHas(cand, d)
+       \/ (ke = K_COM /\ ~CommitLinkCheck /\ kd = K_REPROP)
+       \/ (ke = K_ACC /\ kd \in {K_REPROP, K_NOTHING})
+
+CommitLinkRefused(Q, cand) ==
+    /\ CommitLinkCheck
+    /\ \E e \in Cmds : \E d \in EntryDeps(Q, cand, e) :
+          /\ FinalKind(Q, cand, e) = K_COM
+          /\ FinalKind(Q, cand, d) = K_REPROP
+          /\ ~CandHas(cand, d)
+
+AnyIncompatible(Q) == \E c \in Cmds : Incompatible(Q, c)
+
+Binds(Q, cand) ==
+    /\ ~AnyIncompatible(Q)
+    /\ \A e \in Cmds : IsEntry(FinalKind(Q, cand, e)) =>
+          \A d \in EntryDeps(Q, cand, e) : LinkBinds(Q, cand, e, d)
+
+Promises(v, cand, b) ==
+    /\ prom[v] < b
+    \* task-d10: no candidate more than `Window` executions behind.
+    /\ Len(exec[cand]) + Window >= Len(exec[v])
+
+Max(S) == CHOOSE m \in S : \A x \in S : x <= m
+
+\* The leader's order after its Sync (its key log realigned to the
+\* selection, which keeps what it executed): the latest command it knows,
+\* an entry or one it executed that nothing else it knows was ordered
+\* after. Its re-proposals follow, chained in identity order, then new
+\* commands. Where two such commands are known (a selection that left one
+\* out of another's order), either may be latest, as sequence numbers
+\* decide in the code.
+\* @type: (Int, Set(Int), Int -> Set(Int)) => Set(Int);
+LatestKnown(cand, entries, ed) ==
+    LET known == entries \cup ExecSet(cand)
+        D(c) == IF c \in entries THEN ed[c] ELSE row[cand][c]
+        \* Reachability through known dependencies, K - 1 steps (K <= 4).
+        R1(c) == D(c)
+        R2(c) == R1(c) \cup UNION {D(d) : d \in R1(c) \cap known}
+        R3(c) == R2(c) \cup UNION {D(d) : d \in R2(c) \cap known}
+        tops == {t \in known : \A u \in known : t \notin R3(u)}
+    IN IF known = {} THEN {0} ELSE IF tops = {} THEN {0} ELSE tops
+
+Before(repr, c) == {r \in repr : r < c}
+
+\* A re-proposal's dependency: the re-proposal before it, or the latest.
+\* @type: (Set(Int), Int, Int) => Set(Int);
+ReproposalDeps(repr, t0, c) ==
+    IF Before(repr, c) # {} THEN {Max(Before(repr, c))}
+    ELSE IF t0 = 0 THEN {} ELSE {t0}
+
+\* A campaign for b by its leader from the reports of the majority Q.
+CampaignFrom(cand, b, Q) ==
+    /\ b \in Ballots
+    /\ LeaderOf(b) = cand
+    /\ b > prom[cand]
+    /\ cand \in Q
+    /\ Cardinality(Q) = Maj
+    /\ \A v \in Q : Promises(v, cand, b)
+    /\ prom' = [v \in Voters |-> IF v \in Q THEN b ELSE prom[v]]
+    /\ IF Binds(Q, cand)
+       THEN LET kd == [c \in Cmds |-> FinalKind(Q, cand, c)]
+                ed == [c \in Cmds |-> EntryDeps(Q, cand, c)]
+                entries == {c \in Cmds : IsEntry(kd[c])}
+                repr == {c \in Cmds : kd[c] \in {K_REPROP, K_NOTHING}}
+            IN
+            \E t0 \in LatestKnown(cand, entries, ed) :
+                /\ bound' = bound \cup {b}
+                /\ kind' = [kind EXCEPT ![b] = kd]
+                /\ edeps' = [edeps EXCEPT ![b] = ed]
+                /\ reporters' = [reporters EXCEPT ![b] = Q]
+                /\ propd' = [propd EXCEPT ![b] = {c \in Cmds : kd[c] # K_NONE}]
+                /\ pdeps' = [pdeps EXCEPT ![b] =
+                               [c \in Cmds |-> IF c \in repr THEN ReproposalDeps(repr, t0, c)
+                                               ELSE ed[c]]]
+                /\ pnothing' = [pnothing EXCEPT ![b] = {c \in Cmds : kd[c] = K_NOTHING}]
+                /\ tail' = [tail EXCEPT ![b] = IF repr # {} THEN Max(repr) ELSE t0]
+                /\ UNCHANGED <<commitLinkRefusals, incompatible>>
+       ELSE /\ RefusedCampaigns
+            /\ commitLinkRefusals' =
+                  IF CommitLinkRefused(Q, cand) THEN commitLinkRefusals + 1
+                  ELSE commitLinkRefusals
+            /\ incompatible' = IF AnyIncompatible(Q) THEN incompatible + 1 ELSE incompatible
+            /\ UNCHANGED <<propd, pdeps, pnothing, bound, kind, edeps, reporters, tail>>
+    /\ UNCHANGED <<rec, exec, row, sync, copyKind, copyDeps, pending, accepted, submitted,
+                   restarts>>
+
+Campaign(cand, b) == \E Q \in SUBSET Voters : CampaignFrom(cand, b, Q)
+
+(***************************************************************************)
+(* Installing a Sync.                                                      *)
+(***************************************************************************)
+
+\* v's own copy: the selection's entries, and the commits v holds that it
+\* leaves out, from v's pending entries or records (task-d80).
+MergedIn(v, b) ==
+    {c \in Cmds : /\ kind[b][c] \notin {K_ACC, K_COM}
+                  /\ c \notin ExecSet(v)
+                  /\ \/ c \in pending[v] /\ copyKind[v][c] = K_COM
+                     \/ rec[v][c].ph = COM}
+
+\* The marker's batch, then the entries pending. Leader and followers
+\* alike: the candidate installs its own Sync this way too.
+\* The installer-side rule's test (candidate, off by default).
+OmitsUnexecuted(v, b) ==
+    \E e \in Cmds : kind[b][e] = K_COM /\
+        \E d \in edeps[b][e] : kind[b][d] \notin {K_ACC, K_COM} /\ d \notin ExecSet(v)
+
+Install(v, b) ==
+    /\ b \in bound
+    /\ prom[v] <= b
+    /\ sync[v] < b
+    /\ InstallerRule => ~OmitsUnexecuted(v, b)
+    /\ LET merged == MergedIn(v, b)
+           nk == [c \in Cmds |->
+                    IF kind[b][c] \in {K_ACC, K_COM} THEN kind[b][c]
+                    ELSE IF c \in merged THEN K_COM ELSE K_NONE]
+           nd == [c \in Cmds |->
+                    IF kind[b][c] \in {K_ACC, K_COM} THEN edeps[b][c]
+                    ELSE IF c \in merged
+                         THEN IF c \in pending[v] /\ copyKind[v][c] = K_COM
+                              THEN copyDeps[v][c] ELSE rec[v][c].deps
+                    ELSE {}]
+           named == {c \in Cmds : nk[c] # K_NONE \/ kind[b][c] # K_NONE}
+                    \cup UNION {nd[c] : c \in Cmds}
+           \* task-d24: only what this voter's report for b named.
+           released == IF v \in reporters[b]
+                       THEN {c \in Cmds : rec[v][c].ph \in {PRE, ACC} /\ c \notin named}
+                       ELSE {}
+           \* task-d11: an acceptance the copy does not carry as it stands.
+           demoted == {c \in Cmds : /\ ~OwnLabel
+                                    /\ c \notin released
+                                    /\ rec[v][c].ph = ACC
+                                    /\ (nk[c] = K_NONE \/ nd[c] # rec[v][c].deps)}
+           r2 == [c \in Cmds |->
+                    IF c \in released THEN NoRec
+                    ELSE IF c \in demoted THEN [rec[v][c] EXCEPT !.ph = PRE]
+                    ELSE rec[v][c]]
+       IN /\ rec' = [rec EXCEPT ![v] = r2]
+          /\ copyKind' = [copyKind EXCEPT ![v] = nk]
+          /\ copyDeps' = [copyDeps EXCEPT ![v] = nd]
+          /\ pending' = [pending EXCEPT ![v] =
+                           {c \in Cmds : nk[c] # K_NONE /\ c \notin ExecSet(v)
+                                         /\ r2[c].ph # COM}]
+    /\ prom' = [prom EXCEPT ![v] = b]
+    /\ sync' = [sync EXCEPT ![v] = b]
+    /\ UNCHANGED <<exec, row, propd, pdeps, pnothing, accepted, bound, kind, edeps,
+                   reporters, tail, submitted, restarts, commitLinkRefusals, incompatible>>
+
+\* A pending entry installs once its dependencies are at ACCEPT or
+\* executed here (task-d26). An ACCEPT entry's installation is this
+\* voter's acceptance at its synchronized ballot.
+InstallEntry(v, c) ==
+    /\ c \in pending[v]
+    /\ \A d \in copyDeps[v][c] : rec[v][d].ph >= ACC \/ d \in ExecSet(v)
+    /\ rec' = [rec EXCEPT ![v][c] =
+                 [ph |-> IF copyKind[v][c] = K_COM THEN COM ELSE ACC,
+                  deps |-> copyDeps[v][c], bal |-> sync[v]]]
+    /\ accepted' = IF copyKind[v][c] = K_ACC
+                   THEN [accepted EXCEPT ![sync[v]][c] = @ \cup {v}]
+                   ELSE accepted
+    /\ pending' = [pending EXCEPT ![v] = @ \ {c}]
+    /\ UNCHANGED <<exec, row, prom, sync, copyKind, copyDeps, propd, pdeps, pnothing,
+                   bound, kind, edeps, reporters, tail, submitted, restarts,
+                   commitLinkRefusals, incompatible>>
+
+Next ==
+    \/ \E c \in Cmds : Propose(c)
+    \/ \E v \in Voters, b \in Ballots, c \in Cmds : Accept(v, b, c)
+    \/ \E v \in Voters, b \in Ballots, c \in Cmds : Commit(v, b, c)
+    \/ \E v \in Voters, c \in Cmds : Execute(v, c)
+    \/ \E v, w \in Voters : CatchUpStep(v, w)
+    \/ \E v \in Voters : Restart(v)
+    \/ \E v \in Voters, b \in Ballots : Campaign(v, b)
+    \/ \E v \in Voters, b \in Ballots : Install(v, b)
+    \/ \E v \in Voters, c \in Cmds : InstallEntry(v, c)
+
+Spec == Init /\ [][Next]_vars
+
+(***************************************************************************)
+(* Properties.                                                             *)
+(***************************************************************************)
+
+\* A command decided at a lower ballot is never re-proposed, nor proposed
+\* as a nothing: a re-proposal is a second decision (Section 4.9).
+NoReproposalOfDecided ==
+    \A b \in bound : \A c \in Cmds :
+        kind[b][c] \in {K_REPROP, K_NOTHING} =>
+            \A b2 \in Ballots : b2 < b => ~Decided(c, b2)
+
+\* Every decision of a command is the same.
+OneDecision ==
+    \A c \in Cmds : \A b1, b2 \in Ballots :
+        (c \in propd[b1] /\ c \in propd[b2] /\ Decided(c, b1) /\ Decided(c, b2)) =>
+            /\ pdeps[b1][c] = pdeps[b2][c]
+            /\ (c \in pnothing[b1] <=> c \in pnothing[b2])
+
+\* Execution is one order at every voter.
+OneOrder ==
+    \A v, w \in Voters :
+        \A i \in DOMAIN exec[v] : i <= Len(exec[w]) => exec[v][i] = exec[w][i]
+
+\* Some majority of S can bind a campaign at a fresh ballot: the domain
+\* can lead again once S is reachable ("progress after healing").
+CanLeadAmong(S) ==
+    \E cand \in S : \E Q \in SUBSET S :
+        /\ cand \in Q /\ Cardinality(Q) = Maj
+        /\ \A v \in Q : Len(exec[cand]) + Window >= Len(exec[v])
+        /\ Binds(Q, cand)
+
+Progress == CanLeadAmong(Voters)
+
+\* No campaign met two copies of a command under different dependencies.
+NoIncompatible == incompatible = 0
+
+Safety == NoReproposalOfDecided /\ OneDecision /\ OneOrder
+
+\* Witness: a campaign task-d125's check refused.
+NoCommitLinkRefusal == commitLinkRefusals = 0
+=============================================================================

@@ -5,6 +5,13 @@ Binary tools are downloaded from their pinned release URLs, verified against
 the manifest SHA-256 before extraction and installed into ``--dest``
 (default ``~/.cargo/bin``). npm tools are installed with ``npm ci`` from the
 committed lockfile, whose integrity hashes pin the packages.
+
+Java tools (the model checkers of task-d134, ``group = "models"``) are
+installed only with ``--models``, which installs them alone, or when named
+with ``--only``: a ``tree``
+tool is an archive whose directory is unpacked under ``--opt`` and whose
+entry is linked into ``--dest``; a ``jar`` tool is one jar kept under
+``--opt``, run by a wrapper written into ``--dest``.
 """
 from __future__ import annotations
 
@@ -64,6 +71,74 @@ def install_binary(tool: dict, plat: str, dest: Path, cache: Path) -> None:
     print(f"installed {tool['name']} {tool['version']} -> {target}")
 
 
+def verified(tool: dict, plat: str, cache: Path) -> tuple[dict, bytes]:
+    downloads = [d for d in tool.get("download", []) if d["platform"] == plat]
+    if not downloads:
+        raise SystemExit(f"{tool['name']}: no download for platform {plat}")
+    d = downloads[0]
+    data = fetch(d["url"], cache)
+    digest = hashlib.sha256(data).hexdigest()
+    if digest != d["sha256"]:
+        raise SystemExit(f"{tool['name']}: checksum mismatch for {d['url']}: expected {d['sha256']}, got {digest}")
+    return d, data
+
+
+def install_tree(tool: dict, plat: str, dest: Path, opt: Path, cache: Path) -> None:
+    d, data = verified(tool, plat, cache)
+    home = opt / f"{tool['name']}-{tool['version']}"
+    prefix = d["member"].rstrip("/") + "/"
+    with tarfile.open(fileobj=io.BytesIO(data), mode="r:gz") as tar:
+        members = [m for m in tar.getmembers() if m.name.startswith(prefix)]
+        if not members:
+            raise SystemExit(f"{tool['name']}: archive has no directory {d['member']}")
+        for m in members:
+            rel = Path(m.name[len(prefix):])
+            if m.name.startswith("/") or ".." in rel.parts or not (m.isfile() or m.isdir()):
+                raise SystemExit(f"{tool['name']}: unsafe archive member {m.name}")
+            target = home / rel
+            if m.isdir():
+                target.mkdir(parents=True, exist_ok=True)
+                continue
+            target.parent.mkdir(parents=True, exist_ok=True)
+            extracted = tar.extractfile(m)
+            assert extracted is not None
+            target.write_bytes(extracted.read())
+            target.chmod(m.mode & 0o755 | stat.S_IRUSR)
+    entry = home / d["entry"]
+    if not entry.is_file():
+        raise SystemExit(f"{tool['name']}: entry {d['entry']} missing from {d['member']}")
+    dest.mkdir(parents=True, exist_ok=True)
+    link = dest / tool["command"]
+    if link.is_symlink() or link.exists():
+        link.unlink()
+    link.symlink_to(entry)
+    print(f"installed {tool['name']} {tool['version']} -> {home} ({link})")
+
+
+def install_jar(tool: dict, plat: str, dest: Path, opt: Path, cache: Path) -> None:
+    d, data = verified(tool, plat, cache)
+    home = opt / f"{tool['name']}-{tool['version']}"
+    home.mkdir(parents=True, exist_ok=True)
+    jar = home / d["member"]
+    jar.write_bytes(data)
+    dest.mkdir(parents=True, exist_ok=True)
+    wrapper = dest / tool["command"]
+    # `--version` prints the jar's version line: the main class has no
+    # version option, and its usage text exits non-zero.
+    wrapper.write_text(
+        "#!/bin/sh\n"
+        f"# Written by scripts/ci/install_tools.py for {tool['name']} {tool['version']}.\n"
+        'if [ "$1" = "--version" ]; then\n'
+        f"  java -cp '{jar}' {d['entry']} -help 2>&1 | grep -m1 'Version'\n"
+        "  exit $?\n"
+        "fi\n"
+        f"exec java ${{TLA_JAVA_OPTS:--XX:+UseParallelGC}} -cp '{jar}' {d['entry']} \"$@\"\n",
+        encoding="utf-8",
+    )
+    wrapper.chmod(0o755)
+    print(f"installed {tool['name']} {tool['version']} -> {jar} ({wrapper})")
+
+
 def install_npm(tool: dict, root: Path) -> None:
     lockfile = root / tool["lockfile"]
     prefix = lockfile.parent
@@ -79,6 +154,8 @@ def main() -> int:
     parser.add_argument("--cache", default="tools/downloads")
     parser.add_argument("--only", action="append", help="tool name(s) to install; default all")
     parser.add_argument("--skip-npm", action="store_true")
+    parser.add_argument("--models", action="store_true", help="install the model checkers (group models) only")
+    parser.add_argument("--opt", default=str(Path.home() / ".local" / "opt"), help="home of tree and jar tools")
     args = parser.parse_args()
     root = Path(args.manifest).resolve().parents[1]
     manifest = tomllib.loads(Path(args.manifest).read_text(encoding="utf-8"))
@@ -88,9 +165,18 @@ def main() -> int:
     for tool in manifest["tool"]:
         if args.only and tool["name"] not in args.only:
             continue
-        if tool.get("kind") == "npm":
+        if not args.only and (tool.get("group") == "models") != args.models:
+            continue
+        kind = tool.get("kind")
+        if kind == "npm":
             if not args.skip_npm:
                 install_npm(tool, root)
+            continue
+        if kind == "tree":
+            install_tree(tool, plat, Path(args.dest), Path(args.opt), Path(args.cache))
+            continue
+        if kind == "jar":
+            install_jar(tool, plat, Path(args.dest), Path(args.opt), Path(args.cache))
             continue
         install_binary(tool, plat, Path(args.dest), Path(args.cache))
     return 0
