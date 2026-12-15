@@ -583,6 +583,27 @@ CanLeadAmong(S) ==
 
 Progress == CanLeadAmong(Voters)
 
+\* The installer-side rule's wait ends by catch-up: whenever the rule holds
+\* a voter back from a Sync it could otherwise install, every dependency it
+\* waits for was executed by a member of the quorum that bound the ballot
+\* (the candidate included), so catch-up from that member brings it.
+InstallWaitServed ==
+    InstallerRule =>
+        \A v \in Voters, b \in bound :
+            (prom[v] <= b /\ sync[v] < b) =>
+                \A e \in Cmds : kind[b][e] = K_COM =>
+                    \A d \in edeps[b][e] :
+                        (kind[b][d] \notin {K_ACC, K_COM} /\ d \notin ExecSet(v)) =>
+                            \E w \in reporters[b] : d \in ExecSet(w)
+
+\* A candidate is never held back by the rule from its own Sync: what its
+\* selection leaves out of a COMMIT entry's order it executed itself, or a
+\* reporter did. The code exempts a leader's own Sync on this (task-d147).
+LeaderNeverWaits ==
+    InstallerRule =>
+        \A b \in bound :
+            LET v == LeaderOf(b) IN ~(prom[v] <= b /\ sync[v] < b /\ OmitsUnexecuted(v, b))
+
 \* No campaign met two copies of a command under different dependencies.
 NoIncompatible == incompatible = 0
 

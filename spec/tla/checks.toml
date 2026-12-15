@@ -231,6 +231,20 @@ parallel = true
 minutes = 15
 expect = "holds"
 
+# task-d147: the installer-side rule as built, with task-d125's check,
+# catch-up and a restart. Its wait is served by catch-up from a voter of
+# the ballot's quorum (InstallWaitServed) and never holds a candidate back
+# from its own Sync (LeaderNeverWaits), which the code exempts.
+[[check]]
+name = "installer-catchup"
+set = "weekly"
+tool = "tlc"
+module = "MC"
+config = "bounds/installer-catchup.cfg"
+parallel = true
+minutes = 30
+expect = "holds"
+
 [[check]]
 name = "w"
 set = "weekly"

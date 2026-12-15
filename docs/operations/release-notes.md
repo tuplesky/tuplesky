@@ -3,6 +3,33 @@
 What an operator should know about a build before running it. The
 newest entry comes first.
 
+## After alpha-rc1: survivors lead after losing a forgotten command's executors
+
+task-d147. A voter no longer installs a new leader's Sync that carries a
+command at COMMIT after one it leaves out, while that voter hasn't
+executed the one left out. It keeps the ballot it is synchronized at,
+asks for catch-up at once, and installs the Sync once catch-up has
+brought it there. In the shape #312 found (seed 19/3/507), where the
+only voter that executed such a command is then lost for good, the
+others no longer refuse every campaign: they lead, and carry the
+command as it was decided.
+
+- **Upgrading.** Nothing to do, but the stall is removed only once every
+  surviving voter runs this build. A voter of an earlier build installs
+  such a Sync as before, and one installed before the upgrade stays
+  installed; task-d125's check still refuses what follows, so no command
+  is decided twice either way.
+- **What it costs.** A follower behind installs nothing of a new ballot
+  until catch-up brings it level with what the Sync depends on. A new
+  leader whose followers are all behind waits for one of them to catch
+  up before it has a majority.
+- **What to watch.** `Follower::syncs_held_for_execution` counts the
+  Syncs held; it is in memory only. A held Sync shows as a voter behind
+  that asks for catch-up.
+- **Still a limit.** Other shapes of a decided command whose executors
+  are all lost (alpha limit 1) stay as stated: the model and the tests
+  check the survivors lead only in seed 507's shape.
+
 ## After alpha-rc1: a restart reads only what the voter keeps
 
 The second step of task-d116. A restarted voter used to read every
@@ -371,7 +398,8 @@ These are the limits alpha ships with. Each has its own entry below.
    decided twice. Once such a voter is back, restart any voter that
    gave its campaign up as `Behind`: it doesn't campaign again for the
    rest of its boot. See "a decided command whose executors are all
-   lost".
+   lost". After alpha-rc1, task-d147 removes the stall in the shape
+   the simulator found, once every surviving voter runs it.
 2. **The same command, named only by an acceptance committed nowhere.**
    If every voter that held it committed has executed and forgotten it,
    and only an acceptance at its source ballot still names it, a later
@@ -682,6 +710,11 @@ it twice.
   that reaches this shape, and design 4.9 gives the argument, for one
   conflict key and slow decisions. No simulator run has reached it
   either.
+- **After alpha-rc1: the shape #312 found leads.** A voter now holds a
+  Sync that carries a command at COMMIT after one it leaves out until it
+  has executed that one (task-d147), so the survivors keep reporting x
+  at the ballot they accepted it in, and lead without it.
+  `task_d147_with_the_executor_gone_the_survivors_lead` is that run.
 - **On the COMMIT link it is a stop, never a second decision.** The
   voters left execute nothing out of order. The simulator found the
   shape at protocol_sim row 19, three voters, seeds 507 and 2564, with

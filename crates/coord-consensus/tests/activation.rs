@@ -10742,6 +10742,12 @@ fn a_commit_a_later_sync_leaves_out_survives_its_installation_and_a_restart() {
         Vec::new(),
         ExecutionPosition::ZERO,
     );
+    // The first Sync carries `x` at COMMIT after `d`, which it leaves out
+    // and this voter never executed: task-d147's rule holds it until
+    // catch-up brings `d`. Seed 296's voter installed it, as a voter of a
+    // build before task-d147 still does in a mixed domain; the carry is
+    // for what it holds then.
+    f.set_installer_rule(false);
     let mut effects = Vec::new();
     let mut pending: VecDeque<Event> = VecDeque::from([
         boot_event(1),
@@ -11034,6 +11040,10 @@ fn a_carried_sync_past_its_row_is_refused_with_what_was_carried() {
         vec![(synced, resumed)],
         ExecutionPosition::ZERO,
     );
+    // Its entries are at COMMIT after commands it leaves out and this
+    // voter never executed, which task-d147's rule holds the Sync for:
+    // off, the refusal for size is what it meets.
+    f.set_installer_rule(false);
     // The next leader's Sync names three other commands, and fits.
     let next = ballot(2, 0);
     let sync = SyncDecision {
@@ -11789,6 +11799,172 @@ fn a_window_stopped_for_a_left_ballot_leaves_the_next_ask_at_the_frontier() {
     };
     settle_collecting(&mut f, peer_event(r(0), rest));
     assert_eq!(f.next_executable(), Some(second));
+}
+
+/// task-d147, the installer-side rule: a Sync whose COMMIT entry `y`
+/// depends on `x`, which the Sync leaves out and this voter has not
+/// executed, is held, with the ballot this voter is synchronized at kept,
+/// and the voter reads as behind, so the pacer asks for catch-up. The
+/// page that brings `x` is taken under the ballot still active here, and
+/// once `x` is executed the held Sync is installed. Another ballot's
+/// promise drops it.
+#[test]
+fn a_sync_over_an_unexecuted_omitted_dependency_waits_for_catch_up() {
+    let b2 = ballot(2, 0);
+    let b3 = ballot(3, 0);
+    let pos = |n: u64| ExecutionPosition::new(n).unwrap();
+    let (x, x_payload) = outside_command(101);
+    let (y, y_payload) = outside_command(102);
+    let resumed = SyncDecision {
+        ballot: b2,
+        source_ballot: ballot(1, 0),
+        entries: BTreeMap::new(),
+        reproposed: BTreeSet::new(),
+        counted: Default::default(),
+        nothing: Default::default(),
+    };
+    let boot = || {
+        let mut f = Follower::recover_with_syncs(
+            FollowerConfig {
+                identity: identity(1),
+                quorum: quorum(b2),
+                genesis: ballot(0, 0),
+                frontend: FRONTEND,
+                capacity: coord_consensus::MAX_TABLE_CAPACITY,
+            },
+            Some(coord_consensus::PromiseRecordV1 {
+                promised: b2,
+                synced: b2,
+            }),
+            None,
+            Vec::new(),
+            Vec::new(),
+            vec![(b2, resumed.clone())],
+            ExecutionPosition::ZERO,
+        )
+        .restore_execution(ExecutionPosition::ZERO, Vec::new());
+        f.step(boot_event(1));
+        settle_collecting(
+            &mut f,
+            peer_event(
+                r(0),
+                ProtocolMessage::NewLeader {
+                    ballot: b3,
+                    executed: pos(1),
+                    store: coord_types::ids::StoreInstanceId([0; 16]),
+                },
+            ),
+        );
+        f
+    };
+    let sync = SyncDecision {
+        ballot: b3,
+        source_ballot: b2,
+        entries: BTreeMap::from([(
+            y,
+            coord_consensus::SyncEntry {
+                command: y,
+                phase: Phase::Commit,
+                deps: vec![x],
+                path: coord_consensus::empty_path(),
+                paths: Vec::new(),
+                seqnum: 1,
+                admission: Some(y_payload.admission_digest()),
+            },
+        )]),
+        reproposed: BTreeSet::new(),
+        counted: Default::default(),
+        nothing: Default::default(),
+    };
+
+    let mut f = boot();
+    settle_collecting(
+        &mut f,
+        peer_event(r(0), ProtocolMessage::Sync(sync.clone())),
+    );
+    assert_eq!(
+        f.ballots().synced(),
+        b2,
+        "b3 installed over an unexecuted x"
+    );
+    assert_eq!(f.sync_execution_wait(), Some((b3, x)));
+    assert_eq!(f.syncs_held_for_execution(), 1);
+    assert!(f.holds_unexecuted());
+    assert_eq!(f.decided_unexecuted_held(), usize::MAX);
+    // Sent again, it is the same wait, counted once.
+    settle_collecting(
+        &mut f,
+        peer_event(r(0), ProtocolMessage::Sync(sync.clone())),
+    );
+    assert_eq!(f.syncs_held_for_execution(), 1);
+    assert_eq!(catch_up_asks(&f.request_catch_up(r(0))), vec![pos(0)]);
+
+    let page = ProtocolMessage::CatchUpPage {
+        ballot: b2,
+        after: ExecutionPosition::ZERO,
+        through: pos(1),
+        entries: vec![coord_consensus::CatchUpEntry {
+            command: x,
+            payload: Some(x_payload.clone()),
+            decided: Some(CommandRecord {
+                phase: Phase::Commit,
+                deps: Vec::new(),
+                keys: vec![vec![7]],
+                payload: Some(x_payload.admission_digest()),
+                paths: Vec::new(),
+                synced_seq: None,
+                path: coord_consensus::empty_path(),
+            }),
+            position: pos(1),
+            revision: None,
+            result_digest: Digest32([0x91; 32]),
+        }],
+    };
+    settle_collecting(&mut f, peer_event(r(0), page));
+    assert_eq!(f.next_executable(), Some(x));
+    assert_eq!(f.ballots().synced(), b2, "installed before x executed");
+    let effects = f
+        .applied(
+            x,
+            &AppliedOutcome {
+                position: pos(1),
+                revision: None,
+                result_digest: Digest32([0x91; 32]),
+                response: Vec::new(),
+            },
+        )
+        .unwrap();
+    for e in durable_events(&effects) {
+        settle_collecting(&mut f, e);
+    }
+    assert_eq!(f.executed_through(), pos(1));
+    assert_eq!(
+        f.ballots().synced(),
+        b3,
+        "b3 not installed after x executed"
+    );
+    assert_eq!(f.sync_execution_wait(), None);
+
+    // Held, then another ballot promised: dropped as superseded.
+    let mut f = boot();
+    settle_collecting(&mut f, peer_event(r(0), ProtocolMessage::Sync(sync)));
+    assert_eq!(f.sync_execution_wait(), Some((b3, x)));
+    settle_collecting(
+        &mut f,
+        peer_event(
+            r(2),
+            ProtocolMessage::NewLeader {
+                ballot: ballot(4, 2),
+                executed: ExecutionPosition::ZERO,
+                store: coord_types::ids::StoreInstanceId([0; 16]),
+            },
+        ),
+    );
+    assert_eq!(f.sync_execution_wait(), None);
+    assert!(
+        f.take_rejections()
+            .contains(&FollowerRejection::SyncSuperseded(b3))
+    );
 }
 
 /// task-d109 review: a command pending a Sync's installation, which this
@@ -13282,6 +13458,9 @@ fn a_nothing_sync_entry_over_a_commit_stops_before_its_dependencies() {
     let e = cluster.admit_at(2, 2, &[]);
     let mut entry = sync_entry(d, Phase::Commit, coord_consensus::NOTHING_ADMISSION);
     entry.deps = vec![e];
+    // `e` is left out and never executed here, so task-d147's rule would
+    // hold the Sync, and with it the stop, until catch-up brought `e`.
+    cluster.nodes[1].follower_mut().set_installer_rule(false);
     let rejections = install_sync(&mut cluster, ballot(1, 2), vec![entry]);
     assert!(
         rejections.iter().any(|r| matches!(
@@ -13825,6 +14004,17 @@ fn forgotten_decisions_selected_again(
     lagging: Lagging,
     rules: coord_consensus::SelectionRules,
 ) -> (Cluster, Vec<CommandId>) {
+    forgotten_decisions(lagging, rules, false)
+}
+
+/// The schedule above, with the installer-side rule on at nodes 0 and 1
+/// (`installer_rule`) or off (task-d147). On, neither installs b4, and
+/// `lagging` makes no difference.
+fn forgotten_decisions(
+    lagging: Lagging,
+    rules: coord_consensus::SelectionRules,
+    installer_rule: bool,
+) -> (Cluster, Vec<CommandId>) {
     let capacity = 4usize;
     let mut c = Cluster::with_capacity(507, capacity);
     c.campaign(2, ballot(1, 2));
@@ -13868,6 +14058,13 @@ fn forgotten_decisions_selected_again(
     if lagging == Lagging::NeverInstalls {
         c.cut.push((2, 1));
     }
+    // b4's `y4` is at COMMIT after `y3`, which b4 leaves out and neither
+    // node 0 nor node 1 executed: the installer-side rule holds b4 at
+    // both (task-d147). Off, they install it: the history task-d125's
+    // check is for.
+    for n in [0usize, 1] {
+        c.nodes[n].follower_mut().set_installer_rule(installer_rule);
+    }
     let b4 = ballot(4, 2);
     c.campaign(2, b4);
     c.settle_resending(3);
@@ -13877,8 +14074,26 @@ fn forgotten_decisions_selected_again(
             .iter()
             .any(|d| d.ballot == b4)
     };
-    assert!(installed(&c, 0));
-    assert_eq!(installed(&c, 1), lagging == Lagging::Installs);
+    if installer_rule {
+        for n in [0usize, 1] {
+            assert!(!installed(&c, n), "node {n} installed b4");
+        }
+        let f = c.nodes[0].follower();
+        let (held, wait) = f.sync_execution_wait().expect("node 0 holds b4");
+        assert_eq!(held, b4);
+        assert!(decided.contains(&wait), "b4 waits on {wait:?}");
+        assert_eq!(f.syncs_held_for_execution(), 1);
+        if lagging == Lagging::Installs {
+            assert_eq!(
+                c.nodes[1].follower().sync_execution_wait().map(|(b, _)| b),
+                Some(b4),
+                "node 1 holds b4"
+            );
+        }
+    } else {
+        assert!(installed(&c, 0));
+        assert_eq!(installed(&c, 1), lagging == Lagging::Installs);
+    }
     // b12 from {0, 1}: node 2 is cut off.
     c.cut = vec![(2, 0), (0, 2), (2, 1), (1, 2)];
     c.crash(0);
@@ -14030,6 +14245,61 @@ fn review_507_with_the_executor_gone_every_campaign_is_behind() {
             given_up_as_behind(&mut c, 0, ballot(15, 0), y3);
             for n in [0usize, 1] {
                 assert!(c.nodes[n].executed.is_empty(), "{lagging:?}, node {n}");
+            }
+        }
+    }
+}
+
+/// task-d147, the installer-side rule (TIP-0002 V0a), on the schedule of
+/// `review_507_with_the_executor_gone_every_campaign_is_behind`. b4 carries
+/// `y4` at COMMIT after `y3`, which it leaves out because node 2 executed
+/// and forgot it. Nodes 0 and 1 executed none of it, so neither installs
+/// b4: each holds it, waiting on catch-up. Node 2, the one voter that
+/// executed anything, is then lost for good. b12, from {0, 1}, is no
+/// longer refused as `Behind`: node 1 reports `x′` through `y7` at ACCEPT
+/// under the ballot it accepted them in, node 0 reports nothing past it,
+/// and the selection carries each decided command as it was decided, at
+/// ACCEPT with the dependencies node 2 executed it under, and re-proposes
+/// none of them. Both survivors then execute them in node 2's order.
+/// With the rule off the same schedule is refused on `y3`, every campaign
+/// after it too (the test above).
+#[test]
+fn task_d147_with_the_executor_gone_the_survivors_lead() {
+    for lagging in [Lagging::Installs, Lagging::NeverInstalls] {
+        for rules in RULES {
+            let (mut c, decided) = forgotten_decisions(lagging, rules, true);
+            let b12 = ballot(12, 0);
+            assert!(
+                matches!(c.nodes[0].role, Some(Role::Leader(_))),
+                "{lagging:?}, {rules:?}: b12 won"
+            );
+            let d = sync_rows(&c.nodes[0].storage)
+                .into_iter()
+                .find(|d| d.ballot == b12)
+                .expect("b12's Sync");
+            assert!(
+                decided.iter().all(|x| !d.reproposed.contains(x)),
+                "{lagging:?}, {rules:?}: b12 re-proposes a decided command"
+            );
+            // Node 2 executed each after the one before it.
+            for w in decided.windows(2) {
+                let e = &d.entries[&w[1]];
+                assert_eq!(e.phase, Phase::Accept, "{lagging:?}: {:?}", w[1]);
+                assert!(
+                    e.deps.contains(&w[0]),
+                    "{lagging:?}: {:?} after {:?}",
+                    w[1],
+                    w[0]
+                );
+            }
+            c.crash(2);
+            c.cut.clear();
+            c.settle_resending(5);
+            for n in [0usize, 1] {
+                assert_eq!(
+                    c.nodes[n].executed, decided,
+                    "{lagging:?}, {rules:?}: node {n} executes node 2's order"
+                );
             }
         }
     }

@@ -97,6 +97,11 @@ leaves it out and a witness keeps it to count refusals.
 - `Progress`: some majority can bind a campaign at a fresh ballot, its
   candidate within task-d10's bound of each member: the domain can lead
   again once every voter is reachable.
+- `InstallWaitServed` (installer-side rule, task-d147): whenever the rule
+  holds a voter back from a Sync, a voter of the quorum that bound it
+  executed what it waits on, so catch-up from that voter ends the wait.
+- `LeaderNeverWaits` (same): the rule never holds a candidate back from its
+  own Sync, which the code exempts.
 
 ## Results
 
@@ -117,7 +122,8 @@ for the bounds; Apalache 0.63.0). CI's runner has 4 cores too.
 | `restarts`: a restart and catch-up, ballots 0-2, 14 steps | weekly | holds | 5.34M | 365 s |
 | `three`: 3 commands, a restart and catch-up, ballots 0-2, 13 steps | weekly | holds | 12.59M | 1,437 s |
 | `three-rule`: as `three`, rule on | weekly | not run locally | | |
-| `installer`: the installer-side rule alone (task-d125 off), 14 steps | weekly | holds | 2.54M | 150 s |
+| `installer`: the installer-side rule alone (task-d125 off), 14 steps, with `InstallWaitServed` and `LeaderNeverWaits` | weekly | holds | 2.54M | 159 s |
+| `installer-catchup`: the rule as built (task-d147), with task-d125's check, a restart and catch-up, 14 steps | weekly | holds | 5.34M | 446 s |
 | `w`: W alone (task-d125 off), 14 steps | weekly | holds | 2.53M | 180 s |
 
 The runs with task-d121's rule on reach exactly the states the runs with it
@@ -146,5 +152,9 @@ rule (`lost507-installer`) neither survivor installs node 2's Sync, and under
 W (`lost507-w`) node 1's acceptance of x keeps its own ballot: in both the
 survivors bind and carry x as it was decided. Each candidate alone, with
 task-d125's check off, keeps every bounded behaviour safe and leaves some
-majority able to lead (`installer`, `w`). Neither is built here: task-d134's
-plan entry records which one the screen picks.
+majority able to lead (`installer`, `w`). task-d134 picked the installer-side
+rule and task-d147 builds it. Its wait always ends by catch-up from a voter
+of the ballot's quorum and never holds a candidate back (`installer`, and
+`installer-catchup` with task-d125's check, a restart and catch-up); a
+search of `installer` for a state where a voter waits finds one in 4 s, so
+the invariants are not vacuous.
