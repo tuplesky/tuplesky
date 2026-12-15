@@ -11,7 +11,7 @@ to screen #312's beta candidates. The plan entry is
 | [`Recovery.tla`](Recovery.tla) | The model: state, actions, invariants. |
 | [`MC.tla`](MC.tla) | TLC's depth bound over `Recovery`. |
 | [`Scripted.tla`](Scripted.tla) | A history given as a script of `Recovery`'s actions, each of which must be enabled where the script takes it. |
-| [`witness/`](witness) | The scripts: seeds 19/3/507 and 19/3/2564's shapes, and #312's case for the candidates. |
+| [`witness/`](witness) | The scripts: seeds 19/3/507 and 19/3/2564's shapes, #312's case for the candidates, and review's regressions (`Regressions.tla`: a late report's release, the record case with three commands). |
 | [`bounds/`](bounds) | TLC configurations of the bound runs. |
 | [`checks.toml`](checks.toml) | Every run CI makes, with the outcome it must have. |
 
@@ -77,8 +77,19 @@ leave-out rule; the network as a bag of frames (a campaign's reports are
 read in one step, and every message arrives or not as a step's choice);
 the early send, the frontiers C <= M <= J and D <= E, storage prefixes and
 Section 5.4's axiom; task-d27's floor (rows are never trimmed); membership
-changes; and more than one conflict key. These are V1a's remaining scope
-(#381): a seed whose history needs them is checked by its Rust replay.
+changes; more than one conflict key; and the code's dependency sets. A
+command the model proposes names its key's last predecessor only, where the
+code's leader can name two, a command committed and not yet executed and the
+one executed before it; design Section 4.9's argument needs the single
+predecessor, so the residual stays open for the code until the model names
+every tail (Astra on #421). These are V1a's remaining scope (#381): a seed
+whose history needs them is checked by its Rust replay.
+
+A voter's report for a ballot is taken when it promises: in the campaign's
+majority, or later (`LateReport`), as a voter does once a Sync it has not
+promised for reaches it. Installing releases what that report named and
+the Sync doesn't (task-d24), whether or not the selection read the report,
+and a voter installs only the ballot it promised.
 
 A voter learns a decision only for a command it accepted at that ballot; one
 it holds below ACCEPT learns it through catch-up. A campaign that does not
@@ -105,18 +116,22 @@ leaves it out and a witness keeps it to count refusals.
 
 ## Results
 
+The weekly rows were measured before Astra's round 1 on #421 added
+`LateReport`; they are measured again with it in the next commit.
+
 Measured on a 4-core x86_64 host (TLC 2.19 from tla2tools 1.7.4, 4 workers
 for the bounds; Apalache 0.63.0). CI's runner has 4 cores too.
 
 | Run | Set | Outcome | States | Time |
 | --- | --- | --- | --- | --- |
 | Apalache type check of `Recovery.tla` | pr | OK | | 3 s |
-| Witnesses: seeds 507 and 2564 (rule off and on), #312's case under each candidate (11 TLC runs) | pr | as expected | 13 to 15 each | 1 to 2 s each |
-| Seed 507's shape, Apalache to length 14 (check off / on) | pr | violates `Safety` / holds | | 92 s / 105 s |
-| Seed 2564's shape, Apalache to length 13 (check off / on) | pr | violates `Safety` / holds | | 73 s / 90 s |
-| `find507`: task-d125 off, ballots 0-2, 14 steps | pr | violates `Safety` (507's shape, found unaided) | 0.64M when found | 16 s |
-| `deep`: task-d125 on, rule off, ballots 0-2, 14 steps | pr | holds (`Safety`, `Progress`) | 2.54M | 149 s |
-| `deep-rule`: as `deep`, rule on | pr | holds | 2.54M | 154 s |
+| Witnesses: seeds 507 and 2564 (rule off and on), #312's case under each candidate (11 TLC runs) | pr | as expected | 13 to 16 each | 1 to 2 s each |
+| Regressions: a late report's release, the record case with three commands (rule off and on) | pr | holds | 8 / 20 | 1 s each |
+| Seed 507's shape, Apalache to length 15 (check off / on) | pr | violates `Safety` / holds | | 97 s / 123 s |
+| Seed 2564's shape, Apalache to length 13 (check off / on) | pr | violates `Safety` / holds | | 70 s / 89 s |
+| `find507`: task-d125 off, ballots 0-2, 14 steps | pr | violates `Safety` (507's shape, found unaided) | 0.68M when found | 16 s |
+| `deep`: task-d125 on, rule off, ballots 0-2, 14 steps | pr | holds (`Safety`, `Progress`) | 4.26M | 261 s |
+| `deep-rule`: as `deep`, rule on | pr | holds | 4.26M | 274 s |
 | `short`: task-d125 on, ballots 0-3, 12 steps | weekly | holds | 3.41M | 266 s |
 | `short-rule`: as `short`, rule on | weekly | not run locally | | |
 | `restarts`: a restart and catch-up, ballots 0-2, 14 steps | weekly | holds | 5.34M | 365 s |

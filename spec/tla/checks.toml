@@ -99,6 +99,32 @@ module = "Seed507"
 config = "witness/lost507-w-off.cfg"
 expect = "holds"
 
+# Astra on #421: a late report's release (task-d24), and the record case
+# with three commands, past what `three` reaches.
+[[check]]
+name = "late-release"
+set = "pr"
+tool = "tlc"
+module = "Regressions"
+config = "witness/late-release.cfg"
+expect = "holds"
+
+[[check]]
+name = "record-case-off"
+set = "pr"
+tool = "tlc"
+module = "Regressions"
+config = "witness/record-case-off.cfg"
+expect = "holds"
+
+[[check]]
+name = "record-case-on"
+set = "pr"
+tool = "tlc"
+module = "Regressions"
+config = "witness/record-case-on.cfg"
+expect = "holds"
+
 # The same two seeds, checked symbolically by Apalache to the script's length.
 [[check]]
 name = "seed507-off-apalache"
@@ -107,7 +133,7 @@ tool = "apalache"
 module = "Seed507"
 cinit = "CheckOff"
 invariant = "Safety"
-length = 14
+length = 15
 expect = "violates:Safety"
 
 [[check]]
@@ -117,7 +143,7 @@ tool = "apalache"
 module = "Seed507"
 cinit = "CheckOn"
 invariant = "SafeAndRefused"
-length = 14
+length = 15
 expect = "holds"
 
 [[check]]

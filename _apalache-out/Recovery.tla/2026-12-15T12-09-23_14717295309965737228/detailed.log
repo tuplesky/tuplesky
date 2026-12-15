@@ -1,0 +1,12 @@
+2026-12-15T12:09:23,548 [main] INFO  a.f.a.t.Tool$ - # APALACHE version: 0.63.0 | build: 67b8ec6
+2026-12-15T12:09:23,552 [main] INFO  a.f.a.t.t.o.TypeCheckCmd - Type checking spec/tla/Recovery.tla
+2026-12-15T12:09:23,807 [main] INFO  a.f.a.i.p.PassChainExecutor - PASS #0: SanyParser
+2026-12-15T12:09:24,657 [main] DEBUG a.f.a.i.p.PassChainExecutor - PASS #0: SanyParser [OK]
+2026-12-15T12:09:24,658 [main] INFO  a.f.a.i.p.PassChainExecutor - PASS #1: TypeCheckerSnowcat
+2026-12-15T12:09:24,658 [main] INFO  a.f.a.t.p.t.EtcTypeCheckerPassImpl -  > Running Snowcat .::.
+2026-12-15T12:09:26,343 [main] INFO  a.f.a.t.p.t.EtcTypeCheckerPassImpl -  > Your types are purrfect!
+2026-12-15T12:09:26,343 [main] INFO  a.f.a.t.p.t.EtcTypeCheckerPassImpl -  > All expressions are typed
+2026-12-15T12:09:26,344 [main] DEBUG a.f.a.i.p.PassChainExecutor - PASS #1: TypeCheckerSnowcat [OK]
+2026-12-15T12:09:26,344 [main] INFO  a.f.a.t.Tool$ - Type checker [OK]
+2026-12-15T12:09:26,345 [main] INFO  a.f.a.t.Tool$ - It took me 0 days  0 hours  0 min  2 sec
+2026-12-15T12:09:26,345 [main] INFO  a.f.a.t.Tool$ - Total time: 2.794 sec
