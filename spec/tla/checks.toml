@@ -125,6 +125,14 @@ module = "Regressions"
 config = "witness/record-case-on.cfg"
 expect = "holds"
 
+[[check]]
+name = "restart-cut"
+set = "pr"
+tool = "tlc"
+module = "Regressions"
+config = "witness/restart-cut.cfg"
+expect = "holds"
+
 # The same two seeds, checked symbolically by Apalache to the script's length.
 [[check]]
 name = "seed507-off-apalache"

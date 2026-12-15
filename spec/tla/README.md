@@ -11,7 +11,7 @@ to screen #312's beta candidates. The plan entry is
 | [`Recovery.tla`](Recovery.tla) | The model: state, actions, invariants. |
 | [`MC.tla`](MC.tla) | TLC's depth bound over `Recovery`. |
 | [`Scripted.tla`](Scripted.tla) | A history given as a script of `Recovery`'s actions, each of which must be enabled where the script takes it. |
-| [`witness/`](witness) | The scripts: seeds 19/3/507 and 19/3/2564's shapes, #312's case for the candidates, and review's regressions (`Regressions.tla`: a late report's release, the record case with three commands). |
+| [`witness/`](witness) | The scripts: seeds 19/3/507 and 19/3/2564's shapes, #312's case for the candidates, and review's regressions (`Regressions.tla`: a late report's release, the record case with three commands, a restart between a late report and its install). |
 | [`bounds/`](bounds) | TLC configurations of the bound runs. |
 | [`checks.toml`](checks.toml) | Every run CI makes, with the outcome it must have. |
 
@@ -67,7 +67,8 @@ its history fails too.
 - Catch-up (task-d08): a voter executes the next command of a peer's
   executed order under the peer's row.
 - A restart (at most `MaxRestarts`): commits not in the Sync row go back to
-  the acceptance.
+  the acceptance, and a voter that promised past its Sync rebuilds its report
+  cut from the rows it restored undecided, as the code does.
 
 ## What it leaves out
 
@@ -123,7 +124,7 @@ for the bounds; Apalache 0.63.0). CI's runner has 4 cores too.
 | --- | --- | --- | --- | --- |
 | Apalache type check of `Recovery.tla` | pr | OK | | 3 s |
 | Witnesses: seeds 507 and 2564 (rule off and on), #312's case under each candidate (11 TLC runs) | pr | as expected | 13 to 16 each | 1 to 2 s each |
-| Regressions: a late report's release, the record case with three commands (rule off and on) | pr | holds | 8 / 20 | 1 s each |
+| Regressions: a late report's release, the record case with three commands (rule off and on), a restart between a late report and its install (`restart-cut`) | pr | holds | 8 / 20 / 22 | 1 s each |
 | Seed 507's shape, Apalache to length 15 (check off / on) | pr | violates `Safety` / holds | | 97 s / 123 s |
 | Seed 2564's shape, Apalache to length 13 (check off / on) | pr | violates `Safety` / holds | | 70 s / 89 s |
 | `find507`: task-d125 off, ballots 0-2, 14 steps | pr | violates `Safety` (507's shape, found unaided) | 0.68M when found | 16 s |
@@ -131,7 +132,7 @@ for the bounds; Apalache 0.63.0). CI's runner has 4 cores too.
 | `deep-rule`: as `deep`, rule on | pr | holds | 4.26M | 274 s |
 | `short`: task-d125 on, ballots 0-3, 12 steps | weekly | holds | 5.21M | 415 s |
 | `short-rule`: as `short`, rule on | weekly | not run locally | | |
-| `restarts`: a restart and catch-up, ballots 0-2, 14 steps | weekly | holds | 10.07M | 720 s |
+| `restarts`: a restart and catch-up, ballots 0-2, 14 steps | weekly | holds | 9.70M | 922 s (beside other runs) |
 | `three`: 3 commands, a restart and catch-up, ballots 0-2, 13 steps | weekly | holds | 18.89M | 2,131 s |
 | `three-rule`: as `three`, rule on | weekly | not run locally | | |
 | `installer`: the installer-side rule alone (task-d125 off), 14 steps, with `InstallWaitServed` and `LeaderNeverWaits` | weekly | holds | 4.26M | 273 s |
