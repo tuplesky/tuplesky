@@ -281,6 +281,11 @@ CatchUpStep(v, w) ==
                    bound, kind, edeps, reporters, cut, tail, submitted, restarts,
                    commitLinkRefusals, incompatible>>
 
+\* A phase a report names as undecided, which a Sync that does not name the
+\* command releases (task-d24): one rule for the live rows, the rows a
+\* restart restores and the release.
+IsUndecided(ph) == ph \in {PRE, ACC}
+
 \* A commit is not written as a row: after a restart a voter holds its
 \* acceptance, and knows the commit only from its Sync row (task-d80).
 \* A voter that promised past its Sync rebuilds its report cut from the
@@ -295,7 +300,7 @@ Restart(v) ==
                     ELSE rec[v][c]]
        IN /\ rec' = [rec EXCEPT ![v] = r2]
           /\ cut' = IF prom[v] # sync[v]
-                    THEN [cut EXCEPT ![v][prom[v]] = {c \in Cmds : r2[c].ph \in {PRE, ACC}}]
+                    THEN [cut EXCEPT ![v][prom[v]] = {c \in Cmds : IsUndecided(r2[c].ph)}]
                     ELSE cut
     /\ restarts' = restarts + 1
     /\ UNCHANGED <<exec, row, prom, sync, copyKind, copyDeps, pending, propd, pdeps,
@@ -435,7 +440,7 @@ ReproposalDeps(repr, t0, c) ==
     ELSE IF t0 = 0 THEN {} ELSE {t0}
 
 \* What v's report names undecided: its records below COMMIT.
-Undecided(v) == {c \in Cmds : rec[v][c].ph \in {PRE, ACC}}
+Undecided(v) == {c \in Cmds : IsUndecided(rec[v][c].ph)}
 
 \* A campaign for b by its leader from the reports of the majority Q.
 CampaignFrom(cand, b, Q) ==
@@ -529,7 +534,7 @@ Install(v, b) ==
                     \cup UNION {nd[c] : c \in Cmds}
            \* task-d24: only what this voter's report for b named, in the
            \* campaign's majority or not.
-           released == {c \in cut[v][b] : rec[v][c].ph \in {PRE, ACC} /\ c \notin named}
+           released == {c \in cut[v][b] : IsUndecided(rec[v][c].ph) /\ c \notin named}
            \* task-d11: an acceptance the copy does not carry as it stands.
            demoted == {c \in Cmds : /\ ~OwnLabel
                                     /\ c \notin released
