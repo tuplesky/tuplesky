@@ -448,7 +448,7 @@ ReproposalDeps(repr, anchors, c) ==
     ELSE anchors
 
 \* What the leader of a selection anchors its order at, `t0` its latest
-\* known command. With CodeTails, as `Leader::from_sync` does when the
+\* known command. With CodeTails, as `Leader::from_recovered` does when the
 \* candidate installs its own Sync: the latest it has not executed, the
 \* committed tails of its table (`CommandTable::committed_tails`, which
 \* leaves out what it executed) and the last command it executed
@@ -586,9 +586,9 @@ Install(v, b) ==
     /\ prom' = [prom EXCEPT ![v] = b]
     /\ sync' = [sync EXCEPT ![v] = b]
     \* With CodeTails the candidate's own install is its activation
-    \* (`Leader::from_sync`): it re-proposes and anchors its order from its
-    \* table as it stands then, which executions since the campaign moved
-    \* (Astra on #423).
+    \* (`Leader::from_recovered`): it re-proposes and anchors its order
+    \* from its table as it stands then, which executions since the
+    \* campaign moved (Astra on #423).
     /\ IF CodeTails /\ v = LeaderOf(b)
        THEN \E t0 \in LatestKnown(v, {c \in Cmds : IsEntry(kind[b][c])}, edeps[b]) :
               LET repr == {c \in Cmds : kind[b][c] \in {K_REPROP, K_NOTHING}}

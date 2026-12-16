@@ -119,8 +119,8 @@ RestartReleasesX == Done => (sync[0] = 1 /\ rec[0][X].ph = NONE)
 (* without executing it, binds b1 from nodes 1 and 2 and installs it, and *)
 (* node 0 promises b1. Node 1's first proposal, y, depends on z, the      *)
 (* latest it has not executed and its committed tail, and on x, the last  *)
-(* it executed (`Leader::from_sync`'s `last`). With one latest command    *)
-(* alone, y names z only.                                                 *)
+(* it executed (`Leader::from_recovered`'s `last`). With one latest       *)
+(* command alone, y names z only.                                         *)
 (***************************************************************************)
 \* @type: Seq({a: Str, v: Int, w: Int, b: Int, c: Int, q: Set(Int)});
 TwoTails ==

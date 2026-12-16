@@ -58,7 +58,7 @@ its history fails too.
 - The leader's order after its Sync: the latest command it knows, an entry
   or one it executed, then its re-proposals chained, then new commands.
   With `CodeTails`, the first of them depends on every anchor the code's
-  leader takes (`Leader::from_sync`'s `last`, task-d12): the latest command
+  leader takes (`Leader::from_recovered`'s `last`, task-d12): the latest command
   it has not executed, the committed tails of its table and the last
   command it executed, so a command can name two predecessors, one
   committed and not yet executed and the one executed before it
