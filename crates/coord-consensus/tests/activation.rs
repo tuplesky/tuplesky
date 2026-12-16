@@ -12008,7 +12008,15 @@ fn a_sync_over_an_unexecuted_omitted_dependency_waits_for_catch_up() {
     assert_eq!(f.sync_execution_wait(), Some((b4, x)));
     assert_eq!(f.ballots().synced(), b3);
     assert!(f.can_ask_catch_up(), "{:?}", f.catch_up_paths());
-    assert_eq!(catch_up_asks(&f.request_catch_up(r(0))), vec![pos(0)]);
+    // Asked at the ballot it is active at, b2, which the donor echoes.
+    let ask = f.request_catch_up(r(0));
+    assert_eq!(
+        sent_to(&ask, r(0)),
+        vec![ProtocolMessage::CatchUpRequest {
+            ballot: b2,
+            after: pos(0),
+        }]
+    );
     settle_collecting(&mut f, peer_event(r(0), page.clone()));
     assert_eq!(f.next_executable(), Some(x), "{:?}", f.catch_up_paths());
     let effects = f.applied(x, &x_outcome).unwrap();
