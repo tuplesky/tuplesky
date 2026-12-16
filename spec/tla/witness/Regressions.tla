@@ -143,17 +143,41 @@ TwoTails ==
 YAnchors == Done => /\ 1 \in bound
                     /\ pdeps[1][Y] = IF CodeTails THEN {X, Z} ELSE {Z}
                     /\ rec[1][Y].ph = ACC /\ rec[1][Y].deps = pdeps[1][Y]
+
+(***************************************************************************)
+(* As `TwoTails`, but node 1 executes x after b1 binds and before it      *)
+(* installs b1 (Astra on #423). The code anchors when the candidate       *)
+(* activates its Sync, so y still names z and x; anchored when b1 bound,  *)
+(* y named z alone.                                                       *)
+(***************************************************************************)
+\* @type: Seq({a: Str, v: Int, w: Int, b: Int, c: Int, q: Set(Int)});
+LateAnchor ==
+    << [a |-> "Propose", v |-> 0, w |-> 0, b |-> 0, c |-> X, q |-> {}],
+       [a |-> "Accept", v |-> 0, w |-> 0, b |-> 0, c |-> X, q |-> {}],
+       [a |-> "Accept", v |-> 1, w |-> 0, b |-> 0, c |-> X, q |-> {}],
+       [a |-> "Propose", v |-> 0, w |-> 0, b |-> 0, c |-> Z, q |-> {}],
+       [a |-> "Accept", v |-> 0, w |-> 0, b |-> 0, c |-> Z, q |-> {}],
+       [a |-> "Accept", v |-> 1, w |-> 0, b |-> 0, c |-> Z, q |-> {}],
+       [a |-> "Commit", v |-> 1, w |-> 0, b |-> 0, c |-> X, q |-> {}],
+       [a |-> "Commit", v |-> 1, w |-> 0, b |-> 0, c |-> Z, q |-> {}],
+       [a |-> "Campaign", v |-> 1, w |-> 0, b |-> 1, c |-> 0, q |-> {1, 2}],
+       [a |-> "Execute", v |-> 1, w |-> 0, b |-> 0, c |-> X, q |-> {}],
+       [a |-> "Install", v |-> 1, w |-> 0, b |-> 1, c |-> 0, q |-> {}],
+       [a |-> "Report", v |-> 0, w |-> 0, b |-> 1, c |-> 0, q |-> {}],
+       [a |-> "Propose", v |-> 0, w |-> 0, b |-> 0, c |-> Y, q |-> {}],
+       [a |-> "Accept", v |-> 1, w |-> 0, b |-> 1, c |-> Y, q |-> {}] >>
 (***************************************************************************)
 (* The residual's start with the code's anchors, past the bound           *)
-(* (task-d134 step 2). `three-tails` reaches it at its last step: at b0   *)
-(* nodes 0 and 1 accept x and then z; node 1 commits both, executes x,    *)
-(* binds b1 from nodes 0 and 1, executes z and installs b1; its first     *)
-(* proposal y names z and x, and it accepts y, having forgotten x. Node 0 *)
-(* holds x and z at ACCEPT and has executed nothing. A campaign of node 0 *)
-(* reading node 1's report, which names x only through y, is refused by   *)
-(* task-d10's window while node 0 is more than `Window` executions        *)
-(* behind; once node 0 has caught x up from node 1 it binds b3, and x,    *)
-(* which node 0 executed, is carried, not re-proposed.                    *)
+(* (task-d134 step 2). `three-tails` reaches it at the first step past    *)
+(* its bound: at b0 nodes 0 and 1 accept x and then z; node 1 commits     *)
+(* both, executes x, binds b1 from nodes 0 and 1, installs b1, where it   *)
+(* anchors at z, committed, and x, its last execution, and executes z;    *)
+(* its first proposal y names z and x, and it accepts y, having forgotten *)
+(* x. Node 0 holds x and z at ACCEPT and has executed nothing. A campaign *)
+(* of node 0 reading node 1's report, which names x only through y, is    *)
+(* refused by task-d10's window while node 0 is more than `Window`        *)
+(* executions behind; once node 0 has caught x up from node 1 it binds b3 *)
+(* and carries x at COMMIT, not re-proposed.                              *)
 (***************************************************************************)
 \* @type: Seq({a: Str, v: Int, w: Int, b: Int, c: Int, q: Set(Int)});
 ForgottenAnchor ==
@@ -167,8 +191,8 @@ ForgottenAnchor ==
        [a |-> "Commit", v |-> 1, w |-> 0, b |-> 0, c |-> Z, q |-> {}],
        [a |-> "Execute", v |-> 1, w |-> 0, b |-> 0, c |-> X, q |-> {}],
        [a |-> "Campaign", v |-> 1, w |-> 0, b |-> 1, c |-> 0, q |-> {0, 1}],
-       [a |-> "Execute", v |-> 1, w |-> 0, b |-> 0, c |-> Z, q |-> {}],
        [a |-> "Install", v |-> 1, w |-> 0, b |-> 1, c |-> 0, q |-> {}],
+       [a |-> "Execute", v |-> 1, w |-> 0, b |-> 0, c |-> Z, q |-> {}],
        [a |-> "Propose", v |-> 0, w |-> 0, b |-> 0, c |-> Y, q |-> {}],
        [a |-> "Accept", v |-> 1, w |-> 0, b |-> 1, c |-> Y, q |-> {}],
        [a |-> "CatchUp", v |-> 0, w |-> 1, b |-> 0, c |-> 0, q |-> {}],
@@ -182,5 +206,5 @@ AnchorForgotten ==
 \* Once node 0 executed x, b3 binds and carries x; nothing is re-proposed.
 CandidateCarriesX ==
     Done => /\ 3 \in bound /\ X \in ExecSet(0)
-            /\ kind[3][X] # K_REPROP /\ kind[3][Z] # K_REPROP
+            /\ kind[3][X] = K_COM /\ kind[3][Z] # K_REPROP
 =============================================================================

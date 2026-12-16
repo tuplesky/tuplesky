@@ -62,7 +62,13 @@ its history fails too.
   it has not executed, the committed tails of its table and the last
   command it executed, so a command can name two predecessors, one
   committed and not yet executed and the one executed before it
-  (task-d134 step 2).
+  (task-d134 step 2). The anchors and the re-proposals are taken when the
+  candidate installs its own Sync, as the code's leader is built at
+  activation, so an execution between binding and installing moves them
+  (`late-anchor`, Astra on #423). Left out: the order's tail skips an
+  entry waiting on a re-proposed command (`awaits`), and the tails move on
+  after the entries ready behind each re-proposal (`ready_tails`); an
+  activation test builds that selection directly.
 - A Sync's installation, at the candidate and at followers alike: the
   voter's own copy with the commits it holds merged in (task-d80); the
   marker releases undecided records the voter's report named and the copy
@@ -133,7 +139,7 @@ for the bounds; Apalache 0.63.0). CI's runner has 4 cores too.
 | Apalache type check of `Recovery.tla` | pr | OK | | 3 s |
 | Witnesses: seeds 507 and 2564 (rule off and on), #312's case under each candidate (11 TLC runs) | pr | as expected | 13 to 16 each | 1 to 2 s each |
 | Regressions: a late report's release, the record case with three commands (rule off and on), a restart between a late report and its install (`restart-cut`) | pr | holds | 8 / 20 / 22 | 1 s each |
-| The code's anchors: a first proposal naming two (`two-tails-on`, `-off`), and the residual's start past the bound (`forgotten-anchor`) | pr | holds | 15 / 17 | 1 s each |
+| The code's anchors: a first proposal naming two (`two-tails-on`, `-off`), taken at activation (`late-anchor`), and the residual's start past the bound (`forgotten-anchor`) | pr | holds | 15 / 15 / 17 | 1 s each |
 | Seed 507's shape, Apalache to length 15 (check off / on) | pr | violates `Safety` / holds | | 97 s / 123 s |
 | Seed 2564's shape, Apalache to length 13 (check off / on) | pr | violates `Safety` / holds | | 70 s / 89 s |
 | `find507`: task-d125 off, ballots 0-2, 14 steps | pr | violates `Safety` (507's shape, found unaided) | 0.68M when found | 16 s |
@@ -146,7 +152,7 @@ for the bounds; Apalache 0.63.0). CI's runner has 4 cores too.
 | `three`: 3 commands, a restart and catch-up, ballots 0-2, 13 steps | weekly | holds | 18.34M | 2,583 s (beside other runs) |
 | `three-rule`: as `three`, rule on | weekly | holds | 18.34M | 2,609 s (beside other runs) |
 | `three-tails`: as `three`, with the code's anchors | weekly | holds | 18.42M | 2,061 s |
-| `find-forgotten-anchor`: `three-tails`'s bound, for an acceptance naming two anchors at a voter that forgot one | weekly | violates `NoForgottenAnchor` (at the last step) | 18.20M when found | 560 s |
+| `find-forgotten-anchor`: `three-tails`'s bound, for an acceptance naming two anchors at a voter that forgot one | weekly | violates `NoForgottenAnchor` (at the first successor past the 13-step bound, which TLC checks but does not expand) | 18.20M when found | 560 s |
 | `installer`: the installer-side rule alone (task-d125 off), 14 steps, with `InstallWaitServed` and `LeaderNeverWaits` | weekly | holds | 4.26M | 260 s |
 | `installer-catchup`: the rule as built (task-d147), with task-d125's check, a restart and catch-up, 14 steps | weekly | holds | 9.70M | 694 s |
 | `w`: W alone (task-d125 off), 14 steps | weekly | holds | 4.24M | 299 s |
@@ -170,7 +176,8 @@ entry, or the candidate executed it.
 With the code's anchors (`CodeTails`, task-d134 step 2) a command can name
 two predecessors, which step 1's argument assumed away. `deep-tails` and
 `three-tails` hold. Their bound reaches an acceptance naming two anchors at
-a voter that forgot one only at its last step (`find-forgotten-anchor`), so
+a voter that forgot one only at the first successor past the bound
+(`find-forgotten-anchor`), which TLC checks but does not expand, so
 `forgotten-anchor` scripts the history on: a candidate behind that voter is
 refused by task-d10 until it has caught x up, and then binds and carries x.
 Section 4.9's argument for the record case now rests on that window: a

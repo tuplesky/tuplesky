@@ -448,16 +448,17 @@ ReproposalDeps(repr, anchors, c) ==
     ELSE anchors
 
 \* What the leader of a selection anchors its order at, `t0` its latest
-\* known command. With CodeTails, as `Leader::from_sync` does: the
-\* latest it has not executed, the committed tails of its table after
-\* the Sync (`CommandTable::committed_tails`) and the last command it
-\* executed (`last_executed`).
+\* known command. With CodeTails, as `Leader::from_sync` does when the
+\* candidate installs its own Sync: the latest it has not executed, the
+\* committed tails of its table (`CommandTable::committed_tails`, which
+\* leaves out what it executed) and the last command it executed
+\* (`last_executed`).
 \* @type: (Int, Int -> Int, Int -> Set(Int), Int) => Set(Int);
 Anchors(cand, kd, ed, t0) ==
     IF ~CodeTails THEN (IF t0 = 0 THEN {} ELSE {t0})
     ELSE
-      LET com == {c \in Cmds : \/ rec[cand][c].ph = COM
-                               \/ kd[c] = K_COM /\ c \notin ExecSet(cand)}
+      LET com == {c \in Cmds : /\ c \notin ExecSet(cand)
+                               /\ rec[cand][c].ph = COM \/ kd[c] = K_COM}
           D(c) == IF rec[cand][c].ph = COM THEN rec[cand][c].deps ELSE ed[c]
           comTails == {c \in com : \A d \in com : c \notin D(d)}
           last == IF Len(exec[cand]) > 0 THEN {exec[cand][Len(exec[cand])]} ELSE {}
@@ -489,13 +490,18 @@ CampaignFrom(cand, b, Q) ==
                 /\ reporters' = [reporters EXCEPT ![b] = Q]
                 /\ cut' = [v \in Voters |-> IF v \in Q THEN [cut[v] EXCEPT ![b] = Undecided(v)]
                                             ELSE cut[v]]
-                /\ propd' = [propd EXCEPT ![b] = {c \in Cmds : kd[c] # K_NONE}]
+                \* With CodeTails the candidate re-proposes, and anchors its
+                \* order, once it installs its own Sync (Install, below).
+                /\ propd' = [propd EXCEPT ![b] =
+                               {c \in Cmds : kd[c] # K_NONE /\ (~CodeTails \/ c \notin repr)}]
                 /\ pdeps' = [pdeps EXCEPT ![b] =
                                [c \in Cmds |-> IF c \in repr
-                                                 THEN ReproposalDeps(repr, Anchors(cand, kd, ed, t0), c)
+                                                 THEN IF CodeTails THEN {}
+                                                      ELSE ReproposalDeps(repr, Anchors(cand, kd, ed, t0), c)
                                                  ELSE ed[c]]]
                 /\ pnothing' = [pnothing EXCEPT ![b] = {c \in Cmds : kd[c] = K_NOTHING}]
-                /\ tail' = [tail EXCEPT ![b] = IF repr # {} THEN {Max(repr)}
+                /\ tail' = [tail EXCEPT ![b] = IF CodeTails THEN {}
+                                                ELSE IF repr # {} THEN {Max(repr)}
                                                 ELSE Anchors(cand, kd, ed, t0)]
                 /\ UNCHANGED <<commitLinkRefusals, incompatible>>
        ELSE /\ RefusedCampaigns
@@ -579,8 +585,22 @@ Install(v, b) ==
                                          /\ r2[c].ph # COM}]
     /\ prom' = [prom EXCEPT ![v] = b]
     /\ sync' = [sync EXCEPT ![v] = b]
-    /\ UNCHANGED <<exec, row, propd, pdeps, pnothing, accepted, bound, kind, edeps,
-                   reporters, cut, tail, submitted, restarts, commitLinkRefusals, incompatible>>
+    \* With CodeTails the candidate's own install is its activation
+    \* (`Leader::from_sync`): it re-proposes and anchors its order from its
+    \* table as it stands then, which executions since the campaign moved
+    \* (Astra on #423).
+    /\ IF CodeTails /\ v = LeaderOf(b)
+       THEN \E t0 \in LatestKnown(v, {c \in Cmds : IsEntry(kind[b][c])}, edeps[b]) :
+              LET repr == {c \in Cmds : kind[b][c] \in {K_REPROP, K_NOTHING}}
+                  anc == Anchors(v, kind[b], edeps[b], t0)
+              IN /\ propd' = [propd EXCEPT ![b] = @ \cup repr]
+                 /\ pdeps' = [pdeps EXCEPT ![b] =
+                                [c \in Cmds |-> IF c \in repr THEN ReproposalDeps(repr, anc, c)
+                                                ELSE pdeps[b][c]]]
+                 /\ tail' = [tail EXCEPT ![b] = IF repr # {} THEN {Max(repr)} ELSE anc]
+       ELSE UNCHANGED <<propd, pdeps, tail>>
+    /\ UNCHANGED <<exec, row, pnothing, accepted, bound, kind, edeps,
+                   reporters, cut, submitted, restarts, commitLinkRefusals, incompatible>>
 
 \* A pending entry installs once its dependencies are at ACCEPT or
 \* executed here (task-d26). An ACCEPT entry's installation is this
