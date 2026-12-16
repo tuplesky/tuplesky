@@ -410,6 +410,30 @@ module = "Storage"
 config = "witness/caught-crash.cfg"
 expect = "holds"
 
+[[check]]
+name = "behind-late"
+set = "pr"
+tool = "tlc"
+module = "Storage"
+config = "witness/behind-late.cfg"
+expect = "holds"
+
+[[check]]
+name = "takeover-early"
+set = "pr"
+tool = "tlc"
+module = "Storage"
+config = "witness/takeover-early.cfg"
+expect = "holds"
+
+[[check]]
+name = "takeover-executed"
+set = "pr"
+tool = "tlc"
+module = "Storage"
+config = "witness/takeover-executed.cfg"
+expect = "holds"
+
 # The same two seeds, checked symbolically by Apalache to the script's length.
 [[check]]
 name = "seed507-off-apalache"

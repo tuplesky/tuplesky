@@ -91,7 +91,10 @@ its history fails too.
   crash keeps the executions through D and any prefix of those after it,
   since a group's batch may reach the disk unacknowledged. An execution the
   crash loses goes back to the record it executed from: the acceptance, the
-  Sync row's commit, or, for one caught up, the record catch-up replaced. A
+  Sync row's commit, or, for one caught up, the record catch-up replaced;
+  an ACCEPT entry of its Sync row it no longer holds as that entry's
+  acceptance at its synchronized ballot is pending again
+  (`Follower::resume_sync`). A
   live `Indeterminate` is `reconcile`'s read of the journal: durable, D moves
   on; not, the voter stops and restarts (design Section 5.4's fail-stop).
   The leader's own acceptance is its batch made durable; a follower's copy
@@ -102,7 +105,10 @@ its history fails too.
 - With `"early"` as well, `Leader::sends_early_to` exactly: C2's fast set is
   a majority starting at the leader (as `early_proposal.rs` and
   protocol_sim configure it), and once a proposal batch of the leadership
-  is durable, a command proposed after it reaches at once each follower
+  is durable (`ready`: the leader's own acceptance, or its activation,
+  which re-proposes every entry but a COMMIT it executed, taken as durable
+  at once, which only lets copies leave sooner), a command proposed after
+  it reaches at once each follower
   with `1 + fast_eligible(v) < fast_size()`: node 2 alone at three voters,
   every follower at five. A proposal made before that point keeps waiting
   for its batch.
@@ -184,9 +190,9 @@ for the bounds; Apalache 0.63.0). CI's runner has 4 cores too.
 | `deep`: task-d125 on, rule off, ballots 0-2, 14 steps | pr | holds (`Safety`, `Progress`) | 4.26M | 316 s |
 | `deep-rule`: as `deep`, rule on | weekly (pr until #424: it reaches exactly `deep`'s states, and the PR set outgrew its 45 min) | holds | 4.26M | 296 s |
 | `deep-tails`: as `deep`, with the code's anchors (`CodeTails`) | pr | holds | 4.51M | 346 s |
-| `storage`: `Env` {storage, early}, task-d125 on, a crash, ballots 0-2, 12 steps | pr | holds | 3.27M | 286 s |
+| `storage`: `Env` {storage, early}, task-d125 on, a crash, ballots 0-2, 12 steps | pr | holds | 3.57M | 310 s |
 | `find-hold`: `storage` with task-d98's commit hold off | pr | violates `ExecutedDecided` (found unaided) | 0.01M when found | 2 s |
-| Storage scripts: the early send at three voters (`early-three`) and five with the leader's crash after the third adoption (`early-five`), the hold off and on (`hold-off`, `hold-on`), an execution lost ahead of its durability (`behind`), a crash losing a caught-up execution under a Sync row's commit (`caught-crash`) | pr | holds; violates `ExecutedDecidedAtEnd` / holds; holds; holds | 10 to 16 | 1 s each |
+| Storage scripts: the early send at three voters (`early-three`) and five with the leader's crash after the third adoption (`early-five`), the hold off and on (`hold-off`, `hold-on`), an execution lost ahead of its durability (`behind`), a crash losing a caught-up execution under a Sync row's commit (`caught-crash`), a crash after installing a Sync (`behind-late`), a takeover's re-proposal (`takeover-early`, `takeover-executed`) | pr | holds; violates `ExecutedDecidedAtEnd` / holds; holds otherwise | 10 to 16 | 1 s each |
 | `find-d77`: `deep` with task-d77's carry off | pr | violates `NoReproposalOfDecided` (task-d77's shape, found unaided) | 0.91M when found | 21 s |
 | Calibration scripts: task-d77 (`d77-off`, `-on`), task-d80 pending (`d80-off`, `-on`, `-off-check`) and held (`d80-held-off`, `-on`), task-d33 (`d33-off`, `-on`) | pr | violates `NoReproposalOfDecided` / holds; violates `NoReproposalOfDecided` / holds / holds, refused; violates `XStillCommitted` / holds; violates `NoIncompatible` / holds | 14 to 27 | 1 to 2 s each |
 | `short`: task-d125 on, ballots 0-3, 12 steps | weekly | holds | 5.21M | 415 s |
@@ -200,9 +206,9 @@ for the bounds; Apalache 0.63.0). CI's runner has 4 cores too.
 | `installer-catchup`: the rule as built (task-d147), with task-d125's check, a restart and catch-up, 14 steps | weekly | holds | 9.70M | 694 s |
 | `w`: W alone (task-d125 off), 14 steps | weekly | holds | 4.24M | 299 s |
 | `find-d33`: `deep` with catch-up, refused campaigns counted and task-d33's overlay off, with `NoIncompatible` | weekly | holds (6.08M with the overlay on) | 6.03M | 330 s (3 workers) |
-| `storage-deep`: as `storage`, 13 steps | weekly | holds | 7.99M | 692 s |
-| `storage-catchup`: as `storage`, with catch-up, 13 steps | weekly | holds | 17.00M | 2,242 s (partly beside another run) |
-| `storage-five`: `Env` {storage, early} at five voters (every follower gets early copies), ballots 0-1, a crash, 11 steps | weekly | holds | 3.76M | 950 s (beside another run) |
+| `storage-deep`: as `storage`, 13 steps | weekly | holds | 8.85M | 771 s |
+| `storage-catchup`: as `storage`, with catch-up, 13 steps | weekly | holds | 18.56M | 1,948 s |
+| `storage-five`: `Env` {storage, early} at five voters (every follower gets early copies), ballots 0-1, a crash, 11 steps | weekly | holds | 3.91M | 525 s |
 
 The runs with task-d121's rule on reach exactly the states the runs with it
 off reach. In this model the rule never fires: an ACCEPT entry's dependency
@@ -359,5 +365,13 @@ made, which goes back to the record catch-up replaced, unless the voter's
 Sync row commits the command: `storage-catchup` first found the model
 dropping that commit and re-proposing a command decided at b0, which
 `caught-crash` now pins (it fails if the crash goes back to the replaced
-record regardless of the Sync row).
+record regardless of the Sync row). `behind-late` crashes just after the
+voter installs b1's Sync: its acceptance at b0 matches the entry's
+dependencies but is not the entry's acceptance at b1, so the entry is
+pending again and the voter commits it at b1 (Astra on #425; stuck
+before). `takeover-early` has b1's new leader re-propose a COMMIT entry it
+has not executed: that batch makes the leadership ready, and the next
+command reaches node 0 before the leader accepts it; `takeover-executed`
+re-proposes nothing, since the leader executed the COMMIT, and the next
+command waits (Astra on #425).
 

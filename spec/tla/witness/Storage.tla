@@ -179,4 +179,76 @@ CaughtCrash ==
        Camp(2, 2, {1, 2}) >>
 
 CaughtKept == Done => rec[2][1].ph = COM /\ exec[2] = <<>> /\ kind[2][1] = K_COM
+(***************************************************************************)
+(* Astra on #425: the crash in `Behind` moved to just after node 0        *)
+(* installs b1's Sync. Its acceptance of 1 at b0 matches the entry's      *)
+(* dependencies but is not the entry's acceptance at b1, so the entry is  *)
+(* pending again and node 0 installs, commits and executes it at b1.       *)
+(***************************************************************************)
+\* @type: Seq({a: Str, v: Int, w: Int, b: Int, c: Int, q: Set(Int)});
+BehindLate ==
+    << St("Propose", 0, 0, 1),
+       St("Accept", 0, 0, 1),
+       St("Accept", 1, 0, 1),
+       St("Commit", 0, 0, 1),
+       St("Execute", 0, 0, 1),
+       Camp(1, 1, {1, 2}),
+       St("Install", 1, 1, 0),
+       St("InstallEntry", 1, 0, 1),
+       St("Report", 0, 1, 0),
+       St("Install", 0, 1, 0),
+       St("Crash", 0, 0, 0),
+       St("InstallEntry", 0, 0, 1),
+       St("Commit", 0, 1, 1),
+       St("Execute", 0, 0, 1),
+       St("Durable", 0, 0, 0) >>
+
+\* After the crash (step 11): node 0's acceptance is at b0, and the entry
+\* is pending again.
+RePended == step = 12 => rec[0][1].bal = 0 /\ 1 \in pending[0]
+
+(***************************************************************************)
+(* A takeover's re-proposal makes the leadership ready (Astra on #425).   *)
+(* b1 is won by node 1 from nodes 0 and 1; node 0 executed command 1 at   *)
+(* b0, node 1 has not, so the selection is 1's COMMIT and node 1's         *)
+(* activation re-proposes it (`Leader::from_recovered`), a durable         *)
+(* proposal batch of its leadership. Command 2 then reaches node 0,       *)
+(* outside b1's fast set {1, 2}, before node 1 accepts it. Where the      *)
+(* leader executed the COMMIT it re-proposes nothing, and 2 waits.         *)
+(***************************************************************************)
+\* @type: Seq({a: Str, v: Int, w: Int, b: Int, c: Int, q: Set(Int)});
+Takeover ==
+    << St("Propose", 0, 0, 1),
+       St("Accept", 0, 0, 1),
+       St("Accept", 1, 0, 1),
+       St("Commit", 0, 0, 1),
+       St("Execute", 0, 0, 1),
+       Camp(1, 1, {0, 1}),
+       St("Install", 1, 1, 0),
+       St("Install", 0, 1, 0),
+       St("Propose", 1, 1, 2),
+       St("Accept", 0, 1, 2) >>
+
+TakeoverEarly ==
+    Done => /\ kind[1][1] = K_COM /\ 1 \in ready
+            /\ 0 \in accepted[1][2] /\ 1 \notin accepted[1][2]
+
+\* @type: Seq({a: Str, v: Int, w: Int, b: Int, c: Int, q: Set(Int)});
+TakeoverExecuted ==
+    << St("Propose", 0, 0, 1),
+       St("Accept", 0, 0, 1),
+       St("Accept", 1, 0, 1),
+       St("Commit", 0, 0, 1),
+       St("Commit", 1, 0, 1),
+       St("Execute", 0, 0, 1),
+       St("Execute", 1, 0, 1),
+       Camp(1, 1, {0, 1}),
+       St("Install", 1, 1, 0),
+       St("Install", 0, 1, 0),
+       St("Propose", 1, 1, 2) >>
+
+TakeoverWaits ==
+    Done => /\ kind[1][1] = K_COM /\ 1 \notin ready
+            /\ 2 \notin sentEarly[1] /\ ~Reached(0, 1, 2)
+
 =============================================================================
