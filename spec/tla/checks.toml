@@ -418,7 +418,7 @@ expect = "holds"
 
 [[check]]
 name = "deep-rule"
-set = "pr"
+set = "weekly"
 tool = "tlc"
 module = "MC"
 config = "bounds/deep-rule.cfg"

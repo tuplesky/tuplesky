@@ -335,6 +335,9 @@ def run(check: dict, workers: str) -> bool:
 
 
 def main() -> int:
+    # One line a run, as it finishes: a job stopped at its time limit then
+    # still shows how far it got.
+    sys.stdout.reconfigure(line_buffering=True)
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--set", default="pr", help="which runs of checks.toml: pr (default), weekly or all")
     parser.add_argument("--only", action="append", help="run only the named checks")
