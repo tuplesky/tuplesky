@@ -143,14 +143,15 @@ jobs:
 
   model:
     # task-d134: the TLA+ model of recovery (spec/tla/README.md). A pull
-    # request's run types the model with Apalache, replays the witnesses
+    # request's run checks spec/tla/calibration.toml against protocol_sim's
+    # kept seeds, types the model with Apalache, replays the witnesses
     # (seeds 19/3/507 and 19/3/2564's shapes, #312's case for the beta
     # candidates) and runs the short bound; the weekly full run adds the
     # deeper bounds. spec/tla/checks.toml lists every run with the outcome
     # it must have and its time.
     name: model (TLA+)
     runs-on: ubuntu-24.04
-    timeout-minutes: ${{ inputs.full && 300 || 45 }}
+    timeout-minutes: ${{ inputs.full && 300 || 60 }}
     steps:
       - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
         with:

@@ -7,9 +7,55 @@
 [typecheck]
 modules = ["Recovery.tla"]
 
+# The scripts calibration pairs (calibration.toml): each variant's module and
+# script, once. An off or on run of a variant must load that module and bind
+# that script (`off_script` where the off run extends it), and an Apalache
+# run must check to the script's full length. check_model.py reads the
+# bindings from each run's active settings.
+[variants.seed507]
+module = "Seed507"
+script = "Seed507"
+
+[variants.seed507-rule]
+module = "Seed507"
+script = "Seed507"
+
+[variants.seed507-apalache]
+module = "Seed507"
+script = "Seed507"
+
+[variants.seed2564]
+module = "Seed2564"
+script = "Seed2564"
+
+[variants.seed2564-apalache]
+module = "Seed2564"
+script = "Seed2564"
+
+[variants.d77]
+module = "Calibration"
+script = "D77"
+
+[variants.d80-pending]
+module = "Calibration"
+script = "D80"
+
+[variants.d80-held]
+module = "Calibration"
+script = "D80Held"
+off_script = "D80HeldRestart"
+
+[variants.d33]
+module = "Calibration"
+script = "D33"
+
 # Seeds 19/3/507 and 19/3/2564's shapes (task-d125), replayed by TLC.
 [[check]]
 name = "seed507-off"
+case = "d125"
+role = "off"
+variant = "seed507"
+seeds = ["19/3/507"]
 set = "pr"
 tool = "tlc"
 module = "Seed507"
@@ -18,6 +64,10 @@ expect = "violates:Safety"
 
 [[check]]
 name = "seed507-on"
+case = "d125"
+role = "on"
+variant = "seed507"
+seeds = ["19/3/507"]
 set = "pr"
 tool = "tlc"
 module = "Seed507"
@@ -26,6 +76,10 @@ expect = "holds"
 
 [[check]]
 name = "seed507-off-rule"
+case = "d125"
+role = "off"
+variant = "seed507-rule"
+seeds = ["19/3/507"]
 set = "pr"
 tool = "tlc"
 module = "Seed507"
@@ -34,6 +88,10 @@ expect = "violates:Safety"
 
 [[check]]
 name = "seed507-on-rule"
+case = "d125"
+role = "on"
+variant = "seed507-rule"
+seeds = ["19/3/507"]
 set = "pr"
 tool = "tlc"
 module = "Seed507"
@@ -42,6 +100,10 @@ expect = "holds"
 
 [[check]]
 name = "seed2564-off"
+case = "d125"
+role = "off"
+variant = "seed2564"
+seeds = ["19/3/2564"]
 set = "pr"
 tool = "tlc"
 module = "Seed2564"
@@ -50,6 +112,10 @@ expect = "violates:Safety"
 
 [[check]]
 name = "seed2564-on"
+case = "d125"
+role = "on"
+variant = "seed2564"
+seeds = ["19/3/2564"]
 set = "pr"
 tool = "tlc"
 module = "Seed2564"
@@ -165,9 +231,140 @@ module = "Regressions"
 config = "witness/forgotten-anchor.cfg"
 expect = "holds"
 
+# Calibration (calibration.toml): the shapes of the seeds the model
+# represents, each with the fix that closed it off and on. `case` names the
+# fix (`FixesOff`, or task-d125's check); `role` is "off" (the fix off, the
+# failure found), "on" (the fix on, holds), "search" (a bound with the fix
+# off) or "related". An off or on run names its `variant` (the script it
+# runs) and the `seeds` that script reproduces. check_model.py requires a
+# represented seed's witnesses to share its case, and each variant they
+# claim to have an off and an on run that name the seed and run task-d121's
+# rule as it did; searches and related runs are supplementary.
+[[check]]
+name = "find-d77"
+case = "d77"
+role = "search"
+set = "pr"
+tool = "tlc"
+module = "MC"
+config = "bounds/find-d77.cfg"
+parallel = true
+minutes = 5
+expect = "violates:NoReproposalOfDecided"
+
+[[check]]
+name = "d77-off"
+case = "d77"
+role = "off"
+variant = "d77"
+seeds = ["16/3/362", "16/3/795", "16/3/244", "17/3/95", "17/3/798"]
+set = "pr"
+tool = "tlc"
+module = "Calibration"
+config = "witness/d77-off.cfg"
+expect = "violates:NoReproposalOfDecided"
+
+[[check]]
+name = "d77-on"
+case = "d77"
+role = "on"
+variant = "d77"
+seeds = ["16/3/362", "16/3/795", "16/3/244", "17/3/95", "17/3/798"]
+set = "pr"
+tool = "tlc"
+module = "Calibration"
+config = "witness/d77-on.cfg"
+expect = "holds"
+
+[[check]]
+name = "d80-off"
+case = "d80"
+role = "off"
+variant = "d80-pending"
+seeds = ["9/3/296"]
+set = "pr"
+tool = "tlc"
+module = "Calibration"
+config = "witness/d80-off.cfg"
+expect = "violates:NoReproposalOfDecided"
+
+[[check]]
+name = "d80-on"
+case = "d80"
+role = "on"
+variant = "d80-pending"
+seeds = ["9/3/296"]
+set = "pr"
+tool = "tlc"
+module = "Calibration"
+config = "witness/d80-on.cfg"
+expect = "holds"
+
+[[check]]
+name = "d80-off-check"
+case = "d80"
+role = "related"
+set = "pr"
+tool = "tlc"
+module = "Calibration"
+config = "witness/d80-off-check.cfg"
+expect = "holds"
+
+[[check]]
+name = "d80-held-off"
+case = "d80"
+role = "off"
+variant = "d80-held"
+seeds = ["9/3/296"]
+set = "pr"
+tool = "tlc"
+module = "Calibration"
+config = "witness/d80-held-off.cfg"
+expect = "violates:XStillCommitted"
+
+[[check]]
+name = "d80-held-on"
+case = "d80"
+role = "on"
+variant = "d80-held"
+seeds = ["9/3/296"]
+set = "pr"
+tool = "tlc"
+module = "Calibration"
+config = "witness/d80-held-on.cfg"
+expect = "holds"
+
+[[check]]
+name = "d33-off"
+case = "d33"
+role = "off"
+variant = "d33"
+seeds = ["5/3/39"]
+set = "pr"
+tool = "tlc"
+module = "Calibration"
+config = "witness/d33-off.cfg"
+expect = "violates:NoIncompatible"
+
+[[check]]
+name = "d33-on"
+case = "d33"
+role = "on"
+variant = "d33"
+seeds = ["5/3/39"]
+set = "pr"
+tool = "tlc"
+module = "Calibration"
+config = "witness/d33-on.cfg"
+expect = "holds"
+
 # The same two seeds, checked symbolically by Apalache to the script's length.
 [[check]]
 name = "seed507-off-apalache"
+case = "d125"
+role = "off"
+variant = "seed507-apalache"
+seeds = ["19/3/507"]
 set = "pr"
 tool = "apalache"
 module = "Seed507"
@@ -178,6 +375,10 @@ expect = "violates:Safety"
 
 [[check]]
 name = "seed507-on-apalache"
+case = "d125"
+role = "on"
+variant = "seed507-apalache"
+seeds = ["19/3/507"]
 set = "pr"
 tool = "apalache"
 module = "Seed507"
@@ -188,6 +389,10 @@ expect = "holds"
 
 [[check]]
 name = "seed2564-off-apalache"
+case = "d125"
+role = "off"
+variant = "seed2564-apalache"
+seeds = ["19/3/2564"]
 set = "pr"
 tool = "apalache"
 module = "Seed2564"
@@ -198,6 +403,10 @@ expect = "violates:Safety"
 
 [[check]]
 name = "seed2564-on-apalache"
+case = "d125"
+role = "on"
+variant = "seed2564-apalache"
+seeds = ["19/3/2564"]
 set = "pr"
 tool = "apalache"
 module = "Seed2564"
@@ -209,6 +418,8 @@ expect = "holds"
 # Bounds: every behaviour of the model up to a number of steps.
 [[check]]
 name = "find507"
+case = "d125"
+role = "search"
 set = "pr"
 tool = "tlc"
 module = "MC"
@@ -249,7 +460,7 @@ expect = "holds"
 
 [[check]]
 name = "deep-rule"
-set = "pr"
+set = "weekly"
 tool = "tlc"
 module = "MC"
 config = "bounds/deep-rule.cfg"
@@ -353,3 +564,18 @@ config = "bounds/find-forgotten-anchor.cfg"
 parallel = true
 minutes = 40
 expect = "violates:NoForgottenAnchor"
+
+# Calibration: task-d33's overlay off, `deep`'s bound with catch-up and
+# refused campaigns counted. Finds nothing at this bound: `d33-off`'s
+# script of seed 5/3/39's shape reaches ballot 4 in 26 steps, beyond it.
+[[check]]
+name = "find-d33"
+case = "d33"
+role = "search"
+set = "weekly"
+tool = "tlc"
+module = "MC"
+config = "bounds/find-d33.cfg"
+parallel = true
+minutes = 20
+expect = "holds"
