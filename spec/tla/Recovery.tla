@@ -81,9 +81,19 @@ CONSTANTS
     \* one depends on, and the last command it executed; not on one
     \* latest command alone (task-d134 step 2, Astra on #421).
     \* @type: Bool;
-    CodeTails
+    CodeTails,
+    \* The fixes a calibration run turns off (spec/tla/calibration.toml),
+    \* {} everywhere else: "d77", the carry of what the candidate executed;
+    \* "d80", the merge of the commits a voter holds into its copy; "d33",
+    \* a report overlays only the entries still pending.
+    \* @type: Set(Str);
+    FixesOff
 
 ASSUME K <= 4
+ASSUME FixesOff \subseteq {"d77", "d80", "d33"}
+
+\* @type: Str => Bool;
+Fix(f) == f \notin FixesOff
 
 Voters == 0..(N - 1)
 Cmds == 1..K
@@ -319,16 +329,21 @@ Restart(v) ==
 (* Reports and selection.                                                 *)
 (***************************************************************************)
 
+\* Only an entry still pending is overlaid: not one this voter has since
+\* committed, by installing it or otherwise (task-d33).
+Overlaid(v, c) ==
+    IF Fix("d33") THEN c \in pending[v] ELSE copyKind[v][c] # K_NONE
+
 \* What v's report says of c: a pending entry laid over a record below
 \* COMMIT; an executed command at COMMIT until it is forgotten (its record
 \* is gone then, and the report leaves it out).
 RepPh(v, c) ==
     IF Forgotten(v, c) THEN NONE
-    ELSE IF c \in pending[v] THEN (IF copyKind[v][c] = K_COM THEN COM ELSE ACC)
+    ELSE IF Overlaid(v, c) THEN (IF copyKind[v][c] = K_COM THEN COM ELSE ACC)
     ELSE rec[v][c].ph
 
 RepDeps(v, c) ==
-    IF c \in pending[v] /\ ~Forgotten(v, c) THEN copyDeps[v][c] ELSE rec[v][c].deps
+    IF Overlaid(v, c) /\ ~Forgotten(v, c) THEN copyDeps[v][c] ELSE rec[v][c].deps
 
 Src(Q) == LET ss == {sync[v] : v \in Q} IN CHOOSE s \in ss : \A t \in ss : t <= s
 
@@ -355,7 +370,7 @@ AccSrc(Q, c) ==
 CandHas(cand, d) == rec[cand][d].ph = COM \/ d \in ExecSet(cand)
 
 SelKind(Q, cand, c) ==
-    IF ComSrc(Q, c) # {} \/ (c \in ExecSet(cand) /\ Held(Q, c) # {})
+    IF ComSrc(Q, c) # {} \/ (Fix("d77") /\ c \in ExecSet(cand) /\ Held(Q, c) # {})
     THEN K_COM
     ELSE IF AccSrc(Q, c) # {} THEN K_ACC
     ELSE IF Held(Q, c) # {} THEN K_REPROP
@@ -365,7 +380,7 @@ SelKind(Q, cand, c) ==
 \* executed (task-d77), or the eligible acceptance's.
 EntryDeps(Q, cand, c) ==
     IF ComSrc(Q, c) # {} THEN RepDeps(CHOOSE v \in ComSrc(Q, c) : TRUE, c)
-    ELSE IF c \in ExecSet(cand) THEN row[cand][c]
+    ELSE IF Fix("d77") /\ c \in ExecSet(cand) THEN row[cand][c]
     ELSE IF AccSrc(Q, c) # {} THEN RepDeps(CHOOSE v \in AccSrc(Q, c) : TRUE, c)
     ELSE {}
 
@@ -536,7 +551,8 @@ LateReport(v, b) ==
 \* v's own copy: the selection's entries, and the commits v holds that it
 \* leaves out, from v's pending entries or records (task-d80).
 MergedIn(v, b) ==
-    {c \in Cmds : /\ kind[b][c] \notin {K_ACC, K_COM}
+    {c \in Cmds : /\ Fix("d80")
+                  /\ kind[b][c] \notin {K_ACC, K_COM}
                   /\ c \notin ExecSet(v)
                   /\ \/ c \in pending[v] /\ copyKind[v][c] = K_COM
                      \/ rec[v][c].ph = COM}

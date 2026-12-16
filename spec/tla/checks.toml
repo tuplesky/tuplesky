@@ -165,6 +165,45 @@ module = "Regressions"
 config = "witness/forgotten-anchor.cfg"
 expect = "holds"
 
+# Calibration (calibration.toml): the shapes of the seeds the model
+# represents, with the fix that closed each turned off and on. task-d77's
+# shape is found by `deep`'s search with its carry off; task-d80's is
+# scripted (witness/Calibration.tla), with task-d125's check off as the code
+# was then, and on, which refuses the last campaign instead.
+[[check]]
+name = "find-d77"
+set = "pr"
+tool = "tlc"
+module = "MC"
+config = "bounds/find-d77.cfg"
+parallel = true
+minutes = 5
+expect = "violates:Safety"
+
+[[check]]
+name = "d80-off"
+set = "pr"
+tool = "tlc"
+module = "Calibration"
+config = "witness/d80-off.cfg"
+expect = "violates:Safety"
+
+[[check]]
+name = "d80-on"
+set = "pr"
+tool = "tlc"
+module = "Calibration"
+config = "witness/d80-on.cfg"
+expect = "holds"
+
+[[check]]
+name = "d80-off-check"
+set = "pr"
+tool = "tlc"
+module = "Calibration"
+config = "witness/d80-off-check.cfg"
+expect = "holds"
+
 # The same two seeds, checked symbolically by Apalache to the script's length.
 [[check]]
 name = "seed507-off-apalache"
@@ -353,3 +392,16 @@ config = "bounds/find-forgotten-anchor.cfg"
 parallel = true
 minutes = 40
 expect = "violates:NoForgottenAnchor"
+
+# Calibration: task-d33's overlay off (seeds 5/3/39 and 2/3/12), `deep`'s
+# bound with catch-up and refused campaigns counted. Finds nothing: the
+# seeds are "not reached" in calibration.toml.
+[[check]]
+name = "find-d33"
+set = "weekly"
+tool = "tlc"
+module = "MC"
+config = "bounds/find-d33.cfg"
+parallel = true
+minutes = 20
+expect = "holds"

@@ -11,9 +11,10 @@ to screen #312's beta candidates. The plan entry is
 | [`Recovery.tla`](Recovery.tla) | The model: state, actions, invariants. |
 | [`MC.tla`](MC.tla) | TLC's depth bound over `Recovery`. |
 | [`Scripted.tla`](Scripted.tla) | A history given as a script of `Recovery`'s actions, each of which must be enabled where the script takes it. |
-| [`witness/`](witness) | The scripts: seeds 19/3/507 and 19/3/2564's shapes, #312's case for the candidates, and review's regressions (`Regressions.tla`: a late report's release, the record case with three commands, a restart between a late report and its install, a first proposal naming two anchors). |
+| [`witness/`](witness) | The scripts: seeds 19/3/507 and 19/3/2564's shapes, #312's case for the candidates, review's regressions (`Regressions.tla`: a late report's release, the record case with three commands, a restart between a late report and its install, a first proposal naming two anchors), and calibration's (`Calibration.tla`: seed 9/3/296's shape). |
 | [`bounds/`](bounds) | TLC configurations of the bound runs. |
 | [`checks.toml`](checks.toml) | Every run CI makes, with the outcome it must have. |
+| [`calibration.toml`](calibration.toml) | Each seed protocol_sim keeps, classified against the model, with the runs that reproduce it (see Calibration). |
 
 ## Running it
 
@@ -28,7 +29,8 @@ python3 scripts/ci/check_model.py               # the PR set: typecheck, witness
 python3 scripts/ci/check_model.py --set weekly  # the deeper bounds
 ```
 
-`check_model.py` prints one line a run, with its outcome, state count and
+`check_model.py` first checks `calibration.toml` against the kept seeds,
+then prints one line a run, with its outcome, state count and
 time, and fails if an outcome differs from `checks.toml`'s. A witness's
 expected outcome is the invariant it must violate: a run that stops finding
 its history fails too.
@@ -146,6 +148,8 @@ for the bounds; Apalache 0.63.0). CI's runner has 4 cores too.
 | `deep`: task-d125 on, rule off, ballots 0-2, 14 steps | pr | holds (`Safety`, `Progress`) | 4.26M | 261 s |
 | `deep-rule`: as `deep`, rule on | pr | holds | 4.26M | 274 s |
 | `deep-tails`: as `deep`, with the code's anchors (`CodeTails`) | pr | holds | 4.51M | 280 s |
+| `find-d77`: `deep` with task-d77's carry off | pr | violates `Safety` (task-d77's shape, found unaided) | 0.91M when found | 21 s |
+| Seed 9/3/296's shape (`d80-off`, `d80-on`, `d80-off-check`) | pr | violates `Safety` / holds / holds, b5 refused | 18 each | 1 s each |
 | `short`: task-d125 on, ballots 0-3, 12 steps | weekly | holds | 5.21M | 415 s |
 | `short-rule`: as `short`, rule on | weekly | not run locally | | |
 | `restarts`: a restart and catch-up, ballots 0-2, 14 steps | weekly | holds | 9.70M | 922 s (beside other runs) |
@@ -156,12 +160,52 @@ for the bounds; Apalache 0.63.0). CI's runner has 4 cores too.
 | `installer`: the installer-side rule alone (task-d125 off), 14 steps, with `InstallWaitServed` and `LeaderNeverWaits` | weekly | holds | 4.26M | 260 s |
 | `installer-catchup`: the rule as built (task-d147), with task-d125's check, a restart and catch-up, 14 steps | weekly | holds | 9.70M | 694 s |
 | `w`: W alone (task-d125 off), 14 steps | weekly | holds | 4.24M | 299 s |
+| `find-d33`: `deep` with catch-up, refused campaigns counted and task-d33's overlay off, with `NoIncompatible` | weekly | holds (6.08M with the overlay on) | 6.22M | 268 s |
 
 The runs with task-d121's rule on reach exactly the states the runs with it
 off reach. In this model the rule never fires: an ACCEPT entry's dependency
 is always held by a reporter or committed by the candidate (the argument in
 design Section 4.9). Its cases come from the fast path and lost payloads,
 which the model leaves out.
+
+### Calibration (#383 review)
+
+[`calibration.toml`](calibration.toml) holds one entry for each of the 141
+seeds in protocol_sim's `seeds.json`, in its order: what the seed's failure
+showed, and whether the model has it. Every seed is replayed in Rust by
+`protocol_sim::every_kept_seed_passes`; the table says which also have a
+checker in the model. `check_model.py` fails if the table and `seeds.json`
+differ, or a seed's witnesses are not checks with the outcomes its class
+needs.
+
+- **Represented (9).** The model reproduces the seed's shape with its fix
+  off and holds with it on. `FixesOff` turns a fix off: `"d77"`, the carry
+  of what the candidate executed (rows 16 and 17, five seeds: `find-d77`
+  finds it unaided at `deep`'s bound, `deep` holds); `"d80"`, the merge of
+  the commits a voter holds into its copy (9/3/296: scripted, `d80-off`
+  violates `Safety`, `d80-on` holds, and with task-d125's check on,
+  `d80-off-check`, the last campaign is refused instead, since the COMMIT
+  entry it would carry names the command it would re-propose; `deep`'s
+  bound with the merge off finds nothing, 4,259,286 states); and task-d125's
+  check (19/3/507 twice, 19/3/2564: the existing seed witnesses and
+  `find507`).
+- **Not reached (2).** 5/3/39 and 2/3/12, task-d33's overlay of the
+  synchronized selection on a command the voter has since committed.
+  `"d33"` turns it off; `find-d33` with it off reaches 6.22M states (6.08M
+  with it on) and finds no unsafe or incompatible campaign: in the model a
+  committed command the overlay reads back at ACCEPT is selected under the
+  same dependencies.
+- **Not represented (130).** The seed's history needs what the model
+  leaves out: payloads (44), the fast path and possible-fast rule (28),
+  storage durability, the fence and the journal (26), catch-up donors that
+  withhold decided records (16), and smaller groups (a campaign's reports
+  read in one step, rows or a Sync in flight, a Sync row resumed after a restart, the frontiers and the donor's
+  serving rule, the table's capacity, slow learning, the order after
+  re-proposals, an implementation counter). 4/3/10 (task-d34's demotion of
+  an acceptance carried under other dependencies) is among them: the model
+  installs a Sync's marker and copy in one step and reports a pending entry
+  from the copy, so the acceptance is never reported from its record;
+  `deep` without that demotion reaches the same 4,259,286 states.
 
 ### The residual (TIP-0002 V0a)
 

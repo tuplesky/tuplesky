@@ -8,12 +8,19 @@ with the one the table expects: ``holds`` (TLC finds no error) or
 must). Prints one line per run with its time and state count, and exits
 non-zero if any outcome differs or a run exceeds its time limit.
 
+First it checks the calibration table, ``spec/tla/calibration.toml``,
+against the seeds protocol_sim keeps: one entry per seed, in order, each
+represented in the model, with the checks that reproduce it with its fix off
+and hold with it on; modelled but not reached, with the search that ran with
+its fix off; or not represented, with what the model leaves out.
+
 The tools come from tools/manifest.toml (``install_tools.py --models``):
 ``apalache-mc`` and ``tlc`` on PATH.
 """
 from __future__ import annotations
 
 import argparse
+import json
 import re
 import shutil
 import subprocess
@@ -25,6 +32,59 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 SPEC = ROOT / "spec" / "tla"
+SEEDS = ROOT / "crates" / "coord-consensus" / "fixtures" / "protocol_sim" / "seeds.json"
+
+
+def calibration_errors(seeds: list[dict], calibration: dict, checks: list[dict]) -> list[str]:
+    """What is wrong with the calibration table: a seed missing, out of
+    order or added, a classification it does not allow, or a witness that is
+    not a check. A represented seed needs a witness that finds its failure
+    (``violates:``) and one that holds; a seed not reached names the search
+    that ran with its fix off and found nothing (``holds``)."""
+    errors = []
+    entries = calibration.get("seed", [])
+    if len(entries) != len(seeds):
+        errors.append(f"{len(entries)} entries for {len(seeds)} kept seeds")
+    expect = {c["name"]: c["expect"] for c in checks}
+    for i, (kept, entry) in enumerate(zip(seeds, entries)):
+        at = f"entry {i + 1} ({entry.get('row')}/{entry.get('voters')}/{entry.get('seed')})"
+        for key in ("row", "voters", "seed"):
+            if entry.get(key) != kept[key]:
+                errors.append(f"{at}: {key} {entry.get(key)} where seeds.json has {kept[key]}")
+        if entry.get("decide_nothing", False) != kept.get("decide_nothing", False):
+            errors.append(f"{at}: decide_nothing differs from seeds.json")
+        if not entry.get("observable") or not entry.get("why"):
+            errors.append(f"{at}: needs observable and why")
+        witnesses = entry.get("witnesses", [])
+        model = entry.get("model")
+        checker = "replay" if model == "not represented" else "model and replay"
+        if entry.get("checker") != checker:
+            errors.append(f"{at}: checker must be {checker!r}")
+        if model != "not represented" and not entry.get("result"):
+            errors.append(f"{at}: needs the model's result")
+        if model == "represented":
+            outcomes = []
+            for name in witnesses:
+                if name not in expect:
+                    errors.append(f"{at}: witness {name} is not in checks.toml")
+                else:
+                    outcomes.append(expect[name])
+            if not any(o.startswith("violates:") for o in outcomes):
+                errors.append(f"{at}: represented, but no witness finds its failure")
+            if not any(o == "holds" for o in outcomes):
+                errors.append(f"{at}: represented, but no witness holds with its fix on")
+        elif model == "not reached":
+            if not witnesses:
+                errors.append(f"{at}: not reached, but names no search")
+            for name in witnesses:
+                if expect.get(name) != "holds":
+                    errors.append(f"{at}: search {name} is not a check that holds")
+        elif model == "not represented":
+            if witnesses:
+                errors.append(f"{at}: not represented, but names witnesses")
+        else:
+            errors.append(f"{at}: model must be represented, not reached or not represented, not {model!r}")
+    return errors
 
 
 def typecheck(module: str) -> bool:
@@ -131,7 +191,14 @@ def main() -> int:
     parser.add_argument("--skip-typecheck", action="store_true")
     args = parser.parse_args()
     table = tomllib.loads((SPEC / "checks.toml").read_text(encoding="utf-8"))
-    ok = True
+    calibration = tomllib.loads((SPEC / "calibration.toml").read_text(encoding="utf-8"))
+    seeds = json.loads(SEEDS.read_text(encoding="utf-8"))
+    errors = calibration_errors(seeds, calibration, table["check"])
+    for error in errors:
+        print(f"FAIL: calibration.toml: {error}")
+    if not errors:
+        print(f"ok: calibration.toml maps all {len(seeds)} kept seeds")
+    ok = not errors
     if not args.skip_typecheck:
         for module in table["typecheck"]["modules"]:
             ok &= typecheck(module)
