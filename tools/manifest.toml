@@ -53,3 +53,56 @@ lockfile = "tools/mermaid/package-lock.json"
 binary = "tools/mermaid/node_modules/.bin/mmdc"
 version_command = ["tools/mermaid/node_modules/.bin/mmdc", "--version"]
 version_pattern = "11.17.0"
+
+# The model checkers of task-d134 (spec/tla). Java tools (Java 21 or later:
+# Apalache 0.63.0's classes are built for Java 21),
+# one download for both platforms. Only the model job needs them: they are
+# installed by `install_tools.py --models` (or `--only`) and checked by
+# `cargo xtask check-tools --models`, and left out of both otherwise.
+[[tool]]
+name = "apalache"
+version = "0.63.0"
+purpose = "TLA+ type checker and symbolic model checker for spec/tla (task-d134)"
+kind = "tree"
+group = "models"
+command = "apalache-mc"
+version_command = ["apalache-mc", "version"]
+version_pattern = "0.63.0"
+
+[[tool.download]]
+platform = "x86_64-unknown-linux"
+url = "https://github.com/apalache-mc/apalache/releases/download/v0.63.0/apalache.tgz"
+sha256 = "0d135c7a5756a0bb47174a6767ca05dbebbc6ad3e2254f0f19fa574ea86d4da8"
+member = "apalache"
+entry = "bin/apalache-mc"
+
+[[tool.download]]
+platform = "aarch64-unknown-linux"
+url = "https://github.com/apalache-mc/apalache/releases/download/v0.63.0/apalache.tgz"
+sha256 = "0d135c7a5756a0bb47174a6767ca05dbebbc6ad3e2254f0f19fa574ea86d4da8"
+member = "apalache"
+entry = "bin/apalache-mc"
+
+[[tool]]
+name = "tla2tools"
+version = "1.7.4"
+purpose = "TLC, the explicit-state model checker that runs spec/tla's bounds (task-d134)"
+kind = "jar"
+group = "models"
+command = "tlc"
+version_command = ["tlc", "--version"]
+version_pattern = "Version 2.19 of 08 August 2024"
+
+[[tool.download]]
+platform = "x86_64-unknown-linux"
+url = "https://github.com/tlaplus/tlaplus/releases/download/v1.7.4/tla2tools.jar"
+sha256 = "936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88"
+member = "tla2tools.jar"
+entry = "tlc2.TLC"
+
+[[tool.download]]
+platform = "aarch64-unknown-linux"
+url = "https://github.com/tlaplus/tlaplus/releases/download/v1.7.4/tla2tools.jar"
+sha256 = "936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88"
+member = "tla2tools.jar"
+entry = "tlc2.TLC"

@@ -20,6 +20,14 @@ struct Tool {
     version_pattern: String,
     #[serde(default)]
     kind: Option<String>,
+    /// `models` for the model checkers (task-d134): installed and checked
+    /// apart from the other tools (`--models`).
+    #[serde(default)]
+    group: Option<String>,
+    /// For a `tree` or `jar` tool, the command installed into the bin
+    /// directory.
+    #[serde(default)]
+    command: Option<String>,
     #[serde(default)]
     download: Vec<Download>,
 }
@@ -30,9 +38,13 @@ struct Download {
     url: String,
     sha256: String,
     member: String,
+    /// A `tree` tool's executable inside `member`, or a `jar` tool's main
+    /// class.
+    #[serde(default)]
+    entry: Option<String>,
 }
 
-pub(crate) fn check(root: &Path, install: bool, skip_npm: bool) -> Result<()> {
+pub(crate) fn check(root: &Path, install: bool, skip_npm: bool, models: bool) -> Result<()> {
     let manifest_path = root.join("tools/manifest.toml");
     let manifest: Manifest = toml::from_str(&std::fs::read_to_string(&manifest_path)?)
         .context("parsing tools/manifest.toml")?;
@@ -45,11 +57,17 @@ pub(crate) fn check(root: &Path, install: bool, skip_npm: bool) -> Result<()> {
         if skip_npm {
             args.push("--skip-npm");
         }
+        if models {
+            args.push("--models");
+        }
         crate::run(root, "python3", &args)?;
     }
     let mut missing = Vec::new();
     for tool in &manifest.tool {
         if skip_npm && tool.kind.as_deref() == Some("npm") {
+            continue;
+        }
+        if (tool.group.as_deref() == Some("models")) != models {
             continue;
         }
         let (program, args) = tool
@@ -80,7 +98,19 @@ pub(crate) fn check(root: &Path, install: bool, skip_npm: bool) -> Result<()> {
                     ));
                 }
             }
-            _ => missing.push(format!(
+            Ok(o) => missing.push(format!(
+                "{}: `{}` failed ({}; expected {}): {}",
+                tool.name,
+                tool.version_command.join(" "),
+                o.status,
+                tool.version,
+                String::from_utf8_lossy(&o.stderr)
+                    .lines()
+                    .rfind(|l| !l.trim().is_empty())
+                    .unwrap_or("")
+                    .trim()
+            )),
+            Err(_) => missing.push(format!(
                 "{}: not installed (expected {})",
                 tool.name, tool.version
             )),
@@ -116,6 +146,24 @@ fn validate(manifest: &Manifest) -> Result<()> {
             }
             if d.member.is_empty() || d.member.starts_with('/') || d.member.contains("..") {
                 bail!("{}: unsafe archive member {}", tool.name, d.member);
+            }
+            match tool.kind.as_deref() {
+                Some("tree" | "jar") => {
+                    let entry = d.entry.as_deref().unwrap_or("");
+                    if entry.is_empty() || entry.starts_with('/') || entry.contains("..") {
+                        bail!("{}: unsafe or missing entry for {}", tool.name, d.platform);
+                    }
+                    let command = tool.command.as_deref().unwrap_or("");
+                    if command.is_empty() || command.contains('/') {
+                        bail!(
+                            "{}: a {} tool needs a plain command name",
+                            tool.name,
+                            tool.kind.as_deref().unwrap_or("")
+                        );
+                    }
+                }
+                None => {}
+                Some(other) => bail!("{}: unknown tool kind {other}", tool.name),
             }
             if !d.url.contains(&tool.version) {
                 bail!(

@@ -675,12 +675,15 @@ it twice.
   reads x's dependency row when a report names x. Once the trim floor
   (task-d27) has removed that row, it refuses as
   `ExecutedWithoutRow`, for good.
-- **Not covered: x named only by an uncommitted acceptance.** If
-  every reporter that held x committed has executed and forgotten it,
-  and the selection names x only from a command accepted at its source
-  ballot and committed nowhere, x is proposed again and decided a
-  second time. No simulator run has reached this shape. Design 4.9
-  states it as a residual.
+- **x named only by an uncommitted acceptance: still open.** A
+  selection that names x only from a command accepted at its source
+  ballot, after every reporter that held x committed has forgotten it,
+  would propose x again. task-d134's model of recovery found no history
+  that reaches this shape, and design 4.9 gives the argument, for one
+  conflict key, slow decisions and a command naming one direct
+  predecessor. The code's leader can name two (a command committed and
+  not yet executed, and the one executed before it), which the argument
+  does not cover yet. No simulator run has reached the shape.
 - **On the COMMIT link it is a stop, never a second decision.** The
   voters left execute nothing out of order. The simulator found the
   shape at protocol_sim row 19, three voters, seeds 507 and 2564, with
