@@ -11,7 +11,7 @@ to screen #312's beta candidates. The plan entry is
 | [`Recovery.tla`](Recovery.tla) | The model: state, actions, invariants. |
 | [`MC.tla`](MC.tla) | TLC's depth bound over `Recovery`. |
 | [`Scripted.tla`](Scripted.tla) | A history given as a script of `Recovery`'s actions, each of which must be enabled where the script takes it. |
-| [`witness/`](witness) | The scripts: seeds 19/3/507 and 19/3/2564's shapes, #312's case for the candidates, review's regressions (`Regressions.tla`: a late report's release, the record case with three commands, a restart between a late report and its install, a first proposal naming two anchors), and calibration's (`Calibration.tla`: task-d77's shape, seed 9/3/296's pending and held cases). |
+| [`witness/`](witness) | The scripts: seeds 19/3/507 and 19/3/2564's shapes, #312's case for the candidates, review's regressions (`Regressions.tla`: a late report's release, the record case with three commands, a restart between a late report and its install, a first proposal naming two anchors), and calibration's (`Calibration.tla`: task-d77's shape, seed 9/3/296's pending and held cases, seed 5/3/39's shape). |
 | [`bounds/`](bounds) | TLC configurations of the bound runs. |
 | [`checks.toml`](checks.toml) | Every run CI makes, with the outcome it must have. |
 | [`calibration.toml`](calibration.toml) | Each seed protocol_sim keeps, classified against the model, with the runs that reproduce it (see Calibration). |
@@ -149,7 +149,7 @@ for the bounds; Apalache 0.63.0). CI's runner has 4 cores too.
 | `deep-rule`: as `deep`, rule on | pr | holds | 4.26M | 274 s |
 | `deep-tails`: as `deep`, with the code's anchors (`CodeTails`) | pr | holds | 4.51M | 280 s |
 | `find-d77`: `deep` with task-d77's carry off | pr | violates `NoReproposalOfDecided` (task-d77's shape, found unaided) | 0.91M when found | 21 s |
-| Calibration scripts: task-d77 (`d77-off`, `-on`), task-d80 pending (`d80-off`, `-on`, `-off-check`) and held (`d80-held-off`, `-on`) | pr | violates `NoReproposalOfDecided` / holds; violates `NoReproposalOfDecided` / holds / holds, refused; violates `XStillCommitted` / holds | 14 to 19 | 1 to 2 s each |
+| Calibration scripts: task-d77 (`d77-off`, `-on`), task-d80 pending (`d80-off`, `-on`, `-off-check`) and held (`d80-held-off`, `-on`), task-d33 (`d33-off`, `-on`) | pr | violates `NoReproposalOfDecided` / holds; violates `NoReproposalOfDecided` / holds / holds, refused; violates `XStillCommitted` / holds; violates `NoIncompatible` / holds | 14 to 27 | 1 to 2 s each |
 | `short`: task-d125 on, ballots 0-3, 12 steps | weekly | holds | 5.21M | 415 s |
 | `short-rule`: as `short`, rule on | weekly | not run locally | | |
 | `restarts`: a restart and catch-up, ballots 0-2, 14 steps | weekly | holds | 9.70M | 922 s (beside other runs) |
@@ -178,18 +178,23 @@ whether the model has it. Every seed is replayed in Rust by
 checker in the model, and what that checker shows. A calibration check in
 `checks.toml` names its `case` (the fix: `FixesOff`'s `"d77"`, `"d80"`,
 `"d33"`, or task-d125's check) and its `role` ("off", "on", "search",
-"related"). `check_model.py` fails if the table and `seeds.json` differ, an
-entry names no fix (or `fix_exception`), a represented seed lacks an off run
-of its case that finds a violation and an on run that holds, a seed not
-reached lacks a search of its case, or a TLC configuration does not turn its
-case's fix off for "off" and "search" and leave it on for "on".
+"related"); an off or on run also names its `variant` (the script) and the
+`seeds` it reproduces. `check_model.py` reads each run's active settings (a
+TLC configuration's `CONSTANTS` with comments stripped, or an Apalache run's
+`Constants(check)` under its ConstInit; a setting missing or assigned twice
+fails) and fails if the table and `seeds.json` differ, an entry names no
+fix (or `fix_exception`), a run's settings do not turn its case's fix off
+for "off" and "search" and leave it on for "on", or a represented seed's
+off and on runs do not name it, run task-d121's rule as it did, and pair
+under each variant they claim. Searches and related runs are
+supplementary.
 
 TLC checks the calibration scripts. A script fixes one path, which TLC and
 Apalache check alike; the Apalache runs of seeds 507 and 2564's scripts stay.
 What the model does not reach is left to the Rust replay, as each entry's
 `result` says.
 
-- **Represented (9).**
+- **Represented (10).**
   - Rows 16 and 17, task-d77's five seeds: `d77-off` scripts the shape
     `find-d77` finds unaided at `deep`'s bound. The candidate executed and
     forgot x, a voter behind holds it below the source, and without the
@@ -208,12 +213,18 @@ What the model does not reach is left to the Rust replay, as each entry's
     reaches nothing (4,259,286 states).
   - 19/3/507 twice and 19/3/2564, task-d125: the seed witnesses and
     `find507`.
-- **Not reached (1).** 5/3/39, task-d33's overlay. With `"d33"` off every
-  entry of the copy is overlaid, as the code once did: a command the voter
-  executed or committed under the copy's dependencies stays COMMIT, and the
-  dependencies are the copy's (Astra on #424). `find-d33` reaches 6,028,088
-  states (6,075,504 with the fix on) and finds no unsafe or incompatible
-  campaign.
+  - 5/3/39, task-d33's overlay (Astra's script on #424, after
+    `catch_up.rs`'s regression). Node 1 holds x at ACCEPT under {} in its
+    b1 copy; at b3 nodes 0 and 2 decide x after y, and node 1 pulls y and x
+    by catch-up. At b4 both report x at COMMIT: with the fix off node 1
+    under its copy's {}, node 0 under {y}, so the campaign meets two
+    dependency sets (`d33-off` violates `NoIncompatible`); with it on both
+    report {y} and b4 binds (`d33-on`). With `"d33"` off every copy entry is
+    overlaid, as the code once did: a command the voter executed, or
+    committed under the copy's dependencies, stays COMMIT, and the
+    dependencies are the copy's. `find-d33` (`deep`'s bound with catch-up,
+    weekly) does not reach the shape, which needs ballot 4 and 26 steps:
+    6,028,088 states, 6,075,504 with the fix on.
 - **Not represented (131).** The seed's history needs what the model
   leaves out: payloads (44), the fast path and possible-fast rule (28),
   storage durability, the fence and the journal (26), catch-up donors that

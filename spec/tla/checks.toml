@@ -12,6 +12,8 @@ modules = ["Recovery.tla"]
 name = "seed507-off"
 case = "d125"
 role = "off"
+variant = "seed507"
+seeds = ["19/3/507"]
 set = "pr"
 tool = "tlc"
 module = "Seed507"
@@ -22,6 +24,8 @@ expect = "violates:Safety"
 name = "seed507-on"
 case = "d125"
 role = "on"
+variant = "seed507"
+seeds = ["19/3/507"]
 set = "pr"
 tool = "tlc"
 module = "Seed507"
@@ -32,6 +36,8 @@ expect = "holds"
 name = "seed507-off-rule"
 case = "d125"
 role = "off"
+variant = "seed507-rule"
+seeds = ["19/3/507"]
 set = "pr"
 tool = "tlc"
 module = "Seed507"
@@ -42,6 +48,8 @@ expect = "violates:Safety"
 name = "seed507-on-rule"
 case = "d125"
 role = "on"
+variant = "seed507-rule"
+seeds = ["19/3/507"]
 set = "pr"
 tool = "tlc"
 module = "Seed507"
@@ -52,6 +60,8 @@ expect = "holds"
 name = "seed2564-off"
 case = "d125"
 role = "off"
+variant = "seed2564"
+seeds = ["19/3/2564"]
 set = "pr"
 tool = "tlc"
 module = "Seed2564"
@@ -62,6 +72,8 @@ expect = "violates:Safety"
 name = "seed2564-on"
 case = "d125"
 role = "on"
+variant = "seed2564"
+seeds = ["19/3/2564"]
 set = "pr"
 tool = "tlc"
 module = "Seed2564"
@@ -181,8 +193,11 @@ expect = "holds"
 # represents, each with the fix that closed it off and on. `case` names the
 # fix (`FixesOff`, or task-d125's check); `role` is "off" (the fix off, the
 # failure found), "on" (the fix on, holds), "search" (a bound with the fix
-# off) or "related". check_model.py requires a represented seed's witnesses
-# to share its case and include an off and an on run.
+# off) or "related". An off or on run names its `variant` (the script it
+# runs) and the `seeds` that script reproduces. check_model.py requires a
+# represented seed's witnesses to share its case, and each variant they
+# claim to have an off and an on run that name the seed and run task-d121's
+# rule as it did; searches and related runs are supplementary.
 [[check]]
 name = "find-d77"
 case = "d77"
@@ -199,6 +214,8 @@ expect = "violates:NoReproposalOfDecided"
 name = "d77-off"
 case = "d77"
 role = "off"
+variant = "d77"
+seeds = ["16/3/362", "16/3/795", "16/3/244", "17/3/95", "17/3/798"]
 set = "pr"
 tool = "tlc"
 module = "Calibration"
@@ -209,6 +226,8 @@ expect = "violates:NoReproposalOfDecided"
 name = "d77-on"
 case = "d77"
 role = "on"
+variant = "d77"
+seeds = ["16/3/362", "16/3/795", "16/3/244", "17/3/95", "17/3/798"]
 set = "pr"
 tool = "tlc"
 module = "Calibration"
@@ -219,6 +238,8 @@ expect = "holds"
 name = "d80-off"
 case = "d80"
 role = "off"
+variant = "d80-pending"
+seeds = ["9/3/296"]
 set = "pr"
 tool = "tlc"
 module = "Calibration"
@@ -229,6 +250,8 @@ expect = "violates:NoReproposalOfDecided"
 name = "d80-on"
 case = "d80"
 role = "on"
+variant = "d80-pending"
+seeds = ["9/3/296"]
 set = "pr"
 tool = "tlc"
 module = "Calibration"
@@ -249,6 +272,8 @@ expect = "holds"
 name = "d80-held-off"
 case = "d80"
 role = "off"
+variant = "d80-held"
+seeds = ["9/3/296"]
 set = "pr"
 tool = "tlc"
 module = "Calibration"
@@ -259,10 +284,36 @@ expect = "violates:XStillCommitted"
 name = "d80-held-on"
 case = "d80"
 role = "on"
+variant = "d80-held"
+seeds = ["9/3/296"]
 set = "pr"
 tool = "tlc"
 module = "Calibration"
 config = "witness/d80-held-on.cfg"
+expect = "holds"
+
+[[check]]
+name = "d33-off"
+case = "d33"
+role = "off"
+variant = "d33"
+seeds = ["5/3/39"]
+set = "pr"
+tool = "tlc"
+module = "Calibration"
+config = "witness/d33-off.cfg"
+expect = "violates:NoIncompatible"
+
+[[check]]
+name = "d33-on"
+case = "d33"
+role = "on"
+variant = "d33"
+seeds = ["5/3/39"]
+set = "pr"
+tool = "tlc"
+module = "Calibration"
+config = "witness/d33-on.cfg"
 expect = "holds"
 
 # The same two seeds, checked symbolically by Apalache to the script's length.
@@ -270,6 +321,8 @@ expect = "holds"
 name = "seed507-off-apalache"
 case = "d125"
 role = "off"
+variant = "seed507-apalache"
+seeds = ["19/3/507"]
 set = "pr"
 tool = "apalache"
 module = "Seed507"
@@ -282,6 +335,8 @@ expect = "violates:Safety"
 name = "seed507-on-apalache"
 case = "d125"
 role = "on"
+variant = "seed507-apalache"
+seeds = ["19/3/507"]
 set = "pr"
 tool = "apalache"
 module = "Seed507"
@@ -294,6 +349,8 @@ expect = "holds"
 name = "seed2564-off-apalache"
 case = "d125"
 role = "off"
+variant = "seed2564-apalache"
+seeds = ["19/3/2564"]
 set = "pr"
 tool = "apalache"
 module = "Seed2564"
@@ -306,6 +363,8 @@ expect = "violates:Safety"
 name = "seed2564-on-apalache"
 case = "d125"
 role = "on"
+variant = "seed2564-apalache"
+seeds = ["19/3/2564"]
 set = "pr"
 tool = "apalache"
 module = "Seed2564"
@@ -464,9 +523,9 @@ parallel = true
 minutes = 40
 expect = "violates:NoForgottenAnchor"
 
-# Calibration: task-d33's overlay off (seed 5/3/39), `deep`'s bound with
-# catch-up and refused campaigns counted. Finds nothing: the seed is "not
-# reached" in calibration.toml.
+# Calibration: task-d33's overlay off, `deep`'s bound with catch-up and
+# refused campaigns counted. Finds nothing at this bound: seed 5/3/39's
+# shape needs ballot 4 and 26 steps, which `d33-off` scripts.
 [[check]]
 name = "find-d33"
 case = "d33"

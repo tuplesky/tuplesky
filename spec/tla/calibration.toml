@@ -3,7 +3,7 @@
 # #383 review). Every seed is replayed by `protocol_sim::every_kept_seed_passes`.
 # `model`: "represented" where the model has the behaviour and reproduces the seed's
 # shape with its fix off (`case`, the fix as checks.toml names it; `witnesses`, checks
-# of that case: an "off" run finds the failure, an "on" run holds); "not reached" where the fix can be turned off in the model
+# of that case: an "off" run finds the failure, an "on" run holds); "not reached" (none now) where the fix can be turned off in the model
 # but its search finds nothing (`witnesses`: that search); "not represented" with the
 # part of the system the model leaves out (`why`). `fix`: the task or issue that fixed
 # it, as seeds.json names it. `checker`: "replay" (the Rust replay alone) or "model and
@@ -182,11 +182,11 @@ voters = 3
 seed = 39
 observable = "IncompatibleAccepted: a report overlaid an acceptance on a pulled decision"
 fix = "task-d33"
-model = "not reached"
-why = "task-d33's overlay can be turned off (`d33`: every copy entry is overlaid, a command executed or committed under the copy's dependencies stays COMMIT, the dependencies are the copy's); with it off, `deep`'s bound with catch-up finds no unsafe or incompatible campaign"
-witnesses = ["find-d33"]
+model = "represented"
+why = "slow path with catch-up: a voter that pulled a decision its copy holds at ACCEPT under older dependencies reports the copy's (task-d33's overlay)"
+witnesses = ["d33-off", "d33-on", "find-d33"]
 checker = "model and replay"
-result = "fix off: `find-d33` holds (6,028,088 states against 6,075,504 with the fix on): no unsafe or incompatible campaign"
+result = "fix off: `d33-off` violates NoIncompatible (both voters report x at COMMIT, under {} and {y}); fix on: `d33-on` holds and b4 carries x under {y}. `find-d33` (deep's bound with catch-up) does not reach it: the shape needs ballot 4 and 26 steps"
 case = "d33"
 
 [[seed]]

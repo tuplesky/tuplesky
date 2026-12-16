@@ -60,16 +60,35 @@ class TableTests(unittest.TestCase):
         self.assertEqual(on_disk - listed, set())
 
 
+CONFIGS = {
+    "off.cfg": "CONSTANTS\n    CommitLinkCheck = FALSE\n    DecideNothing = TRUE\n    FixesOff = {}\nSPECIFICATION S",
+    "on.cfg": "CONSTANTS\n    CommitLinkCheck = TRUE\n    DecideNothing = TRUE\n    FixesOff = {}\nSPECIFICATION S",
+    "s.cfg": 'CONSTANTS CommitLinkCheck = TRUE DecideNothing = FALSE FixesOff = {"d33"}\nSPECIFICATION S',
+    "o.cfg": 'CONSTANTS\n CommitLinkCheck = TRUE\n DecideNothing = FALSE\n FixesOff = {"d77", "d80"}',
+    "off-norule.cfg": "CONSTANTS\n CommitLinkCheck = FALSE\n DecideNothing = FALSE\n FixesOff = {}",
+    "on-norule.cfg": "CONSTANTS\n CommitLinkCheck = TRUE\n DecideNothing = FALSE\n FixesOff = {}",
+}
+
+
+def check(name, case, role, config, expect, variant=None, seeds=None):
+    c = {"name": name, "case": case, "role": role, "tool": "tlc", "config": config, "expect": expect}
+    if variant:
+        c.update(variant=variant, seeds=seeds)
+    return c
+
+
 class CalibrationTests(unittest.TestCase):
     SEEDS = [{"row": 1, "voters": 3, "seed": 7, "found": "a"},
              {"row": 19, "voters": 3, "seed": 507, "decide_nothing": True, "found": "b"}]
-    CHECKS = [{"name": "off", "case": "d125", "role": "off", "tool": "tlc", "config": "off.cfg",
-               "expect": "violates:Safety"},
-              {"name": "on", "case": "d125", "role": "on", "tool": "tlc", "config": "on.cfg", "expect": "holds"},
-              {"name": "search", "case": "d33", "role": "search", "tool": "tlc", "config": "s.cfg",
-               "expect": "holds"},
-              {"name": "other-off", "case": "d77", "role": "off", "tool": "tlc", "config": "o.cfg",
-               "expect": "violates:Safety"}]
+    CHECKS = [check("off", "d125", "off", "off.cfg", "violates:Safety", "v507", ["19/3/507"]),
+              check("on", "d125", "on", "on.cfg", "holds", "v507", ["19/3/507"]),
+              check("search", "d33", "search", "s.cfg", "holds"),
+              check("other-off", "d77", "off", "o.cfg", "violates:Safety", "v77", ["19/3/507"]),
+              check("norule-off", "d125", "off", "off-norule.cfg", "violates:Safety", "v507n", ["19/3/507"]),
+              check("norule-on", "d125", "on", "on-norule.cfg", "holds", "v507n", ["19/3/507"]),
+              check("other-seed-off", "d125", "off", "off.cfg", "violates:Safety", "v2564", ["19/3/2564"]),
+              check("other-seed-on", "d125", "on", "on.cfg", "holds", "v2564", ["19/3/2564"]),
+              check("lone-on", "d125", "on", "on.cfg", "holds", "vlone", ["19/3/507"])]
 
     def entries(self):
         return {"seed": [
@@ -82,14 +101,19 @@ class CalibrationTests(unittest.TestCase):
         ]}
 
     def errors(self, calibration):
-        return cm.calibration_errors(self.SEEDS, calibration, self.CHECKS)
+        settings = cm.case_errors(self.CHECKS, read=CONFIGS.__getitem__)[1]
+        return cm.calibration_errors(self.SEEDS, calibration, self.CHECKS, settings)
 
     def test_the_table_maps_every_kept_seed(self):
         seeds = json.loads(cm.SEEDS.read_text(encoding="utf-8"))
         calibration = tomllib.loads((cm.SPEC / "calibration.toml").read_text(encoding="utf-8"))
         checks = tomllib.loads((cm.SPEC / "checks.toml").read_text(encoding="utf-8"))["check"]
-        self.assertEqual(cm.calibration_errors(seeds, calibration, checks), [])
-        self.assertEqual(cm.case_errors(checks), [])
+        errors, settings = cm.case_errors(checks)
+        self.assertEqual(errors, [])
+        self.assertEqual(cm.calibration_errors(seeds, calibration, checks, settings), [])
+
+    def test_the_test_checks_are_consistent(self):
+        self.assertEqual(cm.case_errors(self.CHECKS, read=CONFIGS.__getitem__)[0], [])
 
     def test_a_complete_table_passes(self):
         self.assertEqual(self.errors(self.entries()), [])
@@ -125,19 +149,36 @@ class CalibrationTests(unittest.TestCase):
         table["seed"][0]["fix_exception"] = "seeds.json names none"
         self.assertEqual(self.errors(table), [])
 
-    def test_a_represented_seed_needs_an_off_run_and_an_on_run_of_its_case(self):
+    def test_a_represented_seed_needs_an_off_and_on_pair(self):
         table = self.entries()
         table["seed"][1]["witnesses"] = ["on"]
-        self.assertTrue(any("no off run of its case" in e for e in self.errors(table)))
-        table["seed"][1]["witnesses"] = ["off"]
-        self.assertTrue(any("no on run of its case holds" in e for e in self.errors(table)))
+        errors = self.errors(table)
+        self.assertTrue(any("variant v507 has no off run" in e for e in errors))
+        self.assertTrue(any("no off and on pair" in e for e in errors))
+
+    def test_each_claimed_variant_must_be_paired(self):
+        table = self.entries()
+        table["seed"][1]["witnesses"] = ["off", "on", "lone-on"]
+        self.assertTrue(any("variant vlone has no off run" in e for e in self.errors(table)))
 
     def test_a_witness_of_another_case_fails(self):
         table = self.entries()
         table["seed"][1]["witnesses"] = ["other-off", "on"]
         errors = self.errors(table)
         self.assertTrue(any("other-off is not a check of case 'd125'" in e for e in errors))
-        self.assertTrue(any("no off run of its case" in e for e in errors))
+        self.assertTrue(any("no off and on pair" in e for e in errors))
+
+    def test_a_witness_of_another_seed_fails(self):
+        table = self.entries()
+        table["seed"][1]["witnesses"] = ["other-seed-off", "other-seed-on"]
+        errors = self.errors(table)
+        self.assertTrue(any("other-seed-off does not reproduce seed 19/3/507" in e for e in errors))
+
+    def test_a_witness_with_the_seeds_rule_off_fails(self):
+        table = self.entries()
+        table["seed"][1]["witnesses"] = ["norule-off", "norule-on"]
+        errors = self.errors(table)
+        self.assertTrue(any("norule-off runs task-d121's rule off, the seed on" in e for e in errors))
 
     def test_a_witness_must_be_a_check(self):
         table = self.entries()
@@ -167,31 +208,55 @@ class CalibrationTests(unittest.TestCase):
 
 
 class CaseTests(unittest.TestCase):
-    CONFIGS = {"off.cfg": "CommitLinkCheck = FALSE\nFixesOff = {}", "on.cfg": "CommitLinkCheck = TRUE\nFixesOff = {}",
-               "s.cfg": 'CommitLinkCheck = TRUE\nFixesOff = {"d33"}', "o.cfg": 'FixesOff = {"d77", "d80"}'}
-
-    def errors(self, checks):
-        return cm.case_errors(checks, read=self.CONFIGS.__getitem__)
-
-    def test_configurations_match_their_roles(self):
-        self.assertEqual(self.errors(CalibrationTests.CHECKS), [])
+    def errors(self, checks, configs=CONFIGS):
+        return cm.case_errors(checks, read=configs.__getitem__)[0]
 
     def test_an_on_run_with_its_fix_off_fails(self):
-        check = {"name": "x", "case": "d33", "role": "on", "tool": "tlc", "config": "s.cfg", "expect": "holds"}
-        self.assertTrue(any("has d33's fix off" in e for e in self.errors([check])))
+        c = check("x", "d33", "on", "s.cfg", "holds", "v", ["1/3/7"])
+        self.assertTrue(any("has d33's fix off" in e for e in self.errors([c])))
 
     def test_a_search_with_its_fix_on_fails(self):
-        check = {"name": "x", "case": "d33", "role": "search", "tool": "tlc", "config": "on.cfg", "expect": "holds"}
-        self.assertTrue(any("has d33's fix on" in e for e in self.errors([check])))
+        c = check("x", "d33", "search", "on.cfg", "holds")
+        self.assertTrue(any("has d33's fix on" in e for e in self.errors([c])))
+
+    def test_a_commented_out_assignment_does_not_count(self):
+        configs = {"c.cfg": 'CONSTANTS\n    CommitLinkCheck = TRUE\n    DecideNothing = FALSE\n'
+                            '\\*    FixesOff = {"d33"}\n    FixesOff = {}\n(* FixesOff = {"d33"} *)\nSPECIFICATION S'}
+        c = check("x", "d33", "search", "c.cfg", "holds")
+        self.assertTrue(any("has d33's fix on" in e for e in self.errors([c], configs)))
+
+    def test_a_setting_assigned_twice_or_missing_fails(self):
+        configs = {"c.cfg": 'CONSTANTS FixesOff = {"d33"} FixesOff = {} CommitLinkCheck = TRUE',
+                   "m.cfg": "CONSTANTS CommitLinkCheck = TRUE DecideNothing = FALSE"}
+        errors = self.errors([check("x", "d33", "search", "c.cfg", "holds"),
+                              check("y", "d33", "search", "m.cfg", "holds")], configs)
+        self.assertTrue(any("x: FixesOff is assigned more than once" in e for e in errors))
+        self.assertTrue(any("x: DecideNothing is not assigned" in e for e in errors))
+        self.assertTrue(any("y: FixesOff is not assigned" in e for e in errors))
+
+    def test_settings_after_the_constants_section_do_not_count(self):
+        configs = {"c.cfg": 'CONSTANTS CommitLinkCheck = TRUE DecideNothing = FALSE FixesOff = {}\n'
+                            'INVARIANT FixesOff = {"d33"}'}
+        self.assertTrue(any("has d33's fix on" in e
+                            for e in self.errors([check("x", "d33", "search", "c.cfg", "holds")], configs)))
+
+    def test_an_apalache_run_reads_its_constant_init(self):
+        module = "Constants(check) ==\n    /\\ CommitLinkCheck = check /\\ DecideNothing = FALSE\n    /\\ FixesOff = {}\n\nCheckOff == Constants(FALSE)\nCheckOn == Constants(TRUE)\n"
+        found, problems = cm.apalache_settings(module, "CheckOff")
+        self.assertEqual((found["CommitLinkCheck"], found["DecideNothing"], problems), (False, False, []))
+        self.assertTrue(cm.apalache_settings(module, "CheckOn")[0]["CommitLinkCheck"])
 
     def test_an_off_run_must_find_a_violation(self):
-        check = {"name": "x", "case": "d125", "role": "off", "tool": "tlc", "config": "off.cfg", "expect": "holds"}
-        self.assertTrue(any("must find a violation" in e for e in self.errors([check])))
+        c = check("x", "d125", "off", "off.cfg", "holds", "v", ["1/3/7"])
+        self.assertTrue(any("must find a violation" in e for e in self.errors([c])))
+
+    def test_an_off_run_names_its_variant_and_seeds(self):
+        c = check("x", "d125", "off", "off.cfg", "violates:Safety")
+        self.assertTrue(any("needs its variant and seeds" in e for e in self.errors([c])))
 
     def test_an_unknown_case_fails(self):
-        check = {"name": "x", "case": "d99", "role": "off", "tool": "tlc", "config": "off.cfg",
-                 "expect": "violates:Safety"}
-        self.assertTrue(any("unknown case" in e for e in self.errors([check])))
+        c = check("x", "d99", "off", "off.cfg", "violates:Safety", "v", ["1/3/7"])
+        self.assertTrue(any("unknown case" in e for e in self.errors([c])))
 
 
 if __name__ == "__main__":

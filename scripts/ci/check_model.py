@@ -44,47 +44,134 @@ def fixture_id(seed: dict) -> str:
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:16]
 
 
-# How each case turns its fix off in a TLC configuration.
-FIX_OFF = {
-    "d77": lambda cfg: re.search(r'FixesOff = \{[^}]*"d77"', cfg) is not None,
-    "d80": lambda cfg: re.search(r'FixesOff = \{[^}]*"d80"', cfg) is not None,
-    "d33": lambda cfg: re.search(r'FixesOff = \{[^}]*"d33"', cfg) is not None,
-    "d125": lambda cfg: re.search(r"CommitLinkCheck = FALSE", cfg) is not None,
-}
+CFG_KEYWORDS = r"(?:SPECIFICATION|INIT|NEXT|INVARIANTS?|PROPERTY|PROPERTIES|CONSTRAINTS?|ACTION_CONSTRAINTS?|SYMMETRY|VIEW|CHECK_DEADLOCK|POSTCONDITION|ALIAS|CONSTANTS?)\b"
+REQUIRED = ("FixesOff", "CommitLinkCheck", "DecideNothing")
+
+
+def strip_comments(text: str) -> str:
+    r"""TLA+ comments out: nested ``(* ... *)`` blocks and ``\*`` to the end
+    of a line."""
+    out, depth, i = [], 0, 0
+    while i < len(text):
+        if text.startswith("(*", i):
+            depth, i = depth + 1, i + 2
+        elif depth and text.startswith("*)", i):
+            depth, i = depth - 1, i + 2
+        elif depth:
+            i += 1
+        elif text.startswith("\\*", i):
+            end = text.find("\n", i)
+            i = len(text) if end < 0 else end
+        else:
+            out.append(text[i])
+            i += 1
+    return "".join(out)
+
+
+def parse_value(raw: str):
+    raw = raw.strip()
+    if raw in ("TRUE", "FALSE"):
+        return raw == "TRUE"
+    if raw.startswith("{"):
+        inner = raw[1:-1].strip()
+        return frozenset(x.strip().strip('"') for x in inner.split(",") if x.strip())
+    return raw
+
+
+def assignments(text: str) -> tuple[dict, list[str]]:
+    """The constant assignments ``Name = value`` a text makes, with the
+    names assigned more than once."""
+    found, twice = {}, []
+    for name, raw in re.findall(r"\b(\w+)\s*=\s*(\{[^}]*\}|[\w\"-]+)", text):
+        if name in found:
+            twice.append(name)
+        found[name] = parse_value(raw)
+    return found, twice
+
+
+def cfg_settings(text: str) -> tuple[dict, list[str]]:
+    """A TLC configuration's active constant assignments (comments out)."""
+    text = strip_comments(text)
+    sections = re.split(CFG_KEYWORDS, text)
+    heads = re.findall(CFG_KEYWORDS, text)
+    body = " ".join(part for head, part in zip(heads, sections[1:]) if head.startswith("CONSTANT"))
+    return assignments(body)
+
+
+def apalache_settings(module_text: str, cinit: str) -> tuple[dict, list[str]]:
+    """An Apalache run's constants: its ConstInit, ``cinit == Constants(V)``,
+    applied to the module's ``Constants(check) ==`` conjunction."""
+    text = strip_comments(module_text)
+    call = re.search(rf"^{re.escape(cinit)}\s*==\s*Constants\((TRUE|FALSE)\)", text, re.M)
+    body = re.search(r"^Constants\(check\)\s*==(.*?)(?=^\S|\Z)", text, re.M | re.S)
+    if not call or not body:
+        return {}, []
+    return assignments(body.group(1).replace("= check", f"= {call.group(1)}"))
+
+
+def settings_of(check: dict, read) -> tuple[dict, list[str]]:
+    if check["tool"] == "tlc":
+        found, twice = cfg_settings(read(check["config"]))
+    else:
+        module = f"{check['module']}.tla"
+        path = module if (SPEC / module).exists() else f"witness/{module}"
+        found, twice = apalache_settings(read(path), check["cinit"])
+    errors = [f"check {check['name']}: {name} is assigned more than once" for name in twice]
+    errors += [f"check {check['name']}: {name} is not assigned" for name in REQUIRED if name not in found]
+    return found, errors
+
+
+def fix_is_off(case: str, settings: dict) -> bool:
+    if case == "d125":
+        return settings.get("CommitLinkCheck") is False
+    return case in settings.get("FixesOff", frozenset())
+
+
+CASES = {"d77", "d80", "d33", "d125"}
 ROLES = {"off", "on", "search", "related"}
 
 
-def case_errors(checks: list[dict], read=lambda path: (SPEC / path).read_text(encoding="utf-8")) -> list[str]:
+def case_errors(checks: list[dict], read=lambda path: (SPEC / path).read_text(encoding="utf-8")) -> tuple[list[str], dict]:
     """A calibration check must name a known case and role; an "off" run
-    must find a violation and an "on" run hold; and a TLC run's
-    configuration must turn its case's fix off for "off" and "search", and
-    leave it on for "on"."""
-    errors = []
+    must find a violation and an "on" run hold, and both name the script
+    variant they pair under and the seeds it reproduces; and its active
+    settings must turn its case's fix off for "off" and "search" and leave
+    it on for "on". Returns the errors and each check's settings."""
+    errors, settings = [], {}
     for check in checks:
         if "case" not in check and "role" not in check:
             continue
         name, case, role = check["name"], check.get("case"), check.get("role")
-        if case not in FIX_OFF or role not in ROLES:
+        if case not in CASES or role not in ROLES:
             errors.append(f"check {name}: unknown case {case!r} or role {role!r}")
             continue
         if role == "off" and not check["expect"].startswith("violates:"):
             errors.append(f"check {name}: an off run must find a violation")
         if role == "on" and check["expect"] != "holds":
             errors.append(f"check {name}: an on run must hold")
-        if check["tool"] == "tlc" and role != "related":
-            off = FIX_OFF[case](read(check["config"]))
+        if role in {"off", "on"} and not (check.get("variant") and check.get("seeds")):
+            errors.append(f"check {name}: an {role} run needs its variant and seeds")
+        found, problems = settings_of(check, read)
+        errors += problems
+        settings[name] = found
+        if role != "related" and not problems:
+            off = fix_is_off(case, found)
             if off != (role in {"off", "search"}):
                 errors.append(f"check {name}: its configuration has {case}'s fix {'off' if off else 'on'}")
-    return errors
+    return errors, settings
 
 
-def calibration_errors(seeds: list[dict], calibration: dict, checks: list[dict]) -> list[str]:
+def calibration_errors(seeds: list[dict], calibration: dict, checks: list[dict], settings: dict | None = None) -> list[str]:
     """What is wrong with the calibration table: a seed missing, out of
     order or added (by its whole record's digest), an entry without its fix,
     a classification it does not allow, or witnesses that do not exercise
     its fix. A represented seed needs, among checks of its case, an "off"
     run that finds a violation and an "on" run that holds; a seed not reached
-    names searches of its case that ran with its fix off and held."""
+    names searches of its case that ran with its fix off and held. A
+    represented seed's off and on runs must name it among the seeds their
+    script reproduces, run task-d121's rule as the seed did (given each
+    check's settings), and pair: each variant claimed has both. Searches and
+    related runs are supplementary."""
     errors = []
     entries = calibration.get("seed", [])
     if len(entries) != len(seeds):
@@ -119,10 +206,24 @@ def calibration_errors(seeds: list[dict], calibration: dict, checks: list[dict])
             else:
                 named.append(by_name[name])
         if model == "represented":
-            if not any(c["role"] == "off" and c["expect"].startswith("violates:") for c in named):
-                errors.append(f"{at}: represented, but no off run of its case finds its failure")
-            if not any(c["role"] == "on" and c["expect"] == "holds" for c in named):
-                errors.append(f"{at}: represented, but no on run of its case holds")
+            key = f"{kept['row']}/{kept['voters']}/{kept['seed']}"
+            rule = kept.get("decide_nothing", False)
+            variants: dict[str, set] = {}
+            for c in named:
+                if c["role"] not in {"off", "on"}:
+                    continue
+                if key not in c.get("seeds", []):
+                    errors.append(f"{at}: {c['name']} does not reproduce seed {key}")
+                    continue
+                if settings is not None and settings.get(c["name"], {}).get("DecideNothing") != rule:
+                    errors.append(f"{at}: {c['name']} runs task-d121's rule {'off' if rule else 'on'}, the seed {'on' if rule else 'off'}")
+                    continue
+                variants.setdefault(c.get("variant"), set()).add(c["role"])
+            for variant, roles in sorted(variants.items(), key=lambda v: str(v[0])):
+                if roles != {"off", "on"}:
+                    errors.append(f"{at}: variant {variant} has no {'on' if 'off' in roles else 'off'} run")
+            if not any(roles == {"off", "on"} for roles in variants.values()):
+                errors.append(f"{at}: represented, but no off and on pair of its case reproduces it")
         elif model == "not reached":
             if not witnesses:
                 errors.append(f"{at}: not reached, but names no search")
@@ -243,7 +344,8 @@ def main() -> int:
     table = tomllib.loads((SPEC / "checks.toml").read_text(encoding="utf-8"))
     calibration = tomllib.loads((SPEC / "calibration.toml").read_text(encoding="utf-8"))
     seeds = json.loads(SEEDS.read_text(encoding="utf-8"))
-    errors = case_errors(table["check"]) + calibration_errors(seeds, calibration, table["check"])
+    errors, settings = case_errors(table["check"])
+    errors += calibration_errors(seeds, calibration, table["check"], settings)
     for error in errors:
         print(f"FAIL: calibration.toml: {error}")
     if not errors:
