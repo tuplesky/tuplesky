@@ -82,7 +82,7 @@ def assignments(text: str) -> tuple[dict, list[str]]:
     """The constant assignments ``Name = value`` a text makes, with the
     names assigned more than once."""
     found, twice = {}, []
-    for name, raw in re.findall(r"\b(\w+)\s*=\s*(\{[^}]*\}|[\w\"-]+)", text):
+    for name, raw in re.findall(r"\b(\w+)\s*(?:=|<-)\s*(\{[^}]*\}|[\w\"-]+)", text):
         if name in found:
             twice.append(name)
         found[name] = parse_value(raw)
@@ -113,12 +113,40 @@ def settings_of(check: dict, read) -> tuple[dict, list[str]]:
     if check["tool"] == "tlc":
         found, twice = cfg_settings(read(check["config"]))
     else:
-        module = f"{check['module']}.tla"
-        path = module if (SPEC / module).exists() else f"witness/{module}"
-        found, twice = apalache_settings(read(path), check["cinit"])
+        found, twice = apalache_settings(read(module_path(check["module"])), check["cinit"])
     errors = [f"check {check['name']}: {name} is assigned more than once" for name in twice]
     errors += [f"check {check['name']}: {name} is not assigned" for name in REQUIRED if name not in found]
     return found, errors
+
+
+def script_length(module_text: str, script: str) -> int | None:
+    """The number of steps of a script written as a literal sequence."""
+    text = strip_comments(module_text)
+    body = re.search(rf"^{re.escape(script)}\s*==\s*<<(.*?)>>", text, re.M | re.S)
+    return len(re.findall(r"\[\s*a\s*\|->", body.group(1))) if body else None
+
+
+def module_path(module: str) -> str:
+    return f"{module}.tla" if (SPEC / f"{module}.tla").exists() else f"witness/{module}.tla"
+
+
+def binding_errors(check: dict, found: dict, variants: dict, read) -> list[str]:
+    """An off or on run must run its variant's module and script, and an
+    Apalache run must check to the script's length."""
+    name, variant = check["name"], variants.get(check.get("variant"))
+    if variant is None:
+        return [f"check {name}: variant {check.get('variant')!r} is not in checks.toml's variants"]
+    errors = []
+    if check["module"] != variant["module"]:
+        errors.append(f"check {name}: runs module {check['module']}, variant {check['variant']}'s is {variant['module']}")
+    script = variant.get("off_script", variant["script"]) if check["role"] == "off" else variant["script"]
+    if found.get("Script") != script:
+        errors.append(f"check {name}: binds script {found.get('Script')}, variant {check['variant']}'s {check['role']} run is {script}")
+    if check["tool"] == "apalache":
+        length = script_length(read(module_path(variant["module"])), script)
+        if length is None or check.get("length") != length:
+            errors.append(f"check {name}: checks to length {check.get('length')}, the script has {length} steps")
+    return errors
 
 
 def fix_is_off(case: str, settings: dict) -> bool:
@@ -131,7 +159,8 @@ CASES = {"d77", "d80", "d33", "d125"}
 ROLES = {"off", "on", "search", "related"}
 
 
-def case_errors(checks: list[dict], read=lambda path: (SPEC / path).read_text(encoding="utf-8")) -> tuple[list[str], dict]:
+def case_errors(checks: list[dict], read=lambda path: (SPEC / path).read_text(encoding="utf-8"),
+                variants: dict | None = None) -> tuple[list[str], dict]:
     """A calibration check must name a known case and role; an "off" run
     must find a violation and an "on" run hold, and both name the script
     variant they pair under and the seeds it reproduces; and its active
@@ -154,6 +183,8 @@ def case_errors(checks: list[dict], read=lambda path: (SPEC / path).read_text(en
         found, problems = settings_of(check, read)
         errors += problems
         settings[name] = found
+        if role in {"off", "on"} and check.get("variant") and variants is not None:
+            errors += binding_errors(check, found, variants, read)
         if role != "related" and not problems:
             off = fix_is_off(case, found)
             if off != (role in {"off", "search"}):
@@ -347,7 +378,7 @@ def main() -> int:
     table = tomllib.loads((SPEC / "checks.toml").read_text(encoding="utf-8"))
     calibration = tomllib.loads((SPEC / "calibration.toml").read_text(encoding="utf-8"))
     seeds = json.loads(SEEDS.read_text(encoding="utf-8"))
-    errors, settings = case_errors(table["check"])
+    errors, settings = case_errors(table["check"], variants=table.get("variants", {}))
     errors += calibration_errors(seeds, calibration, table["check"], settings)
     for error in errors:
         print(f"FAIL: calibration.toml: {error}")

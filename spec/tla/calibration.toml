@@ -186,7 +186,7 @@ model = "represented"
 why = "slow path with catch-up: a voter that pulled a decision its copy holds at ACCEPT under older dependencies reports the copy's (task-d33's overlay)"
 witnesses = ["d33-off", "d33-on", "find-d33"]
 checker = "model and replay"
-result = "fix off: `d33-off` violates NoIncompatible (both voters report x at COMMIT, under {} and {y}); fix on: `d33-on` holds and b4 carries x under {y}. `find-d33` (deep's bound with catch-up) does not reach it: the shape needs ballot 4 and 26 steps"
+result = "fix off: `d33-off` violates NoIncompatible (both voters report x at COMMIT, under {} and {y}); fix on: `d33-on` holds and b4 carries x under {y}. `find-d33` (deep's bound with catch-up) does not reach it: the script reaches ballot 4 in 26 steps, beyond that bound"
 case = "d33"
 
 [[seed]]

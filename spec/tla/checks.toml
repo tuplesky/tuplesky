@@ -7,6 +7,48 @@
 [typecheck]
 modules = ["Recovery.tla"]
 
+# The scripts calibration pairs (calibration.toml): each variant's module and
+# script, once. An off or on run of a variant must load that module and bind
+# that script (`off_script` where the off run extends it), and an Apalache
+# run must check to the script's full length. check_model.py reads the
+# bindings from each run's active settings.
+[variants.seed507]
+module = "Seed507"
+script = "Seed507"
+
+[variants.seed507-rule]
+module = "Seed507"
+script = "Seed507"
+
+[variants.seed507-apalache]
+module = "Seed507"
+script = "Seed507"
+
+[variants.seed2564]
+module = "Seed2564"
+script = "Seed2564"
+
+[variants.seed2564-apalache]
+module = "Seed2564"
+script = "Seed2564"
+
+[variants.d77]
+module = "Calibration"
+script = "D77"
+
+[variants.d80-pending]
+module = "Calibration"
+script = "D80"
+
+[variants.d80-held]
+module = "Calibration"
+script = "D80Held"
+off_script = "D80HeldRestart"
+
+[variants.d33]
+module = "Calibration"
+script = "D33"
+
 # Seeds 19/3/507 and 19/3/2564's shapes (task-d125), replayed by TLC.
 [[check]]
 name = "seed507-off"
@@ -524,8 +566,8 @@ minutes = 40
 expect = "violates:NoForgottenAnchor"
 
 # Calibration: task-d33's overlay off, `deep`'s bound with catch-up and
-# refused campaigns counted. Finds nothing at this bound: seed 5/3/39's
-# shape needs ballot 4 and 26 steps, which `d33-off` scripts.
+# refused campaigns counted. Finds nothing at this bound: `d33-off`'s
+# script of seed 5/3/39's shape reaches ballot 4 in 26 steps, beyond it.
 [[check]]
 name = "find-d33"
 case = "d33"

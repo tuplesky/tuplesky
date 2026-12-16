@@ -178,15 +178,18 @@ whether the model has it. Every seed is replayed in Rust by
 checker in the model, and what that checker shows. A calibration check in
 `checks.toml` names its `case` (the fix: `FixesOff`'s `"d77"`, `"d80"`,
 `"d33"`, or task-d125's check) and its `role` ("off", "on", "search",
-"related"); an off or on run also names its `variant` (the script) and the
-`seeds` it reproduces. `check_model.py` reads each run's active settings (a
+"related"); an off or on run also names its `variant` and the `seeds` it
+reproduces, and `checks.toml`'s `variants` table gives each variant's module
+and script once (an off run may extend the script, as `D80HeldRestart`
+does). `check_model.py` reads each run's active settings (a
 TLC configuration's `CONSTANTS` with comments stripped, or an Apalache run's
 `Constants(check)` under its ConstInit; a setting missing or assigned twice
 fails) and fails if the table and `seeds.json` differ, an entry names no
 fix (or `fix_exception`), a run's settings do not turn its case's fix off
 for "off" and "search" and leave it on for "on", or a represented seed's
 off and on runs do not name it, run task-d121's rule as it did, and pair
-under each variant they claim. Searches and related runs are
+under each variant they claim, or a run's module, bound script or Apalache
+length differs from its variant's. Searches and related runs are
 supplementary.
 
 TLC checks the calibration scripts. A script fixes one path, which TLC and
@@ -223,8 +226,8 @@ What the model does not reach is left to the Rust replay, as each entry's
     overlaid, as the code once did: a command the voter executed, or
     committed under the copy's dependencies, stays COMMIT, and the
     dependencies are the copy's. `find-d33` (`deep`'s bound with catch-up,
-    weekly) does not reach the shape, which needs ballot 4 and 26 steps:
-    6,028,088 states, 6,075,504 with the fix on.
+    weekly) does not reach it: the script reaches ballot 4 in 26 steps,
+    beyond that bound (6,028,088 states, 6,075,504 with the fix on).
 - **Not represented (131).** The seed's history needs what the model
   leaves out: payloads (44), the fast path and possible-fast rule (28),
   storage durability, the fence and the journal (26), catch-up donors that

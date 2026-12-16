@@ -107,8 +107,9 @@ class CalibrationTests(unittest.TestCase):
     def test_the_table_maps_every_kept_seed(self):
         seeds = json.loads(cm.SEEDS.read_text(encoding="utf-8"))
         calibration = tomllib.loads((cm.SPEC / "calibration.toml").read_text(encoding="utf-8"))
-        checks = tomllib.loads((cm.SPEC / "checks.toml").read_text(encoding="utf-8"))["check"]
-        errors, settings = cm.case_errors(checks)
+        table = tomllib.loads((cm.SPEC / "checks.toml").read_text(encoding="utf-8"))
+        checks = table["check"]
+        errors, settings = cm.case_errors(checks, variants=table["variants"])
         self.assertEqual(errors, [])
         self.assertEqual(cm.calibration_errors(seeds, calibration, checks, settings), [])
 
@@ -257,6 +258,46 @@ class CaseTests(unittest.TestCase):
     def test_an_unknown_case_fails(self):
         c = check("x", "d99", "off", "off.cfg", "violates:Safety", "v", ["1/3/7"])
         self.assertTrue(any("unknown case" in e for e in self.errors([c])))
+
+
+class BindingTests(unittest.TestCase):
+    VARIANTS = {"v": {"module": "Calibration", "script": "D80Held", "off_script": "D80HeldRestart"},
+                "a": {"module": "Seed", "script": "Seed"}}
+    FILES = {
+        "held-on.cfg": "CONSTANTS CommitLinkCheck = TRUE DecideNothing = FALSE FixesOff = {} Script <- D80Held",
+        "held-off.cfg": 'CONSTANTS CommitLinkCheck = TRUE DecideNothing = FALSE FixesOff = {"d80"} Script <- D80HeldRestart',
+        "pending-on.cfg": "CONSTANTS CommitLinkCheck = TRUE DecideNothing = FALSE FixesOff = {} Script <- D80",
+        "witness/Seed.tla": ("Seed ==\n    << [a |-> 1],\n       [a |-> 2],\n       [a |-> 3] >>\n"
+                             "Constants(check) ==\n    /\\ CommitLinkCheck = check /\\ DecideNothing = FALSE\n"
+                             "    /\\ FixesOff = {} /\\ Script = Seed\n\nCheckOn == Constants(TRUE)\n"),
+    }
+
+    def errors(self, checks):
+        return cm.case_errors(checks, read=self.FILES.__getitem__, variants=self.VARIANTS)[0]
+
+    def test_the_variants_scripts_pass(self):
+        self.assertEqual(self.errors([
+            check("on", "d80", "on", "held-on.cfg", "holds", "v", ["9/3/296"]) | {"module": "Calibration"},
+            check("off", "d80", "off", "held-off.cfg", "violates:X", "v", ["9/3/296"]) | {"module": "Calibration"},
+        ]), [])
+
+    def test_another_script_under_the_variant_fails(self):
+        c = check("on", "d80", "on", "pending-on.cfg", "holds", "v", ["9/3/296"]) | {"module": "Calibration"}
+        self.assertTrue(any("binds script D80, variant v's on run is D80Held" in e for e in self.errors([c])))
+
+    def test_another_module_fails(self):
+        c = check("on", "d80", "on", "held-on.cfg", "holds", "v", ["9/3/296"]) | {"module": "Seed507"}
+        self.assertTrue(any("runs module Seed507" in e for e in self.errors([c])))
+
+    def test_an_unknown_variant_fails(self):
+        c = check("on", "d80", "on", "held-on.cfg", "holds", "w", ["9/3/296"]) | {"module": "Calibration"}
+        self.assertTrue(any("variant 'w' is not in" in e for e in self.errors([c])))
+
+    def test_an_apalache_run_checks_to_the_scripts_length(self):
+        c = {"name": "ap", "case": "d125", "role": "on", "tool": "apalache", "module": "Seed", "cinit": "CheckOn",
+             "expect": "holds", "variant": "a", "seeds": ["19/3/507"], "length": 3}
+        self.assertEqual(self.errors([c]), [])
+        self.assertTrue(any("checks to length 2, the script has 3 steps" in e for e in self.errors([c | {"length": 2}])))
 
 
 if __name__ == "__main__":
