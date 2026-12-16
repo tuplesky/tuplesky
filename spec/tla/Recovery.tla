@@ -281,6 +281,11 @@ CatchUpStep(v, w) ==
                    bound, kind, edeps, reporters, cut, tail, submitted, restarts,
                    commitLinkRefusals, incompatible>>
 
+\* A phase a report names as undecided, which a Sync that does not name the
+\* command releases (task-d24): one rule for the live rows, the rows a
+\* restart restores and the release.
+IsUndecided(ph) == ph \in {PRE, ACC}
+
 \* A commit is not written as a row: after a restart a voter holds its
 \* acceptance, and knows the commit only from its Sync row (task-d80).
 \* A voter that promised past its Sync rebuilds its report cut from the
@@ -295,7 +300,7 @@ Restart(v) ==
                     ELSE rec[v][c]]
        IN /\ rec' = [rec EXCEPT ![v] = r2]
           /\ cut' = IF prom[v] # sync[v]
-                    THEN [cut EXCEPT ![v][prom[v]] = {c \in Cmds : r2[c].ph \in {PRE, ACC}}]
+                    THEN [cut EXCEPT ![v][prom[v]] = {c \in Cmds : IsUndecided(r2[c].ph)}]
                     ELSE cut
     /\ restarts' = restarts + 1
     /\ UNCHANGED <<exec, row, prom, sync, copyKind, copyDeps, pending, propd, pdeps,
@@ -435,7 +440,7 @@ ReproposalDeps(repr, t0, c) ==
     ELSE IF t0 = 0 THEN {} ELSE {t0}
 
 \* What v's report names undecided: its records below COMMIT.
-Undecided(v) == {c \in Cmds : rec[v][c].ph \in {PRE, ACC}}
+Undecided(v) == {c \in Cmds : IsUndecided(rec[v][c].ph)}
 
 \* A campaign for b by its leader from the reports of the majority Q.
 CampaignFrom(cand, b, Q) ==
@@ -529,7 +534,7 @@ Install(v, b) ==
                     \cup UNION {nd[c] : c \in Cmds}
            \* task-d24: only what this voter's report for b named, in the
            \* campaign's majority or not.
-           released == {c \in cut[v][b] : rec[v][c].ph \in {PRE, ACC} /\ c \notin named}
+           released == {c \in cut[v][b] : IsUndecided(rec[v][c].ph) /\ c \notin named}
            \* task-d11: an acceptance the copy does not carry as it stands.
            demoted == {c \in Cmds : /\ ~OwnLabel
                                     /\ c \notin released
@@ -613,6 +618,27 @@ CanLeadAmong(S) ==
         /\ Binds(Q, cand)
 
 Progress == CanLeadAmong(Voters)
+
+\* The installer-side rule's wait ends by catch-up: whenever the rule holds
+\* a voter back from a Sync it could otherwise install, every dependency it
+\* waits for was executed by a member of the quorum that bound the ballot
+\* (the candidate included), so catch-up from that member brings it.
+InstallWaitServed ==
+    InstallerRule =>
+        \A v \in Voters, b \in bound :
+            (prom[v] <= b /\ sync[v] < b) =>
+                \A e \in Cmds : kind[b][e] = K_COM =>
+                    \A d \in edeps[b][e] :
+                        (kind[b][d] \notin {K_ACC, K_COM} /\ d \notin ExecSet(v)) =>
+                            \E w \in reporters[b] : d \in ExecSet(w)
+
+\* A candidate is never held back by the rule from its own Sync: what its
+\* selection leaves out of a COMMIT entry's order it executed itself, or a
+\* reporter did. The code exempts a leader's own Sync on this (task-d147).
+LeaderNeverWaits ==
+    InstallerRule =>
+        \A b \in bound :
+            LET v == LeaderOf(b) IN ~(prom[v] <= b /\ sync[v] < b /\ OmitsUnexecuted(v, b))
 
 \* No campaign met two copies of a command under different dependencies.
 NoIncompatible == incompatible = 0

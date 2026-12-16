@@ -972,6 +972,16 @@ pub struct Follower {
     /// A Sync held while the COMMIT rows written ahead of it become
     /// durable (task-d106).
     sync_behind_rows: Option<SyncBehindRows>,
+    /// A Sync of another leader held until this replica has executed
+    /// every dependency of a COMMIT entry that the Sync leaves out
+    /// (task-d147, the installer-side rule): the leader, and the command
+    /// it waits on first. Catch-up brings it ([`Self::sync_execution_wait`]).
+    sync_behind_execution: Option<(ReplicaId, SyncDecision, CommandId)>,
+    /// The Syncs held behind an execution, each counted once (task-d147).
+    syncs_held_for_execution: u64,
+    /// Whether the installer-side rule holds such a Sync (task-d147): on
+    /// unless a test turns it off ([`Self::set_installer_rule`]).
+    installer_rule: bool,
     /// The selection of the synchronized ballot, once its Sync row is
     /// durable (or read back from that row after a restart): what this
     /// replica accepted at the ballot its reports are labelled with
@@ -1496,6 +1506,9 @@ impl Follower {
             early_sync: None,
             sync_behind_promise: None,
             sync_behind_rows: None,
+            sync_behind_execution: None,
+            syncs_held_for_execution: 0,
+            installer_rule: true,
             leader_committed: None,
             proposal_cursor: 0,
         }
@@ -1788,6 +1801,9 @@ impl Follower {
             early_sync: None,
             sync_behind_promise: None,
             sync_behind_rows: None,
+            sync_behind_execution: None,
+            syncs_held_for_execution: 0,
+            installer_rule: true,
             synced_selection: selection,
             durable_counted: Vec::new(),
             leader_committed: None,
@@ -2717,6 +2733,7 @@ impl Follower {
                 .is_none_or(|(b, _)| *b != barrier)
             && self.report_due.is_none()
             && self.sync_behind_rows.is_none()
+            && self.sync_behind_execution.is_none()
             && self.early_sync.is_none()
             && self.sync_behind_promise.is_none()
             && !self.sync_reinstall
@@ -2799,6 +2816,11 @@ impl Follower {
                     .map(|(_, decision)| decision),
             )
             .chain(self.sync_behind_rows.iter().map(|held| &held.decision))
+            .chain(
+                self.sync_behind_execution
+                    .iter()
+                    .map(|(_, decision, _)| decision),
+            )
     }
 
     /// Drop every Sync of `ballot` this follower holds to install later,
@@ -2812,6 +2834,57 @@ impl Follower {
             .take_if(|(_, kept)| kept.ballot == ballot);
         self.sync_behind_rows
             .take_if(|held| held.decision.ballot == ballot);
+        self.sync_behind_execution
+            .take_if(|(_, kept, _)| kept.ballot == ballot);
+    }
+
+    /// The first dependency of a COMMIT entry of `decision` that the
+    /// Sync leaves out and this replica has not executed (task-d147).
+    fn execution_wait(&self, decision: &SyncDecision) -> Option<CommandId> {
+        decision
+            .entries
+            .values()
+            .filter(|e| e.phase == Phase::Commit)
+            .flat_map(|e| e.deps.iter())
+            .find(|d| {
+                !decision.entries.contains_key(d) && self.table.phase_of(d) != Some(Phase::Executed)
+            })
+            .copied()
+    }
+
+    /// The Sync held behind an execution, if any (task-d147): its ballot
+    /// and the command it waits on first. The catch-up pacer reads this
+    /// replica as behind while one is held
+    /// ([`Self::decided_unexecuted_held`]).
+    pub fn sync_execution_wait(&self) -> Option<(Ballot, CommandId)> {
+        self.sync_behind_execution
+            .as_ref()
+            .map(|(_, decision, wait)| (decision.ballot, *wait))
+    }
+
+    /// How many Syncs were held behind an execution (task-d147).
+    pub const fn syncs_held_for_execution(&self) -> u64 {
+        self.syncs_held_for_execution
+    }
+
+    /// Take the Sync held behind an execution again once the command it
+    /// waited on is executed here, or drop it once this replica promised
+    /// another ballot (task-d147).
+    fn retry_sync_behind_execution(&mut self) -> Vec<Effect> {
+        let Some((_, held, wait)) = &self.sync_behind_execution else {
+            return Vec::new();
+        };
+        if held.ballot != self.ballots.promised() {
+            let (_, held, _) = self.sync_behind_execution.take().expect("held");
+            self.rejections
+                .push(FollowerRejection::SyncSuperseded(held.ballot));
+            return Vec::new();
+        }
+        if self.table.phase_of(wait) != Some(Phase::Executed) {
+            return Vec::new();
+        }
+        let (from, decision, _) = self.sync_behind_execution.take().expect("held");
+        self.on_sync(from, decision)
     }
 
     /// Adopt a Sync: only for the ballot this replica promised and from
@@ -2896,6 +2969,43 @@ impl Follower {
                 self.sync_behind_rows = None;
                 self.rejections
                     .push(FollowerRejection::SyncSuperseded(superseded));
+            }
+            // The installer-side rule (task-d147, design Section 4.9): a
+            // COMMIT entry whose dependency the Sync leaves out was
+            // ordered after a command its selection took as executed. A
+            // voter that has not executed that command would install the
+            // entry over nothing, and its next report, under this ballot,
+            // no longer speaks for the acceptance it holds of the command
+            // below it: with every executor gone the command is then only
+            // re-proposed, and task-d125's check refuses every campaign
+            // (seed 19/3/507). Held instead, this voter keeps reporting
+            // under its synchronized ballot, and catch-up brings the
+            // command from a voter that executed it: one of the quorum
+            // that bound the ballot did (the model's `InstallWaitServed`).
+            // A candidate's own Sync is never held: what it leaves out it
+            // executed, or the order it carries came from a reporter that
+            // did (`LeaderNeverWaits`).
+            if self.installer_rule
+                && from != self.config.identity.replica
+                && let Some(wait) = self.execution_wait(&decision)
+            {
+                match self.sync_behind_execution.take() {
+                    Some((_, held, _)) if held.ballot == decision.ballot => {}
+                    Some((_, held, _)) => {
+                        self.rejections
+                            .push(FollowerRejection::SyncSuperseded(held.ballot));
+                        self.syncs_held_for_execution += 1;
+                    }
+                    None => self.syncs_held_for_execution += 1,
+                }
+                self.sync_behind_execution = Some((from, decision, wait));
+                return Vec::new();
+            }
+            if let Some((_, held, _)) = self.sync_behind_execution.take()
+                && held.ballot != decision.ballot
+            {
+                self.rejections
+                    .push(FollowerRejection::SyncSuperseded(held.ballot));
             }
             // What this replica holds decided goes down with the Sync it
             // installs, whichever ballot decided it (task-d80).
@@ -4867,6 +4977,15 @@ impl Follower {
         }
     }
 
+    /// Hold a Sync whose COMMIT entry depends on a command it leaves out
+    /// until this replica has executed that command, or install it at
+    /// once (task-d147). On by default and in `coordd`; tests turn it off
+    /// to build the histories it prevents, the ones task-d125's check
+    /// refuses.
+    pub fn set_installer_rule(&mut self, on: bool) {
+        self.installer_rule = on;
+    }
+
     /// The rules this replica's campaigns select under.
     pub const fn selection_rules(&self) -> crate::recovery::SelectionRules {
         self.selection_rules
@@ -4964,6 +5083,16 @@ impl Follower {
             effects.extend(self.install_catch_up());
             effects.extend(self.continue_catch_up());
         }
+        // The command a held Sync waits on, executed: the Sync is taken
+        // again (task-d147). Not left to the next event, which in a quiet
+        // domain may be a timer's.
+        if self
+            .sync_behind_execution
+            .as_ref()
+            .is_some_and(|(_, _, wait)| *wait == command)
+        {
+            effects.extend(self.retry_sync_behind_execution());
+        }
         Ok(effects)
     }
 
@@ -5060,7 +5189,8 @@ impl Follower {
 
     /// Whether an ask for catch-up made now would be published
     /// (`Self::request_catch_up`): this replica has booted, has not
-    /// stopped, is synchronized at its ballot and has no page in hand.
+    /// stopped, has a catch-up ballot ([`Self::catch_up_ballot`]) and
+    /// has no page in hand.
     /// The caller's pacer counts an ask only when it goes (#312 finding
     /// 3): one declined here, while an election runs for instance, was
     /// counted as unanswered and could end the probe that a restarted
@@ -5071,7 +5201,26 @@ impl Follower {
             && self.halted.is_none()
             && self.diverged.is_none()
             && !self.catch_up.busy()
-            && self.ballots.synced() == self.config.quorum.ballot()
+            && self.catch_up_ballot().is_some()
+    }
+
+    /// The ballot this replica asks for catch-up at and takes a page
+    /// under (task-d08): the ballot it is active at, while it is
+    /// synchronized there too.
+    ///
+    /// Or while it holds a Sync behind an execution (task-d147), whatever
+    /// it synchronized to since: a Sync that became durable after a
+    /// higher promise is not activated (task-d30), so the ballot it is
+    /// synchronized at can stay ahead of the one it is active at, and the
+    /// held Sync, which waits for a command only catch-up brings, would
+    /// otherwise wait for ever (Astra on #422). Catch-up is not a voting
+    /// transition: a page is valid at the requester whatever ballot its
+    /// donor is at (`serves_catch_up_at`), and this one ballot, unchanged
+    /// until a Sync is activated, is only what an ask and its page are
+    /// matched by. Voting stays fenced by the ballots as it was.
+    fn catch_up_ballot(&self) -> Option<Ballot> {
+        let at = self.config.quorum.ballot();
+        (self.ballots.synced() == at || self.sync_behind_execution.is_some()).then_some(at)
     }
 
     /// Whether a catch-up page is in hand (task-d08).
@@ -5102,8 +5251,8 @@ impl Follower {
     }
 
     /// Whether this replica holds work it has not executed: a record
-    /// below EXECUTED, a proposal it holds, or a Sync entry it has not
-    /// installed. A replica that holds such work and does not execute it
+    /// below EXECUTED, a proposal it holds, a Sync entry it has not
+    /// installed, or a Sync held behind an execution (task-d147). A replica that holds such work and does not execute it
     /// is one a caller may bring up from a peer (task-d08).
     pub fn holds_unexecuted(&self) -> bool {
         // A voter refused a promise as behind knows there is history
@@ -5112,6 +5261,9 @@ impl Follower {
         // was refused the same way for ever (task-d33).
         self.behind_voters
             .is_some_and(|needed| self.learner.executed_through() < needed)
+            // A Sync held until catch-up brings what it waits on
+            // (task-d147).
+            || self.sync_behind_execution.is_some()
             || !self.held.is_empty()
             || !self.sync_pending.is_empty()
             // A count the table keeps (task-d107): the pacer reads this
@@ -5132,6 +5284,7 @@ impl Follower {
         if self
             .behind_voters
             .is_some_and(|needed| self.learner.executed_through() < needed)
+            || self.sync_behind_execution.is_some()
         {
             return usize::MAX;
         }
@@ -5155,6 +5308,7 @@ impl Follower {
         if self
             .behind_voters
             .is_some_and(|needed| self.learner.executed_through() < needed)
+            || self.sync_behind_execution.is_some()
         {
             return usize::MAX;
         }
@@ -5172,8 +5326,8 @@ impl Follower {
     ///
     /// Nothing is asked here while a page is in hand: the page asked
     /// ahead of it is this replica's own ask ([`Self::continue_catch_up`]),
-    /// never its caller's. Nor by a replica that is not synchronized at
-    /// its ballot, has stopped, or would ask itself or a peer that is not
+    /// never its caller's. Nor by a replica that has no catch-up ballot
+    /// ([`Self::catch_up_ballot`]), has stopped, or would ask itself or a peer that is not
     /// a voter of this configuration. Published under the promised
     /// ballot, as payload transfer is: it is not a voting transition.
     pub fn request_catch_up(&mut self, donor: ReplicaId) -> Vec<Effect> {
@@ -5243,7 +5397,7 @@ impl Follower {
         let ballot = self.config.quorum.ballot();
         let declined: Option<Path> = if self.halted.is_some() || self.diverged.is_some() {
             Some(|p| &mut p.declined_stopped)
-        } else if self.ballots.synced() != ballot {
+        } else if self.catch_up_ballot() != Some(ballot) {
             Some(|p| &mut p.declined_unsynced)
         } else if donor == self.config.identity.replica
             || !self.config.identity.voters.contains(&donor)
@@ -5278,8 +5432,8 @@ impl Follower {
 
     /// A catch-up page from `from` (task-d08).
     ///
-    /// Taken only from a voter of this configuration, answered at the
-    /// ballot this replica is synchronized at, following exactly where
+    /// Taken only from a voter of this configuration, answered at this
+    /// replica's catch-up ballot ([`Self::catch_up_ballot`]), following exactly where
     /// this replica asked from, and only when no page is in hand and no
     /// campaign of its own is running. Its commands are kept while they
     /// are contiguous and whole: a payload that rehashes to its identity,
@@ -5302,7 +5456,7 @@ impl Follower {
         let at = self.config.quorum.ballot();
         let dropped: Option<Path> = if ballot != at {
             Some(|p| &mut p.dropped_ballot)
-        } else if self.ballots.synced() != at {
+        } else if self.catch_up_ballot() != Some(at) {
             Some(|p| &mut p.dropped_unsynced)
         } else if from == self.config.identity.replica
             || !self.config.identity.voters.contains(&from)
@@ -5663,7 +5817,7 @@ impl Follower {
             .back()
             .map(|r| (r.command, r.donor.position));
         let ends = |entry: CatchUpEntry| Pulled::EndsWindow(alloc::boxed::Box::new(entry));
-        if ballot != self.config.quorum.ballot() || self.ballots.synced() != ballot {
+        if self.catch_up_ballot() != Some(ballot) {
             // The page was answered at a ballot this replica has left.
             return if previous.is_some() {
                 ends(entry)
@@ -9336,6 +9490,9 @@ impl DeterministicMachine for Follower {
     fn step(&mut self, event: Event) -> Vec<Effect> {
         let failure = matches!(event, Event::Storage(StorageEvent::Failed { .. }));
         let mut effects = self.step_event(event);
+        if self.sync_behind_execution.is_some() {
+            effects.extend(self.retry_sync_behind_execution());
+        }
         if !failure {
             let examine = core::mem::take(&mut self.sync_examine);
             if core::mem::take(&mut self.sync_reinstall) || examine {
