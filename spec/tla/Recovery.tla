@@ -28,12 +28,17 @@
 (*    (task-d26), and an ACCEPT entry's installation is an acceptance;    *)
 (*  - catch-up: a voter executes the next command of a peer's executed    *)
 (*    order under the peer's row (task-d08);                               *)
-(*  - a restart, which loses commits a voter holds only in memory.         *)
+(*  - a restart, which loses commits a voter holds only in memory;         *)
+(*  - with Env's "storage", executions durable behind the executed order  *)
+(*    (D <= E), a crash keeping any prefix of them past D, forgetting     *)
+(*    gated by D, and a restarted leader coming back following; with     *)
+(*    "early", the leader's proposal sent before its batch is durable     *)
+(*    (Leader::sends_early_to, task-d98) and committed only once it is.   *)
 (*                                                                         *)
 (* What it leaves out: the fast path and the possible-fast rule, payloads *)
 (* and admission digests, the network as a bag of frames (a campaign      *)
-(* reads its reports atomically), the early send, the frontiers, storage  *)
-(* prefixes and Section 5.4's axiom. spec/tla/README.md lists them.        *)
+(* reads its reports atomically), the checkpoint frontiers C <= M <= J,   *)
+(* Section 5.4's axiom and the peer store. spec/tla/README.md lists them.  *)
 (***************************************************************************)
 EXTENDS Integers, FiniteSets, Sequences
 
@@ -87,13 +92,25 @@ CONSTANTS
     \* "d80", the merge of the commits a voter holds into its copy; "d33",
     \* a report overlays only the entries still pending.
     \* @type: Set(Str);
-    FixesOff
+    FixesOff,
+    \* The parts of the environment a run models (task-d134 step 2, part
+    \* 3), {} for the runs before it: "storage", executions durable behind
+    \* the executed order and a crash keeping any prefix of them;
+    \* "early", the leader's proposal sent before its batch is durable
+    \* (task-d98), which needs "storage".
+    \* @type: Set(Str);
+    Env
 
 ASSUME K <= 4
-ASSUME FixesOff \subseteq {"d77", "d80", "d33"}
+ASSUME FixesOff \subseteq {"d77", "d80", "d33", "d98"}
+ASSUME Env \subseteq {"storage", "early"}
+ASSUME "early" \in Env => "storage" \in Env
 
 \* @type: Str => Bool;
 Fix(f) == f \notin FixesOff
+
+Storage == "storage" \in Env
+Early == "early" \in Env
 
 Voters == 0..(N - 1)
 Cmds == 1..K
@@ -177,11 +194,42 @@ VARIABLES
     \* @type: Int;
     commitLinkRefusals,
     \* @type: Int;
-    incompatible
+    incompatible,
+    \* Storage (Env's "storage"): how much of v's executed order is durable,
+    \* D, the execution groups' `EstablishedResult`s journaled
+    \* (`executions_durable_through`); Len(exec[v]) is E. Without
+    \* "storage" D = E.
+    \* @type: Int -> Int;
+    dur,
+    \* Ghost: the longest order v ever executed. A result is released at
+    \* execution (task-d90's `ReleaseAtExecution`), ahead of D, so an
+    \* execution a crash loses was already seen.
+    \* @type: Int -> Seq(Int);
+    seen,
+    \* Ballots whose leader restarted, or restarted campaigning for it: it
+    \* comes back following (task-d98's `early_ready`: a restart finds the
+    \* leadership's batch) and leads again only at a later ballot.
+    \* @type: Set(Int);
+    deposed,
+    \* Commands a ballot's leader proposed once a proposal batch of its
+    \* leadership was durable (`early_ready`): their copies to a follower
+    \* that cannot make a fast quorum from them leave at once (Env's
+    \* "early").
+    \* @type: Int -> Set(Int);
+    sentEarly,
+    \* Commands v executed by catch-up whose execution is not durable yet,
+    \* with the record each replaced: a crash that loses the execution
+    \* goes back to it.
+    \* @type: Int -> Set(Int);
+    caught,
+    \* @type: Int -> (Int -> {ph: Int, deps: Set(Int), bal: Int});
+    prior
+
+envVars == <<dur, seen, deposed, sentEarly, caught, prior>>
 
 vars == <<rec, exec, row, prom, sync, copyKind, copyDeps, pending, propd, pdeps,
           pnothing, accepted, bound, kind, edeps, reporters, cut, tail, submitted,
-          restarts, commitLinkRefusals, incompatible>>
+          restarts, commitLinkRefusals, incompatible, envVars>>
 
 \* @type: {ph: Int, deps: Set(Int), bal: Int};
 NoRec == [ph |-> NONE, deps |-> {}, bal |-> 0]
@@ -193,7 +241,9 @@ Pos(v, c) ==
     LET is == {i \in DOMAIN exec[v] : exec[v][i] = c}
     IN IF is = {} THEN 0 ELSE CHOOSE i \in is : TRUE
 
-Forgotten(v, c) == c \in ExecSet(v) /\ Len(exec[v]) - Pos(v, c) >= Window
+\* A record retires only once its execution is durable
+\* (`executions_durable_except`), so the window counts durable executions.
+Forgotten(v, c) == c \in ExecSet(v) /\ Pos(v, c) <= dur[v] /\ dur[v] - Pos(v, c) >= Window
 
 Decided(c, b) == Cardinality(accepted[b][c]) >= Maj
 
@@ -220,10 +270,51 @@ Init ==
     /\ restarts = 0
     /\ commitLinkRefusals = 0
     /\ incompatible = 0
+    /\ dur = [v \in Voters |-> 0]
+    /\ seen = [v \in Voters |-> <<>>]
+    /\ deposed = {}
+    /\ sentEarly = [b \in Ballots |-> {}]
+    /\ caught = [v \in Voters |-> {}]
+    /\ prior = [v \in Voters |-> [c \in Cmds |-> NoRec]]
 
 (***************************************************************************)
 (* Normal operation at the leader's bound ballot.                         *)
 (***************************************************************************)
+
+\* Env's "early" (task-d98): C2's fast set, a majority starting at the
+\* leader as protocol_sim and early_proposal.rs configure it, and
+\* `Leader::sends_early_to`: once a proposal batch of the leadership is
+\* durable (`early_ready`), a proposal leaves at once for a follower that
+\* cannot make a fast quorum from the leader's vote and its own fast
+\* acknowledgement, `1 + fast_eligible(v) < fast_size()`.
+FastSet(b) == {(LeaderOf(b) + i) % N : i \in 0..(Maj - 1)}
+EarlyReady(b) == \E c \in Cmds : LeaderOf(b) \in accepted[b][c]
+SendsEarlyTo(b, v) ==
+    /\ Early
+    /\ v # LeaderOf(b)
+    /\ 1 + (IF v \in FastSet(b) THEN 1 ELSE 0) < Cardinality(FastSet(b))
+
+\* Whether b's proposal of c has reached v. Without "storage" every copy
+\* may arrive at any time, as before. With it, the leader's own acceptance
+\* is its batch made durable, and the leader takes no step at a ballot it
+\* restarted from; a follower's copy waits for that batch, unless it was
+\* sent early.
+Reached(v, b, c) ==
+    \/ ~Storage
+    \/ v = LeaderOf(b) /\ b \notin deposed
+    \/ /\ v # LeaderOf(b)
+       /\ \/ LeaderOf(b) \in accepted[b][c]
+          \/ c \in sentEarly[b] /\ SendsEarlyTo(b, v)
+
+\* Whether a voter may learn that b's proposal of c committed. With
+\* "storage" the leader commits nothing over the adoptions an early copy
+\* brought back until its own batch is durable (task-d98); with that
+\* hold off ("d98" in FixesOff) it counts its own vote at once.
+MayCommit(b, c) ==
+    IF Storage /\ ~Fix("d98")
+    THEN Cardinality(accepted[b][c] \cup {LeaderOf(b)}) >= Maj
+    ELSE /\ Decided(c, b)
+         /\ Storage => LeaderOf(b) \in accepted[b][c]
 
 \* The leader of a bound ballot it is synchronized at proposes a new
 \* command after the last one it ordered (one conflict key: a chain).
@@ -231,14 +322,18 @@ Propose(c) ==
     \E b \in bound :
         LET l == LeaderOf(b) IN
         /\ sync[l] = b /\ prom[l] = b
+        /\ Storage => b \notin deposed
         /\ c \notin submitted
         /\ submitted' = submitted \cup {c}
         /\ propd' = [propd EXCEPT ![b] = @ \cup {c}]
         /\ pdeps' = [pdeps EXCEPT ![b][c] = tail[b]]
         /\ tail' = [tail EXCEPT ![b] = {c}]
+        /\ sentEarly' = IF Early /\ EarlyReady(b)
+                        THEN [sentEarly EXCEPT ![b] = @ \cup {c}] ELSE sentEarly
         /\ UNCHANGED <<rec, exec, row, prom, sync, copyKind, copyDeps, pending, pnothing,
                        accepted, bound, kind, edeps, reporters, cut, restarts,
-                       commitLinkRefusals, incompatible>>
+                       commitLinkRefusals, incompatible,
+                       dur, seen, deposed, caught, prior>>
 
 \* A voter synchronized at b adopts b's proposal of a new command or a
 \* re-proposal (the slow path's acknowledgement), under guard_accept:
@@ -248,6 +343,7 @@ Accept(v, b, c) ==
     /\ c \in propd[b]
     /\ kind[b][c] \notin {K_ACC, K_COM}
     /\ sync[v] = b /\ prom[v] = b
+    /\ Reached(v, b, c)
     /\ rec[v][c].ph \in {NONE, PRE}
     /\ c \notin ExecSet(v)
     /\ \A d \in pdeps[b][c] : rec[v][d].ph >= ACC \/ d \in ExecSet(v)
@@ -255,14 +351,14 @@ Accept(v, b, c) ==
     /\ accepted' = [accepted EXCEPT ![b][c] = @ \cup {v}]
     /\ UNCHANGED <<exec, row, prom, sync, copyKind, copyDeps, pending, propd, pdeps,
                    pnothing, bound, kind, edeps, reporters, cut, tail, submitted, restarts,
-                   commitLinkRefusals, incompatible>>
+                   commitLinkRefusals, incompatible, envVars>>
 
 \* A voter that accepted b's proposal learns that it was decided. (One
 \* that holds it below ACCEPT learns the decision through catch-up here:
 \* its restart then goes back to the acceptance it made durable.)
 Commit(v, b, c) ==
     /\ c \in propd[b]
-    /\ Decided(c, b)
+    /\ MayCommit(b, c)
     /\ sync[v] = b
     /\ rec[v][c].ph = ACC /\ rec[v][c].bal = b
     /\ c \notin pending[v]
@@ -270,7 +366,13 @@ Commit(v, b, c) ==
     /\ rec' = [rec EXCEPT ![v][c] = [ph |-> COM, deps |-> pdeps[b][c], bal |-> b]]
     /\ UNCHANGED <<exec, row, prom, sync, copyKind, copyDeps, pending, propd, pdeps,
                    pnothing, accepted, bound, kind, edeps, reporters, cut, tail, submitted,
-                   restarts, commitLinkRefusals, incompatible>>
+                   restarts, commitLinkRefusals, incompatible, envVars>>
+
+\* The released order: v's executed order once it is longer than any
+\* before it (a re-execution after a crash re-releases what was seen).
+\* @type: (Int, Int) => Seq(Int);
+Seen(v, c) ==
+    IF Len(exec[v]) >= Len(seen[v]) THEN Append(exec[v], c) ELSE seen[v]
 
 Execute(v, c) ==
     /\ rec[v][c].ph = COM
@@ -278,9 +380,25 @@ Execute(v, c) ==
     /\ \A d \in rec[v][c].deps : d \in ExecSet(v)
     /\ exec' = [exec EXCEPT ![v] = Append(@, c)]
     /\ row' = [row EXCEPT ![v][c] = rec[v][c].deps]
+    /\ dur' = IF Storage THEN dur ELSE [dur EXCEPT ![v] = Len(exec[v]) + 1]
+    /\ seen' = [seen EXCEPT ![v] = Seen(v, c)]
     /\ UNCHANGED <<rec, prom, sync, copyKind, copyDeps, pending, propd, pdeps, pnothing,
                    accepted, bound, kind, edeps, reporters, cut, tail, submitted, restarts,
-                   commitLinkRefusals, incompatible>>
+                   commitLinkRefusals, incompatible, deposed, sentEarly, caught, prior>>
+
+\* Storage: the journal batch carrying v's next execution group becomes
+\* durable (D moves on; a live `Indeterminate` that `reconcile` finds
+\* durable is this step, and one it finds not durable stops the voter,
+\* which is Restart).
+ExecDurable(v) ==
+    /\ Storage
+    /\ dur[v] < Len(exec[v])
+    /\ dur' = [dur EXCEPT ![v] = @ + 1]
+    /\ caught' = [caught EXCEPT ![v] = @ \ {exec[v][dur[v] + 1]}]
+    /\ prior' = [prior EXCEPT ![v][exec[v][dur[v] + 1]] = NoRec]
+    /\ UNCHANGED <<rec, exec, row, prom, sync, copyKind, copyDeps, pending, propd, pdeps,
+                   pnothing, accepted, bound, kind, edeps, reporters, cut, tail, submitted,
+                   restarts, commitLinkRefusals, incompatible, seen, deposed, sentEarly>>
 
 \* Catch-up (task-d08): the next command of a peer's executed order,
 \* executed under the peer's row. A voter whose order is not a prefix of
@@ -295,9 +413,13 @@ CatchUpStep(v, w) ==
        /\ exec' = [exec EXCEPT ![v] = Append(@, c)]
        /\ row' = [row EXCEPT ![v][c] = row[w][c]]
        /\ pending' = [pending EXCEPT ![v] = @ \ {c}]
+       /\ dur' = IF Storage THEN dur ELSE [dur EXCEPT ![v] = Len(exec[v]) + 1]
+       /\ seen' = [seen EXCEPT ![v] = Seen(v, c)]
+       /\ caught' = IF Storage THEN [caught EXCEPT ![v] = @ \cup {c}] ELSE caught
+       /\ prior' = IF Storage THEN [prior EXCEPT ![v][c] = rec[v][c]] ELSE prior
     /\ UNCHANGED <<prom, sync, copyKind, copyDeps, propd, pdeps, pnothing, accepted,
                    bound, kind, edeps, reporters, cut, tail, submitted, restarts,
-                   commitLinkRefusals, incompatible>>
+                   commitLinkRefusals, incompatible, deposed, sentEarly>>
 
 \* A phase a report names as undecided, which a Sync that does not name the
 \* command releases (task-d24): one rule for the live rows, the rows a
@@ -309,21 +431,57 @@ IsUndecided(ph) == ph \in {PRE, ACC}
 \* A voter that promised past its Sync rebuilds its report cut from the
 \* rows it restored undecided, as the code does: a commit it held at the
 \* cut and lost in the restart is in the cut again (Astra, #421 round 2).
-Restart(v) ==
+\* With "storage", the crash keeps the executions durable through D and
+\* any prefix of those after it (a group's batch may have reached the disk
+\* unacknowledged); an execution it loses goes back to the record it
+\* executed from: the acceptance, the Sync row's commit, or, for one
+\* caught up, the record catch-up replaced. A leader, or a candidate,
+\* comes back following.
+LostCommit(v, c) == rec[v][c].ph = COM /\ c \notin ExecSet(v) /\ copyKind[v][c] # K_COM
+LeadsOrRuns(v) == \E b \in bound \ deposed : LeaderOf(b) = v /\ prom[v] = b
+
+\* A restart that keeps the first k executions.
+RestartKeeping(v, k) ==
     /\ restarts < MaxRestarts
-    /\ \E c \in Cmds : rec[v][c].ph = COM /\ c \notin ExecSet(v) /\ copyKind[v][c] # K_COM
-    /\ LET r2 == [c \in Cmds |->
-                    IF rec[v][c].ph = COM /\ c \notin ExecSet(v) /\ copyKind[v][c] # K_COM
-                    THEN [rec[v][c] EXCEPT !.ph = ACC]
-                    ELSE rec[v][c]]
-       IN /\ rec' = [rec EXCEPT ![v] = r2]
+    /\ \/ \E c \in Cmds : LostCommit(v, c)
+       \/ Storage /\ dur[v] < Len(exec[v])
+       \/ Storage /\ LeadsOrRuns(v)
+    /\ k >= dur[v] /\ k <= Len(exec[v])
+    /\ ~Storage => k = Len(exec[v])
+    /\ LET kept == SubSeq(exec[v], 1, k)
+           lost == {exec[v][i] : i \in {j \in DOMAIN exec[v] : j > k}}
+           \* A lost execution under the Sync row's commit keeps it.
+           r1 == [c \in Cmds |-> IF /\ c \in lost /\ c \in caught[v]
+                                    /\ copyKind[v][c] # K_COM
+                                 THEN prior[v][c]
+                                 ELSE rec[v][c]]
+           r3 == [c \in Cmds |->
+                    IF /\ r1[c].ph = COM
+                       /\ (c \in lost \/ c \notin ExecSet(v))
+                       /\ copyKind[v][c] # K_COM
+                    THEN [r1[c] EXCEPT !.ph = ACC]
+                    ELSE r1[c]]
+       IN /\ rec' = [rec EXCEPT ![v] = r3]
+          /\ exec' = [exec EXCEPT ![v] = kept]
+          /\ row' = [row EXCEPT ![v] = [c \in Cmds |-> IF c \in lost THEN {} ELSE row[v][c]]]
+          /\ dur' = [dur EXCEPT ![v] = k]
+          \* An ACCEPT entry of v's Sync row it held only as executed is
+          \* pending again.
+          /\ pending' = [pending EXCEPT ![v] =
+                           @ \cup {c \in lost : /\ copyKind[v][c] = K_ACC
+                                               /\ ~(r3[c].ph >= ACC /\ r3[c].deps = copyDeps[v][c])}]
           /\ cut' = IF prom[v] # sync[v]
-                    THEN [cut EXCEPT ![v][prom[v]] = {c \in Cmds : IsUndecided(r2[c].ph)}]
+                    THEN [cut EXCEPT ![v][prom[v]] = {c \in Cmds : IsUndecided(r3[c].ph)}]
                     ELSE cut
+    /\ caught' = [caught EXCEPT ![v] = {}]
+    /\ prior' = [prior EXCEPT ![v] = [c \in Cmds |-> NoRec]]
+    /\ deposed' = IF Storage THEN deposed \cup {b \in bound : LeaderOf(b) = v} ELSE deposed
     /\ restarts' = restarts + 1
-    /\ UNCHANGED <<exec, row, prom, sync, copyKind, copyDeps, pending, propd, pdeps,
+    /\ UNCHANGED <<prom, sync, copyKind, copyDeps, propd, pdeps,
                    pnothing, accepted, bound, kind, edeps, reporters, tail, submitted,
-                   commitLinkRefusals, incompatible>>
+                   commitLinkRefusals, incompatible, seen, sentEarly>>
+
+Restart(v) == \E k \in 0..K : RestartKeeping(v, k)
 
 (***************************************************************************)
 (* Reports and selection.                                                 *)
@@ -535,7 +693,7 @@ CampaignFrom(cand, b, Q) ==
             /\ incompatible' = IF AnyIncompatible(Q) THEN incompatible + 1 ELSE incompatible
             /\ UNCHANGED <<propd, pdeps, pnothing, bound, kind, edeps, reporters, cut, tail>>
     /\ UNCHANGED <<rec, exec, row, sync, copyKind, copyDeps, pending, accepted, submitted,
-                   restarts>>
+                   restarts, envVars>>
 
 Campaign(cand, b) == \E Q \in SUBSET Voters : CampaignFrom(cand, b, Q)
 
@@ -551,7 +709,7 @@ LateReport(v, b) ==
     /\ cut' = [cut EXCEPT ![v][b] = Undecided(v)]
     /\ UNCHANGED <<rec, exec, row, sync, copyKind, copyDeps, pending, propd, pdeps,
                    pnothing, accepted, bound, kind, edeps, reporters, tail, submitted,
-                   restarts, commitLinkRefusals, incompatible>>
+                   restarts, commitLinkRefusals, incompatible, envVars>>
 
 (***************************************************************************)
 (* Installing a Sync.                                                      *)
@@ -614,7 +772,7 @@ Install(v, b) ==
     \* (`Leader::from_recovered`): it re-proposes and anchors its order
     \* from its table as it stands then, which executions since the
     \* campaign moved (Astra on #423).
-    /\ IF CodeTails /\ v = LeaderOf(b)
+    /\ IF CodeTails /\ v = LeaderOf(b) /\ b \notin deposed
        THEN \E t0 \in LatestKnown(v, {c \in Cmds : IsEntry(kind[b][c])}, edeps[b]) :
               LET repr == {c \in Cmds : kind[b][c] \in {K_REPROP, K_NOTHING}}
                   anc == Anchors(v, kind[b], edeps[b], t0)
@@ -625,7 +783,8 @@ Install(v, b) ==
                  /\ tail' = [tail EXCEPT ![b] = IF repr # {} THEN {Max(repr)} ELSE anc]
        ELSE UNCHANGED <<propd, pdeps, tail>>
     /\ UNCHANGED <<exec, row, pnothing, accepted, bound, kind, edeps,
-                   reporters, cut, submitted, restarts, commitLinkRefusals, incompatible>>
+                   reporters, cut, submitted, restarts, commitLinkRefusals, incompatible,
+                   envVars>>
 
 \* A pending entry installs once its dependencies are at ACCEPT or
 \* executed here (task-d26). An ACCEPT entry's installation is this
@@ -642,13 +801,14 @@ InstallEntry(v, c) ==
     /\ pending' = [pending EXCEPT ![v] = @ \ {c}]
     /\ UNCHANGED <<exec, row, prom, sync, copyKind, copyDeps, propd, pdeps, pnothing,
                    bound, kind, edeps, reporters, cut, tail, submitted, restarts,
-                   commitLinkRefusals, incompatible>>
+                   commitLinkRefusals, incompatible, envVars>>
 
 Next ==
     \/ \E c \in Cmds : Propose(c)
     \/ \E v \in Voters, b \in Ballots, c \in Cmds : Accept(v, b, c)
     \/ \E v \in Voters, b \in Ballots, c \in Cmds : Commit(v, b, c)
     \/ \E v \in Voters, c \in Cmds : Execute(v, c)
+    \/ \E v \in Voters : ExecDurable(v)
     \/ \E v, w \in Voters : CatchUpStep(v, w)
     \/ \E v \in Voters : Restart(v)
     \/ \E v \in Voters, b \in Ballots : Campaign(v, b)
@@ -715,7 +875,20 @@ LeaderNeverWaits ==
 \* No campaign met two copies of a command under different dependencies.
 NoIncompatible == incompatible = 0
 
-Safety == NoReproposalOfDecided /\ OneDecision /\ OneOrder
+\* What was released stays the order: a re-execution after a crash takes
+\* the order it released again, and every voter's agrees with it
+\* (with "storage"; without it the released order is the executed one).
+ReleasedOrder ==
+    \A v, w \in Voters : \A i \in DOMAIN seen[v] :
+        /\ i \in DOMAIN exec[w] => exec[w][i] = seen[v][i]
+        /\ i \in DOMAIN seen[w] => seen[w][i] = seen[v][i]
+
+\* Every command a voter executed, and so released, was decided: a
+\* majority made its acceptance durable at some ballot.
+ExecutedDecided ==
+    \A v \in Voters : \A c \in ExecSet(v) : \E b \in Ballots : Decided(c, b)
+
+Safety == NoReproposalOfDecided /\ OneDecision /\ OneOrder /\ ReleasedOrder /\ ExecutedDecided
 
 \* Witness: a campaign task-d125's check refused.
 NoCommitLinkRefusal == commitLinkRefusals = 0

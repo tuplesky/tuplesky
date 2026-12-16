@@ -120,10 +120,14 @@ def settings_of(check: dict, read) -> tuple[dict, list[str]]:
 
 
 def script_length(module_text: str, script: str) -> int | None:
-    """The number of steps of a script written as a literal sequence."""
+    """The number of steps of a script written as one literal sequence; None
+    for any other definition, a literal continued by concatenation (`\\o`)
+    among them, whose length the literal alone does not give."""
     text = strip_comments(module_text)
     body = re.search(rf"^{re.escape(script)}\s*==\s*<<(.*?)>>", text, re.M | re.S)
-    return len(re.findall(r"\[\s*a\s*\|->", body.group(1))) if body else None
+    if body is None or re.match(r"\s*\\o\b", text[body.end():]):
+        return None
+    return len(re.findall(r"\[\s*a\s*\|->", body.group(1)))
 
 
 def module_path(module: str) -> str:

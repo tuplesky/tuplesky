@@ -358,6 +358,58 @@ module = "Calibration"
 config = "witness/d33-on.cfg"
 expect = "holds"
 
+# The environment's storage and early send (task-d134 step 2, part 3; Env's
+# "storage" and "early"): the early send at three and five voters, the
+# leader's crash after the third follower's adoption, task-d98's commit hold
+# off and on, and an execution lost ahead of its durability (D < E).
+[[check]]
+name = "early-three"
+set = "pr"
+tool = "tlc"
+module = "Storage"
+config = "witness/early-three.cfg"
+expect = "holds"
+
+[[check]]
+name = "early-five"
+set = "pr"
+tool = "tlc"
+module = "Storage"
+config = "witness/early-five.cfg"
+expect = "holds"
+
+[[check]]
+name = "hold-off"
+set = "pr"
+tool = "tlc"
+module = "Storage"
+config = "witness/hold-off.cfg"
+expect = "violates:ExecutedDecidedAtEnd"
+
+[[check]]
+name = "hold-on"
+set = "pr"
+tool = "tlc"
+module = "Storage"
+config = "witness/hold-on.cfg"
+expect = "holds"
+
+[[check]]
+name = "behind"
+set = "pr"
+tool = "tlc"
+module = "Storage"
+config = "witness/behind.cfg"
+expect = "holds"
+
+[[check]]
+name = "caught-crash"
+set = "pr"
+tool = "tlc"
+module = "Storage"
+config = "witness/caught-crash.cfg"
+expect = "holds"
+
 # The same two seeds, checked symbolically by Apalache to the script's length.
 [[check]]
 name = "seed507-off-apalache"
@@ -476,6 +528,57 @@ module = "MC"
 config = "bounds/deep-tails.cfg"
 parallel = true
 minutes = 20
+expect = "holds"
+
+# Storage and the early send (Env), task-d125's check on.
+[[check]]
+name = "storage"
+set = "pr"
+tool = "tlc"
+module = "MC"
+config = "bounds/storage.cfg"
+parallel = true
+minutes = 20
+expect = "holds"
+
+[[check]]
+name = "find-hold"
+set = "pr"
+tool = "tlc"
+module = "MC"
+config = "bounds/find-hold.cfg"
+parallel = true
+minutes = 10
+expect = "violates:ExecutedDecided"
+
+[[check]]
+name = "storage-deep"
+set = "weekly"
+tool = "tlc"
+module = "MC"
+config = "bounds/storage-deep.cfg"
+parallel = true
+minutes = 30
+expect = "holds"
+
+[[check]]
+name = "storage-catchup"
+set = "weekly"
+tool = "tlc"
+module = "MC"
+config = "bounds/storage-catchup.cfg"
+parallel = true
+minutes = 60
+expect = "holds"
+
+[[check]]
+name = "storage-five"
+set = "weekly"
+tool = "tlc"
+module = "MC"
+config = "bounds/storage-five.cfg"
+parallel = true
+minutes = 60
 expect = "holds"
 
 [[check]]

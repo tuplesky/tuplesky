@@ -299,6 +299,11 @@ class BindingTests(unittest.TestCase):
         self.assertEqual(self.errors([c]), [])
         self.assertTrue(any("checks to length 2, the script has 3 steps" in e for e in self.errors([c | {"length": 2}])))
 
+    def test_a_concatenated_script_has_no_literal_length(self):
+        module = "Two ==\n    << [a |-> 1],\n       [a |-> 2] >>\n    \\o Rest\nOne ==\n    << [a |-> 1] >>\n"
+        self.assertIsNone(cm.script_length(module, "Two"))
+        self.assertEqual(cm.script_length(module, "One"), 1)
+
 
 if __name__ == "__main__":
     unittest.main()
