@@ -145,14 +145,14 @@ for the bounds; Apalache 0.63.0). CI's runner has 4 cores too.
 | `find507`: task-d125 off, ballots 0-2, 14 steps | pr | violates `Safety` (507's shape, found unaided) | 0.68M when found | 16 s |
 | `deep`: task-d125 on, rule off, ballots 0-2, 14 steps | pr | holds (`Safety`, `Progress`) | 4.26M | 261 s |
 | `deep-rule`: as `deep`, rule on | pr | holds | 4.26M | 274 s |
-| `deep-tails`: as `deep`, with the code's anchors (`CodeTails`) | pr | holds | 4.31M | 255 s |
+| `deep-tails`: as `deep`, with the code's anchors (`CodeTails`) | pr | holds | 4.51M | 280 s |
 | `short`: task-d125 on, ballots 0-3, 12 steps | weekly | holds | 5.21M | 415 s |
 | `short-rule`: as `short`, rule on | weekly | not run locally | | |
 | `restarts`: a restart and catch-up, ballots 0-2, 14 steps | weekly | holds | 9.70M | 922 s (beside other runs) |
 | `three`: 3 commands, a restart and catch-up, ballots 0-2, 13 steps | weekly | holds | 18.34M | 2,583 s (beside other runs) |
 | `three-rule`: as `three`, rule on | weekly | holds | 18.34M | 2,609 s (beside other runs) |
-| `three-tails`: as `three`, with the code's anchors | weekly | holds | 18.42M | 2,061 s |
-| `find-forgotten-anchor`: `three-tails`'s bound, for an acceptance naming two anchors at a voter that forgot one | weekly | violates `NoForgottenAnchor` (at the first successor past the 13-step bound, which TLC checks but does not expand) | 18.20M when found | 560 s |
+| `three-tails`: as `three`, with the code's anchors | weekly | holds | 18.87M | 2,128 s |
+| `find-forgotten-anchor`: `three-tails`'s bound, for an acceptance naming two anchors at a voter that forgot one | weekly | violates `NoForgottenAnchor` (at the first successor past the 13-step bound, which TLC checks but does not expand) | 18.71M when found | 570 s |
 | `installer`: the installer-side rule alone (task-d125 off), 14 steps, with `InstallWaitServed` and `LeaderNeverWaits` | weekly | holds | 4.26M | 260 s |
 | `installer-catchup`: the rule as built (task-d147), with task-d125's check, a restart and catch-up, 14 steps | weekly | holds | 9.70M | 694 s |
 | `w`: W alone (task-d125 off), 14 steps | weekly | holds | 4.24M | 299 s |
