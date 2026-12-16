@@ -330,7 +330,12 @@ Restart(v) ==
 (***************************************************************************)
 
 \* Only an entry still pending is overlaid: not one this voter has since
-\* committed, by installing it or otherwise (task-d33).
+\* committed, by installing it or otherwise (task-d33). With the fix off
+\* every entry of the copy is, as the code once did: the phase stays
+\* COMMIT where the voter executed the command or committed it under the
+\* copy's dependencies (`follower.rs`'s overlay keeps the stronger phase
+\* for equal dependencies and promotes what it executed), and the
+\* dependencies are the copy's, stale or not (Astra on #424).
 Overlaid(v, c) ==
     IF Fix("d33") THEN c \in pending[v] ELSE copyKind[v][c] # K_NONE
 
@@ -339,7 +344,11 @@ Overlaid(v, c) ==
 \* is gone then, and the report leaves it out).
 RepPh(v, c) ==
     IF Forgotten(v, c) THEN NONE
-    ELSE IF Overlaid(v, c) THEN (IF copyKind[v][c] = K_COM THEN COM ELSE ACC)
+    ELSE IF Overlaid(v, c)
+         THEN IF \/ copyKind[v][c] = K_COM
+                 \/ c \in ExecSet(v)
+                 \/ rec[v][c].ph = COM /\ rec[v][c].deps = copyDeps[v][c]
+              THEN COM ELSE ACC
     ELSE rec[v][c].ph
 
 RepDeps(v, c) ==

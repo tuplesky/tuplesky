@@ -63,14 +63,21 @@ class TableTests(unittest.TestCase):
 class CalibrationTests(unittest.TestCase):
     SEEDS = [{"row": 1, "voters": 3, "seed": 7, "found": "a"},
              {"row": 19, "voters": 3, "seed": 507, "decide_nothing": True, "found": "b"}]
-    CHECKS = [{"name": "off", "expect": "violates:Safety"}, {"name": "on", "expect": "holds"}]
+    CHECKS = [{"name": "off", "case": "d125", "role": "off", "tool": "tlc", "config": "off.cfg",
+               "expect": "violates:Safety"},
+              {"name": "on", "case": "d125", "role": "on", "tool": "tlc", "config": "on.cfg", "expect": "holds"},
+              {"name": "search", "case": "d33", "role": "search", "tool": "tlc", "config": "s.cfg",
+               "expect": "holds"},
+              {"name": "other-off", "case": "d77", "role": "off", "tool": "tlc", "config": "o.cfg",
+               "expect": "violates:Safety"}]
 
     def entries(self):
         return {"seed": [
-            {"row": 1, "voters": 3, "seed": 7, "observable": "o", "model": "not represented", "why": "w",
-             "checker": "replay"},
-            {"row": 19, "voters": 3, "seed": 507, "decide_nothing": True, "observable": "o",
-             "model": "represented", "why": "w", "witnesses": ["off", "on"], "checker": "model and replay",
+            {"fixture": cm.fixture_id(self.SEEDS[0]), "row": 1, "voters": 3, "seed": 7, "observable": "o",
+             "fix": "task-d34", "model": "not represented", "why": "w", "checker": "replay"},
+            {"fixture": cm.fixture_id(self.SEEDS[1]), "row": 19, "voters": 3, "seed": 507,
+             "decide_nothing": True, "observable": "o", "fix": "task-d125", "model": "represented",
+             "why": "w", "case": "d125", "witnesses": ["off", "on"], "checker": "model and replay",
              "result": "r"},
         ]}
 
@@ -82,6 +89,7 @@ class CalibrationTests(unittest.TestCase):
         calibration = tomllib.loads((cm.SPEC / "calibration.toml").read_text(encoding="utf-8"))
         checks = tomllib.loads((cm.SPEC / "checks.toml").read_text(encoding="utf-8"))["check"]
         self.assertEqual(cm.calibration_errors(seeds, calibration, checks), [])
+        self.assertEqual(cm.case_errors(checks), [])
 
     def test_a_complete_table_passes(self):
         self.assertEqual(self.errors(self.entries()), [])
@@ -96,17 +104,40 @@ class CalibrationTests(unittest.TestCase):
         table["seed"].reverse()
         self.assertTrue(any("row 19 where seeds.json has 1" in e for e in self.errors(table)))
 
+    def test_a_seed_with_the_same_key_but_another_record_fails(self):
+        seeds = [dict(self.SEEDS[0]), dict(self.SEEDS[1])]
+        seeds[0]["catch_up"] = True
+        errors = cm.calibration_errors(seeds, self.entries(), self.CHECKS)
+        self.assertTrue(any("is not seeds.json's record" in e for e in errors))
+        seeds = [dict(self.SEEDS[0], found="another description"), self.SEEDS[1]]
+        errors = cm.calibration_errors(seeds, self.entries(), self.CHECKS)
+        self.assertTrue(any("is not seeds.json's record" in e for e in errors))
+
     def test_the_decide_nothing_option_must_match(self):
         table = self.entries()
         del table["seed"][1]["decide_nothing"]
         self.assertTrue(any("decide_nothing differs" in e for e in self.errors(table)))
 
-    def test_a_represented_seed_needs_a_witness_that_finds_it_and_one_that_holds(self):
+    def test_every_entry_names_its_fix_or_why_not(self):
+        table = self.entries()
+        del table["seed"][0]["fix"]
+        self.assertTrue(any("needs its fix" in e for e in self.errors(table)))
+        table["seed"][0]["fix_exception"] = "seeds.json names none"
+        self.assertEqual(self.errors(table), [])
+
+    def test_a_represented_seed_needs_an_off_run_and_an_on_run_of_its_case(self):
         table = self.entries()
         table["seed"][1]["witnesses"] = ["on"]
-        self.assertTrue(any("no witness finds its failure" in e for e in self.errors(table)))
+        self.assertTrue(any("no off run of its case" in e for e in self.errors(table)))
         table["seed"][1]["witnesses"] = ["off"]
-        self.assertTrue(any("no witness holds" in e for e in self.errors(table)))
+        self.assertTrue(any("no on run of its case holds" in e for e in self.errors(table)))
+
+    def test_a_witness_of_another_case_fails(self):
+        table = self.entries()
+        table["seed"][1]["witnesses"] = ["other-off", "on"]
+        errors = self.errors(table)
+        self.assertTrue(any("other-off is not a check of case 'd125'" in e for e in errors))
+        self.assertTrue(any("no off run of its case" in e for e in errors))
 
     def test_a_witness_must_be_a_check(self):
         table = self.entries()
@@ -125,14 +156,42 @@ class CalibrationTests(unittest.TestCase):
         table["seed"][0]["model"] = "open"
         self.assertTrue(any("not 'open'" in e for e in self.errors(table)))
 
-    def test_a_seed_not_reached_names_a_search_that_holds(self):
+    def test_a_seed_not_reached_names_a_search_of_its_case_that_holds(self):
         table = self.entries()
-        table["seed"][0].update(model="not reached", checker="model and replay", result="r")
+        table["seed"][0].update(model="not reached", checker="model and replay", result="r", case="d33")
         self.assertTrue(any("names no search" in e for e in self.errors(table)))
-        table["seed"][0]["witnesses"] = ["off"]
-        self.assertTrue(any("search off is not a check that holds" in e for e in self.errors(table)))
         table["seed"][0]["witnesses"] = ["on"]
+        self.assertTrue(any("on is not a check of case 'd33'" in e for e in self.errors(table)))
+        table["seed"][0]["witnesses"] = ["search"]
         self.assertEqual(self.errors(table), [])
+
+
+class CaseTests(unittest.TestCase):
+    CONFIGS = {"off.cfg": "CommitLinkCheck = FALSE\nFixesOff = {}", "on.cfg": "CommitLinkCheck = TRUE\nFixesOff = {}",
+               "s.cfg": 'CommitLinkCheck = TRUE\nFixesOff = {"d33"}', "o.cfg": 'FixesOff = {"d77", "d80"}'}
+
+    def errors(self, checks):
+        return cm.case_errors(checks, read=self.CONFIGS.__getitem__)
+
+    def test_configurations_match_their_roles(self):
+        self.assertEqual(self.errors(CalibrationTests.CHECKS), [])
+
+    def test_an_on_run_with_its_fix_off_fails(self):
+        check = {"name": "x", "case": "d33", "role": "on", "tool": "tlc", "config": "s.cfg", "expect": "holds"}
+        self.assertTrue(any("has d33's fix off" in e for e in self.errors([check])))
+
+    def test_a_search_with_its_fix_on_fails(self):
+        check = {"name": "x", "case": "d33", "role": "search", "tool": "tlc", "config": "on.cfg", "expect": "holds"}
+        self.assertTrue(any("has d33's fix on" in e for e in self.errors([check])))
+
+    def test_an_off_run_must_find_a_violation(self):
+        check = {"name": "x", "case": "d125", "role": "off", "tool": "tlc", "config": "off.cfg", "expect": "holds"}
+        self.assertTrue(any("must find a violation" in e for e in self.errors([check])))
+
+    def test_an_unknown_case_fails(self):
+        check = {"name": "x", "case": "d99", "role": "off", "tool": "tlc", "config": "off.cfg",
+                 "expect": "violates:Safety"}
+        self.assertTrue(any("unknown case" in e for e in self.errors([check])))
 
 
 if __name__ == "__main__":

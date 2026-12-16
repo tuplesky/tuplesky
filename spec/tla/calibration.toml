@@ -2,8 +2,8 @@
 # in its order, with what its failure showed and the checker that sees it (task-d134,
 # #383 review). Every seed is replayed by `protocol_sim::every_kept_seed_passes`.
 # `model`: "represented" where the model has the behaviour and reproduces the seed's
-# shape with its fix off (`witnesses`, names in checks.toml: one finds the failure, one
-# holds with the fix on); "not reached" where the fix can be turned off in the model
+# shape with its fix off (`case`, the fix as checks.toml names it; `witnesses`, checks
+# of that case: an "off" run finds the failure, an "on" run holds); "not reached" where the fix can be turned off in the model
 # but its search finds nothing (`witnesses`: that search); "not represented" with the
 # part of the system the model leaves out (`why`). `fix`: the task or issue that fixed
 # it, as seeds.json names it. `checker`: "replay" (the Rust replay alone) or "model and
@@ -11,6 +11,7 @@
 # `check_model.py` checks the table against seeds.json and checks.toml.
 
 [[seed]]
+fixture = "b236333950412134"
 row = 1
 voters = 3
 seed = 7
@@ -21,6 +22,7 @@ why = "the fast path and possible-fast rule (decided at PRE-ACCEPT, path evidenc
 checker = "replay"
 
 [[seed]]
+fixture = "51b55862b8e690e3"
 row = 2
 voters = 3
 seed = 6
@@ -31,6 +33,7 @@ why = "the fast path and possible-fast rule (decided at PRE-ACCEPT, path evidenc
 checker = "replay"
 
 [[seed]]
+fixture = "4ba9f13f0c951236"
 row = 4
 voters = 3
 seed = 10
@@ -41,6 +44,7 @@ why = "a Sync's installation in flight: the model installs the marker and copy i
 checker = "replay"
 
 [[seed]]
+fixture = "2c8e2edbc77583f5"
 row = 1
 voters = 3
 seed = 3
@@ -51,6 +55,7 @@ why = "a Sync's installation in flight (rows not yet durable)"
 checker = "replay"
 
 [[seed]]
+fixture = "c4b3b45aa27e4fab"
 row = 10
 voters = 3
 seed = 75
@@ -61,6 +66,7 @@ why = "the fast path and possible-fast rule (decided at PRE-ACCEPT, path evidenc
 checker = "replay"
 
 [[seed]]
+fixture = "e0e62b7bb47e8e25"
 row = 3
 voters = 3
 seed = 70
@@ -71,6 +77,7 @@ why = "storage: batch, row or journal durability"
 checker = "replay"
 
 [[seed]]
+fixture = "843ea23e58ecd536"
 row = 10
 voters = 3
 seed = 0
@@ -81,6 +88,7 @@ why = "storage: batch, row or journal durability"
 checker = "replay"
 
 [[seed]]
+fixture = "25c52b2e7665474c"
 row = 10
 voters = 3
 seed = 1
@@ -91,6 +99,7 @@ why = "storage: batch, row or journal durability"
 checker = "replay"
 
 [[seed]]
+fixture = "5c6715fc8939237b"
 row = 3
 voters = 5
 seed = 3
@@ -101,6 +110,7 @@ why = "slow learning (task-d19's leader proposal and durable adoptions); the mod
 checker = "replay"
 
 [[seed]]
+fixture = "69b03c059a313d0d"
 row = 10
 voters = 5
 seed = 0
@@ -111,6 +121,7 @@ why = "slow learning (task-d19's leader proposal and durable adoptions); the mod
 checker = "replay"
 
 [[seed]]
+fixture = "aa5c8ee27fc2e91d"
 row = 2
 voters = 5
 seed = 0
@@ -121,6 +132,7 @@ why = "a Sync row resumed after a restart"
 checker = "replay"
 
 [[seed]]
+fixture = "8675f3095ac3b5f3"
 row = 14
 voters = 3
 seed = 10
@@ -131,6 +143,7 @@ why = "the fast path and possible-fast rule (decided at PRE-ACCEPT, path evidenc
 checker = "replay"
 
 [[seed]]
+fixture = "b4966f8c5af6498f"
 row = 14
 voters = 3
 seed = 79
@@ -141,6 +154,7 @@ why = "the fast path and possible-fast rule (decided at PRE-ACCEPT, path evidenc
 checker = "replay"
 
 [[seed]]
+fixture = "c40870a80b7192f4"
 row = 12
 voters = 3
 seed = 9
@@ -151,6 +165,7 @@ why = "the fast path and possible-fast rule (decided at PRE-ACCEPT, path evidenc
 checker = "replay"
 
 [[seed]]
+fixture = "acd05ab701b6dc43"
 row = 4
 voters = 3
 seed = 85
@@ -161,18 +176,21 @@ why = "the fast path and possible-fast rule (decided at PRE-ACCEPT, path evidenc
 checker = "replay"
 
 [[seed]]
+fixture = "aa67aa8cede6ac06"
 row = 5
 voters = 3
 seed = 39
 observable = "IncompatibleAccepted: a report overlaid an acceptance on a pulled decision"
 fix = "task-d33"
 model = "not reached"
-why = "task-d33's overlay can be turned off (`d33`); with it off, `deep`'s bound with catch-up finds no unsafe or incompatible campaign"
+why = "task-d33's overlay can be turned off (`d33`: every copy entry is overlaid, a command executed or committed under the copy's dependencies stays COMMIT, the dependencies are the copy's); with it off, `deep`'s bound with catch-up finds no unsafe or incompatible campaign"
 witnesses = ["find-d33"]
 checker = "model and replay"
-result = "fix off: `find-d33` holds (6.22M states), no unsafe or incompatible campaign"
+result = "fix off: `find-d33` holds (6,028,088 states against 6,075,504 with the fix on): no unsafe or incompatible campaign"
+case = "d33"
 
 [[seed]]
+fixture = "efeb97dd9417de36"
 row = 5
 voters = 3
 seed = 3
@@ -183,6 +201,7 @@ why = "the model reads a campaign's reports in one step"
 checker = "replay"
 
 [[seed]]
+fixture = "c2b80e38f0dc7f02"
 row = 4
 voters = 3
 seed = 3
@@ -193,6 +212,7 @@ why = "the model reads a campaign's reports in one step"
 checker = "replay"
 
 [[seed]]
+fixture = "c20af9158e0cda62"
 row = 14
 voters = 3
 seed = 5
@@ -203,6 +223,7 @@ why = "payloads and payload rows"
 checker = "replay"
 
 [[seed]]
+fixture = "2c4a900604f324e5"
 row = 14
 voters = 3
 seed = 3
@@ -213,6 +234,7 @@ why = "payloads and payload rows"
 checker = "replay"
 
 [[seed]]
+fixture = "aadaf8ee7cc819a7"
 row = 4
 voters = 5
 seed = 6
@@ -223,6 +245,7 @@ why = "rows in flight"
 checker = "replay"
 
 [[seed]]
+fixture = "f23747cdbc6e9c19"
 row = 4
 voters = 3
 seed = 11
@@ -233,6 +256,7 @@ why = "the order after re-proposals (`awaits`, `ready_tails`)"
 checker = "replay"
 
 [[seed]]
+fixture = "db582db3046815c6"
 row = 10
 voters = 3
 seed = 31
@@ -243,6 +267,7 @@ why = "the fast path and possible-fast rule (decided at PRE-ACCEPT, path evidenc
 checker = "replay"
 
 [[seed]]
+fixture = "02530488dae46333"
 row = 3
 voters = 3
 seed = 22
@@ -253,6 +278,7 @@ why = "the table's capacity and retirement order"
 checker = "replay"
 
 [[seed]]
+fixture = "e46060d3d20cf772"
 row = 2
 voters = 3
 seed = 3
@@ -263,6 +289,7 @@ why = "the fast path and possible-fast rule (decided at PRE-ACCEPT, path evidenc
 checker = "replay"
 
 [[seed]]
+fixture = "e8d2c5e02f12bf1e"
 row = 3
 voters = 3
 seed = 70
@@ -273,6 +300,7 @@ why = "the fast path and possible-fast rule (decided at PRE-ACCEPT, path evidenc
 checker = "replay"
 
 [[seed]]
+fixture = "8e426ab9219a2b84"
 row = 1
 voters = 5
 seed = 14
@@ -283,18 +311,18 @@ why = "the fast path and possible-fast rule (decided at PRE-ACCEPT, path evidenc
 checker = "replay"
 
 [[seed]]
+fixture = "06a5d9fb43069e86"
 row = 2
 voters = 3
 seed = 12
 observable = "a report left out a commit its own selection made"
 fix = "task-d33"
-model = "not reached"
-why = "task-d33's overlay can be turned off (`d33`); with it off, `deep`'s bound with catch-up finds no unsafe or incompatible campaign"
-witnesses = ["find-d33"]
-checker = "model and replay"
-result = "fix off: `find-d33` holds (6.22M states), no unsafe or incompatible campaign"
+model = "not represented"
+why = "a stale durable row behind an in-memory commit: the code skipped the overlay where its table knew COMMIT and reported the PRE-ACCEPT row; the model keeps no row apart from its record, and reports COMMIT throughout with the fix on or off (Astra on #424)"
+checker = "replay"
 
 [[seed]]
+fixture = "317b57b451113aa5"
 row = 5
 voters = 3
 seed = 822
@@ -305,6 +333,7 @@ why = "the fast path and possible-fast rule (decided at PRE-ACCEPT, path evidenc
 checker = "replay"
 
 [[seed]]
+fixture = "79465362bc12c7be"
 row = 3
 voters = 5
 seed = 158
@@ -315,6 +344,7 @@ why = "the table's capacity"
 checker = "replay"
 
 [[seed]]
+fixture = "b7903f729301298c"
 row = 3
 voters = 3
 seed = 800
@@ -325,6 +355,7 @@ why = "the table's capacity"
 checker = "replay"
 
 [[seed]]
+fixture = "77a3c6b31a1c6f3f"
 row = 12
 voters = 3
 seed = 387
@@ -335,6 +366,7 @@ why = "the fast path and possible-fast rule (decided at PRE-ACCEPT, path evidenc
 checker = "replay"
 
 [[seed]]
+fixture = "0e1f12f4bd338b4f"
 row = 10
 voters = 3
 seed = 884
@@ -345,6 +377,7 @@ why = "the fast path and possible-fast rule (decided at PRE-ACCEPT, path evidenc
 checker = "replay"
 
 [[seed]]
+fixture = "fe3367e54359df00"
 row = 14
 voters = 3
 seed = 11
@@ -355,6 +388,7 @@ why = "the fast path and possible-fast rule (decided at PRE-ACCEPT, path evidenc
 checker = "replay"
 
 [[seed]]
+fixture = "3fa93869826d41eb"
 row = 10
 voters = 3
 seed = 52
@@ -365,6 +399,7 @@ why = "the fast path and possible-fast rule (decided at PRE-ACCEPT, path evidenc
 checker = "replay"
 
 [[seed]]
+fixture = "2bcaf7994ce1a88b"
 row = 10
 voters = 3
 seed = 86
@@ -375,6 +410,7 @@ why = "the fast path and possible-fast rule (decided at PRE-ACCEPT, path evidenc
 checker = "replay"
 
 [[seed]]
+fixture = "346182ffa879a215"
 row = 5
 voters = 3
 seed = 376
@@ -385,6 +421,7 @@ why = "the fast path and possible-fast rule (decided at PRE-ACCEPT, path evidenc
 checker = "replay"
 
 [[seed]]
+fixture = "fdff7ed39cc601c1"
 row = 5
 voters = 3
 seed = 841
@@ -395,6 +432,7 @@ why = "the fast path and possible-fast rule (decided at PRE-ACCEPT, path evidenc
 checker = "replay"
 
 [[seed]]
+fixture = "2e12ba062a93d3c1"
 row = 3
 voters = 5
 seed = 528
@@ -405,6 +443,7 @@ why = "the fast path and possible-fast rule (decided at PRE-ACCEPT, path evidenc
 checker = "replay"
 
 [[seed]]
+fixture = "30688a097d7f6cce"
 row = 3
 voters = 3
 seed = 372
@@ -415,6 +454,7 @@ why = "the fast path and possible-fast rule (decided at PRE-ACCEPT, path evidenc
 checker = "replay"
 
 [[seed]]
+fixture = "ce622d737b17f888"
 row = 10
 voters = 3
 seed = 729
@@ -425,6 +465,7 @@ why = "the fast path and possible-fast rule (decided at PRE-ACCEPT, path evidenc
 checker = "replay"
 
 [[seed]]
+fixture = "cd8b35bec2c47814"
 row = 9
 voters = 3
 seed = 144
@@ -435,6 +476,7 @@ why = "the fast path and possible-fast rule (decided at PRE-ACCEPT, path evidenc
 checker = "replay"
 
 [[seed]]
+fixture = "bbf54f42d07b7d2c"
 row = 16
 voters = 3
 seed = 362
@@ -442,11 +484,13 @@ observable = "two dependency sets: a forgotten command re-proposed"
 fix = "task-d77"
 model = "represented"
 why = "slow path: the candidate executed and forgot it, a voter behind held it below the source (task-d77's carry)"
-witnesses = ["find-d77", "deep"]
+witnesses = ["d77-off", "d77-on", "find-d77"]
 checker = "model and replay"
-result = "fix off: `find-d77` violates Safety; fix on: `deep` holds"
+result = "the re-proposal under other dependencies: fix off, `d77-off` and `find-d77` violate NoReproposalOfDecided (OneDecision and OneOrder hold: the decision under them and the diverging orders are Rust-only); fix on, `d77-on` holds and carries x at COMMIT"
+case = "d77"
 
 [[seed]]
+fixture = "da40b39166682527"
 row = 16
 voters = 3
 seed = 795
@@ -454,11 +498,13 @@ observable = "two orders: a forgotten command re-proposed"
 fix = "task-d77"
 model = "represented"
 why = "slow path: the candidate executed and forgot it, a voter behind held it at PRE-ACCEPT below the source (task-d77's carry)"
-witnesses = ["find-d77", "deep"]
+witnesses = ["d77-off", "d77-on", "find-d77"]
 checker = "model and replay"
-result = "fix off: `find-d77` violates Safety; fix on: `deep` holds"
+result = "the re-proposal under other dependencies: fix off, `d77-off` and `find-d77` violate NoReproposalOfDecided (OneDecision and OneOrder hold: the decision under them and the diverging orders are Rust-only); fix on, `d77-on` holds and carries x at COMMIT"
+case = "d77"
 
 [[seed]]
+fixture = "6ea0409adbf24eb6"
 row = 16
 voters = 3
 seed = 244
@@ -466,11 +512,13 @@ observable = "two orders: a forgotten command re-proposed"
 fix = "task-d77"
 model = "represented"
 why = "slow path: as seed 16/3/362, re-proposed from two pre-acceptances (task-d77's carry)"
-witnesses = ["find-d77", "deep"]
+witnesses = ["d77-off", "d77-on", "find-d77"]
 checker = "model and replay"
-result = "fix off: `find-d77` violates Safety; fix on: `deep` holds"
+result = "the re-proposal under other dependencies: fix off, `d77-off` and `find-d77` violate NoReproposalOfDecided (OneDecision and OneOrder hold: the decision under them and the diverging orders are Rust-only); fix on, `d77-on` holds and carries x at COMMIT"
+case = "d77"
 
 [[seed]]
+fixture = "0e25b58af1c357f5"
 row = 17
 voters = 3
 seed = 95
@@ -478,11 +526,13 @@ observable = "two commands at one position: a forgotten command re-proposed"
 fix = "task-d77"
 model = "represented"
 why = "slow path: a command one voter executed and forgot (task-d77's carry)"
-witnesses = ["find-d77", "deep"]
+witnesses = ["d77-off", "d77-on", "find-d77"]
 checker = "model and replay"
-result = "fix off: `find-d77` violates Safety; fix on: `deep` holds"
+result = "the re-proposal under other dependencies: fix off, `d77-off` and `find-d77` violate NoReproposalOfDecided (OneDecision and OneOrder hold: the decision under them and the diverging orders are Rust-only); fix on, `d77-on` holds and carries x at COMMIT"
+case = "d77"
 
 [[seed]]
+fixture = "8279cc1ee3c40336"
 row = 17
 voters = 3
 seed = 798
@@ -490,11 +540,13 @@ observable = "two orders: a forgotten command re-proposed"
 fix = "task-d77"
 model = "represented"
 why = "slow path: as seed 16/3/362 (task-d77's carry)"
-witnesses = ["find-d77", "deep"]
+witnesses = ["d77-off", "d77-on", "find-d77"]
 checker = "model and replay"
-result = "fix off: `find-d77` violates Safety; fix on: `deep` holds"
+result = "the re-proposal under other dependencies: fix off, `d77-off` and `find-d77` violate NoReproposalOfDecided (OneDecision and OneOrder hold: the decision under them and the diverging orders are Rust-only); fix on, `d77-on` holds and carries x at COMMIT"
+case = "d77"
 
 [[seed]]
+fixture = "8cffbdf573d5952c"
 row = 4
 voters = 3
 seed = 720
@@ -505,6 +557,7 @@ why = "the fast path and possible-fast rule (decided at PRE-ACCEPT, path evidenc
 checker = "replay"
 
 [[seed]]
+fixture = "dcc6433dba87c772"
 row = 10
 voters = 5
 seed = 540
@@ -515,6 +568,7 @@ why = "payloads and payload rows"
 checker = "replay"
 
 [[seed]]
+fixture = "66a367eca5c53681"
 row = 9
 voters = 3
 seed = 296
@@ -522,11 +576,13 @@ observable = "a decided command dropped at a Sync's installation"
 fix = "task-d80"
 model = "represented"
 why = "slow path: commits known only from the Sync a voter is synchronized to (task-d80's merge)"
-witnesses = ["d80-off", "d80-on", "d80-off-check"]
+witnesses = ["d80-off", "d80-on", "d80-off-check", "d80-held-off", "d80-held-on"]
 checker = "model and replay"
-result = "fix off: `d80-off` violates Safety (`d80-off-check`: task-d125 refuses the campaign); fix on: `d80-on` holds"
+result = "pending case: fix off, `d80-off` violates NoReproposalOfDecided (with task-d125 on, `d80-off-check`, the campaign is refused instead); fix on, `d80-on` holds. Held case: fix off, `d80-held-off` loses the commit at a restart; fix on, `d80-held-on` keeps it. The seed's second command, lost and re-proposed, is Rust-only"
+case = "d80"
 
 [[seed]]
+fixture = "044a216f1806b7f0"
 row = 12
 voters = 3
 seed = 387
@@ -537,6 +593,7 @@ why = "an implementation counter (the plan's named example)"
 checker = "replay"
 
 [[seed]]
+fixture = "823f8a2a247e06d1"
 row = 10
 voters = 3
 seed = 986
@@ -547,6 +604,7 @@ why = "a Sync activated before its marker was durable"
 checker = "replay"
 
 [[seed]]
+fixture = "388f3596fbbb6a69"
 row = 12
 voters = 5
 seed = 148
@@ -557,6 +615,7 @@ why = "the frontiers and the donor's serving rule (task-d81)"
 checker = "replay"
 
 [[seed]]
+fixture = "0b6759e3b2356f1c"
 row = 2
 voters = 3
 seed = 281
@@ -567,6 +626,7 @@ why = "the frontiers and the donor's serving rule (task-d81)"
 checker = "replay"
 
 [[seed]]
+fixture = "7b45a2e97ee36233"
 row = 21
 voters = 3
 seed = 4
@@ -577,6 +637,7 @@ why = "payloads and payload rows (task-d90)"
 checker = "replay"
 
 [[seed]]
+fixture = "c45feaba471b0272"
 row = 21
 voters = 3
 seed = 6
@@ -587,6 +648,7 @@ why = "payloads and payload rows (task-d90)"
 checker = "replay"
 
 [[seed]]
+fixture = "3f6f26cd4494cd4f"
 row = 21
 voters = 3
 seed = 10
@@ -597,6 +659,7 @@ why = "payloads and payload rows (task-d90)"
 checker = "replay"
 
 [[seed]]
+fixture = "c1d7ae3885ec7de1"
 row = 21
 voters = 3
 seed = 26
@@ -607,6 +670,7 @@ why = "payloads and payload rows (task-d90)"
 checker = "replay"
 
 [[seed]]
+fixture = "1a015169eb3b3e32"
 row = 21
 voters = 3
 seed = 28
@@ -617,6 +681,7 @@ why = "payloads and payload rows (task-d90)"
 checker = "replay"
 
 [[seed]]
+fixture = "75c2a59fce9fa30d"
 row = 21
 voters = 3
 seed = 34
@@ -627,6 +692,7 @@ why = "payloads and payload rows (task-d90)"
 checker = "replay"
 
 [[seed]]
+fixture = "d1f5490c6abdaa4e"
 row = 21
 voters = 5
 seed = 13
@@ -637,6 +703,7 @@ why = "payloads and payload rows (task-d90)"
 checker = "replay"
 
 [[seed]]
+fixture = "5a2892d8efbab89d"
 row = 21
 voters = 5
 seed = 21
@@ -647,6 +714,7 @@ why = "payloads and payload rows (task-d90)"
 checker = "replay"
 
 [[seed]]
+fixture = "5f9facddf75bda19"
 row = 21
 voters = 5
 seed = 2
@@ -657,6 +725,7 @@ why = "payloads and payload rows (task-d90)"
 checker = "replay"
 
 [[seed]]
+fixture = "8898b794fa5b7199"
 row = 21
 voters = 5
 seed = 7
@@ -667,6 +736,7 @@ why = "payloads and payload rows (task-d90)"
 checker = "replay"
 
 [[seed]]
+fixture = "f68627acc8b83d22"
 row = 21
 voters = 5
 seed = 10
@@ -677,6 +747,7 @@ why = "payloads and payload rows (task-d90)"
 checker = "replay"
 
 [[seed]]
+fixture = "c3b4352127df935d"
 row = 21
 voters = 5
 seed = 35
@@ -687,6 +758,7 @@ why = "payloads and payload rows (task-d90)"
 checker = "replay"
 
 [[seed]]
+fixture = "62a302a4d996743f"
 row = 22
 voters = 3
 seed = 37
@@ -697,6 +769,7 @@ why = "payloads and payload rows (task-d90)"
 checker = "replay"
 
 [[seed]]
+fixture = "b86caba51160c90f"
 row = 22
 voters = 5
 seed = 3
@@ -707,6 +780,7 @@ why = "payloads and payload rows (task-d90)"
 checker = "replay"
 
 [[seed]]
+fixture = "635a83760eb5e1c6"
 row = 22
 voters = 5
 seed = 5
@@ -717,6 +791,7 @@ why = "payloads and payload rows (task-d90)"
 checker = "replay"
 
 [[seed]]
+fixture = "b18297cd0639cd05"
 row = 22
 voters = 5
 seed = 31
@@ -727,6 +802,7 @@ why = "payloads and payload rows (task-d90)"
 checker = "replay"
 
 [[seed]]
+fixture = "901b1a58d09c60dd"
 row = 22
 voters = 5
 seed = 33
@@ -737,6 +813,7 @@ why = "payloads and payload rows (task-d90)"
 checker = "replay"
 
 [[seed]]
+fixture = "534b467025430b34"
 row = 21
 voters = 3
 seed = 1
@@ -747,6 +824,7 @@ why = "payloads and payload rows (task-d90)"
 checker = "replay"
 
 [[seed]]
+fixture = "97fa89931183e797"
 row = 21
 voters = 3
 seed = 3
@@ -757,6 +835,7 @@ why = "payloads and payload rows (task-d90)"
 checker = "replay"
 
 [[seed]]
+fixture = "4715330cd5b14d2b"
 row = 21
 voters = 3
 seed = 9
@@ -767,6 +846,7 @@ why = "payloads and payload rows (task-d90)"
 checker = "replay"
 
 [[seed]]
+fixture = "bfcb4e2e276d3b3d"
 row = 21
 voters = 3
 seed = 24
@@ -777,6 +857,7 @@ why = "payloads and payload rows (task-d90)"
 checker = "replay"
 
 [[seed]]
+fixture = "9171b5e9c1903a24"
 row = 21
 voters = 3
 seed = 33
@@ -787,6 +868,7 @@ why = "payloads and payload rows (task-d90)"
 checker = "replay"
 
 [[seed]]
+fixture = "3c34945c25c89011"
 row = 21
 voters = 5
 seed = 18
@@ -797,6 +879,7 @@ why = "payloads and payload rows (task-d90)"
 checker = "replay"
 
 [[seed]]
+fixture = "e50048a322f1bb51"
 row = 21
 voters = 5
 seed = 38
@@ -807,6 +890,7 @@ why = "payloads and payload rows (task-d90)"
 checker = "replay"
 
 [[seed]]
+fixture = "0ff61bd219b4b78f"
 row = 21
 voters = 3
 seed = 1
@@ -817,6 +901,7 @@ why = "payloads and payload rows (task-d90)"
 checker = "replay"
 
 [[seed]]
+fixture = "5fb738e1e41197bd"
 row = 21
 voters = 3
 seed = 5
@@ -827,6 +912,7 @@ why = "payloads and payload rows (task-d90)"
 checker = "replay"
 
 [[seed]]
+fixture = "249d5655365d35d8"
 row = 21
 voters = 3
 seed = 10
@@ -837,6 +923,7 @@ why = "payloads and payload rows (task-d90)"
 checker = "replay"
 
 [[seed]]
+fixture = "9628eb0957a2712e"
 row = 21
 voters = 3
 seed = 14
@@ -847,6 +934,7 @@ why = "payloads and payload rows (task-d90)"
 checker = "replay"
 
 [[seed]]
+fixture = "dcaf7e1fe594e27a"
 row = 21
 voters = 5
 seed = 14
@@ -857,6 +945,7 @@ why = "payloads and payload rows (task-d90)"
 checker = "replay"
 
 [[seed]]
+fixture = "58d88c5b0a7f407e"
 row = 21
 voters = 5
 seed = 23
@@ -867,6 +956,7 @@ why = "payloads and payload rows (task-d90)"
 checker = "replay"
 
 [[seed]]
+fixture = "1476be079b33e835"
 row = 21
 voters = 5
 seed = 27
@@ -877,6 +967,7 @@ why = "payloads and payload rows (task-d90)"
 checker = "replay"
 
 [[seed]]
+fixture = "2f10715d582a1562"
 row = 21
 voters = 3
 seed = 39
@@ -887,6 +978,7 @@ why = "payloads and payload rows (task-d90)"
 checker = "replay"
 
 [[seed]]
+fixture = "15410f215735ba4f"
 row = 21
 voters = 5
 seed = 608
@@ -897,6 +989,7 @@ why = "payloads and payload rows (task-d90)"
 checker = "replay"
 
 [[seed]]
+fixture = "6506ad0c24d56548"
 row = 21
 voters = 5
 seed = 370
@@ -907,6 +1000,7 @@ why = "payloads and payload rows (task-d90)"
 checker = "replay"
 
 [[seed]]
+fixture = "b1b985db2d9a81a1"
 row = 21
 voters = 5
 seed = 459
@@ -917,6 +1011,7 @@ why = "payloads and payload rows (task-d90)"
 checker = "replay"
 
 [[seed]]
+fixture = "a303a41cb385777e"
 row = 21
 voters = 5
 seed = 43
@@ -927,6 +1022,7 @@ why = "payloads and payload rows (task-d90)"
 checker = "replay"
 
 [[seed]]
+fixture = "2408160ac960b0ca"
 row = 21
 voters = 3
 seed = 798
@@ -937,6 +1033,7 @@ why = "payloads and payload rows (task-d90)"
 checker = "replay"
 
 [[seed]]
+fixture = "d92b60e6ada7b0fa"
 row = 21
 voters = 3
 seed = 864
@@ -947,6 +1044,7 @@ why = "payloads and payload rows (task-d90)"
 checker = "replay"
 
 [[seed]]
+fixture = "a475baa7c40f5434"
 row = 21
 voters = 3
 seed = 70
@@ -957,6 +1055,7 @@ why = "payloads and payload rows (task-d90)"
 checker = "replay"
 
 [[seed]]
+fixture = "ed0cb21da25fcbf1"
 row = 21
 voters = 3
 seed = 231
@@ -967,6 +1066,7 @@ why = "storage: batch, row or journal durability (#197, #302)"
 checker = "replay"
 
 [[seed]]
+fixture = "817b32074c95abf5"
 row = 21
 voters = 3
 seed = 260
@@ -977,6 +1077,7 @@ why = "storage: batch, row or journal durability (#197, #302)"
 checker = "replay"
 
 [[seed]]
+fixture = "c273423df788168c"
 row = 21
 voters = 5
 seed = 647
@@ -987,6 +1088,7 @@ why = "storage: batch, row or journal durability (#197, #302)"
 checker = "replay"
 
 [[seed]]
+fixture = "3da32c25ddae205c"
 row = 21
 voters = 3
 seed = 34
@@ -997,6 +1099,7 @@ why = "storage: batch, row or journal durability (#197, #302)"
 checker = "replay"
 
 [[seed]]
+fixture = "7eda58d235a92481"
 row = 21
 voters = 3
 seed = 39
@@ -1007,6 +1110,7 @@ why = "storage: batch, row or journal durability (#197, #302)"
 checker = "replay"
 
 [[seed]]
+fixture = "db99f868c900c72b"
 row = 21
 voters = 3
 seed = 26
@@ -1017,6 +1121,7 @@ why = "storage: batch, row or journal durability (#197, #302)"
 checker = "replay"
 
 [[seed]]
+fixture = "ff2e95a44a0628a0"
 row = 21
 voters = 3
 seed = 333
@@ -1027,6 +1132,7 @@ why = "storage: batch, row or journal durability (#197, #302)"
 checker = "replay"
 
 [[seed]]
+fixture = "629c052cd5e3bf87"
 row = 21
 voters = 5
 seed = 378
@@ -1037,6 +1143,7 @@ why = "storage: batch, row or journal durability (#197, #302)"
 checker = "replay"
 
 [[seed]]
+fixture = "c453ee2a97813145"
 row = 21
 voters = 5
 seed = 301
@@ -1047,6 +1154,7 @@ why = "storage: batch, row or journal durability (#197, #302)"
 checker = "replay"
 
 [[seed]]
+fixture = "08245c3ea005765c"
 row = 21
 voters = 5
 seed = 609
@@ -1057,6 +1165,7 @@ why = "storage: batch, row or journal durability (#197, #302)"
 checker = "replay"
 
 [[seed]]
+fixture = "ccdf7241f765e566"
 row = 21
 voters = 3
 seed = 974
@@ -1067,6 +1176,7 @@ why = "storage: batch, row or journal durability (#197, #302)"
 checker = "replay"
 
 [[seed]]
+fixture = "089ff7bf26c64b12"
 row = 21
 voters = 5
 seed = 518
@@ -1077,6 +1187,7 @@ why = "storage: batch, row or journal durability (#197, #302)"
 checker = "replay"
 
 [[seed]]
+fixture = "c0e3ed1c7d0ab469"
 row = 22
 voters = 5
 seed = 120
@@ -1087,24 +1198,29 @@ why = "storage: batch, row or journal durability and task-d98's early proposals"
 checker = "replay"
 
 [[seed]]
+fixture = "c435e6b9d50e0e30"
 row = 10
 voters = 3
 seed = 147
 observable = "a fast-set member's closure"
+fix = "task-d119"
 model = "not represented"
 why = "the fast path and possible-fast rule (decided at PRE-ACCEPT, path evidence)"
 checker = "replay"
 
 [[seed]]
+fixture = "b5b6c11fc33c8785"
 row = 9
 voters = 3
 seed = 275
 observable = "a payload held only in memory"
+fix_exception = "seeds.json names no task: found in sweep run 43661328636 against task-d100's relay"
 model = "not represented"
 why = "payloads and payload rows"
 checker = "replay"
 
 [[seed]]
+fixture = "635145050e036ac1"
 row = 9
 voters = 3
 seed = 73
@@ -1115,6 +1231,7 @@ why = "catch-up donors withholding decided records (#303, #307, #337)"
 checker = "replay"
 
 [[seed]]
+fixture = "ced4ba92be79a90d"
 row = 3
 voters = 3
 seed = 0
@@ -1125,6 +1242,7 @@ why = "catch-up donors withholding decided records (#303, #307, #337)"
 checker = "replay"
 
 [[seed]]
+fixture = "57da2c5d4672c631"
 row = 9
 voters = 3
 seed = 47
@@ -1135,6 +1253,7 @@ why = "catch-up donors withholding decided records (#303, #307, #337)"
 checker = "replay"
 
 [[seed]]
+fixture = "98d66c0236f305d0"
 row = 17
 voters = 3
 seed = 28
@@ -1145,6 +1264,7 @@ why = "catch-up donors withholding decided records (#303, #307, #337)"
 checker = "replay"
 
 [[seed]]
+fixture = "1a3a7464c28bbc6a"
 row = 10
 voters = 3
 seed = 27
@@ -1155,6 +1275,7 @@ why = "catch-up donors withholding decided records (#303, #307, #337)"
 checker = "replay"
 
 [[seed]]
+fixture = "f5d0882e7e31fb95"
 row = 12
 voters = 5
 seed = 36
@@ -1165,6 +1286,7 @@ why = "catch-up donors withholding decided records (#303, #307, #337)"
 checker = "replay"
 
 [[seed]]
+fixture = "8ae5cb44c68bf4a7"
 row = 12
 voters = 3
 seed = 22
@@ -1175,6 +1297,7 @@ why = "catch-up donors withholding decided records (#303, #307, #337)"
 checker = "replay"
 
 [[seed]]
+fixture = "eaffe367490b890c"
 row = 1
 voters = 3
 seed = 38
@@ -1185,6 +1308,7 @@ why = "catch-up donors withholding decided records (#303, #307, #337)"
 checker = "replay"
 
 [[seed]]
+fixture = "9b3f052e2e3d5667"
 row = 9
 voters = 3
 seed = 37
@@ -1195,6 +1319,7 @@ why = "catch-up donors withholding decided records (#303, #307, #337)"
 checker = "replay"
 
 [[seed]]
+fixture = "bb61b29ce0c3d20c"
 row = 9
 voters = 3
 seed = 73
@@ -1205,6 +1330,7 @@ why = "catch-up donors withholding decided records (#303, #307, #337)"
 checker = "replay"
 
 [[seed]]
+fixture = "831a10be08ada185"
 row = 3
 voters = 3
 seed = 0
@@ -1215,6 +1341,7 @@ why = "catch-up donors withholding decided records (#303, #307, #337)"
 checker = "replay"
 
 [[seed]]
+fixture = "bd888145758178dc"
 row = 9
 voters = 3
 seed = 47
@@ -1225,6 +1352,7 @@ why = "catch-up donors withholding decided records (#303, #307, #337)"
 checker = "replay"
 
 [[seed]]
+fixture = "5f164804d78e7c04"
 row = 17
 voters = 3
 seed = 28
@@ -1235,6 +1363,7 @@ why = "catch-up donors withholding decided records (#303, #307, #337)"
 checker = "replay"
 
 [[seed]]
+fixture = "5469ed1b6c96361f"
 row = 10
 voters = 3
 seed = 27
@@ -1245,6 +1374,7 @@ why = "catch-up donors withholding decided records (#303, #307, #337)"
 checker = "replay"
 
 [[seed]]
+fixture = "a637e45500fb64c8"
 row = 14
 voters = 3
 seed = 5
@@ -1255,6 +1385,7 @@ why = "catch-up donors withholding decided records (#303, #307, #337)"
 checker = "replay"
 
 [[seed]]
+fixture = "f9ee6c8f26c13c3f"
 row = 12
 voters = 5
 seed = 36
@@ -1265,6 +1396,7 @@ why = "catch-up donors withholding decided records (#303, #307, #337)"
 checker = "replay"
 
 [[seed]]
+fixture = "5af831b66a10c634"
 row = 10
 voters = 3
 seed = 2490
@@ -1275,6 +1407,7 @@ why = "the fast path and possible-fast rule (decided at PRE-ACCEPT, path evidenc
 checker = "replay"
 
 [[seed]]
+fixture = "f1629937a2fb971b"
 row = 21
 voters = 3
 seed = 1853
@@ -1285,6 +1418,7 @@ why = "payloads and payload rows"
 checker = "replay"
 
 [[seed]]
+fixture = "6887f2e1b7b511fa"
 row = 5
 voters = 3
 seed = 771
@@ -1296,6 +1430,7 @@ why = "the fast path and possible-fast rule (decided at PRE-ACCEPT, path evidenc
 checker = "replay"
 
 [[seed]]
+fixture = "889efc06c133f7e4"
 row = 21
 voters = 3
 seed = 469
@@ -1307,6 +1442,7 @@ why = "the fast path and possible-fast rule (decided at PRE-ACCEPT, path evidenc
 checker = "replay"
 
 [[seed]]
+fixture = "210ee3cf15ffbd68"
 row = 19
 voters = 3
 seed = 232
@@ -1318,6 +1454,7 @@ why = "storage: batch, row or journal durability (the fence and the journal, tas
 checker = "replay"
 
 [[seed]]
+fixture = "6d6732a6a2669f8b"
 row = 19
 voters = 3
 seed = 84
@@ -1329,6 +1466,7 @@ why = "storage: batch, row or journal durability (the fence and the journal, tas
 checker = "replay"
 
 [[seed]]
+fixture = "3a17a2273032273a"
 row = 19
 voters = 3
 seed = 36
@@ -1340,6 +1478,7 @@ why = "storage: batch, row or journal durability (the fence and the journal, tas
 checker = "replay"
 
 [[seed]]
+fixture = "9b4e4b12eff6baae"
 row = 23
 voters = 3
 seed = 946
@@ -1351,6 +1490,7 @@ why = "storage: batch, row or journal durability (the fence and the journal, tas
 checker = "replay"
 
 [[seed]]
+fixture = "d85f10e5aa40b6b4"
 row = 19
 voters = 5
 seed = 325
@@ -1361,6 +1501,7 @@ why = "storage: batch, row or journal durability (the fence and the journal, tas
 checker = "replay"
 
 [[seed]]
+fixture = "0137b28e50783bbd"
 row = 19
 voters = 3
 seed = 870
@@ -1371,6 +1512,7 @@ why = "storage: batch, row or journal durability (the fence and the journal, tas
 checker = "replay"
 
 [[seed]]
+fixture = "a5662606e2c5735d"
 row = 23
 voters = 3
 seed = 815
@@ -1381,6 +1523,7 @@ why = "storage: batch, row or journal durability (the fence and the journal, tas
 checker = "replay"
 
 [[seed]]
+fixture = "68d4c22560772884"
 row = 22
 voters = 5
 seed = 343
@@ -1391,6 +1534,7 @@ why = "storage: batch, row or journal durability (the fence and the journal, tas
 checker = "replay"
 
 [[seed]]
+fixture = "81ec959106f7ee66"
 row = 22
 voters = 5
 seed = 391
@@ -1401,6 +1545,7 @@ why = "storage: batch, row or journal durability (the fence and the journal, tas
 checker = "replay"
 
 [[seed]]
+fixture = "0b8437bb2005046f"
 row = 22
 voters = 5
 seed = 878
@@ -1411,6 +1556,7 @@ why = "storage: batch, row or journal durability (the fence and the journal, tas
 checker = "replay"
 
 [[seed]]
+fixture = "42ec3e35e0a6576d"
 row = 19
 voters = 3
 seed = 507
@@ -1419,11 +1565,13 @@ observable = "a decided command re-proposed"
 fix = "task-d125"
 model = "represented"
 why = "slow path: a COMMIT entry's omitted dependency (task-d125); `find507` finds it with the check off"
-witnesses = ["seed507-off", "seed507-on", "seed507-off-apalache", "seed507-on-apalache", "find507", "deep"]
+witnesses = ["seed507-off", "seed507-on", "seed507-off-apalache", "seed507-on-apalache", "find507"]
 checker = "model and replay"
-result = "fix off: `seed507-off`, its Apalache run and `find507` violate Safety; fix on: the `-on` runs and `deep` hold"
+result = "fix off: `seed507-off`, its Apalache run and `find507` violate Safety; fix on: the `-on` runs hold"
+case = "d125"
 
 [[seed]]
+fixture = "7e8daba8dc3826e3"
 row = 19
 voters = 3
 seed = 507
@@ -1432,11 +1580,13 @@ observable = "a decided command re-proposed"
 fix = "task-d125"
 model = "represented"
 why = "slow path: as the entry above, with task-d121's rule on"
-witnesses = ["seed507-off-rule", "seed507-on-rule", "deep-rule"]
+witnesses = ["seed507-off-rule", "seed507-on-rule"]
 checker = "model and replay"
-result = "fix off: `seed507-off-rule` violates Safety; fix on: `seed507-on-rule` and `deep-rule` hold"
+result = "fix off: `seed507-off-rule` violates Safety; fix on: `seed507-on-rule` holds"
+case = "d125"
 
 [[seed]]
+fixture = "6f0bf9163f863c22"
 row = 19
 voters = 3
 seed = 2564
@@ -1448,3 +1598,4 @@ why = "slow path: as seed 19/3/507 (task-d125)"
 witnesses = ["seed2564-off", "seed2564-on", "seed2564-off-apalache", "seed2564-on-apalache"]
 checker = "model and replay"
 result = "fix off: `seed2564-off` and its Apalache run violate Safety; fix on: the `-on` runs hold"
+case = "d125"
