@@ -37,7 +37,7 @@ Seed2564 ==
 Constants(check) ==
     /\ N = 3 /\ K = 2 /\ MaxBallot = 5 /\ Window = 1 /\ MaxRestarts = 0
     /\ CommitLinkCheck = check /\ DecideNothing = FALSE /\ CatchUp = FALSE
-    /\ RefusedCampaigns = TRUE /\ InstallerRule = FALSE /\ OwnLabel = FALSE
+    /\ RefusedCampaigns = TRUE /\ InstallerRule = FALSE /\ OwnLabel = FALSE /\ CodeTails = FALSE
     /\ Script = Seed2564
 
 CheckOff == Constants(FALSE)

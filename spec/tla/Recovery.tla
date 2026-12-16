@@ -74,7 +74,14 @@ CONSTANTS
     \* command, the acceptances at the highest label it reads; and the
     \* marker no longer demotes (task-d11's hazard is the relabelling).
     \* @type: Bool;
-    OwnLabel
+    OwnLabel,
+    \* The code's anchors (task-d12, leader.rs): a new leader's first
+    \* proposal depends on the recovered order's latest command it has not
+    \* executed, every command it holds committed that no other committed
+    \* one depends on, and the last command it executed; not on one
+    \* latest command alone (task-d134 step 2, Astra on #421).
+    \* @type: Bool;
+    CodeTails
 
 ASSUME K <= 4
 
@@ -146,8 +153,9 @@ VARIABLES
     \* report cut; Astra on #421).
     \* @type: Int -> (Int -> Set(Int));
     cut,
-    \* The last command a ballot's leader ordered (0 for none).
-    \* @type: Int -> Int;
+    \* What a ballot's leader's next proposal depends on: the last command
+    \* it ordered, or the anchors it started from.
+    \* @type: Int -> Set(Int);
     tail,
     \* Commands a client submitted.
     \* @type: Set(Int);
@@ -197,7 +205,7 @@ Init ==
     /\ edeps = [b \in Ballots |-> [c \in Cmds |-> {}]]
     /\ reporters = [b \in Ballots |-> {}]
     /\ cut = [v \in Voters |-> [b \in Ballots |-> {}]]
-    /\ tail = [b \in Ballots |-> 0]
+    /\ tail = [b \in Ballots |-> {}]
     /\ submitted = {}
     /\ restarts = 0
     /\ commitLinkRefusals = 0
@@ -216,8 +224,8 @@ Propose(c) ==
         /\ c \notin submitted
         /\ submitted' = submitted \cup {c}
         /\ propd' = [propd EXCEPT ![b] = @ \cup {c}]
-        /\ pdeps' = [pdeps EXCEPT ![b][c] = IF tail[b] = 0 THEN {} ELSE {tail[b]}]
-        /\ tail' = [tail EXCEPT ![b] = c]
+        /\ pdeps' = [pdeps EXCEPT ![b][c] = tail[b]]
+        /\ tail' = [tail EXCEPT ![b] = {c}]
         /\ UNCHANGED <<rec, exec, row, prom, sync, copyKind, copyDeps, pending, pnothing,
                        accepted, bound, kind, edeps, reporters, cut, restarts,
                        commitLinkRefusals, incompatible>>
@@ -433,11 +441,29 @@ LatestKnown(cand, entries, ed) ==
 
 Before(repr, c) == {r \in repr : r < c}
 
-\* A re-proposal's dependency: the re-proposal before it, or the latest.
-\* @type: (Set(Int), Int, Int) => Set(Int);
-ReproposalDeps(repr, t0, c) ==
+\* A re-proposal's dependency: the re-proposal before it, or the anchors.
+\* @type: (Set(Int), Set(Int), Int) => Set(Int);
+ReproposalDeps(repr, anchors, c) ==
     IF Before(repr, c) # {} THEN {Max(Before(repr, c))}
-    ELSE IF t0 = 0 THEN {} ELSE {t0}
+    ELSE anchors
+
+\* What the leader of a selection anchors its order at, `t0` its latest
+\* known command. With CodeTails, as `Leader::from_recovered` does when the
+\* candidate installs its own Sync: the latest it has not executed, the
+\* committed tails of its table (`CommandTable::committed_tails`, which
+\* leaves out what it executed) and the last command it executed
+\* (`last_executed`).
+\* @type: (Int, Int -> Int, Int -> Set(Int), Int) => Set(Int);
+Anchors(cand, kd, ed, t0) ==
+    IF ~CodeTails THEN (IF t0 = 0 THEN {} ELSE {t0})
+    ELSE
+      LET com == {c \in Cmds : /\ c \notin ExecSet(cand)
+                               /\ rec[cand][c].ph = COM \/ kd[c] = K_COM}
+          D(c) == IF rec[cand][c].ph = COM THEN rec[cand][c].deps ELSE ed[c]
+          comTails == {c \in com : \A d \in com : c \notin D(d)}
+          last == IF Len(exec[cand]) > 0 THEN {exec[cand][Len(exec[cand])]} ELSE {}
+          own == IF t0 # 0 /\ t0 \notin ExecSet(cand) THEN {t0} ELSE {}
+      IN own \cup comTails \cup last
 
 \* What v's report names undecided: its records below COMMIT.
 Undecided(v) == {c \in Cmds : IsUndecided(rec[v][c].ph)}
@@ -464,12 +490,19 @@ CampaignFrom(cand, b, Q) ==
                 /\ reporters' = [reporters EXCEPT ![b] = Q]
                 /\ cut' = [v \in Voters |-> IF v \in Q THEN [cut[v] EXCEPT ![b] = Undecided(v)]
                                             ELSE cut[v]]
-                /\ propd' = [propd EXCEPT ![b] = {c \in Cmds : kd[c] # K_NONE}]
+                \* With CodeTails the candidate re-proposes, and anchors its
+                \* order, once it installs its own Sync (Install, below).
+                /\ propd' = [propd EXCEPT ![b] =
+                               {c \in Cmds : kd[c] # K_NONE /\ (~CodeTails \/ c \notin repr)}]
                 /\ pdeps' = [pdeps EXCEPT ![b] =
-                               [c \in Cmds |-> IF c \in repr THEN ReproposalDeps(repr, t0, c)
-                                               ELSE ed[c]]]
+                               [c \in Cmds |-> IF c \in repr
+                                                 THEN IF CodeTails THEN {}
+                                                      ELSE ReproposalDeps(repr, Anchors(cand, kd, ed, t0), c)
+                                                 ELSE ed[c]]]
                 /\ pnothing' = [pnothing EXCEPT ![b] = {c \in Cmds : kd[c] = K_NOTHING}]
-                /\ tail' = [tail EXCEPT ![b] = IF repr # {} THEN Max(repr) ELSE t0]
+                /\ tail' = [tail EXCEPT ![b] = IF CodeTails THEN {}
+                                                ELSE IF repr # {} THEN {Max(repr)}
+                                                ELSE Anchors(cand, kd, ed, t0)]
                 /\ UNCHANGED <<commitLinkRefusals, incompatible>>
        ELSE /\ RefusedCampaigns
             /\ commitLinkRefusals' =
@@ -552,8 +585,22 @@ Install(v, b) ==
                                          /\ r2[c].ph # COM}]
     /\ prom' = [prom EXCEPT ![v] = b]
     /\ sync' = [sync EXCEPT ![v] = b]
-    /\ UNCHANGED <<exec, row, propd, pdeps, pnothing, accepted, bound, kind, edeps,
-                   reporters, cut, tail, submitted, restarts, commitLinkRefusals, incompatible>>
+    \* With CodeTails the candidate's own install is its activation
+    \* (`Leader::from_recovered`): it re-proposes and anchors its order
+    \* from its table as it stands then, which executions since the
+    \* campaign moved (Astra on #423).
+    /\ IF CodeTails /\ v = LeaderOf(b)
+       THEN \E t0 \in LatestKnown(v, {c \in Cmds : IsEntry(kind[b][c])}, edeps[b]) :
+              LET repr == {c \in Cmds : kind[b][c] \in {K_REPROP, K_NOTHING}}
+                  anc == Anchors(v, kind[b], edeps[b], t0)
+              IN /\ propd' = [propd EXCEPT ![b] = @ \cup repr]
+                 /\ pdeps' = [pdeps EXCEPT ![b] =
+                                [c \in Cmds |-> IF c \in repr THEN ReproposalDeps(repr, anc, c)
+                                                ELSE pdeps[b][c]]]
+                 /\ tail' = [tail EXCEPT ![b] = IF repr # {} THEN {Max(repr)} ELSE anc]
+       ELSE UNCHANGED <<propd, pdeps, tail>>
+    /\ UNCHANGED <<exec, row, pnothing, accepted, bound, kind, edeps,
+                   reporters, cut, submitted, restarts, commitLinkRefusals, incompatible>>
 
 \* A pending entry installs once its dependencies are at ACCEPT or
 \* executed here (task-d26). An ACCEPT entry's installation is this
@@ -647,4 +694,13 @@ Safety == NoReproposalOfDecided /\ OneDecision /\ OneOrder
 
 \* Witness: a campaign task-d125's check refused.
 NoCommitLinkRefusal == commitLinkRefusals = 0
+
+\* Witness (task-d134 step 2): a voter holds an acceptance naming two
+\* anchors and has forgotten one of them, the shape the residual starts
+\* from with the code's anchors. Violated where the bound reaches it.
+NoForgottenAnchor ==
+    ~\E v \in Voters, c \in Cmds :
+        /\ rec[v][c].ph = ACC
+        /\ Cardinality(rec[v][c].deps) >= 2
+        /\ \E d \in rec[v][c].deps : Forgotten(v, d)
 =============================================================================

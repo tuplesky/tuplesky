@@ -63,7 +63,7 @@ FinalBinds == Done => 3 \in bound
 Constants(check) ==
     /\ N = 3 /\ K = 2 /\ MaxBallot = 3 /\ Window = 1 /\ MaxRestarts = 0
     /\ CommitLinkCheck = check /\ DecideNothing = FALSE /\ CatchUp = FALSE
-    /\ RefusedCampaigns = TRUE /\ InstallerRule = FALSE /\ OwnLabel = FALSE
+    /\ RefusedCampaigns = TRUE /\ InstallerRule = FALSE /\ OwnLabel = FALSE /\ CodeTails = FALSE
     /\ Script = Seed507
 
 CheckOff == Constants(FALSE)

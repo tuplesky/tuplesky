@@ -133,6 +133,38 @@ module = "Regressions"
 config = "witness/restart-cut.cfg"
 expect = "holds"
 
+[[check]]
+name = "two-tails-on"
+set = "pr"
+tool = "tlc"
+module = "Regressions"
+config = "witness/two-tails-on.cfg"
+expect = "holds"
+
+[[check]]
+name = "two-tails-off"
+set = "pr"
+tool = "tlc"
+module = "Regressions"
+config = "witness/two-tails-off.cfg"
+expect = "holds"
+
+[[check]]
+name = "late-anchor"
+set = "pr"
+tool = "tlc"
+module = "Regressions"
+config = "witness/late-anchor.cfg"
+expect = "holds"
+
+[[check]]
+name = "forgotten-anchor"
+set = "pr"
+tool = "tlc"
+module = "Regressions"
+config = "witness/forgotten-anchor.cfg"
+expect = "holds"
+
 # The same two seeds, checked symbolically by Apalache to the script's length.
 [[check]]
 name = "seed507-off-apalache"
@@ -226,6 +258,16 @@ minutes = 20
 expect = "holds"
 
 [[check]]
+name = "deep-tails"
+set = "pr"
+tool = "tlc"
+module = "MC"
+config = "bounds/deep-tails.cfg"
+parallel = true
+minutes = 20
+expect = "holds"
+
+[[check]]
 name = "restarts"
 set = "weekly"
 tool = "tlc"
@@ -251,6 +293,16 @@ set = "weekly"
 tool = "tlc"
 module = "MC"
 config = "bounds/three-rule.cfg"
+parallel = true
+minutes = 90
+expect = "holds"
+
+[[check]]
+name = "three-tails"
+set = "weekly"
+tool = "tlc"
+module = "MC"
+config = "bounds/three-tails.cfg"
 parallel = true
 minutes = 90
 expect = "holds"
@@ -288,3 +340,16 @@ config = "bounds/w.cfg"
 parallel = true
 minutes = 30
 expect = "holds"
+
+# task-d134 step 2: the bound reaches the residual's starting shape with the
+# code's anchors (at the first successor past the bound, checked but not
+# expanded); `forgotten-anchor` takes it on.
+[[check]]
+name = "find-forgotten-anchor"
+set = "weekly"
+tool = "tlc"
+module = "MC"
+config = "bounds/find-forgotten-anchor.cfg"
+parallel = true
+minutes = 40
+expect = "violates:NoForgottenAnchor"
