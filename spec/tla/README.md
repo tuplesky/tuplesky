@@ -92,9 +92,9 @@ its history fails too.
   since a group's batch may reach the disk unacknowledged. An execution the
   crash loses goes back to the record it executed from: the acceptance, the
   Sync row's commit, or, for one caught up, the record catch-up replaced;
-  an ACCEPT entry of its Sync row it no longer holds as that entry's
-  acceptance at its synchronized ballot is pending again
-  (`Follower::resume_sync`). A
+  an ACCEPT entry of its Sync row whose execution or in-memory commit
+  the crash lost, and which it no longer holds as that entry's acceptance
+  at its synchronized ballot, is pending again (`Follower::resume_sync`). A
   live `Indeterminate` is `reconcile`'s read of the journal: durable, D moves
   on; not, the voter stops and restarts (design Section 5.4's fail-stop).
   The leader's own acceptance is its batch made durable; a follower's copy
@@ -190,9 +190,9 @@ for the bounds; Apalache 0.63.0). CI's runner has 4 cores too.
 | `deep`: task-d125 on, rule off, ballots 0-2, 14 steps | pr | holds (`Safety`, `Progress`) | 4.26M | 316 s |
 | `deep-rule`: as `deep`, rule on | weekly (pr until #424: it reaches exactly `deep`'s states, and the PR set outgrew its 45 min) | holds | 4.26M | 296 s |
 | `deep-tails`: as `deep`, with the code's anchors (`CodeTails`) | pr | holds | 4.51M | 346 s |
-| `storage`: `Env` {storage, early}, task-d125 on, a crash, ballots 0-2, 12 steps | pr | holds | 3.57M | 310 s |
+| `storage`: `Env` {storage, early}, task-d125 on, a crash, ballots 0-2, 12 steps | pr | holds | 3.53M | 313 s |
 | `find-hold`: `storage` with task-d98's commit hold off | pr | violates `ExecutedDecided` (found unaided) | 0.01M when found | 2 s |
-| Storage scripts: the early send at three voters (`early-three`) and five with the leader's crash after the third adoption (`early-five`), the hold off and on (`hold-off`, `hold-on`), an execution lost ahead of its durability (`behind`), a crash losing a caught-up execution under a Sync row's commit (`caught-crash`), a crash after installing a Sync (`behind-late`), a takeover's re-proposal (`takeover-early`, `takeover-executed`) | pr | holds; violates `ExecutedDecidedAtEnd` / holds; holds otherwise | 10 to 16 | 1 s each |
+| Storage scripts: the early send at three voters (`early-three`) and five with the leader's crash after the third adoption (`early-five`), the hold off and on (`hold-off`, `hold-on`), an execution lost ahead of its durability (`behind`), a crash losing a caught-up execution under a Sync row's commit (`caught-crash`), a crash after installing a Sync (`behind-late`, `commit-late`), a takeover's re-proposal (`takeover-early`, `takeover-executed`) | pr | holds; violates `ExecutedDecidedAtEnd` / holds; holds otherwise | 10 to 16 | 1 s each |
 | `find-d77`: `deep` with task-d77's carry off | pr | violates `NoReproposalOfDecided` (task-d77's shape, found unaided) | 0.91M when found | 21 s |
 | Calibration scripts: task-d77 (`d77-off`, `-on`), task-d80 pending (`d80-off`, `-on`, `-off-check`) and held (`d80-held-off`, `-on`), task-d33 (`d33-off`, `-on`) | pr | violates `NoReproposalOfDecided` / holds; violates `NoReproposalOfDecided` / holds / holds, refused; violates `XStillCommitted` / holds; violates `NoIncompatible` / holds | 14 to 27 | 1 to 2 s each |
 | `short`: task-d125 on, ballots 0-3, 12 steps | weekly | holds | 5.21M | 415 s |
@@ -369,7 +369,8 @@ record regardless of the Sync row). `behind-late` crashes just after the
 voter installs b1's Sync: its acceptance at b0 matches the entry's
 dependencies but is not the entry's acceptance at b1, so the entry is
 pending again and the voter commits it at b1 (Astra on #425; stuck
-before). `takeover-early` has b1's new leader re-propose a COMMIT entry it
+before). `commit-late` is the same with the commit held in memory and
+never executed (Astra's round 2). `takeover-early` has b1's new leader re-propose a COMMIT entry it
 has not executed: that batch makes the leadership ready, and the next
 command reaches node 0 before the leader accepts it; `takeover-executed`
 re-proposes nothing, since the leader executed the COMMIT, and the next

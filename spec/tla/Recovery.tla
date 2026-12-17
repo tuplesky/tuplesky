@@ -475,14 +475,16 @@ RestartKeeping(v, k) ==
           /\ exec' = [exec EXCEPT ![v] = kept]
           /\ row' = [row EXCEPT ![v] = [c \in Cmds |-> IF c \in lost THEN {} ELSE row[v][c]]]
           /\ dur' = [dur EXCEPT ![v] = k]
-          \* An ACCEPT entry of v's Sync row it held only as executed is
-          \* pending again, unless the record it goes back to is that
-          \* entry's acceptance at the synchronized ballot (an older
-          \* acceptance under the same dependencies is not: the restored
-          \* voter could not commit it at its ballot; `Follower::
-          \* resume_sync` queues every entry below COMMIT; Astra on #425).
+          \* An ACCEPT entry of v's Sync row it held only as executed, or
+          \* only as an in-memory commit, is pending again, unless the
+          \* record it goes back to is that entry's acceptance at the
+          \* synchronized ballot (an older acceptance under the same
+          \* dependencies is not: the restored voter could not commit it
+          \* at its ballot; `Follower::resume_sync` queues every entry
+          \* below COMMIT; Astra on #425, rounds 1 and 2).
           /\ pending' = [pending EXCEPT ![v] =
-                           @ \cup {c \in lost : /\ copyKind[v][c] = K_ACC
+                           @ \cup {c \in lost \cup {d \in Cmds : LostCommit(v, d)} :
+                                               /\ copyKind[v][c] = K_ACC
                                                /\ ~(/\ r3[c].ph >= ACC
                                                     /\ r3[c].deps = copyDeps[v][c]
                                                     /\ r3[c].bal = sync[v])}]

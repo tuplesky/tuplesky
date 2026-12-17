@@ -419,6 +419,14 @@ config = "witness/behind-late.cfg"
 expect = "holds"
 
 [[check]]
+name = "commit-late"
+set = "pr"
+tool = "tlc"
+module = "Storage"
+config = "witness/commit-late.cfg"
+expect = "holds"
+
+[[check]]
 name = "takeover-early"
 set = "pr"
 tool = "tlc"
