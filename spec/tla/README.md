@@ -11,7 +11,7 @@ to screen #312's beta candidates. The plan entry is
 | [`Recovery.tla`](Recovery.tla) | The model: state, actions, invariants. |
 | [`MC.tla`](MC.tla) | TLC's depth bound over `Recovery`. |
 | [`Scripted.tla`](Scripted.tla) | A history given as a script of `Recovery`'s actions, each of which must be enabled where the script takes it. |
-| [`witness/`](witness) | The scripts: seeds 19/3/507 and 19/3/2564's shapes, #312's case for the candidates, review's regressions (`Regressions.tla`: a late report's release, the record case with three commands, a restart between a late report and its install, a first proposal naming two anchors), and calibration's (`Calibration.tla`: task-d77's shape, seed 9/3/296's pending and held cases, seed 5/3/39's shape). |
+| [`witness/`](witness) | The scripts: seeds 19/3/507 and 19/3/2564's shapes, #312's case for the candidates, review's regressions (`Regressions.tla`: a late report's release, the record case with three commands, a restart between a late report and its install, a first proposal naming two anchors), calibration's (`Calibration.tla`: task-d77's shape, seed 9/3/296's pending and held cases, seed 5/3/39's shape), and the environment's (`Storage.tla`: the early send at three and five voters, the leader's crash after the third follower's adoption, task-d98's commit hold, an execution lost ahead of its durability). |
 | [`bounds/`](bounds) | TLC configurations of the bound runs. |
 | [`checks.toml`](checks.toml) | Every run CI makes, with the outcome it must have. |
 | [`calibration.toml`](calibration.toml) | Each seed protocol_sim keeps, classified against the model, with the runs that reproduce it (see Calibration). |
@@ -83,6 +83,35 @@ its history fails too.
 - A restart (at most `MaxRestarts`): commits not in the Sync row go back to
   the acceptance, and a voter that promised past its Sync rebuilds its report
   cut from the rows it restored undecided, as the code does.
+- With `Env`'s `"storage"` (task-d134 step 2, part 3), the executions'
+  durability apart from the executed order: `dur[v]` is D, how far the
+  journal holds v's execution groups (`executions_durable_through`), and
+  `Len(exec[v])` is E. A result is released at E (task-d90), a record
+  retires only once its execution is durable, so forgetting counts D, and a
+  crash keeps the executions through D and any prefix of those after it,
+  since a group's batch may reach the disk unacknowledged. An execution the
+  crash loses goes back to the record it executed from: the acceptance, the
+  Sync row's commit, or, for one caught up, the record catch-up replaced;
+  an ACCEPT entry of its Sync row whose execution or in-memory commit
+  the crash lost, and which it no longer holds as that entry's acceptance
+  at its synchronized ballot, is pending again (`Follower::resume_sync`). A
+  live `Indeterminate` is `reconcile`'s read of the journal: durable, D moves
+  on; not, the voter stops and restarts (design Section 5.4's fail-stop).
+  The leader's own acceptance is its batch made durable; a follower's copy
+  waits for it, and nothing commits until it is (task-d98's hold). A leader
+  that restarts, or a candidate, comes back following, as `early_ready`
+  makes it: the leadership's batch is found on restart. The ghost `seen`
+  keeps each voter's longest released order.
+- With `"early"` as well, `Leader::sends_early_to` exactly: C2's fast set is
+  a majority starting at the leader (as `early_proposal.rs` and
+  protocol_sim configure it), and once a proposal batch of the leadership
+  is durable (`ready`: the leader's own acceptance, or its activation,
+  which re-proposes every entry but a COMMIT it executed, taken as durable
+  at once, which only lets copies leave sooner), a command proposed after
+  it reaches at once each follower
+  with `1 + fast_eligible(v) < fast_size()`: node 2 alone at three voters,
+  every follower at five. A proposal made before that point keeps waiting
+  for its batch.
 
 ## What it leaves out
 
@@ -90,8 +119,15 @@ The fast path and the possible-fast rule (task-d34, d71, d78, d123), so no
 command is decided at PRE-ACCEPT; payloads, admission digests and task-d90's
 leave-out rule; the network as a bag of frames (a campaign's reports are
 read in one step, and every message arrives or not as a step's choice);
-the early send, the frontiers C <= M <= J and D <= E, storage prefixes and
-Section 5.4's axiom; task-d27's floor (rows are never trimmed); membership
+without `Env`, the early send, the execution frontier D <= E and storage
+prefixes; the checkpoint frontiers C <= M <= J, which the model does not
+need apart from J: a restart restores what the journal holds, whatever
+checkpoint the code replays it from, and the materialized frontier M
+(`CommitHold`, task-d86) moves no protocol state; a batch that fails or is
+fenced, a staged execution batch and a promise's durability (the 26
+storage seeds below need one of them); rows in flight apart from the
+records they write; Section 5.4's axiom and the peer store; task-d27's
+floor (rows are never trimmed); membership
 changes; and more than one conflict key, so the tails a release leaves
 (`CommandTable::release`) and the commands of other keys a command names.
 These are V1a's remaining scope (#381): a seed whose history needs them is
@@ -118,7 +154,13 @@ leaves it out and a witness keeps it to count refusals.
   decision (Section 4.9).
 - `OneDecision`: every decision of a command has the same dependencies.
 - `OneOrder`: execution is one order at every voter.
-- `Safety` is the three.
+- `ReleasedOrder`: every order a voter released (its longest executed
+  order, `seen`) agrees with every voter's executed and released orders,
+  so an execution a crash lost is executed again in the order it was
+  released (with `"storage"`; without it, `OneOrder` again).
+- `ExecutedDecided`: every command a voter executed was decided, a
+  majority's acceptance durable at some ballot.
+- `Safety` is the five.
 - `Progress`: some majority can bind a campaign at a fresh ballot, its
   candidate within task-d10's bound of each member: the domain can lead
   again once every voter is reachable.
@@ -142,25 +184,31 @@ for the bounds; Apalache 0.63.0). CI's runner has 4 cores too.
 | Witnesses: seeds 507 and 2564 (rule off and on), #312's case under each candidate (11 TLC runs) | pr | as expected | 13 to 16 each | 1 to 2 s each |
 | Regressions: a late report's release, the record case with three commands (rule off and on), a restart between a late report and its install (`restart-cut`) | pr | holds | 8 / 20 / 22 | 1 s each |
 | The code's anchors: a first proposal naming two (`two-tails-on`, `-off`), taken at activation (`late-anchor`), and the residual's start past the bound (`forgotten-anchor`) | pr | holds | 15 / 15 / 17 | 1 s each |
-| Seed 507's shape, Apalache to length 15 (check off / on) | pr | violates `Safety` / holds | | 97 s / 123 s |
-| Seed 2564's shape, Apalache to length 13 (check off / on) | pr | violates `Safety` / holds | | 70 s / 89 s |
+| Seed 507's shape, Apalache to length 15 (check off / on) | pr | violates `Safety` / holds | | 222 s / 291 s (97 / 123 before task-d33's overlay and `Env`) |
+| Seed 2564's shape, Apalache to length 13 (check off / on) | pr | violates `Safety` / holds | | 179 s / 231 s (70 / 89 before) |
 | `find507`: task-d125 off, ballots 0-2, 14 steps | pr | violates `Safety` (507's shape, found unaided) | 0.68M when found | 16 s |
-| `deep`: task-d125 on, rule off, ballots 0-2, 14 steps | pr | holds (`Safety`, `Progress`) | 4.26M | 261 s |
+| `deep`: task-d125 on, rule off, ballots 0-2, 14 steps | pr | holds (`Safety`, `Progress`) | 4.26M | 316 s |
 | `deep-rule`: as `deep`, rule on | weekly (pr until #424: it reaches exactly `deep`'s states, and the PR set outgrew its 45 min) | holds | 4.26M | 296 s |
-| `deep-tails`: as `deep`, with the code's anchors (`CodeTails`) | pr | holds | 4.51M | 280 s |
+| `deep-tails`: as `deep`, with the code's anchors (`CodeTails`) | pr | holds | 4.51M | 346 s |
+| `storage`: `Env` {storage, early}, task-d125 on, a crash, ballots 0-2, 12 steps | pr | holds | 3.53M | 313 s |
+| `find-hold`: `storage` with task-d98's commit hold off | pr | violates `ExecutedDecided` (found unaided) | 0.01M when found | 2 s |
+| Storage scripts: the early send at three voters (`early-three`) and five with the leader's crash after the third adoption (`early-five`), the hold off and on (`hold-off`, `hold-on`), an execution lost ahead of its durability (`behind`), a crash losing a caught-up execution under a Sync row's commit (`caught-crash`), a crash after installing a Sync (`behind-late`, `commit-late`), a takeover's re-proposal (`takeover-early`, `takeover-executed`) | pr | holds; violates `ExecutedDecidedAtEnd` / holds; holds otherwise | 10 to 16 | 1 s each |
 | `find-d77`: `deep` with task-d77's carry off | pr | violates `NoReproposalOfDecided` (task-d77's shape, found unaided) | 0.91M when found | 21 s |
 | Calibration scripts: task-d77 (`d77-off`, `-on`), task-d80 pending (`d80-off`, `-on`, `-off-check`) and held (`d80-held-off`, `-on`), task-d33 (`d33-off`, `-on`) | pr | violates `NoReproposalOfDecided` / holds; violates `NoReproposalOfDecided` / holds / holds, refused; violates `XStillCommitted` / holds; violates `NoIncompatible` / holds | 14 to 27 | 1 to 2 s each |
 | `short`: task-d125 on, ballots 0-3, 12 steps | weekly | holds | 5.21M | 415 s |
 | `short-rule`: as `short`, rule on | weekly | not run locally | | |
-| `restarts`: a restart and catch-up, ballots 0-2, 14 steps | weekly | holds | 9.70M | 922 s (beside other runs) |
-| `three`: 3 commands, a restart and catch-up, ballots 0-2, 13 steps | weekly | holds | 18.34M | 2,583 s (beside other runs) |
-| `three-rule`: as `three`, rule on | weekly | holds | 18.34M | 2,609 s (beside other runs) |
-| `three-tails`: as `three`, with the code's anchors | weekly | holds | 18.87M | 2,128 s |
-| `find-forgotten-anchor`: `three-tails`'s bound, for an acceptance naming two anchors at a voter that forgot one | weekly | violates `NoForgottenAnchor` (at the first successor past the 13-step bound, which TLC checks but does not expand) | 18.71M when found | 570 s |
+| `restarts`: a restart and catch-up, ballots 0-2, 14 steps | weekly | holds | 9.70M before; re-measuring (a restart re-queues a lost in-memory commit since #425's round 2) | 922 s (beside other runs) |
+| `three`: 3 commands, a restart and catch-up, ballots 0-2, 13 steps | weekly | holds | 18.34M before; re-measuring (a restart re-queues a lost in-memory commit since #425's round 2) | 2,583 s (beside other runs) |
+| `three-rule`: as `three`, rule on | weekly | holds | 18.34M before; re-measuring (a restart re-queues a lost in-memory commit since #425's round 2) | 2,609 s (beside other runs) |
+| `three-tails`: as `three`, with the code's anchors | weekly | holds | 18.87M before; re-measuring (a restart re-queues a lost in-memory commit since #425's round 2) | 2,128 s |
+| `find-forgotten-anchor`: `three-tails`'s bound, for an acceptance naming two anchors at a voter that forgot one | weekly | violates `NoForgottenAnchor` (at the first successor past the 13-step bound, which TLC checks but does not expand) | 18.71M when found before; re-measuring (a restart re-queues a lost in-memory commit since #425's round 2) | 570 s |
 | `installer`: the installer-side rule alone (task-d125 off), 14 steps, with `InstallWaitServed` and `LeaderNeverWaits` | weekly | holds | 4.26M | 260 s |
-| `installer-catchup`: the rule as built (task-d147), with task-d125's check, a restart and catch-up, 14 steps | weekly | holds | 9.70M | 694 s |
+| `installer-catchup`: the rule as built (task-d147), with task-d125's check, a restart and catch-up, 14 steps | weekly | holds | 9.70M before; re-measuring (a restart re-queues a lost in-memory commit since #425's round 2) | 694 s |
 | `w`: W alone (task-d125 off), 14 steps | weekly | holds | 4.24M | 299 s |
 | `find-d33`: `deep` with catch-up, refused campaigns counted and task-d33's overlay off, with `NoIncompatible` | weekly | holds (6.08M with the overlay on) | 6.03M | 330 s (3 workers) |
+| `storage-deep`: as `storage`, 13 steps | weekly | holds | 8.74M | 771 s |
+| `storage-catchup`: as `storage`, with catch-up, 13 steps | weekly | holds | 18.56M before; re-measuring (a restart re-queues a lost in-memory commit since #425's round 2) | 1,948 s |
+| `storage-five`: `Env` {storage, early} at five voters (every follower gets early copies), ballots 0-1, a crash, 11 steps | weekly | holds | 3.91M before; re-measuring (a restart re-queues a lost in-memory commit since #425's round 2) | 525 s |
 
 The runs with task-d121's rule on reach exactly the states the runs with it
 off reach. In this model the rule never fires: an ACCEPT entry's dependency
@@ -230,7 +278,10 @@ What the model does not reach is left to the Rust replay, as each entry's
     beyond that bound (6,028,088 states, 6,075,504 with the fix on).
 - **Not represented (131).** The seed's history needs what the model
   leaves out: payloads (44), the fast path and possible-fast rule (28),
-  storage durability, the fence and the journal (26), catch-up donors that
+  storage durability, the fence and the journal (26: a batch that failed or
+  was fenced, a staged execution batch, a promise's durability, or a row in
+  flight apart from its record; `Env`'s `"storage"` keeps executions durable
+  behind the executed order and crash prefixes of them, not these), catch-up donors that
   withhold decided records (16), and smaller groups (a campaign's reports
   read in one step, rows or a Sync in flight, a Sync row resumed after a
   restart, the frontiers and the donor's serving rule, the table's
@@ -282,3 +333,46 @@ of the ballot's quorum and never holds a candidate back (`installer`, and
 `installer-catchup` with task-d125's check, a restart and catch-up); a
 search of `installer` for a state where a voter waits finds one in 4 s, so
 the invariants are not vacuous.
+
+### Storage and the early send (task-d134 step 2, part 3)
+
+`Storage.tla`'s scripts replay `early_proposal.rs`. At three voters
+(`early-three`) no copy leaves before a proposal batch of the leadership is
+durable; after it, node 2, outside C2's fast set {0, 1}, adopts the next
+command at once, node 1 only once the leader's batch is durable, and two
+adoptions counting the leader's unwritten vote commit nothing. At five
+voters (`early-five`) every follower gets the copy at once; the leader
+crashes right after the third follower's adoption, so the command is
+decided and the leader never held it, and b1, bound from nodes 0, 1 and 4,
+carries it at ACCEPT under the dependencies it was decided with.
+
+task-d98's hold is what keeps that safe. With it off (`FixesOff`'s
+`"d98"`, the leader counting its own vote before its batch is durable),
+node 2 commits and executes the command over its early adoption, the
+leader crashes before writing its vote, and no majority ever accepted the
+command: `hold-off` scripts it and `find-hold` finds it unaided, both
+violating `ExecutedDecided`. With the hold on the commit is not enabled
+(`hold-on`).
+
+`behind` executes a command ahead of its durability (D < E), releasing
+its result, then crashes keeping none of the group: the record goes back
+to its acceptance, b1 carries it, and the voter executes it again in the
+order it released (`ReleasedOrder`). Node 2 meanwhile holds a
+promise-only journal (J > 0, D = E = 0). The bounded runs hold: `storage`
+and `storage-deep` at three voters, `storage-catchup` with catch-up, and `storage-five` at five voters, where
+every follower gets early copies. A crash can lose an execution catch-up
+made, which goes back to the record catch-up replaced, unless the voter's
+Sync row commits the command: `storage-catchup` first found the model
+dropping that commit and re-proposing a command decided at b0, which
+`caught-crash` now pins (it fails if the crash goes back to the replaced
+record regardless of the Sync row). `behind-late` crashes just after the
+voter installs b1's Sync: its acceptance at b0 matches the entry's
+dependencies but is not the entry's acceptance at b1, so the entry is
+pending again and the voter commits it at b1 (Astra on #425; stuck
+before). `commit-late` is the same with the commit held in memory and
+never executed (Astra's round 2). `takeover-early` has b1's new leader re-propose a COMMIT entry it
+has not executed: that batch makes the leadership ready, and the next
+command reaches node 0 before the leader accepts it; `takeover-executed`
+re-proposes nothing, since the leader executed the COMMIT, and the next
+command waits (Astra on #425).
+

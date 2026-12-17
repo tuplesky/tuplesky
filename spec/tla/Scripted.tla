@@ -24,6 +24,9 @@ Do(s) ==
       [] s.a = "Execute" -> Execute(s.v, s.c)
       [] s.a = "CatchUp" -> CatchUpStep(s.v, s.w)
       [] s.a = "Restart" -> Restart(s.v)
+      \* A crash that keeps the first s.c executions (Env's "storage").
+      [] s.a = "Crash" -> RestartKeeping(s.v, s.c)
+      [] s.a = "Durable" -> ExecDurable(s.v)
       [] s.a = "Campaign" -> CampaignFrom(s.v, s.b, s.q)
       [] s.a = "Report" -> LateReport(s.v, s.b)
       [] s.a = "Install" -> Install(s.v, s.b)
