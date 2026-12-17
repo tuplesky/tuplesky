@@ -211,8 +211,8 @@ pub struct DurableCadence {
     pub records: NonZeroU32,
 }
 
-/// How long a pipelined replay-backed projection holds the records it is
-/// owed before it commits them (task-d86): until `records` are pending,
+/// How long a pipelined projection holds the records it is owed before
+/// it commits them (task-d86): until `records` are pending,
 /// `wait` has passed since the first of them was, or something asks for
 /// the commit ([`JournaledStore::request_projection_commit`]), whichever
 /// comes first.
@@ -225,10 +225,14 @@ pub struct DurableCadence {
 /// projection and waits for a record asks for the next commit, so the
 /// hold bounds only what nobody waits on.
 ///
-/// Only under the replay profile, and only with a materializer: under
-/// `strict` every commit is the record's durability as well
-/// (design Section 17.3.4), and a store that materializes on the
-/// caller's thread commits when the caller lowers.
+/// Under either profile, and only with a materializer: a store that
+/// materializes on the caller's thread commits when the caller lowers.
+/// Under `strict` the commit the hold lets out is still durable
+/// (`Immediate`), and `Materialized` and the reader gate move only once
+/// it has synced, so a held record is one the journal holds durable and
+/// the projection shows later; a crash replays it from the journal, as
+/// it replays a commit that never returned (design Section 17.3.4, as
+/// task-d86's next step amends it).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CommitHold {
     /// Pending records at which the commit goes out whatever the time.
@@ -397,9 +401,6 @@ pub enum JournaledError {
     /// A checkpoint pointer is already queued for the journal worker and
     /// its outcome has not been taken (task-d66).
     CheckpointQueued,
-    /// A commit hold was asked of a projection under the strict profile,
-    /// where a commit is a record's durability (task-d86).
-    HoldUnderStrict,
 }
 
 /// Why a projection whose applied stamp names a record the journal does
@@ -445,9 +446,6 @@ impl fmt::Display for JournaledError {
             }
             JournaledError::CheckpointQueued => {
                 f.write_str("a checkpoint pointer is already queued for the journal")
-            }
-            JournaledError::HoldUnderStrict => {
-                f.write_str("a projection commit hold under the strict profile")
             }
         }
     }
@@ -4083,14 +4081,14 @@ impl<J: JournalEngine, E: LocalEngine> JournaledStore<J, E> {
     }
 
     /// Hold a pipelined projection's records for larger commits from now
-    /// on (task-d86), as `hold` bounds it. It applies under the replay
-    /// profile with a materializer, and nowhere else; refused over the
-    /// strict profile, where a held commit would hold a record's
-    /// durability.
+    /// on (task-d86), as `hold` bounds it. It applies to a store with a
+    /// materializer, under either profile. Under the strict profile every
+    /// commit the hold lets out is still durable, and `Materialized`
+    /// moves only once it has synced (Section 17.3.4, amended by
+    /// task-d86's next step): a held record is journal-durable and only
+    /// waits longer for its projection, and whatever waits on it asks for
+    /// the commit.
     pub fn hold_projection_commits(&mut self, hold: CommitHold) -> Result<(), JournaledError> {
-        if matches!(self.profile, ProjectionProfile::Strict) {
-            return Err(JournaledError::HoldUnderStrict);
-        }
         self.hold = Some(hold);
         Ok(())
     }
@@ -4203,13 +4201,10 @@ impl<J: JournalEngine, E: LocalEngine> JournaledStore<J, E> {
             .min()
     }
 
-    /// The hold, where it applies: a replay-backed projection with a
-    /// materializer.
+    /// The hold, where it applies: a projection with a materializer,
+    /// under either profile (task-d86).
     fn held_hold(&self) -> Option<CommitHold> {
-        match self.profile {
-            ProjectionProfile::Replay(_) if self.materializer.is_some() => self.hold,
-            _ => None,
-        }
+        self.hold.filter(|_| self.materializer.is_some())
     }
 
     /// Time a publication's steps on the calling thread with `clock` from
@@ -4364,10 +4359,7 @@ impl<J: JournalEngine, E: LocalEngine> JournaledStore<J, E> {
         // left the thread.
         let mut refused = Vec::new();
         let profile = self.profile;
-        let hold = match profile {
-            ProjectionProfile::Replay(_) => self.hold,
-            ProjectionProfile::Strict => None,
-        };
+        let hold = self.hold;
         let now = Instant::now();
         while let Some(done) = materializer.try_take() {
             let domain = done.domain();

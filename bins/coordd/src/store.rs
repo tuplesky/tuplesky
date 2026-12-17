@@ -737,19 +737,21 @@ pub fn open_storage_with(
                 root: show(&journal_root),
                 reason: format!("{e}"),
             })?;
-        // Larger projection commits, held for a bound of records and
-        // time or until something reading the projection asks (task-d86).
-        if let Some((records, wait)) = config.journal.projection_commit_hold() {
-            store
-                .hold_projection_commits(CommitHold {
-                    records: NonZeroU32::new(records).expect("checked nonzero"),
-                    wait,
-                })
-                .map_err(|e| StoreError::Refused {
-                    root: show(&journal_root),
-                    reason: format!("{e}"),
-                })?;
-        }
+    }
+    // Larger projection commits, held for a bound of records and time or
+    // until something reading the projection asks (task-d86), under
+    // either profile: under strict each commit the hold lets out is
+    // still durable.
+    if let Some((records, wait)) = config.journal.projection_commit_hold() {
+        store
+            .hold_projection_commits(CommitHold {
+                records: NonZeroU32::new(records).expect("checked nonzero"),
+                wait,
+            })
+            .map_err(|e| StoreError::Refused {
+                root: show(&journal_root),
+                reason: format!("{e}"),
+            })?;
     }
 
     let checkpoint_root = root_path(&config.state_directory, &config.state.checkpoints);
