@@ -252,27 +252,13 @@ TakeoverWaits ==
             /\ 2 \notin sentEarly[1] /\ ~Reached(0, 1, 2)
 
 (***************************************************************************)
-(* Astra's round 2 on #425: as `BehindLate`, but node 0 commits 1 in      *)
-(* memory and never executes it. Installing b1 skips the ACCEPT entry      *)
-(* while node 0 holds COMMIT; the crash takes it back to its acceptance   *)
-(* at b0, so the entry is pending again.                                   *)
+(* Astra's round 2 on #425: `BehindLate` without its step 5, so node 0   *)
+(* commits 1 in memory and never executes it. Installing b1 skips the     *)
+(* ACCEPT entry while node 0 holds COMMIT; the crash takes it back to its *)
+(* acceptance at b0, so the entry is pending again.                        *)
 (***************************************************************************)
 \* @type: Seq({a: Str, v: Int, w: Int, b: Int, c: Int, q: Set(Int)});
-CommitLate ==
-    << St("Propose", 0, 0, 1),
-       St("Accept", 0, 0, 1),
-       St("Accept", 1, 0, 1),
-       St("Commit", 0, 0, 1),
-       Camp(1, 1, {1, 2}),
-       St("Install", 1, 1, 0),
-       St("InstallEntry", 1, 0, 1),
-       St("Report", 0, 1, 0),
-       St("Install", 0, 1, 0),
-       St("Crash", 0, 0, 0),
-       St("InstallEntry", 0, 0, 1),
-       St("Commit", 0, 1, 1),
-       St("Execute", 0, 0, 1),
-       St("Durable", 0, 0, 0) >>
+CommitLate == SubSeq(BehindLate, 1, 4) \o SubSeq(BehindLate, 6, Len(BehindLate))
 
 RePendedCommit == step = 11 => rec[0][1].bal = 0 /\ 1 \in pending[0]
 
