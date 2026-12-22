@@ -151,9 +151,11 @@ fenced, a staged execution batch and a promise's durability (the 26
 storage seeds below need one of them); rows in flight apart from the
 records they write; Section 5.4's axiom and the peer store; task-d27's
 floor (rows are never trimmed); membership
-changes; and more than one conflict key, so the tails a release leaves
-(`CommandTable::release`) and the commands of other keys a command names.
-These are V1a's remaining scope (#381): a seed whose history needs them is
+changes; and the tails a release leaves (`CommandTable::release`), which
+feed only a follower's own pre-acceptance dependencies and so come with
+the fast path. The code gives every command one conflict key,
+`CONSERVATIVE_KEY`, so the model's one key is the code's.
+These are V1a's remaining scope (#427): a seed whose history needs them is
 checked by its Rust replay. Without `CodeTails` a command names its key's
 last predecessor only, as step 1 did; the runs with it are `deep-tails`,
 `three-tails` and the `two-tails` scripts.
