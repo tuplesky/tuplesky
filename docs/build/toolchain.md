@@ -17,6 +17,10 @@ candidates. Every deviation from a candidate is listed under
 | cargo-deny | 0.18.9 (sha256 in manifest) | `tools/manifest.toml` |
 | cargo-nextest | 0.9.99 (sha256 in manifest) | `tools/manifest.toml` |
 | mermaid-cli | 11.17.0 (npm lockfile integrity) | `tools/mermaid/package-lock.json` |
+| Verus | 0.2026.12.20.7c69201 (sha256 in manifest), proofs only | `tools/manifest.toml` |
+| Z3 | 4.16.0, the build Verus's archive carries (sha256 of the file in manifest), proofs only | `tools/manifest.toml` |
+| Rust toolchain for Verus | `1.100.1`, installed by rustup in the proof job; checks proofs and builds nothing that ships | `toolchain` of the `verus` entry in `tools/manifest.toml` |
+| verusfmt | 0.7.5 (sha256 in manifest), x86_64 only | `tools/manifest.toml` |
 
 Builds use `--locked` everywhere. `Cargo.lock` and `adapters/kine/go.sum` are
 committed; `cargo xtask check-deps` fails when either is missing, when a
@@ -96,6 +100,10 @@ and progress plumbing.
   production artifacts.
 * openssl, openssl-sys, native-tls and hyper-tls are forbidden anywhere in
   the resolved graph.
+* So are Verus's crates (`vstd`, `verus_builtin` and its macros): the proofs
+  reach them through Verus itself, under `cfg(verus_keep_ghost)`, which no
+  build sets (task-d137). No exception in the policy or in `deny.toml` was
+  needed.
 * Boundary constructors that cast plain data into a sealed capability
   (`VerifierToken::for_boundary`, `PeerProvenance::from_transport`) may appear
   in library sources only of the reviewed boundary crates (`coord-collector`,

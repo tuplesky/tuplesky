@@ -1,0 +1,133 @@
+# Everything the proofs take on trust, and what they leave to code Verus does
+# not check (task-d137). `scripts/ci/check_proofs.py trust` compares this list
+# with the sources both ways: an entry of either without the other fails the
+# proof job. Verus runs with `--no-cheating`, so an assumption can only be
+# inside an item marked `verus::trusted`, and those are listed too.
+#
+# `kind` is how the source says it:
+#   trusted                      an item, or a whole module, in which Verus
+#                                allows assumptions
+#   axiom, assume_specification  a statement taken as true
+#   uninterp                     a function the proofs name and do not define
+#   external_body                a body Verus does not read, whose contract is
+#                                taken as true; on a type, its fields are not
+#                                read
+#   external                     code Verus does not check and no proof uses
+#   external_type_specification  a type Verus reads the fields of
+#   precondition                 what a public function asks of its callers,
+#                                which Verus does not check yet
+
+[[trust]]
+file = "crates/coord-core/src/outbox/trusted.rs"
+kind = "trusted"
+names = ["module"]
+why = "the one module that holds assumptions; the rest of the outbox's proofs are checked"
+
+[[trust]]
+file = "crates/coord-core/src/outbox/trusted.rs"
+kind = "axiom"
+names = [
+    "axiom_barrier_id_ord",
+    "axiom_journal_seq_ord",
+    "axiom_journal_seq_obeys_partial_cmp",
+    "axiom_journal_seq_partial_cmp",
+    "axiom_journal_seq_cmp",
+    "axiom_epoch_obeys_partial_cmp",
+    "axiom_boot_id_obeys_eq",
+    "axiom_boot_id_eq",
+    "axiom_replica_incarnation_obeys_eq",
+    "axiom_replica_incarnation_eq",
+    "axiom_peer_id_obeys_eq",
+    "axiom_peer_id_eq",
+    "axiom_ballot_obeys_eq",
+    "axiom_ballot_eq",
+]
+why = "`==` and the order of identifiers are derived on their fields, so `==` is equality, the order is total, and a journal sequence orders as its number; Verus does not read a derive of a type outside its crate"
+
+[[trust]]
+file = "crates/coord-core/src/outbox/trusted.rs"
+kind = "assume_specification"
+names = ["LocalJournalSeq::ZERO", "Ballot::compare_same_epoch"]
+why = "`coord-types` is not proved: `ZERO` wraps 0, and the comparison is restated from its three lines"
+
+[[trust]]
+file = "crates/coord-core/src/outbox/trusted.rs"
+kind = "uninterp"
+names = ["number", "effect_of"]
+why = "a journal sequence's private number, and the `Effect` built from a send: the axioms and `effect` say all the proofs know of them"
+
+[[trust]]
+file = "crates/coord-core/src/outbox/trusted.rs"
+kind = "external_type_specification"
+names = [
+    "ReplicaIncarnation",
+    "LocalJournalSeq",
+    "ConfigurationEpoch",
+    "Digest32",
+    "DomainId",
+    "ReplicaId",
+    "Ballot",
+    "BootId",
+    "BarrierId",
+    "PeerId",
+    "EffectContext",
+    "PendingSend",
+    "Effect",
+]
+why = "the types of a send, as they are declared"
+
+[[trust]]
+file = "crates/coord-core/src/outbox/trusted.rs"
+kind = "external_body"
+names = [
+    "ExReplicaIncarnation",
+    "ExLocalJournalSeq",
+    "ExConfigurationEpoch",
+    "ExDigest32",
+    "ExDomainId",
+    "ExReplicaId",
+    "ExEffect",
+]
+why = "types whose fields the proofs do not need"
+
+[[trust]]
+file = "crates/coord-core/src/outbox/proof.rs"
+kind = "external_type_specification"
+names = ["StorageError", "StorageEvent", "ReleaseError", "Held", "Filed"]
+why = "the outbox's own types, as they are declared"
+
+[[trust]]
+file = "crates/coord-core/src/outbox.rs"
+kind = "trusted"
+names = ["PendingSend", "effect", "waiting_on"]
+why = "`PendingSend` because the trusted module names it; the two functions for their `external_body`"
+
+[[trust]]
+file = "crates/coord-core/src/outbox.rs"
+kind = "external_body"
+names = ["effect", "waiting_on"]
+why = "`effect` moves a send's four parts into `Effect::SendWhenDurable`; `waiting_on` is one `BTreeSet::range`, which vstd does not specify"
+
+[[trust]]
+file = "crates/coord-core/src/outbox.rs"
+kind = "external"
+names = ["pending"]
+why = "returns `impl Iterator`, which Verus does not support; it reads `held` and changes nothing"
+
+[[trust]]
+file = "crates/coord-core/src/outbox.rs"
+kind = "precondition"
+names = ["publish", "observe", "is_durable", "is_failed", "release", "held_to", "take_dropped"]
+why = "each asks for the outbox's invariant, which `new` establishes and every function keeps, and the fields are private; `publish` also asks that fewer than 2^64 - 1 sends were published in the boot"
+
+[[trust]]
+file = "crates/coord-core/src/lib.rs"
+kind = "trusted"
+names = ["byte_string", "effect"]
+why = "the trusted module names their types; neither has an assumption"
+
+[[trust]]
+file = "crates/coord-core/src/capability.rs"
+kind = "trusted"
+names = ["EstablishedResult", "ReleasedResult"]
+why = "`Effect` holds them, so the trusted module names them; neither has an assumption"
