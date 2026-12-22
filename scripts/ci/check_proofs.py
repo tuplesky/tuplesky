@@ -119,12 +119,25 @@ def enclosing_fn(code: str, at: int) -> str:
     return names[-1] if names else "?"
 
 
-# An attribute that takes an item out of what Verus checks, in the new
-# spelling (`verifier::name`) or the old (`verifier(name)`).
-UNCHECKED = re.compile(
-    r"\bverifier\s*(?:::|\()\s*(external\w*|assume_termination|exec_allows_no_decreases_clause)\b"
-    r"|\bverus\s*::\s*(trusted)\b"
-)
+# What takes an item out of what Verus checks, in whichever of Verus's
+# attributes says it: `verifier::name`, `verifier(name)`,
+# `verus_verify(name)` or `verus::trusted`.
+UNCHECKED = re.compile(r"\b(external\w*|assume_\w+|exec_allows_no_decreases_clause|trusted)\b")
+
+
+def unchecked_attributes(code: str) -> list[tuple[str, int, int]]:
+    """Each such word of the Verus attributes in ``code``, with where its
+    attribute's brackets start and end."""
+    found = []
+    for match in re.finditer(r"#\s*!?\s*(\[)", code):
+        start, end = match.start(1), balanced(code, match.start(1))
+        attribute = code[start:end]
+        # A contract is not an attribute's word.
+        while spec := re.search(r"\bverus_spec\s*(\()", attribute):
+            attribute = attribute[: spec.start()] + attribute[balanced(attribute, spec.start(1)):]
+        if re.search(r"\bverifier\b|\bverus(?:_verify)?\b", attribute):
+            found += [(word, start, end) for word in UNCHECKED.findall(attribute)]
+    return found
 
 
 # A source Verus may read more of than a plain build does: everything the
@@ -136,15 +149,10 @@ def trusted_in(text: str) -> list[tuple[str, str]]:
     """Each (kind, name) a source takes on trust or leaves to its callers."""
     code = code_only(text)
     found = []
-    for match in UNCHECKED.finditer(code):
-        kind = match.group(1) or match.group(2)
-        start = attribute_start(code, match.start())
-        if start is None:
-            found.append((kind, "?"))
-        elif re.search(r"#!\s*$", code[:start]):
+    for kind, start, end in unchecked_attributes(code):
+        if re.search(r"#\s*!\s*$", code[:start]):
             found.append((kind, "module"))
         else:
-            end = balanced(code, start)
             name = item_after(code, end)
             if kind == "external_type_specification":
                 # What the struct specifies, not the struct's own name.

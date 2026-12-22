@@ -25,6 +25,10 @@ verus! {
 pub struct ExSeq(pub ids::Seq);
 #[verifier(external_body)]
 fn old_spelling() {}
+#[cfg_attr(verus_keep_ghost, verus_verify(rlimit(2), external), verus_spec(ensures trusted()))]
+fn macro_spelling() {}
+#[verus_verify(rlimit(2))]
+fn checked() {}
 #[verifier::external]
 impl Outbox { }
 pub broadcast axiom fn axiom_order()
@@ -47,6 +51,7 @@ fn helper() {}
                 ("external_type_specification", "ids::Seq"),
                 ("external_body", "ExSeq"),
                 ("external_body", "old_spelling"),
+                ("external", "macro_spelling"),
                 ("external", "impl Outbox"),
                 ("axiom", "axiom_order"),
                 ("uninterp", "number"),
