@@ -375,9 +375,9 @@ macro_rules! operation {
     };
 }
 
-/// In place of [`effect`], where a harness looks at what is released and
-/// not at what it becomes (`a_release_takes_what_is_due` does): an effect
-/// of any kind.
+/// In place of [`effect`], where a harness looks at the orders released: an
+/// effect of any kind. `a_release_takes_what_is_due` calls the real one, and
+/// no harness checks what it returns.
 fn no_effect(send: PendingSend) -> Effect {
     core::mem::forget(send);
     Effect::RequestEntropy { request: 0 }
@@ -404,7 +404,8 @@ operation! {
 }
 
 operation! {
-    /// A release is what is due, taken from the outbox.
+    /// A release loses no send and repeats none: each is released, dropped
+    /// or still held.
     a_release_takes_what_is_due, any_outbox(1, [[1], [1]]), |outbox, _checked| {
         let held = outbox.held.len();
         let released = outbox.release(&any_ballot());
