@@ -241,40 +241,84 @@ def arguments(text: str) -> list[str]:
     return [part.strip() for part in parts if part.strip()]
 
 
+# What Verus sets for its own runs (rust_verify's driver.rs) and no build does.
+FLAG = re.compile(r"\bverus_(?:keep_ghost(?:_body)?|only|verify_core|no_vstd)\b")
+
+
+def enclosing_item(code: str, at: int) -> tuple[str, int, int]:
+    """The name of the innermost item whose braces ``at`` is inside, and where
+    the item starts and ends: the module, if none are."""
+    depth, brace = 0, None
+    for i in range(at - 1, -2, -1):
+        if i >= 0 and (depth or code[i] not in ";{}"):
+            depth += (code[i] in CLOSE) - (code[i] in OPEN)
+            depth = max(depth, 0)
+            continue
+        # Outside every bracket between here and ``at`` or the last brace.
+        if brace is not None:
+            if ITEM.match(code, attributes_end(code, i + 1)):
+                return item_after(code, i + 1), i + 1, balanced(code, brace)
+            brace = None
+        if i >= 0 and code[i] == "{":
+            brace = i
+        elif i >= 0 and code[i] == "}":
+            depth = 1
+    return "module", 0, len(code)
+
+
+def attributes_end(code: str, end: int) -> int:
+    """Where the attributes that start at ``end``, if any do, end."""
+    while attribute := re.compile(r"\s*#\s*(\[)").match(code, end):
+        end = balanced(code, attribute.start(1))
+    return end
+
+
 def differences(code: str, written: str) -> dict[str, str]:
     """The code that Verus and a build do not both read, other than the kinds
     above, as a digest for each function around some of it (or each item
     outside one): what Verus proves is then not quite what ships. For a
     `cfg!`, whose value anything after it may use, that is the whole function
-    around it."""
+    around it; for an inner attribute, the whole item it is inside; and for a
+    flag that is in neither, such as an argument of another macro, the same."""
     found: dict[str, str] = {}
-    for match in re.finditer(r"#\s*(\[)\s*(cfg|cfg_attr)\s*(\()|\bcfg!\s*(\()", code):
-        condition_at = match.start(3) if match.group(1) else match.start(4)
+    read = []
+    for match in re.finditer(r"#\s*(!?)\s*(\[)\s*(cfg|cfg_attr)\s*(\()|\bcfg\s*!\s*([(\[{])", code):
+        attribute, kind = match.group(2) is not None, match.group(3)
+        condition_at = match.start(4) if attribute else match.start(5)
         closed = balanced(code, condition_at)
+        end = balanced(code, match.start(2)) if attribute else closed
+        read.append((match.start(), end))
         inside = normalized(code[condition_at + 1:closed - 1])
-        if not re.search(r"\bverus_keep_ghost\b", inside):
+        if not FLAG.search(inside):
             continue
-        end = balanced(code, match.start(1)) if match.group(1) else closed
-        if match.group(2) is None:
+        if kind is None:
             stop = end
-        elif match.group(2) == "cfg_attr":
+        elif kind == "cfg_attr":
             condition, *attributes = arguments(inside)
             allowed = {"verus_keep_ghost": VERUS_ATTRIBUTE, "not(verus_keep_ghost)": BUILD_ATTRIBUTE}.get(condition)
             if allowed and all(allowed.fullmatch(attribute) for attribute in attributes):
                 continue
             stop = end
-        else:
+        elif not match.group(1):
             stop = attributed_end(code, end)
             if inside == "verus_keep_ghost" and GHOST_ITEM.match(normalized(code[end:stop])):
                 continue
+        if match.group(1):
+            name, start, stop = enclosing_item(code, match.start())
+            found[name] = found.get(name, "") + written[start:stop]
+            continue
         fn = [f for f in re.finditer(r"\bfn\s+(\w+)", code[: match.start()])]
         body = balanced(code, code.index("{", fn[-1].end())) if fn else 0
         around = match.start() < body
         name = fn[-1].group(1) if around else item_after(code, end)
         start = match.start()
-        if around and match.group(2) is None:
+        if around and kind is None:
             start, stop = fn[-1].start(), body
         found[name] = found.get(name, "") + written[start:stop]
+    for flag in FLAG.finditer(code):
+        if not any(start <= flag.start() < end for start, end in read):
+            name, start, stop = enclosing_item(code, flag.start())
+            found[name] = found.get(name, "") + written[start:stop]
     return {name: digest(text) for name, text in found.items()}
 
 

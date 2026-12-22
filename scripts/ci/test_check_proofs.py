@@ -248,6 +248,34 @@ fn f() {
         self.assertNotEqual(of("verus_keep_ghost"), of("verus_keep_ghost", "g()"))
         self.assertEqual(of("all(not(test), unix)"), {})
 
+    def test_every_place_the_flag_can_stand_is_read(self):
+        """Astra on #431: only `cfg!` with parentheses was read, and no inner
+        attribute. The last three are a macro's argument, `cfg_select!` and
+        another of the flags Verus sets."""
+        inner = "#![cfg(not(verus_keep_ghost))]"
+        for text, names in (
+            ("fn f() -> bool { cfg![verus_keep_ghost] }\nfn g() {}\n", ["f"]),
+            ("fn f() -> bool { cfg! { verus_keep_ghost } }\nfn g() {}\n", ["f"]),
+            ("fn f() -> bool { core::cfg ! (verus_keep_ghost) }\nfn g() {}\n", ["f"]),
+            (f"fn g() {{}}\nmod m {{ {inner} pub fn f() {{}} }}\n", ["m"]),
+            (f"mod m {{\n    fn g() {{}}\n    fn f(a: [u8; 4]) {{\n        {inner}\n        a;\n    }}\n}}\n", ["f"]),
+            (f"fn f() {{\n    g();\n    {{ {inner} }}\n}}\n", ["f"]),
+            (f"#[inline]\nimpl A for B {{\n    {inner}\n}}\n", ["impl A for B"]),
+            (f"//! A module.\n{inner}\nfn f() {{}}\n", ["module"]),
+            ("#![cfg_attr(not(verus_keep_ghost), allow(dead_code))]\nfn f() {}\n", ["module"]),
+            ("fn g() {}\nwhen!(verus_keep_ghost, fn f() {});\n", ["module"]),
+            ("fn f() -> u8 { cfg_select! { verus_keep_ghost => 1, _ => 2 } }\n", ["f"]),
+            ("fn f() -> bool { cfg!(verus_only) }\n", ["f"]),
+        ):
+            self.assertEqual(self.named(text), names, text)
+
+    def test_all_of_a_module_an_inner_attribute_leaves_out_is_compared(self):
+        def of(body: str) -> dict[str, str]:
+            text = f"mod m {{ #![cfg(not(verus_keep_ghost))] fn f() {{ {body} }} }}\n"
+            return cp.differences(cp.code_only(text), text)
+
+        self.assertNotEqual(of("a()"), of("b()"))
+
 
 class TrustTests(unittest.TestCase):
     def errors(self, source: str, trust: str) -> list[str]:
