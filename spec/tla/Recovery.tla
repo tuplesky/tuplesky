@@ -479,6 +479,9 @@ RestartKeeping(v, k) ==
     /\ \/ \E c \in Cmds : LostCommit(v, c)
        \/ Storage /\ dur[v] < Len(exec[v])
        \/ Storage /\ LeadsOrRuns(v)
+       \* A candidate holding its own report for its unbound ballot, which
+       \* the crash takes back (Astra on #430, round 2).
+       \/ Bag /\ prom[v] \notin bound /\ LeaderOf(prom[v]) = v /\ rep[prom[v]][v].has
     /\ k >= dur[v] /\ k <= Len(exec[v])
     /\ ~Storage => k = Len(exec[v])
     /\ LET kept == SubSeq(exec[v], 1, k)

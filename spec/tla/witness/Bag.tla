@@ -93,26 +93,25 @@ Executed ==
        St("Commit", 0, 0, 1),
        St("Execute", 0, 0, 1) >>
 StalePage == Executed \o << St("Crash", 0, 0, 0) >>
-PageDisabled == Done => exec[0] = <<>> /\ ~ENABLED CatchUpStep(2, 0)
+\* Before the crash too, while node 0 still holds the execution in memory
+\* (Astra on #430, round 2): a live read would serve it there.
+PageDisabled ==
+    /\ step = Len(Executed) + 1 => exec[0] = <<1>> /\ dur[0] = 0 /\ ~ENABLED CatchUpStep(2, 0)
+    /\ Done => exec[0] = <<>> /\ ~ENABLED CatchUpStep(2, 0)
 DurablePage == Executed \o << St("Durable", 0, 0, 0), St("Crash", 0, 0, 1), Page(2, 0) >>
 DurablePageEnd == Done => exec[0] = <<1>> /\ exec[2] = <<1>>
 
 (***************************************************************************)
 (* A candidate's crash before its selection (storage too, Astra on #430). *)
-(* As in `stale-report`, node 1 promises b1 to itself and node 2 to it,   *)
-(* then node 1 executes command 1 and crashes. It restores no campaign    *)
-(* (`Follower::restore` resumes only a bound decision) and cannot promise *)
-(* b1 again, so no selection of b1 counts its report.                      *)
+(* Node 1 promises b1 to itself and node 2 to it, and node 1 crashes with *)
+(* nothing else to lose. It restores no campaign (`Follower::restore`     *)
+(* resumes only a bound decision) and cannot promise b1 again, so no      *)
+(* selection of b1 counts its report.                                      *)
 (***************************************************************************)
 \* @type: Seq({a: Str, v: Int, w: Int, b: Int, c: Int, q: Set(Int)});
 CrashedCandidate ==
-    << St("Propose", 0, 0, 1),
-       St("Accept", 0, 0, 1),
-       St("Accept", 1, 0, 1),
-       Pr(1, 1, 1),
+    << Pr(1, 1, 1),
        Pr(2, 1, 1),
-       St("Commit", 1, 0, 1),
-       St("Execute", 1, 0, 1),
        St("Crash", 1, 0, 0) >>
 SelectionGone ==
     Done => /\ prom[1] = 1 /\ ~rep[1][1].has
