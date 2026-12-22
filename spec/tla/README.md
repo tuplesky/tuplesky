@@ -215,6 +215,8 @@ for the bounds; Apalache 0.63.0). CI's runner has 4 cores too.
 | `deep-tails`: as `deep`, with the code's anchors (`CodeTails`) | pr | holds | 4.51M | 346 s |
 | `storage`: `Env` {storage, early}, task-d125 on, a crash, ballots 0-2, 12 steps | pr | holds | 3.53M | 313 s |
 | `find-hold`: `storage` with task-d98's commit hold off | pr | violates `ExecutedDecided` (found unaided) | 0.01M when found | 2 s |
+| `bag`: `Env` {bag}, task-d125 on, ballots 0-2, 14 steps (a campaign takes a step for each promise and one to select) | pr | holds | 2.20M | 171 s |
+| Bag scripts: a selection reading a report older than its reporter (`stale-report`), a promise whose report it never reads (`lost-report`), a catch-up page arriving after its donor's crash (`stale-page`) | pr | holds | 9 to 10 | 1 s each |
 | Storage scripts: the early send at three voters (`early-three`) and five with the leader's crash after the third adoption (`early-five`), the hold off and on (`hold-off`, `hold-on`), an execution lost ahead of its durability (`behind`), a crash losing a caught-up execution under a Sync row's commit (`caught-crash`), a crash after installing a Sync (`behind-late`, `commit-late`), a takeover's re-proposal (`takeover-early`, `takeover-executed`) | pr | holds; violates `ExecutedDecidedAtEnd` / holds; holds otherwise | 10 to 16 | 1 s each |
 | `find-d77`: `deep` with task-d77's carry off | pr | violates `NoReproposalOfDecided` (task-d77's shape, found unaided) | 0.91M when found | 21 s |
 | Calibration scripts: task-d77 (`d77-off`, `-on`), task-d80 pending (`d80-off`, `-on`, `-off-check`) and held (`d80-held-off`, `-on`), task-d33 (`d33-off`, `-on`) | pr | violates `NoReproposalOfDecided` / holds; violates `NoReproposalOfDecided` / holds / holds, refused; violates `XStillCommitted` / holds; violates `NoIncompatible` / holds | 14 to 27 | 1 to 2 s each |
@@ -232,6 +234,7 @@ for the bounds; Apalache 0.63.0). CI's runner has 4 cores too.
 | `storage-deep`: as `storage`, 13 steps | weekly | holds | 8.74M | 771 s |
 | `storage-catchup`: as `storage`, with catch-up, 13 steps | weekly | holds | 18.44M | 2,661 s on CI (full run, Dec 22) |
 | `storage-five`: `Env` {storage, early} at five voters (every follower gets early copies), ballots 0-1, a crash, 11 steps | weekly | holds | 3.87M | 1,408 s on CI (weekly run, Dec 21) |
+| `bag-storage`: `Env` {storage, bag}, with catch-up, a crash, ballots 0-2, 14 steps | weekly | holds | 13.62M | 1,482 s |
 
 The runs with task-d121's rule on reach exactly the states the runs with it
 off reach. In this model the rule never fires: an ACCEPT entry's dependency
@@ -398,4 +401,28 @@ has not executed: that batch makes the leadership ready, and the next
 command reaches node 0 before the leader accepts it; `takeover-executed`
 re-proposes nothing, since the leader executed the COMMIT, and the next
 command waits (Astra on #425).
+
+### The network as a bag (task-d134 step 2, part 4)
+
+`Bag.tla`'s scripts take the bag's three cases. In `stale-report` node 1
+promises b1 reporting command 1 at ACCEPT, then learns its decision at b0
+and executes it; the selection reads the report as sent, and carries 1 at
+COMMIT because its candidate, node 1, executed it (task-d77 reads the
+candidate as it is). In `lost-report` node 2 promises b1 and the selection
+never reads its report; node 2 still installs b1's Sync and keeps its
+acceptance, which the selection carries from the others. In `stale-page`
+node 0 executes command 1 ahead of its durability and serves it; it
+crashes and loses the execution, the page reaches node 2 after the crash,
+node 2 executes 1 under the row node 0 released it with, and node 0
+executes it again in the same order. A page carries only what its donor
+released, and the donor released only what it executed from a commit, so
+what a stale page brings is decided, in the order every voter executes.
+The bounded runs hold: `bag` (2.20M states to 14 steps; with a campaign
+spread over its promises and selection it reaches fewer states than
+`deep` at the same depth) and `bag-storage` (13.62M, with a crash and
+catch-up). With `Env` without "bag", the runs reach the states they did
+(`deep` 4,259,286, `deep-tails` 4,509,058, `storage` 3,529,292). The
+bag's two campaign steps are kept out of `Scripted.tla`'s `Do`, in
+`Bag.tla`'s `BagNext`: in `Do` they doubled Apalache's time on the seed
+scripts, which never take them.
 
