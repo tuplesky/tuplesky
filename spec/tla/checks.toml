@@ -782,3 +782,58 @@ config = "bounds/find-d33.cfg"
 parallel = true
 minutes = 40
 expect = "holds"
+
+[[check]]
+name = "fast"
+set = "pr"
+tool = "tlc"
+module = "MC"
+config = "bounds/fast.cfg"
+parallel = true
+minutes = 20
+expect = "holds"
+
+[[check]]
+name = "fast-deep"
+set = "weekly"
+tool = "tlc"
+module = "MC"
+config = "bounds/fast-deep.cfg"
+parallel = true
+minutes = 60
+expect = "holds"
+
+[[check]]
+name = "find-pf"
+set = "pr"
+tool = "tlc"
+module = "MC"
+config = "bounds/find-pf.cfg"
+parallel = true
+minutes = 10
+expect = "violates:Safety"
+
+[[check]]
+name = "fast-kept"
+set = "pr"
+tool = "tlc"
+module = "Fast"
+config = "witness/fast-kept.cfg"
+expect = "violates:NotDone"
+
+[[check]]
+name = "fast-lost"
+set = "pr"
+tool = "tlc"
+module = "Fast"
+config = "witness/fast-lost.cfg"
+expect = "violates:Safety"
+
+[[check]]
+name = "fast-reordered"
+set = "pr"
+tool = "tlc"
+module = "Fast"
+config = "witness/fast-reordered.cfg"
+expect = "violates:NotDone"
+
