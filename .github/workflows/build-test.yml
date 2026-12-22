@@ -147,11 +147,17 @@ jobs:
     # kept seeds, types the model with Apalache, replays the witnesses
     # (seeds 19/3/507 and 19/3/2564's shapes, #312's case for the beta
     # candidates) and runs the short bound; the weekly full run adds the
-    # deeper bounds. spec/tla/checks.toml lists every run with the outcome
-    # it must have and its time.
-    name: model (TLA+)
+    # deeper bounds, split over four jobs (`--shard`, balanced by each run's
+    # limit): one job ran out of its 300 minutes once task-d134's storage
+    # bounds joined the set. spec/tla/checks.toml lists every run with the
+    # outcome it must have and its time.
+    name: model (TLA+)${{ inputs.full && format(' {0}/4', matrix.shard) || '' }}
     runs-on: ubuntu-24.04
     timeout-minutes: ${{ inputs.full && 300 || 75 }}
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: ${{ fromJSON(inputs.full && '[1, 2, 3, 4]' || '[1]') }}
     steps:
       - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
         with:
@@ -178,7 +184,9 @@ jobs:
       - name: Verify their versions
         run: cargo xtask check-tools --models
       - name: Check the model
-        run: python3 scripts/ci/check_model.py --set ${{ inputs.full && 'all' || 'pr' }}
+        run: >-
+          python3 scripts/ci/check_model.py --set ${{ inputs.full && 'all' || 'pr' }}
+          --shard ${{ matrix.shard }}/${{ inputs.full && 4 || 1 }}
 
   proofs:
     # task-d137: the Verus proofs (proofs/README.md). Everything the proofs

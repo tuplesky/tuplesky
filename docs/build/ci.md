@@ -149,8 +149,11 @@ tools only, so neither downloads the other's.
 be found. A pull request runs the `pr` set: Apalache's type check, the
 witnesses (TLC replays each script; Apalache checks seeds 19/3/507 and
 19/3/2564's shapes symbolically) and the short bound. The weekly full run
-(`full: true`) runs every set, the deeper bounds included, under a longer
-timeout. The README records each run's states and time.
+(`full: true`) runs every set, the deeper bounds included, split over four
+jobs (`model (TLA+) K/4`, `check_model.py --shard K/4`): each takes the
+runs `shards()` gives it, balanced by each run's limit in `checks.toml`, and
+the type check runs in the first. One job of 300 minutes no longer held the
+set once task-d134's storage bounds joined it. The README records each run's states and time.
 
 ### The proof job (task-d137)
 
