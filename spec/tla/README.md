@@ -175,6 +175,21 @@ its history fails too.
   when it recorded the leader under another store. `FixesOff`'s
   `"peers"` takes the peer store away. Without `"wipe"` no voter is
   wiped: Section 5.4 is the model's assumption, as it is the proof's.
+- With `"reads"` (task-d134 step 2, part 7), the leader read barrier
+  (`reads.rs`, task-d50, design Section 6.3) for one current read. It
+  arrives at a ballot's leader that is leading and has proposed in it
+  (`Leader::read_index`), with its index: every command the ballot
+  proposed so far, the activation's re-proposals of its Sync's entries
+  among them, behind which earlier ballots' decisions are ordered
+  (task-d06). A confirmation round started after it arrived confirms it
+  when a majority, the leader among them, still holds the leader's
+  ballot; once everything below its index has executed at the leader
+  (`executed_below`), it is answered from the leader's executed order.
+  `ReadsSeeAnswered`, in `Safety`, requires that the answer holds every
+  command some voter had executed when the read arrived (a write whose
+  caller could have had its answer by then) and is a prefix of every
+  voter's order. `FixesOff`'s `"confirm"` drops the round and `"index"`
+  the wait.
 
 ## What it leaves out
 
@@ -193,7 +208,11 @@ storage seeds below need one of them); rows in flight apart from the
 records they write; without `Env`'s `"wipe"`, any wipe (Section 5.4's
 axiom), and with it storage, the bag and the fast path; task-d27's
 floor (rows are never trimmed); membership
-changes. The code gives every command one conflict key,
+changes; and the collector apart from what it learns. A collector learns
+a decision through `VoteSet` (`learned_by`, `learned_slow_by`), the rule
+the model's `Decided` is, so `OneDecision` is what any collector learns;
+its retries, admission and capacity are collector-v1's (task-d133), with
+its rule tests and mutants, and TIP-0002's Ring 3 proof (V3b). The code gives every command one conflict key,
 `CONSERVATIVE_KEY`, so the model's one key is the code's.
 These are V1a's remaining scope (#427): a seed whose history needs them is
 checked by its Rust replay. Without `CodeTails` a command names its key's
@@ -263,7 +282,9 @@ for the bounds; Apalache 0.63.0). CI's runner has 4 cores too.
 | `find-pf`: `fast`'s bound with the possible-fast rule off (`FixesOff` {"pf"}) | pr | violates `Safety` (a fast decision re-proposed, found unaided) | 733 when found | 2 s |
 | Fast-path scripts: a fast decision kept (`fast-kept`) and lost without the rule (`fast-lost`), two pre-acceptances out of order adopted in the member's order (`fast-reordered`); Astra's round 1 on #432: a kept pre-acceptance demoted (`pre-demoted`), an empty takeover (`empty-takeover`), a fast decision committed only where adopted (`fast-commit-adopted`), a duplicate synchronization (`duplicate-sync`) | pr | violates `Safety` for `fast-lost`; the others run to their end | 5 to 10 | 1 s each |
 | `find-wipe`: `deep`'s bound with `Env` {wipe} and the peer store on | pr | violates `Safety` (a voter wiped before any peer recorded its store: first contact, found unaided in 7 steps) | 0.02M when found | 3 s |
-| Wipe scripts: a wiped reporter (`wipe-reporter-on`, `-off`) and candidate (`wipe-candidate-on`, `-off`) whose store a peer recorded, a wiped reporter on first contact (`wipe-first-contact`), a late install after a refused reply (`late-install`) a wiped leader's bound ballot (`wiped-leader`) and the genesis leader wiped (`genesis-wipe`) | pr | holds, refused / violates `Safety` (both); violates `Safety`; the last three hold | 5 to 21 | 1 s each |
+| Wipe scripts: a wiped reporter (`wipe-reporter-on`, `-off`) and candidate (`wipe-candidate-on`, `-off`) whose store a peer recorded, a wiped reporter on first contact (`wipe-first-contact`), a late install after a refused reply (`late-install`), a wiped leader's bound ballot (`wiped-leader`) and the genesis leader wiped (`genesis-wipe`) | pr | holds, refused / violates `Safety` (both); violates `Safety`; the last three hold | 5 to 21 | 1 s each |
+| `find-index`: `deep`'s bound with `Env` {reads} and the read barrier's wait for its index off (`FixesOff` {"index"}) | pr | violates `Safety` (a leader answers before executing a command a follower executed, found unaided in 9 steps) | 0.04M when found | 7 s |
+| Read scripts: a read at a deposed leader, with the confirmation round (`stale-read-on`, never confirmed) and without it (`stale-read-off`), and at the current leader (`current-read`) | pr | holds; violates `Safety`; holds | 18 to 21 | 1 s each |
 | Storage scripts: the early send at three voters (`early-three`) and five with the leader's crash after the third adoption (`early-five`), the hold off and on (`hold-off`, `hold-on`), an execution lost ahead of its durability (`behind`), a crash losing a caught-up execution under a Sync row's commit (`caught-crash`), a crash after installing a Sync (`behind-late`, `commit-late`), a takeover's re-proposal (`takeover-early`, `takeover-executed`) | pr | holds; violates `ExecutedDecidedAtEnd` / holds; holds otherwise | 10 to 16 | 1 s each |
 | `find-d77`: `deep` with task-d77's carry off | pr | violates `NoReproposalOfDecided` (task-d77's shape, found unaided) | 0.91M when found | 21 s |
 | Calibration scripts: task-d77 (`d77-off`, `-on`), task-d80 pending (`d80-off`, `-on`, `-off-check`) and held (`d80-held-off`, `-on`), task-d33 (`d33-off`, `-on`) | pr | violates `NoReproposalOfDecided` / holds; violates `NoReproposalOfDecided` / holds / holds, refused; violates `XStillCommitted` / holds; violates `NoIncompatible` / holds | 14 to 27 | 1 to 2 s each |
@@ -562,4 +583,19 @@ table, so its next proposal depends on nothing (`genesis-wipe`). A wipe also cle
 A voter that comes back as a new generation through membership (task-d41)
 does so under a new incarnation, which membership's absence from the
 model leaves out.
+
+### The read barrier (task-d134 step 2, part 7)
+
+`Reads.tla`'s scripts take the barrier's case. Command 1 is decided at
+b0 and executed by nodes 0 and 1; node 1 wins b1 from nodes 1 and 2 and
+decides and executes command 2 after it. Node 0 never heard of b1. A
+read arriving at node 0 for b0 has index {1}, which node 0 executed, so
+only the confirmation round stands between it and an answer without
+command 2: no majority holds b0 any longer, and the round never confirms
+(`stale-read-on`); with no round (`stale-read-off`) node 0 answers
+`<<1>>` and `ReadsSeeAnswered` fails. The same read at node 1 for b1 is
+confirmed by nodes 1 and 2 and answered with both commands
+(`current-read`). With the wait for the index off, `find-index` finds a
+leader answering before it executed a command a follower had executed,
+unaided in 9 steps.
 
