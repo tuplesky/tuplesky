@@ -108,7 +108,7 @@ CONSTANTS
     Env
 
 ASSUME K <= 4
-ASSUME FixesOff \subseteq {"d77", "d80", "d33", "d98", "pf", "peers", "confirm", "index", "d34"}
+ASSUME FixesOff \subseteq {"d77", "d80", "d33", "d98", "pf", "peers", "confirm", "index", "d34", "d71", "d78", "d123"}
 ASSUME Env \subseteq {"storage", "early", "bag", "fast", "wipe", "reads"}
 \* A wipe is modelled with the live network and without storage so far.
 ASSUME "wipe" \in Env => "storage" \notin Env /\ "bag" \notin Env /\ "fast" \notin Env
@@ -888,12 +888,13 @@ AfterC(Px, C, c) == {u \in Px.e \cup C : c \in SelBefore(Px, C, u)}
 \* The member's records before c, read along dependencies, stopped at a
 \* command the selection holds at COMMIT (task-d78) and through one it
 \* holds at ACCEPT under the record's path by the acceptance's
-\* dependencies (task-d123).
+\* dependencies (task-d123). ("d78", "d123" in FixesOff: the walk reads
+\* through such a command's record, as before each.)
 \* @type: ($pfctx, Int) => Set(Int);
 MExp(Px, d) ==
     IF Px.mph[d] = NONE THEN {}
-    ELSE IF d \in Px.ec THEN {}
-    ELSE IF d \in Px.e /\ Px.ep[d] = Px.mp[d] THEN Px.ed[d]
+    ELSE IF Fix("d78") /\ d \in Px.ec THEN {}
+    ELSE IF Fix("d123") /\ d \in Px.e /\ Px.ep[d] = Px.mp[d] THEN Px.ed[d]
     ELSE Px.md[d]
 \* @type: ($pfctx, Int) => Set(Int);
 Closure(Px, c) ==
@@ -976,9 +977,10 @@ PrefixDecided(Px, C, c) ==
     \A d \in Closure(Px, c) :
         \/ d \in Px.e \/ d \in C \/ d \in awaited
         \/ Px.mph[d] = NONE \/ Px.mp[d] = DEMOTED
+\* ("d71" in FixesOff: no order check, as before task-d71.)
 \* @type: ($pfctx, Set(Int)) => Set(Int);
 Failing(Px, C) ==
-    {c \in C : \/ ~OrderedAfterAdopted(Px, C, c)
+    {c \in C : \/ Fix("d71") /\ ~OrderedAfterAdopted(Px, C, c)
                \/ ~PrefixDecided(Px, C, c)
                \/ c \in AfterC(Px, C, c)}
 \* A failing candidate that follows another failing one waits for it to

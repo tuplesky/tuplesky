@@ -159,7 +159,7 @@ def fix_is_off(case: str, settings: dict) -> bool:
     return case in settings.get("FixesOff", frozenset())
 
 
-CASES = {"d77", "d80", "d33", "d125", "d34"}
+CASES = {"d77", "d80", "d33", "d125", "d34", "d71", "d78", "d123"}
 ROLES = {"off", "on", "search", "related"}
 
 

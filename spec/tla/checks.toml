@@ -808,6 +808,48 @@ parallel = true
 minutes = 60
 expect = "holds"
 
+# Calibration's search for task-d71's order check: `fast`'s bound with it off holds
+# (seeds not reached; their shapes need a third command).
+[[check]]
+name = "find-d71"
+case = "d71"
+role = "search"
+set = "weekly"
+tool = "tlc"
+module = "MC"
+config = "bounds/find-d71.cfg"
+parallel = true
+minutes = 30
+expect = "holds"
+
+# Calibration's search for task-d78's stop at a COMMIT entry: `fast`'s bound with it off holds
+# (seeds not reached; their shapes need a third command).
+[[check]]
+name = "find-d78"
+case = "d78"
+role = "search"
+set = "weekly"
+tool = "tlc"
+module = "MC"
+config = "bounds/find-d78.cfg"
+parallel = true
+minutes = 30
+expect = "holds"
+
+# Calibration's search for task-d123's walk through an acceptance: `fast`'s bound with it off holds
+# (seeds not reached; their shapes need a third command).
+[[check]]
+name = "find-d123"
+case = "d123"
+role = "search"
+set = "weekly"
+tool = "tlc"
+module = "MC"
+config = "bounds/find-d123.cfg"
+parallel = true
+minutes = 30
+expect = "holds"
+
 [[check]]
 name = "find-pf"
 set = "pr"
