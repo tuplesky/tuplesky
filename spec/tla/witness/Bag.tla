@@ -78,28 +78,64 @@ LostReportEnd ==
             /\ rec[2][1].ph = ACC /\ 1 \in cut[2][1]
 
 (***************************************************************************)
-(* A stale catch-up page (storage too). Node 0 executes command 1, not    *)
-(* yet durable, and serves it: `serve_catch_up` serves through its        *)
-(* in-memory `executed_through`. Node 0 crashes and loses the execution;  *)
-(* the page reaches node 2 after it, and node 2 executes 1 under the row  *)
-(* node 0 executed it with. Node 0 executes it again, in the order it     *)
-(* released.                                                               *)
+(* A catch-up page and a crash (storage too). Node 0 executes command 1,  *)
+(* not yet durable, and crashes, losing the execution. A page is read     *)
+(* from the store, gated at what is durable (`catch_up::page`), so node 0 *)
+(* never served 1 and node 2 cannot take it from node 0 (`stale-page`).   *)
+(* Once the execution is durable, a page carries it, and a crash after    *)
+(* that keeps it: node 2 takes it after the crash (`durable-page`).       *)
 (***************************************************************************)
 \* @type: Seq({a: Str, v: Int, w: Int, b: Int, c: Int, q: Set(Int)});
-StalePage ==
+Executed ==
     << St("Propose", 0, 0, 1),
        St("Accept", 0, 0, 1),
        St("Accept", 1, 0, 1),
        St("Commit", 0, 0, 1),
-       St("Execute", 0, 0, 1),
-       St("Crash", 0, 0, 0),
-       Page(2, 0),
-       St("Commit", 0, 0, 1),
        St("Execute", 0, 0, 1) >>
+StalePage == Executed \o << St("Crash", 0, 0, 0) >>
+PageDisabled == Done => exec[0] = <<>> /\ ~ENABLED CatchUpStep(2, 0)
+DurablePage == Executed \o << St("Durable", 0, 0, 0), St("Crash", 0, 0, 1), Page(2, 0) >>
+DurablePageEnd == Done => exec[0] = <<1>> /\ exec[2] = <<1>>
 
-\* After the crash and the page: node 2 executed what node 0 no longer has.
-PageOutlivesDonor ==
-    step = 8 => /\ 1 \in ExecSet(2) /\ 1 \notin ExecSet(0)
-                /\ seen[0] = <<1>> /\ exec[0] = <<>>
-StalePageEnd == Done => exec[0] = <<1>> /\ exec[2] = <<1>>
+(***************************************************************************)
+(* A candidate's crash before its selection (storage too, Astra on #430). *)
+(* As in `stale-report`, node 1 promises b1 to itself and node 2 to it,   *)
+(* then node 1 executes command 1 and crashes. It restores no campaign    *)
+(* (`Follower::restore` resumes only a bound decision) and cannot promise *)
+(* b1 again, so no selection of b1 counts its report.                      *)
+(***************************************************************************)
+\* @type: Seq({a: Str, v: Int, w: Int, b: Int, c: Int, q: Set(Int)});
+CrashedCandidate ==
+    << St("Propose", 0, 0, 1),
+       St("Accept", 0, 0, 1),
+       St("Accept", 1, 0, 1),
+       Pr(1, 1, 1),
+       Pr(2, 1, 1),
+       St("Commit", 1, 0, 1),
+       St("Execute", 1, 0, 1),
+       St("Crash", 1, 0, 0) >>
+SelectionGone ==
+    Done => /\ prom[1] = 1 /\ ~rep[1][1].has
+            /\ ~\E Q \in SUBSET Voters : ENABLED Select(1, 1, Q)
+
+(***************************************************************************)
+(* The report as sent, where a live read would differ (Astra on #430).    *)
+(* Command 1 is decided at b0 by nodes 0 and 2. Node 2 promises b1,       *)
+(* reporting 1 at ACCEPT, then commits and executes it; node 1, which     *)
+(* never had 1, selects from nodes 1 and 2: the report gives an ACCEPT     *)
+(* entry where node 2's live record would give a COMMIT.                   *)
+(***************************************************************************)
+\* @type: Seq({a: Str, v: Int, w: Int, b: Int, c: Int, q: Set(Int)});
+SavedReport ==
+    << St("Propose", 0, 0, 1),
+       St("Accept", 0, 0, 1),
+       St("Accept", 2, 0, 1),
+       Pr(2, 1, 1),
+       Pr(1, 1, 1),
+       St("Commit", 2, 0, 1),
+       St("Execute", 2, 0, 1),
+       Sel(1, 1, {1, 2}) >>
+SavedReportRead ==
+    Done => /\ 1 \in bound /\ kind[1][1] = K_ACC
+            /\ rec[2][1].ph = COM /\ 1 \notin ExecSet(1)
 ================================================================================

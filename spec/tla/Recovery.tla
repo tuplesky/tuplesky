@@ -236,14 +236,11 @@ VARIABLES
     \* @type: Int -> (Int -> {ph: Int, deps: Set(Int), bal: Int});
     prior,
     \* Env's "bag": the report each voter sent for a ballot when it
-    \* promised it, and the rows of what each voter ever released, which a
-    \* page it served carries after a crash took them back.
+    \* promised it.
     \* @type: Int -> (Int -> {ph: Int -> Int, deps: Int -> Set(Int), lab: Int -> Int, sync: Int, has: Bool});
-    rep,
-    \* @type: Int -> (Int -> Set(Int));
-    seenRow
+    rep
 
-envVars == <<dur, seen, deposed, sentEarly, ready, caught, prior, rep, seenRow>>
+envVars == <<dur, seen, deposed, sentEarly, ready, caught, prior, rep>>
 
 vars == <<rec, exec, row, prom, sync, copyKind, copyDeps, pending, propd, pdeps,
           pnothing, accepted, bound, kind, edeps, reporters, cut, tail, submitted,
@@ -300,7 +297,6 @@ Init ==
     /\ caught = [v \in Voters |-> {}]
     /\ prior = [v \in Voters |-> [c \in Cmds |-> NoRec]]
     /\ rep = [b \in Ballots |-> [v \in Voters |-> NoView]]
-    /\ seenRow = [v \in Voters |-> [c \in Cmds |-> {}]]
 
 (***************************************************************************)
 (* Normal operation at the leader's bound ballot.                         *)
@@ -358,7 +354,7 @@ Propose(c) ==
         /\ UNCHANGED <<rec, exec, row, prom, sync, copyKind, copyDeps, pending, pnothing,
                        accepted, bound, kind, edeps, reporters, cut, restarts,
                        commitLinkRefusals, incompatible,
-                       dur, seen, deposed, ready, caught, prior, rep, seenRow>>
+                       dur, seen, deposed, ready, caught, prior, rep>>
 
 \* A voter synchronized at b adopts b's proposal of a new command or a
 \* re-proposal (the slow path's acknowledgement), under guard_accept:
@@ -378,7 +374,7 @@ Accept(v, b, c) ==
     /\ UNCHANGED <<exec, row, prom, sync, copyKind, copyDeps, pending, propd, pdeps,
                    pnothing, bound, kind, edeps, reporters, cut, tail, submitted, restarts,
                    commitLinkRefusals, incompatible,
-                   dur, seen, deposed, sentEarly, caught, prior, rep, seenRow>>
+                   dur, seen, deposed, sentEarly, caught, prior, rep>>
 
 \* A voter that accepted b's proposal learns that it was decided. (One
 \* that holds it below ACCEPT learns the decision through catch-up here:
@@ -409,7 +405,6 @@ Execute(v, c) ==
     /\ row' = [row EXCEPT ![v][c] = rec[v][c].deps]
     /\ dur' = IF Storage THEN dur ELSE [dur EXCEPT ![v] = Len(exec[v]) + 1]
     /\ seen' = [seen EXCEPT ![v] = Seen(v, c)]
-    /\ seenRow' = IF Bag THEN [seenRow EXCEPT ![v][c] = rec[v][c].deps] ELSE seenRow
     /\ UNCHANGED <<rec, prom, sync, copyKind, copyDeps, pending, propd, pdeps, pnothing,
                    accepted, bound, kind, edeps, reporters, cut, tail, submitted, restarts,
                    commitLinkRefusals, incompatible, deposed, sentEarly, ready, caught, prior,
@@ -428,17 +423,18 @@ ExecDurable(v) ==
     /\ UNCHANGED <<rec, exec, row, prom, sync, copyKind, copyDeps, pending, propd, pdeps,
                    pnothing, accepted, bound, kind, edeps, reporters, cut, tail, submitted,
                    restarts, commitLinkRefusals, incompatible, seen, deposed, sentEarly, ready,
-                   rep, seenRow>>
+                   rep>>
 
 \* Catch-up (task-d08): the next command of a peer's executed order,
 \* executed under the peer's row. A voter whose order is not a prefix of
 \* the peer's stops there (the OneOrder invariant reports it first).
-\* With Env's "bag" a page is the donor's order and rows when it served
-\* them: `serve_catch_up` serves through its in-memory `executed_through`,
-\* not what is durable, and the page can arrive after a crash took those
-\* executions back. Anything the donor ever released is such a page.
-PageOrder(w) == IF Bag THEN seen[w] ELSE exec[w]
-PageRow(w, c) == IF Bag THEN seenRow[w][c] ELSE row[w][c]
+\* With Env's "storage" a page is read from the donor's store, gated at
+\* what is durable (`catch_up::page` over the gated snapshot; the
+\* in-memory `executed_through` only bounds it): its durable prefix, which
+\* no crash takes back. So with the bag too, a page delayed past a crash
+\* carries no more than the donor holds when it arrives (Astra on #430).
+PageOrder(w) == IF Storage THEN SubSeq(exec[w], 1, dur[w]) ELSE exec[w]
+PageRow(w, c) == row[w][c]
 
 CatchUpStep(v, w) ==
     /\ CatchUp
@@ -449,7 +445,6 @@ CatchUpStep(v, w) ==
        /\ rec' = [rec EXCEPT ![v][c] = [ph |-> COM, deps |-> PageRow(w, c), bal |-> sync[v]]]
        /\ exec' = [exec EXCEPT ![v] = Append(@, c)]
        /\ row' = [row EXCEPT ![v][c] = PageRow(w, c)]
-       /\ seenRow' = IF Bag THEN [seenRow EXCEPT ![v][c] = PageRow(w, c)] ELSE seenRow
        /\ pending' = [pending EXCEPT ![v] = @ \ {c}]
        /\ dur' = IF Storage THEN dur ELSE [dur EXCEPT ![v] = Len(exec[v]) + 1]
        /\ seen' = [seen EXCEPT ![v] = Seen(v, c)]
@@ -522,10 +517,19 @@ RestartKeeping(v, k) ==
     /\ caught' = [caught EXCEPT ![v] = {}]
     /\ prior' = [prior EXCEPT ![v] = [c \in Cmds |-> NoRec]]
     /\ deposed' = IF Storage THEN deposed \cup {b \in bound : LeaderOf(b) = v} ELSE deposed
+    \* With the bag, a candidate restarting between its own promise and its
+    \* selection restores no campaign (`Follower::restore` resumes only a
+    \* bound decision) and promises that ballot no more: its own report is
+    \* gone, and no selection of that ballot can count it (Astra on #430).
+    /\ rep' = IF Bag
+              THEN [b \in Ballots |->
+                      IF LeaderOf(b) = v /\ b \notin bound
+                      THEN [rep[b] EXCEPT ![v].has = FALSE] ELSE rep[b]]
+              ELSE rep
     /\ restarts' = restarts + 1
     /\ UNCHANGED <<prom, sync, copyKind, copyDeps, propd, pdeps,
                    pnothing, accepted, bound, kind, edeps, reporters, tail, submitted,
-                   commitLinkRefusals, incompatible, seen, sentEarly, ready, rep, seenRow>>
+                   commitLinkRefusals, incompatible, seen, sentEarly, ready>>
 
 Restart(v) == \E k \in 0..K : RestartKeeping(v, k)
 
@@ -762,7 +766,7 @@ CampaignFrom(cand, b, Q) ==
     /\ prom' = [v \in Voters |-> IF v \in Q THEN b ELSE prom[v]]
     /\ Bind(cand, b, Q, LIVE)
     /\ UNCHANGED <<rec, exec, row, sync, copyKind, copyDeps, pending, accepted, submitted,
-                   restarts, dur, seen, deposed, sentEarly, ready, caught, prior, seenRow>>
+                   restarts, dur, seen, deposed, sentEarly, ready, caught, prior>>
 
 \* Env's "bag": v promises b to its candidate and sends its report, the
 \* rows it holds now and the cut a Sync of b may release (task-d24). A
@@ -785,7 +789,7 @@ Promise(v, cand, b) ==
     /\ UNCHANGED <<rec, exec, row, sync, copyKind, copyDeps, pending, propd, pdeps,
                    pnothing, accepted, bound, kind, edeps, reporters, tail, submitted,
                    restarts, commitLinkRefusals, incompatible,
-                   dur, seen, deposed, sentEarly, ready, caught, prior, seenRow>>
+                   dur, seen, deposed, sentEarly, ready, caught, prior>>
 
 \* The candidate selects from the reports of a majority it holds, its own
 \* among them, while its own promise of b stands. Each report is the
@@ -801,7 +805,7 @@ Select(cand, b, Q) ==
     /\ \A v \in Q : rep[b][v].has
     /\ Bind(cand, b, Q, b)
     /\ UNCHANGED <<rec, exec, row, prom, sync, copyKind, copyDeps, pending, accepted, submitted,
-                   restarts, dur, seen, deposed, sentEarly, ready, caught, prior, seenRow>>
+                   restarts, dur, seen, deposed, sentEarly, ready, caught, prior>>
 
 Campaign(cand, b) == \E Q \in SUBSET Voters : CampaignFrom(cand, b, Q)
 
@@ -900,7 +904,7 @@ Install(v, b) ==
        ELSE UNCHANGED <<propd, pdeps, tail>>
     /\ UNCHANGED <<exec, row, pnothing, accepted, bound, kind, edeps,
                    reporters, cut, submitted, restarts, commitLinkRefusals, incompatible,
-                   dur, seen, deposed, sentEarly, caught, prior, rep, seenRow>>
+                   dur, seen, deposed, sentEarly, caught, prior, rep>>
 
 \* A pending entry installs once its dependencies are at ACCEPT or
 \* executed here (task-d26). An ACCEPT entry's installation is this

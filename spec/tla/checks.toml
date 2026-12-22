@@ -466,6 +466,30 @@ module = "Bag"
 config = "witness/stale-page.cfg"
 expect = "holds"
 
+[[check]]
+name = "durable-page"
+set = "pr"
+tool = "tlc"
+module = "Bag"
+config = "witness/durable-page.cfg"
+expect = "holds"
+
+[[check]]
+name = "crashed-candidate"
+set = "pr"
+tool = "tlc"
+module = "Bag"
+config = "witness/crashed-candidate.cfg"
+expect = "holds"
+
+[[check]]
+name = "saved-report"
+set = "pr"
+tool = "tlc"
+module = "Bag"
+config = "witness/saved-report.cfg"
+expect = "holds"
+
 # The same two seeds, checked symbolically by Apalache to the script's length.
 [[check]]
 name = "seed507-off-apalache"
