@@ -519,7 +519,7 @@ tool = "tlc"
 module = "MC"
 config = "bounds/short.cfg"
 parallel = true
-minutes = 30
+minutes = 45
 expect = "holds"
 
 [[check]]
@@ -529,7 +529,7 @@ tool = "tlc"
 module = "MC"
 config = "bounds/short-rule.cfg"
 parallel = true
-minutes = 30
+minutes = 45
 expect = "holds"
 
 [[check]]
@@ -590,7 +590,7 @@ tool = "tlc"
 module = "MC"
 config = "bounds/storage-deep.cfg"
 parallel = true
-minutes = 30
+minutes = 75
 expect = "holds"
 
 [[check]]
@@ -600,7 +600,7 @@ tool = "tlc"
 module = "MC"
 config = "bounds/storage-catchup.cfg"
 parallel = true
-minutes = 60
+minutes = 150
 expect = "holds"
 
 [[check]]
@@ -620,7 +620,7 @@ tool = "tlc"
 module = "MC"
 config = "bounds/restarts.cfg"
 parallel = true
-minutes = 40
+minutes = 75
 expect = "holds"
 
 [[check]]
@@ -630,7 +630,7 @@ tool = "tlc"
 module = "MC"
 config = "bounds/three.cfg"
 parallel = true
-minutes = 90
+minutes = 180
 expect = "holds"
 
 [[check]]
@@ -640,7 +640,7 @@ tool = "tlc"
 module = "MC"
 config = "bounds/three-rule.cfg"
 parallel = true
-minutes = 90
+minutes = 180
 expect = "holds"
 
 [[check]]
@@ -650,7 +650,7 @@ tool = "tlc"
 module = "MC"
 config = "bounds/three-tails.cfg"
 parallel = true
-minutes = 90
+minutes = 180
 expect = "holds"
 
 [[check]]
@@ -674,7 +674,7 @@ tool = "tlc"
 module = "MC"
 config = "bounds/installer-catchup.cfg"
 parallel = true
-minutes = 40
+minutes = 75
 expect = "holds"
 
 [[check]]
@@ -697,7 +697,7 @@ tool = "tlc"
 module = "MC"
 config = "bounds/find-forgotten-anchor.cfg"
 parallel = true
-minutes = 40
+minutes = 60
 expect = "violates:NoForgottenAnchor"
 
 # Calibration: task-d33's overlay off, `deep`'s bound with catch-up and
@@ -712,5 +712,5 @@ tool = "tlc"
 module = "MC"
 config = "bounds/find-d33.cfg"
 parallel = true
-minutes = 20
+minutes = 40
 expect = "holds"

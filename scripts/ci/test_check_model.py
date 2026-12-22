@@ -305,5 +305,26 @@ class BindingTests(unittest.TestCase):
         self.assertEqual(cm.script_length(module, "One"), 1)
 
 
+class ShardTests(unittest.TestCase):
+    def test_each_check_is_in_one_shard_and_the_shards_balance(self):
+        table = tomllib.loads((cm.SPEC / "checks.toml").read_text(encoding="utf-8"))
+        checks = table["check"]
+        split = cm.shards(checks, 4)
+        names = [n for shard in split for n in shard]
+        self.assertEqual(sorted(names), sorted(c["name"] for c in checks))
+        by_name = {c["name"]: c for c in checks}
+        loads = [sum(cm.weight(by_name[n]) for n in shard) for shard in split]
+        self.assertLessEqual(max(loads) - min(loads), max(cm.weight(c) for c in checks))
+
+    def test_one_shard_is_every_check(self):
+        checks = [{"name": "a", "tool": "tlc"}, {"name": "b", "tool": "tlc", "parallel": True, "minutes": 30}]
+        self.assertEqual(cm.shards(checks, 1), [["b", "a"]])
+
+    def test_the_heaviest_runs_go_to_different_shards(self):
+        checks = [{"name": n, "tool": "tlc", "parallel": True, "minutes": 90} for n in ("x", "y")]
+        checks.append({"name": "s", "tool": "tlc"})
+        self.assertEqual(cm.shards(checks, 2), [["x", "s"], ["y"]])
+
+
 if __name__ == "__main__":
     unittest.main()

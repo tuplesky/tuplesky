@@ -369,6 +369,24 @@ def run(check: dict, workers: str) -> bool:
     return ok
 
 
+def weight(check: dict) -> int:
+    """A run's share of a shard: its time limit for a bound or an Apalache
+    run, one minute for a script."""
+    return int(check.get("minutes", 10)) if check.get("parallel") or check["tool"] == "apalache" else 1
+
+
+def shards(checks: list[dict], count: int) -> list[list[str]]:
+    """The checks split into `count` shards of about equal weight (heaviest
+    first, each to the lightest shard so far; ties by name), so the weekly
+    run fits parallel jobs. Every check is in exactly one shard."""
+    loads, names = [0] * count, [[] for _ in range(count)]
+    for check in sorted(checks, key=lambda c: (-weight(c), c["name"])):
+        i = loads.index(min(loads))
+        loads[i] += weight(check)
+        names[i].append(check["name"])
+    return names
+
+
 def main() -> int:
     # One line a run, as it finishes: a job stopped at its time limit then
     # still shows how far it got.
@@ -378,7 +396,12 @@ def main() -> int:
     parser.add_argument("--only", action="append", help="run only the named checks")
     parser.add_argument("--workers", default="auto", help="TLC workers for runs marked parallel")
     parser.add_argument("--skip-typecheck", action="store_true")
+    parser.add_argument("--shard", default="1/1",
+                        help="K/N: run only shard K of N of the selected checks (the type check runs in shard 1)")
     args = parser.parse_args()
+    shard, count = (int(x) for x in args.shard.split("/"))
+    if not 1 <= shard <= count:
+        parser.error(f"--shard {args.shard}: K must be 1 to N")
     table = tomllib.loads((SPEC / "checks.toml").read_text(encoding="utf-8"))
     calibration = tomllib.loads((SPEC / "calibration.toml").read_text(encoding="utf-8"))
     seeds = json.loads(SEEDS.read_text(encoding="utf-8"))
@@ -389,15 +412,15 @@ def main() -> int:
     if not errors:
         print(f"ok: calibration.toml maps all {len(seeds)} kept seeds")
     ok = not errors
-    if not args.skip_typecheck:
+    if not args.skip_typecheck and shard == 1:
         for module in table["typecheck"]["modules"]:
             ok &= typecheck(module)
-    for check in table["check"]:
-        if args.only and check["name"] not in args.only:
-            continue
-        if not args.only and args.set != "all" and check["set"] != args.set:
-            continue
-        ok &= run(check, args.workers)
+    selected = [check for check in table["check"]
+                if (check["name"] in args.only if args.only else args.set == "all" or check["set"] == args.set)]
+    mine = set(shards(selected, count)[shard - 1])
+    for check in selected:
+        if check["name"] in mine:
+            ok &= run(check, args.workers)
     return 0 if ok else 1
 
 
