@@ -59,6 +59,10 @@ enum Cmd {
         /// of the other tools.
         #[arg(long)]
         proofs: bool,
+        /// Check Kani (`group = "kani"`, task-d136) instead of the other
+        /// tools.
+        #[arg(long, conflicts_with_all = ["models", "proofs"])]
+        kani: bool,
     },
     /// Markdown link, task-graph and Mermaid checks; `--render` renders every diagram.
     CheckDocs {
@@ -133,10 +137,12 @@ fn run_cli() -> Result<()> {
             skip_npm,
             models,
             proofs,
+            kani,
         } => {
-            let group = match (models, proofs) {
-                (true, _) => Some("models"),
-                (_, true) => Some("proofs"),
+            let group = match (models, proofs, kani) {
+                (true, _, _) => Some("models"),
+                (_, true, _) => Some("proofs"),
+                (_, _, true) => Some("kani"),
                 _ => None,
             };
             tools::check(&root, install, skip_npm, group)

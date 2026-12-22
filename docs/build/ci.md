@@ -10,7 +10,7 @@ local authoring utilities excluded from the design package.
 |---|---|---|
 | `ci.yml` | `pull_request`, `push` to `main`, `merge_group: checks_requested`, `workflow_dispatch`, weekly `schedule` | Entry point: classify, documentation checks, conditional heavy jobs, stable `CI` gate |
 | `docs.yml` | `workflow_call` | Markdown links, task identifiers/anchors, plan graph consistency, Mermaid rendering with the pinned mermaid-cli |
-| `build-test.yml` | `workflow_call` with `full` | Rust (x86_64 and aarch64): format, clippy, dependency policy, tests; MSRV check; Go vet/test with race detector; the TLA+ model of recovery and the Verus proofs (below) |
+| `build-test.yml` | `workflow_call` with `full` | Rust (x86_64 and aarch64): format, clippy, dependency policy, tests; MSRV check; Go vet/test with race detector; the TLA+ model of recovery, the Verus proofs and the Kani harnesses (below) |
 | `kubernetes-certification.yml` | `workflow_dispatch`, weekly `schedule` | Storage-profile qualification through Kine; not part of `CI` |
 | `jepsen.yml` | `workflow_dispatch`, weekly `schedule`, `pull_request` touching the Jepsen harness | Jepsen test in a Docker cluster on the runner, through `coord-jepsen`, and an etcd baseline on a second runner ([jepsen.md](../operations/jepsen.md)); not part of `CI` |
 
@@ -71,7 +71,7 @@ pending.
 | `lint` | clippy with `-D warnings`, `cargo doc`, `go vet` |
 | `test [--extended]` | nextest (or cargo test), doctests, Go tests; the protocol simulator and the capped-`Sync` progress test in the `checked` profile (below); extended adds a release build |
 | `check-deps [--offline]` | exact pins, roles, test-only isolation, core boundary, forbidden crates, Git sources, feature audit, `go mod verify`, cargo-deny |
-| `check-tools [--install] [--skip-npm] [--models] [--proofs]` | verify (and optionally install) the checksummed tool manifest; `--models` the model checkers alone (Apalache, TLC), `--proofs` the proof tools alone (Verus, its Z3, verusfmt) |
+| `check-tools [--install] [--skip-npm] [--models] [--proofs] [--kani]` | verify (and optionally install) the checksummed tool manifest; `--models` the model checkers alone (Apalache, TLC), `--proofs` the proof tools alone (Verus, its Z3, verusfmt), `--kani` Kani alone |
 | `check-docs [--render]` | run `scripts/ci/check_docs.py` |
 | `check-ci` | unit tests of the classifier, gate and documentation checker |
 | `msrv` | `cargo +1.90.0 check --workspace --locked` |
@@ -174,3 +174,20 @@ prints the lines of proof and code and the solver's time. It is one of
 `build-test.yml`'s jobs, so the required `CI` check covers it. The Rust
 jobs neither install Verus nor compile proof code.
 
+### The Kani jobs (task-d136)
+
+`build-test.yml`'s `harnesses (Kani)` and `mutants (Kani)` jobs check the
+harnesses of Ring 1 ([`proofs/kani.md`](../../proofs/kani.md)). Each installs
+the pinned Kani, which carries its CBMC, from `tools/manifest.toml`
+(`install_tools.py --kani`), and the Rust toolchain that Kani is built for,
+which the manifest names too, verifies it with `cargo xtask check-tools
+--kani`, and runs one step of `scripts/ci/check_kani.py`:
+
+* `harnesses` runs every harness of the crates `proofs/kani.toml` names, and
+  fails if one does not hold, or if no mutant names it;
+* `mutants` makes each change listed there to a copy of the workspace, and
+  fails if a harness the entry names still holds, or gives no answer.
+
+Each step takes about 6 minutes on four cores, and its job stops after 45.
+Both are among `build-test.yml`'s jobs, so the required `CI` check
+covers them. The Rust jobs neither install Kani nor compile the harnesses.

@@ -1,0 +1,610 @@
+# What the Kani job checks (task-d136, scripts/ci/check_kani.py).
+#
+# `crates`: the crates whose harnesses run, each one of them on every run.
+#
+# Each `mutant` is a change to a copy of the workspace: in every `edit`,
+# `old`, which must occur once in `file`, becomes `new`, and each harness of
+# `crate` in `fails` must then fail. A harness that no mutant names fails the
+# job, so none is here that cannot fail.
+crates = ["coord-core", "coord-journal-api", "coord-consensus"]
+
+# Durability: `is_durable` answers as the set of `JournalDurable`s fed in.
+
+[[mutant]]
+name = "floor-passes-unsettled"
+what = "a lane's floor passes the next sequence with neither `Failed` nor `JournalDurable`, and `is_durable` answers true for it"
+crate = "coord-core"
+fails = ["outbox::harnesses::is_durable_is_the_set_of_durable_completions"]
+
+[[mutant.edit]]
+file = "crates/coord-core/src/outbox.rs"
+old = """
+                if !failed.contains_key(&next) {
+                    break;
+                }
+                self.passed_failed.insert(next);
+"""
+new = """
+                if failed.contains_key(&next) {
+                    self.passed_failed.insert(next);
+                } else if next.sequence != barrier.sequence + 1 {
+                    break;
+                }
+"""
+
+[[mutant]]
+name = "failed-under-floor-is-durable"
+what = "a barrier that only failed answers durable once the floor passes it"
+crate = "coord-core"
+fails = ["outbox::harnesses::is_durable_is_the_set_of_durable_completions"]
+
+[[mutant.edit]]
+file = "crates/coord-core/src/outbox.rs"
+old = """
+                self.passed_failed.insert(next);
+"""
+new = ""
+
+[[mutant]]
+name = "failed-then-durable-is-lost"
+what = "a barrier that failed, was passed by the floor and then completed stays not durable"
+crate = "coord-core"
+fails = ["outbox::harnesses::is_durable_is_the_set_of_durable_completions"]
+
+[[mutant.edit]]
+file = "crates/coord-core/src/outbox.rs"
+old = """
+            return self.passed_failed.remove(&barrier);
+"""
+new = """
+            return self.passed_failed.contains(&barrier);
+"""
+
+# The release: what the index releases and refuses is what the walk does.
+
+[[mutant]]
+name = "refile-skips-the-waiting"
+what = "an index that skips a send: a completion takes the sends that waited on it out of the index and files none again"
+crate = "coord-core"
+fails = [
+    "outbox::harnesses::a_completion_moves_every_send_of_its_barrier",
+    "outbox::harnesses::a_completion_moves_a_send_to_its_other_barrier",
+]
+
+[[mutant.edit]]
+file = "crates/coord-core/src/outbox.rs"
+old = """
+                    self.refile(waiting);
+"""
+new = """
+                    drop(waiting);
+"""
+
+[[mutant]]
+name = "cut-reached-late"
+what = "an index that skips a send: one whose cut the journal has just reached stays filed under it"
+crate = "coord-core"
+fails = ["outbox::harnesses::a_completion_moves_every_send_the_cut_reached"]
+
+[[mutant.edit]]
+file = "crates/coord-core/src/outbox.rs"
+old = "                        if seq > self.durable_through {"
+new = "                        if seq >= self.durable_through {"
+
+[[mutant]]
+name = "failure-sweeps-nothing"
+what = "an index that skips a send: a failed barrier does not have the held sends checked again"
+crate = "coord-core"
+fails = [
+    "outbox::harnesses::a_release_of_two_is_the_walks",
+    "outbox::harnesses::a_release_of_two_barriers_is_the_walks",
+]
+
+[[mutant.edit]]
+file = "crates/coord-core/src/outbox.rs"
+old = "self.ballot != Some(*current_ballot) || self.newly_failed;"
+new = "self.ballot != Some(*current_ballot);"
+
+[[mutant]]
+name = "filed-by-the-last-barrier"
+what = "a send is ready when the last barrier it requires is durable, whatever the others are"
+crate = "coord-core"
+fails = ["outbox::harnesses::a_release_of_two_barriers_is_the_walks"]
+
+[[mutant.edit]]
+file = "crates/coord-core/src/outbox.rs"
+old = """
+            if !self.durable.contains(&send.requires[index]) {
+                return Filed::Barrier"""
+new = """
+            if index + 1 == send.requires.len() && !self.durable.contains(&send.requires[index]) {
+                return Filed::Barrier"""
+
+[[mutant]]
+name = "taken-and-still-filed"
+what = "an unreachable site made reachable: a refused send stays filed, so the release takes it again and `take` finds nothing held"
+crate = "coord-core"
+fails = [
+    "outbox::harnesses::a_release_of_two_is_the_walks",
+    "outbox::harnesses::a_release_of_two_barriers_is_the_walks",
+    "outbox::harnesses::a_release_takes_what_is_due",
+]
+
+[[mutant.edit]]
+file = "crates/coord-core/src/outbox.rs"
+old = """
+        self.unfile(order, held.filed);
+"""
+new = ""
+
+[[mutant]]
+name = "published-and-not-filed"
+what = "a published send is held and in no index"
+crate = "coord-core"
+fails = ["outbox::harnesses::a_published_send_is_filed"]
+
+[[mutant.edit]]
+file = "crates/coord-core/src/outbox.rs"
+old = """
+        self.file(order, filed);
+        self.held.insert("""
+new = "        self.held.insert("
+
+[[mutant]]
+name = "new-outbox-with-a-send-due"
+what = "a new outbox has an order ready that it does not hold"
+crate = "coord-core"
+fails = ["outbox::harnesses::a_new_outbox_is_sound"]
+
+[[mutant.edit]]
+file = "crates/coord-core/src/outbox.rs"
+old = "            ready: BTreeSet::new(),"
+new = """
+            ready: {
+                let mut ready = BTreeSet::new();
+                ready.insert(0);
+                ready
+            },"""
+
+# What the outbox's harnesses put in place of a comparison and of `lane`.
+
+[[mutant]]
+name = "stubs-compare-the-last-byte-first"
+what = "the harnesses compare identities by another order than the derived one"
+crate = "coord-core"
+fails = ["outbox::harnesses::the_stubs_are_the_comparisons"]
+
+[[mutant.edit]]
+file = "crates/coord-core/src/outbox/harnesses.rs"
+old = "u128::from_be_bytes"
+new = "u128::from_le_bytes"
+
+[[mutant]]
+name = "lane-start-in-the-lane-below"
+what = "a lane's first sequence counts to the lane below"
+crate = "coord-core"
+fails = ["outbox::harnesses::the_lane_stub_is_the_lane"]
+
+[[mutant.edit]]
+file = "crates/coord-core/src/outbox.rs"
+old = "sequence < LANE_STARTS[lane] {"
+new = "sequence <= LANE_STARTS[lane] {"
+
+# The other panic sites: an unreachable one made reachable.
+
+[[mutant]]
+name = "allocator-skips-a-sequence"
+what = "the last sequence of the numbers has no next one"
+crate = "coord-core"
+fails = ["outbox::harnesses::a_sequence_below_the_end_has_a_next"]
+
+[[mutant.edit]]
+file = "crates/coord-core/src/outbox.rs"
+old = """
+            .checked_add(1)
+"""
+new = """
+            .checked_add(2)
+"""
+
+[[mutant]]
+name = "zero-budget"
+what = "a budget of nothing is taken as it is"
+crate = "coord-journal-api"
+fails = ["harnesses::a_read_budget_is_never_zero"]
+
+[[mutant.edit]]
+file = "crates/coord-journal-api/src/engine.rs"
+old = "NonZeroU32::new(max_records.max(1))"
+new = "NonZeroU32::new(max_records)"
+
+[[mutant]]
+name = "no-first-sequence"
+what = "a stream's first sequence is out of range"
+crate = "coord-journal-api"
+fails = ["harnesses::a_stream_has_a_first_sequence"]
+
+[[mutant.edit]]
+file = "crates/coord-journal-api/src/record.rs"
+old = "            seq: match LocalJournalSeq::new(1) {"
+new = "            seq: match LocalJournalSeq::new(u64::MAX) {"
+
+[[mutant]]
+name = "digest-split-off-centre"
+what = "a digest's sixteen bytes are split in seven and nine"
+crate = "coord-consensus"
+fails = ["harnesses::a_digest_write_takes_any_length"]
+
+[[mutant.edit]]
+file = "crates/coord-consensus/src/digest.rs"
+old = "words.split_at(8)"
+new = "words.split_at(7)"
+
+# The encoders: every type of a message, and the digests of a report.
+
+[[mutant]]
+name = "a-field-that-does-not-encode"
+what = "one field of every type, and of one message in each share, refuses to be encoded"
+crate = "coord-consensus"
+fails = [
+    "harnesses::a_vote_encodes",
+    "harnesses::a_slow_vote_encodes",
+    "harnesses::a_payload_encodes",
+    "harnesses::a_framed_proposal_encodes",
+    "harnesses::a_report_entry_encodes",
+    "harnesses::a_report_encodes",
+    "harnesses::a_report_page_encodes",
+    "harnesses::a_synchronized_entry_encodes",
+    "harnesses::a_counted_store_encodes",
+    "harnesses::a_decision_encodes",
+    "harnesses::a_command_record_encodes",
+    "harnesses::a_caught_up_entry_encodes",
+    "harnesses::a_transition_encodes",
+    "harnesses::a_feature_record_encodes",
+    "harnesses::a_refusal_encodes",
+    "harnesses::a_message_encodes_1",
+    "harnesses::a_message_encodes_2",
+    "harnesses::a_message_encodes_3",
+    "harnesses::a_message_encodes_4",
+]
+
+[[mutant.edit]]
+file = "crates/coord-consensus/src/lib.rs"
+old = """
+pub mod ballot;
+"""
+new = """
+pub mod ballot;
+fn refuse<T, S: serde::Serializer>(_: &T, _: S) -> Result<S::Ok, S::Error> {
+    Err(serde::ser::Error::custom("refused"))
+}
+"""
+
+[[mutant.edit]]
+file = "crates/coord-consensus/src/vote.rs"
+old = """
+pub struct FastAck {
+"""
+new = """
+pub struct FastAck {
+    #[serde(serialize_with = "crate::refuse")]
+"""
+
+[[mutant.edit]]
+file = "crates/coord-consensus/src/vote.rs"
+old = """
+pub struct SlowAck {
+"""
+new = """
+pub struct SlowAck {
+    #[serde(serialize_with = "crate::refuse")]
+"""
+
+[[mutant.edit]]
+file = "crates/coord-consensus/src/rows.rs"
+old = """
+pub struct PayloadRecordV1 {
+"""
+new = """
+pub struct PayloadRecordV1 {
+    #[serde(serialize_with = "crate::refuse")]
+"""
+
+[[mutant.edit]]
+file = "crates/coord-consensus/src/messages.rs"
+old = """
+pub struct FramedProposal {
+"""
+new = """
+pub struct FramedProposal {
+    #[serde(serialize_with = "crate::refuse")]
+"""
+
+[[mutant.edit]]
+file = "crates/coord-consensus/src/recovery.rs"
+old = """
+pub struct ReportEntry {
+"""
+new = """
+pub struct ReportEntry {
+    #[serde(serialize_with = "crate::refuse")]
+"""
+
+[[mutant.edit]]
+file = "crates/coord-consensus/src/recovery.rs"
+old = """
+pub struct RecoveryReport {
+"""
+new = """
+pub struct RecoveryReport {
+    #[serde(serialize_with = "crate::refuse")]
+"""
+
+[[mutant.edit]]
+file = "crates/coord-consensus/src/summary.rs"
+old = """
+pub struct ReportPage {
+"""
+new = """
+pub struct ReportPage {
+    #[serde(serialize_with = "crate::refuse")]
+"""
+
+[[mutant.edit]]
+file = "crates/coord-consensus/src/recovery.rs"
+old = """
+pub struct SyncEntry {
+"""
+new = """
+pub struct SyncEntry {
+    #[serde(serialize_with = "crate::refuse")]
+"""
+
+[[mutant.edit]]
+file = "crates/coord-consensus/src/recovery.rs"
+old = """
+pub struct CountedStore {
+"""
+new = """
+pub struct CountedStore {
+    #[serde(serialize_with = "crate::refuse")]
+"""
+
+[[mutant.edit]]
+file = "crates/coord-consensus/src/recovery.rs"
+old = """
+pub struct SyncDecision {
+"""
+new = """
+pub struct SyncDecision {
+    #[serde(serialize_with = "crate::refuse")]
+"""
+
+[[mutant.edit]]
+file = "crates/coord-consensus/src/commands.rs"
+old = """
+pub struct CommandRecord {
+"""
+new = """
+pub struct CommandRecord {
+    #[serde(serialize_with = "crate::refuse")]
+"""
+
+[[mutant.edit]]
+file = "crates/coord-consensus/src/messages.rs"
+old = """
+pub struct CatchUpEntry {
+"""
+new = """
+pub struct CatchUpEntry {
+    #[serde(serialize_with = "crate::refuse")]
+"""
+
+[[mutant.edit]]
+file = "crates/coord-consensus/src/handoff.rs"
+old = """
+pub struct Transition {
+"""
+new = """
+pub struct Transition {
+    #[serde(serialize_with = "crate::refuse")]
+"""
+
+[[mutant.edit]]
+file = "crates/coord-consensus/src/messages.rs"
+old = """
+pub struct FeatureRecord {
+"""
+new = """
+pub struct FeatureRecord {
+    #[serde(serialize_with = "crate::refuse")]
+"""
+
+[[mutant.edit]]
+file = "crates/coord-consensus/src/messages.rs"
+old = """
+        /// The admission digest it is bound under.
+"""
+new = """
+        #[serde(serialize_with = "crate::refuse")]
+        /// The admission digest it is bound under.
+"""
+
+[[mutant.edit]]
+file = "crates/coord-consensus/src/messages.rs"
+old = """
+    NewLeader {
+"""
+new = """
+    NewLeader {
+        #[serde(serialize_with = "crate::refuse")]
+"""
+
+[[mutant.edit]]
+file = "crates/coord-consensus/src/messages.rs"
+old = """
+    Promise {
+"""
+new = """
+    Promise {
+        #[serde(serialize_with = "crate::refuse")]
+"""
+
+[[mutant.edit]]
+file = "crates/coord-consensus/src/messages.rs"
+old = """
+    PromiseRefused {
+"""
+new = """
+    PromiseRefused {
+        #[serde(serialize_with = "crate::refuse")]
+"""
+
+[[mutant.edit]]
+file = "crates/coord-consensus/src/messages.rs"
+old = """
+    RelayedProposal {
+"""
+new = """
+    RelayedProposal {
+        #[serde(serialize_with = "crate::refuse")]
+"""
+
+[[mutant]]
+name = "a-digest-of-what-does-not-encode"
+what = "a report's and a page's digest take their entries through a serializer that refuses"
+crate = "coord-consensus"
+fails = [
+    "harnesses::a_report_has_a_digest",
+    "harnesses::a_page_has_a_digest",
+]
+
+[[mutant.edit]]
+file = "crates/coord-consensus/src/summary.rs"
+old = """
+        &report.entries,
+    ))"""
+new = """
+        &Refused,
+    ))"""
+
+[[mutant.edit]]
+file = "crates/coord-consensus/src/summary.rs"
+old = """
+total, snapshot, entries,
+    ))"""
+new = """
+total, snapshot, &Refused,
+    ))"""
+
+[[mutant.edit]]
+file = "crates/coord-consensus/src/summary.rs"
+old = """
+/// One page of a report transfer.
+"""
+new = """
+struct Refused;
+impl Serialize for Refused {
+    fn serialize<S: serde::Serializer>(&self, _: S) -> Result<S::Ok, S::Error> {
+        Err(serde::ser::Error::custom("refused"))
+    }
+}
+
+/// One page of a report transfer.
+"""
+
+[[mutant]]
+name = "a-serializer-that-refuses"
+what = "the harnesses' serializer refuses what every sequence, map, option, array, newtype and struct begins with"
+crate = "coord-consensus"
+fails = [
+    "harnesses::an_array_encodes",
+    "harnesses::a_ballot_encodes",
+    "harnesses::a_command_encodes",
+    "harnesses::a_key_encodes",
+    "harnesses::features_encode",
+    "harnesses::pages_encode",
+    "harnesses::dependencies_encode",
+    "harnesses::paths_encode",
+    "harnesses::keys_encode",
+    "harnesses::a_payload_or_none_encodes",
+    "harnesses::framed_proposals_encode",
+    "harnesses::report_entries_encode",
+    "harnesses::synchronized_entries_encode",
+    "harnesses::commands_encode",
+    "harnesses::counted_stores_encode",
+    "harnesses::a_command_record_or_none_encodes",
+    "harnesses::caught_up_entries_encode",
+]
+
+[[mutant.edit]]
+file = "crates/coord-consensus/src/harnesses.rs"
+old = """
+        len.map(|_| self).ok_or(Refused)
+    }
+
+    fn serialize_map(self, len: Option<usize>) -> Result<Self, Refused> {
+        len.map(|_| self).ok_or(Refused)
+"""
+new = """
+        Err(Refused)
+    }
+
+    fn serialize_map(self, _: Option<usize>) -> Result<Self, Refused> {
+        Err(Refused)
+"""
+
+[[mutant.edit]]
+file = "crates/coord-consensus/src/harnesses.rs"
+old = """
+fn serialize_some<T: Serialize + ?Sized>(self, value: &T) -> Result<(), Refused> {
+        self.part(value)"""
+new = """
+fn serialize_some<T: Serialize + ?Sized>(self, _: &T) -> Result<(), Refused> {
+        Err(Refused)"""
+
+[[mutant.edit]]
+file = "crates/coord-consensus/src/harnesses.rs"
+old = """
+    fn serialize_tuple(self, _: usize) -> Result<Self, Refused> {
+        Ok(self)"""
+new = """
+    fn serialize_tuple(self, _: usize) -> Result<Self, Refused> {
+        Err(Refused)"""
+
+[[mutant.edit]]
+file = "crates/coord-consensus/src/harnesses.rs"
+old = """
+    fn serialize_struct(self, _: &'static str, _: usize) -> Result<Self, Refused> {
+        Ok(self)"""
+new = """
+    fn serialize_struct(self, _: &'static str, _: usize) -> Result<Self, Refused> {
+        Err(Refused)"""
+
+[[mutant.edit]]
+file = "crates/coord-consensus/src/harnesses.rs"
+old = """
+    fn serialize_newtype_struct<T: Serialize + ?Sized>(
+        self,
+        _: &'static str,
+        value: &T,
+    ) -> Result<(), Refused> {
+        self.part(value)"""
+new = """
+    fn serialize_newtype_struct<T: Serialize + ?Sized>(
+        self,
+        _: &'static str,
+        _: &T,
+    ) -> Result<(), Refused> {
+        Err(Refused)"""
+
+[[mutant]]
+name = "a-vector-that-is-full"
+what = "the bytes go to a buffer shorter than they are"
+crate = "coord-consensus"
+fails = ["harnesses::a_vector_refuses_no_byte"]
+
+[[mutant.edit]]
+file = "crates/coord-consensus/src/harnesses.rs"
+old = "postcard::to_allocvec(&kani::any::<u64>()).is_ok()"
+new = "postcard::to_slice(&kani::any::<u64>(), &mut [0; 4]).is_ok()"

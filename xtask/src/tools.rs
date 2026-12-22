@@ -21,8 +21,9 @@ struct Tool {
     #[serde(default)]
     kind: Option<String>,
     /// `models` for the model checkers (task-d134), `proofs` for the proof
-    /// tools (task-d137): each installed and checked apart from the other
-    /// tools (`--models`, `--proofs`).
+    /// tools (task-d137), `kani` for Kani (task-d136): each installed and
+    /// checked apart from the other tools (`--models`, `--proofs`,
+    /// `--kani`).
     #[serde(default)]
     group: Option<String>,
     /// For a `tree`, `jar` or `bundled` tool, the command installed into

@@ -17,7 +17,6 @@
 //!    obsolete vote).
 //!
 //! Duplicate completions are idempotent.
-
 #[cfg(not(kani))]
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::vec::Vec;

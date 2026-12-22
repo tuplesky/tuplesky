@@ -2413,6 +2413,34 @@ mod tests {
         }
     }
 
+    /// The source is the highest synchronized ballot, by number and then by
+    /// leader, and ballots of two epochs, which have no order, have none.
+    #[test]
+    fn the_source_is_the_highest_synchronized_ballot() {
+        let report = |replica: u8, committed_ballot: Ballot| RecoveryReport {
+            replica: r(replica),
+            ballot: ballot(9, 1),
+            committed_ballot,
+            entries: Vec::new(),
+        };
+        assert_eq!(source_ballot(&[]), Ok(None));
+        let reports = [
+            report(1, ballot(2, 1)),
+            report(2, ballot(3, 1)),
+            report(3, ballot(3, 2)),
+            report(4, ballot(1, 5)),
+        ];
+        assert_eq!(source_ballot(&reports), Ok(Some(ballot(3, 2))));
+        let later = Ballot {
+            epoch: ConfigurationEpoch::new(2).unwrap(),
+            ..ballot(1, 1)
+        };
+        assert_eq!(
+            source_ballot(&[report(1, ballot(2, 1)), report(2, later)]),
+            Err(RecoveryError::EpochMismatch { replica: r(2) })
+        );
+    }
+
     /// task-d123 under task-d121's rule (#312 verdict, test 8): the seed
     /// 771 shape and the relayed-latest shape decide no nothing, and keep
     /// the fast decision with no drop counted behind a command no report
