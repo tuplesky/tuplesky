@@ -40,9 +40,10 @@ fn a_digest_write_takes_any_length() {
     hasher.write(&bytes[..len]);
 }
 
-/// A deserializer that reads any value of the type asked for: every
-/// wider integer, both cases of an option, and `elements` elements in every
-/// sequence, map and byte string. What a type's own `Deserialize` refuses is no value of it.
+/// A deserializer that reads any value of the type asked for: every wider
+/// integer, both cases of an option, and `elements` elements in every
+/// sequence, map and byte string. What a type's own `Deserialize` refuses
+/// is no value of it.
 #[derive(Clone, Copy)]
 struct Any {
     /// A number the solver knows: with one it doesn't, it follows every
@@ -160,6 +161,11 @@ impl<'de> Deserializer<'de> for Any {
         deserialize_u32 visit_u32,
         deserialize_u64 visit_u64
     );
+
+    /// As postcard says of itself.
+    fn is_human_readable(&self) -> bool {
+        false
+    }
 
     /// A byte is encoded as itself, whichever it is, and a digest has 32.
     fn deserialize_u8<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Refused> {
@@ -473,6 +479,11 @@ impl Serializer for Encoder {
             assert!(entries.next().is_none());
         }
         Ok(())
+    }
+
+    /// As postcard says of itself.
+    fn is_human_readable(&self) -> bool {
+        false
     }
 
     fn collect_str<T: core::fmt::Display + ?Sized>(self, _: &T) -> Result<(), Refused> {

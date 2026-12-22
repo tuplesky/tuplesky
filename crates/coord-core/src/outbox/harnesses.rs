@@ -260,8 +260,8 @@ fn any_outbox<const N: usize>(held: u64, checked: u64, requires: [[u64; N]; 2]) 
 
 /// What every operation keeps, of an outbox whose sends below `checked`
 /// were held across a release: each held send is filed where its filing
-/// says and nowhere else, and one held across a release is refused by
-/// nothing that release saw.
+/// says and nowhere else, one held across a release is refused by nothing
+/// that release saw, and the next release checks any other.
 fn sound(outbox: &Outbox, checked: u64) -> bool {
     let mut filed = 0;
     let mut order = 0;
@@ -285,6 +285,11 @@ fn sound(outbox: &Outbox, checked: u64) -> bool {
                     Some(ReleaseError::BarrierFailed(_)) if outbox.newly_failed => {}
                     Some(_) => return false,
                 }
+            } else if !outbox.fresh.contains(&order) {
+                return false;
+            }
+            if order >= outbox.next {
+                return false;
             }
         }
         order += 1;

@@ -151,6 +151,19 @@ old = """
 new = "        self.held.insert("
 
 [[mutant]]
+name = "published-and-not-fresh"
+what = "an index that skips a send: the release after a publication does not check it"
+crate = "coord-core"
+fails = ["outbox::harnesses::a_published_send_is_filed"]
+
+[[mutant.edit]]
+file = "crates/coord-core/src/outbox.rs"
+old = """
+        self.fresh.push(order);
+"""
+new = ""
+
+[[mutant]]
 name = "new-outbox-with-a-send-due"
 what = "a new outbox has an order ready that it does not hold"
 crate = "coord-core"

@@ -25,8 +25,9 @@ specification and no tool.
   include a barrier that only failed, one with neither event, and one that
   failed and then completed.
 - **The release.** `sound` says what the outbox keeps between calls: each held
-  send is in the one index its filing names, and one that a release has seen
-  is refused by nothing that release saw. A new outbox is sound, and
+  send is in the one index its filing names, one that a release has seen is
+  refused by nothing that release saw, and any other is among those the next
+  release checks. A new outbox is sound, and
   `publish`, `observe` and `release` each take any sound outbox to a sound
   one. From any sound outbox, `release` finds what `walk` finds, both what it
   releases and what it refuses, in the walk's order. That is one step from an
