@@ -269,6 +269,18 @@ fn f() {
         ):
             self.assertEqual(self.named(text), names, text)
 
+    def test_a_function_that_ends_before_the_flag_is_not_the_one_around_it(self):
+        """Astra on #431: the last `fn` before a `cfg!` was taken for the one
+        around it, and what the build runs could change unseen."""
+        for flag in ("cfg!(verus_keep_ghost)", "cfg_select! { verus_keep_ghost => true, _ => false }"):
+
+            def of(result: int) -> dict[str, str]:
+                text = f"fn select() -> u8 {{\n    fn production() -> u8 {{ {result} }}\n    if {flag} {{ 0 }} else {{ production() }}\n}}\n"
+                return cp.differences(cp.code_only(text), text)
+
+            self.assertEqual(list(of(1)), ["select"])
+            self.assertNotEqual(of(1), of(2))
+
     def test_all_of_a_module_an_inner_attribute_leaves_out_is_compared(self):
         def of(body: str) -> dict[str, str]:
             text = f"mod m {{ #![cfg(not(verus_keep_ghost))] fn f() {{ {body} }} }}\n"

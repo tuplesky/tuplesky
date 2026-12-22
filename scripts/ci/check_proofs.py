@@ -277,9 +277,9 @@ def differences(code: str, written: str) -> dict[str, str]:
     """The code that Verus and a build do not both read, other than the kinds
     above, as a digest for each function around some of it (or each item
     outside one): what Verus proves is then not quite what ships. For a
-    `cfg!`, whose value anything after it may use, that is the whole function
-    around it; for an inner attribute, the whole item it is inside; and for a
-    flag that is in neither, such as an argument of another macro, the same."""
+    `cfg!`, whose value anything after it may use, for an inner attribute, and
+    for a flag that is in neither, such as an argument of another macro, that
+    is the whole item it is inside."""
     found: dict[str, str] = {}
     read = []
     for match in re.finditer(r"#\s*(!?)\s*(\[)\s*(cfg|cfg_attr)\s*(\()|\bcfg\s*!\s*([(\[{])", code):
@@ -291,30 +291,24 @@ def differences(code: str, written: str) -> dict[str, str]:
         inside = normalized(code[condition_at + 1:closed - 1])
         if not FLAG.search(inside):
             continue
-        if kind is None:
-            stop = end
-        elif kind == "cfg_attr":
+        if kind == "cfg_attr":
             condition, *attributes = arguments(inside)
             allowed = {"verus_keep_ghost": VERUS_ATTRIBUTE, "not(verus_keep_ghost)": BUILD_ATTRIBUTE}.get(condition)
             if allowed and all(allowed.fullmatch(attribute) for attribute in attributes):
                 continue
             stop = end
-        elif not match.group(1):
+        elif kind == "cfg" and not match.group(1):
             stop = attributed_end(code, end)
             if inside == "verus_keep_ghost" and GHOST_ITEM.match(normalized(code[end:stop])):
                 continue
-        if match.group(1):
+        if kind is None or match.group(1):
             name, start, stop = enclosing_item(code, match.start())
             found[name] = found.get(name, "") + written[start:stop]
             continue
         fn = [f for f in re.finditer(r"\bfn\s+(\w+)", code[: match.start()])]
         body = balanced(code, code.index("{", fn[-1].end())) if fn else 0
-        around = match.start() < body
-        name = fn[-1].group(1) if around else item_after(code, end)
-        start = match.start()
-        if around and kind is None:
-            start, stop = fn[-1].start(), body
-        found[name] = found.get(name, "") + written[start:stop]
+        name = fn[-1].group(1) if match.start() < body else item_after(code, end)
+        found[name] = found.get(name, "") + written[match.start():stop]
     for flag in FLAG.finditer(code):
         if not any(start <= flag.start() < end for start, end in read):
             name, start, stop = enclosing_item(code, flag.start())
