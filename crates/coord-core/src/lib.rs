@@ -35,10 +35,8 @@
 #![cfg_attr(verus_keep_ghost, feature(proc_macro_hygiene))]
 extern crate alloc;
 
-#[cfg_attr(verus_keep_ghost, verus::trusted)]
 pub mod byte_string;
 pub mod capability;
-#[cfg_attr(verus_keep_ghost, verus::trusted)]
 pub mod effect;
 pub mod event;
 pub mod machine;

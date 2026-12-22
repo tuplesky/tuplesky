@@ -24,6 +24,7 @@ the Rust toolchain its ``verus`` entry names installed by rustup.
 from __future__ import annotations
 
 import argparse
+import functools
 import hashlib
 import json
 import os
@@ -217,6 +218,77 @@ def signature_end(code: str, start: int) -> int:
 VERUS = re.compile(r"\bverus(?:!|_|\s*::)|\bvstd\b")
 
 
+# What a type may have in a build and not under Verus, which no proof uses, and
+# under Verus and not in a build, which adds nothing to the code.
+BUILD_ATTRIBUTE = re.compile(r"derive\((?:(?:Debug|Serialize|Deserialize)(?:, ?)?)+\)|serde\(.*\)")
+VERUS_ATTRIBUTE = re.compile(r"(?:verus::|verifier::|(?:vstd::prelude::)?verus_(?:spec|verify)\b).*|feature\(\w+\)")
+# What only Verus reads and no build could miss: proofs, imports, modules,
+# ghost fields, and the macros of coord_types::laws.
+GHOST_ITEM = re.compile(
+    r"(?:proof|proof_decl|verus|(?:\w+::)*verus_(?:serde|eq|ord))!|(?:pub )?(?:use|mod) |(?:pub )?\w+: (?:Ghost|Tracked)<"
+)
+
+
+def arguments(text: str) -> list[str]:
+    """``text`` split at its outermost commas."""
+    parts, depth = [""], 0
+    for char in text:
+        depth += (char in OPEN) - (char in CLOSE)
+        if char == "," and depth == 0:
+            parts.append("")
+        else:
+            parts[-1] += char
+    return [part.strip() for part in parts if part.strip()]
+
+
+def differences(code: str, written: str) -> dict[str, str]:
+    """The code that Verus and a build do not both read, other than the kinds
+    above, as a digest for each function around some of it (or each item
+    outside one): what Verus proves is then not quite what ships."""
+    found: dict[str, str] = {}
+    for match in re.finditer(r"#\s*(\[)\s*(cfg|cfg_attr)\s*(\()|\bcfg!\s*\([^)]*\bverus_keep_ghost\b", code):
+        if match.group(1) is None:
+            end = stop = match.end()
+            inside = ""
+        else:
+            end = balanced(code, match.start(1))
+            inside = normalized(code[match.end(3):balanced(code, match.start(3)) - 1])
+            if "verus_keep_ghost" not in inside:
+                continue
+        if match.group(2) is None:
+            pass
+        elif match.group(2) == "cfg_attr":
+            condition, *attributes = arguments(inside)
+            allowed = {"verus_keep_ghost": VERUS_ATTRIBUTE, "not(verus_keep_ghost)": BUILD_ATTRIBUTE}.get(condition)
+            if allowed and all(allowed.fullmatch(attribute) for attribute in attributes):
+                continue
+            stop = end
+        else:
+            stop = attributed_end(code, end)
+            if inside == "verus_keep_ghost" and GHOST_ITEM.match(normalized(code[end:stop])):
+                continue
+        fn = [f for f in re.finditer(r"\bfn\s+(\w+)", code[: match.start()])]
+        around = fn and match.start() < balanced(code, code.index("{", fn[-1].end()))
+        name = fn[-1].group(1) if around else item_after(code, end)
+        found[name] = found.get(name, "") + written[match.start():stop]
+    return {name: digest(text) for name, text in found.items()}
+
+
+def attributed_end(code: str, end: int) -> int:
+    """Where what the attribute that ends at ``end`` is on ends: a block, or
+    a field, an argument or a statement with its separator."""
+    while attribute := re.compile(r"\s*#\s*(\[)").match(code, end):
+        end = balanced(code, attribute.start(1))
+    while end < len(code) and code[end] not in ";,":
+        if code[end] in OPEN:
+            brace, end = code[end] == "{", balanced(code, end)
+            if brace:
+                return end
+        else:
+            end += 1
+    return end + 1
+
+
 def trusted_in(text: str) -> list[tuple[str, str, str]]:
     """Each (kind, name, stated) a source takes on trust or leaves to its
     callers. ``stated`` is what an entry must repeat of it: a public
@@ -249,8 +321,10 @@ def trusted_in(text: str) -> list[tuple[str, str, str]]:
         found.append(("axiom", match.group(1), ""))
     for match in re.finditer(r"\buninterp\s+spec\s+fn\s+(\w+)", code):
         found.append(("uninterp", match.group(1), ""))
-    for match in re.finditer(r"\b(assume|admit)\s*\(", code):
+    # Not a method or a function of the same name.
+    for match in re.finditer(r"(?<!\.)(?<!\bfn )\b(assume|admit)\s*\(", code):
         found.append((match.group(1), enclosing_fn(code, match.start()), ""))
+    found += [("differs", name, content) for name, content in differences(code, written).items()]
     # A public function's precondition is its unchecked callers' to keep,
     # whether an attribute states it or, inside `verus! { }`, the signature.
     for match in re.finditer(r"\bverus_spec\s*(\()", code):
@@ -328,28 +402,36 @@ def format_errors(root: Path) -> list[str]:
     return errors
 
 
-class Crate:
-    """One crate Verus proves, with its dependencies built for Verus."""
+class Unproved(Exception):
+    """A crate that others rest on does not verify."""
 
-    def __init__(self, root: Path, name: str, toolchain: str):
+
+class Crate:
+    """One crate Verus proves, with its dependencies built for Verus: those
+    ``proved`` before it by Verus itself, with their contracts, so that this
+    crate's proofs rest on theirs."""
+
+    def __init__(self, root: Path, name: str, toolchain: str, proved: list["Crate"]):
         self.root, self.name = root, name
         self.dir = root / "crates" / name
+        self.lib = name.replace("-", "_")
+        self.target = Path(os.environ.get("CARGO_TARGET_DIR", root / "target")) / "verus"
+        manifest = tomllib.loads((self.dir / "Cargo.toml").read_text(encoding="utf-8"))
+        self.direct = {dep.replace("-", "_") for dep in manifest.get("dependencies", {})}
+        self.proved = [crate for crate in proved if crate.lib in self.direct]
         self.flags = self.build(toolchain)
 
     def build(self, toolchain: str) -> list[str]:
         """Build the crate's dependencies with Verus's Rust toolchain, in a
         target directory of their own, and return the flags that name them.
         Lints are the Rust jobs' to deny, on the workspace's toolchain."""
-        target = Path(os.environ.get("CARGO_TARGET_DIR", self.root / "target")) / "verus"
-        env = dict(os.environ, RUSTUP_TOOLCHAIN=toolchain, CARGO_TARGET_DIR=str(target), RUSTFLAGS="")
+        env = dict(os.environ, RUSTUP_TOOLCHAIN=toolchain, CARGO_TARGET_DIR=str(self.target), RUSTFLAGS="")
         out = subprocess.run(
             ["cargo", "build", "--locked", "-p", self.name, "--message-format=json"],
             cwd=self.root, env=env, stdout=subprocess.PIPE, text=True, check=False,
         )
         if out.returncode != 0:
             raise SystemExit(f"{self.name}: building its dependencies with Rust {toolchain} failed")
-        manifest = tomllib.loads((self.dir / "Cargo.toml").read_text(encoding="utf-8"))
-        direct = {name.replace("-", "_") for name in manifest.get("dependencies", {})}
         externs, search = {}, set()
         for line in out.stdout.splitlines():
             message = json.loads(line) if line.startswith("{") else {}
@@ -357,21 +439,43 @@ class Crate:
                 continue
             for file in message["filenames"]:
                 search.add(str(Path(file).parent))
-                if file.endswith((".rlib", ".so")) and message["target"]["name"].replace("-", "_") in direct:
+                if file.endswith((".rlib", ".so")) and message["target"]["name"].replace("-", "_") in self.direct:
                     externs[message["target"]["name"].replace("-", "_")] = file
-        if missing := direct - externs.keys():
+        if missing := self.direct - externs.keys():
             raise SystemExit(f"{self.name}: no library built for {', '.join(sorted(missing))}")
+        externs |= {crate.lib: str(crate.exported("rlib")) for crate in self.proved}
         flags = [f"--extern={name}={file}" for name, file in sorted(externs.items())]
+        flags += [f"--import={crate.lib}={crate.exported('vir')}" for crate in self.proved]
         return flags + [f"-Ldependency={path}" for path in sorted(search)]
 
-    def verify(self, src: Path | None = None, extra: tuple[str, ...] = ()) -> dict:
-        """What Verus says of the crate, or of the copy of it at ``src``."""
+    def exported(self, kind: str) -> Path:
+        """The library Verus made of this crate, or its contracts."""
+        return self.target / "proved" / (f"lib{self.lib}.rlib" if kind == "rlib" else f"{self.lib}.vir")
+
+    @functools.cached_property
+    def proof(self) -> dict:
+        """What Verus says of the crate, whose library and contracts it writes
+        for the crates that depend on it. Raises if one this crate depends on
+        does not verify: nothing can be said of this one."""
+        for crate in self.proved:
+            if not crate.proof["ok"]:
+                raise Unproved(f"{self.name} is not checked: it depends on {crate.name}, which does not verify")
+        library, contracts = self.exported("rlib"), self.exported("vir")
+        library.parent.mkdir(parents=True, exist_ok=True)
+        library.unlink(missing_ok=True)
+        contracts.unlink(missing_ok=True)
+        return self.verify(extra=("--compile", f"--out-dir={library.parent}", f"--export={contracts}"))
+
+    def verify(self, src: Path | None = None, extra: tuple[str, ...] = (), cheating: bool = False) -> dict:
+        """What Verus says of the crate, or of the copy of it at ``src``.
+        ``cheating`` allows assumptions, for a mutant, whose only claim is
+        that Verus rejects it, and of which Verus then checks one module."""
         lib = (src or self.dir / "src") / "lib.rs"
         started = time.monotonic()
         out = run(
-            ["verus", str(lib), "--crate-type=lib", f"--crate-name={self.name.replace('-', '_')}",
+            ["verus", str(lib), "--crate-type=lib", f"--crate-name={self.lib}",
              "--edition=2024", *self.flags, "-Cdebug-assertions=off",
-             "--no-cheating", "--output-json", "--time-expanded", *extra],
+             *(() if cheating else ("--no-cheating",)), "--output-json", "--time-expanded", *extra],
             cwd=self.root,
         )
         try:
@@ -388,14 +492,21 @@ class Crate:
             "ok": out.returncode == 0 and verdict.get("success") is True and verdict.get("errors") == 0,
             "verified": verdict.get("verified", 0),
             "rejected": verdict.get("errors", 0),
-            # A source Verus could not read is no verdict on its proofs.
-            "read": "verified" in verdict and not verdict.get("encountered-vir-error"),
+            "read": was_read(verdict),
             "failed": sorted({f["def-path"] for f in functions if not f["success"]}),
             "functions": functions,
             "smt_ms": result.get("times-ms", {}).get("smt", {}).get("smt-run", 0),
             "wall_s": time.monotonic() - started,
             "log": out.stderr,
         }
+
+
+def was_read(verdict: dict) -> bool:
+    """Whether Verus got as far as the proofs. A source that does not compile
+    is an error with no function rejected: no verdict on them."""
+    if "verified" not in verdict or verdict.get("encountered-vir-error"):
+        return False
+    return not verdict.get("encountered-error") or verdict.get("errors", 0) > 0
 
 
 def verdict_line(name: str, result: dict) -> str:
@@ -409,7 +520,11 @@ def verdict_line(name: str, result: dict) -> str:
 def verify_errors(crates: list[Crate], seeds: int) -> list[str]:
     errors = []
     for crate in crates:
-        result = crate.verify()
+        try:
+            result = crate.proof
+        except Unproved as error:
+            errors.append(str(error))
+            continue
         print(verdict_line(crate.name, result), flush=True)
         if not result["ok"] or not result["verified"]:
             errors.append(f"{crate.name} does not verify:\n{result['log']}")
@@ -440,7 +555,9 @@ def mutant_error(crate: Crate, mutant: dict) -> str | None:
             path.write_text(mutate(path.read_text(encoding="utf-8"), mutant), encoding="utf-8")
         except ValueError as error:
             return str(error)
-        result = crate.verify(src, ("--num-threads=2",))
+        # Only the mutant's module: the rest of the crate is as it was.
+        module = ".".join(Path(mutant["file"]).with_suffix("").parts).replace(".", "::")
+        result = crate.verify(src, ("--num-threads=2", f"--verify-only-module={module}"), cheating=True)
     if not result["read"]:
         return f"mutant {mutant['name']}: Verus could not read it, so it says nothing:\n{result['log']}"
     if missed := sorted(set(mutant["fails"]) - set(result["failed"])):
@@ -451,6 +568,12 @@ def mutant_error(crate: Crate, mutant: dict) -> str | None:
 
 def mutant_errors(crates: list[Crate], mutants: list[dict]) -> list[str]:
     by_name = {crate.name: crate for crate in crates}
+    try:
+        for dependency in {d.name: d for m in mutants for d in by_name[m["crate"]].proved}.values():
+            if not dependency.proof["ok"]:
+                raise Unproved(f"no mutant is checked: {dependency.name} does not verify")
+    except Unproved as error:
+        return [str(error)]
     with ThreadPoolExecutor(max(1, (os.cpu_count() or 2) // 2)) as pool:
         results = pool.map(lambda m: mutant_error(by_name[m["crate"]], m), mutants)
         return [error for error in results if error]
@@ -465,17 +588,7 @@ def proof_spans(code: str) -> list[tuple[int, int]]:
     while match := re.compile(r"#\s*(\[)\s*cfg(_attr)?\s*\(\s*verus_keep_ghost\b").search(code, i):
         end = balanced(code, match.start(1))
         if match.group(2) is None:
-            while attribute := re.compile(r"\s*#\s*(\[)").match(code, end):
-                end = balanced(code, attribute.start(1))
-            while end < len(code) and code[end] not in ";,":
-                if code[end] in OPEN:
-                    brace, end = code[end] == "{", balanced(code, end)
-                    if brace:
-                        break
-                else:
-                    end += 1
-            else:
-                end += 1
+            end = attributed_end(code, end)
         spans.append((match.start(), end))
         i = end
     return spans
@@ -530,7 +643,7 @@ def measure(root: Path, config: dict, crates: list[Crate]) -> None:
         code, proof, outside = code + covered, proof + ghost, outside + rest
     print(f"proof to covered code: {proof} to {code}, {proof / max(code, 1):.2f} ({outside} code lines not proved are left out)")
     for crate in crates:
-        result = crate.verify()
+        result = crate.proof
         print(verdict_line(crate.name, result))
         for f in sorted(result["functions"], key=lambda f: -f["time-micros"])[:10]:
             print(f"  {f['time-micros'] / 1e6:6.2f} s  rlimit {f['rlimit']:>9}  {f['def-path']}")
@@ -551,7 +664,8 @@ def main() -> int:
     if set(steps) & {"verify", "mutants", "measure"}:
         tools = tomllib.loads((ROOT / "tools" / "manifest.toml").read_text(encoding="utf-8"))
         toolchain = next(t for t in tools["tool"] if t["name"] == "verus")["toolchain"]
-        crates = [Crate(ROOT, name, toolchain) for name in config["crates"]]
+        for name in config["crates"]:
+            crates.append(Crate(ROOT, name, toolchain, crates))
     errors = []
     for step in steps:
         if step == "trust":

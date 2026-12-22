@@ -44,6 +44,7 @@ pub assume_specification<T>[ Vec::<T>::new ] () -> (r: Vec<T>)
     ensures r@.len() == 0;
 proof fn hidden() { assume(false); }
 fn assume_nothing() { /* assume(false) */ }
+fn admit(w: &mut Window) { w.admit(1); }
 }
 #[cfg_attr(verus_keep_ghost, verus::trusted, verifier::external_body, verus_spec(r => ensures true))]
 #[inline]
@@ -163,6 +164,52 @@ fn helper() {}
         self.assertEqual(cp.lines_of("//! Proofs.\nuse super::*;\nverus! {\nspec fn f() -> bool { true }\n}\n"), (0, 4))
 
 
+class DifferenceTests(unittest.TestCase):
+    def named(self, text: str) -> list[str]:
+        return sorted(cp.differences(cp.code_only(text), text))
+
+    def test_ghost_code_and_unproved_derives_are_no_difference(self):
+        self.assertEqual(self.named("""
+#![cfg_attr(verus_keep_ghost, feature(proc_macro_hygiene))]
+#[cfg(verus_keep_ghost)]
+pub mod proof;
+#[cfg(verus_keep_ghost)]
+use vstd::prelude::*;
+#[cfg(verus_keep_ghost)]
+coord_types::verus_serde!(T);
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[cfg_attr(not(verus_keep_ghost), derive(Debug, Serialize))]
+struct T {
+    #[cfg(verus_keep_ghost)]
+    seen: Ghost<Set<u64>>,
+    #[cfg_attr(not(verus_keep_ghost), serde(with = "x::y", skip(z)))]
+    held: u64,
+}
+#[cfg_attr(verus_keep_ghost, vstd::prelude::verus_spec(r => ensures r, f(1, 2)), verus::trusted, verifier::external_body)]
+fn f() {
+    #[cfg(verus_keep_ghost)]
+    proof! { assert(true); }
+    #[cfg(test)]
+    g();
+}
+"""), [])
+
+    def test_code_only_one_side_reads_is_a_difference(self):
+        for text, name in (
+            ("fn f() {\n    #[cfg(not(verus_keep_ghost))]\n    g();\n}\n", "f"),
+            ("fn f() {\n    #[cfg(verus_keep_ghost)]\n    return 1;\n}\n", "f"),
+            ("fn f() {\n    if cfg!(any(test, verus_keep_ghost)) { return }\n}\n", "f"),
+            ("fn f() {}\n#[cfg(not(verus_keep_ghost))]\nfn g() {}\n", "g"),
+            ("#[cfg_attr(not(verus_keep_ghost), derive(PartialEq))]\nstruct T;\n", "T"),
+            ("#[cfg_attr(verus_keep_ghost, derive(PartialEq))]\nstruct T;\n", "T"),
+            ('#[cfg_attr(verus_keep_ghost, path = "other.rs")]\nmod m;\n', "m"),
+            ("#[cfg(all(unix, verus_keep_ghost))]\nuse a::b;\nfn g() {}\n", "use a::b;"),
+        ):
+            self.assertEqual(len(self.named(text)), 1, text)
+            if name[0] != "u":
+                self.assertEqual(self.named(text), [name])
+
+
 class TrustTests(unittest.TestCase):
     def errors(self, source: str, trust: str) -> list[str]:
         with tempfile.TemporaryDirectory() as tmp:
@@ -206,7 +253,8 @@ class TrustTests(unittest.TestCase):
             root = Path(tmp)
             (root / "proofs").mkdir()
             shutil.copy(cp.ROOT / "proofs" / "trust.toml", root / "proofs")
-            shutil.copytree(cp.ROOT / "crates" / "coord-core" / "src", root / "crates" / "coord-core" / "src")
+            for crate in ("coord-types", "coord-core"):
+                shutil.copytree(cp.ROOT / "crates" / crate / "src", root / "crates" / crate / "src")
             path = root / file
             text = path.read_text(encoding="utf-8")
             self.assertEqual(text.count(old), 1)
@@ -242,14 +290,24 @@ class TrustTests(unittest.TestCase):
         self.assertNotEqual(*seen)
 
     def test_a_listed_assumption_made_stronger_fails(self):
+        order = "        obeys_cmp_concrete_eq::<[u8; N]>(),\n"
         for file, old, new, name in (
-            ("outbox/trusted.rs", "        number(r) == 0,\n", "        number(r) == 0,\n        false,\n", "module"),
-            ("outbox.rs", "        r@.no_duplicates(),\n", "        r@.no_duplicates(),\n        r@.len() == 0,\n", "waiting_on"),
-            ("outbox.rs", "        requires: send.requires,\n", "        requires: Vec::new(),\n", "effect"),
+            ("coord-types/src/laws/trusted.rs", order, f"{order}        false,\n", "module"),
+            ("coord-core/src/outbox.rs", "        r@.no_duplicates(),\n", "        r@.no_duplicates(),\n        r@.len() == 0,\n", "waiting_on"),
+            ("coord-core/src/outbox.rs", "        .map(|(_, order)| *order)\n", "        .map(|_| 0)\n", "waiting_on"),
         ):
-            errors = self.repository_with(f"crates/coord-core/src/{file}", old, new)
+            errors = self.repository_with(f"crates/{file}", old, new)
             self.assertEqual(len(errors), 1, errors)
             self.assertIn(f"trusted `{name}` is not what proofs/trust.toml says it is", errors[0])
+
+    def test_code_only_a_build_has_is_compared(self):
+        """What Verus proves is what ships only if both read the same code."""
+        old = "        self.newly_failed = false;\n"
+        errors = self.repository_with(
+            "crates/coord-core/src/outbox.rs", old, f"        #[cfg(not(verus_keep_ghost))]\n        self.stale_completions = 0;\n{old}"
+        )
+        self.assertEqual(len(errors), 1, errors)
+        self.assertIn("differs `release` is not what proofs/trust.toml says it is", errors[0])
 
 
 class MutantTests(unittest.TestCase):
@@ -281,7 +339,7 @@ class MutantTests(unittest.TestCase):
             crate.dir = Path(tmp)
             (crate.dir / "src").mkdir()
             (crate.dir / "src" / "f.rs").write_text("a", encoding="utf-8")
-            crate.verify = lambda src, extra: result
+            crate.verify = lambda src, extra, cheating: result
             return cp.mutant_error(crate, {"name": "m", "file": "f.rs", "old": "a", "new": "b", "fails": ["f"]})
 
     def test_a_mutant_that_verifies_or_that_verus_cannot_read_is_not_caught(self):
@@ -289,6 +347,45 @@ class MutantTests(unittest.TestCase):
         self.assertIn("still verifies", self.verdict(self.result(failed=["g"])))
         self.assertIn("could not read it", self.verdict(self.result(read=False, failed=["f"])))
         self.assertIsNone(self.verdict(self.result(failed=["f", "g"])))
+
+    def test_a_source_that_does_not_compile_is_not_read(self):
+        verdict = {"encountered-error": False, "encountered-vir-error": False, "verified": 3, "errors": 0}
+        self.assertTrue(cp.was_read(verdict))
+        self.assertTrue(cp.was_read(verdict | {"encountered-error": True, "errors": 1}))
+        self.assertFalse(cp.was_read(verdict | {"encountered-error": True, "verified": 0}))
+        self.assertFalse(cp.was_read(verdict | {"encountered-vir-error": True}))
+        self.assertFalse(cp.was_read({}))
+
+
+class CrateTests(unittest.TestCase):
+    def crate(self, name: str, ok: bool, *proved: cp.Crate) -> cp.Crate:
+        crate = object.__new__(cp.Crate)
+        crate.name, crate.lib, crate.proved, crate.target = name, name, list(proved), Path(self.tmp.name)
+        result = {"ok": ok, "verified": 1, "rejected": 0, "failed": [], "functions": [], "smt_ms": 0, "wall_s": 0.0, "log": "why"}
+        crate.verify = lambda extra: result
+        return crate
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+
+    def test_a_crate_on_an_unproved_one_is_not_checked(self):
+        below = self.crate("below", False)
+        above = self.crate("above", True, below)
+        self.assertEqual(
+            cp.verify_errors([below, above], 0),
+            ["below does not verify:\nwhy", "above is not checked: it depends on below, which does not verify"],
+        )
+        errors = cp.mutant_errors([below, above], [{"name": "m", "crate": "above"}])
+        self.assertEqual(errors, ["no mutant is checked: below does not verify"])
+        below = self.crate("below", True)
+        self.assertEqual(cp.verify_errors([below, self.crate("above", True, below)], 0), [])
+
+    def test_the_crates_are_listed_after_those_they_depend_on(self):
+        config = tomllib.loads((cp.ROOT / "proofs" / "proofs.toml").read_text(encoding="utf-8"))
+        for at, name in enumerate(config["crates"]):
+            manifest = tomllib.loads((cp.ROOT / "crates" / name / "Cargo.toml").read_text(encoding="utf-8"))
+            self.assertFalse(set(config["crates"][at:]) & set(manifest["dependencies"]), name)
 
 
 if __name__ == "__main__":

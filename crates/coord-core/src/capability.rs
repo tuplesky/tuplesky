@@ -1,6 +1,5 @@
 //! Sealed capabilities: values that can only be constructed by the code that
 //! validated the evidence behind them (design Sections 3, 9.3, 18.1).
-
 use alloc::vec::Vec;
 
 use coord_types::CommandId;
@@ -11,6 +10,19 @@ use coord_types::ids::{
 };
 use serde::{Deserialize, Serialize};
 
+#[cfg(verus_keep_ghost)]
+pub mod proof;
+#[cfg(verus_keep_ghost)]
+use proof::*;
+#[cfg(verus_keep_ghost)]
+use vstd::prelude::*;
+
+#[cfg(verus_keep_ghost)]
+verus! {
+
+broadcast use laws;
+
+} // verus!
 /// Evidence presented to [`EstablishedResult::establish`]. Constructing this
 /// struct is not establishment; the learning predicate (task-24/task-28)
 /// assembles it from durable, quorum-checked state.
@@ -61,8 +73,9 @@ impl EstablishError {
 /// [`EstablishedResult::establish`]. Deserialization decodes an untrusted
 /// [`EstablishedRecord`] and re-runs the structural checks, so bytes cannot
 /// produce a value `establish` would have refused.
-#[cfg_attr(verus_keep_ghost, verus::trusted)]
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[cfg_attr(not(verus_keep_ghost), derive(Serialize))]
+#[derive(Debug, PartialEq, Eq)]
 pub struct EstablishedResult {
     command: CommandId,
     epoch: ConfigurationEpoch,
@@ -71,6 +84,28 @@ pub struct EstablishedResult {
     result_digest: Digest32,
     revision: Option<KvRevision>,
     fast_path: bool,
+}
+
+/// Written out, and not derived, so that Verus can see that the copy keeps
+/// what the original was sealed with.
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+impl Clone for EstablishedResult {
+    #[cfg_attr(verus_keep_ghost, verus_spec(r => ensures r == *self))]
+    fn clone(&self) -> Self {
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            use_type_invariant(self);
+        }
+        EstablishedResult {
+            command: self.command,
+            epoch: self.epoch,
+            ballot: self.ballot,
+            position: self.position,
+            result_digest: self.result_digest,
+            revision: self.revision,
+            fast_path: self.fast_path,
+        }
+    }
 }
 
 /// The serialized shape of an [`EstablishedResult`]: plain data with no
@@ -101,9 +136,21 @@ impl<'de> Deserialize<'de> for EstablishedResult {
     }
 }
 
+#[cfg_attr(verus_keep_ghost, verus_verify)]
 impl EstablishedResult {
     /// Structural validation of evidence. This binds the fields; it does not
     /// prove the quorum predicate, which is the caller's obligation.
+    #[cfg_attr(verus_keep_ghost, verus_spec(r =>
+        ensures
+            match r {
+                Ok(result) => result@ == claimed(evidence)
+                    && refusal(claimed(evidence)) is None
+                    && closes(evidence.command, evidence.closed_predecessors@),
+                Err(EstablishError::InconsistentClosure) => refusal(claimed(evidence)) is None
+                    && !closes(evidence.command, evidence.closed_predecessors@),
+                Err(error) => refusal(claimed(evidence)) == Some(error),
+            },
+    ))]
     pub fn establish(evidence: EstablishmentEvidence) -> Result<Self, EstablishError> {
         if evidence.ballot.epoch != evidence.epoch {
             return Err(EstablishError::EpochMismatch);
@@ -112,10 +159,28 @@ impl EstablishedResult {
             return Err(EstablishError::ZeroPosition);
         }
         let mut seen = alloc::collections::BTreeSet::new();
+        #[cfg_attr(verus_keep_ghost, verus_spec(iter =>
+            invariant
+                iter.seq().unref() == evidence.closed_predecessors@,
+                refusal(claimed(evidence)) is None,
+                btree_set_inv(&seen),
+                forall|p: CommandId| #[trigger] seen@.contains(&p)
+                    <==> evidence.closed_predecessors@.take(iter.index()).contains(p),
+                closes(evidence.command, evidence.closed_predecessors@.take(iter.index())),
+        ))]
         for p in &evidence.closed_predecessors {
+            #[cfg(verus_keep_ghost)]
+            proof! {
+                next_predecessor(evidence.command, evidence.closed_predecessors@, iter.index());
+            }
             if *p == evidence.command || !seen.insert(p) {
                 return Err(EstablishError::InconsistentClosure);
             }
+        }
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            let all = evidence.closed_predecessors@;
+            assert(all.take(all.len() as int) =~= all);
         }
         Ok(EstablishedResult {
             command: evidence.command,
@@ -132,6 +197,13 @@ impl EstablishedResult {
     /// structural invariants `establish` enforces (epoch consistency and a
     /// nonzero position). The closure was validated when the record was
     /// produced and is not carried.
+    #[cfg_attr(verus_keep_ghost, verus_spec(r =>
+        ensures
+            match r {
+                Ok(result) => result@ == record && refusal(record) is None,
+                Err(error) => refusal(record) == Some(error),
+            },
+    ))]
     pub fn restore(record: EstablishedRecord) -> Result<Self, EstablishError> {
         if record.ballot.epoch != record.epoch {
             return Err(EstablishError::EpochMismatch);
@@ -151,7 +223,16 @@ impl EstablishedResult {
     }
 
     /// The plain record of this capability.
+    #[cfg_attr(verus_keep_ghost, verus_spec(r =>
+        ensures
+            r == self@,
+            sealed(r),
+    ))]
     pub const fn record(&self) -> EstablishedRecord {
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            use_type_invariant(self);
+        }
         EstablishedRecord {
             command: self.command,
             epoch: self.epoch,
@@ -164,30 +245,37 @@ impl EstablishedResult {
     }
 
     /// Established command.
+    #[cfg_attr(verus_keep_ghost, verus_spec(r => ensures r == self@.command))]
     pub const fn command(&self) -> CommandId {
         self.command
     }
     /// Epoch.
+    #[cfg_attr(verus_keep_ghost, verus_spec(r => ensures r == self@.epoch))]
     pub const fn epoch(&self) -> ConfigurationEpoch {
         self.epoch
     }
     /// Ballot.
+    #[cfg_attr(verus_keep_ghost, verus_spec(r => ensures r == self@.ballot))]
     pub const fn ballot(&self) -> Ballot {
         self.ballot
     }
     /// Execution position.
+    #[cfg_attr(verus_keep_ghost, verus_spec(r => ensures r == self@.position))]
     pub const fn position(&self) -> ExecutionPosition {
         self.position
     }
     /// Result digest.
+    #[cfg_attr(verus_keep_ghost, verus_spec(r => ensures r == self@.result_digest))]
     pub const fn result_digest(&self) -> Digest32 {
         self.result_digest
     }
     /// KV revision, if the command mutated KV.
+    #[cfg_attr(verus_keep_ghost, verus_spec(r => ensures r == self@.revision))]
     pub const fn revision(&self) -> Option<KvRevision> {
         self.revision
     }
     /// Whether the fast path established it.
+    #[cfg_attr(verus_keep_ghost, verus_spec(r => ensures r == self@.fast_path))]
     pub const fn fast_path(&self) -> bool {
         self.fast_path
     }
@@ -201,8 +289,9 @@ impl EstablishedResult {
 /// complete learning predicate has determined the command, its closed
 /// predecessor order, its authorization and the exact result from durable
 /// evidence; a final release follows materialization.
-#[cfg_attr(verus_keep_ghost, verus::trusted)]
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[cfg_attr(not(verus_keep_ghost), derive(Serialize, Deserialize))]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ReleasedResult {
     established: EstablishedResult,
     response: Vec<u8>,
@@ -212,15 +301,20 @@ pub struct ReleasedResult {
     /// step A). Not part of this type's serialized form: it rides a
     /// release frame of its own version, so a version-1 release encodes
     /// as it always has.
-    #[serde(skip)]
+    #[cfg_attr(not(verus_keep_ghost), serde(skip))]
     admission: Option<Digest32>,
 }
 
+#[cfg_attr(verus_keep_ghost, verus_verify)]
 impl ReleasedResult {
     /// Construct at the release gate (learning validation code). The
     /// established result is the sealed evidence; `response` is the exact
     /// encoding the client receives and `speculative` says whether it
     /// precedes materialization.
+    #[cfg_attr(verus_keep_ghost, verus_spec(r =>
+        ensures
+            r@ == (Release { established, response: response@, speculative, admission: None }),
+    ))]
     pub const fn from_gate(
         established: EstablishedResult,
         response: Vec<u8>,
@@ -236,6 +330,10 @@ impl ReleasedResult {
 
     /// The same release, carrying the admission digest of the payload
     /// the leader decided (task-d100, step A).
+    #[cfg_attr(verus_keep_ghost, verus_spec(r =>
+        ensures
+            r@ == (Release { admission: Some(admission), ..self@ }),
+    ))]
     #[must_use]
     pub const fn with_admission(mut self, admission: Digest32) -> Self {
         self.admission = Some(admission);
@@ -244,19 +342,23 @@ impl ReleasedResult {
 
     /// The admission digest of the decided payload, where the release
     /// carries one (task-d100, step A).
+    #[cfg_attr(verus_keep_ghost, verus_spec(r => ensures r == self@.admission))]
     pub const fn admission(&self) -> Option<Digest32> {
         self.admission
     }
 
     /// The established result.
+    #[cfg_attr(verus_keep_ghost, verus_spec(r => ensures *r == self@.established))]
     pub const fn established(&self) -> &EstablishedResult {
         &self.established
     }
     /// The exact encoded response.
+    #[cfg_attr(verus_keep_ghost, verus_spec(r => ensures r@ == self@.response))]
     pub fn response(&self) -> &[u8] {
         &self.response
     }
     /// Whether the release preceded materialization.
+    #[cfg_attr(verus_keep_ghost, verus_spec(r => ensures r == self@.speculative))]
     pub const fn speculative(&self) -> bool {
         self.speculative
     }

@@ -3053,6 +3053,12 @@ The bounded harness also checks `is_durable` against the set of `JournalDurable`
 
 **Acceptance:** Each step verifies in CI with no `assume` outside the manifest. For each property, a guard-removal mutant fails the proof. Command cost gates each PR (task-d45). The re-plan estimate is recorded here.
 
+**V2a (Dec 22).** The outbox's release conditions were task-d137's. This step proves the sealed results, and `coord-types`' identifiers under them ([`proofs/README.md`](../../proofs/README.md)).
+- **Every `EstablishedResult` was sealed.** That its ballot is of its epoch and its position is not zero is a type invariant, checked wherever one is made. `establish` refuses exactly another epoch's ballot, position zero, and a closure that lists the command itself or a predecessor twice.
+- **What the outbox no longer assumes.** Its 14 axioms on the `==` and order of identifiers, and its two assumed functions, are gone. The derives are proved, from one axiom for all the crates: how the standard library orders an array of bytes. A crate's proofs now read the contracts of the crates below it.
+- **Size.** 552 lines of proof for 391 lines of code, 1.4 to 1: these are checks and wrappers, not protocol state. The two crates take 483 checks, 18 seconds on 4 cores.
+- **Two changes to the code, neither to what it does.** `Ballot::compare_same_epoch` matches where it passed a closure, and `EstablishedResult`'s `clone` is written out, since a derive cannot show that the copy keeps the invariant.
+
 **Review boundary:** Ring 1's modules and their specs. No change to messages, rows or the source rule.
 
 <a id="task-d139"></a>
