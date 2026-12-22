@@ -750,7 +750,7 @@ pub struct ReportPage {
 
 /// Digest of a complete report from the store `store`: what every one of
 /// its pages carries.
-fn report_digest(report: &RecoveryReport, store: &StoreInstanceId) -> Digest32 {
+pub(crate) fn report_digest(report: &RecoveryReport, store: &StoreInstanceId) -> Digest32 {
     let body = postcard::to_allocvec(&(
         &report.replica,
         store,
@@ -766,7 +766,7 @@ fn report_digest(report: &RecoveryReport, store: &StoreInstanceId) -> Digest32 {
     clippy::too_many_arguments,
     reason = "every field is one the digest binds"
 )]
-fn page_digest(
+pub(crate) fn page_digest(
     replica: &ReplicaId,
     store: &StoreInstanceId,
     ballot: &Ballot,

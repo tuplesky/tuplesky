@@ -55,6 +55,8 @@ pub mod failure;
 pub mod frontier;
 pub mod group;
 pub mod head;
+#[cfg(kani)]
+mod proofs;
 pub mod record;
 pub mod stream;
 

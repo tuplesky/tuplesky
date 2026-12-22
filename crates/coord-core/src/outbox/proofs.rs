@@ -297,7 +297,12 @@ fn sound(outbox: &Outbox, checked: u64) -> bool {
 /// In place of the allocator's `grow`: no harness fills a vector past
 /// its first four, and the solver takes a move of an unknown length as a
 /// whole array.
-fn no_growth(_: &Global, _: NonNull<u8>, _: Layout, _: Layout) -> Result<NonNull<[u8]>, AllocError> {
+fn no_growth(
+    _: &Global,
+    _: NonNull<u8>,
+    _: Layout,
+    _: Layout,
+) -> Result<NonNull<[u8]>, AllocError> {
     panic!("a vector grew past the harness's bound")
 }
 
@@ -405,4 +410,22 @@ operation! {
     a_new_outbox_is_sound, Outbox::new(BOOT), |outbox| {
         assert!(sound(&outbox, 0));
     }
+}
+
+/// `BarrierAllocator::allocate`'s `expect`: a sequence below the end of the
+/// allocator's half has a next one. The `assert!` before it stays: it
+/// stops a node that has used up its sequences, which no harness can call
+/// unreachable.
+#[kani::proof]
+fn a_sequence_below_the_end_has_a_next() {
+    let mut barriers = BarrierAllocator {
+        node_generation: GENERATION,
+        boot_id: BOOT,
+        next: kani::any(),
+        end: kani::any(),
+    };
+    let next = barriers.next;
+    kani::assume(next < barriers.end);
+    assert!(barriers.allocate().sequence == next);
+    assert!(barriers.next > next);
 }

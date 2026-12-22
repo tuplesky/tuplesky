@@ -349,3 +349,136 @@ impl<'a, K: Place, V> IntoIterator for &'a BTreeMap<K, V> {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alloc::collections;
+    use alloc::vec::Vec;
+    use core::fmt::Debug;
+
+    /// A xorshift generator: the same operations every run.
+    struct Random(u64);
+
+    impl Random {
+        fn below(&mut self, end: usize) -> usize {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            (self.0 >> 32) as usize % end
+        }
+    }
+
+    const STEPS: usize = 20_000;
+
+    fn sets_agree<K: Place + Ord + Debug>() {
+        let mut random = Random(0x2545_f491_4f6c_dd1d);
+        let mut ours = BTreeSet::<K>::default();
+        let mut std = collections::BTreeSet::new();
+        for _ in 0..STEPS {
+            let key = K::KEYS[random.below(K::KEYS.len())];
+            match random.below(5) {
+                0 | 1 => assert_eq!(ours.insert(key), std.insert(key)),
+                2 => assert_eq!(ours.remove(&key), std.remove(&key)),
+                3 => assert_eq!(ours.pop_first(), std.pop_first()),
+                _ => {
+                    let all: BTreeSet<K> = BTreeSet {
+                        taken: ours.taken,
+                        of: PhantomData,
+                    };
+                    assert!(all.into_iter().eq(std.iter().copied()));
+                }
+            }
+            assert_eq!(ours.contains(&key), std.contains(&key));
+            assert_eq!(ours.len(), std.len());
+            assert_eq!(ours.first(), std.first());
+            assert!(ours.iter().eq(&std));
+        }
+    }
+
+    fn ranges_agree<A: Place + Ord + Debug>()
+    where
+        (A, u64): Place,
+    {
+        let mut random = Random(0x9e37_79b9_7f4a_7c15);
+        let mut ours = BTreeSet::<(A, u64)>::new();
+        let mut std = collections::BTreeSet::new();
+        for _ in 0..STEPS {
+            let pair = <(A, u64)>::KEYS[random.below(PLACES)];
+            if random.below(2) == 0 {
+                assert_eq!(ours.insert(pair), std.insert(pair));
+            } else {
+                assert_eq!(ours.remove(&pair), std.remove(&pair));
+            }
+            let first = A::KEYS[random.below(VALUES)];
+            let range = (first, 0)..=(first, u64::MAX);
+            assert!(ours.range(range.clone()).eq(std.range(range)));
+        }
+    }
+
+    fn maps_agree<K: Place + Ord + Debug>() {
+        let mut random = Random(0xda94_2042_e4dd_58b5);
+        let mut ours = BTreeMap::<K, usize>::new();
+        let mut std = collections::BTreeMap::new();
+        for step in 0..STEPS {
+            let key = K::KEYS[random.below(K::KEYS.len())];
+            match random.below(4) {
+                0 | 1 => assert_eq!(ours.insert(key, step), std.insert(key, step)),
+                2 => assert_eq!(ours.remove(&key), std.remove(&key)),
+                _ => {
+                    let (ours, std) = (ours.get_mut(&key), std.get_mut(&key));
+                    assert_eq!(ours, std);
+                    if let (Some(ours), Some(std)) = (ours, std) {
+                        (*ours, *std) = (step, step);
+                    }
+                }
+            }
+            assert_eq!(ours.get(&key), std.get(&key));
+            assert_eq!(ours.contains_key(&key), std.contains_key(&key));
+            assert_eq!((ours.len(), ours.is_empty()), (std.len(), std.is_empty()));
+            assert!(ours.iter().eq(&std));
+            assert!(ours.keys().eq(std.keys()));
+            assert!(ours.values().eq(std.values()));
+        }
+    }
+
+    #[test]
+    fn a_bounded_set_answers_as_a_btree_set() {
+        sets_agree::<u64>();
+        sets_agree::<BarrierId>();
+        sets_agree::<LocalJournalSeq>();
+        sets_agree::<(BarrierId, u64)>();
+        sets_agree::<(LocalJournalSeq, u64)>();
+        ranges_agree::<BarrierId>();
+        ranges_agree::<LocalJournalSeq>();
+    }
+
+    #[test]
+    fn a_bounded_map_answers_as_a_btree_map() {
+        maps_agree::<u64>();
+        maps_agree::<BarrierId>();
+        maps_agree::<LocalJournalSeq>();
+    }
+
+    /// Every key has the place it stands at, in the keys' order, and a key
+    /// that is none of them has no bit.
+    #[test]
+    fn a_key_has_its_place() {
+        fn places<K: Place + Ord + Debug>(outside: K) {
+            assert!(K::KEYS.is_sorted());
+            let places: Vec<usize> = K::KEYS.iter().map(Place::place).collect();
+            assert!(places.into_iter().eq(0..K::KEYS.len()));
+            assert_eq!(outside.bit(), 0);
+        }
+        let other = BarrierId {
+            boot_id: BootId([8; 16]),
+            ..barrier(1)
+        };
+        places(VALUES as u64);
+        places(seq(VALUES as u64));
+        places(barrier(VALUES as u64));
+        places(other);
+        places((other, 1));
+        places((seq(1), VALUES as u64));
+    }
+}

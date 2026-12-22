@@ -598,10 +598,6 @@ pub(crate) struct SelectionCounts {
     pub(crate) prefix_same_path: Cell<u64>,
 }
 
-/// [`select_ruled`], adding to `counts` (task-d108, task-d119), and
-/// deciding a nothing only with `fire` (task-d121): the campaign sets it
-/// once task-d120's wait has passed, and it counts only where `rules`
-/// turns the rule on.
 /// The highest synchronized ballot of `reports`, the selection's source;
 /// `None` without a report. Refuses reports of more than one epoch, whose
 /// ballots have no order: [`select_counted`] has refused them already, by
@@ -621,6 +617,10 @@ fn source_ballot(reports: &[RecoveryReport]) -> Result<Option<Ballot>, RecoveryE
     Ok(source)
 }
 
+/// [`select_ruled`], adding to `counts` (task-d108, task-d119), and
+/// deciding a nothing only with `fire` (task-d121): the campaign sets it
+/// once task-d120's wait has passed, and it counts only where `rules`
+/// turns the rule on.
 #[expect(
     clippy::too_many_arguments,
     reason = "the selection's inputs, when it may decide, and what it counts"
