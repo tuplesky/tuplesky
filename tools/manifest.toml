@@ -106,3 +106,75 @@ url = "https://github.com/tlaplus/tlaplus/releases/download/v1.7.4/tla2tools.jar
 sha256 = "936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88"
 member = "tla2tools.jar"
 entry = "tlc2.TLC"
+
+# The proof tools of task-d137 (proofs/README.md): Verus, the Z3 it ships
+# and checks its version of, and Verus's formatter. Only the proof job needs
+# them: they are installed by `install_tools.py --proofs` (or `--only`) and
+# checked by `cargo xtask check-tools --proofs`, and left out of both
+# otherwise. `toolchain` is the Rust toolchain this Verus is built for: the
+# proof job installs it with rustup beside rust-toolchain.toml's, and no
+# build uses it.
+[[tool]]
+name = "verus"
+version = "0.2026.12.20.7c69201"
+purpose = "deductive verifier for the Rust in proofs/README.md (task-d137)"
+kind = "tree"
+group = "proofs"
+command = "verus"
+toolchain = "1.100.1"
+version_command = ["verus", "--version"]
+version_pattern = "Version: 0.2026.12.20.7c69201"
+
+[[tool.download]]
+platform = "x86_64-unknown-linux"
+url = "https://github.com/verus-lang/verus/releases/download/release/0.2026.12.20.7c69201/verus-0.2026.12.20.7c69201-x86-linux.zip"
+sha256 = "eadaef1792343e7bb8c220d63411d228d898085f5a66bca79e15754cf443b365"
+member = "verus-x86-linux"
+entry = "verus"
+
+[[tool.download]]
+platform = "aarch64-unknown-linux"
+url = "https://github.com/verus-lang/verus/releases/download/release/0.2026.12.20.7c69201/verus-0.2026.12.20.7c69201-arm64-linux.zip"
+sha256 = "56a7e8e065e86b8fb0532f5543c7290061f8c86b0788d15df8b6a8b1f22bb8aa"
+member = "verus-arm64-linux"
+entry = "verus"
+
+# Verus's own build of Z3, in its archive: `bundled_in` names the tool that
+# carries it, `member` the file in that tool's directory, and `sha256` is the
+# file's. The command has a name of its own, so it never stands in for
+# another Z3 (Apalache carries its own).
+[[tool]]
+name = "z3"
+version = "4.16.0"
+purpose = "SMT solver behind Verus (task-d137)"
+kind = "bundled"
+bundled_in = "verus"
+group = "proofs"
+command = "verus-z3"
+version_command = ["verus-z3", "--version"]
+version_pattern = "Z3 version 4.16.0"
+
+[[tool.download]]
+platform = "x86_64-unknown-linux"
+sha256 = "e583c4186a45e72411fa2cb2048401eed03f0f8e5f24694676a8f6271a50b765"
+member = "z3"
+
+[[tool.download]]
+platform = "aarch64-unknown-linux"
+sha256 = "06be7345658204eea8ce892a2fbe7741bd5bbde30d25842b8e395430ec88b94a"
+member = "z3"
+
+# No Linux aarch64 build is released, so the proof job runs on x86_64.
+[[tool]]
+name = "verusfmt"
+version = "0.7.5"
+purpose = "formatter for the `verus!` regions rustfmt leaves alone (task-d137)"
+group = "proofs"
+version_command = ["verusfmt", "--version"]
+version_pattern = "verusfmt 0.7.5"
+
+[[tool.download]]
+platform = "x86_64-unknown-linux"
+url = "https://github.com/verus-lang/verusfmt/releases/download/v0.7.5/verusfmt-x86_64-unknown-linux-gnu.tar.xz"
+sha256 = "41f093904f0ec04ae47adc2b7ae8c399526942d77441aaf5399f7ac77de08fc1"
+member = "verusfmt-x86_64-unknown-linux-gnu/verusfmt"

@@ -318,7 +318,7 @@ fn remove_only<T, A: Allocator>(vec: &mut Vec<T, A>, index: usize) -> T {
 
 /// One operation on any sound outbox.
 macro_rules! operation {
-    ($(#[$doc:meta])* $name:ident, $any:expr, |$outbox:ident| $body:block) => {
+    ($(#[$attr:meta])* $name:ident, $any:expr, |$outbox:ident| $body:block) => {
         #[kani::proof]
         #[kani::unwind(4)]
         #[kani::stub(<BootId as Equality>::eq, boot_eq)]
@@ -330,7 +330,7 @@ macro_rules! operation {
         #[kani::stub(Durable::contains, set_contains)]
         #[kani::stub(Durable::insert, set_insert)]
         #[kani::stub(Durable::settled, set_settled)]
-        $(#[$doc])*
+        $(#[$attr])*
         fn $name() {
             let mut $outbox = $any;
             $body;
@@ -339,26 +339,30 @@ macro_rules! operation {
     };
 }
 
-/// What a release does with what is due, the effects aside.
-fn release_due(outbox: &mut Outbox, held: u64) {
-    for order in outbox.due(&any_ballot()) {
-        core::mem::forget(outbox.take(order));
-    }
-    assert!(sound(outbox, held));
+/// In place of [`effect`], where a harness looks at what is released and
+/// not at what it becomes (`a_release_takes_what_is_due` does): an effect
+/// of any kind.
+fn no_effect(send: PendingSend) -> Effect {
+    core::mem::forget(send);
+    Effect::RequestEntropy { request: 0 }
 }
 
 operation! {
     /// What a release finds due and what it refuses are what the walk
-    /// does (`due`'s own debug assertion), and every order due is held.
-    the_due_sends_of_two_are_the_walks, any_outbox(2, 1, [[1], [2]]), |outbox| {
-        release_due(&mut outbox, 2);
+    /// does (`release`'s own debug assertion), and every order due is held.
+    #[kani::stub(effect, no_effect)]
+    a_release_of_two_is_the_walks, any_outbox(2, 1, [[1], [2]]), |outbox| {
+        core::mem::forget(outbox.release(&any_ballot()));
+        assert!(sound(&outbox, 2));
     }
 }
 
 operation! {
     /// The same for a send that requires two barriers.
-    a_due_send_of_two_barriers_is_the_walks, any_outbox(1, 1, [[1, 2], [1, 2]]), |outbox| {
-        release_due(&mut outbox, 1);
+    #[kani::stub(effect, no_effect)]
+    a_release_of_two_barriers_is_the_walks, any_outbox(1, 1, [[1, 2], [1, 2]]), |outbox| {
+        core::mem::forget(outbox.release(&any_ballot()));
+        assert!(sound(&outbox, 1));
     }
 }
 
@@ -368,7 +372,6 @@ operation! {
         let held = outbox.held.len();
         let released = outbox.release(&any_ballot());
         assert!(released.len() + outbox.held.len() + outbox.dropped.len() == held);
-        assert!(sound(&outbox, 1));
         core::mem::forget(released);
     }
 }

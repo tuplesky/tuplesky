@@ -53,8 +53,12 @@ enum Cmd {
         skip_npm: bool,
         /// Check the model checkers (`group = "models"`, task-d134) instead
         /// of the other tools.
-        #[arg(long)]
+        #[arg(long, conflicts_with = "proofs")]
         models: bool,
+        /// Check the proof tools (`group = "proofs"`, task-d137) instead
+        /// of the other tools.
+        #[arg(long)]
+        proofs: bool,
     },
     /// Markdown link, task-graph and Mermaid checks; `--render` renders every diagram.
     CheckDocs {
@@ -128,7 +132,15 @@ fn run_cli() -> Result<()> {
             install,
             skip_npm,
             models,
-        } => tools::check(&root, install, skip_npm, models),
+            proofs,
+        } => {
+            let group = match (models, proofs) {
+                (true, _) => Some("models"),
+                (_, true) => Some("proofs"),
+                _ => None,
+            };
+            tools::check(&root, install, skip_npm, group)
+        }
         Cmd::CheckDocs { render } => check_docs(&root, render),
         Cmd::CheckCi => check_ci(&root),
         Cmd::Msrv => msrv(&root),
