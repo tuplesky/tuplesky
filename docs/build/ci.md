@@ -161,8 +161,9 @@ Verus, which carries its Z3, and `verusfmt` from `tools/manifest.toml`
 for, which the manifest names too. It verifies them with `cargo xtask
 check-tools --proofs` and runs `scripts/ci/check_proofs.py`, which fails if:
 
-* the sources assume anything that `proofs/trust.toml` does not list, or
-  the list names something the sources no longer have;
+* the sources assume anything that `proofs/trust.toml` does not list, the
+  list names something the sources no longer have, or a listed precondition
+  or trusted body has changed;
 * `verusfmt` would change a file with a `verus!` region;
 * Verus does not prove a crate `proofs/proofs.toml` names, under
   `--no-cheating`;
@@ -170,7 +171,8 @@ check-tools --proofs` and runs `scripts/ci/check_proofs.py`, which fails if:
   verifies.
 
 The weekly full run also proves each crate under ten Z3 seeds. The job
-prints the lines of proof and code and the solver's time. It is one of
+prints the lines of proof against the lines of code they cover, and the
+solver's time. It is one of
 `build-test.yml`'s jobs, so the required `CI` check covers it. The Rust
 jobs neither install Verus nor compile proof code.
 
