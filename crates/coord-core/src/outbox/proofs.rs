@@ -1,0 +1,408 @@
+//! Kani harnesses of the outbox (task-d136). Run by
+//! `scripts/ci/check_kani.py`.
+
+use alloc::alloc::{AllocError, Allocator, Global, Layout};
+use alloc::vec;
+use core::cmp::{Ordering, PartialEq as Equality};
+use core::ptr::NonNull;
+
+use coord_types::ids::{ConfigurationEpoch, DomainId, ReplicaId};
+
+use super::*;
+use crate::bounded::{BOOT, GENERATION, barrier};
+
+fn epoch() -> ConfigurationEpoch {
+    match ConfigurationEpoch::new(1) {
+        Ok(e) => e,
+        Err(_) => unreachable!(),
+    }
+}
+
+/// `[u8; 16]`'s comparisons without a loop over the bytes, which every
+/// lookup would otherwise unwind. `the_stubs_are_the_comparisons` holds
+/// them to the derived ones.
+fn word(bytes: &[u8; 16]) -> u128 {
+    u128::from_be_bytes(*bytes)
+}
+
+fn boot_eq(a: &BootId, b: &BootId) -> bool {
+    word(&a.0) == word(&b.0)
+}
+
+fn boot_cmp(a: &BootId, b: &BootId) -> Ordering {
+    word(&a.0).cmp(&word(&b.0))
+}
+
+fn replica_eq(a: &ReplicaId, b: &ReplicaId) -> bool {
+    word(&a.0) == word(&b.0)
+}
+
+fn replica_cmp(a: &ReplicaId, b: &ReplicaId) -> Ordering {
+    word(&a.0).cmp(&word(&b.0))
+}
+
+#[kani::proof]
+#[kani::unwind(17)]
+fn the_stubs_are_the_comparisons() {
+    let (a, b): ([u8; 16], [u8; 16]) = (kani::any(), kani::any());
+    assert!((BootId(a) == BootId(b)) == boot_eq(&BootId(a), &BootId(b)));
+    assert!(BootId(a).cmp(&BootId(b)) == boot_cmp(&BootId(a), &BootId(b)));
+    assert!((ReplicaId(a) == ReplicaId(b)) == replica_eq(&ReplicaId(a), &ReplicaId(b)));
+    assert!(ReplicaId(a).cmp(&ReplicaId(b)) == replica_cmp(&ReplicaId(a), &ReplicaId(b)));
+}
+
+/// [`lane`] without its loop.
+fn lane_of(sequence: u64) -> usize {
+    if sequence >= LANE_STARTS[4] {
+        4
+    } else if sequence >= LANE_STARTS[3] {
+        3
+    } else if sequence >= LANE_STARTS[2] {
+        2
+    } else if sequence >= LANE_STARTS[1] {
+        1
+    } else {
+        0
+    }
+}
+
+#[kani::proof]
+#[kani::unwind(6)]
+fn the_lane_stub_is_the_lane() {
+    let sequence: u64 = kani::any();
+    assert!(lane(sequence) == lane_of(sequence));
+}
+
+/// The sequences a harness's barriers take: 1 to this.
+const SEQUENCES: u64 = 3;
+
+fn any_barrier() -> u64 {
+    let i: u64 = kani::any();
+    kani::assume(1 <= i && i <= SEQUENCES);
+    i
+}
+
+fn any_seq() -> LocalJournalSeq {
+    let n: u64 = kani::any();
+    kani::assume(n <= 3);
+    match LocalJournalSeq::new(n) {
+        Ok(s) => s,
+        Err(_) => unreachable!(),
+    }
+}
+
+fn any_ballot() -> Ballot {
+    Ballot {
+        epoch: epoch(),
+        number: if kani::any() { 1 } else { 2 },
+        leader: ReplicaId([1; 16]),
+    }
+}
+
+fn any_error() -> StorageError {
+    if kani::any() {
+        StorageError::NoSpace
+    } else {
+        StorageError::Indeterminate
+    }
+}
+
+/// `JournalDurable` or `Failed` for one of the barriers. Returns the
+/// barrier `JournalDurable` named.
+fn any_completion(outbox: &mut Outbox) -> Option<u64> {
+    let i = any_barrier();
+    if kani::any() {
+        outbox.observe(&StorageEvent::JournalDurable {
+            barrier_id: barrier(i),
+            journal_seq: any_seq(),
+        });
+        Some(i)
+    } else {
+        outbox.observe(&StorageEvent::Failed {
+            barrier_id: barrier(i),
+            error: any_error(),
+        });
+        None
+    }
+}
+
+/// The attributes every harness over histories takes, and `$stub`s beside
+/// them.
+macro_rules! history {
+    ($(#[$attr:meta])* $name:ident, |$outbox:ident| $body:block) => {
+        $(#[$attr])*
+        #[kani::proof]
+        #[kani::unwind(4)]
+        #[kani::stub(<BootId as Equality>::eq, boot_eq)]
+        #[kani::stub(<BootId as core::cmp::Ord>::cmp, boot_cmp)]
+        #[kani::stub(<ReplicaId as Equality>::eq, replica_eq)]
+        #[kani::stub(<ReplicaId as core::cmp::Ord>::cmp, replica_cmp)]
+        fn $name() {
+            let mut $outbox = Outbox::new(BOOT);
+            $body;
+            core::mem::forget($outbox);
+        }
+    };
+}
+
+history! {
+    /// `is_durable` answers as the set of barriers that received
+    /// `JournalDurable`, whatever failed and in whatever order.
+    #[kani::stub(lane, lane_of)]
+    is_durable_is_the_set_of_durable_completions, |outbox| {
+        let mut fed: u64 = 0;
+        macro_rules! step {
+            () => {
+                if let Some(i) = any_completion(&mut outbox) {
+                    fed |= 1 << i;
+                }
+                let asked = any_barrier();
+                assert!(outbox.is_durable(&barrier(asked)) == (fed & (1 << asked) != 0));
+            };
+        }
+        step!();
+        step!();
+        step!();
+        step!();
+    }
+}
+
+/// [`Durable`] as the set it answers as, one bit a sequence in the first
+/// floor: what `is_durable_is_the_set_of_durable_completions` shows it is.
+/// The release harnesses take it in `Durable`'s place, so each checks the
+/// index alone.
+fn set_contains(durable: &Durable, barrier: &BarrierId) -> bool {
+    durable.floors[0] & (1 << (barrier.sequence & 63)) != 0
+}
+
+fn set_insert(
+    durable: &mut Durable,
+    barrier: BarrierId,
+    _: &BTreeMap<BarrierId, StorageError>,
+) -> bool {
+    let inserted = !set_contains(durable, &barrier);
+    durable.floors[0] |= 1 << (barrier.sequence & 63);
+    inserted
+}
+
+fn set_settled(_: &mut Durable, _: BarrierId, _: &BTreeMap<BarrierId, StorageError>) {}
+
+/// Where every send of a harness goes.
+const TO: PeerId = PeerId {
+    replica: ReplicaId([3; 16]),
+    incarnation: GENERATION,
+};
+
+/// A send that requires two barriers, which may be the same one, under
+/// either ballot and any cut.
+fn any_send(requires: Vec<BarrierId>) -> PendingSend {
+    PendingSend {
+        context: EffectContext {
+            domain: DomainId([2; 16]),
+            replica_incarnation: GENERATION,
+            boot_id: BOOT,
+            configuration: epoch(),
+            ballot: any_ballot(),
+            required_journal_seq: any_seq(),
+        },
+        requires,
+        to: TO,
+        frame: Vec::new(),
+    }
+}
+
+/// The most sends an arbitrary outbox holds, orders 0 and 1.
+const HELD: u64 = 2;
+
+/// Hold a send at `order`, filed where [`Outbox::filing`] says.
+fn hold(outbox: &mut Outbox, order: u64, requires: Vec<BarrierId>) {
+    let send = any_send(requires);
+    let filed = outbox.filing(&send);
+    outbox.file(order, filed);
+    outbox.held.insert(order, Held { send, filed });
+}
+
+/// Any outbox [`sound`] admits that holds at most [`HELD`] sends: any set
+/// of durable barriers, any failed ones, any cut and last ballot.
+fn any_outbox<const N: usize>(held: u64, checked: u64, requires: [[u64; N]; 2]) -> Outbox {
+    let mut outbox = Outbox::new(BOOT);
+    let bits: u64 = kani::any();
+    outbox.durable.floors[0] = bits & 0b1110;
+    outbox.durable_through = any_seq();
+    let mut i = 1;
+    while i <= SEQUENCES {
+        if kani::any() {
+            outbox.failed.insert(barrier(i), any_error());
+        }
+        i += 1;
+    }
+    if kani::any() {
+        outbox.ballot = Some(any_ballot());
+    }
+    outbox.newly_failed = kani::any();
+    if held > 0 {
+        hold(&mut outbox, 0, Vec::from(requires[0].map(barrier)));
+        outbox.held_to = vec![(TO, held as usize)];
+    }
+    if held > 1 {
+        hold(&mut outbox, 1, Vec::from(requires[1].map(barrier)));
+    }
+    outbox.next = held;
+    // What was published since the last release is the newest.
+    if checked == 0 && held == 2 {
+        outbox.fresh = vec![0, 1];
+    } else if checked < held {
+        outbox.fresh = vec![held - 1];
+    }
+    kani::assume(sound(&outbox, checked));
+    outbox
+}
+
+/// What every operation keeps, of an outbox whose sends below `checked`
+/// were held across a release: each held send is filed where its filing
+/// says and nowhere else, and one held across a release is refused by
+/// nothing that release saw.
+fn sound(outbox: &Outbox, checked: u64) -> bool {
+    let mut filed = 0;
+    let mut order = 0;
+    while order <= HELD {
+        if let Some(held) = outbox.held.get(&order) {
+            filed += 1;
+            let there = match held.filed {
+                Filed::Barrier(barrier) => outbox.on_barrier.contains(&(barrier, order)),
+                Filed::Cut(seq) => outbox.on_cut.contains(&(seq, order)),
+                Filed::Ready => outbox.ready.contains(&order),
+            };
+            if held.filed != outbox.filing(&held.send) || !there {
+                return false;
+            }
+            if order < checked {
+                let Some(ballot) = &outbox.ballot else {
+                    return false;
+                };
+                match outbox.refusal(&held.send, ballot) {
+                    None => {}
+                    Some(ReleaseError::BarrierFailed(_)) if outbox.newly_failed => {}
+                    Some(_) => return false,
+                }
+            }
+        }
+        order += 1;
+    }
+    outbox.held.len() == filed
+        && outbox.on_barrier.len() + outbox.on_cut.len() + outbox.ready.len() == filed
+        && outbox.held_to(&TO) == filed
+}
+
+/// In place of the allocator's `grow`: no harness fills a vector past
+/// its first four, and the solver takes a move of an unknown length as a
+/// whole array.
+fn no_growth(_: &Global, _: NonNull<u8>, _: Layout, _: Layout) -> Result<NonNull<[u8]>, AllocError> {
+    panic!("a vector grew past the harness's bound")
+}
+
+/// `Vec::swap_remove` for the one destination a harness has: the
+/// general one moves memory, which the solver takes as a whole array.
+fn remove_only<T, A: Allocator>(vec: &mut Vec<T, A>, index: usize) -> T {
+    assert!(index == 0 && vec.len() == 1, "more than one destination");
+    match vec.pop() {
+        Some(value) => value,
+        None => unreachable!(),
+    }
+}
+
+/// One operation on any sound outbox.
+macro_rules! operation {
+    ($(#[$doc:meta])* $name:ident, $any:expr, |$outbox:ident| $body:block) => {
+        #[kani::proof]
+        #[kani::unwind(4)]
+        #[kani::stub(<BootId as Equality>::eq, boot_eq)]
+        #[kani::stub(<BootId as core::cmp::Ord>::cmp, boot_cmp)]
+        #[kani::stub(<ReplicaId as Equality>::eq, replica_eq)]
+        #[kani::stub(<ReplicaId as core::cmp::Ord>::cmp, replica_cmp)]
+        #[kani::stub(<Global as Allocator>::grow, no_growth)]
+        #[kani::stub(Vec::swap_remove, remove_only)]
+        #[kani::stub(Durable::contains, set_contains)]
+        #[kani::stub(Durable::insert, set_insert)]
+        #[kani::stub(Durable::settled, set_settled)]
+        $(#[$doc])*
+        fn $name() {
+            let mut $outbox = $any;
+            $body;
+            core::mem::forget($outbox);
+        }
+    };
+}
+
+/// What a release does with what is due, the effects aside.
+fn release_due(outbox: &mut Outbox, held: u64) {
+    for order in outbox.due(&any_ballot()) {
+        core::mem::forget(outbox.take(order));
+    }
+    assert!(sound(outbox, held));
+}
+
+operation! {
+    /// What a release finds due and what it refuses are what the walk
+    /// does (`due`'s own debug assertion), and every order due is held.
+    the_due_sends_of_two_are_the_walks, any_outbox(2, 1, [[1], [2]]), |outbox| {
+        release_due(&mut outbox, 2);
+    }
+}
+
+operation! {
+    /// The same for a send that requires two barriers.
+    a_due_send_of_two_barriers_is_the_walks, any_outbox(1, 1, [[1, 2], [1, 2]]), |outbox| {
+        release_due(&mut outbox, 1);
+    }
+}
+
+operation! {
+    /// A release is what is due, taken from the outbox.
+    a_release_takes_what_is_due, any_outbox(1, 1, [[1], [1]]), |outbox| {
+        let held = outbox.held.len();
+        let released = outbox.release(&any_ballot());
+        assert!(released.len() + outbox.held.len() + outbox.dropped.len() == held);
+        assert!(sound(&outbox, 1));
+        core::mem::forget(released);
+    }
+}
+
+operation! {
+    /// A completion files again every send it moves, and no other.
+    a_completion_moves_every_send_of_its_barrier, any_outbox(2, 1, [[1], [1]]), |outbox| {
+        any_completion(&mut outbox);
+        assert!(sound(&outbox, 1));
+    }
+}
+
+operation! {
+    /// The same for a send that requires two barriers.
+    a_completion_moves_a_send_to_its_other_barrier, any_outbox(1, 1, [[1, 2], [1, 2]]), |outbox| {
+        any_completion(&mut outbox);
+        assert!(sound(&outbox, 1));
+    }
+}
+
+operation! {
+    /// The same for sends that require no barrier and wait on the cut.
+    a_completion_moves_every_send_the_cut_reached, any_outbox(2, 1, [[], []]), |outbox| {
+        any_completion(&mut outbox);
+        assert!(sound(&outbox, 1));
+    }
+}
+
+operation! {
+    /// A published send is filed.
+    a_published_send_is_filed, any_outbox(1, 1, [[1], [1]]), |outbox| {
+        outbox.publish(any_send(vec![barrier(1), barrier(2)]));
+        assert!(sound(&outbox, 1));
+    }
+}
+
+operation! {
+    /// An empty outbox is one the others start from.
+    a_new_outbox_is_sound, Outbox::new(BOOT), |outbox| {
+        assert!(sound(&outbox, 0));
+    }
+}

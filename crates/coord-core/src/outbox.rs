@@ -18,11 +18,14 @@
 //!
 //! Duplicate completions are idempotent.
 
+#[cfg(not(kani))]
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::vec::Vec;
 
 use coord_types::ids::{Ballot, LocalJournalSeq};
 
+#[cfg(kani)]
+use crate::bounded::{BTreeMap, BTreeSet};
 use crate::effect::{BarrierId, BootId, Effect, EffectContext, PeerId};
 use crate::event::{StorageError, StorageEvent};
 
@@ -321,6 +324,23 @@ impl Outbox {
     /// (publication order) are those of checking every held send; a debug
     /// build checks that on every call.
     pub fn release(&mut self, current_ballot: &Ballot) -> Vec<Effect> {
+        self.due(current_ballot)
+            .into_iter()
+            .map(|order| {
+                let send = self.take(order);
+                Effect::SendWhenDurable {
+                    context: send.context,
+                    requires: send.requires,
+                    to: send.to,
+                    frame: send.frame,
+                }
+            })
+            .collect()
+    }
+
+    /// Drop what a release under `current_ballot` refuses, and take the
+    /// orders of what it releases, which are still held.
+    fn due(&mut self, current_ballot: &Ballot) -> BTreeSet<u64> {
         #[cfg(debug_assertions)]
         let expected = self.walk(current_ballot);
         // Whether a send is refused depends on the ballot and on the
@@ -355,26 +375,12 @@ impl Outbox {
         }
         let ready = core::mem::take(&mut self.ready);
         #[cfg(debug_assertions)]
-        let released_orders: Vec<u64> = ready.iter().copied().collect();
-        let released = ready
-            .into_iter()
-            .map(|order| {
-                let send = self.take(order);
-                Effect::SendWhenDurable {
-                    context: send.context,
-                    requires: send.requires,
-                    to: send.to,
-                    frame: send.frame,
-                }
-            })
-            .collect();
-        #[cfg(debug_assertions)]
         assert_eq!(
-            (released_orders, refused),
-            expected,
+            (&ready, &refused),
+            (&expected.0, &expected.1),
             "the indexed release differs from the full walk"
         );
-        released
+        ready
     }
 
     /// Remove a held send from the outbox and from where it is filed.
@@ -393,8 +399,8 @@ impl Outbox {
     /// What checking every held send in order releases and refuses: the
     /// rule the index keeps, checked against it in debug builds.
     #[cfg(debug_assertions)]
-    fn walk(&self, current_ballot: &Ballot) -> (Vec<u64>, Vec<(u64, ReleaseError)>) {
-        let mut released = Vec::new();
+    fn walk(&self, current_ballot: &Ballot) -> (BTreeSet<u64>, Vec<(u64, ReleaseError)>) {
+        let mut released = BTreeSet::new();
         let mut refused = Vec::new();
         for (order, held) in &self.held {
             let send = &held.send;
@@ -407,7 +413,7 @@ impl Outbox {
             let barriers_durable = send.requires.iter().rev().all(|b| self.durable.contains(b));
             let cut_durable = send.context.required_journal_seq <= self.durable_through;
             if barriers_durable && cut_durable {
-                released.push(*order);
+                released.insert(*order);
             }
         }
         (released, refused)
@@ -689,7 +695,7 @@ impl BarrierAllocator {
 /// Timer bookkeeping with logical generations (design Section 18.2).
 #[derive(Debug, Default)]
 pub struct TimerTable {
-    generations: BTreeMap<u32, u64>,
+    generations: alloc::collections::BTreeMap<u32, u64>,
 }
 
 impl TimerTable {
@@ -726,6 +732,9 @@ impl TimerTable {
             .is_some_and(|g| *g == id.generation)
     }
 }
+
+#[cfg(kani)]
+mod proofs;
 
 #[cfg(test)]
 mod tests {

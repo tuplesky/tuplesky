@@ -28,6 +28,7 @@
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::vec::Vec;
 use core::cell::Cell;
+use core::cmp::Ordering;
 
 use coord_types::CommandId;
 use coord_types::identity::Digest32;
@@ -340,7 +341,11 @@ pub fn entry_order(decision: &SyncDecision) -> Result<Vec<CommandId>, Vec<Comman
             let after = if d < c { at } else { at + 1 };
             let p = pass.entry(c).or_insert(1);
             *p = (*p).max(after);
-            let left = unplaced.get_mut(&c).expect("an entry");
+            // Every dependent is an entry, and every entry was counted
+            // above. One that was not could not be placed.
+            let Some(left) = unplaced.get_mut(&c) else {
+                return Err(alloc::vec![c]);
+            };
             *left -= 1;
             if *left == 0 {
                 ready.push(c);
@@ -597,6 +602,25 @@ pub(crate) struct SelectionCounts {
 /// deciding a nothing only with `fire` (task-d121): the campaign sets it
 /// once task-d120's wait has passed, and it counts only where `rules`
 /// turns the rule on.
+/// The highest synchronized ballot of `reports`, the selection's source;
+/// `None` without a report. Refuses reports of more than one epoch, whose
+/// ballots have no order: [`select_counted`] has refused them already, by
+/// the configuration's.
+fn source_ballot(reports: &[RecoveryReport]) -> Result<Option<Ballot>, RecoveryError> {
+    let mut source: Option<Ballot> = None;
+    for r in reports {
+        source = match source {
+            None => Some(r.committed_ballot),
+            Some(highest) => match r.committed_ballot.compare_same_epoch(&highest) {
+                Some(Ordering::Greater) => Some(r.committed_ballot),
+                Some(_) => Some(highest),
+                None => return Err(RecoveryError::EpochMismatch { replica: r.replica }),
+            },
+        };
+    }
+    Ok(source)
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "the selection's inputs, when it may decide, and what it counts"
@@ -646,10 +670,7 @@ pub(crate) fn select_counted(
     // copies it selects from: an acceptance at the source ballot, or a
     // commit at any. An acceptance below the source is re-proposed and
     // names nothing (task-d14).
-    let source = reports
-        .iter()
-        .map(|r| r.committed_ballot)
-        .max_by(|a, b| a.compare_same_epoch(b).expect("same epoch"));
+    let source = source_ballot(reports)?;
     let mut named: BTreeMap<CommandId, Digest32> = BTreeMap::new();
     let mut by_replica: Vec<&RecoveryReport> = reports.iter().collect();
     by_replica.sort_by_key(|r| r.replica);
@@ -762,11 +783,14 @@ pub(crate) fn select_counted(
     // (task-d12). A report below the source ballot supplies its entries at
     // COMMIT, executed-as-committed ones included; the rest of it is
     // re-proposed.
-    let source_ballot = reports
-        .iter()
-        .map(|r| r.committed_ballot)
-        .max_by(|a, b| a.compare_same_epoch(b).expect("same epoch"))
-        .expect("at least one report");
+    //
+    // At least one report is a slow quorum's least, so there is a source.
+    let Some(source_ballot) = source else {
+        return Err(RecoveryError::InsufficientReports {
+            have: reports.len(),
+            need: config.slow_size(),
+        });
+    };
     let mut entries: BTreeMap<CommandId, SyncEntry> = BTreeMap::new();
     let mut reproposed = BTreeSet::new();
     // Deterministic order: by reporter identity, then by command; the

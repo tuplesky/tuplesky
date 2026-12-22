@@ -130,6 +130,8 @@ pub mod leader;
 pub mod learner;
 pub mod messages;
 pub mod phase;
+#[cfg(kani)]
+mod proofs;
 pub mod publication;
 pub mod quorum;
 pub mod recovery;
