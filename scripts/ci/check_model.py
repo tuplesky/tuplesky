@@ -159,7 +159,7 @@ def fix_is_off(case: str, settings: dict) -> bool:
     return case in settings.get("FixesOff", frozenset())
 
 
-CASES = {"d77", "d80", "d33", "d125"}
+CASES = {"d77", "d80", "d33", "d125", "d34"}
 ROLES = {"off", "on", "search", "related"}
 
 
@@ -180,8 +180,12 @@ def case_errors(checks: list[dict], read=lambda path: (SPEC / path).read_text(en
             continue
         if role == "off" and not check["expect"].startswith("violates:"):
             errors.append(f"check {name}: an off run must find a violation")
-        if role == "on" and check["expect"] != "holds":
-            errors.append(f"check {name}: an on run must hold")
+        # An on run holds, or runs its script to the end with every other
+        # invariant holding (`NotDone` violated last): the fast path's
+        # scripts, where `ENABLED` over the possible-fast rule is too slow
+        # for a never-stuck check.
+        if role == "on" and check["expect"] not in {"holds", "violates:NotDone"}:
+            errors.append(f"check {name}: an on run must hold or run to its end")
         if role in {"off", "on"} and not (check.get("variant") and check.get("seeds")):
             errors.append(f"check {name}: an {role} run needs its variant and seeds")
         found, problems = settings_of(check, read)

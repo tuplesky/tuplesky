@@ -49,6 +49,11 @@ off_script = "D80HeldRestart"
 module = "Calibration"
 script = "D33"
 
+[variants.d34]
+module = "Fast"
+script = "D34On"
+off_script = "D34Off"
+
 # Seeds 19/3/507 and 19/3/2564's shapes (task-d125), replayed by TLC.
 [[check]]
 name = "seed507-off"
@@ -1028,3 +1033,28 @@ config = "bounds/reads-deep.cfg"
 parallel = true
 minutes = 90
 expect = "holds"
+
+# task-d34's part 2 on the fast path (step 2, part 8).
+[[check]]
+name = "d34-off"
+case = "d34"
+role = "off"
+variant = "d34"
+seeds = ["2/3/6"]
+set = "pr"
+tool = "tlc"
+module = "Fast"
+config = "witness/d34-off.cfg"
+expect = "violates:Safety"
+
+[[check]]
+name = "d34-on"
+case = "d34"
+role = "on"
+variant = "d34"
+seeds = ["2/3/6"]
+set = "pr"
+tool = "tlc"
+module = "Fast"
+config = "witness/d34-on.cfg"
+expect = "violates:NotDone"

@@ -108,7 +108,7 @@ CONSTANTS
     Env
 
 ASSUME K <= 4
-ASSUME FixesOff \subseteq {"d77", "d80", "d33", "d98", "pf", "peers", "confirm", "index"}
+ASSUME FixesOff \subseteq {"d77", "d80", "d33", "d98", "pf", "peers", "confirm", "index", "d34"}
 ASSUME Env \subseteq {"storage", "early", "bag", "fast", "wipe", "reads"}
 \* A wipe is modelled with the live network and without storage so far.
 ASSUME "wipe" \in Env => "storage" \notin Env /\ "bag" \notin Env /\ "fast" \notin Env
@@ -553,7 +553,9 @@ PreAccept(v, b, c) ==
           /\ rpath' = [rpath EXCEPT ![v][c] = h]
           /\ plog' = [plog EXCEPT ![v].pending = Append(@, c)]
           /\ ktail' = [ktail EXCEPT ![v] = {c}]
-          /\ facks' = IF v \in FastSet(b) /\ d = pdeps[b][c] /\ h = ppath[b][c]
+          \* ("d34" in FixesOff: an acknowledgement counts on its path alone,
+          \* as before task-d34's part 2.)
+          /\ facks' = IF v \in FastSet(b) /\ (d = pdeps[b][c] \/ ~Fix("d34")) /\ h = ppath[b][c]
                       THEN [facks EXCEPT ![b][c] = @ \cup {v}] ELSE facks
     /\ UNCHANGED <<exec, row, prom, sync, copyKind, copyDeps, pending, propd, pdeps,
                    pnothing, accepted, bound, kind, edeps, reporters, cut, tail, submitted,

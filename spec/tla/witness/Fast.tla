@@ -130,4 +130,32 @@ DuplicateSync ==
        St("InstallEntry", 2, 0, 1) >>
 DuplicateSyncEnd == Done => /\ kind[1][1] = K_ACC /\ kind[1][2] = K_REPROP
                             /\ rec[2][1].ph = ACC /\ plog[2].pending = <<2>>
+(***************************************************************************)
+(* task-d34's part 2 (seed 2/3/6's observable: two dependency sets from a  *)
+(* fast acknowledgement). Node 1 wins b1 and re-proposes command 1, then  *)
+(* proposes command 2 after it. Node 2 pre-accepts 2 on its own key log,   *)
+(* with the leader's path but its own dependencies. Node 2 then campaigns *)
+(* for b2 from nodes 0 and 2. Counting an acknowledgement on its path     *)
+(* alone ("d34" in FixesOff), node 1, still leading b1, learns 2 decided  *)
+(* fast under the leader's dependencies, while b2 re-proposes it          *)
+(* (`d34-off`). Counting it only with the leader's dependencies too, the  *)
+(* acknowledgement is not alike and nothing is decided (`d34-on`).         *)
+(***************************************************************************)
+\* @type: Seq({a: Str, v: Int, w: Int, b: Int, c: Int, q: Set(Int)});
+D34Shape ==
+    << St("Propose", 0, 0, 1),
+       Camp(1, 1, {0, 1}),
+       St("Report", 2, 1, 0),
+       St("Install", 1, 1, 0),
+       St("Accept", 1, 1, 1),
+       St("Propose", 0, 0, 2),
+       St("Install", 2, 1, 0),
+       St("Accept", 2, 1, 1),
+       St("PreAccept", 2, 1, 2),
+       Camp(2, 2, {0, 2}) >>
+D34Off == D34Shape \o << St("FastCommit", 0, 1, 2) >>
+D34On == D34Shape
+\* Node 2's acknowledgement carries the leader's path, not its dependencies.
+PathAlike == step = 10 => rpath[2][2] = ppath[1][2] /\ rec[2][2].deps # pdeps[1][2]
+NotLearned == Done => facks[1][2] = {} /\ ~ENABLED FastCommit(1, 2)
 ================================================================================

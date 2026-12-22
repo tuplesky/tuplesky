@@ -28,9 +28,12 @@ voters = 3
 seed = 6
 observable = "two dependency sets from a fast acknowledgement"
 fix = "task-d34"
-model = "not represented"
-why = "the fast path and possible-fast rule (decided at PRE-ACCEPT, path evidence)"
-checker = "replay"
+model = "represented"
+why = "fast path (part 5): an acknowledgement with the leader's path and its member's own dependencies counted toward a fast quorum (task-d34's part 2)"
+witnesses = ["d34-off", "d34-on"]
+checker = "model and replay"
+result = "fix off: `d34-off` learns command 2 fast under the leader's dependencies from node 2's acknowledgement on its own, and b2 re-proposes it (Safety: NoReproposalOfDecided); fix on: `d34-on` runs to its end with the acknowledgement not counted and nothing decided fast. The schedule is task-d34 part 2's shape, not the seed's own"
+case = "d34"
 
 [[seed]]
 fixture = "4ba9f13f0c951236"
