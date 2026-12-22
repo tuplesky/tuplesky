@@ -27,6 +27,7 @@ python3 scripts/ci/install_tools.py --models   # apalache-mc and tlc into ~/.car
 cargo xtask check-tools --models
 python3 scripts/ci/check_model.py               # the PR set: typecheck, witnesses, short bound
 python3 scripts/ci/check_model.py --set weekly  # the deeper bounds
+python3 scripts/ci/check_model.py --set all --shard 2/4  # one of the weekly run's four jobs
 ```
 
 `check_model.py` first checks `calibration.toml` against the kept seeds,
@@ -197,7 +198,7 @@ for the bounds; Apalache 0.63.0). CI's runner has 4 cores too.
 | Calibration scripts: task-d77 (`d77-off`, `-on`), task-d80 pending (`d80-off`, `-on`, `-off-check`) and held (`d80-held-off`, `-on`), task-d33 (`d33-off`, `-on`) | pr | violates `NoReproposalOfDecided` / holds; violates `NoReproposalOfDecided` / holds / holds, refused; violates `XStillCommitted` / holds; violates `NoIncompatible` / holds | 14 to 27 | 1 to 2 s each |
 | `short`: task-d125 on, ballots 0-3, 12 steps | weekly | holds | 5.21M | 415 s |
 | `short-rule`: as `short`, rule on | weekly | not run locally | | |
-| `restarts`: a restart and catch-up, ballots 0-2, 14 steps | weekly | holds | 9.70M before; re-measuring (a restart re-queues a lost in-memory commit since #425's round 2) | 922 s (beside other runs) |
+| `restarts`: a restart and catch-up, ballots 0-2, 14 steps | weekly | holds | 9.41M | 2,108 s on CI (weekly run, Dec 21) |
 | `three`: 3 commands, a restart and catch-up, ballots 0-2, 13 steps | weekly | holds | 18.34M before; re-measuring (a restart re-queues a lost in-memory commit since #425's round 2) | 2,583 s (beside other runs) |
 | `three-rule`: as `three`, rule on | weekly | holds | 18.34M before; re-measuring (a restart re-queues a lost in-memory commit since #425's round 2) | 2,609 s (beside other runs) |
 | `three-tails`: as `three`, with the code's anchors | weekly | holds | 18.87M before; re-measuring (a restart re-queues a lost in-memory commit since #425's round 2) | 2,128 s |
@@ -208,7 +209,7 @@ for the bounds; Apalache 0.63.0). CI's runner has 4 cores too.
 | `find-d33`: `deep` with catch-up, refused campaigns counted and task-d33's overlay off, with `NoIncompatible` | weekly | holds (6.08M with the overlay on) | 6.03M | 330 s (3 workers) |
 | `storage-deep`: as `storage`, 13 steps | weekly | holds | 8.74M | 771 s |
 | `storage-catchup`: as `storage`, with catch-up, 13 steps | weekly | holds | 18.56M before; re-measuring (a restart re-queues a lost in-memory commit since #425's round 2) | 1,948 s |
-| `storage-five`: `Env` {storage, early} at five voters (every follower gets early copies), ballots 0-1, a crash, 11 steps | weekly | holds | 3.91M before; re-measuring (a restart re-queues a lost in-memory commit since #425's round 2) | 525 s |
+| `storage-five`: `Env` {storage, early} at five voters (every follower gets early copies), ballots 0-1, a crash, 11 steps | weekly | holds | 3.87M | 1,408 s on CI (weekly run, Dec 21) |
 
 The runs with task-d121's rule on reach exactly the states the runs with it
 off reach. In this model the rule never fires: an ACCEPT entry's dependency
