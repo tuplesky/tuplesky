@@ -270,6 +270,28 @@ new = """
                 ready
             },"""
 
+[[mutant]]
+name = "effect-requires-nothing"
+what = "a released send's effect names none of the barriers it required"
+crate = "coord-core"
+fails = ["outbox::harnesses::an_effect_is_its_send"]
+
+[[mutant.edit]]
+file = "crates/coord-core/src/outbox.rs"
+old = "        requires: send.requires,"
+new = "        requires: Vec::new(),"
+
+[[mutant]]
+name = "effect-without-its-frame"
+what = "a released send's effect has an empty frame"
+crate = "coord-core"
+fails = ["outbox::harnesses::an_effect_is_its_send"]
+
+[[mutant.edit]]
+file = "crates/coord-core/src/outbox.rs"
+old = "        frame: send.frame,"
+new = "        frame: Vec::new(),"
+
 # What the outbox's harnesses put in place of a comparison and of `lane`.
 
 [[mutant]]

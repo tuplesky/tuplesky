@@ -376,11 +376,37 @@ macro_rules! operation {
 }
 
 /// In place of [`effect`], where a harness looks at the orders released: an
-/// effect of any kind. `a_release_takes_what_is_due` calls the real one, and
-/// no harness checks what it returns.
+/// effect of any kind. `an_effect_is_its_send` checks what it stands for.
 fn no_effect(send: PendingSend) -> Effect {
     core::mem::forget(send);
     Effect::RequestEntropy { request: 0 }
+}
+
+/// The effect of a send holds its four parts. The Verus proof trusts that,
+/// and shows that a release returns the effects of what is due.
+#[kani::proof]
+#[kani::unwind(17)]
+fn an_effect_is_its_send() {
+    let requires = [any_barrier(), any_barrier()];
+    let frame: [u8; 2] = kani::any();
+    let mut send = any_send(Vec::from(requires.map(barrier)));
+    send.frame = Vec::from(frame);
+    let context = send.context;
+    let made = effect(send);
+    let Effect::SendWhenDurable {
+        context: its_context,
+        requires: its_requires,
+        to: its_to,
+        frame: its_frame,
+    } = &made
+    else {
+        panic!("a send becomes another effect");
+    };
+    assert!(*its_context == context && *its_to == TO);
+    assert!(its_requires.len() == 2 && its_frame.len() == 2);
+    assert!(its_requires[0] == barrier(requires[0]) && its_requires[1] == barrier(requires[1]));
+    assert!(its_frame[0] == frame[0] && its_frame[1] == frame[1]);
+    core::mem::forget(made);
 }
 
 operation! {

@@ -46,11 +46,14 @@ specification and no tool.
   | `observe` | also two that require none |
   | `publish` | one that requires a barrier; the new one requires two |
 
-  What the effects of a release hold is not checked: the harness that builds
-  real ones, `a_release_takes_what_is_due`, starts with one send and counts it
-  once, as released, held or dropped. The harnesses say nothing of an outbox
-  past these bounds, so they are no induction over every call: the Verus proof
-  is that.
+  The harnesses say nothing of an outbox past these bounds, so they are no
+  induction over every call: the Verus proof is that.
+- **The effects.** The effect of a send holds its context, the barriers it
+  requires, its destination and its frame. The Verus proof trusts that, and
+  shows that a release returns the effects of the sends due. Here, the harness
+  whose release builds real effects, `a_release_takes_what_is_due`, starts with
+  one send and counts it once, as released, dropped or still held; it does not
+  look at the effect.
 
 The operations' harnesses use the set of completed barriers in place of
 `Durable`, which the `is_durable` harness shows it answers as. Under
