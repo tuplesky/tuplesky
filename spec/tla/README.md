@@ -219,7 +219,7 @@ for the bounds; Apalache 0.63.0). CI's runner has 4 cores too.
 | `storage`: `Env` {storage, early}, task-d125 on, a crash, ballots 0-2, 12 steps | pr | holds | 3.53M | 313 s |
 | `find-hold`: `storage` with task-d98's commit hold off | pr | violates `ExecutedDecided` (found unaided) | 0.01M when found | 2 s |
 | `bag`: `Env` {bag}, task-d125 on, ballots 0-2, 14 steps (a campaign takes a step for each promise and one to select) | pr | holds | 2.20M | 171 s |
-| Bag scripts: a selection reading a report older than its reporter (`stale-report`) or as sent where its reporter's live record differs (`saved-report`), a promise whose report it never reads (`lost-report`), a candidate's crash before its selection (`crashed-candidate`), a page its donor never served because a crash took the undurable execution (`stale-page`) and one it served after a durable execution and a crash (`durable-page`) | pr | holds | 7 to 10 | 1 to 2 s each |
+| Bag scripts: a selection reading a report older than its reporter (`stale-report`) or as sent where its reporter's live record differs (`saved-report`), a promise whose report it never reads (`lost-report`), a candidate's crash before its selection (`crashed-candidate`), a page its donor never served because a crash took the undurable execution (`stale-page`) and one it served after a durable execution and a crash (`durable-page`) | pr | holds | 4 to 10 | 1 to 2 s each |
 | Storage scripts: the early send at three voters (`early-three`) and five with the leader's crash after the third adoption (`early-five`), the hold off and on (`hold-off`, `hold-on`), an execution lost ahead of its durability (`behind`), a crash losing a caught-up execution under a Sync row's commit (`caught-crash`), a crash after installing a Sync (`behind-late`, `commit-late`), a takeover's re-proposal (`takeover-early`, `takeover-executed`) | pr | holds; violates `ExecutedDecidedAtEnd` / holds; holds otherwise | 10 to 16 | 1 s each |
 | `find-d77`: `deep` with task-d77's carry off | pr | violates `NoReproposalOfDecided` (task-d77's shape, found unaided) | 0.91M when found | 21 s |
 | Calibration scripts: task-d77 (`d77-off`, `-on`), task-d80 pending (`d80-off`, `-on`, `-off-check`) and held (`d80-held-off`, `-on`), task-d33 (`d33-off`, `-on`) | pr | violates `NoReproposalOfDecided` / holds; violates `NoReproposalOfDecided` / holds / holds, refused; violates `XStillCommitted` / holds; violates `NoIncompatible` / holds | 14 to 27 | 1 to 2 s each |
@@ -235,9 +235,9 @@ for the bounds; Apalache 0.63.0). CI's runner has 4 cores too.
 | `w`: W alone (task-d125 off), 14 steps | weekly | holds | 4.24M | 299 s |
 | `find-d33`: `deep` with catch-up, refused campaigns counted and task-d33's overlay off, with `NoIncompatible` | weekly | holds (6.08M with the overlay on) | 6.03M | 330 s (3 workers) |
 | `storage-deep`: as `storage`, 13 steps | weekly | holds | 8.74M | 771 s |
-| `storage-catchup`: as `storage`, with catch-up, 13 steps | weekly | holds | 18.44M before; re-measuring (a page carries the donor's durable prefix since #430's round 1) | 2,661 s on CI (full run, Dec 22) |
+| `storage-catchup`: as `storage`, with catch-up, 13 steps | weekly | holds | 11.19M (18.44M before a page carried only the donor's durable prefix, #430) | 1,841 s locally |
 | `storage-five`: `Env` {storage, early} at five voters (every follower gets early copies), ballots 0-1, a crash, 11 steps | weekly | holds | 3.87M | 1,408 s on CI (weekly run, Dec 21) |
-| `bag-storage`: `Env` {storage, bag}, with catch-up, a crash, ballots 0-2, 14 steps | weekly | holds | 13.62M before; re-measuring (as `storage-catchup`) | 1,482 s |
+| `bag-storage`: `Env` {storage, bag}, with catch-up, a crash, ballots 0-2, 14 steps | weekly | holds | 7.59M (13.62M before a page carried only the donor's durable prefix, #430) | 736 s locally |
 
 The runs with task-d121's rule on reach exactly the states the runs with it
 off reach. In this model the rule never fires: an ACCEPT entry's dependency
