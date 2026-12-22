@@ -113,14 +113,36 @@ its history fails too.
   with `1 + fast_eligible(v) < fast_size()`: node 2 alone at three voters,
   every follower at five. A proposal made before that point keeps waiting
   for its batch.
+- With `"bag"` (task-d134 step 2, part 4), the network as a bag of frames
+  where the model's steps did not already make it one. A campaign is two
+  kinds of step: each voter's promise (`Promise`), which sends its report,
+  the rows it holds then and the cut a Sync of that ballot may release; and
+  the candidate's selection (`Select`), from the reports of a majority it
+  holds, its own among them, while its own promise stands. The reporters
+  may have executed, learned decisions, installed, caught up or restarted
+  since; the selection's own reads of the candidate (task-d77's carry, its
+  order's anchors) are of the candidate as it is. A voter promises a ballot
+  once (`check_candidate` refuses one not higher), and the campaign keeps
+  the first report of each voter (`ReportAssembler` refuses a second as
+  inconsistent), so one report a voter a ballot is all a selection can
+  read; a lost page or an aborted transfer is a report it does not read.
+  A catch-up page is the donor's order and rows when it served them:
+  `serve_catch_up` serves through the in-memory `executed_through`, not
+  what is durable, so a page can arrive after a crash took those
+  executions back. The ghost `seenRow` keeps the row each voter released
+  every command under, and a page is any prefix of what the donor
+  released (`seen`). The other frames were a bag already: every step is
+  enabled whenever its guards hold, in any order, and a frame not acted on
+  is a frame lost; one for an older ballot meets the promise and Sync
+  guards, and a duplicate finds its step done.
 
 ## What it leaves out
 
 The fast path and the possible-fast rule (task-d34, d71, d78, d123), so no
 command is decided at PRE-ACCEPT; payloads, admission digests and task-d90's
-leave-out rule; the network as a bag of frames (a campaign's reports are
-read in one step, and every message arrives or not as a step's choice);
-without `Env`, the early send, the execution frontier D <= E and storage
+leave-out rule; without `Env`, the network as a bag (a campaign's reports
+are read in the step that promises, and a catch-up page carries what its
+donor holds), the early send, the execution frontier D <= E and storage
 prefixes; the checkpoint frontiers C <= M <= J, which the model does not
 need apart from J: a restart restores what the journal holds, whatever
 checkpoint the code replays it from, and the materialized frontier M
