@@ -1,12 +1,13 @@
 # What the Kani job checks (task-d136, scripts/ci/check_kani.py).
 #
-# `crates`: the crates whose harnesses run, each one of them on every run.
+# `crates`: the crates whose harnesses run, each one of them on every run, and
+# the GB the largest harness of each may need.
 #
 # Each `mutant` is a change to a copy of the workspace: in every `edit`,
 # `old`, which must occur once in `file`, becomes `new`, and each harness of
 # `crate` in `fails` must then fail. A harness that no mutant names fails the
 # job, so none is here that cannot fail.
-crates = ["coord-core", "coord-journal-api", "coord-consensus"]
+crates = { coord-core = 5.5, coord-journal-api = 1, coord-consensus = 2 }
 
 # Durability: `is_durable` answers as the set of `JournalDurable`s fed in.
 
@@ -60,6 +61,41 @@ new = """
             return self.passed_failed.contains(&barrier);
 """
 
+[[mutant]]
+name = "insert-hides-what-is-new"
+what = "a new completion goes into the set, and `insert` says it did not, so no waiting send is filed again"
+crate = "coord-core"
+fails = ["outbox::harnesses::is_durable_is_the_set_of_durable_completions"]
+
+[[mutant.edit]]
+file = "crates/coord-core/src/outbox.rs"
+old = """
+            self.settled(barrier, failed);
+        }
+        inserted
+"""
+new = """
+            self.settled(barrier, failed);
+        }
+        false
+"""
+
+[[mutant]]
+name = "insert-under-the-floor-hides-what-is-new"
+what = "the same for a barrier that failed, was passed by the floor and then completed"
+crate = "coord-core"
+fails = ["outbox::harnesses::is_durable_is_the_set_of_durable_completions"]
+
+[[mutant.edit]]
+file = "crates/coord-core/src/outbox.rs"
+old = """
+            return self.passed_failed.remove(&barrier);
+"""
+new = """
+            self.passed_failed.remove(&barrier);
+            return false;
+"""
+
 # The release: what the index releases and refuses is what the walk does.
 
 [[mutant]]
@@ -104,6 +140,25 @@ fails = [
 file = "crates/coord-core/src/outbox.rs"
 old = "self.ballot != Some(*current_ballot) || self.newly_failed;"
 new = "self.ballot != Some(*current_ballot);"
+
+[[mutant]]
+name = "fresh-checked-last-first"
+what = "an index out of order: the sends published since the last release are refused last first"
+crate = "coord-core"
+fails = ["outbox::harnesses::a_release_of_two_is_the_walks"]
+
+[[mutant.edit]]
+file = "crates/coord-core/src/outbox.rs"
+old = """
+            candidates = self.orders();
+        }
+"""
+new = """
+            candidates = self.orders();
+        } else if let [first, last] = candidates[..] {
+            candidates = alloc::vec![last, first];
+        }
+"""
 
 [[mutant]]
 name = "filed-by-the-last-barrier"
@@ -162,6 +217,26 @@ old = """
         self.fresh.push(order);
 """
 new = ""
+
+[[mutant]]
+name = "published-ahead-of-the-fresh"
+what = "an index out of order: the release checks a published send before those published earlier"
+crate = "coord-core"
+fails = ["outbox::harnesses::a_published_send_is_filed"]
+
+[[mutant.edit]]
+file = "crates/coord-core/src/outbox.rs"
+old = """
+        self.fresh.push(order);
+"""
+new = """
+        let mut fresh = Vec::with_capacity(4);
+        fresh.push(order);
+        for earlier in &self.fresh {
+            fresh.push(*earlier);
+        }
+        self.fresh = fresh;
+"""
 
 [[mutant]]
 name = "new-outbox-with-a-send-due"

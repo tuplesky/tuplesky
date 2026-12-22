@@ -188,6 +188,7 @@ which the manifest names too, verifies it with `cargo xtask check-tools
 * `mutants` makes each change listed there to a copy of the workspace, and
   fails if a harness the entry names still holds, or gives no answer.
 
-Each step takes about 6 minutes on four cores, and its job stops after 45.
+On four cores and 16 GB, the harnesses take about 7 minutes and the mutants
+about 11. A job stops after 45.
 Both are among `build-test.yml`'s jobs, so the required `CI` check
 covers them. The Rust jobs neither install Kani nor compile the harnesses.

@@ -67,6 +67,13 @@ class ReadingTests(unittest.TestCase):
         self.assertEqual(ck.verdicts("error: could not compile `a`\n"), {})
 
 
+class RunningTests(unittest.TestCase):
+    def test_a_harness_has_a_core_and_its_memory(self):
+        self.assertEqual(ck.jobs_for(5, 4, 16.8), 3)
+        self.assertEqual(ck.jobs_for(2, 4, 16.8), 4)
+        self.assertEqual(ck.jobs_for(5, 2, 4.0), 1)
+
+
 class MutantTests(unittest.TestCase):
     def test_every_edit_must_find_its_text_once(self):
         files = {"a.rs": "one two two"}

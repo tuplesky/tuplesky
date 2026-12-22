@@ -23,17 +23,23 @@ specification and no tool.
   for any of three barriers. After each, `is_durable` answers for any barrier
   as the set of barriers that received `JournalDurable` does. The sequences
   include a barrier that only failed, one with neither event, and one that
-  failed and then completed.
+  failed and then completed. A completion is reported as new exactly when its
+  barrier was not in the set, which is what `observe` files the waiting sends
+  again on.
 - **The release.** `sound` says what the outbox keeps between calls: each held
   send is in the one index its filing names, one that a release has seen is
   refused by nothing that release saw, and any other is among those the next
-  release checks. A new outbox is sound, and
-  `publish`, `observe` and `release` each take any sound outbox to a sound
-  one. From any sound outbox, `release` finds what `walk` finds, both what it
-  releases and what it refuses, in the walk's order. That is one step from an
-  arbitrary state, so it holds after any number of calls.
-- **Bounds.** At most two held sends, or one that requires two barriers; three
-  barriers; journal sequences to 3; two ballots of one epoch; one destination.
+  release checks, in the order they were published. A new outbox is sound.
+  From any sound outbox within the bounds, `publish`, `observe` and `release`
+  each leave a sound one, and `release` finds what `walk` finds: what it
+  releases and what it refuses, in the walk's order. Each starts from a state
+  and not from a history, and any number of the held sends, from none to all,
+  may be new since the last release.
+- **Bounds.** Two held sends with a barrier each, the same or not, or one that
+  requires two; one held send where another is published; three barriers;
+  journal sequences to 3; two ballots of one epoch; one destination. The
+  harnesses say nothing of an outbox past them, so they are no induction over
+  every call: the Verus proof is that.
 
 The operations' harnesses use the set of completed barriers in place of
 `Durable`, which the `is_durable` harness shows it answers as. Under
@@ -91,14 +97,14 @@ that runs out of time or past a loop's bound has not caught one.
 python3 scripts/ci/install_tools.py --kani     # cargo-kani into ~/.cargo/bin
 rustup toolchain install nightly-2026-08-21 --profile minimal
 cargo xtask check-tools --kani
-python3 scripts/ci/check_kani.py harnesses     # about 6 minutes on four cores
-python3 scripts/ci/check_kani.py mutants       # about 6 minutes on four cores
+python3 scripts/ci/check_kani.py harnesses     # about 7 minutes on four cores
+python3 scripts/ci/check_kani.py mutants       # about 11 minutes on four cores
 python3 scripts/ci/check_kani.py mutants --only cut-reached-late
 ```
 
 One harness, with its trace: `cargo kani -p coord-core -Z stubbing --harness
-a_published_send_is_filed`. A run needs about 8 GB with four harnesses at a
-time; `--jobs` takes fewer.
+a_published_send_is_filed`. The outbox's largest take a little over 5 GB each, so
+the script runs as many at a time as the machine has memory for.
 
 To move to another Kani: change its version, URLs, checksums and `toolchain`
 in `tools/manifest.toml`, in one reviewed change with whatever the harnesses

@@ -97,14 +97,28 @@ def kani_environment(root: Path) -> tuple[Path, dict[str, str]]:
     return Path(command), environment
 
 
+def jobs_for(need: float, cores: int, memory: float) -> int:
+    """How many harnesses may run at a time, each on a core and with ``need``
+    GB of the ``memory``: one that runs out of it is killed."""
+    return max(1, min(cores, int(memory // need)))
+
+
+def memory_gb() -> float:
+    return os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES") / 1e9
+
+
 class Kani:
-    def __init__(self, root: Path, jobs: int, timeout: int):
+    """Kani on ``cores`` and ``memory`` GB, for crates that need so many GB
+    a harness."""
+
+    def __init__(self, root: Path, needs: dict[str, float], cores: int, memory: float, timeout: int):
         self.command, self.environment = kani_environment(root)
-        self.jobs, self.timeout = jobs, timeout
+        self.needs, self.cores, self.memory, self.timeout = needs, cores, memory, timeout
 
     def run(self, workspace: Path, crate: str, target: Path, only: list[str]) -> tuple[dict[str, dict], str]:
         """What comes of the crate's harnesses, or of those named."""
-        argv = [str(self.command), "-p", crate, *FLAGS, "-j", str(self.jobs),
+        argv = [str(self.command), "-p", crate, *FLAGS,
+                "-j", str(jobs_for(self.needs[crate], self.cores, self.memory)),
                 "--harness-timeout", f"{self.timeout}s", "--target-dir", str(target)]
         if only:
             argv += ["--exact", *(arg for name in only for arg in ("--harness", name))]
@@ -195,8 +209,8 @@ def mutant_error(kani: Kani, workspace: Path, target: Path, mutant: dict) -> lis
 def mutant_errors(kani: Kani, root: Path, target: Path, mutants: list[dict]) -> list[str]:
     """Two mutants at a time, each worker with a copy of its own: most have
     a harness or two."""
-    workers = 2 if kani.jobs > 1 else 1
-    each = Kani(root, max(1, kani.jobs // workers), kani.timeout)
+    workers = min(2, kani.cores, jobs_for(max(kani.needs.values()), kani.cores, kani.memory))
+    each = Kani(root, kani.needs, kani.cores // workers, kani.memory / workers, kani.timeout)
     with tempfile.TemporaryDirectory() as tmp, ThreadPoolExecutor(workers) as pool:
         free = Queue()
         for worker in range(workers):
@@ -219,7 +233,7 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("steps", nargs="*", metavar="step", help=f"{', '.join(STEPS)} (default: both)")
     parser.add_argument("--only", action="append", help="mutant name(s) to run; default all")
-    parser.add_argument("--jobs", type=int, default=os.cpu_count() or 2, help="harnesses at a time; each takes up to 3 GB")
+    parser.add_argument("--jobs", type=int, default=os.cpu_count() or 2, help="the most harnesses at a time; the machine's memory may allow fewer")
     parser.add_argument("--timeout", type=int, default=600, help="seconds a harness may take")
     args = parser.parse_args()
     steps = args.steps or list(STEPS)
@@ -227,7 +241,7 @@ def main() -> int:
         parser.error(f"no step {', '.join(sorted(unknown))}")
     config = tomllib.loads((ROOT / "proofs" / "kani.toml").read_text(encoding="utf-8"))
     mutants = [m for m in config["mutant"] if not args.only or m["name"] in args.only]
-    kani = Kani(ROOT, args.jobs, args.timeout)
+    kani = Kani(ROOT, config["crates"], args.jobs, memory_gb(), args.timeout)
     target = Path(os.environ.get("CARGO_TARGET_DIR", ROOT / "target")) / "kani"
     errors = []
     for step in steps:
