@@ -61,6 +61,7 @@ impl EstablishError {
 /// [`EstablishedResult::establish`]. Deserialization decodes an untrusted
 /// [`EstablishedRecord`] and re-runs the structural checks, so bytes cannot
 /// produce a value `establish` would have refused.
+#[cfg_attr(verus_keep_ghost, verus::trusted)]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct EstablishedResult {
     command: CommandId,
@@ -200,6 +201,7 @@ impl EstablishedResult {
 /// complete learning predicate has determined the command, its closed
 /// predecessor order, its authorization and the exact result from durable
 /// evidence; a final release follows materialization.
+#[cfg_attr(verus_keep_ghost, verus::trusted)]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReleasedResult {
     established: EstablishedResult,

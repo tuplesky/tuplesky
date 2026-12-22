@@ -10,7 +10,7 @@ local authoring utilities excluded from the design package.
 |---|---|---|
 | `ci.yml` | `pull_request`, `push` to `main`, `merge_group: checks_requested`, `workflow_dispatch`, weekly `schedule` | Entry point: classify, documentation checks, conditional heavy jobs, stable `CI` gate |
 | `docs.yml` | `workflow_call` | Markdown links, task identifiers/anchors, plan graph consistency, Mermaid rendering with the pinned mermaid-cli |
-| `build-test.yml` | `workflow_call` with `full` | Rust (x86_64 and aarch64): format, clippy, dependency policy, tests; MSRV check; Go vet/test with race detector; the TLA+ model of recovery (below) |
+| `build-test.yml` | `workflow_call` with `full` | Rust (x86_64 and aarch64): format, clippy, dependency policy, tests; MSRV check; Go vet/test with race detector; the TLA+ model of recovery and the Verus proofs (below) |
 | `kubernetes-certification.yml` | `workflow_dispatch`, weekly `schedule` | Storage-profile qualification through Kine; not part of `CI` |
 | `jepsen.yml` | `workflow_dispatch`, weekly `schedule`, `pull_request` touching the Jepsen harness | Jepsen test in a Docker cluster on the runner, through `coord-jepsen`, and an etcd baseline on a second runner ([jepsen.md](../operations/jepsen.md)); not part of `CI` |
 
@@ -71,7 +71,7 @@ pending.
 | `lint` | clippy with `-D warnings`, `cargo doc`, `go vet` |
 | `test [--extended]` | nextest (or cargo test), doctests, Go tests; the protocol simulator and the capped-`Sync` progress test in the `checked` profile (below); extended adds a release build |
 | `check-deps [--offline]` | exact pins, roles, test-only isolation, core boundary, forbidden crates, Git sources, feature audit, `go mod verify`, cargo-deny |
-| `check-tools [--install] [--skip-npm] [--models]` | verify (and optionally install) the checksummed tool manifest; `--models` the model checkers alone (Apalache, TLC) |
+| `check-tools [--install] [--skip-npm] [--models] [--proofs]` | verify (and optionally install) the checksummed tool manifest; `--models` the model checkers alone (Apalache, TLC), `--proofs` the proof tools alone (Verus, its Z3, verusfmt) |
 | `check-docs [--render]` | run `scripts/ci/check_docs.py` |
 | `check-ci` | unit tests of the classifier, gate and documentation checker |
 | `msrv` | `cargo +1.90.0 check --workspace --locked` |
@@ -154,4 +154,28 @@ jobs (`model (TLA+) K/4`, `check_model.py --shard K/4`): each takes the
 runs `shards()` gives it, balanced by each run's limit in `checks.toml`, and
 the type check runs in the first. One job of 300 minutes no longer held the
 set once task-d134's storage bounds joined it. The README records each run's states and time.
+
+### The proof job (task-d137)
+
+`build-test.yml`'s `proofs (Verus)` job checks the Verus proofs
+([`proofs/README.md`](../../proofs/README.md)). It installs the pinned
+Verus, which carries its Z3, and `verusfmt` from `tools/manifest.toml`
+(`install_tools.py --proofs`), and the Rust toolchain that Verus is built
+for, which the manifest names too. It verifies them with `cargo xtask
+check-tools --proofs` and runs `scripts/ci/check_proofs.py`, which fails if:
+
+* the sources assume anything that `proofs/trust.toml` does not list, the
+  list names something the sources no longer have, or a listed precondition
+  or trusted body has changed;
+* `verusfmt` would change a file with a `verus!` region;
+* Verus does not prove a crate `proofs/proofs.toml` names, under
+  `--no-cheating`;
+* a mutant listed there, a guard taken out of a copy of the crate, still
+  verifies.
+
+The weekly full run also proves each crate under ten Z3 seeds. The job
+prints the lines of proof against the lines of code they cover, and the
+solver's time. It is one of
+`build-test.yml`'s jobs, so the required `CI` check covers it. The Rust
+jobs neither install Verus nor compile proof code.
 

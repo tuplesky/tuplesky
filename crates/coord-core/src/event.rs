@@ -57,8 +57,17 @@ pub enum StorageEvent {
     },
 }
 
+#[cfg_attr(verus_keep_ghost, vstd::prelude::verus_verify)]
 impl StorageEvent {
     /// Barrier this event completes, if any.
+    #[cfg_attr(verus_keep_ghost, vstd::prelude::verus_spec(r =>
+        ensures r == match *self {
+            StorageEvent::JournalDurable { barrier_id, .. } => Some(barrier_id),
+            StorageEvent::Materialized { barrier_id, .. } => Some(barrier_id),
+            StorageEvent::Failed { barrier_id, .. } => Some(barrier_id),
+            StorageEvent::LocalCheckpointPublished { .. } => None,
+        },
+    ))]
     pub const fn barrier(&self) -> Option<BarrierId> {
         match self {
             StorageEvent::JournalDurable { barrier_id, .. }

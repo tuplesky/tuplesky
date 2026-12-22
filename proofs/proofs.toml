@@ -1,0 +1,162 @@
+# What the proof job checks (task-d137, scripts/ci/check_proofs.py).
+#
+# `crates`: the crates Verus proves. `measured`: the sources `measure` counts
+# proof and code lines in; `unproved` names the top-level items of one that no
+# proof covers, which the count of covered code leaves out.
+#
+# Each `mutant` is a guard taken out of a copy of the crate: `old`, which must
+# occur once in `file` (under the crate's src/), becomes `new`, and Verus must
+# reject every function in `fails`. A mutant that still verifies, or that
+# Verus cannot read, fails the job.
+crates = ["coord-core"]
+measured = [
+    { file = "crates/coord-core/src/outbox.rs", unproved = ["is_application", "BarrierAllocator", "TimerTable"] },
+    { file = "crates/coord-core/src/outbox/proof.rs" },
+    { file = "crates/coord-core/src/outbox/trusted.rs" },
+]
+
+# Durability: the floors answer as the set of completed barriers does.
+
+[[mutant]]
+name = "floor-passes-unsettled"
+what = "a lane's floor passes a sequence with neither `Failed` nor `JournalDurable`, and `is_durable` answers true for it"
+crate = "coord-core"
+file = "outbox.rs"
+old = """
+                if !failed.contains_key(&next) {
+                    break;
+                }
+                self.passed_failed.insert(next);
+"""
+new = """
+                if failed.contains_key(&next) {
+                    self.passed_failed.insert(next);
+                }
+"""
+fails = ["outbox::Durable::settled"]
+
+[[mutant]]
+name = "failed-under-floor-is-durable"
+what = "the exception for failed barriers is dropped: a sequence that only failed answers true once the floor passes it"
+crate = "coord-core"
+file = "outbox.rs"
+old = "            !self.passed_failed.contains(barrier)\n"
+new = "            true\n"
+fails = ["outbox::Durable::contains"]
+
+[[mutant]]
+name = "passed-failure-forgotten"
+what = "the floor passes a failed barrier without keeping that it failed"
+crate = "coord-core"
+file = "outbox.rs"
+old = "                self.passed_failed.insert(next);\n"
+new = ""
+fails = ["outbox::Durable::settled"]
+
+[[mutant]]
+name = "another-boot-completes"
+what = "a completion of another boot counts"
+crate = "coord-core"
+file = "outbox.rs"
+old = """
+            self.stale_completions = self.stale_completions.saturating_add(1);
+            return false;
+"""
+new = """
+            self.stale_completions = self.stale_completions.saturating_add(1);
+"""
+fails = ["outbox::Outbox::observe"]
+
+# Where a send waits: what `release` finds ready has its prerequisites.
+
+[[mutant]]
+name = "barriers-unchecked"
+what = "a send is filed without looking at its barriers"
+crate = "coord-core"
+file = "outbox.rs"
+old = "            if !self.durable.contains(&send.requires[index]) {\n"
+new = "            if false {\n"
+fails = ["outbox::Outbox::filing"]
+
+[[mutant]]
+name = "cut-unchecked"
+what = "a send is filed without looking at the durable cut"
+crate = "coord-core"
+file = "outbox.rs"
+old = "        if send.context.required_journal_seq > self.durable_through {\n"
+new = "        if false {\n"
+fails = ["outbox::Outbox::filing"]
+
+# `release`: what it lets go and what it refuses.
+
+[[mutant]]
+name = "release-refuses-nothing"
+what = "`release` does not ask whether a send is refused"
+crate = "coord-core"
+file = "outbox.rs"
+old = "            if let Some(reason) = self.refusal(&held.send, current_ballot) {\n"
+new = "            if let Some(reason) = None::<ReleaseError> {\n"
+fails = ["outbox::Outbox::release"]
+
+[[mutant]]
+name = "release-misses-a-new-failure"
+what = "`release` does not check the held sends again after a barrier failed"
+crate = "coord-core"
+file = "outbox.rs"
+old = "self.ballot != Some(*current_ballot) || self.newly_failed;"
+new = "self.ballot != Some(*current_ballot);"
+fails = ["outbox::Outbox::release"]
+
+[[mutant]]
+name = "release-misses-a-new-ballot"
+what = "`release` does not check the held sends again under a new ballot"
+crate = "coord-core"
+file = "outbox.rs"
+old = "self.ballot != Some(*current_ballot) || self.newly_failed;"
+new = "self.newly_failed;"
+fails = ["outbox::Outbox::release"]
+
+[[mutant]]
+name = "failure-unnoticed"
+what = "a failed barrier does not mark the held sends for another check"
+crate = "coord-core"
+file = "outbox.rs"
+old = "                self.newly_failed = true;\n"
+new = ""
+fails = ["outbox::Outbox::observe"]
+
+[[mutant]]
+name = "published-unchecked"
+what = "a published send is not checked at the next release"
+crate = "coord-core"
+file = "outbox.rs"
+old = "        self.fresh.push(order);\n"
+new = ""
+fails = ["outbox::Outbox::publish"]
+
+[[mutant]]
+name = "obsolete-ballot-sent"
+what = "a send of an obsolete ballot is not refused"
+crate = "coord-core"
+file = "outbox.rs"
+old = "            return Some(ReleaseError::ObsoleteBallot);\n"
+new = ""
+fails = ["outbox::Outbox::refusal"]
+
+[[mutant]]
+name = "failed-barrier-sent"
+what = "a send that requires a failed barrier is not refused"
+crate = "coord-core"
+file = "outbox.rs"
+old = "                return Some(ReleaseError::BarrierFailed(*error));\n"
+new = ""
+fails = ["outbox::Outbox::refusal"]
+
+[[mutant]]
+name = "walk-ignores-the-cut"
+what = "`walk`, the debug builds' check on `release`, has another rule"
+crate = "coord-core"
+file = "outbox.rs"
+old = "            if self.all_durable(&send.requires) && cut_durable {\n"
+new = "            if self.all_durable(&send.requires) {\n"
+fails = ["outbox::Outbox::walk"]

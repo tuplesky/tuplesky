@@ -188,6 +188,44 @@ jobs:
           python3 scripts/ci/check_model.py --set ${{ inputs.full && 'all' || 'pr' }}
           --shard ${{ matrix.shard }}/${{ inputs.full && 4 || 1 }}
 
+  proofs:
+    # task-d137: the Verus proofs (proofs/README.md). Everything the proofs
+    # assume is listed in proofs/trust.toml, Verus proves the crates that
+    # proofs/proofs.toml names, and each guard removal listed there makes it
+    # reject the function that lost the guard. The weekly full run proves
+    # them again under ten Z3 seeds. Verus has a Rust toolchain of its own,
+    # which no other job installs and no build uses.
+    name: proofs (Verus)
+    # x86_64: verusfmt has no Linux aarch64 release.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@e797f83bcb11b83ae66e0230d6156d7c80228e7c # v6.0.0
+        with:
+          python-version: "3.12"
+      - name: Install the exact Rust toolchain from rust-toolchain.toml
+        run: |
+          rustup show active-toolchain || rustup toolchain install
+          cargo --version && rustc --version
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        with:
+          key: proofs
+      - name: Install the checksummed proof tools (Verus with its Z3, verusfmt)
+        run: python3 scripts/ci/install_tools.py --proofs
+      - name: Install the Rust toolchain Verus is built for
+        run: |
+          toolchain="$(python3 -c 'import tomllib; print(next(t["toolchain"] for t in tomllib.load(open("tools/manifest.toml", "rb"))["tool"] if t["name"] == "verus"))')"
+          rustup toolchain install "$toolchain" --profile minimal --no-self-update
+      - name: Verify the tools' versions
+        run: cargo xtask check-tools --proofs
+      - name: Check the proofs, what they assume and what they must reject
+        run: python3 scripts/ci/check_proofs.py ${{ inputs.full && '--seeds 10' || '' }}
+      - name: Measure proof against code, and the solver's time
+        run: python3 scripts/ci/check_proofs.py measure
+
   negative-controls:
     # task-j05 step 7: each guard of the journal-first boundary removed in
     # turn (a `coord-storage` feature each), and the tests that must catch
