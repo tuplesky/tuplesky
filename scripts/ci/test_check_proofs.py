@@ -96,6 +96,21 @@ fn helper() {}
         self.assertEqual(cp.trusted_in(attribute), [("precondition", "f", 'self.inv(), forall|i: int| 0 <= i < 3 ==> f(i, "x")')])
         self.assertEqual(cp.trusted_in(signature), [("precondition", "f", "a < 3, g(S { a })")])
 
+    def test_a_member_named_like_a_clause_does_not_end_one(self):
+        """Astra on #428: `send.requires` ended the clause, so a bound on it
+        could be tightened without a change to what was read."""
+        for member in ("send.requires", "send\n    .requires", "send. /* The barriers. */ requires", "send.r#requires"):
+            for bound in ("2", "1"):
+                asked = f"self.inv(), {member}@.len() <= {bound}"
+                expected = [("precondition", "f", " ".join(cp.code_only(asked).split()))]
+                self.assertEqual(
+                    cp.trusted_in(f"#[verus_spec(requires {asked}, ensures true)]\npub fn f() {{}}\n"), expected, member
+                )
+                self.assertEqual(
+                    cp.trusted_in(f"verus! {{\npub fn f()\n    requires\n        {asked},\n    ensures\n        true,\n{{\n}}\n}}\n"),
+                    expected, member,
+                )
+
     def test_trusted_codes_digest_changes_with_the_code_alone(self):
         def stated(text: str) -> list[str]:
             return [content for kind, _, content in cp.trusted_in(text) if kind == "trusted"]
@@ -213,6 +228,18 @@ class TrustTests(unittest.TestCase):
             self.assertEqual(len(errors), 1, errors)
             self.assertIn("precondition `is_durable` is not what proofs/trust.toml says it is", errors[0])
             self.assertIn("self.failures().dom().is_empty()", errors[0])
+
+    def test_a_bound_on_a_sends_requires_is_compared(self):
+        old = "            old(self).next_order() < u64::MAX,\n"
+        seen = []
+        for bound in ("2", "1"):
+            errors = self.repository_with(
+                "crates/coord-core/src/outbox.rs", old, f"{old}            send.requires@.len() <= {bound},\n"
+            )
+            self.assertEqual(len(errors), 1, errors)
+            self.assertIn(f"send.requires@.len() <= {bound}", errors[0])
+            seen += errors
+        self.assertNotEqual(*seen)
 
     def test_a_listed_assumption_made_stronger_fails(self):
         for file, old, new, name in (

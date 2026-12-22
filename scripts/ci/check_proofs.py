@@ -124,13 +124,21 @@ def item_after(code: str, end: int) -> str:
 CLAUSE = re.compile(r"\b(requires|recommends|ensures|default_ensures|returns|decreases|opens_invariants|no_unwind)\b")
 
 
+def clause_at(code: str, i: int) -> re.Match | None:
+    """The clause keyword at ``i``, or None: after a dot, a path or `r#` the
+    same word is a name, as in ``send.requires``."""
+    if code[i - 1:i].isalnum() or code[i - 1:i] in ("_", "#") or code[:i].rstrip().endswith((".", "::")):
+        return None
+    return CLAUSE.match(code, i)
+
+
 def requires_of(code: str, start: int, end: int) -> tuple[int, int] | None:
     """Where the conditions of the ``requires`` clause between ``start`` and
     ``end`` are, or None without one."""
     depth, clauses, i = 0, [], start
     while i < end:
         depth += (code[i] in OPEN) - (code[i] in CLOSE)
-        if depth == 0 and (clause := CLAUSE.match(code, i)):
+        if depth == 0 and code[i].isalpha() and (clause := clause_at(code, i)):
             clauses.append(clause)
             i = clause.end()
         else:
@@ -194,7 +202,7 @@ def signature_end(code: str, start: int) -> int:
     depth, clauses = 0, False
     for i in range(start, len(code)):
         if depth == 0:
-            clauses = clauses or CLAUSE.match(code, i) is not None
+            clauses = clauses or (code[i].isalpha() and clause_at(code, i) is not None)
             own_line = not code[code.rfind("\n", 0, i) + 1:i].strip()
             if code[i] == ";" or (code[i] == "{" and (own_line or not clauses)):
                 return i
