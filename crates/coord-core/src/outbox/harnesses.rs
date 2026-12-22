@@ -386,8 +386,9 @@ fn no_effect(send: PendingSend) -> Effect {
 operation! {
     /// What a release finds due and what it refuses are what the walk
     /// does (`release`'s own debug assertion), and every order due is held.
+    /// The two sends may require the same barrier or not.
     #[kani::stub(effect, no_effect)]
-    a_release_of_two_is_the_walks, any_outbox(2, [[1], [2]]), |outbox, _checked| {
+    a_release_of_two_is_the_walks, any_outbox(2, [[any_barrier()], [any_barrier()]]), |outbox, _checked| {
         core::mem::forget(outbox.release(&any_ballot()));
         assert!(sound(&outbox, 2));
     }
@@ -396,7 +397,7 @@ operation! {
 operation! {
     /// The same for a send that requires two barriers.
     #[kani::stub(effect, no_effect)]
-    a_release_of_two_barriers_is_the_walks, any_outbox(1, [[1, 2], [1, 2]]), |outbox, _checked| {
+    a_release_of_two_barriers_is_the_walks, any_outbox(1, [[any_barrier(), any_barrier()], [1, 1]]), |outbox, _checked| {
         core::mem::forget(outbox.release(&any_ballot()));
         assert!(sound(&outbox, 1));
     }
@@ -413,8 +414,9 @@ operation! {
 }
 
 operation! {
-    /// A completion files again every send it moves, and no other.
-    a_completion_moves_every_send_of_its_barrier, any_outbox(2, [[1], [1]]), |outbox, checked| {
+    /// A completion files again every send it moves, and no other: the two
+    /// may wait on the same barrier or each on its own.
+    a_completion_moves_every_send_of_its_barrier, any_outbox(2, [[any_barrier()], [any_barrier()]]), |outbox, checked| {
         any_completion(&mut outbox, any_seq());
         assert!(sound(&outbox, checked));
     }
@@ -422,7 +424,7 @@ operation! {
 
 operation! {
     /// The same for a send that requires two barriers.
-    a_completion_moves_a_send_to_its_other_barrier, any_outbox(1, [[1, 2], [1, 2]]), |outbox, checked| {
+    a_completion_moves_a_send_to_its_other_barrier, any_outbox(1, [[any_barrier(), any_barrier()], [1, 1]]), |outbox, checked| {
         any_completion(&mut outbox, any_seq());
         assert!(sound(&outbox, checked));
     }
@@ -438,8 +440,8 @@ operation! {
 
 operation! {
     /// A published send is filed, and the next release checks it last.
-    a_published_send_is_filed, any_outbox(1, [[1], [1]]), |outbox, checked| {
-        outbox.publish(any_send(vec![barrier(1), barrier(2)]));
+    a_published_send_is_filed, any_outbox(1, [[any_barrier()], [1]]), |outbox, checked| {
+        outbox.publish(any_send(vec![barrier(any_barrier()), barrier(any_barrier())]));
         assert!(sound(&outbox, checked));
     }
 }

@@ -35,11 +35,20 @@ specification and no tool.
   releases and what it refuses, in the walk's order. Each starts from a state
   and not from a history, and any number of the held sends, from none to all,
   may be new since the last release.
-- **Bounds.** Two held sends with a barrier each, the same or not, or one that
-  requires two; one held send where another is published; three barriers;
-  journal sequences to 3; two ballots of one epoch; one destination. The
-  harnesses say nothing of an outbox past them, so they are no induction over
-  every call: the Verus proof is that.
+- **Bounds.** Three barriers, each durable, failed, both or neither; journal
+  sequences to 3; two ballots of one epoch; one destination. The sends each
+  operation starts with, where each barrier is any of the three, the same as
+  another or not:
+
+  | Operation | Held sends |
+  | --- | --- |
+  | `release`, `observe` | two that require a barrier each, or one that requires two |
+  | `observe` | also two that require none |
+  | `publish` | one that requires a barrier; the new one requires two |
+
+  The effects a release turns its sends into are checked of one send with a
+  barrier. The harnesses say nothing of an outbox past these bounds, so they
+  are no induction over every call: the Verus proof is that.
 
 The operations' harnesses use the set of completed barriers in place of
 `Durable`, which the `is_durable` harness shows it answers as. Under

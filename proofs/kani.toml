@@ -117,6 +117,22 @@ new = """
 """
 
 [[mutant]]
+name = "completion-empties-the-index"
+what = "an index that skips a send: a completion that some send waited on takes the sends waiting on other barriers out of the index too"
+crate = "coord-core"
+fails = ["outbox::harnesses::a_completion_moves_every_send_of_its_barrier"]
+
+[[mutant.edit]]
+file = "crates/coord-core/src/outbox.rs"
+old = """
+                        self.on_barrier.remove(&(barrier, *order));
+"""
+new = """
+                        self.on_barrier.remove(&(barrier, *order));
+                        self.on_barrier = BTreeSet::new();
+"""
+
+[[mutant]]
 name = "cut-reached-late"
 what = "an index that skips a send: one whose cut the journal has just reached stays filed under it"
 crate = "coord-core"
