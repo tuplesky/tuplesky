@@ -255,7 +255,10 @@ impl EvidenceStore {
             refused.get_or_insert(why);
         }
         if sends.is_empty() {
-            return Err(refused.expect("a kept command has at least one publication"));
+            // `retain` and `drop_requiring` keep no command without a
+            // publication, so one refused. Were none kept, there would be
+            // nothing to repeat, which is what this refusal says.
+            return Err(refused.unwrap_or(ReplayRefusal::NothingToReplay));
         }
         *self.repairs.entry(command).or_insert(0) += 1;
         Ok(sends)

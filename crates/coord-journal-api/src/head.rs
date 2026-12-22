@@ -249,7 +249,7 @@ impl StreamHead {
             // still outstanding.
             #[cfg(feature = "negative-control-late-completion-after-reconcile")]
             HeadState::Idle if self.settled.is_some_and(|p| p.barrier == barrier) => {
-                Ok(self.settled.take().expect("matched"))
+                self.settled.take().ok_or(HeadError::NotOutstanding)
             }
             _ => Err(HeadError::NotOutstanding),
         }

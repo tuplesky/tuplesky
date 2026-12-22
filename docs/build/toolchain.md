@@ -21,6 +21,8 @@ candidates. Every deviation from a candidate is listed under
 | Z3 | 4.16.0, the build Verus's archive carries (sha256 of the file in manifest), proofs only | `tools/manifest.toml` |
 | Rust toolchain for Verus | `1.100.1`, installed by rustup in the proof job; checks proofs and builds nothing that ships | `toolchain` of the `verus` entry in `tools/manifest.toml` |
 | verusfmt | 0.7.5 (sha256 in manifest), x86_64 only | `tools/manifest.toml` |
+| Kani | 0.68.0, with the CBMC 6.11.0 its archive carries (sha256 in manifest), harnesses only | `tools/manifest.toml` |
+| Rust toolchain for Kani | `nightly-2026-08-21`, installed by rustup in the Kani jobs; checks harnesses and builds nothing that ships | `toolchain` of the `kani` entry in `tools/manifest.toml` |
 
 Builds use `--locked` everywhere. `Cargo.lock` and `adapters/kine/go.sum` are
 committed; `cargo xtask check-deps` fails when either is missing, when a

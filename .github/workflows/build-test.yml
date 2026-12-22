@@ -226,6 +226,46 @@ jobs:
       - name: Measure proof against code, and the solver's time
         run: python3 scripts/ci/check_proofs.py measure
 
+  kani:
+    # task-d136: the Kani harnesses of Ring 1 (proofs/kani.md). One job
+    # runs every harness: the outbox's release against its walk,
+    # `is_durable` against the completions fed in, and each panic site that
+    # is left. The other changes a copy of the workspace as each mutant of
+    # proofs/kani.toml says, and the harnesses it names must fail. Kani has a
+    # Rust toolchain of its own, which no other job installs and no build
+    # uses.
+    name: ${{ matrix.step }} (Kani)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        step: [harnesses, mutants]
+    steps:
+      - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@e797f83bcb11b83ae66e0230d6156d7c80228e7c # v6.0.0
+        with:
+          python-version: "3.12"
+      - name: Install the exact Rust toolchain from rust-toolchain.toml
+        run: |
+          rustup show active-toolchain || rustup toolchain install
+          cargo --version && rustc --version
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        with:
+          key: kani-${{ matrix.step }}
+      - name: Install the checksummed Kani
+        run: python3 scripts/ci/install_tools.py --kani
+      - name: Install the Rust toolchain Kani is built for
+        run: |
+          toolchain="$(python3 -c 'import tomllib; print(next(t["toolchain"] for t in tomllib.load(open("tools/manifest.toml", "rb"))["tool"] if t["name"] == "kani"))')"
+          rustup toolchain install "$toolchain" --profile minimal --no-self-update
+      - name: Verify its version
+        run: cargo xtask check-tools --kani
+      - name: Check the ${{ matrix.step }}
+        run: python3 scripts/ci/check_kani.py ${{ matrix.step }}
+
   negative-controls:
     # task-j05 step 7: each guard of the journal-first boundary removed in
     # turn (a `coord-storage` feature each), and the tests that must catch

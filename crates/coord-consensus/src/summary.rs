@@ -92,7 +92,7 @@ impl ServedReport {
 /// are: none leaves the slab or outlives the call that read it.
 #[derive(Clone, Debug, Default)]
 struct LedgerSlab {
-    index: crate::digest::DigestMap<CommandId, u32>,
+    index: crate::digest::DigestMap<CommandId, usize>,
     slots: Vec<LedgerSlot>,
     /// How many slots hold a record (the rest hold only a sequence).
     records: usize,
@@ -128,7 +128,7 @@ impl LedgerSlab {
     /// The slot of `command`, taken if it has none.
     fn slot(&mut self, command: CommandId) -> &mut LedgerSlot {
         let slot = match self.index.get(&command) {
-            Some(&slot) => slot as usize,
+            Some(&slot) => slot,
             None => {
                 let slot = self.slots.len();
                 self.slots.push(LedgerSlot {
@@ -136,8 +136,7 @@ impl LedgerSlab {
                     record: None,
                     sequence: None,
                 });
-                self.index
-                    .insert(command, u32::try_from(slot).expect("fewer than 2^32 slots"));
+                self.index.insert(command, slot);
                 slot
             }
         };
@@ -146,7 +145,7 @@ impl LedgerSlab {
 
     fn get(&self, command: &CommandId) -> Option<&CommandRecord> {
         let &slot = self.index.get(command)?;
-        self.slots[slot as usize].record.as_ref()
+        self.slots[slot].record.as_ref()
     }
 
     fn contains_key(&self, command: &CommandId) -> bool {
@@ -207,14 +206,14 @@ impl LedgerSlab {
             self.records -= 1;
         }
         if let Some(moved) = self.slots.get(slot) {
-            self.index.insert(moved.command, slot as u32);
+            self.index.insert(moved.command, slot);
         }
     }
 
     /// Forget `command`: its record and its sequence.
     fn remove(&mut self, command: &CommandId) {
         if let Some(&slot) = self.index.get(command) {
-            self.remove_at(slot as usize);
+            self.remove_at(slot);
         }
     }
 
@@ -751,7 +750,7 @@ pub struct ReportPage {
 
 /// Digest of a complete report from the store `store`: what every one of
 /// its pages carries.
-fn report_digest(report: &RecoveryReport, store: &StoreInstanceId) -> Digest32 {
+pub(crate) fn report_digest(report: &RecoveryReport, store: &StoreInstanceId) -> Digest32 {
     let body = postcard::to_allocvec(&(
         &report.replica,
         store,
@@ -767,7 +766,7 @@ fn report_digest(report: &RecoveryReport, store: &StoreInstanceId) -> Digest32 {
     clippy::too_many_arguments,
     reason = "every field is one the digest binds"
 )]
-fn page_digest(
+pub(crate) fn page_digest(
     replica: &ReplicaId,
     store: &StoreInstanceId,
     ballot: &Ballot,
@@ -1363,7 +1362,7 @@ mod tests {
             );
             for c in &held {
                 let &at = slab.index.get(c).expect("indexed");
-                let slot = &slab.slots[at as usize];
+                let slot = &slab.slots[at];
                 assert_eq!(slot.command, *c, "step {step}: index");
                 assert_eq!(slot.sequence, sequences.get(c).copied(), "step {step}");
             }

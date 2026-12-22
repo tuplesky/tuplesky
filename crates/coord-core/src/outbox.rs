@@ -17,11 +17,14 @@
 //!    obsolete vote).
 //!
 //! Duplicate completions are idempotent.
+#[cfg(not(kani))]
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::vec::Vec;
 
 use coord_types::ids::{Ballot, LocalJournalSeq};
 
+#[cfg(kani)]
+use crate::bounded::{BTreeMap, BTreeSet};
 use crate::effect::{BarrierId, BootId, Effect, EffectContext, PeerId};
 use crate::event::{StorageError, StorageEvent};
 
@@ -783,10 +786,9 @@ impl Outbox {
             );
         }
         #[cfg(all(debug_assertions, not(verus_keep_ghost)))]
-        assert_eq!(
-            (ready.into_iter().collect::<Vec<u64>>(), refused),
-            expected,
-            "the indexed release differs from the full walk"
+        assert!(
+            ready.iter().eq(&expected.0) && refused == expected.1,
+            "the indexed release differs from the full walk: {ready:?} released and {refused:?} refused, not {expected:?}"
         );
         released
     }
@@ -1413,7 +1415,7 @@ impl BarrierAllocator {
 /// Timer bookkeeping with logical generations (design Section 18.2).
 #[derive(Debug, Default)]
 pub struct TimerTable {
-    generations: BTreeMap<u32, u64>,
+    generations: alloc::collections::BTreeMap<u32, u64>,
 }
 
 impl TimerTable {
@@ -1450,6 +1452,9 @@ impl TimerTable {
             .is_some_and(|g| *g == id.generation)
     }
 }
+
+#[cfg(kani)]
+mod harnesses;
 
 #[cfg(test)]
 mod tests {

@@ -6,7 +6,8 @@ directory says what is proved, what the proofs take on trust, and which
 changes they must reject. The plan entry is
 [task-d137](../docs/design/tuplesky-prs-plan.md#task-d137); TIP-0002 has the
 rest of the programme
-([docs/tip-0002-verification.md](../docs/tip-0002-verification.md)).
+([docs/tip-0002-verification.md](../docs/tip-0002-verification.md)). The
+bounded checks beside them, with Kani, are in [kani.md](kani.md).
 
 | File | What it is |
 | --- | --- |
