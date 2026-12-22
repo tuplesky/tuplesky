@@ -33,8 +33,11 @@
 #![no_std]
 #![warn(missing_docs)]
 #![cfg_attr(verus_keep_ghost, feature(proc_macro_hygiene))]
+#![cfg_attr(kani, feature(allocator_api))]
 extern crate alloc;
 
+#[cfg(any(kani, test))]
+mod bounded;
 pub mod byte_string;
 pub mod capability;
 pub mod effect;

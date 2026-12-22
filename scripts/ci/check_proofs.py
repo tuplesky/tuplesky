@@ -244,19 +244,19 @@ def arguments(text: str) -> list[str]:
 def differences(code: str, written: str) -> dict[str, str]:
     """The code that Verus and a build do not both read, other than the kinds
     above, as a digest for each function around some of it (or each item
-    outside one): what Verus proves is then not quite what ships."""
+    outside one): what Verus proves is then not quite what ships. For a
+    `cfg!`, whose value anything after it may use, that is the whole function
+    around it."""
     found: dict[str, str] = {}
-    for match in re.finditer(r"#\s*(\[)\s*(cfg|cfg_attr)\s*(\()|\bcfg!\s*\([^)]*\bverus_keep_ghost\b", code):
-        if match.group(1) is None:
-            end = stop = match.end()
-            inside = ""
-        else:
-            end = balanced(code, match.start(1))
-            inside = normalized(code[match.end(3):balanced(code, match.start(3)) - 1])
-            if "verus_keep_ghost" not in inside:
-                continue
+    for match in re.finditer(r"#\s*(\[)\s*(cfg|cfg_attr)\s*(\()|\bcfg!\s*(\()", code):
+        condition_at = match.start(3) if match.group(1) else match.start(4)
+        closed = balanced(code, condition_at)
+        inside = normalized(code[condition_at + 1:closed - 1])
+        if not re.search(r"\bverus_keep_ghost\b", inside):
+            continue
+        end = balanced(code, match.start(1)) if match.group(1) else closed
         if match.group(2) is None:
-            pass
+            stop = end
         elif match.group(2) == "cfg_attr":
             condition, *attributes = arguments(inside)
             allowed = {"verus_keep_ghost": VERUS_ATTRIBUTE, "not(verus_keep_ghost)": BUILD_ATTRIBUTE}.get(condition)
@@ -268,9 +268,13 @@ def differences(code: str, written: str) -> dict[str, str]:
             if inside == "verus_keep_ghost" and GHOST_ITEM.match(normalized(code[end:stop])):
                 continue
         fn = [f for f in re.finditer(r"\bfn\s+(\w+)", code[: match.start()])]
-        around = fn and match.start() < balanced(code, code.index("{", fn[-1].end()))
+        body = balanced(code, code.index("{", fn[-1].end())) if fn else 0
+        around = match.start() < body
         name = fn[-1].group(1) if around else item_after(code, end)
-        found[name] = found.get(name, "") + written[match.start():stop]
+        start = match.start()
+        if around and match.group(2) is None:
+            start, stop = fn[-1].start(), body
+        found[name] = found.get(name, "") + written[start:stop]
     return {name: digest(text) for name, text in found.items()}
 
 
@@ -612,10 +616,64 @@ def without(code: str, items: list[str]) -> str:
     return code
 
 
+FUNCTION = r"(?:pub(?:\([^)]*\))?\s+)?(?:const\s+)?fn\s+\w+"
+
+
+def checked_only(code: str) -> str:
+    """``code`` with every function and `impl` block that Verus does not check
+    blanked, inside a macro's rules too: those with neither `verus_verify` nor
+    `verus_spec` on them, and in a block that has it, a function whose body
+    Verus is told not to read."""
+
+    def blank(start: int, end: int) -> None:
+        nonlocal code
+        code = code[:start] + re.sub(r"[^\n]", " ", code[start:end]) + code[end:]
+
+    ghost = proof_spans(code) + [(m.start(), balanced(code, m.end() - 1)) for m in re.finditer(r"\bverus!\s*\{", code)]
+    at = 0
+    for item in re.finditer(rf"^[ \t]*(?P<item>impl\b|{FUNCTION})", code, re.M):
+        start = item.start("item")
+        if start < at or any(first <= start < last for first, last in ghost):
+            continue
+        brace = code.index("{", item.end())
+        at = balanced(code, brace)
+        above, attributes = attributes_above(code, start)
+        if not re.search(r"\bverus_(?:verify|spec)\b", attributes):
+            blank(above, at)
+            continue
+        inside = [start] if item.group("item") != "impl" else [
+            m.start("item") for m in re.finditer(rf"^[ \t]*(?P<item>{FUNCTION})", code[:at], re.M) if m.start() > brace
+        ]
+        for function in inside:
+            above, attributes = attributes_above(code, function)
+            if re.search(r"\bverifier::external(?:_body)?\b", attributes):
+                blank(above, balanced(code, code.index("{", function)))
+    return code
+
+
+def attributes_above(code: str, start: int) -> tuple[int, str]:
+    """Where the attributes on the item at ``start`` begin, and their text."""
+    first = start
+    while (before := code[:first].rstrip()).endswith("]"):
+        depth, i = 0, len(before)
+        while i > 0:
+            i -= 1
+            depth += (before[i] in CLOSE) - (before[i] in OPEN)
+            if depth == 0:
+                break
+        if not before[:i].rstrip().endswith("#"):
+            break
+        first = before[:i].rstrip().rindex("#")
+    return first, code[first:start]
+
+
 def lines_of(text: str, unproved: list[str] | None = None) -> tuple[int, int]:
-    """A source's (code, proof) lines: blank lines, comments, its test module
-    and the items named in ``unproved`` left out."""
-    code = without(code_only(text), unproved or [])
+    """A source's (code, proof) lines: blank lines, comments, its test module,
+    the code Verus does not check and the items named in ``unproved`` left
+    out. Without ``unproved``, every line of code counts."""
+    code = code_only(text)
+    if unproved is not None:
+        code = checked_only(without(code, unproved))
     tests = re.search(r"^#\[cfg\(test\)\]\s*\n(?:#\[.*\]\s*\n)*mod\s+\w+\s*\{", code, re.M)
     code = code[: tests.start()] if tests else code
     if re.search(r"^verus!\s*\{", code, re.M) and not re.search(r"cfg\(verus_keep_ghost\)", code):
@@ -637,7 +695,7 @@ def measure(root: Path, config: dict, crates: list[Crate]) -> None:
     code = proof = outside = 0
     for entry in config["measured"]:
         text = (root / entry["file"]).read_text(encoding="utf-8")
-        covered, ghost = lines_of(text, entry.get("unproved"))
+        covered, ghost = lines_of(text, entry.get("unproved", []))
         rest = lines_of(text)[0] - covered
         print(f"{entry['file']}: {covered} covered code lines, {ghost} proof lines, {rest} code lines not proved")
         code, proof, outside = code + covered, proof + ghost, outside + rest

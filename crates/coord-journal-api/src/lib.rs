@@ -54,6 +54,8 @@ pub mod engine;
 pub mod failure;
 pub mod frontier;
 pub mod group;
+#[cfg(kani)]
+mod harnesses;
 pub mod head;
 pub mod record;
 pub mod stream;

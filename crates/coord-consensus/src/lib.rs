@@ -111,6 +111,7 @@
 //!   consult, and no path from a fence back to `Stable`.
 //! * [`rows`], [`messages`]: the promise, payload, dependency and proposal
 //!   rows and the postcard-encoded protocol messages of this increment.
+#![cfg_attr(kani, feature(const_type_name))]
 #![forbid(unsafe_code)]
 #![no_std]
 #![warn(missing_docs)]
@@ -126,6 +127,8 @@ pub mod floor;
 pub mod follower;
 pub mod graph;
 pub mod handoff;
+#[cfg(kani)]
+mod harnesses;
 pub mod leader;
 pub mod learner;
 pub mod messages;

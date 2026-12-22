@@ -9,7 +9,8 @@ committed lockfile, whose integrity hashes pin the packages.
 The tools of a group are installed only with that group's option, which
 installs them alone, or when named with ``--only``: ``--models`` the model
 checkers of task-d134 (``group = "models"``), ``--proofs`` the proof tools
-of task-d137 (``group = "proofs"``). A ``tree`` tool is an archive whose
+of task-d137 (``group = "proofs"``), ``--kani`` the model checker of
+task-d136 (``group = "kani"``). A ``tree`` tool is an archive whose
 directory is unpacked under ``--opt`` and whose entry is linked into
 ``--dest``; a ``jar`` tool is one jar kept under ``--opt``, run by a wrapper
 written into ``--dest``; a ``bundled`` tool is a file of the ``tree`` tool
@@ -196,6 +197,8 @@ def main() -> int:
                        help="install the model checkers (group models) only")
     group.add_argument("--proofs", dest="group", action="store_const", const="proofs",
                        help="install the proof tools (group proofs) only")
+    group.add_argument("--kani", dest="group", action="store_const", const="kani",
+                       help="install Kani (group kani) only")
     parser.add_argument("--opt", default=str(Path.home() / ".local" / "opt"), help="home of tree and jar tools")
     args = parser.parse_args()
     root = Path(args.manifest).resolve().parents[1]

@@ -71,7 +71,7 @@ why = "the plain data a sealed result is made from and read back as, as it is de
 [[trust]]
 file = "crates/coord-core/src/outbox.rs"
 kind = "trusted"
-sha256 = { waiting_on = "575b6466b8892bdf790556df0a2c6b17e7bf2ea48ad2f3a19db957242c74b808" }
+sha256 = { waiting_on = "30303b9d3f3cb9fe8ec226f2d280511096a04032a144b74f64867b0b4634584e" }
 why = "for its `external_body`, below"
 
 [[trust]]
@@ -86,7 +86,7 @@ kind = "differs"
 why = "a build with debug assertions runs `walk`, which `all_durable` serves, and compares `release` with it, and Verus proves that they agree instead; `new` fills in the ghost field"
 
 [trust.sha256]
-release = "30489ec237e84b4ff6eb9fd91103ecc67081f394d679d7d60fce6dc2bd091612"
+release = "6c227220a0f4bf96cc51b41132727832a493d4f93eb0bcb89e7be58d54e15494"
 walk = "c8749b3029b384ef1fcdfa48d004076f44db8416515328570e703b5d6f9de2c5"
 all_durable = "6de0b650dfdca530dcb995693ce92d183333f3e9444170bd17a7ce239ac78070"
 new = "9768e6de581ac8a0c56393f4679403ca23b01d3b28c9aeba815327eb5ec99d86"

@@ -11,14 +11,14 @@
 # Verus cannot read, fails the job.
 crates = ["coord-types", "coord-core"]
 measured = [
-    { file = "crates/coord-core/src/outbox.rs", unproved = ["is_application", "BarrierAllocator", "TimerTable"] },
+    { file = "crates/coord-core/src/outbox.rs", unproved = ["BarrierAllocator", "TimerTable"] },
     { file = "crates/coord-core/src/outbox/proof.rs" },
     { file = "crates/coord-types/src/ids.rs" },
     { file = "crates/coord-types/src/ids/proof.rs" },
     { file = "crates/coord-types/src/laws.rs" },
     { file = "crates/coord-types/src/laws/trusted.rs" },
     { file = "crates/coord-core/src/effect/proof.rs" },
-    { file = "crates/coord-core/src/capability.rs", unproved = ["EstablishError", "AdmissionPurpose", "CredentialDeadline", "AttestedAdmission", "AttestedEstablishment", "AdmissionFacts", "admission_digest", "AdmissionReceipt", "VerifierToken"] },
+    { file = "crates/coord-core/src/capability.rs", unproved = ["EstablishError", "AdmissionPurpose", "CredentialDeadline", "AttestedAdmission", "AttestedEstablishment", "AdmissionFacts", "AdmissionReceipt", "VerifierToken"] },
     { file = "crates/coord-core/src/capability/proof.rs" },
 ]
 

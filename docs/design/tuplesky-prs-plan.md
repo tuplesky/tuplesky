@@ -3010,6 +3010,13 @@ The bounded harness also checks `is_durable` against the set of `JournalDurable`
 
 **Acceptance:** The harnesses run in CI within a stated time. Each harness fails on a mutant: an unreachable site made reachable, or an index that skips a send.
 
+**Done (Dec 22).** [`proofs/kani.md`](../../proofs/kani.md) describes the harnesses, and `build-test.yml`'s `harnesses (Kani)` and `mutants (Kani)` jobs run them.
+- **The outbox.** `is_durable` answers as the set of completions fed in, over any four events of three barriers. The release is checked one step at a time and not over histories: a new outbox is sound, each operation takes any sound outbox within the bounds to a sound one, and from any such outbox the indexed release equals the walk. An outbox has two held sends, or one that requires two barriers. Beyond that size the evidence is task-d137's proof. Under Kani its maps are stand-ins over a few keys, which a test compares with the standard ones, since the solver can't follow a B-tree at symbolic keys.
+- **The panic sites.** There were 17 by then, since task-d128 added one. Seven now return an error or are gone, and ten are shown unreachable. The message encoder is the costly one: one harness for a whole message did not end, so each of its types has its own, and passes over the types already shown.
+- **Time.** 55 harnesses take about 7 minutes on four cores and 16 GB, and the mutants about 11, in a job of their own. The slowest harness, a release that builds real effects, takes about 130 s, and the largest a little over 5 GB.
+- **Mutants.** `proofs/kani.toml` lists 28. Each harness is named by one or more, or the job fails, and running out of time or past a loop's bound does not count as catching one.
+- **For task-d139.** Ring 2's sites sit behind larger states. A state of any reachable shape, given by its invariant, costs far less than a history that reaches it, and what an operation calls can be replaced by what a harness of its own shows.
+
 **Review boundary:** Harnesses, Ring 1's panic sites, CI, `tools/manifest.toml` and `docs/build/`. No change to what a machine emits.
 
 <a id="task-d137"></a>
@@ -3056,7 +3063,7 @@ The bounded harness also checks `is_durable` against the set of `JournalDurable`
 **V2a (Dec 22).** The outbox's release conditions were task-d137's. This step proves the sealed results, and `coord-types`' identifiers under them ([`proofs/README.md`](../../proofs/README.md)).
 - **Every `EstablishedResult` was sealed.** That its ballot is of its epoch and its position is not zero is a type invariant, checked wherever one is made. `establish` refuses exactly another epoch's ballot, position zero, and a closure that lists the command itself or a predecessor twice.
 - **What the outbox no longer assumes.** Its 14 axioms on the `==` and order of identifiers, and its two assumed functions, are gone. The derives are proved, from one axiom for all the crates: how the standard library orders an array of bytes. A crate's proofs now read the contracts of the crates below it.
-- **Size.** 552 lines of proof for 391 lines of code, 1.4 to 1: these are checks and wrappers, not protocol state. The two crates take 483 checks, 18 seconds on 4 cores.
+- **Size.** 542 lines of proof for 323 lines of code, 1.7 to 1: these are checks and wrappers, not protocol state. The decoders and formatters beside them, 214 lines, have no proof and are not counted. The two crates take 483 checks, 18 seconds on 4 cores.
 - **Two changes to the code, neither to what it does.** `Ballot::compare_same_epoch` matches where it passed a closure, and `EstablishedResult`'s `clone` is written out, since a derive cannot show that the copy keeps the invariant.
 
 **Review boundary:** Ring 1's modules and their specs. No change to messages, rows or the source rule.

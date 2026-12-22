@@ -17,11 +17,16 @@
 //!    obsolete vote).
 //!
 //! Duplicate completions are idempotent.
+#[cfg(not(kani))]
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::vec::Vec;
+#[cfg(not(kani))]
+use core::cmp::Ord as Key;
 
 use coord_types::ids::{Ballot, LocalJournalSeq};
 
+#[cfg(kani)]
+use crate::bounded::{BTreeMap, BTreeSet, First as Key};
 use crate::effect::{BarrierId, BootId, Effect, EffectContext, PeerId};
 use crate::event::{StorageError, StorageEvent};
 
@@ -778,10 +783,9 @@ impl Outbox {
             );
         }
         #[cfg(all(debug_assertions, not(verus_keep_ghost)))]
-        assert_eq!(
-            (ready.into_iter().collect::<Vec<u64>>(), refused),
-            expected,
-            "the indexed release differs from the full walk"
+        assert!(
+            ready.iter().eq(&expected.0) && refused == expected.1,
+            "the indexed release differs from the full walk: {ready:?} released and {refused:?} refused, not {expected:?}"
         );
         released
     }
@@ -1006,7 +1010,8 @@ fn effect(send: PendingSend) -> Effect {
     }
 }
 
-/// The held sends filed under `barrier`, in publication order.
+/// The held sends filed under `barrier`, in publication order. A `Key` is
+/// what the set has a range of: any `Ord`, or for Kani's set a `First`.
 #[cfg_attr(verus_keep_ghost, verus::trusted, verifier::external_body, verus_spec(r =>
     requires
         btree_set_inv(on_barrier),
@@ -1016,7 +1021,7 @@ fn effect(send: PendingSend) -> Effect {
         r@.no_duplicates(),
         forall|order: u64| #[trigger] r@.contains(order) <==> on_barrier@.contains((barrier, order)),
 ))]
-fn waiting_on<K: Ord + Copy>(on_barrier: &BTreeSet<(K, u64)>, barrier: K) -> Vec<u64> {
+fn waiting_on<K: Key + Copy>(on_barrier: &BTreeSet<(K, u64)>, barrier: K) -> Vec<u64> {
     on_barrier
         .range((barrier, 0)..=(barrier, u64::MAX))
         .map(|(_, order)| *order)
@@ -1407,7 +1412,7 @@ impl BarrierAllocator {
 /// Timer bookkeeping with logical generations (design Section 18.2).
 #[derive(Debug, Default)]
 pub struct TimerTable {
-    generations: BTreeMap<u32, u64>,
+    generations: alloc::collections::BTreeMap<u32, u64>,
 }
 
 impl TimerTable {
@@ -1444,6 +1449,9 @@ impl TimerTable {
             .is_some_and(|g| *g == id.generation)
     }
 }
+
+#[cfg(kani)]
+mod harnesses;
 
 #[cfg(test)]
 mod tests {

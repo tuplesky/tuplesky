@@ -178,3 +178,34 @@ platform = "x86_64-unknown-linux"
 url = "https://github.com/verus-lang/verusfmt/releases/download/v0.7.5/verusfmt-x86_64-unknown-linux-gnu.tar.xz"
 sha256 = "41f093904f0ec04ae47adc2b7ae8c399526942d77441aaf5399f7ac77de08fc1"
 member = "verusfmt-x86_64-unknown-linux-gnu/verusfmt"
+
+# The bounded model checker of task-d136 (proofs/kani.md), with the CBMC it
+# carries. Only the Kani job needs it: it is installed by
+# `install_tools.py --kani` (or `--only`) and checked by `cargo xtask
+# check-tools --kani`, and left out of both otherwise. `toolchain` is the Rust
+# toolchain this Kani is built for: the job installs it with rustup beside
+# rust-toolchain.toml's, and no build uses it.
+[[tool]]
+name = "kani"
+version = "0.68.0"
+purpose = "bounded model checker for the harnesses in proofs/kani.md (task-d136)"
+kind = "tree"
+group = "kani"
+command = "cargo-kani"
+toolchain = "nightly-2026-08-21"
+version_command = ["cargo-kani", "--version"]
+version_pattern = "Kani Rust Verifier 0.68.0"
+
+[[tool.download]]
+platform = "x86_64-unknown-linux"
+url = "https://github.com/model-checking/kani/releases/download/kani-0.68.0/kani-0.68.0-x86_64-unknown-linux-gnu.tar.gz"
+sha256 = "32e2b484d73ede0bbf64a2cf0879c4259422497d8aec4ee67d448de9ae7843d3"
+member = "kani-0.68.0"
+entry = "bin/kani-driver"
+
+[[tool.download]]
+platform = "aarch64-unknown-linux"
+url = "https://github.com/model-checking/kani/releases/download/kani-0.68.0/kani-0.68.0-aarch64-unknown-linux-gnu.tar.gz"
+sha256 = "0042d2688bf1550270def4a79c96aaeea138631818cb4ab5480120f2d51a942c"
+member = "kani-0.68.0"
+entry = "bin/kani-driver"

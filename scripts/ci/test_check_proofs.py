@@ -125,6 +125,32 @@ fn helper() {}
             self.assertNotEqual(stated(function), stated(function.replace(old, new)), old)
         self.assertEqual(stated("#[verus::trusted]\npub struct S { a: u64 }\nfn f() {}\n"), [""])
 
+    def test_code_verus_does_not_check_is_not_covered(self):
+        """Astra on #431: `ids.rs` counted the decoders and formatters inside
+        its macros as covered code."""
+        path = "crates/coord-types/src/ids.rs"
+        text = (cp.ROOT / path).read_text(encoding="utf-8")
+        covered, every = cp.lines_of(text, []), cp.lines_of(text)
+        self.assertLess(covered[0], every[0])
+        for unproved, line in (
+            ("            pub fn from_be_slice(bytes: &[u8]) -> Result<Self, DecodeError> {\n", "                f();\n"),
+            ("            pub fn from_slice(bytes: &[u8]) -> Result<Self, DecodeError> {\n", "                f();\n"),
+            ("            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {\n", "                f();\n"),
+        ):
+            self.assertIn(unproved, text)
+            longer = text.replace(unproved, unproved + line)
+            self.assertEqual(cp.lines_of(longer, []), covered, unproved)
+            self.assertGreater(cp.lines_of(longer)[0], every[0])
+        proved = "            pub const fn advance(&mut self) -> Result<Self, CounterOverflow> {\n"
+        self.assertEqual(cp.lines_of(text.replace(proved, proved + "                f();\n"), [])[0], covered[0] + 1)
+        block = (
+            "#[cfg_attr(verus_keep_ghost, verus_verify)]\nimpl T {\n"
+            "    fn f() {\n    }\n"
+            "    /// Not read.\n    #[cfg_attr(\n        verus_keep_ghost,\n        verifier::external\n    )]\n    fn g() {\n        h();\n    }\n"
+            "}\n"
+        )
+        self.assertEqual(cp.lines_of(block, [])[0], 4)
+
     def test_proof_lines_are_told_from_code_lines(self):
         plain, proof = cp.lines_of(
             "use std::fmt;\n"
@@ -158,7 +184,7 @@ fn helper() {}
             "impl T {\n    fn g() {}\n}\nimpl Default for T {\n}\npub const fn u() {}\nstruct Tail;\n"
         )
         self.assertEqual(cp.lines_of(text), (13, 0))
-        self.assertEqual(cp.lines_of(text, ["T", "u"]), (3, 0))
+        self.assertEqual(cp.lines_of(text, ["T", "u"]), (1, 0))
         with self.assertRaisesRegex(SystemExit, "no top-level item `gone`"):
             cp.lines_of(text, ["gone"])
         self.assertEqual(cp.lines_of("//! Proofs.\nuse super::*;\nverus! {\nspec fn f() -> bool { true }\n}\n"), (0, 4))
@@ -208,6 +234,19 @@ fn f() {
             self.assertEqual(len(self.named(text)), 1, text)
             if name[0] != "u":
                 self.assertEqual(self.named(text), [name])
+
+    def test_a_cfg_condition_is_read_whole(self):
+        """Astra on #431: a condition nested before the flag hid it, and what
+        came after the flag could change unseen."""
+
+        def of(condition: str, rest: str = "return") -> dict[str, str]:
+            text = f"fn f() {{\n    if cfg!({condition}) {{ {rest} }}\n}}\nfn g() {{}}\n"
+            return cp.differences(cp.code_only(text), text)
+
+        self.assertEqual(list(of("all(not(test), verus_keep_ghost)")), ["f"])
+        self.assertNotEqual(of("any(verus_keep_ghost, test)"), of("any(verus_keep_ghost, unix)"))
+        self.assertNotEqual(of("verus_keep_ghost"), of("verus_keep_ghost", "g()"))
+        self.assertEqual(of("all(not(test), unix)"), {})
 
 
 class TrustTests(unittest.TestCase):
