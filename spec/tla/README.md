@@ -113,14 +113,37 @@ its history fails too.
   with `1 + fast_eligible(v) < fast_size()`: node 2 alone at three voters,
   every follower at five. A proposal made before that point keeps waiting
   for its batch.
+- With `"bag"` (task-d134 step 2, part 4), the network as a bag of frames
+  where the model's steps did not already make it one. A campaign is two
+  kinds of step: each voter's promise (`Promise`), which sends its report,
+  the rows it holds then and the cut a Sync of that ballot may release; and
+  the candidate's selection (`Select`), from the reports of a majority it
+  holds, its own among them, while its own promise stands. The reporters
+  may have executed, learned decisions, installed, caught up or restarted
+  since; the selection's own reads of the candidate (task-d77's carry, its
+  order's anchors) are of the candidate as it is. A voter promises a ballot
+  once (`check_candidate` refuses one not higher), and the campaign keeps
+  the first report of each voter (`ReportAssembler` refuses a second as
+  inconsistent), so one report a voter a ballot is all a selection can
+  read; a lost page or an aborted transfer is a report it does not read.
+  A candidate that restarts between its own promise and its selection
+  restores no campaign and cannot promise that ballot again, so its own
+  report is gone. A catch-up page is read from the donor's store, gated
+  at what is durable (`catch_up::page`; the in-memory `executed_through`
+  only bounds it), so with storage it is a prefix of the donor's durable
+  executions, which no crash takes back, and one delayed past a crash
+  carries no more than the donor holds when it arrives. The other frames were a bag already: every step is
+  enabled whenever its guards hold, in any order, and a frame not acted on
+  is a frame lost; one for an older ballot meets the promise and Sync
+  guards, and a duplicate finds its step done.
 
 ## What it leaves out
 
 The fast path and the possible-fast rule (task-d34, d71, d78, d123), so no
 command is decided at PRE-ACCEPT; payloads, admission digests and task-d90's
-leave-out rule; the network as a bag of frames (a campaign's reports are
-read in one step, and every message arrives or not as a step's choice);
-without `Env`, the early send, the execution frontier D <= E and storage
+leave-out rule; without `Env`, the network as a bag (a campaign's reports
+are read in the step that promises, and a catch-up page carries what its
+donor holds), the early send, the execution frontier D <= E and storage
 prefixes; the checkpoint frontiers C <= M <= J, which the model does not
 need apart from J: a restart restores what the journal holds, whatever
 checkpoint the code replays it from, and the materialized frontier M
@@ -129,9 +152,11 @@ fenced, a staged execution batch and a promise's durability (the 26
 storage seeds below need one of them); rows in flight apart from the
 records they write; Section 5.4's axiom and the peer store; task-d27's
 floor (rows are never trimmed); membership
-changes; and more than one conflict key, so the tails a release leaves
-(`CommandTable::release`) and the commands of other keys a command names.
-These are V1a's remaining scope (#381): a seed whose history needs them is
+changes; and the tails a release leaves (`CommandTable::release`), which
+feed only a follower's own pre-acceptance dependencies and so come with
+the fast path. The code gives every command one conflict key,
+`CONSERVATIVE_KEY`, so the model's one key is the code's.
+These are V1a's remaining scope (#427): a seed whose history needs them is
 checked by its Rust replay. Without `CodeTails` a command names its key's
 last predecessor only, as step 1 did; the runs with it are `deep-tails`,
 `three-tails` and the `two-tails` scripts.
@@ -193,6 +218,8 @@ for the bounds; Apalache 0.63.0). CI's runner has 4 cores too.
 | `deep-tails`: as `deep`, with the code's anchors (`CodeTails`) | pr | holds | 4.51M | 346 s |
 | `storage`: `Env` {storage, early}, task-d125 on, a crash, ballots 0-2, 12 steps | pr | holds | 3.53M | 313 s |
 | `find-hold`: `storage` with task-d98's commit hold off | pr | violates `ExecutedDecided` (found unaided) | 0.01M when found | 2 s |
+| `bag`: `Env` {bag}, task-d125 on, ballots 0-2, 14 steps (a campaign takes a step for each promise and one to select) | pr | holds | 2.20M | 171 s |
+| Bag scripts: a selection reading a report older than its reporter (`stale-report`) or as sent where its reporter's live record differs (`saved-report`), a promise whose report it never reads (`lost-report`), a candidate's crash before its selection (`crashed-candidate`), a page its donor never served because a crash took the undurable execution (`stale-page`) and one it served after a durable execution and a crash (`durable-page`) | pr | holds | 4 to 10 | 1 to 2 s each |
 | Storage scripts: the early send at three voters (`early-three`) and five with the leader's crash after the third adoption (`early-five`), the hold off and on (`hold-off`, `hold-on`), an execution lost ahead of its durability (`behind`), a crash losing a caught-up execution under a Sync row's commit (`caught-crash`), a crash after installing a Sync (`behind-late`, `commit-late`), a takeover's re-proposal (`takeover-early`, `takeover-executed`) | pr | holds; violates `ExecutedDecidedAtEnd` / holds; holds otherwise | 10 to 16 | 1 s each |
 | `find-d77`: `deep` with task-d77's carry off | pr | violates `NoReproposalOfDecided` (task-d77's shape, found unaided) | 0.91M when found | 21 s |
 | Calibration scripts: task-d77 (`d77-off`, `-on`), task-d80 pending (`d80-off`, `-on`, `-off-check`) and held (`d80-held-off`, `-on`), task-d33 (`d33-off`, `-on`) | pr | violates `NoReproposalOfDecided` / holds; violates `NoReproposalOfDecided` / holds / holds, refused; violates `XStillCommitted` / holds; violates `NoIncompatible` / holds | 14 to 27 | 1 to 2 s each |
@@ -208,8 +235,9 @@ for the bounds; Apalache 0.63.0). CI's runner has 4 cores too.
 | `w`: W alone (task-d125 off), 14 steps | weekly | holds | 4.24M | 299 s |
 | `find-d33`: `deep` with catch-up, refused campaigns counted and task-d33's overlay off, with `NoIncompatible` | weekly | holds (6.08M with the overlay on) | 6.03M | 330 s (3 workers) |
 | `storage-deep`: as `storage`, 13 steps | weekly | holds | 8.74M | 771 s |
-| `storage-catchup`: as `storage`, with catch-up, 13 steps | weekly | holds | 18.44M | 2,661 s on CI (full run, Dec 22) |
+| `storage-catchup`: as `storage`, with catch-up, 13 steps | weekly | holds | 11.19M (18.44M before a page carried only the donor's durable prefix, #430) | 1,841 s locally |
 | `storage-five`: `Env` {storage, early} at five voters (every follower gets early copies), ballots 0-1, a crash, 11 steps | weekly | holds | 3.87M | 1,408 s on CI (weekly run, Dec 21) |
+| `bag-storage`: `Env` {storage, bag}, with catch-up, a crash, ballots 0-2, 14 steps | weekly | holds | 7.59M (13.62M before a page carried only the donor's durable prefix, #430) | 736 s locally |
 
 The runs with task-d121's rule on reach exactly the states the runs with it
 off reach. In this model the rule never fires: an ACCEPT entry's dependency
@@ -376,4 +404,34 @@ has not executed: that batch makes the leadership ready, and the next
 command reaches node 0 before the leader accepts it; `takeover-executed`
 re-proposes nothing, since the leader executed the COMMIT, and the next
 command waits (Astra on #425).
+
+### The network as a bag (task-d134 step 2, part 4)
+
+`Bag.tla`'s scripts take the bag's cases. In `stale-report` node 1
+promises b1 reporting command 1 at ACCEPT, then learns its decision at b0
+and executes it; the selection reads the report as sent, and carries 1 at
+COMMIT because its candidate, node 1, executed it (task-d77 reads the
+candidate as it is). In `lost-report` node 2 promises b1 and the selection
+never reads its report; node 2 still installs b1's Sync and keeps its
+acceptance, which the selection carries from the others. Astra's round 1
+on #430 added three. In `saved-report` node 2 reports command 1 at ACCEPT
+and then commits and executes it, and node 1, which never had it, selects
+an ACCEPT entry where a live read of node 2 would give a COMMIT. In
+`crashed-candidate` node 1 crashes between its own promise of b1 and its
+selection: it restores no campaign (`Follower::restore` resumes only a
+bound decision) and cannot promise b1 again, so no selection of b1 counts
+it. In `stale-page` node 0 executes command 1 ahead of its durability and
+crashes, losing it: a page is read from the store gated at what is
+durable (`catch_up::page`), so node 0 never served 1 and node 2 cannot
+take it from node 0; in `durable-page` the execution is durable first, the
+crash keeps it, and node 2 takes it after the crash. (The model before
+round 1 served the in-memory order, a page the code cannot send.)
+The bounded runs hold: `bag` (2.20M states to 14 steps; with a campaign
+spread over its promises and selection it reaches fewer states than
+`deep` at the same depth) and `bag-storage` (with a crash and
+catch-up). With `Env` without "bag", the runs reach the states they did
+(`deep` 4,259,286, `deep-tails` 4,509,058, `storage` 3,529,292). The
+bag's two campaign steps are kept out of `Scripted.tla`'s `Do`, in
+`Bag.tla`'s `BagNext`: in `Do` they doubled Apalache's time on the seed
+scripts, which never take them.
 
