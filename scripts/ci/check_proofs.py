@@ -4,7 +4,9 @@
 In order, stopping at nothing and failing if anything failed:
 
 * ``trust``: everything the proofs take on trust, in the sources, is what
-  ``proofs/trust.toml`` lists, entry for entry. Verus runs with
+  ``proofs/trust.toml`` lists, entry for entry: the text of a public
+  function's preconditions, and the digest of the code that holds
+  assumptions, so changing one already listed shows too. Verus runs with
   ``--no-cheating``, which refuses an assumption outside an item marked
   ``verus::trusted``; those items are listed here too.
 * ``format``: ``verusfmt`` leaves every file with a ``verus!`` region as it
@@ -22,6 +24,7 @@ the Rust toolchain its ``verus`` entry names installed by rustup.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import re
@@ -45,8 +48,9 @@ LITERALS = re.compile(
 )
 
 
-def code_only(text: str) -> str:
-    """``text`` with comments and literals blanked, every line kept."""
+def code_only(text: str, literals: bool = False) -> str:
+    """``text`` with comments and literals (or comments alone, with
+    ``literals``) blanked, every line and column kept."""
     out, i = [], 0
     while match := LITERALS.search(text, i):
         out.append(text[i:match.start()])
@@ -63,7 +67,10 @@ def code_only(text: str) -> str:
         elif match.group("hashes") is not None:
             close = text.find('"' + match.group("hashes"), end)
             end = len(text) if close < 0 else close + 1 + len(match.group("hashes"))
-        out.append(re.sub(r"[^\n]", " ", text[match.start():end]))
+        if literals and not match.group().startswith("/"):
+            out.append(text[match.start():end])
+        else:
+            out.append(re.sub(r"[^\n]", " ", text[match.start():end]))
         i = end
     out.append(text[i:])
     return "".join(out)
@@ -114,6 +121,35 @@ def item_after(code: str, end: int) -> str:
     return name.group() if name else "?"
 
 
+CLAUSE = re.compile(r"\b(requires|recommends|ensures|default_ensures|returns|decreases|opens_invariants|no_unwind)\b")
+
+
+def requires_of(code: str, start: int, end: int) -> tuple[int, int] | None:
+    """Where the conditions of the ``requires`` clause between ``start`` and
+    ``end`` are, or None without one."""
+    depth, clauses, i = 0, [], start
+    while i < end:
+        depth += (code[i] in OPEN) - (code[i] in CLOSE)
+        if depth == 0 and (clause := CLAUSE.match(code, i)):
+            clauses.append(clause)
+            i = clause.end()
+        else:
+            i += 1
+    for clause, following in zip(clauses, [*clauses[1:], None]):
+        if clause.group() == "requires":
+            return clause.end(), following.start() if following else end
+    return None
+
+
+def normalized(text: str) -> str:
+    return " ".join(text.split())
+
+
+def digest(text: str) -> str:
+    """The digest of code whose comments are blanked, whatever its layout."""
+    return hashlib.sha256(normalized(text).encode("utf-8")).hexdigest()
+
+
 def enclosing_fn(code: str, at: int) -> str:
     names = re.findall(r"\bfn\s+(\w+)", code[:at])
     return names[-1] if names else "?"
@@ -140,44 +176,89 @@ def unchecked_attributes(code: str) -> list[tuple[str, int, int]]:
     return found
 
 
+def function_end(code: str, end: int) -> int | None:
+    """Where the function whose attribute ends at ``end`` ends, or None if
+    the attribute is on something else."""
+    while attribute := re.compile(r"\s*#\s*\[").match(code, end):
+        end = balanced(code, attribute.end() - 1)
+    item = ITEM.match(code, end)
+    if item is None or item.group("kind") != "fn":
+        return None
+    return balanced(code, code.index("{", item.end()))
+
+
+def signature_end(code: str, start: int) -> int:
+    """Where a signature and its clauses end, inside ``verus! { }``: at a
+    ``;``, or at the body, whose brace verusfmt puts on a line of its own
+    once there are clauses."""
+    depth, clauses = 0, False
+    for i in range(start, len(code)):
+        if depth == 0:
+            clauses = clauses or CLAUSE.match(code, i) is not None
+            own_line = not code[code.rfind("\n", 0, i) + 1:i].strip()
+            if code[i] == ";" or (code[i] == "{" and (own_line or not clauses)):
+                return i
+        depth += (code[i] in OPEN) - (code[i] in CLOSE)
+        if depth < 0:
+            return i
+    return len(code)
+
+
 # A source Verus may read more of than a plain build does: everything the
 # proofs use is named through one of these.
 VERUS = re.compile(r"\bverus(?:!|_|\s*::)|\bvstd\b")
 
 
-def trusted_in(text: str) -> list[tuple[str, str]]:
-    """Each (kind, name) a source takes on trust or leaves to its callers."""
-    code = code_only(text)
+def trusted_in(text: str) -> list[tuple[str, str, str]]:
+    """Each (kind, name, stated) a source takes on trust or leaves to its
+    callers. ``stated`` is what an entry must repeat of it: a public
+    function's preconditions, as text; the digest of a trusted module or
+    function, which holds the assumptions and what they mean; otherwise
+    nothing."""
+    code, written = code_only(text), code_only(text, literals=True)
     found = []
+
+    def precondition(name: str, start: int, end: int) -> None:
+        if span := requires_of(code, start, end):
+            found.append(("precondition", name, normalized(written[span[0]:span[1]]).rstrip(", ")))
+
     for kind, start, end in unchecked_attributes(code):
         if re.search(r"#\s*!\s*$", code[:start]):
-            found.append((kind, "module"))
+            found.append((kind, "module", digest(written)))
         else:
             name = item_after(code, end)
             if kind == "external_type_specification":
                 # What the struct specifies, not the struct's own name.
                 name = re.compile(r"\(\s*(?:pub\s+)?([^)]*?)\s*\)\s*;").search(code, end).group(1)
-            found.append((kind, name))
+            stated = ""
+            if kind == "trusted" and (body := function_end(code, end)):
+                stated = digest(written[start - 1:body])
+            found.append((kind, name, stated))
     for match in re.finditer(r"\bassume_specification\b[^\[]*(\[)", code):
         end = balanced(code, match.start(1))
-        found.append(("assume_specification", " ".join(code[match.end(1):end - 1].split())))
+        found.append(("assume_specification", normalized(code[match.end(1):end - 1]), ""))
     for match in re.finditer(r"\baxiom\s+fn\s+(\w+)", code):
-        found.append(("axiom", match.group(1)))
+        found.append(("axiom", match.group(1), ""))
     for match in re.finditer(r"\buninterp\s+spec\s+fn\s+(\w+)", code):
-        found.append(("uninterp", match.group(1)))
+        found.append(("uninterp", match.group(1), ""))
     for match in re.finditer(r"\b(assume|admit)\s*\(", code):
-        found.append((match.group(1), enclosing_fn(code, match.start())))
-    # A public function's precondition is its unchecked callers' to keep.
+        found.append((match.group(1), enclosing_fn(code, match.start()), ""))
+    # A public function's precondition is its unchecked callers' to keep,
+    # whether an attribute states it or, inside `verus! { }`, the signature.
     for match in re.finditer(r"\bverus_spec\s*(\()", code):
-        body = code[match.start(1):balanced(code, match.start(1))]
         start = attribute_start(code, match.start())
-        if start is None or not re.search(r"\brequires\b", body):
+        if start is None:
             continue
         end = balanced(code, start)
         while attribute := re.compile(r"\s*#\s*\[").match(code, end):
             end = balanced(code, attribute.end() - 1)
         if re.match(r"\s*pub\s+(?:const\s+)?fn\b", code[end:]):
-            found.append(("precondition", item_after(code, end)))
+            precondition(item_after(code, end), match.end(1), balanced(code, match.start(1)) - 1)
+    for region in re.finditer(r"^verus!\s*(\{)", code, re.M):
+        for match in re.compile(r"\bpub\s+(?:(?:const|exec|unsafe)\s+)*fn\s+(\w+)").finditer(
+            code, region.start(), balanced(code, region.start(1))
+        ):
+            precondition(match.group(1), match.end(), signature_end(code, match.end()))
     return found
 
 
@@ -187,20 +268,33 @@ def sources(root: Path) -> list[Path]:
 
 
 def trust_errors(root: Path) -> list[str]:
+    """Where the sources and proofs/trust.toml differ. An entry gives a
+    name's preconditions in ``requires``, its digest in ``sha256``, or the
+    bare name in ``names`` when there is nothing more to repeat."""
     manifest = tomllib.loads((root / "proofs" / "trust.toml").read_text(encoding="utf-8"))
-    errors, listed = [], Counter()
+    errors, listed, stated = [], Counter(), {}
     for entry in manifest.get("trust", []):
+        contents = {name: "" for name in entry.get("names", [])}
+        contents |= {name: normalized(text) for name, text in entry.get("requires", {}).items()}
+        contents |= entry.get("sha256", {})
         if not entry.get("why", "").strip():
-            errors.append(f"trust.toml: {entry['file']} {entry['kind']} {entry['names']} gives no reason")
-        for name in entry["names"]:
+            errors.append(f"trust.toml: {entry['file']} {entry['kind']} {sorted(contents)} gives no reason")
+        for name, content in contents.items():
             listed[(entry["file"], entry["kind"], name)] += 1
+            stated[(entry["file"], entry["kind"], name)] = content
     found = Counter()
     for path in sources(root):
         text = path.read_text(encoding="utf-8")
         if not VERUS.search(text):
             continue
-        for kind, name in trusted_in(text):
-            found[(str(path.relative_to(root)), kind, name)] += 1
+        for kind, name, content in trusted_in(text):
+            key = (str(path.relative_to(root)), kind, name)
+            found[key] += 1
+            if key in stated and content != stated[key]:
+                errors.append(
+                    f"{key[0]}: {kind} `{name}` is not what proofs/trust.toml says it is; review it, then list it as\n"
+                    f"  {content or '(no more than its name)'}\nin place of\n  {stated[key] or '(no more than its name)'}"
+                )
     for (file, kind, name), count in sorted((found - listed).items()):
         errors.append(f"{file}: {kind} `{name}` is not in proofs/trust.toml" + (f" ({count} times)" if count > 1 else ""))
     for file, kind, name in sorted((listed - found)):
@@ -379,10 +473,28 @@ def proof_spans(code: str) -> list[tuple[int, int]]:
     return spans
 
 
-def lines_of(text: str) -> tuple[int, int]:
-    """A source's (code, proof) lines, blank lines, comments and its test
-    module left out."""
-    code = code_only(text)
+def without(code: str, items: list[str]) -> str:
+    """``code`` with each named top-level item, and its ``impl`` blocks,
+    blanked."""
+    for name in items:
+        spans = []
+        for match in re.finditer(
+            rf"^(?:#\[[^\n]*\]\n)*(?:(?:pub(?:\([^)]*\))?\s+)?(?:const\s+)?(?:struct|enum|fn|const)\s+{name}\b|impl\b[^{{;]*\b{name}\b)",
+            code, re.M,
+        ):
+            end = min(i for i in (code.find("{", match.end()), code.find(";", match.end()), len(code)) if i >= 0)
+            spans.append((match.start(), balanced(code, end) if code[end:end + 1] == "{" else end + 1))
+        if not spans:
+            raise SystemExit(f"proofs.toml: no top-level item `{name}` to leave out")
+        for start, end in spans:
+            code = code[:start] + re.sub(r"[^\n]", " ", code[start:end]) + code[end:]
+    return code
+
+
+def lines_of(text: str, unproved: list[str] | None = None) -> tuple[int, int]:
+    """A source's (code, proof) lines: blank lines, comments, its test module
+    and the items named in ``unproved`` left out."""
+    code = without(code_only(text), unproved or [])
     tests = re.search(r"^#\[cfg\(test\)\]\s*\n(?:#\[.*\]\s*\n)*mod\s+\w+\s*\{", code, re.M)
     code = code[: tests.start()] if tests else code
     if re.search(r"^verus!\s*\{", code, re.M) and not re.search(r"cfg\(verus_keep_ghost\)", code):
@@ -398,12 +510,17 @@ def lines_of(text: str) -> tuple[int, int]:
 
 
 def measure(root: Path, config: dict, crates: list[Crate]) -> None:
-    code = proof = 0
-    for file in config["measured"]:
-        plain, ghost = lines_of((root / file).read_text(encoding="utf-8"))
-        print(f"{file}: {plain} code lines, {ghost} proof lines")
-        code, proof = code + plain, proof + ghost
-    print(f"proof to code: {proof} to {code}, {proof / max(code, 1):.2f}")
+    """The proof's size against the code it covers, which is the number the
+    plan sizes later tasks with. Code in a measured file that no proof
+    covers is reported beside it and never counted."""
+    code = proof = outside = 0
+    for entry in config["measured"]:
+        text = (root / entry["file"]).read_text(encoding="utf-8")
+        covered, ghost = lines_of(text, entry.get("unproved"))
+        rest = lines_of(text)[0] - covered
+        print(f"{entry['file']}: {covered} covered code lines, {ghost} proof lines, {rest} code lines not proved")
+        code, proof, outside = code + covered, proof + ghost, outside + rest
+    print(f"proof to covered code: {proof} to {code}, {proof / max(code, 1):.2f} ({outside} code lines not proved are left out)")
     for crate in crates:
         result = crate.verify()
         print(verdict_line(crate.name, result))

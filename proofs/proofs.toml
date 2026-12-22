@@ -1,7 +1,8 @@
 # What the proof job checks (task-d137, scripts/ci/check_proofs.py).
 #
 # `crates`: the crates Verus proves. `measured`: the sources `measure` counts
-# proof and code lines in.
+# proof and code lines in; `unproved` names the top-level items of one that no
+# proof covers, which the count of covered code leaves out.
 #
 # Each `mutant` is a guard taken out of a copy of the crate: `old`, which must
 # occur once in `file` (under the crate's src/), becomes `new`, and Verus must
@@ -9,9 +10,9 @@
 # Verus cannot read, fails the job.
 crates = ["coord-core"]
 measured = [
-    "crates/coord-core/src/outbox.rs",
-    "crates/coord-core/src/outbox/proof.rs",
-    "crates/coord-core/src/outbox/trusted.rs",
+    { file = "crates/coord-core/src/outbox.rs", unproved = ["is_application", "BarrierAllocator", "TimerTable"] },
+    { file = "crates/coord-core/src/outbox/proof.rs" },
+    { file = "crates/coord-core/src/outbox/trusted.rs" },
 ]
 
 # Durability: the floors answer as the set of completed barriers does.

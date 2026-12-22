@@ -1,7 +1,10 @@
 # Everything the proofs take on trust, and what they leave to code Verus does
 # not check (task-d137). `scripts/ci/check_proofs.py trust` compares this list
 # with the sources both ways: an entry of either without the other fails the
-# proof job. Verus runs with `--no-cheating`, so an assumption can only be
+# proof job. So does a change to one already listed: `requires` repeats a
+# public function's preconditions, and `sha256` is the digest of a trusted
+# module or function, comments and layout aside, so that a stronger assumption
+# shows up here for review. Verus runs with `--no-cheating`, so an assumption can only be
 # inside an item marked `verus::trusted`, and those are listed too.
 #
 # `kind` is how the source says it:
@@ -20,7 +23,7 @@
 [[trust]]
 file = "crates/coord-core/src/outbox/trusted.rs"
 kind = "trusted"
-names = ["module"]
+sha256 = { module = "419ddf4057e60b58860e57d734019b3a6d0a30ccae2b190743d996f6fb208334" }
 why = "the one module that holds assumptions; the rest of the outbox's proofs are checked"
 
 [[trust]]
@@ -99,8 +102,17 @@ why = "the outbox's own types, as they are declared"
 [[trust]]
 file = "crates/coord-core/src/outbox.rs"
 kind = "trusted"
-names = ["PendingSend", "effect", "waiting_on"]
-why = "`PendingSend` because the trusted module names it; the two functions for their `external_body`"
+names = ["PendingSend"]
+why = "the trusted module names it"
+
+[[trust]]
+file = "crates/coord-core/src/outbox.rs"
+kind = "trusted"
+why = "for their `external_body`, below"
+
+[trust.sha256]
+effect = "4264f5c1580d2e031376167efad4a37b2cb4390da5dbba63e918590b40681ef5"
+waiting_on = "0b03f0a4ae7eecaf65341ee494e1cfad3e328a396cf6f7c43f752dc278473986"
 
 [[trust]]
 file = "crates/coord-core/src/outbox.rs"
@@ -117,8 +129,16 @@ why = "returns `impl Iterator`, which Verus does not support; it reads `held` an
 [[trust]]
 file = "crates/coord-core/src/outbox.rs"
 kind = "precondition"
-names = ["publish", "observe", "is_durable", "is_failed", "release", "held_to", "take_dropped"]
 why = "each asks for the outbox's invariant, which `new` establishes and every function keeps, and the fields are private; `publish` also asks that fewer than 2^64 - 1 sends were published in the boot"
+
+[trust.requires]
+publish = "old(self).inv(), old(self).next_order() < u64::MAX"
+observe = "old(self).inv()"
+is_durable = "self.inv()"
+is_failed = "self.inv()"
+release = "old(self).inv()"
+held_to = "self.inv()"
+take_dropped = "old(self).inv()"
 
 [[trust]]
 file = "crates/coord-core/src/lib.rs"

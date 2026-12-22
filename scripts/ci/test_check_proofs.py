@@ -1,5 +1,6 @@
 """Tests for check_proofs.py: python3 -m unittest test_check_proofs (from scripts/ci)."""
 
+import shutil
 import tempfile
 import tomllib
 import unittest
@@ -15,6 +16,10 @@ class ReadingTests(unittest.TestCase):
         self.assertEqual(len(code), len(text))
         self.assertEqual(code.count("\n"), text.count("\n"))
         self.assertEqual(code.split(), ["a", "b", "c", "d", "e", "f", "<'g>"])
+        written = cp.code_only(text, literals=True)
+        self.assertEqual(len(written), len(text))
+        self.assertNotIn("assume(\n", written)
+        self.assertIn("\"assume(\\\"\"", written)
 
     def test_each_assumption_is_found_by_kind_and_name(self):
         text = """
@@ -45,7 +50,7 @@ fn assume_nothing() { /* assume(false) */ }
 fn helper() {}
 """
         self.assertEqual(
-            sorted(cp.trusted_in(text)),
+            sorted((kind, name) for kind, name, _ in cp.trusted_in(text)),
             sorted([
                 ("trusted", "module"),
                 ("external_type_specification", "ids::Seq"),
@@ -73,7 +78,36 @@ fn helper() {}
                 ("requires", "pub(super)", "inside"),
             )
         )
-        self.assertEqual(cp.trusted_in(text), [("precondition", "asks")])
+        self.assertEqual(cp.trusted_in(text), [("precondition", "asks", "self.inv()")])
+
+    def test_a_precondition_is_read_whole_from_an_attribute_or_a_signature(self):
+        attribute = (
+            "#[cfg_attr(verus_keep_ghost, verus_spec(r =>\n"
+            "    requires\n"
+            "        self.inv(), // The invariant.\n"
+            "        forall|i: int| 0 <= i < 3 ==> f(i, \"x\"),\n"
+            "    ensures ({ let requires_not = 1; r }),\n"
+            "))]\npub fn f(&self) {}\n"
+        )
+        signature = (
+            "verus! {\npub exec fn f(a: u64) -> (r: u64)\n    requires\n        a < 3,\n        g(S { a }),\n"
+            "{\n    a\n}\npub fn g() { requires(1); }\npub(super) proof fn h() requires false, {}\n}\n"
+        )
+        self.assertEqual(cp.trusted_in(attribute), [("precondition", "f", 'self.inv(), forall|i: int| 0 <= i < 3 ==> f(i, "x")')])
+        self.assertEqual(cp.trusted_in(signature), [("precondition", "f", "a < 3, g(S { a })")])
+
+    def test_trusted_codes_digest_changes_with_the_code_alone(self):
+        def stated(text: str) -> list[str]:
+            return [content for kind, _, content in cp.trusted_in(text) if kind == "trusted"]
+
+        module = "#![verus::trusted]\nverus! {\npub axiom fn one()\n    ensures true,\n;\n}\n"
+        self.assertEqual(stated(module), stated("// Why.\n" + module.replace("    ", "\t")))
+        self.assertNotEqual(stated(module), stated(module.replace("true", "false")))
+        function = '#[verus::trusted]\n#[verifier::external_body]\nfn f() -> u64 {\n    g("a")\n}\nfn g() {}\n'
+        self.assertEqual(stated(function), stated(function.replace("fn g() {}", "fn h() {}")))
+        for old, new in (("external_body", "external"), ('"a"', '"b"'), ("u64", "u32")):
+            self.assertNotEqual(stated(function), stated(function.replace(old, new)), old)
+        self.assertEqual(stated("#[verus::trusted]\npub struct S { a: u64 }\nfn f() {}\n"), [""])
 
     def test_proof_lines_are_told_from_code_lines(self):
         plain, proof = cp.lines_of(
@@ -103,6 +137,14 @@ fn helper() {}
             "}\n"
         )
         self.assertEqual((plain, proof), (7, 11))
+        text = (
+            "fn f() {\n}\n#[derive(Debug)]\npub struct T {\n    a: u64,\n}\n"
+            "impl T {\n    fn g() {}\n}\nimpl Default for T {\n}\npub const fn u() {}\nstruct Tail;\n"
+        )
+        self.assertEqual(cp.lines_of(text), (13, 0))
+        self.assertEqual(cp.lines_of(text, ["T", "u"]), (3, 0))
+        with self.assertRaisesRegex(SystemExit, "no top-level item `gone`"):
+            cp.lines_of(text, ["gone"])
         self.assertEqual(cp.lines_of("//! Proofs.\nuse super::*;\nverus! {\nspec fn f() -> bool { true }\n}\n"), (0, 4))
 
 
@@ -142,6 +184,45 @@ class TrustTests(unittest.TestCase):
 
     def test_the_repositorys_trust_is_listed(self):
         self.assertEqual(cp.trust_errors(cp.ROOT), [])
+
+    def repository_with(self, file: str, old: str, new: str) -> list[str]:
+        """The trust errors of the repository with one source changed."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "proofs").mkdir()
+            shutil.copy(cp.ROOT / "proofs" / "trust.toml", root / "proofs")
+            shutil.copytree(cp.ROOT / "crates" / "coord-core" / "src", root / "crates" / "coord-core" / "src")
+            path = root / file
+            text = path.read_text(encoding="utf-8")
+            self.assertEqual(text.count(old), 1)
+            path.write_text(text.replace(old, new), encoding="utf-8")
+            return cp.trust_errors(root)
+
+    def test_a_listed_precondition_made_stronger_fails(self):
+        """Astra on #428: only the function's name was compared, so a second
+        condition on `is_durable`, which leaves out the case of a barrier
+        that failed and then completed, passed."""
+        ensures = "        ensures r == self.seen().contains(*barrier),\n"
+        for source in (
+            f"        requires self.inv(), self.failures().dom().is_empty(),\n{ensures}",
+            f"        requires\n            self.failures().dom().is_empty(),\n            self.inv(),\n{ensures}",
+        ):
+            errors = self.repository_with(
+                "crates/coord-core/src/outbox.rs", f"        requires self.inv(),\n{ensures}", source
+            )
+            self.assertEqual(len(errors), 1, errors)
+            self.assertIn("precondition `is_durable` is not what proofs/trust.toml says it is", errors[0])
+            self.assertIn("self.failures().dom().is_empty()", errors[0])
+
+    def test_a_listed_assumption_made_stronger_fails(self):
+        for file, old, new, name in (
+            ("outbox/trusted.rs", "        number(r) == 0,\n", "        number(r) == 0,\n        false,\n", "module"),
+            ("outbox.rs", "        r@.no_duplicates(),\n", "        r@.no_duplicates(),\n        r@.len() == 0,\n", "waiting_on"),
+            ("outbox.rs", "        requires: send.requires,\n", "        requires: Vec::new(),\n", "effect"),
+        ):
+            errors = self.repository_with(f"crates/coord-core/src/{file}", old, new)
+            self.assertEqual(len(errors), 1, errors)
+            self.assertIn(f"trusted `{name}` is not what proofs/trust.toml says it is", errors[0])
 
 
 class MutantTests(unittest.TestCase):

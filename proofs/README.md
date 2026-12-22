@@ -11,7 +11,7 @@ rest of the programme
 | File | What it is |
 | --- | --- |
 | [`proofs.toml`](proofs.toml) | The crates proved, and the mutants the proofs must reject. |
-| [`trust.toml`](trust.toml) | Every assumption, and every precondition left to code Verus does not check. CI compares it with the sources. |
+| [`trust.toml`](trust.toml) | Every assumption, and every precondition left to code Verus does not check. CI compares it with the sources, their text included. |
 | [`outbox.rs`](../crates/coord-core/src/outbox.rs) | The outbox, with its contracts. |
 | [`outbox/proof.rs`](../crates/coord-core/src/outbox/proof.rs) | What the contracts mean, and the lemmas behind them. |
 | [`outbox/trusted.rs`](../crates/coord-core/src/outbox/trusted.rs) | What the outbox's proofs assume. |
@@ -55,6 +55,9 @@ leaves those regions alone, and `verusfmt` formats them.
 An assumption goes in `trusted.rs`: Verus runs with `--no-cheating`, which
 refuses `assume`, `external_body` and the like outside an item marked
 `verus::trusted`. It also needs an entry in `trust.toml`, with its reason.
+Changing the trusted code, or a public function's `requires`, fails the
+check until `trust.toml` says the same; the failure prints what to put
+there.
 
 ## Running it
 
@@ -64,7 +67,7 @@ rustup toolchain install 1.100.1 --profile minimal
 cargo xtask check-tools --proofs
 python3 scripts/ci/check_proofs.py              # trust, format, verify, mutants
 python3 scripts/ci/check_proofs.py verify       # about 10 seconds
-python3 scripts/ci/check_proofs.py measure      # lines of proof and code, the slowest functions
+python3 scripts/ci/check_proofs.py measure      # proof lines to the code lines they cover, the slowest functions
 ```
 
 1.100.1 is the Rust toolchain this Verus is built for
