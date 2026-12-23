@@ -65,9 +65,12 @@ class Trace:
         self.end = None
         self.ends = 0
         self.restarts = 0
-        # Each voter's crashes before each line: a restart is the crashed
-        # voter's, after its crash.
+        # Each voter's restarts by each line: a crash is spent at its own
+        # boot, the line the restart wrote, as the voter is down between
+        # (Astra on #441, round 2).
         crashed = [0] * self.n
+        down = [0] * self.n
+        last_line = None
         self.crashes = [tuple(crashed)]
         self.max_ballot = 0
         empty = {"p": 0, "y": 0, "x": (), "d": 0, "r": frozenset()}
@@ -82,8 +85,26 @@ class Trace:
                 continue
             if self.ends:
                 raise Unsupported("a line after the counters")
-            if line["e"].endswith(" crash"):
-                crashed[int(line["e"].split()[0])] += 1
+            v, _, what = line["e"].partition(" ")
+            if what == "crash":
+                down[int(v)] += 1
+                continue
+            if what == "boot":
+                v = int(v)
+                if not down[v]:
+                    raise Unsupported(f"step {line['s']}: voter {v} boots with no crash")
+                down[v] -= 1
+                crashed[v] += 1
+                if last_line == (line["s"], v):
+                    # The boot changed what the model sees: its line is the
+                    # restart's.
+                    self.crashes[-1] = tuple(crashed)
+                else:
+                    # It changed nothing: a line of its own, as it was.
+                    self.obs.append(self.obs[-1])
+                    self.events.append(f'{line["s"]} {line["e"]}')
+                    self.crashes.append(tuple(crashed))
+                last_line = None
                 continue
             for node, view in line["n"].items():
                 state[int(node)] = self.view(view)
@@ -92,7 +113,8 @@ class Trace:
                 self.obs.append(frozen)
                 self.events.append(f'{line["s"]} {line["e"]}')
                 self.crashes.append(tuple(crashed))
-        # Crashes after the last change show in no line: nothing to spend.
+                last_line = (line["s"], int(v)) if what.startswith("Boot") else None
+        # A voter down at the end restarted in no line: nothing to spend.
         self.restarts = sum(self.crashes[-1])
 
     def cmd(self, c: str) -> int:
@@ -249,6 +271,8 @@ def check(
             raise Unsupported("no counters line: the run did not end" if not trace.ends else "two counters lines")
         if len(trace.ids) > MAX_COMMANDS:
             raise Unsupported(f"{len(trace.ids)} commands, more than the model's {MAX_COMMANDS}")
+        if explain is not None and not 1 <= explain <= len(trace.obs):
+            raise Unsupported(f"--explain {explain}: the trace has lines 1 to {len(trace.obs)}")
     except Unsupported as e:
         print(f"FAIL: {path.name}: not checked: {e}")
         return "unsupported"
@@ -258,7 +282,7 @@ def check(
         for f in SPEC.glob("*.tla"):
             shutil.copy(f, work)
         write_run(trace, work, hidden)
-        if explain:
+        if explain is not None:
             # A behaviour reaching line `explain`, printed in full.
             run = (work / "TraceRun.tla").read_text()
             run = run.replace("\n=====", f"\nExplain == ti < {explain}\n=====", 1)
@@ -268,9 +292,13 @@ def check(
         started = time.monotonic()
         text, ended = run_tlc(work, minutes)
     secs = time.monotonic() - started
-    if explain:
+    if explain is not None:
         sys.stdout.write(text)
-        return "explained"
+        outcome = tlc_outcome(text) if ended else "timeout"
+        if outcome == "violates:Explain":
+            return "explained"
+        print(f"FAIL: {path.name}: no behaviour reaching line {explain} ({outcome})")
+        return "refused" if outcome == "holds" else "timeout" if outcome == "timeout" else "error"
     reached = [int(m) for m in re.findall(r'<<"reached", (\d+)>>', text)]
     furthest = max(reached, default=1)
     total = len(trace.obs)

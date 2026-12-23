@@ -19,7 +19,7 @@ FastNext ==
          [] s.a = "CampaignFast" -> CampaignFast(s.v, s.b, s.q)
          [] s.a = "Promise" -> Promise(s.v, s.w, s.b)
          [] s.a = "Select" -> Select(s.v, s.b, s.q)
-         [] s.a = "Window" -> WindowDurable(s.v, s.c)
+         [] s.a = "Window" -> WindowDurable(s.v)
          [] OTHER -> Do(s)
     /\ step' = step + 1
 
@@ -306,7 +306,9 @@ CaughtWaits == step = 9 => ~ENABLED Execute(2, 1)
 (* The other crash point (Astra on #441): the window batch is durable and *)
 (* node 2 executes command 1, then crashes before the execution is. The   *)
 (* catch-up row comes back at COMMIT, with the decided path, and only the *)
-(* execution is lost.                                                     *)
+(* execution is lost. Node 2 executes it again and crashes again: the row *)
+(* is still durable and unexecuted, and comes back at COMMIT once more    *)
+(* (Astra on #441, round 2).                                              *)
 (***************************************************************************)
 \* @type: Seq({a: Str, v: Int, w: Int, b: Int, c: Int, q: Set(Int)});
 FastCaughtKept ==
@@ -320,6 +322,8 @@ FastCaughtKept ==
        [a |-> "CatchUp", v |-> 2, w |-> 0, b |-> 0, c |-> 0, q |-> {}],
        St("Window", 2, 0, 1),
        St("Execute", 2, 0, 1),
+       St("Crash", 2, 0, 0),
+       St("Execute", 2, 0, 1),
        St("Crash", 2, 0, 0) >>
 RowKeptAtEnd ==
     Done => /\ exec[2] = <<>>
@@ -327,5 +331,41 @@ RowKeptAtEnd ==
             /\ rec[2][1].deps = rec[0][1].deps
             /\ rpath[2][1] = rpath[0][1]
             /\ ktail[2] = {1}
+
+(***************************************************************************)
+(* A window of two commands shares one batch (Astra on #441, round 2).    *)
+(* Node 0 decides and executes commands 1 and 2, durably; node 2 catches  *)
+(* both up in one window, whose batch becomes durable at once. Node 2     *)
+(* executes 1 alone and crashes: both rows come back at COMMIT. A result  *)
+(* with 1 kept and 2 lost, the batch split, is out of the model.          *)
+(***************************************************************************)
+\* @type: Seq({a: Str, v: Int, w: Int, b: Int, c: Int, q: Set(Int)});
+FastWindowShared ==
+    << St("Propose", 0, 0, 1),
+       St("PreAccept", 1, 0, 1),
+       St("FastCommit", 0, 0, 1),
+       St("Accept", 0, 0, 1),
+       St("Commit", 0, 0, 1),
+       St("Execute", 0, 0, 1),
+       St("Propose", 0, 0, 2),
+       St("PreAccept", 1, 0, 2),
+       St("FastCommit", 0, 0, 2),
+       St("Accept", 0, 0, 2),
+       St("Commit", 0, 0, 2),
+       St("Execute", 0, 0, 2),
+       St("Durable", 0, 0, 0),
+       St("Durable", 0, 0, 0),
+       [a |-> "CatchUp", v |-> 2, w |-> 0, b |-> 0, c |-> 0, q |-> {}],
+       [a |-> "CatchUp", v |-> 2, w |-> 0, b |-> 0, c |-> 0, q |-> {}],
+       St("Window", 2, 0, 0),
+       St("Execute", 2, 0, 1),
+       St("Crash", 2, 0, 0) >>
+\* One step makes both rows durable: no second batch is left after it.
+OneBatch == step = 18 => cwin[2] = {}
+BothKeptAtEnd ==
+    Done => /\ exec[2] = <<>>
+            /\ rec[2][1].ph = COM
+            /\ rec[2][2].ph = COM
+            /\ rec[2][2].deps = rec[0][2].deps
 
 ================================================================================

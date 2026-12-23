@@ -3899,6 +3899,9 @@ impl Sim {
         self.report_wait_timers[usize::from(i)] = None;
         self.note(|| format!("restart node {i} at {}", bn(&active)));
         self.step_node(i, boot_event(boot));
+        if let Some(t) = self.model_trace.as_mut() {
+            t.boot(self.step, i);
+        }
     }
 
     fn campaign(&mut self, i: u8) {
@@ -5204,6 +5207,14 @@ impl ModelTrace {
     /// writes what it came back with.
     fn crash(&mut self, step: u32, i: u8) {
         let line = serde_json::json!({"s": step, "e": format!("{i} crash"), "n": {}});
+        writeln!(self.out, "{line}").unwrap();
+    }
+
+    /// The restart after a crash, once its boot is written: the trace
+    /// pairs each crash with its own boot, whether or not the boot changed
+    /// what the model sees (Astra on #441, round 2).
+    fn boot(&mut self, step: u32, i: u8) {
+        let line = serde_json::json!({"s": step, "e": format!("{i} boot"), "n": {}});
         writeln!(self.out, "{line}").unwrap();
     }
 

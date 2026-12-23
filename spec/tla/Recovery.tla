@@ -251,7 +251,8 @@ VARIABLES
     \* Commands catch-up installed at v whose execution is not durable yet
     \* (with "fast", installed and not yet executed too), with the record
     \* each replaced: a crash goes back to it only if the window batch was
-    \* not durable (`cwin`, or either way without "fast").
+    \* not durable (`cwin`, or either way without "fast"). A restart keeps
+    \* those it does not take back until their execution is durable.
     \* @type: Int -> Set(Int);
     caught,
     \* @type: Int -> (Int -> {ph: Int, deps: Set(Int), bal: Int});
@@ -292,10 +293,11 @@ VARIABLES
     \* (task-d135; `prior`'s companion).
     \* @type: Int -> (Int -> Seq(Int));
     priorPath,
-    \* With "fast" and storage, the commands catch-up installed at v whose
-    \* window batch is not durable yet (`Running::durable`): v executes
-    \* none of them before it is, and a crash takes them back (task-d135;
-    \* Astra on #441).
+    \* With "fast" and storage, the commands of v's catch-up window whose
+    \* batch is not durable yet (`Running::durable`): one batch, as a
+    \* window starts only once the last one has run (`install_catch_up`).
+    \* v executes none of them before it is durable, and a crash takes them
+    \* all back (task-d135; Astra on #441, rounds 1 and 2).
     \* @type: Int -> Set(Int);
     cwin,
     \* Env's "wipe" (part 6): each voter's store generation (a wipe makes
@@ -707,6 +709,7 @@ CatchUpStep(v, w) ==
           THEN /\ rpath' = [rpath EXCEPT ![v][c] = rpath[w][c]]
                /\ ktail' = IF rec[v][c].ph = NONE THEN [ktail EXCEPT ![v] = {c}] ELSE ktail
                /\ priorPath' = IF Storage THEN [priorPath EXCEPT ![v][c] = rpath[v][c]] ELSE priorPath
+               \* c joins the window's batch.
                /\ cwin' = IF Storage THEN [cwin EXCEPT ![v] = @ \cup {c}] ELSE cwin
           ELSE UNCHANGED <<rpath, ktail, priorPath, cwin>>
     /\ UNCHANGED <<prom, sync, copyKind, copyDeps, propd, pdeps, pnothing, accepted,
@@ -714,11 +717,12 @@ CatchUpStep(v, w) ==
                    commitLinkRefusals, incompatible, deposed, sentEarly, ready, rep,
                    plog, ppath, pseq, facks, fastd, epath, wipeVars, rd, rprop>>
 
-\* With "fast" and storage: the window batch of command c, which catch-up
-\* installed at v, becomes durable (its dependency and payload rows).
-WindowDurable(v, c) ==
-    /\ c \in cwin[v]
-    /\ cwin' = [cwin EXCEPT ![v] = @ \ {c}]
+\* With "fast" and storage: v's catch-up window batch becomes durable, all
+\* its commands' dependency and payload rows at once (one `PersistBatch`
+\* from `install_catch_up`; Astra on #441, round 2).
+WindowDurable(v) ==
+    /\ cwin[v] # {}
+    /\ cwin' = [cwin EXCEPT ![v] = {}]
     /\ UNCHANGED <<rec, exec, row, prom, sync, copyKind, copyDeps, pending, propd, pdeps,
                    pnothing, accepted, bound, kind, edeps, reporters, cut, tail, submitted,
                    restarts, commitLinkRefusals, incompatible, dur, seen, deposed, sentEarly,
@@ -770,8 +774,12 @@ RestartKeeping(v, k) ==
            lost == lost0
            \* A lost execution under the Sync row's commit keeps it.
            r1 == [c \in Cmds |-> IF c \in back THEN prior[v][c] ELSE rec[v][c]]
-           \* Caught-up rows whose window is durable stay at COMMIT.
+           \* Caught-up rows whose window is durable stay at COMMIT, through
+           \* any number of restarts until the execution is durable
+           \* (Astra on #441, round 2).
            rows == caught[v] \ back
+           p1 == [c \in Cmds |-> IF c \in back THEN priorPath[v][c] ELSE rpath[v][c]]
+           still == {c \in rows : \A i \in 1..k : exec[v][i] # c}
            r3 == [c \in Cmds |->
                     IF /\ r1[c].ph = COM
                        /\ (c \in lost \/ c \notin ExecSet(v))
@@ -804,8 +812,11 @@ RestartKeeping(v, k) ==
           \* no other record depends on, and the log resumes at its path
           \* with nothing pending and no position.
           \* A caught-up record the crash takes back has its path back too.
-          /\ LET p1 == [c \in Cmds |-> IF c \in back THEN priorPath[v][c] ELSE rpath[v][c]]
-             IN rpath' = [rpath EXCEPT ![v] = p1]
+          /\ rpath' = [rpath EXCEPT ![v] = p1]
+          \* A row that stays is what a later crash goes back to.
+          /\ caught' = [caught EXCEPT ![v] = still]
+          /\ prior' = [prior EXCEPT ![v] = [c \in Cmds |-> IF c \in still THEN r3[c] ELSE NoRec]]
+          /\ priorPath' = [priorPath EXCEPT ![v] = [c \in Cmds |-> IF c \in still THEN p1[c] ELSE <<>>]]
           /\ IF Fast
              THEN LET members == {c \in Cmds : r3[c].ph # NONE}
                       lasts == members \ UNION {r3[c].deps : c \in members}
@@ -814,9 +825,6 @@ RestartKeeping(v, k) ==
                                    [NoLog EXCEPT !.synced = IF lasts = {} THEN <<>> ELSE rpath'[v][top]]]
                      /\ ktail' = [ktail EXCEPT ![v] = IF lasts = {} THEN {} ELSE {top}]
              ELSE UNCHANGED <<plog, ktail>>
-    /\ caught' = [caught EXCEPT ![v] = {}]
-    /\ prior' = [prior EXCEPT ![v] = [c \in Cmds |-> NoRec]]
-    /\ priorPath' = [priorPath EXCEPT ![v] = [c \in Cmds |-> <<>>]]
     /\ cwin' = [cwin EXCEPT ![v] = {}]
     /\ deposed' = IF Storage \/ Fast THEN deposed \cup {b \in bound : LeaderOf(b) = v} ELSE deposed
     \* With the bag, a candidate restarting between its own promise and its
@@ -1694,7 +1702,7 @@ Next ==
     \/ \E v \in Voters, b \in Ballots, c \in Cmds : Commit(v, b, c)
     \/ \E v \in Voters, c \in Cmds : Execute(v, c)
     \/ \E v \in Voters : ExecDurable(v)
-    \/ \E v \in Voters, c \in Cmds : WindowDurable(v, c)
+    \/ \E v \in Voters : WindowDurable(v)
     \/ \E v, w \in Voters : CatchUpStep(v, w)
     \/ \E v \in Voters : Restart(v)
     \/ \E v \in Voters, b \in Ballots : Campaign(v, b)

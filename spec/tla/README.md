@@ -292,7 +292,7 @@ for the bounds; Apalache 0.63.0). CI's runner has 4 cores too.
 | `fast`: `Env` {fast}, task-d125 on, 2 commands, ballots 0-2, 11 steps | pr | holds (`Safety`, `Progress`) | 0.74M | 196 s |
 | `fast-bag`: `Env` {fast, bag}, task-d125 on, 2 commands, ballots 0-2, 12 steps | pr | holds | 0.78M | 175 s |
 | `fast-catchup`: as `fast`, with catch-up | pr | holds | 0.80M | 232 s |
-| Fast-path scripts for task-d135: a fast decision recovered from reports as sent (`fast-bag-kept`), a follower's and the leader's restart after it (`fast-restarted`), a voter that never saw it catching it up (`fast-caught-up`), and that catch-up crashed before its window batch was durable (`fast-caught-lost`) or after, with its execution lost (`fast-caught-kept`) | pr | run to their end | 6 to 12 | 1 s each |
+| Fast-path scripts for task-d135: a fast decision recovered from reports as sent (`fast-bag-kept`), a follower's and the leader's restart after it (`fast-restarted`), a voter that never saw it catching it up (`fast-caught-up`), and that catch-up crashed before its window batch was durable (`fast-caught-lost`) or after, with its execution lost twice (`fast-caught-kept`), and a window of two commands durable as one batch (`fast-window-shared`) | pr | run to their end | 6 to 19 | 1 s each |
 | `find-pf`: `fast`'s bound with the possible-fast rule off (`FixesOff` {"pf"}) | pr | violates `Safety` (a fast decision re-proposed, found unaided) | 599 when found | 1 s |
 | Fast-path scripts: a fast decision kept (`fast-kept`) and lost without the rule (`fast-lost`), two pre-acceptances out of order adopted in the member's order (`fast-reordered`); Astra's round 1 on #432: a kept pre-acceptance demoted (`pre-demoted`), an empty takeover (`empty-takeover`), a fast decision committed only where adopted (`fast-commit-adopted`), a duplicate synchronization (`duplicate-sync`) | pr | violates `Safety` for `fast-lost`; the others run to their end | 5 to 10 | 1 s each |
 | `find-d71`: `fast`'s bound with task-d71's two exceptions to the order check off (`FixesOff` {"d71"}) | weekly | holds | 742,643 | 192 s |
@@ -638,16 +638,21 @@ and what the first traces showed it lacked.
   never saw command 1, catches it up from node 0 and executes it.
 - **Storage.** A caught-up record is a row at COMMIT once its window
   batch is durable, and the voter executes it only then (`install_pulled`,
-  `next_executable`; `cwin`, `WindowDurable`). A crash before that takes
-  the record back to what catch-up replaced, with its path (`priorPath`,
-  `prior`'s companion); a crash after it keeps the row and loses only an
-  execution not yet durable. Without `"fast"` catch-up installs and
+  `next_executable`; `cwin`, `WindowDurable`). A window's commands share
+  one batch (`install_catch_up`), durable all at once, and a window starts
+  only once the last one has run. A crash before that takes the records
+  back to what catch-up replaced, with their paths (`priorPath`,
+  `prior`'s companion); a crash after it keeps the rows and loses only an
+  execution not yet durable, and so does every crash after it until the
+  execution is durable (Astra on #441, round 2). Without `"fast"` catch-up installs and
   executes in one step, so a lost execution of a caught-up command comes
   back either way (Astra on #441). In `fast-caught-lost` node 2 crashes
   before its window batch is durable: no record, no path, an empty key
   log. In `fast-caught-kept` the batch is durable and node 2 executes
-  command 1 before it crashes: the row comes back at COMMIT under the
-  decided path, unexecuted. Storage's early proposals stay out of
+  command 1 before it crashes, twice: the row comes back at COMMIT under
+  the decided path, unexecuted, both times. In `fast-window-shared` node 2
+  catches up commands 1 and 2 in one window and crashes after executing
+  only 1: both rows come back. Storage's early proposals stay out of
   `"fast"`.
 - **A payload's timing** (`Env`'s `"payload"`). Every voter is sent the
   submission, and a client presents it again, so a follower synchronized
@@ -683,7 +688,11 @@ order (the order the code chains re-proposals in), maps a ballot to
 `number * N + leader`, and has TLC replay the trace on `TraceCheck.tla`:
 the model must reach each line in turn, with a few steps between two
 lines that stay on the way from one to the next. A voter restarts only
-where the run crashed it, between the two lines around its crash. A
+where the run crashed it: the restart writes a boot line after the
+crash, and the crash is spent there, on the boot's own line, or on a line
+of its own, as it was, when the boot changed nothing the model sees
+(Astra on #441, round 2). `--explain N` prints a behaviour reaching
+line N, and succeeds only when there is one. A
 full-length run is too large for TLC (60 commands and some 50 ballots
 check at about 40 states a second), so the checks take shortened runs
 (`PROTOCOL_SIM_SCALE=commands,steps`). The model's walks over
