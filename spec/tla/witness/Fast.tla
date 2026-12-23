@@ -17,6 +17,8 @@ FastNext ==
        CASE s.a = "PreAccept" -> PreAccept(s.v, s.b, s.c)
          [] s.a = "FastCommit" -> FastCommit(s.b, s.c)
          [] s.a = "CampaignFast" -> CampaignFast(s.v, s.b, s.q)
+         [] s.a = "Promise" -> Promise(s.v, s.w, s.b)
+         [] s.a = "Select" -> Select(s.v, s.b, s.q)
          [] OTHER -> Do(s)
     /\ step' = step + 1
 
@@ -210,5 +212,25 @@ D71Cases ==
     /\ Failing(Px822, {4}) = IF Fix("d71") THEN {} ELSE {4}
     /\ Failing(Px11(<<1, 2>>), {4}) = IF Fix("d71") THEN {} ELSE {4}
     /\ Failing(Px11(<<2, 1>>), {4}) = {4}
+
+
+(***************************************************************************)
+(* The fast path over the bag (task-d135 step 1). FastRecovered's fast    *)
+(* decision, recovered from reports as sent: node 1 promises b1 and       *)
+(* reports its pre-acceptance before node 0 learns the decision, node 2   *)
+(* promises after it, and node 1 selects from both reports. The rule     *)
+(* adopts command 1 at ACCEPT, as from live reports.                     *)
+(***************************************************************************)
+\* @type: (Int, Int, Int) => {a: Str, v: Int, w: Int, b: Int, c: Int, q: Set(Int)};
+Pr(v, w, b) == [a |-> "Promise", v |-> v, w |-> w, b |-> b, c |-> 0, q |-> {}]
+\* @type: Seq({a: Str, v: Int, w: Int, b: Int, c: Int, q: Set(Int)});
+FastBagKept ==
+    << St("Propose", 0, 0, 1),
+       St("PreAccept", 1, 0, 1),
+       Pr(1, 1, 1),
+       St("FastCommit", 0, 0, 1),
+       Pr(2, 1, 1),
+       [a |-> "Select", v |-> 1, w |-> 0, b |-> 1, c |-> 0, q |-> {1, 2}] >>
+DecidedFastBag == step = 5 => 1 \in fastd[0]
 
 ================================================================================

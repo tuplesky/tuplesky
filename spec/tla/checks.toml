@@ -799,6 +799,16 @@ minutes = 20
 expect = "holds"
 
 [[check]]
+name = "fast-bag"
+set = "pr"
+tool = "tlc"
+module = "MC"
+config = "bounds/fast-bag.cfg"
+parallel = true
+minutes = 30
+expect = "holds"
+
+[[check]]
 name = "fast-deep"
 set = "weekly"
 tool = "tlc"
@@ -866,6 +876,14 @@ set = "pr"
 tool = "tlc"
 module = "Fast"
 config = "witness/fast-kept.cfg"
+expect = "violates:NotDone"
+
+[[check]]
+name = "fast-bag-kept"
+set = "pr"
+tool = "tlc"
+module = "Fast"
+config = "witness/fast-bag-kept.cfg"
 expect = "violates:NotDone"
 
 [[check]]

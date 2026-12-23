@@ -113,7 +113,7 @@ ASSUME Env \subseteq {"storage", "early", "bag", "fast", "wipe", "reads"}
 \* A wipe is modelled with the live network and without storage so far.
 ASSUME "wipe" \in Env => "storage" \notin Env /\ "bag" \notin Env /\ "fast" \notin Env
 \* The fast path is modelled without storage, catch-up or restarts so far.
-ASSUME "fast" \in Env => "storage" \notin Env /\ "bag" \notin Env /\ ~CatchUp /\ MaxRestarts = 0
+ASSUME "fast" \in Env => "storage" \notin Env /\ ~CatchUp /\ MaxRestarts = 0
 ASSUME "early" \in Env => "storage" \in Env
 
 \* @type: Str => Bool;
@@ -247,7 +247,7 @@ VARIABLES
     prior,
     \* Env's "bag": the report each voter sent for a ballot when it
     \* promised it.
-    \* @type: Int -> (Int -> {ph: Int -> Int, deps: Int -> Set(Int), lab: Int -> Int, sync: Int, has: Bool});
+    \* @type: Int -> (Int -> {ph: Int -> Int, deps: Int -> Set(Int), lab: Int -> Int, path: Int -> Seq(Int), sync: Int, has: Bool});
     rep,
     \* Env's "fast". The path each record carries: the key log's chain
     \* through the command when it was pre-accepted, or the leader's once
@@ -316,9 +316,9 @@ NoRec == [ph |-> NONE, deps |-> {}, bal |-> 0]
 \* @type: {synced: Seq(Int), pending: Seq(Int), pb: Int, ps: Int, ap: Set(Int)};
 NoLog == [synced |-> <<>>, pending |-> <<>>, pb |-> -1, ps |-> 0, ap |-> {}]
 
-\* @type: {ph: Int -> Int, deps: Int -> Set(Int), lab: Int -> Int, sync: Int, has: Bool};
+\* @type: {ph: Int -> Int, deps: Int -> Set(Int), lab: Int -> Int, path: Int -> Seq(Int), sync: Int, has: Bool};
 NoView == [ph |-> [c \in Cmds |-> NONE], deps |-> [c \in Cmds |-> {}],
-           lab |-> [c \in Cmds |-> 0], sync |-> 0, has |-> FALSE]
+           lab |-> [c \in Cmds |-> 0], path |-> [c \in Cmds |-> <<>>], sync |-> 0, has |-> FALSE]
 
 ExecSet(v) == {exec[v][i] : i \in DOMAIN exec[v]}
 
@@ -817,19 +817,21 @@ DEMOTED == <<0>>
 \* What v's report gives as c's path: a pending entry's laid over its
 \* record, else the record's.
 RepPath(v, c) == IF Overlaid(v, c) /\ ~Forgotten(v, c) THEN epath[sync[v]][c] ELSE rpath[v][c]
+\* @type: (Int, Int, Int) => Seq(Int);
+SPath(s, v, c) == IF s = LIVE THEN RepPath(v, c) ELSE rep[s][v].path[c]
 
-PFSrc(Q) == Src(LIVE, Q)
+PFSrc(s, Q) == Src(s, Q)
 \* The source ballot's fast-set members that report at it, and the first.
-FR(Q) == {v \in Q : sync[v] = PFSrc(Q) /\ v \in FastSet(PFSrc(Q))}
-PFm(Q) == CHOOSE m \in FR(Q) : \A u \in FR(Q) : m <= u
+FR(s, Q) == {v \in Q : SSync(s, v) = PFSrc(s, Q) /\ v \in FastSet(PFSrc(s, Q))}
+PFm(s, Q) == CHOOSE m \in FR(s, Q) : \A u \in FR(s, Q) : m <= u
 
 \* The entries the source rule and the commits give, before the rule.
-E0(Q, cand) == {c \in Cmds : SelKind0(LIVE, Q, cand, c) \in {K_ACC, K_COM}}
-\* @type: (Set(Int), Int, Int) => Seq(Int);
-E0Path(Q, cand, c) ==
-    IF ComSrc(LIVE, Q, c) # {} THEN RepPath(CHOOSE v \in ComSrc(LIVE, Q, c) : TRUE, c)
+E0(s, Q, cand) == {c \in Cmds : SelKind0(s, Q, cand, c) \in {K_ACC, K_COM}}
+\* @type: (Int, Set(Int), Int, Int) => Seq(Int);
+E0Path(s, Q, cand, c) ==
+    IF ComSrc(s, Q, c) # {} THEN SPath(s, CHOOSE v \in ComSrc(s, Q, c) : TRUE, c)
     ELSE IF Fix("d77") /\ c \in ExecSet(cand) THEN rpath[cand][c]
-    ELSE IF AccSrc(LIVE, Q, c) # {} THEN RepPath(CHOOSE v \in AccSrc(LIVE, Q, c) : TRUE, c)
+    ELSE IF AccSrc(s, Q, c) # {} THEN SPath(s, CHOOSE v \in AccSrc(s, Q, c) : TRUE, c)
     ELSE <<>>
 
 \* What the rule reads, evaluated once a selection: the member m; the
@@ -839,34 +841,34 @@ E0Path(Q, cand, c) ==
 \* reports hold undecided; the member's report; what the candidate
 \* decided; and its executed order.
 \* @typeAlias: pfctx = {m: Int, e: Set(Int), ec: Set(Int), ed: Int -> Set(Int), ep: Int -> Seq(Int), fb: Set(Int), hu: Set(Int), mph: Int -> Int, md: Int -> Set(Int), mp: Int -> Seq(Int), ch: Set(Int), x: Seq(Int)};
-\* @type: (Set(Int), Int) => $pfctx;
-PFCtx(Q, cand) ==
-    LET m == PFm(Q)
-        e == E0(Q, cand)
+\* @type: (Int, Set(Int), Int) => $pfctx;
+PFCtx(s, Q, cand) ==
+    LET m == PFm(s, Q)
+        e == E0(s, Q, cand)
     IN TLCEval([m |-> m,
                 e |-> e,
-                ec |-> {c \in e : SelKind0(LIVE, Q, cand, c) = K_COM},
-                ed |-> [c \in Cmds |-> IF c \in e THEN EntryDeps0(LIVE, Q, cand, c) ELSE {}],
-                ep |-> [c \in Cmds |-> IF c \in e THEN E0Path(Q, cand, c) ELSE <<>>],
-                fb |-> {c \in e : /\ SelKind0(LIVE, Q, cand, c) = K_COM
-                                  /\ ~\E v \in Q : sync[v] = PFSrc(Q) /\ RepPh(v, c) >= ACC},
-                hu |-> {d \in Cmds : \E v \in Q : RepPh(v, d) \in {PRE, ACC}},
-                mph |-> [d \in Cmds |-> RepPh(m, d)],
-                md |-> [d \in Cmds |-> RepDeps(m, d)],
-                mp |-> [d \in Cmds |-> RepPath(m, d)],
+                ec |-> {c \in e : SelKind0(s, Q, cand, c) = K_COM},
+                ed |-> [c \in Cmds |-> IF c \in e THEN EntryDeps0(s, Q, cand, c) ELSE {}],
+                ep |-> [c \in Cmds |-> IF c \in e THEN E0Path(s, Q, cand, c) ELSE <<>>],
+                fb |-> {c \in e : /\ SelKind0(s, Q, cand, c) = K_COM
+                                  /\ ~\E v \in Q : SSync(s, v) = PFSrc(s, Q) /\ SPh(s, v, c) >= ACC},
+                hu |-> {d \in Cmds : \E v \in Q : SPh(s, v, d) \in {PRE, ACC}},
+                mph |-> [d \in Cmds |-> SPh(s, m, d)],
+                md |-> [d \in Cmds |-> SDeps(s, m, d)],
+                mp |-> [d \in Cmds |-> SPath(s, m, d)],
                 ch |-> {d \in Cmds : CandHas(cand, d)},
                 x |-> exec[cand]])
 
 \* Held alike at PRE-ACCEPT by every reporting member, not demoted, not an
 \* entry, and not decided by the candidate.
-\* @type: (Set(Int), $pfctx) => Set(Int);
-Cand0(Q, Px) ==
+\* @type: (Int, Set(Int), $pfctx) => Set(Int);
+Cand0(s, Q, Px) ==
     {c \in Cmds : /\ c \notin Px.e
                   /\ c \notin Px.ch
                   /\ Px.mph[c] = PRE /\ Px.mp[c] # DEMOTED
-                  /\ \A v \in FR(Q) : /\ RepPh(v, c) = PRE
-                                      /\ RepPath(v, c) = Px.mp[c]
-                                      /\ RepDeps(v, c) = Px.md[c]}
+                  /\ \A v \in FR(s, Q) : /\ SPh(s, v, c) = PRE
+                                         /\ SPath(s, v, c) = Px.mp[c]
+                                         /\ SDeps(s, v, c) = Px.md[c]}
 
 \* The order the selection gives: an entry's or a kept candidate's
 \* dependencies.
@@ -1004,16 +1006,16 @@ PFStep(Px, C) ==
         settled == {c \in F : ~FollowsFailing(Px, C, F, c)}
     IN TLCEval(IF F = {} THEN C ELSE C \ (IF settled # {} THEN settled ELSE F))
 \* The commands the rule adopts ("pf" in FixesOff: none, as with no rule).
-PF(Q, cand) ==
-    IF ~Fix("pf") \/ FR(Q) = {} THEN {}
-    ELSE LET PX == PFCtx(Q, cand)
-             C0 == TLCEval(Cand0(Q, PX))
+PF(s, Q, cand) ==
+    IF ~Fix("pf") \/ FR(s, Q) = {} THEN {}
+    ELSE LET PX == PFCtx(s, Q, cand)
+             C0 == TLCEval(Cand0(s, Q, PX))
              C1 == PFStep(PX, C0)
              C2 == PFStep(PX, C1)
              C3 == PFStep(PX, C2)
          IN PFStep(PX, C3)
-\* @type: (Set(Int), Int, Set(Int), Int) => Seq(Int);
-EntryPath(Q, cand, P, c) == IF c \in P THEN RepPath(PFm(Q), c) ELSE E0Path(Q, cand, c)
+\* @type: (Int, Set(Int), Int, Set(Int), Int) => Seq(Int);
+EntryPath(s, Q, cand, P, c) == IF c \in P THEN SPath(s, PFm(s, Q), c) ELSE E0Path(s, Q, cand, c)
 
 \* With the fast path (Env's "fast"), the possible-fast rule adopts the
 \* set P of commands a fast quorum may have decided, as ACCEPT entries
@@ -1021,7 +1023,7 @@ EntryPath(Q, cand, P, c) == IF c \in P THEN RepPath(PFm(Q), c) ELSE E0Path(Q, ca
 \* P is empty.
 SelKind(s, Q, cand, P, c) == IF c \in P THEN K_ACC ELSE SelKind0(s, Q, cand, c)
 EntryDeps(s, Q, cand, P, c) ==
-    IF c \in P THEN RepDeps(PFm(Q), c) ELSE EntryDeps0(s, Q, cand, c)
+    IF c \in P THEN SDeps(s, PFm(s, Q), c) ELSE EntryDeps0(s, Q, cand, c)
 
 \* Two copies of an entry under different dependencies: the campaign
 \* fails as IncompatibleAccepted.
@@ -1222,7 +1224,9 @@ CampaignFrom(cand, b, Q) ==
 \* what the selection reads however late it gets there; a page lost or a
 \* transfer cut short is a report the selection does not read.
 View(v) == [ph |-> [c \in Cmds |-> RepPh(v, c)], deps |-> [c \in Cmds |-> RepDeps(v, c)],
-            lab |-> [c \in Cmds |-> Label(v, c)], sync |-> sync[v], has |-> TRUE]
+            lab |-> [c \in Cmds |-> Label(v, c)],
+            path |-> [c \in Cmds |-> IF Fast THEN RepPath(v, c) ELSE <<>>],
+            sync |-> sync[v], has |-> TRUE]
 
 Promise(v, cand, b) ==
     /\ Bag
@@ -1249,9 +1253,16 @@ Select(cand, b, Q) ==
     /\ cand \in Q
     /\ Cardinality(Q) = Maj
     /\ \A v \in Q : rep[b][v].has
-    /\ Bind(cand, b, Q, b, {})
+    \* With "fast" the selection runs the possible-fast rule on the reports
+    \* as sent, and its entries carry their paths.
+    /\ LET P == IF Fast THEN PF(b, Q, cand) ELSE {} IN
+       /\ Bind(cand, b, Q, b, P)
+       /\ epath' = IF Fast /\ Binds(b, Q, cand, P)
+                   THEN [epath EXCEPT ![b] = [c \in Cmds |-> EntryPath(b, Q, cand, P, c)]]
+                   ELSE epath
     /\ UNCHANGED <<rec, exec, row, prom, sync, copyKind, copyDeps, pending, accepted, submitted,
-                   restarts, dur, seen, deposed, sentEarly, ready, caught, prior, fastVars, wipeVars, rd, rprop>>
+                   restarts, dur, seen, deposed, sentEarly, ready, caught, prior,
+                   rpath, plog, ktail, ppath, pseq, facks, fastd, wipeVars, rd, rprop>>
 
 \* With "fast", a campaign's selection runs the possible-fast rule, and
 \* its entries carry their paths.
@@ -1269,10 +1280,11 @@ CampaignFast(cand, b, Q) ==
     /\ Cardinality(Q) = Maj
     /\ \A v \in Q : Promises(v, cand, b)
     /\ prom' = [v \in Voters |-> IF v \in Q THEN b ELSE prom[v]]
-    /\ LET P == PF(Q, cand) IN
+    /\ ~Bag
+    /\ LET P == PF(LIVE, Q, cand) IN
        /\ Bind(cand, b, Q, LIVE, P)
        /\ epath' = IF Binds(LIVE, Q, cand, P)
-                   THEN [epath EXCEPT ![b] = [c \in Cmds |-> EntryPath(Q, cand, P, c)]]
+                   THEN [epath EXCEPT ![b] = [c \in Cmds |-> EntryPath(LIVE, Q, cand, P, c)]]
                    ELSE epath
     /\ UNCHANGED <<rec, exec, row, sync, copyKind, copyDeps, pending, accepted, submitted,
                    restarts, dur, seen, deposed, sentEarly, ready, caught, prior,
@@ -1603,7 +1615,7 @@ CanLeadAmong(S) ==
     \E cand \in S : \E Q \in SUBSET S :
         /\ cand \in Q /\ Cardinality(Q) = Maj
         /\ \A v \in Q : Len(exec[cand]) + Window >= Len(exec[v])
-        /\ Binds(LIVE, Q, cand, IF Fast THEN PF(Q, cand) ELSE {})
+        /\ Binds(LIVE, Q, cand, IF Fast THEN PF(LIVE, Q, cand) ELSE {})
 
 Progress == CanLeadAmong(Voters)
 
