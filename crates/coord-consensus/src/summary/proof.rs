@@ -12,6 +12,7 @@ pub use vstd::std_specs::iter::IteratorSpec;
 use vstd::std_specs::slice::{key_le, sorted_by_le};
 
 use super::*;
+pub use crate::commands::proof::{same_keys, same_paths};
 pub use crate::graph::proof::increasing;
 pub use crate::index::sieved;
 pub use crate::recovery::proof::{lemma_push_contains, names};
@@ -425,16 +426,9 @@ pub open spec fn rotated<F: Fn(&CommandId) -> bool>(
 
 // ---- The slab ----
 impl LedgerSlab {
-    /// Each command is where the index says, and nowhere else, and the count is
-    /// of those with a record.
+    /// The index is of the slots, and the count is of those with a record.
     pub open(in crate::summary) spec fn inv(self) -> bool {
-        &&& forall|c: CommandId| #[trigger]
-            self.index@.contains_key(c) ==> self.index@[c] < self.slots@.len()
-                && self.slots@[self.index@[c] as int].command == c
-        &&& forall|i: int|
-            0 <= i < self.slots@.len() ==> self.index@.contains_key(
-                (#[trigger] self.slots@[i]).command,
-            ) && self.index@[self.slots@[i].command] == i
+        &&& slots_hold(self)
         &&& self.records == recorded(self@).len()
     }
 }
@@ -483,6 +477,7 @@ impl View for DurableLedger {
     }
 }
 
+/// Each command is where the index says, and nowhere else.
 pub(in crate::summary) open spec fn slots_hold(slab: LedgerSlab) -> bool {
     &&& forall|c: CommandId| #[trigger]
         slab.index@.contains_key(c) ==> slab.index@[c] < slab.slots@.len()
@@ -786,6 +781,8 @@ pub open spec fn entry_of(record: CommandRecord, entry: ReportEntry) -> bool {
     &&& entry.phase == record.phase
     &&& entry.deps@ == record.deps@
     &&& entry.path == record.path
+    &&& same_paths(record.paths@, entry.paths@)
+    &&& same_keys(record.keys@, entry.keys@)
     &&& entry.seqnum == (match record.synced_seq {
         Some(seqnum) => seqnum,
         None => 0,

@@ -593,6 +593,54 @@ pub fn sweep_due(ledger: &mut DurableLedger, table: &CommandTable, threshold: us
     owed || ledger.sweep_due(threshold)
 }
 
+/// A command of which something is kept, and what, that the table has
+/// forgotten and that is neither queued nor owed to a sweep: what the
+/// proofs show there is none of after a step if there was none before
+/// (debug checks). `places` is a leader's proposals, a follower's
+/// adoptions.
+#[cfg(debug_assertions)]
+pub fn stray<P>(
+    ledger: &DurableLedger,
+    payloads: &BTreeMap<CommandId, PayloadRecordV1>,
+    served: &BTreeSet<CommandId>,
+    votes: &CommandMap<VoteSet>,
+    places: &CommandMap<P>,
+    bindings: &BTreeMap<RetryKey, CommandId>,
+    table: &CommandTable,
+) -> Option<(&'static str, CommandId)> {
+    let queued = ledger.forget_queued();
+    let stray =
+        |c: &&CommandId| table.forgotten(c) && !queued.contains(*c) && !ledger.sweep_owes(c);
+    let ledger = ledger.commands_kept().find(stray);
+    let payload = payloads.keys().find(stray);
+    [
+        ("ledger", ledger),
+        ("payload", payload),
+        ("served payload", served.iter().find(stray)),
+        ("votes", votes.keys().find(stray)),
+        ("place", places.keys().find(stray)),
+        ("binding", bindings.values().find(stray)),
+    ]
+    .into_iter()
+    .find_map(|(what, c)| c.map(|c| (what, *c)))
+}
+
+/// A binding that forgetting its command would not find: neither the
+/// command's payload nor the ledger names its key (debug checks).
+#[cfg(debug_assertions)]
+pub fn unfound(
+    ledger: &DurableLedger,
+    payloads: &BTreeMap<CommandId, PayloadRecordV1>,
+    bindings: &BTreeMap<RetryKey, CommandId>,
+) -> Option<(RetryKey, CommandId)> {
+    bindings
+        .iter()
+        .find(|(key, c)| {
+            ledger.bare_key(c) != Some(*key) && payloads.get(c).is_none_or(|p| p.retry_key != **key)
+        })
+        .map(|(key, c)| (*key, *c))
+}
+
 /// `entries` without those of the commands `table` has forgotten: a
 /// report says nothing of them (task-d05).
 #[cfg_attr(verus_keep_ghost, verus_spec(r =>

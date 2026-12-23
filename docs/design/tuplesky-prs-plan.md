@@ -3182,7 +3182,7 @@ Another 1,266 lines in the same files, 19%, are not proved and don't need to be:
 - **S8, the machines' part.** Forgetting drops the history of a command that the table has forgotten and of no other, one at a time in the order they executed or in a sweep. What is kept of forgotten commands is bounded: each is in the queue or owed to a sweep.
 - **The ledger.** Completions of batches arrive in any order, and a command's durable record is what the batch latest in the journal made of it. That needs that the command isn't forgotten in between, since forgetting drops the sequence it was written at.
 - **Why a struct of its own.** A proof over a machine's 100 fields takes over 20 times as long as one over the dozen that forgetting changes, and `--no-cheating` allows no opaque stand-in for a type of the crate's own. Restart, catch-up and campaigns follow the same way.
-- **Size.** 3,598 lines of proof for 1,054 lines of code, 3.4 to one. 440 more lines of the files have no proof, most of them the pages of a report.
+- **Size.** 3,644 lines of proof for 1,054 lines of code, 3.5 to one. 484 more lines of the files have no proof, most of them the pages of a report.
 
 **Review boundary:** Ring 2. No change to messages, rows or what the machines emit.
 

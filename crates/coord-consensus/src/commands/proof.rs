@@ -621,6 +621,12 @@ pub open spec fn distinct(keys: Seq<Vec<u8>>) -> bool {
         0 <= i < j < keys.len() ==> (#[trigger] keys[i])@ != (#[trigger] keys[j])@
 }
 
+/// `copy` is `keys`, byte for byte.
+pub open spec fn same_keys(keys: Seq<Vec<u8>>, copy: Seq<Vec<u8>>) -> bool {
+    &&& copy.len() == keys.len()
+    &&& forall|i: int| 0 <= i < keys.len() ==> (#[trigger] copy[i])@ == keys[i]@
+}
+
 /// The same keys with the same digests.
 pub open spec fn same_paths(
     paths: Seq<(Vec<u8>, Digest32)>,

@@ -11,7 +11,7 @@ pub use vstd::std_specs::btree::{btree_map_inv, btree_set_inv};
 pub use vstd::std_specs::iter::IteratorSpec;
 
 use super::*;
-pub use crate::commands::proof::Table;
+pub use crate::commands::proof::{Table, last_of};
 pub use crate::recovery::proof::lemma_push_contains;
 pub use crate::summary::proof::{Ledger, Rows, passed, recorded};
 
@@ -135,19 +135,72 @@ pub open spec fn history_bound(capacity: usize) -> usize {
     }
 }
 
-/// The queue is within `bound`, and `limit` commands have left it, unless the
-/// table hasn't forgotten the one that is now at the front. A queue at its bound
-/// may have let go one that isn't forgotten, and then no more is said.
-pub open spec fn moves_on(
-    before: Seq<CommandId>,
-    after: Seq<CommandId>,
+/// How many commands at the front of `queue`, `limit` at most, are forgotten:
+/// those before the first that isn't.
+pub open spec fn front_forgotten(queue: Seq<CommandId>, table: Table, limit: nat) -> nat
+    decreases limit,
+{
+    if limit == 0 || queue.len() == 0 || !table.is_forgotten(queue[0]) {
+        0
+    } else {
+        1 + front_forgotten(queue.skip(1), table, (limit - 1) as nat)
+    }
+}
+
+/// What is left of `queue`, in its order, once the forgotten ones at its front
+/// are taken, `limit` at most, and the first of the rest are let go until it is
+/// within `bound`.
+pub open spec fn queue_left(queue: Seq<CommandId>, table: Table, limit: usize, bound: usize) -> Seq<
+    CommandId,
+> {
+    last_of(queue.skip(front_forgotten(queue, table, limit as nat) as int), bound as nat)
+}
+
+pub proof fn lemma_front_forgotten(queue: Seq<CommandId>, table: Table, limit: nat, count: nat)
+    requires
+        count <= limit,
+        count <= queue.len(),
+        forall|i: int| 0 <= i < count ==> table.is_forgotten(#[trigger] queue[i]),
+        count < limit && count < queue.len() ==> !table.is_forgotten(queue[count as int]),
+    ensures
+        front_forgotten(queue, table, limit) == count,
+    decreases limit,
+{
+    if count > 0 {
+        assert(table.is_forgotten(queue[0]));
+        assert forall|i: int| 0 <= i < count - 1 implies table.is_forgotten(
+            #[trigger] queue.skip(1)[i],
+        ) by {
+            assert(queue.skip(1)[i] == queue[i + 1]);
+        }
+        lemma_front_forgotten(queue.skip(1), table, (limit - 1) as nat, (count - 1) as nat);
+    }
+}
+
+/// What `taken` leaves of the queue.
+pub proof fn lemma_queue_left(
+    before: Ledger,
     table: Table,
+    gone: Seq<CommandId>,
+    after: Ledger,
     limit: usize,
     bound: usize,
-) -> bool {
-    &&& after.len() <= bound
-    &&& 0 < after.len() < bound && table.is_forgotten(after[0]) ==> before.len() >= after.len()
-        + limit
+)
+    requires
+        taken(before, table, gone, after, limit, bound),
+    ensures
+        after.queue == queue_left(before.queue, table, limit, bound),
+{
+    let queue = before.queue;
+    let left = queue.skip(gone.len() as int);
+    assert forall|i: int| 0 <= i < gone.len() implies table.is_forgotten(#[trigger] queue[i]) by {
+        assert(gone[i] == queue[i]);
+    }
+    if left.len() > 0 {
+        assert(left[0] == queue[gone.len() as int]);
+    }
+    lemma_front_forgotten(queue, table, limit as nat, gone.len());
+    assert(left.skip(0) =~= left);
 }
 
 /// Once those forgotten are swept, the last one owed isn't forgotten.

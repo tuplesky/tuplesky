@@ -3321,6 +3321,24 @@ new = "                    phase: crate::phase::Phase::Accept,\n"
 fails = ["summary::DurableLedger::report"]
 
 [[mutant]]
+name = "ledger-report-keys"
+what = "a report leaves out the conflict keys of a command"
+crate = "coord-consensus"
+file = "summary.rs"
+old = "                    keys: copied_keys(&record.keys),\n"
+new = "                    keys: Vec::new(),\n"
+fails = ["summary::DurableLedger::report"]
+
+[[mutant]]
+name = "ledger-report-paths"
+what = "a report leaves out the path digests of a command"
+crate = "coord-consensus"
+file = "summary.rs"
+old = "                    paths: copied_paths(&record.paths),\n"
+new = "                    paths: Vec::new(),\n"
+fails = ["summary::DurableLedger::report"]
+
+[[mutant]]
 name = "ledger-take-unforgotten"
 what = "a command is taken from the queue before the table forgets it"
 crate = "coord-consensus"
@@ -3639,6 +3657,18 @@ crate = "coord-consensus"
 file = "follower/history.rs"
 old = "        self.forget_in_order(waiting, threshold);\n"
 new = ""
+fails = ["follower::history::History::forget"]
+
+[[mutant]]
+name = "follower-queues-twice"
+what = "an execution puts its command in the queue twice"
+crate = "coord-consensus"
+file = "follower/history.rs"
+old = "        self.ledger.executed(executed);\n"
+new = """
+        self.ledger.executed(executed);
+        self.ledger.executed(executed);
+"""
 fails = ["follower::history::History::forget"]
 
 [[mutant]]
