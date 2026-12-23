@@ -1116,3 +1116,19 @@ tool = "tlc"
 module = "Fast"
 config = "witness/mexp-d78-off.cfg"
 expect = "holds"
+
+[[check]]
+name = "d71-cases-on"
+set = "pr"
+tool = "tlc"
+module = "Fast"
+config = "witness/d71-cases-on.cfg"
+expect = "holds"
+
+[[check]]
+name = "d71-cases-off"
+set = "pr"
+tool = "tlc"
+module = "Fast"
+config = "witness/d71-cases-off.cfg"
+expect = "holds"

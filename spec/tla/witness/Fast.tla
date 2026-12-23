@@ -180,4 +180,35 @@ MExpAtCommit == MExp(Px720, 2) = IF Fix("d78") THEN {} ELSE {1}
 \* @type: Seq({a: Str, v: Int, w: Int, b: Int, c: Int, q: Set(Int)});
 NoSteps == SubSeq(FastRecovered, 1, 0)
 
+
+(***************************************************************************)
+(* Task-d71's two exceptions to the order check, on the report shapes of  *)
+(* its Rust regressions (Astra on #438), with four commands. Seed 5/3/822: *)
+(* the member holds a (1) at ACCEPT after d (2), and the candidate x (4)   *)
+(* after e (3) after a, with d and e undecided; a and x wait last on      *)
+(* different re-proposals, kept with the fix and dropped without it.       *)
+(* Seed 14/3/11: the member holds a (1) and x (3) at COMMIT, x after d (2), *)
+(* which no report holds, and the candidate c (4) after x; the candidate  *)
+(* executed a before d, which keeps c with the fix only; executed the      *)
+(* other way, c is dropped either way.                                     *)
+(***************************************************************************)
+PxOf(e, ec, ed, mph, md, hu, ch, x) ==
+    [m |-> 1, e |-> e, ec |-> ec, ed |-> ed,
+     ep |-> [d \in 1..4 |-> <<>>], fb |-> {}, hu |-> hu, mph |-> mph, md |-> md,
+     mp |-> [d \in 1..4 |-> <<>>], ch |-> ch, x |-> x]
+Px822 ==
+    PxOf({1}, {}, [d \in 1..4 |-> IF d = 1 THEN {2} ELSE {}],
+         [d \in 1..4 |-> IF d = 1 THEN ACC ELSE PRE],
+         [d \in 1..4 |-> CASE d = 1 -> {2} [] d = 3 -> {1} [] d = 4 -> {3} [] OTHER -> {}],
+         {1, 2, 3, 4}, {}, <<>>)
+Px11(x) ==
+    PxOf({1, 3}, {1, 3}, [d \in 1..4 |-> IF d = 3 THEN {2} ELSE {}],
+         [d \in 1..4 |-> CASE d = 2 -> NONE [] d = 4 -> PRE [] OTHER -> COM],
+         [d \in 1..4 |-> CASE d = 3 -> {2} [] d = 4 -> {3} [] OTHER -> {}],
+         {4}, {1, 2}, x)
+D71Cases ==
+    /\ Failing(Px822, {4}) = IF Fix("d71") THEN {} ELSE {4}
+    /\ Failing(Px11(<<1, 2>>), {4}) = IF Fix("d71") THEN {} ELSE {4}
+    /\ Failing(Px11(<<2, 1>>), {4}) = {4}
+
 ================================================================================

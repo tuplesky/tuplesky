@@ -296,6 +296,7 @@ for the bounds; Apalache 0.63.0). CI's runner has 4 cores too.
 | `find-d123`: `fast`'s bound with task-d123's walk through an acceptance off (`FixesOff` {"d123"}) | weekly | holds | 742,643 | 201 s |
 | `d34-off`, `d34-on`: task-d34's part 2 (seed 2/3/6), fix off and on | pr | violates `Safety`; runs to its end (`NotDone`) | 12; 11 | 2 s each |
 | `mexp-d78-off`, `mexp-d78-on`: the member's walk at a COMMIT entry (seed 4/3/720's shape) with task-d78 off and on | pr | holds (the walk reads `{e}` off, stops on) | 1 | 1 s each |
+| `d71-cases-on`, `d71-cases-off`: the order check on seeds 5/3/822's and 14/3/11's report shapes (four commands, the rule alone) with task-d71's exceptions on and off | pr | holds (the candidate kept on, dropped off; 14/3/11 executed the other way dropped either way) | 1 | 1 s each |
 | `find-wipe`: `deep`'s bound with `Env` {wipe} and the peer store on | pr | violates `Safety` (a voter wiped before any peer recorded its store: first contact, found unaided in 7 steps) | 0.02M when found | 3 s |
 | Wipe scripts: a wiped reporter (`wipe-reporter-on`, `-off`) and candidate (`wipe-candidate-on`, `-off`) whose store a peer recorded, a wiped reporter on first contact (`wipe-first-contact`), a late install after a refused reply (`late-install`), a wiped leader's bound ballot (`wiped-leader`) and the genesis leader wiped (`genesis-wipe`) | pr | holds, refused / violates `Safety` (both); violates `Safety`; the last three hold | 5 to 21 | 1 s each |
 | `reads`: `Env` {reads}, task-d125 on, 2 commands, ballots 0-2, 11 steps | pr | holds (`Safety` with `ReadsSeeAnswered`, `Progress`) | 1.18M | 148 s |
@@ -404,7 +405,10 @@ What the model does not reach is left to the Rust replay, as each entry's
   `find-d123` (`fast`'s bound with each off, weekly) hold. Each reaches
   the same 742,643 states as with it on: at two commands the rule never
   meets a command it would read differently (Astra's round 1 on #438
-  narrowed the first two switches to what the old rules lacked). 4/3/720 (task-d78), 5/3/771 and 21/3/469
+  narrowed the first two switches to what the old rules lacked). The
+  rule alone, on each seed's report shape at four commands, drops the
+  candidate with the switch off and keeps it on (`d71-cases-*`,
+  `mexp-d78-*`). 4/3/720 (task-d78), 5/3/771 and 21/3/469
   (task-d123), 5/3/822 and 14/3/11 (task-d71) each need a third command
   behind the fast candidate. Three commands past ten steps is beyond a
   local run; the Rust replay keeps them.

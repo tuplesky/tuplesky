@@ -335,7 +335,7 @@ model = "not reached"
 why = "the order check without task-d71's two exceptions (`\"d71\"`: a candidate and an adopted command waiting last on different re-proposals, and the candidate's executed order across what the member retired); the shape needs two re-proposals the adopted command and the candidate wait on, past two commands"
 witnesses = ["find-d71"]
 checker = "model and replay"
-result = "fix off: `find-d71` holds at 742,643 states, the same states as with it on (neither exception is needed at two commands); fix on: `fast` holds"
+result = "fix off: `find-d71` holds at 742,643 states, the same states as with it on (neither exception is needed at two commands); fix on: `fast` holds; the rule alone on the seed's report shape drops the candidate off and keeps it on (`d71-cases-off` / `-on`)"
 case = "d71"
 
 [[seed]]
@@ -393,7 +393,7 @@ model = "not reached"
 why = "the order check without task-d71's exception for the candidate's executed order across what the member retired (`ExecBefore`, off with `\"d71\"`); the shape needs a retired command between an adopted one and the candidate, past two commands"
 witnesses = ["find-d71"]
 checker = "model and replay"
-result = "fix off: `find-d71` holds at 742,643 states, the same as with it on; fix on: `fast` holds"
+result = "fix off: `find-d71` holds at 742,643 states, the same as with it on; fix on: `fast` holds; the rule alone on the seed's report shape drops the candidate off and keeps it on (`d71-cases-off` / `-on`)"
 case = "d71"
 
 [[seed]]
