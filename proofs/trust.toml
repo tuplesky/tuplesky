@@ -2,7 +2,7 @@
 # not check (task-d137). `scripts/ci/check_proofs.py trust` compares this list
 # with the sources both ways: an entry of either without the other fails the
 # proof job. So does a change to one already listed: `requires` repeats a
-# public function's preconditions, and `sha256` is the digest of a trusted
+# non-private function's preconditions, and `sha256` is the digest of a trusted
 # module or function, comments and layout aside, so that a stronger assumption
 # shows up here for review. Verus runs with `--no-cheating`, so an assumption can only be
 # inside an item marked `verus::trusted`, and those are listed too. A name is
@@ -21,8 +21,8 @@
 #   differs                      code that Verus and a build do not both read,
 #                                other than ghost code and the derives of
 #                                `Debug` and serde
-#   precondition                 what a public function asks of its callers,
-#                                which Verus does not check yet
+#   precondition                 what a function that is not private asks of its
+#                                callers, which Verus does not check yet
 
 [[trust]]
 file = "crates/coord-types/src/laws/trusted.rs"
@@ -347,6 +347,16 @@ why = "each asks that the set of commands learned fast is one the standard libra
 "Learner::learned_fast" = "self.inv()"
 
 [[trust]]
+file = "crates/coord-consensus/src/catch_up.rs"
+kind = "precondition"
+why = "that the executions waited for are in collections the standard library made; `at` makes them, and each method keeps them"
+
+[trust.requires]
+"SinceBoot::at" = "btree_set_inv(&expected)"
+"SinceBoot::note" = "is_whole(*old(self))"
+"SinceBoot::waiting" = "is_whole(*self)"
+
+[[trust]]
 file = "crates/coord-consensus/src/catch_up/proof.rs"
 kind = "external_type_specification"
 names = ["OwnExecution", "SinceBoot"]
@@ -432,10 +442,131 @@ why = "that a decision's entries are a map the standard library made"
 entry_order = "btree_map_inv(&decision.entries)"
 
 [[trust]]
+file = "crates/coord-consensus/src/recovery.rs"
+kind = "precondition"
+why = "that the two closures it is given take every command and every ballot, as each does that has no precondition of its own"
+
+[trust.requires]
+select_counted = "forall|c: &CommandId, f: Option<Digest32>| #[trigger] supplied.requires((c, f)), forall|b: &Ballot| #[trigger] source_configuration.requires((b,))"
+
+[[trust]]
+file = "crates/coord-consensus/src/recovery/order.rs"
+kind = "precondition"
+why = "that the maps and sets are ones the standard library made, and that the records are read as fast_candidates reads them; select_counted, its one caller, is proved to give both"
+
+[trust.requires]
+possible_fast_decisions = "btree_map_inv(entries), btree_set_inv(from_below), is_read(*fast), forall|c: CommandId| #[trigger] fast.candidates@.contains_key(c) ==> !entries@.contains_key(c)"
+
+[[trust]]
 file = "crates/coord-consensus/src/recovery/proof.rs"
 kind = "external_type_specification"
-names = ["SyncEntry", "CountedStore", "SyncDecision"]
-why = "a Sync's decision and what it holds, as they are declared"
+names = ["SyncEntry", "CountedStore", "SyncDecision", "ReportEntry", "RecoveryReport", "RecoveryError", "SelectionRules", "Selectable", "FastCandidates<'a>", "CommandRecord", "ExecutedFacts"]
+why = "a recovery report, a Sync's decision and what is held between them, as they are declared"
+
+[[trust]]
+file = "crates/coord-consensus/src/commands.rs"
+kind = "differs"
+why = "the macro gives a closure its contract, which stable Rust takes no attribute for: a build reads the closure alone; the three functions are three debug assertions, which only a build reads, of what the invariant or the function's own test says"
+
+[trust.sha256]
+"macro_rules! specified { (($($spec:tt)*) $($closure:tt)" = "a84347aee42543c2ad84090a4bfde86285ac7238f8c170687b60027e8c1cf6c5"
+"CommandTable::in_accept" = "8e7f00443cfafbf484bc61ddd0aabe57051c7f1395f621c4403e1b74da9fbe52"
+"CommandTable::commit_accepted" = "2e9b7c5363a07d8196981ecac372fd82aa308e7b1cfd8d681a7c42bd4cb9f938"
+"CommandTable::executions_durable_except" = "a7445749144c6ee9e869bc7e5ddd3317ce054e39f251387ff023e88a425417f5"
+
+[[trust]]
+file = "crates/coord-consensus/src/commands.rs"
+kind = "precondition"
+why = "each asks for the table's invariant, or the part of it that a reader needs: an empty table and a restored one have it, every function that changes the table keeps it, and the fields are private to the module"
+
+[trust.requires]
+"CommandTable::watch_raises" = "old(self).inv()"
+"CommandTable::take_raised" = "old(self).inv()"
+"CommandTable::watch_moves" = "old(self).inv()"
+"CommandTable::take_moved" = "old(self).inv()"
+"CommandTable::release" = "old(self).inv()"
+"CommandTable::reclaim" = "old(self).inv()"
+"CommandTable::forget_placeholder" = "old(self).inv()"
+"CommandTable::rebind" = "old(self).inv()"
+"CommandTable::demote" = "old(self).inv()"
+"CommandTable::log" = "self.inv()"
+"CommandTable::record_leader_path" = "old(self).inv()"
+"CommandTable::synchronize_own" = "old(self).inv()"
+"CommandTable::path_head" = "self.inv()"
+"CommandTable::record" = "self.inv()"
+"CommandTable::phase_of" = "self.held()"
+"CommandTable::conflicts" = "self.inv()"
+"CommandTable::accept" = "old(self).inv()"
+"CommandTable::in_accept" = "old(self).inv()"
+"CommandTable::anchor" = "old(self).inv()"
+"CommandTable::anchor_all" = "old(self).inv()"
+"CommandTable::adopt" = "old(self).inv()"
+"CommandTable::accepts" = "self.inv()"
+"CommandTable::commit" = "old(self).inv()"
+"CommandTable::commit_accepted" = "old(self).inv()"
+"CommandTable::execute" = "old(self).inv()"
+"CommandTable::track_execution_durability" = "old(self).inv()"
+"CommandTable::executions_durable_except" = "old(self).inv()"
+"CommandTable::row_failed" = "old(self).inv()"
+"CommandTable::row_written" = "old(self).inv()"
+"CommandTable::committed_tails" = "self.inv()"
+"CommandTable::restore_executed" = "old(self).inv()"
+"CommandTable::retire" = "old(self).inv()"
+"CommandTable::restore_retired_nothing" = "old(self).inv()"
+"CommandTable::retired" = "self.inv()"
+"CommandTable::decided_nothing" = "self.inv()"
+"CommandTable::undecided_nothing" = "self.inv()"
+"CommandTable::forgotten" = "self.inv()"
+"CommandTable::closure_start" = "self.inv()"
+"CommandTable::is_initialized" = "self.held()"
+"CommandTable::len" = "self.held()"
+"CommandTable::is_empty" = "self.held()"
+
+[[trust]]
+file = "crates/coord-consensus/src/commands.rs"
+kind = "precondition"
+why = "beside the invariant: that the table has room for one more record, whose number is a `u32`; that a command is not started or expected again once it is history, which the leader and the follower ask `phase_of` or `retired` for first; that a command names no key twice, and every caller names just the one conservative key; and that a cursor's set is one the standard library made"
+
+[trust.requires]
+"CommandTable::expect_beyond_capacity" = "old(self).inv(), old(self)@.has_room(), !old(self)@.history.contains(command)"
+"CommandTable::expect" = "old(self).inv(), old(self)@.has_room(), !old(self)@.history.contains(command)"
+"CommandTable::initialize" = "old(self).inv(), old(self)@.has_room(), !old(self)@.history.contains(command), distinct(keys@)"
+"CommandTable::initialize_beyond_capacity" = "old(self).inv(), old(self)@.has_room(), !old(self)@.history.contains(command), distinct(keys@)"
+"CommandTable::initialize_in_reserve" = "old(self).inv(), old(self)@.has_room(), !old(self)@.history.contains(command), distinct(keys@)"
+"CommandTable::initialize_installed" = "old(self).inv(), old(self)@.has_room(), !old(self)@.history.contains(command), distinct(keys@)"
+"CommandTable::initialize_relayed" = "old(self).inv(), old(self)@.has_room(), !old(self)@.history.contains(command), distinct(keys@)"
+"CommandTable::closure_step" = "self.inv(), cursor.collections()"
+"CommandTable::unexecuted_closure_step" = "self.inv(), cursor.collections()"
+
+[[trust]]
+file = "crates/coord-consensus/src/commands/proof.rs"
+kind = "external_type_specification"
+names = ["InitError", "RetireError", "Initialized", "RelayRoom"]
+why = "what an initialization is asked for and answers, and why it or a retirement is refused, as they are declared"
+
+[[trust]]
+file = "crates/coord-consensus/src/index.rs"
+kind = "trusted"
+sha256 = { module = "88a6f767d1008ece2c0ed87686fcb5b1821f01b5d10fc7f18439e2b21b021774" }
+why = "a map and a set by a command's identity, and a map by a conflict key: each is one collection of hashbrown or the standard library and each function one call of it, and what is assumed is that a map is a map"
+
+[[trust]]
+file = "crates/coord-consensus/src/index.rs"
+kind = "uninterp"
+names = ["<CommandMap<V> as View>::view", "<CommandSet as View>::view", "<KeyMap<V> as View>::view"]
+why = "what each holds, which the contracts of its functions define"
+
+[[trust]]
+file = "crates/coord-consensus/src/index.rs"
+kind = "external_body"
+names = ["CommandMap", "CommandSet", "KeyMap", "same_key", "CommandMap<V>::new", "CommandMap<V>::get", "CommandMap<V>::get_mut", "CommandMap<V>::contains_key", "CommandMap<V>::insert", "CommandMap<V>::remove", "CommandMap<V>::len", "CommandSet::new", "CommandSet::contains", "CommandSet::insert", "CommandSet::remove", "CommandSet::is_empty", "CommandSet::to_vec", "KeyMap<V>::new", "KeyMap<V>::get", "KeyMap<V>::get_mut", "KeyMap<V>::insert", "KeyMap<V>::into_entries", "KeyMap<V>::values", "<CommandMap<V> as Clone>::clone", "<CommandSet as Clone>::clone", "<KeyMap<V> as Clone>::clone"]
+why = "their fields are hashbrown's and the standard library's collections, and their bodies are calls of those; vstd has no contract for the first, nor for the order or the `==` of byte strings"
+
+[[trust]]
+file = "crates/coord-consensus/src/digest.rs"
+kind = "trusted"
+sha256 = { module = "95a37af9a512fc68707926221e8499434a4a11d4a371e5ee47ba8ffe876c168c" }
+why = "the hasher and the maps index.rs is made of, which code taken on trust may use only if it is too; no proof reads them, and what hashbrown asks of a hasher, that equal keys hash alike, holds since each map keeps its key"
 
 [[trust]]
 file = "crates/coord-journal-api/src/frontier/proof.rs"

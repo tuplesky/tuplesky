@@ -3115,7 +3115,45 @@ The bounded harness also checks `is_durable` against the set of `JournalDurable`
 - **What the source paid.** The entries' dependencies come from a function of its own, and the map's `entry` calls, for which `vstd` has no contract, are lookups and inserts. On 200,000 random selections the result is the same as before.
 - **Size.** 1,249 lines of proof for 126 lines of code, 9.9 to one: the order is the hardest function so far for its length, and the first part of `recovery.rs` paid for what the next two share.
 
-**Mutants (Dec 22).** Those that change the bodies of different functions share one copy of the crate, since Verus proves a function from its own body and the contracts of the rest. All 156 take about 2 minutes on 4 cores, where one at a time took about 12.
+**V2c, slow decisions (Dec 23).** `select_counted` has a contract, and a slow decision that the reports remember survives it, under both rules and with the wait over or not.
+- **`H(reports)`, for a slow decision.** `SlowDecision::recorded` says what Section 4.9's two cases leave in the reports. The tests check it on real histories, one for each way a decision can be remembered. With task-d147's installer-side rule off, seed 507's run has four decisions that meet none of them, and only a refusal keeps those. task-d139 and task-d142 owe it for every history.
+- **One case ends in a refusal.** A command that the source's Sync left out and a commit still names can be proposed again. `Follower::selection_gap` refuses that selection, and task-d139 proves that it does.
+- **What the source paid.** `select_counted` was one function of 420 lines and is now steps of their own, with the same result and the same errors on 300,000 random selections. The proof assumes nothing of the counters, nor of the two order checks, which it reaches through a trait.
+- **Size.** 2,036 lines of proof for 745 lines of code, 2.7 to one, against 9.9 for the order.
+
+**V2c, fast decisions and cycles (Dec 23).** The order check of the possible fast decisions is proved against a specification of it, `Board`, and two theorems rest on that.
+- **S4.** A selection has no cycle unless the entries it carries from the reports and the new leader's executions already have one.
+- **S2, for a fast decision.** One that its voters' reports still hold survives, if no pass of the order check would drop it. That premise, `in_order`, and the one of S4 are part of `H(reports)`, and task-d139 and task-d142 owe them for every history. They are checked in `tests/model.rs` on task-d123's bounded model and on the scenarios of the bugs found so far.
+- **Under C2 only.** That no possible fast decision is missed is proved for C2, the class every voter runs.
+- **What the source paid.** `possible_fast_decisions` was one function with closures and is a module of its own, `recovery/order.rs`. It selects the same on 1,300,000 random selections, a million of them made to have fast decisions, and takes 17% fewer steps in the worst case that the tests pin. The first version was slower in two shapes the tests didn't have, growing with the square of the candidates (300 ms against 4 at the largest report). Review found one and measuring the other, and tests now pin how both grow.
+- **Size.** 3,584 lines of proof for 612 lines of code, 5.9 to one: the walks and what each may stop at take most of it. V2c in all is 6,869 for 1,483, 4.6 to one.
+
+**Mutants (Dec 22).** Those that change the bodies of different functions share one copy of the crate, since Verus proves a function from its own body and the contracts of the rest. All 156 take about 2 minutes on 4 cores, where one at a time took about 12; with V2c's there are 230, in under 5.
+
+**The re-plan gate (Dec 23).** Rings 2 and 3 are estimated here from what task-d137 and this task measured.
+
+| What was proved | Lines of code | Lines of proof | Ratio |
+| --- | ---: | ---: | ---: |
+| The outbox: a state machine with rows in flight | 458 | 2,278 | 5.0 |
+| The path log and closures | 290 | 1,400 | 4.8 |
+| `entry_order` | 126 | 1,249 | 9.9 |
+| The order check of the possible fast decisions | 612 | 3,584 | 5.9 |
+| The rest: quorums, votes, ballots, floors, handoffs, frontiers, `select_counted` | 3,771 | 8,368 | 2.2 |
+| Together | 5,257 | 16,879 | 3.2 |
+
+Another 1,266 lines in the same files, 19%, are not proved and don't need to be: decoders, formatters and counts.
+
+- **What is left.** Ring 2 is 10,774 lines now. `campaign.rs` and `summary.rs`, 1,334 lines, are of Ring 1, but no step of V2 took them, since they feed the reports: they go with Ring 2. Ring 3 is 9,961 lines.
+- **Size.** If four fifths of the lines are proved, as in Ring 1, at 3.2 to 5.9 lines of proof for each: 31,000 to 57,000 for Ring 2 and 25,000 to 47,000 for Ring 3. Both together, 56,000 to 104,000, against the TIP's 80,000 to 120,000. Rings 2 and 3 are mostly state machines, as the outbox is, so the upper half is likelier.
+- **The system proof (task-d142) is not measured.** Nothing in V2 is like it. The bounded model it starts from is 1,740 lines of TLA+.
+- **Time.** V1d and V2 were written and reviewed on Dec 22 and 23. That pace doesn't carry over: Ring 1's functions are small and pure. Ring 2 has 18 functions of over 100 lines, up to 259, and about 300 closures passed to iterators. Each is rewritten as steps before Verus reads it, as `select_counted` was, and each rewrite needs its own check that nothing changed, its cost at the largest inputs included.
+- **Z3.** All of it verifies in about 80 seconds on 4 cores, and passes with five more seeds; no function takes over 6 seconds. The mutants take under 5 minutes. At four times the code the mutants pass 15 minutes, so CI splits them by crate or runs those of changed files on a PR.
+- **What V2c leaves to Ring 2.** That real histories meet `SlowDecision::recorded`, `FastDecision::recorded`, `FastDecision::in_order` and the premise of `theorem_a_selection_has_no_cycle`. Until then S2 and S4 rest on bounded checks of those premises. Of the leader and the follower themselves: `Follower::selection_gap` refuses what `theorem_a_slow_decision_survives` leaves to it, the leader's proposals are what `theorem_released_with_its_prefix` takes them for, and a stance is durable before it is answered (S6).
+- **task-d115's step-4 decision is not made.** B2, the reading that decides it, is deferred until after task-d117's step 4. If the frame goes ahead, it changes what the leader and the follower send and store, and little in `CommandTable`.
+
+**Proposed for task-d139.** Start with `commands.rs`, 1,442 lines on task-d128's slabs, which is needed with or without the frame. It gives `CONSERVATIVE_KEY`'s chains across `reclaim`, and with them part of what `in_order` needs. Measure again there, before the leader and the follower.
+
+**Decided (Luke, Dec 23).** task-d139 starts with the command table alone, without waiting for the frame decision, which keeps its lines either way. After it the rest is measured again, and the owner is asked again before the leader and the follower.
 
 **Review boundary:** Ring 1's modules and their specs. No change to messages, rows or the source rule.
 
@@ -3125,13 +3163,22 @@ The bounded harness also checks `is_durable` against the set of `JournalDurable`
 **Prerequisites:** task-d45, task-d128, task-d138.  
 **Design:** None.
 
-**Implement:** From TIP-0002 V3a (#382). Ring 2 is `commands.rs`, `leader.rs` and `follower.rs`: 10,342 lines at 04260e0. It starts after task-d138's re-plan gate and task-d115's step-4 decision. If the batching rule's step 5 goes ahead, the frames' flagged suffix gets its own refinement proof, with Section 11.7's mixed-version takeover tests.
+**Implement:** From TIP-0002 V3a (#382). Ring 2 is `commands.rs`, `leader.rs` and `follower.rs`: 10,342 lines at 04260e0. `commands.rs` goes first (decided at task-d138's re-plan gate); the leader and the follower wait for what it measures, the owner's word, and task-d115's step-4 decision or a choice not to wait for it. If the batching rule's step 5 goes ahead, the frames' flagged suffix gets its own refinement proof, with Section 11.7's mixed-version takeover tests.
 - **On slabs.** The tables proved are task-d128's `CommandSlab` and `LedgerSlab`.
 - **What it proves.** `CommandTable` keeps `CONSERVATIVE_KEY`'s chains across `reclaim`. The leader and the follower establish the facts about a replica that `H(reports)` needs. S8: a command is forgotten only once its execution group is durable (`position <= D`). S8 is stated against task-d27's trim of history and of the execution ordinals (task-d131 is folded into it), as it stands when this starts.
 - **The panic sites.** Ring 2's 88 `.unwrap()` and `.expect(` calls, and `follower.rs`'s two `unreachable!(`, are proved unreachable or rewritten.
 - **Pipelining stays** (task-d89, task-d90, task-d98). Un-synced prefixes are ghost state.
 
 **Acceptance:** As task-d138's, per property. The machines' suites and the simulator pass unchanged.
+
+**The command table (Dec 23).** Every operation that changes `CommandTable`, and every read that its guards rest on, has a contract ([`proofs/README.md`](../../proofs/README.md) lists the reads that don't).
+- **`CONSERVATIVE_KEY`'s chain** survives `reclaim`: the next command on a key depends on the last one, retired or not (#99).
+- **S8, the table's part.** A bounded table reports a command as forgotten only once it executed durably, with a capacity of others durable after it. That holds of every command that has a place in the order of the executions, which a restored one gets from `restore_executed`. That every restart calls it for each executed row, and that the machines tell the table the truth about what is durable, is the leader's and the follower's.
+- **What the invariant replaces.** The unexecuted count, the commands at ACCEPT and the ready set each had a debug assertion that walks the table. They are now proved exact, and the assertions stay.
+- **Two slips, both behind a row at ACCEPT or COMMIT without its payload,** which no daemon writes. Restored as executed, such a placeholder stayed and hid the execution, so what depends on it was refused at commit. And when its payload came, it started again at PRE-ACCEPT but stayed among the learner's candidates. Both are fixed, with tests that fail on the old code.
+- **What a mutant found.** The contract of an initialization said when it may be refused and not when it must be, so a full table that admitted everything still verified. It now says both.
+- **What the source paid.** The maps are behind `index.rs`, which is taken on trust; iterator chains and `entry` calls became loops and lookups; the five ways to initialize share one function that takes the room as an argument. Old and new answer alike over eight million random operations, with all that the table says compared along the way. At 100,000 commands the operations take the same time within the noise, and a restore up to a third longer (30 ms).
+- **Size.** 5,242 lines of proof for 1,297 lines of code, 4.0 to one. 147 more lines of the file have no proof.
 
 **Review boundary:** Ring 2. No change to messages, rows or what the machines emit.
 
@@ -5547,7 +5594,7 @@ From the owner's rule, given on #185 by the lead: "Journal and store are for rec
   - Lever 8 carries the fix for task-d97's run-queue sample, which is 35 of the leader loop's 55 syscalls a turn.
   - Lever 5 is reshaped into proposal 1's first step: one read view a turn.
 - **Option 3 and the leader log wait for the owner,** with the document's Sections 6.2 and 6.3.
-- **The frame decision's step-4 go/no-go also opens TIP-0002's machine proofs** (task-d139, #382). Until then the proofs take the per-command protocol as their reference. If step 5 goes ahead, task-d139 adds a refinement for the frames' flagged suffix.
+- **The frame decision's step-4 go/no-go also opens TIP-0002's machine proofs** (task-d139, #382). The command table's proofs started before it (the owner's choice, Dec 23). Until then the proofs take the per-command protocol as their reference. If step 5 goes ahead, task-d139 adds a refinement for the frames' flagged suffix.
 
 **Acceptance.**
 - **The document is reviewed against the audit and the profiles it cites.**
@@ -6399,7 +6446,7 @@ G3 requires task-43/transitive prerequisites, G4 task-48, G5 checkpoint/replacem
 - **Now, apart from the proofs:** the checked release profile for `protocol_sim` and the capped-`Sync` progress test (task-d132), and the collector spec's evidence rules (task-d133, V0b).
 - **V0a and V1:** task-d134's bounded model decides Section 4.9's residual (#369 item 6). task-d135 checks the simulator's traces against it, task-d136 runs Kani on Ring 1, and task-d137 pilots Verus on the outbox and sets up the toolchain. All four start now, on the per-command protocol.
 - **V2:** task-d138 verifies Ring 1. Its re-plan gate re-estimates Rings 2 and 3 from measured ratios before anything further starts.
-- **V3:** task-d139 (Ring 2) waits for that gate, for the frame decision's step 4, and for any fix task-d134 finds the residual needs (which also gates task-d142, and task-d138's V2c if it changes Ring 1), and is proved on task-d128's slabs. Then task-d140 (Ring 3) and task-d142 (the composed system). task-d141 owns the journal purge's entry gate (#369 item 7).
+- **V3:** task-d139 (Ring 2) waits for that gate, for the frame decision's step 4 (except the command table, which started without it by the owner's choice of Dec 23), and for any fix task-d134 finds the residual needs (which also gates task-d142, and task-d138's V2c if it changes Ring 1), and is proved on task-d128's slabs. Then task-d140 (Ring 3) and task-d142 (the composed system). task-d141 owns the journal purge's entry gate (#369 item 7).
 - **Retirement:** task-d143, only after task-d142 and a release of sweeps run beside the proofs. Until then no safety test leaves.
 - **Gates for every verification PR:** command cost (task-d45's gate), and for the slab PR its own pairs; a guard-removal mutant for each property; no `assume` outside the manifest; production builds without `vstd`.
 - **Order against the performance work:** task-d132 and task-d133 any time. task-d136's and task-d137's outbox is the one task-d130 leaves. task-d139's forgetting rule is stated against task-d27's trim as it stands, the ordinals included (task-d131 is folded into it). None of these tasks is an alpha gate, and task-d134's residual stays a beta item, as task-d125 says.

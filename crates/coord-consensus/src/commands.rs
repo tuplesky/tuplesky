@@ -24,19 +24,43 @@
 //! idle replica. So [`CommandTable::reclaim`] runs when the table is
 //! full and before anything is refused, and backpressure afterwards
 //! means what it says -- this much work really is outstanding.
-
-use alloc::collections::{BTreeMap, BTreeSet, VecDeque};
+use alloc::collections::{BTreeSet, VecDeque};
 use alloc::vec::Vec;
 
 use coord_types::CommandId;
 use coord_types::identity::Digest32;
 use coord_types::ids::Ballot;
 use serde::{Deserialize, Serialize};
+#[cfg(verus_keep_ghost)]
+use vstd::prelude::*;
 
-use crate::digest::{self, DigestMap, DigestSet};
+use crate::digest::DigestSet;
 use crate::graph::{ClosureCursor, ClosureProgress, PathLog, Position, combined_path};
+use crate::index::{CommandMap, CommandSet, KeyMap, same_key};
 use crate::phase::{GuardViolation, Phase, guard_accept, guard_commit, guard_execute};
 
+/// A closure with its contract, which only Verus reads: a `verus_spec`
+/// attribute on an expression, which stable Rust does not take.
+#[cfg(not(verus_keep_ghost))]
+macro_rules! specified {
+    (($($spec:tt)*) $($closure:tt)*) => { $($closure)* };
+}
+#[cfg(verus_keep_ghost)]
+macro_rules! specified {
+    (($($spec:tt)*) $($closure:tt)*) => { #[verus_spec($($spec)*)] $($closure)* };
+}
+
+#[cfg(verus_keep_ghost)]
+pub mod proof;
+#[cfg(verus_keep_ghost)]
+use proof::*;
+
+#[cfg(verus_keep_ghost)]
+verus! {
+
+broadcast use {laws, lemma_keys_of, crate::phase::proof::phase::comparisons};
+
+} // verus!
 /// The admission a command decided as nothing holds in place of
 /// attested facts (task-d121, C2): `HashDomain::DecidedNothing` over
 /// `nothing`, written out so a hot check compares bytes rather than
@@ -48,12 +72,14 @@ use crate::phase::{GuardViolation, Phase, guard_accept, guard_commit, guard_exec
 /// one command refuses a nothing beside facts. What it never has is a
 /// payload: no payload row is written, fetched or asked for under it,
 /// and its execution has no effect.
+#[cfg_attr(verus_keep_ghost, verus_verify)]
 pub const NOTHING_ADMISSION: Digest32 = Digest32([
     0xaa, 0xfe, 0x4d, 0xac, 0xfc, 0xc0, 0xc0, 0xff, 0x3b, 0x90, 0xa0, 0x30, 0xc5, 0xec, 0xda, 0x80,
     0x6f, 0xd4, 0x13, 0xfc, 0x57, 0x82, 0x08, 0xce, 0x7a, 0xba, 0xfa, 0xa8, 0xba, 0x30, 0x6c, 0x84,
 ]);
 
 /// Whether `admission` is the nothing value ([`NOTHING_ADMISSION`]).
+#[cfg_attr(verus_keep_ghost, verus_spec(r => ensures r == (*admission == NOTHING_ADMISSION)))]
 pub fn is_nothing(admission: &Digest32) -> bool {
     *admission == NOTHING_ADMISSION
 }
@@ -92,22 +118,102 @@ pub struct CommandRecord {
     pub path: Digest32,
 }
 
+#[cfg_attr(verus_keep_ghost, verus_verify)]
 impl CommandRecord {
     /// Whether this record holds the command decided, or accepted, as
     /// nothing (task-d121).
+    #[cfg_attr(verus_keep_ghost, verus_spec(r =>
+        ensures r == (self.payload == Some(NOTHING_ADMISSION)),
+    ))]
     pub fn is_nothing(&self) -> bool {
-        self.payload.as_ref().is_some_and(is_nothing)
+        match &self.payload {
+            Some(payload) => is_nothing(payload),
+            None => false,
+        }
     }
 
     /// The attested facts this record holds the command under: its
     /// admission, unless that is none or the nothing value, which no
     /// payload goes with.
+    #[cfg_attr(verus_keep_ghost, verus_spec(r =>
+        ensures
+            r == if self.payload == Some(NOTHING_ADMISSION) { None } else { self.payload },
+    ))]
     pub fn facts(&self) -> Option<Digest32> {
-        self.payload.filter(|p| !is_nothing(p))
+        match self.payload {
+            Some(p) if !is_nothing(&p) => Some(p),
+            _ => None,
+        }
+    }
+}
+
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+impl CommandRecord {
+    /// What is held of a command known by its identity only.
+    #[cfg_attr(verus_keep_ghost, verus_spec(r => ensures is_placeholder(r)))]
+    fn placeholder() -> Self {
+        CommandRecord {
+            phase: Phase::Start,
+            deps: Vec::new(),
+            keys: Vec::new(),
+            payload: None,
+            paths: Vec::new(),
+            synced_seq: None,
+            path: crate::graph::empty_path(),
+        }
+    }
+
+    /// Put each of `paths` in place of the path held for its key.
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        ensures
+            *final(self) == (CommandRecord { paths: final(self).paths, ..*old(self) }),
+            replaced(old(self).paths@, final(self).paths@, paths@),
+    ))]
+    fn set_paths(&mut self, paths: &[(Vec<u8>, Digest32)]) {
+        #[cfg_attr(verus_keep_ghost, verus_spec(iter =>
+            invariant
+                iter.seq().unref() == paths@,
+                *self == (CommandRecord { paths: self.paths, ..*old(self) }),
+                replaced(old(self).paths@, self.paths@, paths@.take(iter.index())),
+        ))]
+        for (key, digest) in paths {
+            let mut i = 0;
+            #[cfg_attr(verus_keep_ghost, verus_spec(
+                invariant
+                    i <= self.paths@.len(),
+                    forall|j: int| 0 <= j < i ==> (#[trigger] self.paths@[j]).0@ != key@,
+                decreases self.paths@.len() - i,
+            ))]
+            while i < self.paths.len() && !same_key(&self.paths[i].0, key) {
+                i += 1;
+            }
+            #[cfg(verus_keep_ghost)]
+            proof! {
+                lemma_first_set(self.paths@, i as int, key@, *digest);
+                assert(paths@.take(iter.index() + 1).drop_last() =~= paths@.take(iter.index()));
+            }
+            if i < self.paths.len() {
+                self.paths[i].1 = *digest;
+            } else {
+                self.paths.push((copied(key), *digest));
+            }
+        }
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            assert(paths@.take(paths@.len() as int) =~= paths@);
+        }
     }
 
     /// This record, demoted by a Sync that does not carry it
     /// ([`CommandTable::demote`]): PRE-ACCEPT, with no path evidence.
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        ensures
+            *final(self) == (CommandRecord {
+                phase: Phase::PreAccept,
+                path: Root::Demoted.digest(),
+                ..*old(self)
+            }),
+    ))]
     pub(crate) fn demote(&mut self) {
         self.phase = Phase::PreAccept;
         self.path = crate::graph::demoted_path();
@@ -151,13 +257,468 @@ pub struct Initialized {
 }
 
 /// Per-key conflict information (prototype `lightKeyInfo` plus `HashLog`).
-#[derive(Clone, Debug, Default)]
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[derive(Clone, Debug)]
 struct KeyState {
     last: Option<CommandId>,
     /// Other commands the next command on the key depends on besides
     /// `last`: the other tails a new leader anchored (task-d12).
     also: Vec<CommandId>,
     log: PathLog,
+}
+
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+impl KeyState {
+    /// A key that no command touched.
+    #[cfg_attr(verus_keep_ghost, verus_spec(r =>
+        ensures
+            r.inv(),
+            r@ == Key::none(),
+    ))]
+    fn new() -> Self {
+        KeyState {
+            last: None,
+            also: Vec::new(),
+            log: PathLog::new(),
+        }
+    }
+
+    /// Whether the next command on the key depends on `command`.
+    #[cfg_attr(verus_keep_ghost, verus_spec(r =>
+        requires self.inv(),
+        ensures r == self@.tails.contains(*command),
+    ))]
+    fn names(&self, command: &CommandId) -> bool {
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            lemma_tails(*self, *command);
+        }
+        self.last == Some(*command) || self.also.contains(command)
+    }
+
+    /// Append the key's tails to `out`, but for `except` and those it has.
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        requires
+            self.inv(),
+        ensures
+            forall|c: CommandId| #[trigger] final(out)@.contains(c) <==> old(out)@.contains(c)
+                || self@.tails.contains(c) && Some(c) != except,
+            old(out)@.no_duplicates() ==> final(out)@.no_duplicates(),
+    ))]
+    fn add_tails(&self, except: Option<CommandId>, out: &mut Vec<CommandId>) {
+        if let Some(last) = self.last {
+            add_new(last, except, out);
+        }
+        #[cfg_attr(verus_keep_ghost, verus_spec(iter =>
+            invariant
+                iter.seq().unref() == self.also@,
+                self.inv(),
+                forall|c: CommandId| #[trigger] out@.contains(c) <==> old(out)@.contains(c)
+                    || (self.last == Some(c) || self.also@.take(iter.index()).contains(c))
+                        && Some(c) != except,
+                old(out)@.no_duplicates() ==> out@.no_duplicates(),
+        ))]
+        for tail in &self.also {
+            #[cfg(verus_keep_ghost)]
+            proof! {
+                lemma_take_push(self.also@, iter.index());
+                assert forall|c: CommandId| #[trigger] self.also@.take(iter.index() + 1).contains(c)
+                    <==> self.also@.take(iter.index()).contains(c) || c == *tail by {
+                    lemma_push_contains(self.also@.take(iter.index()), *tail, c);
+                }
+            }
+            add_new(*tail, except, out);
+        }
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            assert(self.also@.take(self.also@.len() as int) =~= self.also@);
+            assert forall|c: CommandId| true implies (#[trigger] self@.tails.contains(c)
+                <==> self.last == Some(c) || self.also@.contains(c)) by {
+                lemma_tails(*self, c);
+            }
+        }
+    }
+
+    /// Give the key other tails.
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        requires
+            old(self).inv(),
+        ensures
+            final(self).inv(),
+            final(self)@ == (Key { tails: tails@, ..old(self)@ }),
+    ))]
+    fn set_tails(&mut self, tails: &[CommandId]) {
+        self.last = tails.first().copied();
+        self.also.clear();
+        if tails.len() > 1 {
+            self.also.extend_from_slice(&tails[1..]);
+        }
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            assert(self@.tails =~= tails@);
+        }
+    }
+
+    /// Take `command` out, whose record is gone: where it was a tail, those
+    /// of its dependencies that `known` holds take its place.
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        requires
+            old(self).inv(),
+            !known@.contains(*command),
+        ensures
+            final(self).inv(),
+            final(self)@.log == old(self)@.log.releasing(*command),
+            repaired(old(self)@.tails, final(self)@.tails, *command, known@),
+    ))]
+    fn release(&mut self, command: &CommandId, known: &[CommandId]) {
+        self.log.remove(command);
+        if !self.names(command) {
+            #[cfg(verus_keep_ghost)]
+            proof! {
+                assert(repaired(old(self)@.tails, self@.tails, *command, known@));
+            }
+            return;
+        }
+        let mut tails = Vec::new();
+        self.add_tails(None, &mut tails);
+        let mut repaired_tails: Vec<CommandId> = Vec::new();
+        #[cfg_attr(verus_keep_ghost, verus_spec(iter =>
+            invariant
+                iter.seq().unref() == tails@,
+                !known@.contains(*command),
+                forall|c: CommandId| #[trigger] repaired_tails@.contains(c) <==> {
+                    ||| tails@.take(iter.index()).contains(c) && c != *command
+                    ||| tails@.take(iter.index()).contains(*command) && known@.contains(c)
+                },
+        ))]
+        for tail in &tails {
+            #[cfg(verus_keep_ghost)]
+            proof! {
+                lemma_take_push(tails@, iter.index());
+                assert forall|c: CommandId| #[trigger] tails@.take(iter.index() + 1).contains(c)
+                    <==> tails@.take(iter.index()).contains(c) || c == *tail by {
+                    lemma_push_contains(tails@.take(iter.index()), *tail, c);
+                }
+            }
+            if *tail == *command {
+                add_all(known, &mut repaired_tails);
+            } else {
+                add_new(*tail, None, &mut repaired_tails);
+            }
+        }
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            assert(tails@.take(tails@.len() as int) =~= tails@);
+        }
+        self.set_tails(&repaired_tails);
+    }
+}
+
+/// The digest `paths` gives `key`, the first if there are more.
+#[cfg_attr(verus_keep_ghost, verus_spec(r => ensures r == first_for(paths@, key@)))]
+fn path_of(paths: &[(Vec<u8>, Digest32)], key: &[u8]) -> Option<Digest32> {
+    #[cfg_attr(verus_keep_ghost, verus_spec(iter =>
+        invariant
+            iter.seq().unref() == paths@,
+            first_for(paths@.take(iter.index()), key@) is None,
+    ))]
+    for (k, digest) in paths {
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            assert(paths@.take(iter.index() + 1).drop_last() =~= paths@.take(iter.index()));
+            if first_for(paths@.take(iter.index() + 1), key@) is Some {
+                lemma_first_taken(paths@, iter.index() + 1, key@);
+            }
+        }
+        if same_key(k, key) {
+            return Some(*digest);
+        }
+    }
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        assert(paths@.take(paths@.len() as int) =~= paths@);
+    }
+    None
+}
+
+/// Where `key` resumes after a restart: at the last of `members`, its
+/// commands that `records` holds, by identity among those that no other
+/// depends on.
+#[cfg_attr(verus_keep_ghost, verus_spec(r =>
+    requires
+        records.inv(),
+        forall|c: CommandId| #[trigger] members@.contains(c) <==> keyed(records@, key@, c),
+    ensures
+        r.inv(),
+        resumes(records@, key@, r@),
+))]
+fn resumed(records: &CommandSlab, key: &[u8], members: &[CommandId]) -> KeyState {
+    let mut depended: BTreeSet<CommandId> = BTreeSet::new();
+    #[cfg_attr(verus_keep_ghost, verus_spec(iter =>
+        invariant
+            iter.seq().unref() == members@,
+            records.inv(),
+            forall|c: CommandId| #[trigger] members@.contains(c) ==> records@.contains_key(c),
+            btree_set_inv(&depended),
+            forall|d: CommandId| #[trigger] depended@.contains(d)
+                <==> is_depended(records@, members@.take(iter.index()), d),
+    ))]
+    for c in members {
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            lemma_take_push(members@, iter.index());
+            assert(members@.contains(*c));
+            lemma_depended_push(records@, members@.take(iter.index()), *c);
+        }
+        if let Some(r) = records.get(c) {
+            add_to(&r.deps, &mut depended);
+        }
+    }
+    let mut last: Option<CommandId> = None;
+    #[cfg_attr(verus_keep_ghost, verus_spec(iter =>
+        invariant
+            iter.seq().unref() == members@,
+            btree_set_inv(&depended),
+            match last {
+                Some(last) => {
+                    &&& members@.contains(last) && !depended@.contains(last)
+                    &&& forall|c: CommandId| #[trigger] members@.take(iter.index()).contains(c)
+                        ==> depended@.contains(c) || c == last || c.cmp_spec(&last) is Less
+                },
+                None => forall|c: CommandId| #[trigger] members@.take(iter.index()).contains(c)
+                    ==> depended@.contains(c),
+            },
+    ))]
+    for c in members {
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            lemma_take_push(members@, iter.index());
+            assert(members@.contains(*c));
+            lemma_listed_push(members@.take(iter.index()), *c);
+            if let Some(before) = last {
+                lemma_less(before, *c, *c);
+                assert forall|x: CommandId| x.cmp_spec(&before) is Less
+                    && before.cmp_spec(c) is Less implies #[trigger] x.cmp_spec(c) is Less by {
+                    lemma_less(x, before, *c);
+                }
+            }
+        }
+        let later = match &last {
+            Some(last) => *last < *c,
+            None => true,
+        };
+        if later && !depended.contains(c) {
+            last = Some(*c);
+        }
+    }
+    let mut state = KeyState::new();
+    if let Some(at) = last {
+        let path = match records.get(&at) {
+            Some(r) => path_of(&r.paths, key),
+            None => None,
+        };
+        if let Some(digest) = path {
+            state.log = PathLog::resumed(digest);
+        }
+        state.last = Some(at);
+    }
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        assert(members@.take(members@.len() as int) =~= members@);
+        lemma_resumes(records@, key@, members@, state@);
+    }
+    state
+}
+
+/// Put each of `commands` in `set`.
+#[cfg_attr(verus_keep_ghost, verus_spec(
+    requires
+        btree_set_inv(old(set)),
+    ensures
+        btree_set_inv(final(set)),
+        final(set)@ == old(set)@.union(commands@.to_set()),
+))]
+fn add_to(commands: &[CommandId], set: &mut BTreeSet<CommandId>) {
+    #[cfg_attr(verus_keep_ghost, verus_spec(iter =>
+        invariant
+            iter.seq().unref() == commands@,
+            btree_set_inv(set),
+            set@ =~= old(set)@.union(commands@.take(iter.index()).to_set()),
+    ))]
+    for command in commands {
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            lemma_take_next(commands@, iter.index());
+        }
+        set.insert(*command);
+    }
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        assert(commands@.take(commands@.len() as int) =~= commands@);
+    }
+}
+
+/// Put `command` among the members of each of `keys`.
+#[cfg_attr(verus_keep_ghost, verus_spec(
+    ensures
+        joined(old(members)@, final(members)@, command, keys@),
+))]
+fn add_member(members: &mut KeyMap<Vec<CommandId>>, command: CommandId, keys: &[Vec<u8>]) {
+    #[cfg_attr(verus_keep_ghost, verus_spec(iter =>
+        invariant
+            iter.seq().unref() == keys@,
+            joined(old(members)@, members@, command, keys@.take(iter.index())),
+    ))]
+    for key in keys {
+        #[cfg(verus_keep_ghost)]
+        proof_decl! {
+            let ghost before = members@;
+        }
+        match members.get_mut(key) {
+            Some(of_key) => of_key.push(command),
+            None => members.insert(copied(key), alloc::vec![command]),
+        }
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            lemma_joined_one_more(old(members)@, before, members@, command, keys@, iter.index());
+        }
+    }
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        assert(keys@.take(keys@.len() as int) =~= keys@);
+    }
+}
+
+/// Whether `keys` has `key`.
+#[cfg_attr(verus_keep_ghost, verus_spec(r => ensures r == names(keys@, key@)))]
+fn has_key(keys: &[Vec<u8>], key: &[u8]) -> bool {
+    #[cfg_attr(verus_keep_ghost, verus_spec(iter =>
+        invariant
+            iter.seq().unref() == keys@,
+            forall|i: int| 0 <= i < iter.index() ==> (#[trigger] keys@[i])@ != key@,
+    ))]
+    for k in keys {
+        if same_key(k, key) {
+            #[cfg(verus_keep_ghost)]
+            proof! {
+                assert(keys@[iter.index()]@ == key@);
+            }
+            return true;
+        }
+    }
+    false
+}
+
+/// Append `command` to `out` unless it is there, or is `except`.
+#[cfg_attr(verus_keep_ghost, verus_spec(
+    ensures
+        forall|c: CommandId| #[trigger] final(out)@.contains(c) <==> old(out)@.contains(c)
+            || c == command && Some(c) != except,
+        old(out)@.no_duplicates() ==> final(out)@.no_duplicates(),
+))]
+fn add_new(command: CommandId, except: Option<CommandId>, out: &mut Vec<CommandId>) {
+    if Some(command) == except || out.contains(&command) {
+        return;
+    }
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        assert forall|c: CommandId| #[trigger] out@.push(command).contains(c)
+            <==> out@.contains(c) || c == command by {
+            lemma_push_contains(out@, command, c);
+        }
+    }
+    out.push(command);
+}
+
+/// Append each of `commands` to `out` unless it is there.
+#[cfg_attr(verus_keep_ghost, verus_spec(
+    ensures
+        forall|c: CommandId| #[trigger] final(out)@.contains(c) <==> old(out)@.contains(c)
+            || commands@.contains(c),
+        old(out)@.no_duplicates() ==> final(out)@.no_duplicates(),
+))]
+fn add_all(commands: &[CommandId], out: &mut Vec<CommandId>) {
+    #[cfg_attr(verus_keep_ghost, verus_spec(iter =>
+        invariant
+            iter.seq().unref() == commands@,
+            forall|c: CommandId| #[trigger] out@.contains(c) <==> old(out)@.contains(c)
+                || commands@.take(iter.index()).contains(c),
+            old(out)@.no_duplicates() ==> out@.no_duplicates(),
+    ))]
+    for command in commands {
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            lemma_take_push(commands@, iter.index());
+            assert forall|c: CommandId| #[trigger] commands@.take(iter.index() + 1).contains(c)
+                <==> commands@.take(iter.index()).contains(c) || c == *command by {
+                lemma_push_contains(commands@.take(iter.index()), *command, c);
+            }
+        }
+        add_new(*command, None, out);
+    }
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        assert(commands@.take(commands@.len() as int) =~= commands@);
+    }
+}
+
+/// A copy of `key`.
+#[cfg_attr(verus_keep_ghost, verus_spec(r => ensures r@ == key@))]
+fn copied(key: &[u8]) -> Vec<u8> {
+    let mut copy = Vec::with_capacity(key.len());
+    copy.extend_from_slice(key);
+    copy
+}
+
+/// A copy of `deps`.
+#[cfg_attr(verus_keep_ghost, verus_spec(r => ensures r@ == deps@))]
+fn copied_deps(deps: &[CommandId]) -> Vec<CommandId> {
+    let mut copy = Vec::with_capacity(deps.len());
+    copy.extend_from_slice(deps);
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        assert(copy@ =~= deps@);
+    }
+    copy
+}
+
+/// A copy of `paths`.
+#[cfg_attr(verus_keep_ghost, verus_spec(r => ensures same_paths(paths@, r@)))]
+fn copied_paths(paths: &[(Vec<u8>, Digest32)]) -> Vec<(Vec<u8>, Digest32)> {
+    let mut copy = Vec::with_capacity(paths.len());
+    #[cfg_attr(verus_keep_ghost, verus_spec(iter =>
+        invariant
+            iter.seq().unref() == paths@,
+            same_paths(paths@.take(iter.index()), copy@),
+    ))]
+    for (key, digest) in paths {
+        copy.push((copied(key), *digest));
+    }
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        assert(paths@.take(paths@.len() as int) =~= paths@);
+    }
+    copy
+}
+
+/// The state of `key`, made if no command touched it.
+#[cfg_attr(verus_keep_ghost, verus_spec(r =>
+    requires
+        old(keys)@.contains_key(key@) ==> old(keys)@[key@].inv(),
+    ensures
+        r.inv(),
+        r@ == if old(keys)@.contains_key(key@) { old(keys)@[key@]@ } else { Key::none() },
+        final(keys)@ == old(keys)@.insert(key@, *final(r)),
+))]
+fn key_state<'a>(keys: &'a mut KeyMap<KeyState>, key: &[u8]) -> &'a mut KeyState {
+    if keys.get(key).is_none() {
+        keys.insert(copied(key), KeyState::new());
+    }
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        assert(forall|state: KeyState| keys@.insert(key@, state) =~= old(keys)@.insert(key@, state));
+    }
+    keys.get_mut(key).expect("made above")
 }
 
 /// A bounded table admits new work up to its capacity less one part in
@@ -189,40 +750,19 @@ struct KeyState {
 /// costs that voter's report for a campaign. What the reserve keeps is
 /// that a voter admitted to its limit and holding one window still
 /// reports; a window of two pages would not.
+#[cfg_attr(verus_keep_ghost, verus_verify)]
 pub const RECOVERY_RESERVE_PARTS: usize = 8;
 
-/// How far an initialization may fill the table.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Room {
-    /// New admission: up to the capacity less the recovery reserve.
-    Admission,
-    /// A command whose turn has come: the reserve too, and one past it.
-    Reserve,
-    /// Recovery work, which the largest Sync and catch-up page bound.
-    Unbounded,
-    /// A command catch-up installs decided: unbounded, and not appended to
-    /// the path logs (task-d67). Its place is in a leader's prefix, which
-    /// the next synchronization's digest covers; appended, it stayed in the
-    /// suffix after it retired.
-    Installed,
-    /// A relayed command (task-d102, task-d100's step B): bounded as
-    /// `room` says, and not appended to the path logs. It is never
-    /// pre-accepted here, so its place is not in this replica's suffix:
-    /// its adoption is a synchronization of a command outside the suffix
-    /// (design Section 4.1).
-    Relayed(RelayRoom),
-}
-
-/// How much of the table a relayed command may take (task-d102): the
-/// same rule a submission's initialization follows, which the follower
-/// decides ([`CommandTable::initialize_relayed`]).
+/// How far an initialization may fill the table. For a relayed command the
+/// follower decides, by the rule a submission's initialization follows
+/// ([`CommandTable::initialize_relayed`], task-d102).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RelayRoom {
     /// New admission: up to the capacity less the recovery reserve.
     Admission,
     /// A command whose turn has come: the reserve too, and one past it.
     Reserve,
-    /// Recovery work, which the largest Sync bounds.
+    /// Recovery work, which the largest Sync and catch-up page bound.
     Unbounded,
 }
 
@@ -269,9 +809,10 @@ pub struct TableWaits {
 /// a row or an image, and nothing holds one past the call that read it.
 /// Every walk a caller sees is in identity order ([`CommandSlab::iter`]),
 /// so `digest.rs`'s rule holds.
+#[cfg_attr(verus_keep_ghost, verus_verify)]
 #[derive(Clone, Debug)]
 struct CommandSlab {
-    index: DigestMap<CommandId, u32>,
+    index: CommandMap<u32>,
     slots: Vec<(CommandId, CommandRecord)>,
 }
 
@@ -281,76 +822,147 @@ impl Default for CommandSlab {
     }
 }
 
+#[cfg_attr(verus_keep_ghost, verus_verify)]
 impl CommandSlab {
+    #[cfg_attr(verus_keep_ghost, verus_spec(r =>
+        ensures
+            r.inv(),
+            r@ == Records::empty(),
+    ))]
     fn new() -> Self {
-        Self {
-            index: digest::map(),
+        let slab = Self {
+            index: CommandMap::new(),
             slots: Vec::new(),
+        };
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            assert(slab@ =~= Records::empty());
         }
+        slab
     }
 
+    #[cfg_attr(verus_keep_ghost, verus_spec(r =>
+        requires
+            self.inv(),
+        ensures
+            r == (if self@.contains_key(*command) { Some(&self@[*command]) } else { None }),
+    ))]
     fn get(&self, command: &CommandId) -> Option<&CommandRecord> {
-        let &slot = self.index.get(command)?;
+        let slot = *self.index.get(command)?;
         Some(&self.slots[slot as usize].1)
     }
 
+    #[cfg_attr(verus_keep_ghost, verus_spec(r =>
+        requires
+            old(self).inv(),
+        ensures
+            final(self).inv(),
+            match r {
+                Some(record) => old(self)@.contains_key(*command)
+                    && *record == old(self)@[*command]
+                    && final(self)@ == old(self)@.insert(*command, *final(record)),
+                None => !old(self)@.contains_key(*command) && *final(self) == *old(self),
+            },
+    ))]
     fn get_mut(&mut self, command: &CommandId) -> Option<&mut CommandRecord> {
-        let &slot = self.index.get(command)?;
+        let slot = *self.index.get(command)?;
         Some(&mut self.slots[slot as usize].1)
     }
 
+    #[cfg_attr(verus_keep_ghost, verus_spec(r =>
+        ensures r == self@.contains_key(*command),
+    ))]
     fn contains_key(&self, command: &CommandId) -> bool {
         self.index.contains_key(command)
     }
 
     /// Append `command`'s record and index it.
-    fn push(&mut self, command: CommandId, record: CommandRecord) -> u32 {
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        requires
+            old(self).inv(),
+            !old(self)@.contains_key(command),
+            old(self)@.len() <= u32::MAX,
+        ensures
+            final(self).inv(),
+            final(self)@ == old(self)@.insert(command, record),
+    ))]
+    fn push(&mut self, command: CommandId, record: CommandRecord) {
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            lemma_slab_len(*self);
+        }
         let slot = u32::try_from(self.slots.len()).expect("fewer than 2^32 records");
         self.slots.push((command, record));
         self.index.insert(command, slot);
-        slot
-    }
-
-    fn insert(&mut self, command: CommandId, record: CommandRecord) -> Option<CommandRecord> {
-        match self.index.get(&command) {
-            Some(&slot) => Some(core::mem::replace(&mut self.slots[slot as usize].1, record)),
-            None => {
-                self.push(command, record);
-                None
-            }
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            assert(self@ =~= old(self)@.insert(command, record));
         }
     }
 
-    fn or_insert_with(
-        &mut self,
-        command: CommandId,
-        f: impl FnOnce() -> CommandRecord,
-    ) -> &mut CommandRecord {
-        let slot = match self.index.get(&command) {
-            Some(&slot) => slot,
-            None => self.push(command, f()),
-        };
-        &mut self.slots[slot as usize].1
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        requires
+            old(self).inv(),
+            old(self)@.len() <= u32::MAX,
+        ensures
+            final(self).inv(),
+            final(self)@ == old(self)@.insert(command, record),
+    ))]
+    fn insert(&mut self, command: CommandId, record: CommandRecord) {
+        match self.get_mut(&command) {
+            Some(held) => *held = record,
+            None => self.push(command, record),
+        }
     }
 
     /// Remove `command`'s record: the last record takes its place.
+    #[cfg_attr(verus_keep_ghost, verus_spec(r =>
+        requires
+            old(self).inv(),
+        ensures
+            final(self).inv(),
+            final(self)@ == old(self)@.remove(*command),
+            r == (if old(self)@.contains_key(*command) { Some(old(self)@[*command]) } else { None }),
+    ))]
     fn remove(&mut self, command: &CommandId) -> Option<CommandRecord> {
-        let slot = self.index.remove(command)? as usize;
-        let (_, record) = self.slots.swap_remove(slot);
-        if let Some((moved, _)) = self.slots.get(slot) {
-            self.index.insert(*moved, slot as u32);
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            lemma_slab_len(*self);
+        }
+        let slot = self.index.remove(command)?;
+        let (_, record) = self.slots.swap_remove(slot as usize);
+        if let Some((moved, _)) = self.slots.get(slot as usize) {
+            self.index.insert(*moved, slot);
+        }
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            assert(self@ =~= old(self)@.remove(*command));
         }
         Some(record)
     }
 
+    #[cfg_attr(verus_keep_ghost, verus_spec(r =>
+        requires self.inv(),
+        ensures r == self@.len(),
+    ))]
     fn len(&self) -> usize {
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            lemma_slab_len(*self);
+        }
         self.slots.len()
     }
 
+    #[cfg_attr(verus_keep_ghost, verus_spec(r =>
+        requires self.inv(),
+        ensures r == (self@.len() == 0),
+    ))]
     fn is_empty(&self) -> bool {
-        self.slots.is_empty()
+        self.len() == 0
     }
+}
 
+impl CommandSlab {
     /// Every record in identity order, as the ordered map this slab
     /// replaced gave them: what a caller sees, or acts on in turn, is
     /// never in slot order (task-d128). A cold path's cost: one sort.
@@ -373,13 +985,14 @@ impl CommandSlab {
 }
 
 /// The command table of one replica in one domain.
-#[derive(Clone, Debug, Default)]
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[derive(Clone, Debug)]
 pub struct CommandTable {
     records: CommandSlab,
-    keys: BTreeMap<Vec<u8>, KeyState>,
+    keys: KeyMap<KeyState>,
     /// Commands retired after executing: what this replica still
     /// remembers having executed, for the dependency guards.
-    executed: DigestSet<CommandId>,
+    executed: CommandSet,
     /// The same commands in the order they were retired, so the oldest
     /// is the one dropped when the memory reaches its bound.
     retired: VecDeque<CommandId>,
@@ -395,7 +1008,7 @@ pub struct CommandTable {
     /// treated it as work still to do -- a placeholder, a payload to
     /// fetch, a table filling with history. So that answer is kept for
     /// every command, at the cost of one identity each.
-    history: DigestSet<CommandId>,
+    history: CommandSet,
     /// The commands of `history` whose record was a nothing when they
     /// retired (task-d121): the tombstone a submission of one is refused
     /// from as decided. Written at the retirement of an executed nothing,
@@ -403,7 +1016,7 @@ pub struct CommandTable {
     /// dependency rows are gone ([`CommandTable::restore_retired_nothing`],
     /// #328's item 6), so it says only what was decided. Like `history`,
     /// one identity each, never pruned.
-    nothing_retired: DigestSet<CommandId>,
+    nothing_retired: CommandSet,
     /// The last `capacity` commands retired, in the order they were: the
     /// window a recovery report still names (task-d05).
     ///
@@ -412,7 +1025,7 @@ pub struct CommandTable {
     /// grow with the keys; a report bounded by them grew with them.
     recent: VecDeque<CommandId>,
     /// The same commands, for lookup.
-    recent_set: DigestSet<CommandId>,
+    recent_set: CommandSet,
     capacity: Option<usize>,
     /// The command this replica executed last. With every command on one
     /// key, it is the tail of the order everything executed so far
@@ -439,7 +1052,7 @@ pub struct CommandTable {
     /// Entered where a record reaches ACCEPT ([`CommandTable::accept`],
     /// [`CommandTable::restore`]); left lazily, by
     /// [`CommandTable::in_accept`].
-    accepted: DigestSet<CommandId>,
+    accepted: CommandSet,
     /// Every command whose record is at COMMIT with its payload and every
     /// dependency executed: what the next command to execute is chosen
     /// from (task-d107). Exact: entered only when a record is examined
@@ -461,7 +1074,7 @@ pub struct CommandTable {
     /// waiting on its next dependency not executed; nothing else looks at
     /// them. Left lazily: a waiter restored executed meanwhile is dropped
     /// when its dependency wakes it.
-    waiting: DigestMap<CommandId, Vec<CommandId>>,
+    waiting: CommandMap<Vec<CommandId>>,
     /// How many records hold their payload below EXECUTED (task-d107):
     /// whether this replica holds work it has not executed, without a
     /// walk of the table, whose executed records stay until reclaimed.
@@ -474,7 +1087,7 @@ pub struct CommandTable {
     /// command, retired ones included, the cost `history` already pays
     /// (task-d71). Execution is one order at every voter, so a candidate
     /// reads it for every voter's.
-    execution_order: DigestMap<CommandId, u64>,
+    execution_order: CommandMap<u64>,
     /// How many of `execution_order`'s ordinals this replica's journal
     /// holds the execution of, once its owner tracks it
     /// ([`CommandTable::track_execution_durability`], task-d90). `None`:
@@ -497,66 +1110,79 @@ pub struct CommandTable {
     /// lost group: no execution of these may be counted durable, which
     /// [`CommandTable::executions_durable_except`] asserts. Kept in the
     /// table so the check survives a change of role.
-    executed_over_failed: DigestSet<CommandId>,
+    executed_over_failed: CommandSet,
 }
 
+impl Default for CommandTable {
+    fn default() -> Self {
+        CommandTable::new()
+    }
+}
+
+#[cfg_attr(verus_keep_ghost, verus_verify)]
 impl CommandTable {
     /// Unbounded table.
+    #[cfg_attr(verus_keep_ghost, verus_spec(r =>
+        ensures
+            r.inv(),
+            r@ == Table::none(None),
+    ))]
     pub fn new() -> Self {
-        CommandTable {
-            records: CommandSlab::new(),
-            keys: BTreeMap::new(),
-            executed: digest::set(),
-            retired: VecDeque::new(),
-            history: digest::set(),
-            nothing_retired: digest::set(),
-            recent: VecDeque::new(),
-            recent_set: digest::set(),
-            capacity: None,
-            last_executed: None,
-            unretired: VecDeque::new(),
-            raised: None,
-            moved: None,
-            accepted: digest::set(),
-            ready: BTreeSet::new(),
-            waiting: digest::map(),
-            unexecuted: 0,
-            #[cfg(test)]
-            examined: core::cell::Cell::new(0),
-            execution_order: digest::map(),
-            durable_executions: None,
-            executed_over_failed: digest::set(),
-        }
+        CommandTable::empty(None)
     }
 
     /// A table admitting at most `capacity` records (placeholders included).
+    #[cfg_attr(verus_keep_ghost, verus_spec(r =>
+        ensures
+            r.inv(),
+            r@ == Table::none(Some(capacity)),
+    ))]
     pub fn with_capacity(capacity: usize) -> Self {
-        CommandTable {
+        CommandTable::empty(Some(capacity))
+    }
+
+    #[cfg_attr(verus_keep_ghost, verus_spec(r =>
+        ensures
+            r.inv(),
+            r@ == Table::none(capacity),
+    ))]
+    fn empty(capacity: Option<usize>) -> Self {
+        let table = CommandTable {
             records: CommandSlab::new(),
-            keys: BTreeMap::new(),
-            executed: digest::set(),
+            keys: KeyMap::new(),
+            executed: CommandSet::new(),
             retired: VecDeque::new(),
-            history: digest::set(),
-            nothing_retired: digest::set(),
+            history: CommandSet::new(),
+            nothing_retired: CommandSet::new(),
             recent: VecDeque::new(),
-            recent_set: digest::set(),
-            capacity: Some(capacity),
+            recent_set: CommandSet::new(),
+            capacity,
             last_executed: None,
             unretired: VecDeque::new(),
             raised: None,
             moved: None,
-            accepted: digest::set(),
+            accepted: CommandSet::new(),
             ready: BTreeSet::new(),
-            waiting: digest::map(),
+            waiting: CommandMap::new(),
             unexecuted: 0,
             #[cfg(test)]
             examined: core::cell::Cell::new(0),
-            execution_order: digest::map(),
+            execution_order: CommandMap::new(),
             durable_executions: None,
-            executed_over_failed: digest::set(),
+            executed_over_failed: CommandSet::new(),
+        };
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            assert(table@.records =~= Map::empty());
+            assert(table@.keys =~= Map::empty());
+            assert(open_in(table@.records) =~= Set::empty());
+            assert(table@.recent.to_set() =~= Set::empty());
         }
+        table
     }
+}
 
+impl CommandTable {
     /// Rebuild a table from complete authoritative dependency rows
     /// (design Section 4.7: derived indexes come from the records, never
     /// from receipt order). The conflict index names, per key, the record
@@ -566,89 +1192,287 @@ impl CommandTable {
         capacity: Option<usize>,
         records: impl IntoIterator<Item = (CommandId, CommandRecord)>,
     ) -> Self {
-        let mut table = CommandTable {
-            records: CommandSlab::new(),
-            keys: BTreeMap::new(),
-            executed: digest::set(),
-            retired: VecDeque::new(),
-            history: digest::set(),
-            nothing_retired: digest::set(),
-            recent: VecDeque::new(),
-            recent_set: digest::set(),
-            capacity,
-            last_executed: None,
-            unretired: VecDeque::new(),
-            raised: None,
-            moved: None,
-            accepted: digest::set(),
-            ready: BTreeSet::new(),
-            waiting: digest::map(),
-            unexecuted: 0,
-            #[cfg(test)]
-            examined: core::cell::Cell::new(0),
-            execution_order: digest::map(),
-            durable_executions: None,
-            executed_over_failed: digest::set(),
-        };
-        let mut committed = Vec::new();
-        for (c, r) in records {
-            if r.phase == Phase::Accept {
-                table.accepted.insert(c);
-            }
-            if r.phase == Phase::Commit {
-                committed.push(c);
-            }
-            if r.payload.is_some() && r.phase < Phase::Executed {
-                table.unexecuted += 1;
-            }
-            table.records.insert(c, r);
+        CommandTable::restored(capacity, records.into_iter().collect())
+    }
+}
+
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+impl CommandTable {
+    #[cfg_attr(verus_keep_ghost, verus_spec(r =>
+        requires
+            rows@.len() <= u32::MAX,
+            forall|i: int| 0 <= i < rows@.len() ==> is_sound((#[trigger] rows@[i]).1),
+        ensures
+            r.inv(),
+            r@.is_restored(capacity, rows@),
+    ))]
+    fn restored(capacity: Option<usize>, rows: Vec<(CommandId, CommandRecord)>) -> Self {
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            lemma_rows_held(rows@);
         }
-        // Once every record is in, so each is found ready or waiting on
-        // its first dependency not executed. The executed identities the
-        // boot restores next wake what waits on them.
-        for c in committed {
-            table.examine(c);
+        let mut table = CommandTable::empty(capacity);
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            lemma_empty_table(table, capacity);
         }
-        let mut per_key: BTreeMap<Vec<u8>, Vec<CommandId>> = BTreeMap::new();
-        for (c, r) in table.records.iter() {
-            if r.payload.is_none() {
-                continue;
-            }
-            for key in &r.keys {
-                per_key.entry(key.clone()).or_default().push(*c);
-            }
+        table.take_rows(rows);
+        table.count_rows();
+        #[cfg(verus_keep_ghost)]
+        proof_decl! {
+            let ghost counted = table;
         }
-        for (key, members) in per_key {
-            let depended: alloc::collections::BTreeSet<CommandId> = members
-                .iter()
-                .flat_map(|c| table.records.get(c).expect("restored").deps.iter().copied())
-                .collect();
-            let last = members
-                .iter()
-                .copied()
-                .filter(|c| !depended.contains(c))
-                .max();
-            let mut state = KeyState::default();
-            if let Some(last) = last {
-                let digest = table
-                    .records
-                    .get(&last)
-                    .expect("restored")
-                    .paths
-                    .iter()
-                    .find(|(k, _)| *k == key)
-                    .map(|(_, d)| *d)
-                    .unwrap_or_else(crate::graph::empty_path);
-                state.last = Some(last);
-                state.log = PathLog::resumed(digest);
+        table.index_keys();
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            assert forall|c: CommandId| table.placed(c) by {
+                assert(counted.placed(c));
             }
-            table.keys.insert(key, state);
+            assert forall|c: CommandId| #[trigger] table@.records.contains_key(c)
+                implies is_sound(table@.records[c]) by {
+                let i = choose|i: int| 0 <= i < rows@.len()
+                    && #[trigger] rows@[i] == (c, rows_held(rows@)[c]);
+                assert(is_sound(rows@[i].1));
+            }
         }
         table
     }
 
+    /// Hold each of `rows`, the last of a command's.
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        requires
+            old(self).records.inv(),
+            old(self).records@ == Records::empty(),
+            rows@.len() <= u32::MAX,
+        ensures
+            *final(self) == (CommandTable { records: final(self).records, ..*old(self) }),
+            final(self).records.inv(),
+            final(self).records@ == rows_held(rows@),
+    ))]
+    fn take_rows(&mut self, rows: Vec<(CommandId, CommandRecord)>) {
+        #[cfg_attr(verus_keep_ghost, verus_spec(iter =>
+            invariant
+                iter.seq() == rows@,
+                rows@.len() <= u32::MAX,
+                *self == (CommandTable { records: self.records, ..*old(self) }),
+                self.records.inv(),
+                self.records@ == rows_held(rows@.take(iter.index())),
+        ))]
+        for (c, r) in rows {
+            #[cfg(verus_keep_ghost)]
+            proof! {
+                assert(rows@.take(iter.index() + 1).drop_last() =~= rows@.take(iter.index()));
+                lemma_rows_held(rows@.take(iter.index()));
+            }
+            self.records.insert(c, r);
+        }
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            assert(rows@.take(rows@.len() as int) =~= rows@);
+        }
+    }
+
+    /// Fill in what is counted and looked up beside the records.
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        requires
+            old(self).held(),
+            old(self)@.records.len() <= u32::MAX,
+            old(self).accepted@ == Set::<CommandId>::empty(),
+            old(self).ready@ == Set::<CommandId>::empty(),
+            btree_set_inv(&old(self).ready),
+            old(self).unexecuted == 0,
+        ensures
+            *final(self) == (CommandTable {
+                accepted: final(self).accepted,
+                ready: final(self).ready,
+                waiting: final(self).waiting,
+                unexecuted: final(self).unexecuted,
+                ..*old(self)
+            }),
+            final(self).counts(),
+            forall|c: CommandId| final(self).placed(c),
+    ))]
+    fn count_rows(&mut self) {
+        let mut committed = Vec::new();
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            assert(open_in(Records::empty()) =~= Set::empty());
+        }
+        #[cfg_attr(verus_keep_ghost, verus_spec(iter =>
+            invariant
+                iter.seq().unref() == self.records.slots@,
+                *self == (CommandTable {
+                    accepted: self.accepted,
+                    unexecuted: self.unexecuted,
+                    ..*old(self)
+                }),
+                self.held(),
+                self@.records.len() <= u32::MAX,
+                self.unexecuted == open_in(rows_held(self.records.slots@.take(iter.index()))).len(),
+                forall|c: CommandId| #[trigger] self.accepted@.contains(c)
+                    <==> in_phase(rows_held(self.records.slots@.take(iter.index())), c, Phase::Accept),
+                forall|c: CommandId| #[trigger] committed@.contains(c)
+                    <==> in_phase(rows_held(self.records.slots@.take(iter.index())), c, Phase::Commit),
+        ))]
+        for (c, r) in &self.records.slots {
+            #[cfg(verus_keep_ghost)]
+            proof! {
+                lemma_slot_read(self.records, iter.index());
+                let read = rows_held(self.records.slots@.take(iter.index()));
+                lemma_open_insert(read, *c, *r);
+                vstd::set_lib::lemma_len_subset(open_in(read), read.dom());
+                lemma_listed_push(committed@, *c);
+            }
+            if r.phase == Phase::Accept {
+                self.accepted.insert(*c);
+            }
+            if r.phase == Phase::Commit {
+                committed.push(*c);
+            }
+            if r.payload.is_some() && r.phase < Phase::Executed {
+                self.unexecuted += 1;
+            }
+        }
+        // Once every record is in, so each is found ready or waiting on
+        // its first dependency not executed. The executed identities the
+        // boot restores next wake what waits on them.
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            lemma_slots_are_rows(self.records);
+            assert(committed@.skip(0) =~= committed@);
+        }
+        #[cfg_attr(verus_keep_ghost, verus_spec(iter =>
+            invariant
+                iter.seq() == committed@,
+                *self == (CommandTable {
+                    accepted: self.accepted,
+                    ready: self.ready,
+                    waiting: self.waiting,
+                    unexecuted: self.unexecuted,
+                    ..*old(self)
+                }),
+                self.held(),
+                self.unexecuted == open_in(self@.records).len(),
+                forall|c: CommandId| #[trigger] self.accepted@.contains(c)
+                    <==> in_phase(self@.records, c, Phase::Accept),
+                btree_set_inv(&self.ready),
+                forall|c: CommandId| #[trigger] self.ready@.contains(c) ==> self@.is_ready(c),
+                forall|c: CommandId| #[trigger] in_phase(self@.records, c, Phase::Commit)
+                    ==> self.placed(c) || committed@.skip(iter.index()).contains(c),
+        ))]
+        for c in committed {
+            #[cfg(verus_keep_ghost)]
+            proof! {
+                lemma_skip_next(committed@, iter.index());
+            }
+            self.examine(c);
+        }
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            assert forall|c: CommandId| self.placed(c) by {
+                assert(self@.committed(c) ==> in_phase(self@.records, c, Phase::Commit));
+            }
+        }
+    }
+
+    /// The conflict index of the records held.
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        requires
+            old(self).held(),
+            old(self).keys@ == Map::<Seq<u8>, KeyState>::empty(),
+        ensures
+            *final(self) == (CommandTable { keys: final(self).keys, ..*old(self) }),
+            final(self).keys_hold(),
+            keys_resume(final(self)@.records, final(self)@.keys),
+    ))]
+    fn index_keys(&mut self) {
+        let mut members: KeyMap<Vec<CommandId>> = KeyMap::new();
+        #[cfg_attr(verus_keep_ghost, verus_spec(iter =>
+            invariant
+                iter.seq().unref() == self.records.slots@,
+                self.held(),
+                *self == *old(self),
+                groups(rows_held(self.records.slots@.take(iter.index())), members@),
+        ))]
+        for (c, r) in &self.records.slots {
+            #[cfg(verus_keep_ghost)]
+            proof! {
+                lemma_slot_read(self.records, iter.index());
+            }
+            #[cfg(verus_keep_ghost)]
+            proof_decl! {
+                let ghost before = members@;
+            }
+            if r.payload.is_some() {
+                add_member(&mut members, *c, &r.keys);
+            }
+            #[cfg(verus_keep_ghost)]
+            proof! {
+                lemma_grouped(
+                    rows_held(self.records.slots@.take(iter.index())), *c, *r, before, members@,
+                );
+            }
+        }
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            lemma_slots_are_rows(self.records);
+        }
+        #[cfg(verus_keep_ghost)]
+        proof_decl! {
+            let ghost grouped = members@;
+        }
+        let members = members.into_entries();
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            lemma_entries_group(self@.records, grouped, members@);
+        }
+        #[cfg_attr(verus_keep_ghost, verus_spec(iter =>
+            invariant
+                iter.seq().unref() == members@,
+                *self == (CommandTable { keys: self.keys, ..*old(self) }),
+                self.held(),
+                self.keys_hold(),
+                entries_group(self@.records, members@),
+                forall|key: Seq<u8>| #[trigger] self@.keys.contains_key(key)
+                    <==> entry_names(members@.take(iter.index()), key),
+                forall|key: Seq<u8>| #[trigger] self@.keys.contains_key(key)
+                    ==> resumes(self@.records, key, self@.keys[key]),
+        ))]
+        for (key, of_key) in &members {
+            #[cfg(verus_keep_ghost)]
+            proof! {
+                lemma_entry_read(self@.records, members@, iter.index());
+            }
+            let state = resumed(&self.records, key, of_key);
+            #[cfg(verus_keep_ghost)]
+            proof! {
+                lemma_keys_of(self.keys@, key@, state);
+            }
+            #[cfg(verus_keep_ghost)]
+            proof_decl! {
+                let ghost (before, resumed_at) = (self@.keys, state@);
+            }
+            self.keys.insert(copied(key), state);
+            #[cfg(verus_keep_ghost)]
+            proof! {
+                assert(self@.keys == before.insert(key@, resumed_at));
+                assert(key@ == members@[iter.index()].0@);
+            }
+        }
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            assert(members@.take(members@.len() as int) =~= members@);
+        }
+    }
+
     /// Start (`true`) or stop noting the commands whose record is created
     /// or moves. Stopping forgets what was noted.
+    #[cfg_attr(verus_keep_ghost, verus_spec(        requires
+            old(self).inv(),
+        ensures
+            final(self).inv(),
+            final(self)@ == old(self)@,
+    ))]
     pub fn watch_raises(&mut self, on: bool) {
         match (on, &self.raised) {
             (true, None) => self.raised = Some(BTreeSet::new()),
@@ -658,16 +1482,31 @@ impl CommandTable {
     }
 
     /// The commands noted since the last call, while watching.
+    #[cfg_attr(verus_keep_ghost, verus_spec(        requires
+            old(self).inv(),
+        ensures
+            final(self).inv(),
+            final(self)@ == old(self)@,
+    ))]
     pub fn take_raised(&mut self) -> BTreeSet<CommandId> {
-        self.raised
-            .as_mut()
-            .map(core::mem::take)
-            .unwrap_or_default()
+        match self.raised.take() {
+            Some(raised) => {
+                self.raised = Some(BTreeSet::new());
+                raised
+            }
+            None => BTreeSet::new(),
+        }
     }
 
     /// Start (`true`) or stop noting, for held proposals, the commands
     /// whose record is created or moves (task-d46). Stopping forgets what
     /// was noted.
+    #[cfg_attr(verus_keep_ghost, verus_spec(        requires
+            old(self).inv(),
+        ensures
+            final(self).inv(),
+            final(self)@ == old(self)@,
+    ))]
     pub fn watch_moves(&mut self, on: bool) {
         match (on, &self.moved) {
             (true, None) => self.moved = Some(BTreeSet::new()),
@@ -677,10 +1516,29 @@ impl CommandTable {
     }
 
     /// The commands noted for held proposals since the last call.
+    #[cfg_attr(verus_keep_ghost, verus_spec(        requires
+            old(self).inv(),
+        ensures
+            final(self).inv(),
+            final(self)@ == old(self)@,
+    ))]
     pub fn take_moved(&mut self) -> BTreeSet<CommandId> {
-        self.moved.as_mut().map(core::mem::take).unwrap_or_default()
+        match self.moved.take() {
+            Some(moved) => {
+                self.moved = Some(BTreeSet::new());
+                moved
+            }
+            None => BTreeSet::new(),
+        }
     }
 
+    #[cfg_attr(verus_keep_ghost, verus_spec(        ensures
+            *final(self) == (CommandTable {
+                raised: final(self).raised,
+                moved: final(self).moved,
+                ..*old(self)
+            }),
+    ))]
     fn raise(&mut self, command: CommandId) {
         if let Some(raised) = &mut self.raised {
             raised.insert(command);
@@ -689,37 +1547,78 @@ impl CommandTable {
             moved.insert(command);
         }
     }
+}
 
+impl CommandTable {
     /// Every initialized record.
     pub fn records(&self) -> impl Iterator<Item = (&CommandId, &CommandRecord)> {
         self.records.iter().filter(|(_, r)| r.payload.is_some())
     }
+}
 
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+impl CommandTable {
     /// Whether new admission has no room left: a bounded table admits new
     /// work only up to its capacity less the share reserved for recovery
     /// and catch-up ([`RECOVERY_RESERVE_PARTS`], task-d24).
+    #[cfg_attr(verus_keep_ghost, verus_spec(r =>
+        requires self.held(),
+        ensures r == self@.is_full(),
+    ))]
     fn full(&self) -> bool {
-        self.capacity
-            .is_some_and(|c| self.records.len() >= c - c / RECOVERY_RESERVE_PARTS)
+        match self.capacity {
+            Some(c) => self.records.len() >= c - c / RECOVERY_RESERVE_PARTS,
+            None => false,
+        }
     }
 
     /// A placeholder for a command a Sync selected, let into a full table
     /// as a pulled command is (task-d24): recovery work is what makes room
     /// again, and a placeholder refused under backpressure dropped the
     /// entry silently, so only catch-up could bring it in.
+    #[cfg_attr(verus_keep_ghost, verus_spec(        requires
+            old(self).inv(),
+            old(self)@.has_room(),
+            !old(self)@.history.contains(command),
+        ensures
+            final(self).inv(),
+            expecting(old(self)@, final(self)@, command),
+            steps(old(self)@, Step::Expect { c: command, room: RelayRoom::Unbounded }, final(self)@),
+    ))]
     pub fn expect_beyond_capacity(&mut self, command: CommandId) {
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            lemma_nothing_retired(self@);
+        }
         self.raise(command);
-        self.records.or_insert_with(command, || CommandRecord {
-            phase: Phase::Start,
-            deps: Vec::new(),
-            keys: Vec::new(),
-            payload: None,
-            paths: Vec::new(),
-            synced_seq: None,
-            path: crate::graph::empty_path(),
-        });
+        self.add_placeholder(command);
     }
 
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        requires
+            old(self).inv(),
+            old(self)@.has_room(),
+            !old(self)@.history.contains(command),
+        ensures
+            final(self).inv(),
+            expecting(old(self)@, final(self)@, command),
+    ))]
+    fn add_placeholder(&mut self, command: CommandId) {
+        if self.records.contains_key(&command) {
+            return;
+        }
+        self.records.insert(command, CommandRecord::placeholder());
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            let ghost record = self@.records[command];
+            assert(self@ =~= old(self)@.with(command, record));
+            lemma_open_insert(old(self)@.records, command, record);
+            lemma_undecided_changed(*old(self), *self, command);
+        }
+    }
+}
+
+impl CommandTable {
     /// The commands this table holds undecided: in START, PRE-ACCEPT or
     /// ACCEPT, placeholders included.
     pub fn undecided(&self) -> impl Iterator<Item = &CommandId> {
@@ -728,7 +1627,10 @@ impl CommandTable {
             .filter(|(_, r)| r.phase < Phase::Commit)
             .map(|(c, _)| c)
     }
+}
 
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+impl CommandTable {
     /// Release an undecided record from the table (task-d24), repairing
     /// the conflict index: a key whose latest command it was takes the
     /// released command's own dependencies in its place, those still
@@ -736,40 +1638,104 @@ impl CommandTable {
     /// released one followed. It leaves each key's path log too, so no
     /// later path is hashed through it. A decided record is never
     /// released.
+    #[cfg_attr(verus_keep_ghost, verus_spec(r =>
+        requires
+            old(self).inv(),
+        ensures
+            final(self).inv(),
+            r == (old(self)@.records.contains_key(*command)
+                && rank(old(self)@.records[*command].phase) < rank(Phase::Commit)),
+            !r ==> final(self)@ == old(self)@,
+            r ==> steps(old(self)@, Step::Release { c: *command }, final(self)@),
+    ))]
     pub fn release(&mut self, command: &CommandId) -> bool {
         match self.records.get(command) {
             Some(r) if r.phase < Phase::Commit => {}
             _ => return false,
         }
-        let record = self.records.remove(command).expect("checked");
+        let Some(record) = self.records.remove(command) else {
+            return false;
+        };
         self.accepted.remove(command);
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            lemma_open_remove(old(self)@.records, *command);
+        }
         if record.payload.is_some() {
             self.unexecuted -= 1;
         }
+        let known = self.known_of(&record.deps);
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            lemma_undecided_changed(*old(self), *self, *command);
+        }
+        #[cfg(verus_keep_ghost)]
+        proof_decl! {
+            let ghost gone = *self;
+        }
+        #[cfg_attr(verus_keep_ghost, verus_spec(iter =>
+            invariant
+                iter.seq().unref() == record.keys@,
+                *self == (CommandTable { keys: self.keys, ..gone }),
+                self.keys_hold(),
+                !known@.contains(*command),
+                released_on(
+                    old(self)@.keys, self@.keys, record.keys@.take(iter.index()), *command, known@,
+                ),
+        ))]
         for key in &record.keys {
-            let Some(state) = self.keys.get_mut(key) else {
-                continue;
-            };
-            state.log.remove(command);
-            let tails: Vec<CommandId> =
-                state.last.into_iter().chain(state.also.drain(..)).collect();
-            let mut repaired: Vec<CommandId> = Vec::new();
-            for tail in tails {
-                if tail == *command {
-                    for dep in &record.deps {
-                        let known = self.records.contains_key(dep) || self.history.contains(dep);
-                        if known && !repaired.contains(dep) {
-                            repaired.push(*dep);
-                        }
-                    }
-                } else if !repaired.contains(&tail) {
-                    repaired.push(tail);
-                }
+            #[cfg(verus_keep_ghost)]
+            proof_decl! {
+                let ghost before = self@.keys;
             }
-            state.last = repaired.first().copied();
-            state.also = repaired.into_iter().skip(1).collect();
+            if let Some(state) = self.keys.get_mut(key) {
+                state.release(command, &known);
+            }
+            #[cfg(verus_keep_ghost)]
+            proof! {
+                lemma_released_one_more(
+                    old(self)@.keys, before, self@.keys, record.keys@, iter.index(), *command, known@,
+                );
+            }
+        }
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            assert(record.keys@.take(record.keys@.len() as int) =~= record.keys@);
         }
         true
+    }
+
+    /// Those of `commands` that the table has a record of, or executed.
+    #[cfg_attr(verus_keep_ghost, verus_spec(r =>
+        ensures
+            forall|c: CommandId| #[trigger] r@.contains(c) <==> commands@.contains(c)
+                && (self@.records.contains_key(c) || self@.history.contains(c)),
+    ))]
+    fn known_of(&self, commands: &[CommandId]) -> Vec<CommandId> {
+        let mut known = Vec::new();
+        #[cfg_attr(verus_keep_ghost, verus_spec(iter =>
+            invariant
+                iter.seq().unref() == commands@,
+                forall|c: CommandId| #[trigger] known@.contains(c)
+                    <==> commands@.take(iter.index()).contains(c)
+                        && (self@.records.contains_key(c) || self@.history.contains(c)),
+        ))]
+        for c in commands {
+            #[cfg(verus_keep_ghost)]
+            proof! {
+                lemma_take_push(commands@, iter.index());
+                lemma_listed_push(commands@.take(iter.index()), *c);
+                lemma_listed_push(known@, *c);
+            }
+            if self.records.contains_key(c) || self.history.contains(c) {
+                known.push(*c);
+            }
+        }
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            assert(commands@.take(commands@.len() as int) =~= commands@);
+        }
+        known
     }
 
     /// Retire every executed record, and say how many went.
@@ -792,49 +1758,203 @@ impl CommandTable {
     /// of that window, a report left it out while a candidate still held
     /// it undecided, and the candidate re-proposed a command this replica
     /// had executed (task-d33, protocol_sim row 3, three voters, seed 22).
+    #[cfg_attr(verus_keep_ghost, verus_spec(r =>
+        requires
+            old(self).inv(),
+        ensures
+            final(self).inv(),
+            steps(old(self)@, Step::Retire, final(self)@),
+            none_executed(final(self)@.records),
+            final(self)@.records.len() + r == old(self)@.records.len(),
+    ))]
     pub fn reclaim(&mut self) -> usize {
-        let records = &self.records;
-        let executed_now =
-            |c: &CommandId| records.get(c).is_some_and(|r| r.phase == Phase::Executed);
-        let mut executed: Vec<CommandId> = self
-            .unretired
-            .iter()
-            .copied()
-            .filter(|c| executed_now(c))
-            .collect();
-        // A record restored as executed carries no order of its own; its
-        // rows are the only evidence left, and they go last.
-        let ordered: BTreeSet<CommandId> = executed.iter().copied().collect();
-        executed.extend(
-            records
-                .iter()
-                .filter(|(c, r)| r.phase == Phase::Executed && !ordered.contains(c))
-                .map(|(c, _)| *c),
-        );
+        let executed = self.executed_in_order();
         let mut retired = 0;
-        for command in executed {
-            if self.retire(&command).is_ok() {
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            lemma_nothing_retired(self@);
+            lemma_all_live(self@.records, executed@);
+            lemma_slab_len(self.records);
+            assert(self.records.slots@.len() == self.records.slots.len());
+            assert(executed@.skip(0) =~= executed@);
+        }
+        #[cfg_attr(verus_keep_ghost, verus_spec(iter =>
+            invariant
+                iter.seq().unref() == executed@,
+                executed@.no_duplicates(),
+                executed@.len() <= old(self)@.records.len() <= usize::MAX,
+                self.inv(),
+                retiring(old(self)@, self@),
+                retired == iter.index(),
+                self@.records.len() + retired == old(self)@.records.len(),
+                forall|c: CommandId| #[trigger] in_phase(self@.records, c, Phase::Executed)
+                    <==> executed@.skip(iter.index()).contains(c),
+        ))]
+        for command in &executed {
+            #[cfg(verus_keep_ghost)]
+            proof_decl! {
+                let ghost before = self@;
+            }
+            #[cfg(verus_keep_ghost)]
+            proof! {
+                lemma_skip_next(executed@, iter.index());
+                lemma_skip_unique(executed@, iter.index());
+                assert(in_phase(self@.records, *command, Phase::Executed));
+            }
+            if self.retire(command).is_ok() {
                 retired += 1;
             }
+            #[cfg(verus_keep_ghost)]
+            proof! {
+                lemma_retired_on(old(self)@, before, self@);
+                assert forall|c: CommandId| #[trigger] in_phase(self@.records, c, Phase::Executed)
+                    <==> executed@.skip(iter.index() + 1).contains(c) by {
+                    assert(in_phase(before.records, c, Phase::Executed)
+                        <==> executed@.skip(iter.index()).contains(c));
+                }
+            }
         }
-        let records = &self.records;
-        self.unretired.retain(|c| records.contains_key(c));
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            assert forall|c: CommandId| #[trigger] self@.records.contains_key(c)
+                implies self@.records[c].phase != Phase::Executed by {
+                assert(!in_phase(self@.records, c, Phase::Executed));
+            }
+        }
+        // What is left was retired above.
+        self.unretired.clear();
         retired
+    }
+
+    /// The executed records not retired yet, in the order they executed.
+    #[cfg_attr(verus_keep_ghost, verus_spec(r =>
+        requires
+            self.held(),
+        ensures
+            r@.no_duplicates(),
+            forall|c: CommandId| #[trigger] r@.contains(c) <==> self@.records.contains_key(c)
+                && self@.records[c].phase == Phase::Executed,
+    ))]
+    fn executed_in_order(&self) -> Vec<CommandId> {
+        let mut ordered: BTreeSet<CommandId> = BTreeSet::new();
+        let mut executed: Vec<CommandId> = Vec::new();
+        let mut i = 0;
+        #[cfg_attr(verus_keep_ghost, verus_spec(
+            invariant
+                i <= self.unretired@.len(),
+                self.records.inv(),
+                btree_set_inv(&ordered),
+                executed@.no_duplicates(),
+                executed@.to_set() == ordered@,
+                forall|c: CommandId| #[trigger] executed@.contains(c)
+                    ==> in_phase(self@.records, c, Phase::Executed),
+            decreases self.unretired@.len() - i,
+        ))]
+        while i < self.unretired.len() {
+            let c = &self.unretired[i];
+            i += 1;
+            let is_executed = match self.records.get(c) {
+                Some(r) => r.phase == Phase::Executed,
+                None => false,
+            };
+            #[cfg(verus_keep_ghost)]
+            proof! {
+                lemma_listed_push(executed@, *c);
+            }
+            if is_executed && ordered.insert(*c) {
+                executed.push(*c);
+            }
+        }
+        // A record restored as executed carries no order of its own; its
+        // rows are the only evidence left, and they go last.
+        let mut unordered: Vec<CommandId> = Vec::new();
+        #[cfg_attr(verus_keep_ghost, verus_spec(iter =>
+            invariant
+                iter.seq().unref() == self.records.slots@,
+                self.records.inv(),
+                btree_set_inv(&ordered),
+                unordered@.no_duplicates(),
+                forall|c: CommandId| #[trigger] unordered@.contains(c)
+                    <==> in_phase(
+                        rows_held(self.records.slots@.take(iter.index())), c, Phase::Executed,
+                    ) && !ordered@.contains(c),
+        ))]
+        for (c, r) in &self.records.slots {
+            #[cfg(verus_keep_ghost)]
+            proof! {
+                lemma_slot_read(self.records, iter.index());
+                lemma_listed_push(unordered@, *c);
+            }
+            if r.phase == Phase::Executed && !ordered.contains(c) {
+                unordered.push(*c);
+            }
+        }
+        #[cfg(verus_keep_ghost)]
+        proof_decl! {
+            let ghost (first, unsorted) = (executed@, unordered@);
+        }
+        unordered.sort_unstable();
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            lemma_slots_are_rows(self.records);
+            lemma_same_listed(unsorted, unordered@);
+            lemma_listed_append(first, unordered@);
+        }
+        executed.append(&mut unordered);
+        executed
     }
 
     /// Whether the table holds more than its whole capacity, the reserve
     /// included, after reclaiming what it may.
+    #[cfg_attr(verus_keep_ghost, verus_spec(r =>
+        requires
+            old(self).inv(),
+        ensures
+            final(self).inv(),
+            retiring(old(self)@, final(self)@),
+            final(self)@.records.len() <= old(self)@.records.len(),
+            r == final(self)@.is_over(),
+            r ==> none_executed(final(self)@.records),
+    ))]
     fn at_capacity_after_reclaim(&mut self) -> bool {
-        let at = |t: &Self| t.capacity.is_some_and(|c| t.records.len() > c);
-        if !at(self) {
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            lemma_nothing_retired(self@);
+        }
+        if !self.over() {
             return false;
         }
         self.reclaim();
-        at(self)
+        self.over()
+    }
+
+    #[cfg_attr(verus_keep_ghost, verus_spec(r =>
+        requires self.held(),
+        ensures r == self@.is_over(),
+    ))]
+    fn over(&self) -> bool {
+        match self.capacity {
+            Some(c) => self.records.len() > c,
+            None => false,
+        }
     }
 
     /// Whether the table is full after reclaiming what it may.
+    #[cfg_attr(verus_keep_ghost, verus_spec(r =>
+        requires
+            old(self).inv(),
+        ensures
+            final(self).inv(),
+            retiring(old(self)@, final(self)@),
+            final(self)@.records.len() <= old(self)@.records.len(),
+            r == final(self)@.is_full(),
+            r ==> none_executed(final(self)@.records),
+    ))]
     fn full_after_reclaim(&mut self) -> bool {
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            lemma_nothing_retired(self@);
+        }
         if !self.full() {
             return false;
         }
@@ -844,20 +1964,54 @@ impl CommandTable {
 
     /// Drop the placeholder of `command`, if that is all the table holds
     /// of it (task-d20): a record with a payload is never touched.
+    #[cfg_attr(verus_keep_ghost, verus_spec(r =>
+        requires
+            old(self).inv(),
+        ensures
+            final(self).inv(),
+            steps(old(self)@, Step::ForgetPlaceholder { c: *command, done: r }, final(self)@),
+    ))]
     pub fn forget_placeholder(&mut self, command: &CommandId) -> bool {
         match self.records.get(command) {
-            Some(r) if r.payload.is_none() && r.phase == Phase::Start => {
-                self.records.remove(command);
-                true
-            }
-            _ => false,
+            Some(r) if r.payload.is_none() && r.phase == Phase::Start => {}
+            _ => return false,
         }
+        self.records.remove(command);
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            lemma_open_remove(old(self)@.records, *command);
+            lemma_undecided_changed(*old(self), *self, *command);
+        }
+        true
     }
 
     /// Create a placeholder for a command known by identity only (leader
     /// evidence arrived before the payload). Idempotent; never changes an
     /// initialized record. Refused under backpressure.
+    #[cfg_attr(verus_keep_ghost, verus_spec(r =>
+        requires
+            old(self).inv(),
+            old(self)@.has_room(),
+            !old(self)@.history.contains(command),
+        ensures
+            final(self).inv(),
+            match r {
+                Ok(()) => steps(
+                    old(self)@,
+                    Step::Expect { c: command, room: RelayRoom::Admission },
+                    final(self)@,
+                ),
+                Err(error) => error == InitError::Backpressure
+                    && !old(self)@.records.contains_key(command)
+                    && steps(old(self)@, Step::Retire, final(self)@) && final(self)@.is_full()
+                    && none_executed(final(self)@.records),
+            },
+    ))]
     pub fn expect(&mut self, command: CommandId) -> Result<(), InitError> {
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            lemma_nothing_retired(self@);
+        }
         if self.records.contains_key(&command) {
             return Ok(());
         }
@@ -865,18 +2019,7 @@ impl CommandTable {
             return Err(InitError::Backpressure);
         }
         self.raise(command);
-        self.records.insert(
-            command,
-            CommandRecord {
-                phase: Phase::Start,
-                deps: Vec::new(),
-                keys: Vec::new(),
-                payload: None,
-                paths: Vec::new(),
-                synced_seq: None,
-                path: crate::graph::empty_path(),
-            },
-        );
+        self.add_placeholder(command);
         Ok(())
     }
 
@@ -884,13 +2027,27 @@ impl CommandTable {
     /// from the conflict index and publish the command in the index,
     /// atomically. A repeated initialization with the same payload is
     /// `AlreadyInitialized` and changes nothing.
+    #[cfg_attr(verus_keep_ghost, verus_spec(r =>
+        requires
+            old(self).inv(),
+            old(self)@.has_room(),
+            !old(self)@.history.contains(command),
+            distinct(keys@),
+        ensures
+            final(self).inv(),
+            steps(
+                old(self)@,
+                Step::Initialize { c: command, payload, keys: keys@, room: RelayRoom::Admission, logged: true, result: r },
+                final(self)@,
+            ),
+    ))]
     pub fn initialize(
         &mut self,
         command: CommandId,
         payload: Digest32,
         keys: Vec<Vec<u8>>,
     ) -> Result<Initialized, InitError> {
-        self.initialize_bounded(command, payload, keys, Room::Admission)
+        self.initialize_bounded(command, payload, keys, RelayRoom::Admission, true)
     }
 
     /// [`CommandTable::initialize`] past the table's capacity (task-d09).
@@ -898,13 +2055,27 @@ impl CommandTable {
     /// For recovery work: a command a Sync selected, or one a catch-up
     /// page pulls, which the largest Sync and the largest page bound. The
     /// caller vouches for that; the table cannot tell.
+    #[cfg_attr(verus_keep_ghost, verus_spec(r =>
+        requires
+            old(self).inv(),
+            old(self)@.has_room(),
+            !old(self)@.history.contains(command),
+            distinct(keys@),
+        ensures
+            final(self).inv(),
+            steps(
+                old(self)@,
+                Step::Initialize { c: command, payload, keys: keys@, room: RelayRoom::Unbounded, logged: true, result: r },
+                final(self)@,
+            ),
+    ))]
     pub fn initialize_beyond_capacity(
         &mut self,
         command: CommandId,
         payload: Digest32,
         keys: Vec<Vec<u8>>,
     ) -> Result<Initialized, InitError> {
-        self.initialize_bounded(command, payload, keys, Room::Unbounded)
+        self.initialize_bounded(command, payload, keys, RelayRoom::Unbounded, true)
     }
 
     /// [`CommandTable::initialize`] into the recovery reserve, and one
@@ -919,26 +2090,54 @@ impl CommandTable {
     /// whenever its turn came, the chain of them was bounded only by the
     /// held proposals, eight tables' worth (protocol_sim row 3, five voters,
     /// seed 158).
+    #[cfg_attr(verus_keep_ghost, verus_spec(r =>
+        requires
+            old(self).inv(),
+            old(self)@.has_room(),
+            !old(self)@.history.contains(command),
+            distinct(keys@),
+        ensures
+            final(self).inv(),
+            steps(
+                old(self)@,
+                Step::Initialize { c: command, payload, keys: keys@, room: RelayRoom::Reserve, logged: true, result: r },
+                final(self)@,
+            ),
+    ))]
     pub fn initialize_in_reserve(
         &mut self,
         command: CommandId,
         payload: Digest32,
         keys: Vec<Vec<u8>>,
     ) -> Result<Initialized, InitError> {
-        self.initialize_bounded(command, payload, keys, Room::Reserve)
+        self.initialize_bounded(command, payload, keys, RelayRoom::Reserve, true)
     }
 
     /// [`CommandTable::initialize_beyond_capacity`] for a command catch-up
     /// installs already decided (task-d67): its key's latest moves to it,
     /// and its path logs do not take it. The paths it returns are the
     /// heads it was installed at, which the decision's own replace.
+    #[cfg_attr(verus_keep_ghost, verus_spec(r =>
+        requires
+            old(self).inv(),
+            old(self)@.has_room(),
+            !old(self)@.history.contains(command),
+            distinct(keys@),
+        ensures
+            final(self).inv(),
+            steps(
+                old(self)@,
+                Step::Initialize { c: command, payload, keys: keys@, room: RelayRoom::Unbounded, logged: false, result: r },
+                final(self)@,
+            ),
+    ))]
     pub fn initialize_installed(
         &mut self,
         command: CommandId,
         payload: Digest32,
         keys: Vec<Vec<u8>>,
     ) -> Result<Initialized, InitError> {
-        self.initialize_bounded(command, payload, keys, Room::Installed)
+        self.initialize_bounded(command, payload, keys, RelayRoom::Unbounded, false)
     }
 
     /// [`CommandTable::initialize`] for a relayed command (task-d102,
@@ -949,6 +2148,20 @@ impl CommandTable {
     /// follows it, and its path logs don't take it: its adoption
     /// synchronizes it from outside the suffix. The record is at
     /// PRE-ACCEPT in memory only until that adoption, which writes it.
+    #[cfg_attr(verus_keep_ghost, verus_spec(r =>
+        requires
+            old(self).inv(),
+            old(self)@.has_room(),
+            !old(self)@.history.contains(command),
+            distinct(keys@),
+        ensures
+            final(self).inv(),
+            steps(
+                old(self)@,
+                Step::Initialize { c: command, payload, keys: keys@, room, logged: false, result: r },
+                final(self)@,
+            ),
+    ))]
     pub fn initialize_relayed(
         &mut self,
         command: CommandId,
@@ -956,84 +2169,169 @@ impl CommandTable {
         keys: Vec<Vec<u8>>,
         room: RelayRoom,
     ) -> Result<Initialized, InitError> {
-        self.initialize_bounded(command, payload, keys, Room::Relayed(room))
+        self.initialize_bounded(command, payload, keys, room, false)
     }
 
+    /// Initialize `command` within `room`. Its keys' path logs take it if it
+    /// is `logged`: a command installed decided, or relayed, is none this
+    /// replica pre-accepted, so its place is not in their suffix.
+    #[cfg_attr(verus_keep_ghost, verus_spec(r =>
+        requires
+            old(self).inv(),
+            old(self)@.has_room(),
+            !old(self)@.history.contains(command),
+            distinct(keys@),
+        ensures
+            final(self).inv(),
+            initializing(old(self)@, final(self)@, command, payload, keys@, room, logged, r),
+    ))]
     fn initialize_bounded(
         &mut self,
         command: CommandId,
         payload: Digest32,
         keys: Vec<Vec<u8>>,
-        room: Room,
+        room: RelayRoom,
+        logged: bool,
     ) -> Result<Initialized, InitError> {
+        #[cfg(verus_keep_ghost)]
+        proof_decl! {
+            let ghost mut room_made = *self;
+        }
         match self.records.get(&command) {
-            Some(existing) if existing.payload.is_some() => {
-                return Err(if existing.payload == Some(payload) {
-                    InitError::AlreadyInitialized
-                } else {
-                    InitError::PayloadConflict
-                });
+            Some(existing) => {
+                if let Some(held) = existing.payload {
+                    return Err(if held == payload {
+                        InitError::AlreadyInitialized
+                    } else {
+                        InitError::PayloadConflict
+                    });
+                }
+                // Only a restore holds a placeholder at ACCEPT.
+                self.accepted.remove(&command);
             }
-            Some(_) => {}
             None => {
                 let refused = match room {
-                    Room::Admission | Room::Relayed(RelayRoom::Admission) => {
-                        self.full_after_reclaim()
-                    }
-                    Room::Reserve | Room::Relayed(RelayRoom::Reserve) => {
-                        self.at_capacity_after_reclaim()
-                    }
-                    Room::Unbounded | Room::Installed | Room::Relayed(RelayRoom::Unbounded) => {
-                        false
-                    }
+                    RelayRoom::Admission => self.full_after_reclaim(),
+                    RelayRoom::Reserve => self.at_capacity_after_reclaim(),
+                    RelayRoom::Unbounded => false,
                 };
                 if refused {
                     return Err(InitError::Backpressure);
                 }
-            }
-        }
-        let mut deps = Vec::new();
-        let mut paths = Vec::with_capacity(keys.len());
-        for key in &keys {
-            let state = self.keys.entry(key.clone()).or_default();
-            for tail in state.last.into_iter().chain(state.also.drain(..)) {
-                if tail != command && !deps.contains(&tail) {
-                    deps.push(tail);
+                #[cfg(verus_keep_ghost)]
+                proof! {
+                    room_made = *self;
                 }
             }
-            state.last = Some(command);
-            let digest = if matches!(room, Room::Installed | Room::Relayed(_)) {
-                state.log.install(command)
-            } else {
-                state.log.append(command)
-            };
-            paths.push((key.clone(), digest));
         }
+        let (deps, paths) = self.follow_keys(command, &keys, logged);
         let path = combined_path(&paths);
         self.raise(command);
         // A record with its payload here was refused above: this one is
         // new, or a placeholder taking its payload. A placeholder at
         // COMMIT, which only a restore holds, starts again at PRE-ACCEPT
         // like any other, so its payload never makes it ready here.
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            lemma_open_remove(room_made@.records, command);
+        }
         self.unexecuted += 1;
         self.records.insert(
             command,
             CommandRecord {
                 phase: Phase::PreAccept,
-                deps: deps.clone(),
+                deps: copied_deps(&deps),
                 keys,
                 payload: Some(payload),
-                paths: paths.clone(),
+                paths: copied_paths(&paths),
                 synced_seq: None,
                 path,
             },
         );
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            lemma_open_insert(room_made@.records, command, self@.records[command]);
+            lemma_undecided_changed(room_made, *self, command);
+            lemma_nothing_retired(old(self)@);
+        }
         Ok(Initialized {
             deps,
             paths,
             path,
             payload,
         })
+    }
+
+    /// Make `command` the latest on each of `keys`: what it depends on, and
+    /// each key's path through it, which its log takes if it is `logged`.
+    #[cfg_attr(verus_keep_ghost, verus_spec(r =>
+        requires
+            old(self).keys_hold(),
+            distinct(keys@),
+        ensures
+            final(self).keys_hold(),
+            *final(self) == (CommandTable { keys: final(self).keys, ..*old(self) }),
+            r.0@.no_duplicates(),
+            forall|d: CommandId| #[trigger] r.0@.contains(d)
+                <==> d != command && old(self)@.conflicts(keys@, d),
+            followed_on(old(self)@.keys, final(self)@.keys, keys@, command, logged),
+            paths_through(old(self)@, final(self)@, command, keys@, logged, r.1@),
+    ))]
+    fn follow_keys(
+        &mut self,
+        command: CommandId,
+        keys: &[Vec<u8>],
+        logged: bool,
+    ) -> (Vec<CommandId>, Vec<(Vec<u8>, Digest32)>) {
+        let mut deps = Vec::new();
+        let mut paths = Vec::with_capacity(keys.len());
+        #[cfg_attr(verus_keep_ghost, verus_spec(iter =>
+            invariant
+                iter.seq().unref() == keys@,
+                distinct(keys@),
+                self.keys_hold(),
+                *self == (CommandTable { keys: self.keys, ..*old(self) }),
+                deps@.no_duplicates(),
+                forall|d: CommandId| #[trigger] deps@.contains(d)
+                    <==> d != command && old(self)@.conflicts(keys@.take(iter.index()), d),
+                followed_on(old(self)@.keys, self@.keys, keys@.take(iter.index()), command, logged),
+                paths_through(
+                    old(self)@, self@, command, keys@.take(iter.index()), logged, paths@,
+                ),
+        ))]
+        for key in keys {
+            #[cfg(verus_keep_ghost)]
+            proof_decl! {
+                let ghost (before, paths_before) = (self@, paths@);
+            }
+            #[cfg(verus_keep_ghost)]
+            proof! {
+                lemma_conflicts_push(old(self)@, keys@, iter.index());
+                lemma_not_named_before(keys@, iter.index());
+                assert([command]@ =~= seq![command]);
+            }
+            let state = key_state(&mut self.keys, key);
+            state.add_tails(Some(command), &mut deps);
+            state.set_tails(&[command]);
+            let digest = if logged {
+                state.log.append(command)
+            } else {
+                state.log.install(command)
+            };
+            paths.push((copied(key), digest));
+            #[cfg(verus_keep_ghost)]
+            proof! {
+                assert(paths@.drop_last() =~= paths_before);
+                lemma_followed_one_more(
+                    old(self)@, before, self@, command, keys@, iter.index(), logged, paths_before, paths@,
+                );
+            }
+        }
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            assert(keys@.take(keys@.len() as int) =~= keys@);
+        }
+        (deps, paths)
     }
 
     /// Bind `payload` in place of the admission a command was initialized
@@ -1054,15 +2352,33 @@ impl CommandTable {
     /// digest and the selection names it (task-d14). A committed or
     /// executed record is never rebound. Returns whether the record was
     /// rebound.
+    #[cfg_attr(verus_keep_ghost, verus_spec(r =>
+        requires
+            old(self).inv(),
+        ensures
+            final(self).inv(),
+            steps(old(self)@, Step::Rebind { c: *command, payload, done: r }, final(self)@),
+    ))]
     pub fn rebind(&mut self, command: &CommandId, payload: Digest32) -> bool {
         match self.records.get_mut(command) {
             Some(record) if record.payload.is_some() && record.phase <= Phase::Accept => {
                 record.payload = Some(payload);
-                self.raise(*command);
-                true
             }
-            _ => false,
+            _ => {
+                #[cfg(verus_keep_ghost)]
+                proof! {
+                    assert(self@.records =~= old(self)@.records);
+                }
+                return false;
+            }
         }
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            lemma_open_insert(old(self)@.records, *command, self@.records[*command]);
+            lemma_undecided_changed(*old(self), *self, *command);
+        }
+        self.raise(*command);
+        true
     }
 
     /// Take back an acceptance of an earlier ballot that a Sync did not
@@ -1077,25 +2393,55 @@ impl CommandTable {
     /// about the earlier ballot, and a report labels the record with the
     /// synchronized one, so kept it would let the next selection's
     /// fast-path analysis take the old order as the new ballot's.
+    #[cfg_attr(verus_keep_ghost, verus_spec(r =>
+        requires
+            old(self).inv(),
+        ensures
+            final(self).inv(),
+            steps(old(self)@, Step::Demote { c: *command, done: r }, final(self)@),
+    ))]
     pub fn demote(&mut self, command: &CommandId) -> bool {
         match self.records.get_mut(command) {
             Some(record)
                 if record.payload.is_some()
-                    && matches!(record.phase, Phase::PreAccept | Phase::Accept) =>
+                    && (record.phase == Phase::PreAccept || record.phase == Phase::Accept) =>
             {
                 record.demote();
-                self.accepted.remove(command);
-                true
             }
-            _ => false,
+            _ => {
+                #[cfg(verus_keep_ghost)]
+                proof! {
+                    assert(self@.records =~= old(self)@.records);
+                }
+                return false;
+            }
         }
+        self.accepted.remove(command);
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            lemma_open_insert(old(self)@.records, *command, self@.records[*command]);
+            lemma_undecided_changed(*old(self), *self, *command);
+        }
+        true
     }
 
     /// The path log of `key`, if any command touched it.
+    #[cfg_attr(verus_keep_ghost, verus_spec(r =>
+        requires self.inv(),
+        ensures match r {
+            Some(log) => log.inv() && self@.keys.contains_key(key@) && log@ == self@.keys[key@].log,
+            None => !self@.keys.contains_key(key@),
+        },
+    ))]
     pub fn log(&self, key: &[u8]) -> Option<&PathLog> {
-        self.keys.get(key).map(|k| &k.log)
+        match self.keys.get(key) {
+            Some(state) => Some(&state.log),
+            None => None,
+        }
     }
+}
 
+impl CommandTable {
     /// The pre-acceptances in this replica's path logs the leader has not
     /// ordered (task-d62): how many, pending or set aside, and those set
     /// aside (task-d67), whose leader ordered a later command past them.
@@ -1129,7 +2475,10 @@ impl CommandTable {
             .map(|state| state.log.pending().len())
             .sum()
     }
+}
 
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+impl CommandTable {
     /// The leader ordered `command` at `seqnum` with these per-key path
     /// digests: align this replica's logs so later commands' paths follow
     /// the leader's order (prototype `recordLeaderHash`/`updateLogs`).
@@ -1138,6 +2487,16 @@ impl CommandTable {
     /// is the ballot it holds; a Sync's entry passes none, since its number
     /// is of the ballot it was ordered in, and it never moves a log's
     /// position (task-d68, [`PathLog::sync`]).
+    #[cfg_attr(verus_keep_ghost, verus_spec(        requires
+            old(self).inv(),
+        ensures
+            final(self).inv(),
+            steps(
+                old(self)@,
+                Step::RecordLeaderPath { c: command, seq: seqnum, numbered_in, paths: paths@ },
+                final(self)@,
+            ),
+    ))]
     pub fn record_leader_path(
         &mut self,
         command: CommandId,
@@ -1145,37 +2504,80 @@ impl CommandTable {
         numbered_in: Option<Ballot>,
         paths: &[(Vec<u8>, Digest32)],
     ) {
-        let position = numbered_in.map(|ballot| Position {
-            ballot,
-            seq: seqnum,
-        });
+        // Verus would need a contract for the closure of a `map`.
+        #[allow(clippy::manual_map)]
+        let position = match numbered_in {
+            Some(ballot) => Some(Position {
+                ballot,
+                seq: seqnum,
+            }),
+            None => None,
+        };
         // Initialized, the command was appended to its logs or installed
         // decided; otherwise its synchronization waits for the append.
-        let initialized = self
-            .records
-            .get(&command)
-            .is_some_and(|r| r.payload.is_some());
+        let initialized = self.is_initialized(&command);
+        #[cfg_attr(verus_keep_ghost, verus_spec(iter =>
+            invariant
+                iter.seq().unref() == paths@,
+                *self == (CommandTable { keys: self.keys, ..*old(self) }),
+                self.keys_hold(),
+                old(self).keys_hold(),
+                initialized == old(self)@.initialized(command),
+                position == position_of(numbered_in, seqnum),
+                known_on(
+                    old(self)@.keys, self@.keys, paths@.take(iter.index()), command, position,
+                    initialized,
+                ),
+        ))]
         for (key, digest) in paths {
-            let log = &mut self.keys.entry(key.clone()).or_default().log;
-            if initialized {
-                log.sync(command, position, *digest);
-            } else {
-                log.hold(command, position, *digest);
+            #[cfg(verus_keep_ghost)]
+            proof! {
+                lemma_paths_name_push(paths@, iter.index());
+                lemma_known_next(paths@, iter.index(), command, position, initialized);
             }
+            #[cfg(verus_keep_ghost)]
+            proof_decl! {
+                let ghost before = self@.keys;
+            }
+            let state = key_state(&mut self.keys, key);
+            if initialized {
+                state.log.sync(command, position, *digest);
+            } else {
+                state.log.hold(command, position, *digest);
+            }
+            #[cfg(verus_keep_ghost)]
+            proof! {
+                assert(self@.keys =~= before.insert(key@, self@.keys[key@]));
+            }
+        }
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            assert(paths@.take(paths@.len() as int) =~= paths@);
         }
         // Record the synchronized anchors so the durable row written when
         // the order is adopted carries them: a restored log then resumes
         // where the live one stands.
-        if let Some(record) = self.records.get_mut(&command)
-            && record.synced_seq.is_none_or(|s| seqnum >= s)
-        {
-            record.synced_seq = Some(seqnum);
-            for (key, digest) in paths {
-                match record.paths.iter_mut().find(|(k, _)| k == key) {
-                    Some(entry) => entry.1 = *digest,
-                    None => record.paths.push((key.clone(), *digest)),
+        if let Some(record) = self.records.get_mut(&command) {
+            let newest = match record.synced_seq {
+                Some(held) => seqnum >= held,
+                None => true,
+            };
+            if newest {
+                record.synced_seq = Some(seqnum);
+                record.set_paths(paths);
+            } else {
+                #[cfg(verus_keep_ghost)]
+                proof! {
+                    assert(self@.records =~= old(self)@.records);
                 }
             }
+        }
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            if self@.records.contains_key(command) {
+                lemma_open_insert(old(self)@.records, command, self@.records[command]);
+            }
+            lemma_undecided_changed(*old(self), *self, command);
         }
     }
 
@@ -1183,6 +2585,16 @@ impl CommandTable {
     /// synchronizes its own logs as it is made (task-d68): the head is
     /// unchanged, the suffix stays empty, and a deposed leader carries no
     /// suffix into its follower role. The record is not touched.
+    #[cfg_attr(verus_keep_ghost, verus_spec(        requires
+            old(self).inv(),
+        ensures
+            final(self).inv(),
+            steps(
+                old(self)@,
+                Step::SynchronizeOwn { c: command, at: Position { ballot, seq: seqnum } },
+                final(self)@,
+            ),
+    ))]
     pub fn synchronize_own(&mut self, command: CommandId, ballot: Ballot, seqnum: u64) {
         let Some(record) = self.records.get(&command) else {
             return;
@@ -1191,21 +2603,63 @@ impl CommandTable {
             ballot,
             seq: seqnum,
         });
+        #[cfg_attr(verus_keep_ghost, verus_spec(iter =>
+            invariant
+                iter.seq().unref() == record.paths@,
+                *self == (CommandTable { keys: self.keys, ..*old(self) }),
+                self.keys_hold(),
+                old(self).keys_hold(),
+                synchronized_on(
+                    old(self)@.keys, self@.keys, record.paths@.take(iter.index()), command, position,
+                ),
+        ))]
         for (key, digest) in &record.paths {
+            #[cfg(verus_keep_ghost)]
+            proof! {
+                lemma_known_next(record.paths@, iter.index(), command, position, true);
+            }
+            #[cfg(verus_keep_ghost)]
+            proof_decl! {
+                let ghost before = self@.keys;
+            }
             if let Some(state) = self.keys.get_mut(key) {
                 state.log.sync(command, position, *digest);
             }
+            #[cfg(verus_keep_ghost)]
+            proof! {
+                assert(before.contains_key(key@)
+                    ==> self@.keys =~= before.insert(key@, self@.keys[key@]));
+                assert(self@.keys.dom() =~= before.dom());
+            }
+        }
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            assert(record.paths@.take(record.paths@.len() as int) =~= record.paths@);
         }
     }
 
     /// Current path head of a key (evidence the next command would carry).
+    #[cfg_attr(verus_keep_ghost, verus_spec(r =>
+        requires self.inv(),
+        ensures r == self@.key(key@).log.head(),
+    ))]
     pub fn path_head(&self, key: &[u8]) -> Digest32 {
-        self.keys
-            .get(key)
-            .map_or_else(crate::graph::empty_path, |k| k.log.head())
+        match self.keys.get(key) {
+            Some(state) => state.log.head(),
+            None => crate::graph::empty_path(),
+        }
     }
 
     /// The record, placeholder included.
+    #[cfg_attr(verus_keep_ghost, verus_spec(r =>
+        requires self.inv(),
+        ensures
+            r == (if self@.records.contains_key(*command) {
+                Some(&self@.records[*command])
+            } else {
+                None
+            }),
+    ))]
     pub fn record(&self, command: &CommandId) -> Option<&CommandRecord> {
         self.records.get(command)
     }
@@ -1213,25 +2667,48 @@ impl CommandTable {
     /// Phase of an initialized command; a placeholder reports none. A
     /// command this replica executed and retired reports `Executed`,
     /// however long ago it was retired.
+    #[cfg_attr(verus_keep_ghost, verus_spec(r =>
+        requires self.held(),
+        ensures r == self@.phase_of(*command),
+    ))]
     pub fn phase_of(&self, command: &CommandId) -> Option<Phase> {
         match self.records.get(command) {
-            Some(r) => r.payload.is_some().then_some(r.phase),
-            None => self.history.contains(command).then_some(Phase::Executed),
+            Some(r) if r.payload.is_some() => Some(r.phase),
+            Some(_) => None,
+            None if self.history.contains(command) => Some(Phase::Executed),
+            None => None,
         }
     }
 
     /// Conflicting commands for `keys` as the index sees them now.
+    #[cfg_attr(verus_keep_ghost, verus_spec(r =>
+        requires self.inv(),
+        ensures
+            forall|c: CommandId| #[trigger] r@.contains(c) <==> self@.conflicts(keys@, c),
+            r@.no_duplicates(),
+    ))]
     pub fn conflicts(&self, keys: &[Vec<u8>]) -> Vec<CommandId> {
         let mut out = Vec::new();
+        #[cfg_attr(verus_keep_ghost, verus_spec(iter =>
+            invariant
+                iter.seq().unref() == keys@,
+                self.inv(),
+                out@.no_duplicates(),
+                forall|c: CommandId| #[trigger] out@.contains(c)
+                    <==> self@.conflicts(keys@.take(iter.index()), c),
+        ))]
         for key in keys {
-            let Some(state) = self.keys.get(key) else {
-                continue;
-            };
-            for tail in state.last.iter().chain(&state.also) {
-                if !out.contains(tail) {
-                    out.push(*tail);
-                }
+            #[cfg(verus_keep_ghost)]
+            proof! {
+                lemma_conflicts_push(self@, keys@, iter.index());
             }
+            if let Some(state) = self.keys.get(key) {
+                state.add_tails(None, &mut out);
+            }
+        }
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            assert(keys@.take(keys@.len() as int) =~= keys@);
         }
         out
     }
@@ -1242,23 +2719,71 @@ impl CommandTable {
     /// Phases only advance: a delayed or duplicate ACCEPT for a command
     /// already committed or executed is idempotent and changes neither
     /// the phase nor the dependencies the later phase was reached with.
+    #[cfg_attr(verus_keep_ghost, verus_spec(r =>
+        requires
+            old(self).inv(),
+        ensures
+            final(self).inv(),
+            steps(old(self)@, Step::Accept { c: command, deps: deps@, result: r }, final(self)@),
+    ))]
     pub fn accept(
         &mut self,
         command: CommandId,
         deps: Vec<CommandId>,
     ) -> Result<(), GuardViolation> {
-        if self.phase_of(&command).is_some_and(|p| p > Phase::Accept) {
+        if self.is_decided(&command) {
             return Ok(());
         }
-        guard_accept(&deps, |c| self.phase_of(c))?;
+        self.guard(&deps, Phase::Accept)?;
         let record = self.initialized_mut(&command)?;
         record.deps = deps;
         record.phase = Phase::Accept;
         self.accepted.insert(command);
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            lemma_open_insert(old(self)@.records, command, self@.records[command]);
+            lemma_undecided_changed(*old(self), *self, command);
+        }
         self.raise(command);
         Ok(())
     }
 
+    /// Whether `command` is past ACCEPT here.
+    #[cfg_attr(verus_keep_ghost, verus_spec(r =>
+        requires self.held(),
+        ensures r == self@.has_reached(*command, Phase::Commit),
+    ))]
+    fn is_decided(&self, command: &CommandId) -> bool {
+        match self.phase_of(command) {
+            Some(phase) => phase > Phase::Accept,
+            None => false,
+        }
+    }
+
+    /// The guard of `phase` over `deps`: each has reached it here.
+    #[cfg_attr(verus_keep_ghost, verus_spec(r =>
+        requires
+            self.held(),
+            rank(phase) >= rank(Phase::Accept),
+        ensures
+            r is Ok <==> self@.all_reached(deps@, phase),
+    ))]
+    fn guard(&self, deps: &[CommandId], phase: Phase) -> Result<(), GuardViolation> {
+        let phase_of = specified!((r => ensures r == self@.phase_of(*c))
+            |c: &CommandId| -> Option<Phase> { self.phase_of(c) });
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            lemma_guard(self@, deps@, phase_of, phase);
+        }
+        match phase {
+            Phase::Executed => guard_execute(deps, phase_of),
+            Phase::Commit => guard_commit(deps, phase_of),
+            _ => guard_accept(deps, phase_of),
+        }
+    }
+}
+
+impl CommandTable {
     /// The commands ready to execute, in identity order (task-d107): at
     /// COMMIT with their payload, every dependency executed. The next
     /// command to execute is among them. Costs the ready records, not
@@ -1358,37 +2883,141 @@ impl CommandTable {
     pub(crate) fn take_examined(&self) -> u64 {
         self.examined.replace(0)
     }
+}
 
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+impl CommandTable {
     /// Find `command` ready, or waiting on its first dependency not
     /// executed (task-d107). Nothing for a record not at COMMIT with its
     /// payload: a record reaches COMMIT through [`CommandTable::commit`]
     /// or [`CommandTable::restore`], which examine it.
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        requires
+            old(self).held(),
+            btree_set_inv(&old(self).ready),
+        ensures
+            examined(*old(self), *final(self), command),
+    ))]
     fn examine(&mut self, command: CommandId) {
+        #[cfg(verus_keep_ghost)]
+        proof_decl! {
+            let ghost before = *self;
+        }
         let Some(record) = self.records.get(&command) else {
             return;
         };
         if record.phase != Phase::Commit || record.payload.is_none() {
             return;
         }
-        let blocker = record
-            .deps
-            .iter()
-            .find(|d| self.phase_of(d) != Some(Phase::Executed))
-            .copied();
-        match blocker {
-            Some(dep) => self.waiting.entry(dep).or_default().push(command),
+        match self.first_unexecuted(&record.deps) {
+            Some(dep) => {
+                match self.waiting.get_mut(&dep) {
+                    Some(waiters) => waiters.push(command),
+                    None => {
+                        self.waiting.insert(dep, alloc::vec![command]);
+                    }
+                }
+                #[cfg(verus_keep_ghost)]
+                proof! {
+                    lemma_one_more_waits(before, *self, command, dep);
+                }
+            }
             None => {
                 self.ready.insert(command);
+                #[cfg(verus_keep_ghost)]
+                proof! {
+                    lemma_one_more_ready(before, *self, command);
+                }
             }
         }
     }
 
+    /// The first of `deps` not executed here.
+    #[cfg_attr(verus_keep_ghost, verus_spec(r =>
+        requires
+            self.held(),
+        ensures
+            match r {
+                Some(d) => deps@.contains(d) && !self@.executed(d),
+                None => self@.all_reached(deps@, Phase::Executed),
+            },
+    ))]
+    fn first_unexecuted(&self, deps: &[CommandId]) -> Option<CommandId> {
+        #[cfg_attr(verus_keep_ghost, verus_spec(iter =>
+            invariant
+                iter.seq().unref() == deps@,
+                self.held(),
+                forall|i: int| 0 <= i < iter.index() ==> self@.executed(#[trigger] deps@[i]),
+        ))]
+        for d in deps {
+            match self.phase_of(d) {
+                Some(Phase::Executed) => {}
+                _ => {
+                    #[cfg(verus_keep_ghost)]
+                    proof! {
+                        assert(deps@[iter.index()] == *d);
+                    }
+                    return Some(*d);
+                }
+            }
+        }
+        None
+    }
+
     /// `command` executed: it is no longer ready, and what waited on it
     /// is examined again (task-d107).
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        requires
+            old(self).held(),
+            btree_set_inv(&old(self).ready),
+            old(self)@.executed(*command),
+            forall|c: CommandId| #[trigger] old(self).ready@.contains(c)
+                ==> c == *command || old(self)@.is_ready(c),
+            forall|c: CommandId| #[trigger] old(self)@.committed(c)
+                ==> old(self).ready@.contains(c) || old(self).waits_but(c, *command),
+        ensures
+            *final(self) == (CommandTable {
+                ready: final(self).ready,
+                waiting: final(self).waiting,
+                ..*old(self)
+            }),
+            btree_set_inv(&final(self).ready),
+            forall|c: CommandId| #[trigger] final(self).ready@.contains(c)
+                ==> final(self)@.is_ready(c),
+            forall|c: CommandId| final(self).placed(c),
+    ))]
     fn executed_now(&mut self, command: &CommandId) {
         self.ready.remove(command);
-        if let Some(waiters) = self.waiting.remove(command) {
+        let woken = self.waiting.remove(command);
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            lemma_to_wake(*old(self), *self, *command);
+        }
+        if let Some(waiters) = woken {
+            #[cfg(verus_keep_ghost)]
+            proof! {
+                assert(waiters@.skip(0) =~= waiters@);
+            }
+            #[cfg_attr(verus_keep_ghost, verus_spec(iter =>
+                invariant
+                    iter.seq() == waiters@,
+                    self.held(),
+                    self@ == old(self)@,
+                    *self == (CommandTable {
+                        ready: self.ready,
+                        waiting: self.waiting,
+                        ..*old(self)
+                    }),
+                    btree_set_inv(&self.ready),
+                    forall|c: CommandId| #[trigger] self.ready@.contains(c) ==> self@.is_ready(c),
+                    forall|c: CommandId| #[trigger] self@.committed(c)
+                        ==> self.placed(c) || waiters@.skip(iter.index()).contains(c),
+            ))]
             for waiter in waiters {
+                #[cfg(verus_keep_ghost)]
+                proof! {
+                    lemma_skip_next(waiters@, iter.index());
+                }
                 self.examine(waiter);
             }
         }
@@ -1396,6 +3025,15 @@ impl CommandTable {
 
     /// The commands at ACCEPT, in identity order (task-d46): those the
     /// learner can commit. Costs what is in flight, not the history.
+    #[cfg_attr(verus_keep_ghost, verus_spec(r =>
+        requires
+            old(self).inv(),
+        ensures
+            *final(self) == *old(self),
+            r@.no_duplicates(),
+            forall|c: CommandId| #[trigger] r@.contains(c) <==> old(self)@.records.contains_key(c)
+                && old(self)@.records[c].phase == Phase::Accept,
+    ))]
     pub fn in_accept(&mut self) -> Vec<CommandId> {
         // Kept exact where a record leaves ACCEPT (commit, execute,
         // restore_executed, demote, release), so a pass takes the set
@@ -1403,6 +3041,7 @@ impl CommandTable {
         // records: that check was most of a learning pass under load,
         // since the learner asks on every vote and storage event
         // (task-d60, step 4).
+        #[cfg(not(verus_keep_ghost))]
         debug_assert!(
             {
                 let expected: BTreeSet<&CommandId> = self
@@ -1411,13 +3050,25 @@ impl CommandTable {
                     .filter(|(_, r)| r.phase == Phase::Accept)
                     .map(|(c, _)| c)
                     .collect();
-                let actual: BTreeSet<&CommandId> = self.accepted.iter().collect();
+                let actual: BTreeSet<&CommandId> = self.accepted.as_set().iter().collect();
                 expected == actual
             },
             "the learner's set is not exactly the records at ACCEPT"
         );
-        let mut out: Vec<CommandId> = self.accepted.iter().copied().collect();
-        out.sort();
+        let mut out: Vec<CommandId> = self.accepted.to_vec();
+        #[cfg(verus_keep_ghost)]
+        proof_decl! {
+            let ghost unsorted = out@;
+        }
+        out.sort_unstable();
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            lemma_same_listed(unsorted, out@);
+            assert forall|c: CommandId| #[trigger] out@.contains(c)
+                <==> self.accepted@.contains(c) by {
+                assert(unsorted.to_set().contains(c) <==> unsorted.contains(c));
+            }
+        }
         out
     }
 
@@ -1440,7 +3091,17 @@ impl CommandTable {
     /// history than its dependencies, and a follower whose appends were
     /// the same reached that path over a record the leader's order had
     /// replaced (task-d34, F7: protocol_sim row 10, three voters, seed 52).
+    #[cfg_attr(verus_keep_ghost, verus_spec(        requires
+            old(self).inv(),
+        ensures
+            final(self).inv(),
+            steps(old(self)@, Step::Anchor { key: key@, tails: seq![command] }, final(self)@),
+    ))]
     pub fn anchor(&mut self, key: &[u8], command: CommandId) {
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            assert([command]@ =~= seq![command]);
+        }
         self.anchor_all(key, &[command]);
     }
 
@@ -1448,17 +3109,43 @@ impl CommandTable {
     /// initialized on the key depends on all of them (task-d12). For a new
     /// leader that cannot tell which of its committed tails is the last:
     /// depending on every one of them follows whichever it is.
+    #[cfg_attr(verus_keep_ghost, verus_spec(        requires
+            old(self).inv(),
+        ensures
+            final(self).inv(),
+            steps(old(self)@, Step::Anchor { key: key@, tails: tails@ }, final(self)@),
+    ))]
     pub fn anchor_all(&mut self, key: &[u8], tails: &[CommandId]) {
-        let state = self.keys.entry(key.to_vec()).or_default();
-        state.last = tails.first().copied();
-        state.also = tails.iter().skip(1).copied().collect();
+        let state = key_state(&mut self.keys, key);
+        state.set_tails(tails);
         state.log = PathLog::anchored(tails);
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            assert(self@.keys =~= old(self)@.keys.insert(key@, self@.keys[key@]));
+        }
     }
 
     /// Adopt the leader's order and path evidence for a command
     /// ([`CommandTable::accept`] plus the evidence the proposal or Sync
     /// entry carried): from then on the record reports the leader's path,
     /// which a later recovery compares fast-set evidence against.
+    #[cfg_attr(verus_keep_ghost, verus_spec(r =>
+        requires
+            old(self).inv(),
+        ensures
+            final(self).inv(),
+            steps(
+                old(self)@,
+                Step::Adopt {
+                    c: command,
+                    deps: deps@,
+                    paths: match paths { Some(paths) => Some(paths@), None => None },
+                    path,
+                    result: r,
+                },
+                final(self)@,
+            ),
+    ))]
     pub fn adopt(
         &mut self,
         command: CommandId,
@@ -1467,11 +3154,20 @@ impl CommandTable {
         path: Digest32,
     ) -> Result<(), GuardViolation> {
         self.accept(command, deps)?;
+        #[cfg(verus_keep_ghost)]
+        proof_decl! {
+            let ghost taken = *self;
+        }
         let record = self.initialized_mut(&command)?;
         if let Some(paths) = paths {
-            record.paths = paths.to_vec();
+            record.paths = copied_paths(paths);
         }
         record.path = path;
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            lemma_open_insert(taken@.records, command, self@.records[command]);
+            lemma_undecided_changed(taken, *self, command);
+        }
         Ok(())
     }
 
@@ -1481,23 +3177,52 @@ impl CommandTable {
     /// makes durable (task-d121, #327 review A3): a nothing taken over facts
     /// in memory, with the acceptance then refused, has no row written for
     /// it, and writing one would record an acceptance no ballot made.
+    #[cfg_attr(verus_keep_ghost, verus_spec(r =>
+        requires
+            self.inv(),
+        ensures
+            r == (self@.has_reached(*command, Phase::Commit)
+                || self@.all_reached(deps@, Phase::Accept)),
+    ))]
     pub fn accepts(&self, command: &CommandId, deps: &[CommandId]) -> bool {
-        self.phase_of(command).is_some_and(|p| p > Phase::Accept)
-            || guard_accept(deps, |c| self.phase_of(c)).is_ok()
+        self.is_decided(command) || self.guard(deps, Phase::Accept).is_ok()
     }
 
     /// Mark a learned command (COMMIT), under the source guard. Idempotent
     /// for a command already committed or executed.
+    #[cfg_attr(verus_keep_ghost, verus_spec(r =>
+        requires
+            old(self).inv(),
+        ensures
+            final(self).inv(),
+            steps(old(self)@, Step::Commit { c: command, result: r }, final(self)@),
+    ))]
     pub fn commit(&mut self, command: CommandId) -> Result<(), GuardViolation> {
         let record = self.initialized(&command)?;
         if record.phase >= Phase::Commit {
             return Ok(());
         }
-        let deps = record.deps.clone();
-        guard_commit(&deps, |c| self.phase_of(c))?;
+        self.guard(&record.deps, Phase::Commit)?;
         self.initialized_mut(&command)?.phase = Phase::Commit;
         self.accepted.remove(&command);
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            lemma_open_insert(old(self)@.records, command, self@.records[command]);
+            lemma_commits(*old(self), *self, command);
+        }
+        #[cfg(verus_keep_ghost)]
+        proof_decl! {
+            let ghost decided = *self;
+        }
         self.examine(command);
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            assert forall|c: CommandId| #[trigger] self@.records.contains_key(c)
+                implies self.placed(c) by {
+                assert(decided@.records.contains_key(c));
+                assert(c != command ==> decided.placed(c));
+            }
+        }
         self.raise(command);
         Ok(())
     }
@@ -1509,44 +3234,105 @@ impl CommandTable {
     /// a release build from committing a record below ACCEPT should it
     /// ever go stale, for one lookup a candidate the votes have already
     /// learned rather than one a member (task-d60, step 4; #185 review).
+    #[cfg_attr(verus_keep_ghost, verus_spec(r =>
+        requires
+            old(self).inv(),
+        ensures
+            final(self).inv(),
+            r ==> old(self)@.records.contains_key(command)
+                && old(self)@.records[command].phase == Phase::Accept
+                && steps(old(self)@, Step::Commit { c: command, result: Ok(()) }, final(self)@),
+            !r ==> final(self)@ == old(self)@,
+    ))]
     pub fn commit_accepted(&mut self, command: CommandId) -> bool {
-        let at_accept = self
-            .records
-            .get(&command)
-            .is_some_and(|r| r.phase == Phase::Accept);
+        let at_accept = match self.records.get(&command) {
+            Some(r) => r.phase == Phase::Accept,
+            None => false,
+        };
+        #[cfg(not(verus_keep_ghost))]
         debug_assert!(at_accept, "a learning candidate is not at ACCEPT");
         at_accept && self.commit(command).is_ok()
     }
 
     /// Mark an executed command, under the source guard. Idempotent for a
     /// command already executed.
+    #[cfg_attr(verus_keep_ghost, verus_spec(r =>
+        requires
+            old(self).inv(),
+        ensures
+            final(self).inv(),
+            steps(old(self)@, Step::Execute { c: command, result: r }, final(self)@),
+    ))]
     pub fn execute(&mut self, command: CommandId) -> Result<(), GuardViolation> {
         let record = self.initialized(&command)?;
         if record.phase >= Phase::Executed {
             return Ok(());
         }
-        let deps = record.deps.clone();
-        guard_execute(&deps, |c| self.phase_of(c))?;
+        self.guard(&record.deps, Phase::Executed)?;
         self.initialized_mut(&command)?.phase = Phase::Executed;
         self.accepted.remove(&command);
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            lemma_open_insert(old(self)@.records, command, self@.records[command]);
+            lemma_executes(*old(self), *self, command);
+        }
         self.unexecuted -= 1;
         self.executed_now(&command);
+        #[cfg(verus_keep_ghost)]
+        proof_decl! {
+            let ghost woken = *self;
+        }
         self.last_executed = Some(command);
         self.note_execution(command);
         self.unretired.push_back(command);
         self.raise(command);
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            assert forall|c: CommandId| self.placed(c) by {
+                assert(woken.placed(c));
+            }
+        }
         Ok(())
     }
 
+    /// Give `command` the next place in the order of execution, unless it
+    /// has one.
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        requires
+            old(self).ordered(),
+        ensures
+            final(self).ordered(),
+            *final(self) == (CommandTable {
+                execution_order: final(self).execution_order,
+                ..*old(self)
+            }),
+            final(self)@.order == old(self)@.noting(command),
+    ))]
     fn note_execution(&mut self, command: CommandId) {
-        let next = self.execution_order.len() as u64;
-        self.execution_order.entry(command).or_insert(next);
+        if !self.execution_order.contains_key(&command) {
+            let next = self.execution_order.len() as u64;
+            self.execution_order.insert(command, next);
+        }
     }
 
     /// Count an execution as durable only once its owner says it is
     /// ([`CommandTable::executions_durable_except`], task-d90). Every
     /// execution noted so far counts as durable: a table restored from
     /// rows holds only executions its journal already has.
+    #[cfg_attr(verus_keep_ghost, verus_spec(        requires
+            old(self).inv(),
+        ensures
+            final(self).inv(),
+            final(self)@ == (Table {
+                durable: Some(old(self)@.durable_executions() as u64),
+                ..old(self)@
+            }),
+            steps(
+                old(self)@,
+                Step::Note { durable: final(self)@.durable, nothings: final(self)@.nothings },
+                final(self)@,
+            ),
+    ))]
     pub fn track_execution_durability(&mut self) {
         if self.durable_executions.is_none() {
             self.durable_executions = Some(self.execution_order.len() as u64);
@@ -1556,17 +3342,37 @@ impl CommandTable {
     /// Every execution noted is durable but the last `undurable`
     /// (task-d90). A durable execution stays durable: a smaller count
     /// than one already noted moves nothing. Nothing without tracking.
+    #[cfg_attr(verus_keep_ghost, verus_spec(        requires
+            old(self).inv(),
+        ensures
+            final(self).inv(),
+            final(self)@ == (Table {
+                durable: old(self)@.durable_but(undurable),
+                ..old(self)@
+            }),
+            steps(
+                old(self)@,
+                Step::Note { durable: final(self)@.durable, nothings: final(self)@.nothings },
+                final(self)@,
+            ),
+    ))]
     pub fn executions_durable_except(&mut self, undurable: u64) {
         let noted = self.execution_order.len() as u64;
-        if let Some(durable) = self.durable_executions.as_mut() {
-            *durable = (*durable).max(noted.saturating_sub(undurable));
+        if let Some(durable) = self.durable_executions {
+            let now = noted.saturating_sub(undurable);
+            if now > durable {
+                self.durable_executions = Some(now);
+            }
         }
+        #[cfg(not(verus_keep_ghost))]
         debug_assert!(
             self.executed_over_failed
+                .as_set()
                 .iter()
                 .all(|c| !self.execution_durable(c)),
             "an execution went durable over a row whose batch failed (task-d124): {:?}",
             self.executed_over_failed
+                .as_set()
                 .iter()
                 .filter(|c| self.execution_durable(c))
                 .collect::<Vec<_>>()
@@ -1579,6 +3385,12 @@ impl CommandTable {
     /// and must never be counted durable until a batch writes the row
     /// again ([`CommandTable::row_written`]). Kept with debug assertions
     /// only, for the check in [`CommandTable::executions_durable_except`].
+    #[cfg_attr(verus_keep_ghost, verus_spec(        requires
+            old(self).inv(),
+        ensures
+            final(self).inv(),
+            final(self)@ == old(self)@,
+    ))]
     pub fn row_failed(&mut self, command: CommandId) {
         if cfg!(debug_assertions) && self.execution_undurable(&command) {
             self.executed_over_failed.insert(command);
@@ -1587,6 +3399,12 @@ impl CommandTable {
 
     /// A batch writing a row of `command` is durable: an execution of it
     /// is over a row the journal holds again (task-d124).
+    #[cfg_attr(verus_keep_ghost, verus_spec(        requires
+            old(self).inv(),
+        ensures
+            final(self).inv(),
+            final(self)@ == old(self)@,
+    ))]
     pub fn row_written(&mut self, command: &CommandId) {
         self.executed_over_failed.remove(command);
     }
@@ -1599,27 +3417,49 @@ impl CommandTable {
 
     /// Whether this replica executed `command` and its runtime has not
     /// yet said the execution is durable (task-d90).
+    #[cfg_attr(verus_keep_ghost, verus_spec(r =>
+        ensures
+            r == (self@.order.contains_key(*command)
+                && self@.order[*command] >= self@.durable_executions()),
+    ))]
     fn execution_undurable(&self, command: &CommandId) -> bool {
-        self.execution_order
-            .get(command)
-            .is_some_and(|k| *k >= self.durable_executions())
+        match self.execution_order.get(command) {
+            Some(k) => *k >= self.durable_executions(),
+            None => false,
+        }
     }
 
     /// Whether this replica executed `command` and the execution is
     /// counted durable (task-d90).
+    #[cfg_attr(verus_keep_ghost, verus_spec(r =>
+        ensures
+            r == (self@.order.contains_key(*command)
+                && self@.order[*command] < self@.durable_executions()),
+    ))]
     fn execution_durable(&self, command: &CommandId) -> bool {
-        self.execution_order
-            .get(command)
-            .is_some_and(|k| *k < self.durable_executions())
+        match self.execution_order.get(command) {
+            Some(k) => *k < self.durable_executions(),
+            None => false,
+        }
     }
 
     /// How many executions are durable: all of them without tracking.
+    #[cfg_attr(verus_keep_ghost, verus_spec(r =>
+        ensures r == self@.durable_executions(),
+    ))]
     fn durable_executions(&self) -> u64 {
-        self.durable_executions
-            .unwrap_or(self.execution_order.len() as u64)
+        match self.durable_executions {
+            Some(durable) => durable,
+            None => self.execution_order.len() as u64,
+        }
     }
 
     /// Whether this replica executed `first` before `then` (task-d71).
+    #[cfg_attr(verus_keep_ghost, verus_spec(r =>
+        ensures
+            r == (self@.order.contains_key(*first) && self@.order.contains_key(*then)
+                && self@.order[*first] < self@.order[*then]),
+    ))]
     pub fn executed_before(&self, first: &CommandId, then: &CommandId) -> bool {
         match (
             self.execution_order.get(first),
@@ -1631,6 +3471,8 @@ impl CommandTable {
     }
 
     /// The command this replica executed last, if it remembers one.
+    #[cfg_attr(verus_keep_ghost, verus_spec(r => ensures r == self@.last,
+    ))]
     pub const fn last_executed(&self) -> Option<CommandId> {
         self.last_executed
     }
@@ -1646,21 +3488,81 @@ impl CommandTable {
     /// between two committed ones: then both look last, and nothing here
     /// says which one is, so a command that follows every one of them is
     /// the only safe successor.
+    #[cfg_attr(verus_keep_ghost, verus_spec(r =>
+        requires
+            self.inv(),
+        ensures
+            r@.no_duplicates(),
+            forall|c: CommandId| #[trigger] r@.contains(c) <==> self@.is_committed_tail(key@, c),
+    ))]
     pub fn committed_tails(&self, key: &[u8]) -> Vec<CommandId> {
-        let committed: Vec<(&CommandId, &CommandRecord)> = self
-            .records
-            .iter()
-            .filter(|(_, r)| r.phase == Phase::Commit && r.keys.iter().any(|k| k == key))
-            .collect();
-        let depended: BTreeSet<CommandId> = committed
-            .iter()
-            .flat_map(|(_, r)| r.deps.iter().copied())
-            .collect();
-        committed
-            .into_iter()
-            .map(|(c, _)| *c)
-            .filter(|c| !depended.contains(c))
-            .collect()
+        let mut committed: Vec<CommandId> = Vec::new();
+        let mut depended: BTreeSet<CommandId> = BTreeSet::new();
+        #[cfg_attr(verus_keep_ghost, verus_spec(iter =>
+            invariant
+                iter.seq().unref() == self.records.slots@,
+                self.records.inv(),
+                btree_set_inv(&depended),
+                committed@.no_duplicates(),
+                forall|c: CommandId| #[trigger] committed@.contains(c) <==> committed_on(
+                    rows_held(self.records.slots@.take(iter.index())), key@, c,
+                ),
+                forall|d: CommandId| #[trigger] depended@.contains(d) <==> commit_depends(
+                    rows_held(self.records.slots@.take(iter.index())), key@, d,
+                ),
+        ))]
+        for (c, r) in &self.records.slots {
+            #[cfg(verus_keep_ghost)]
+            proof! {
+                lemma_slot_read(self.records, iter.index());
+                lemma_listed_push(committed@, *c);
+                lemma_commit_depends(
+                    rows_held(self.records.slots@.take(iter.index())), key@, *c, *r,
+                );
+            }
+            if r.phase == Phase::Commit && has_key(&r.keys, key) {
+                committed.push(*c);
+                add_to(&r.deps, &mut depended);
+            }
+        }
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            lemma_slots_are_rows(self.records);
+        }
+        let mut tails: Vec<CommandId> = Vec::new();
+        #[cfg_attr(verus_keep_ghost, verus_spec(iter =>
+            invariant
+                iter.seq().unref() == committed@,
+                btree_set_inv(&depended),
+                committed@.no_duplicates(),
+                tails@.no_duplicates(),
+                forall|c: CommandId| #[trigger] tails@.contains(c)
+                    <==> committed@.take(iter.index()).contains(c) && !depended@.contains(c),
+        ))]
+        for c in &committed {
+            #[cfg(verus_keep_ghost)]
+            proof! {
+                lemma_take_push(committed@, iter.index());
+                lemma_not_taken(committed@, iter.index());
+                lemma_listed_push(committed@.take(iter.index()), *c);
+                lemma_listed_push(tails@, *c);
+            }
+            if !depended.contains(c) {
+                tails.push(*c);
+            }
+        }
+        #[cfg(verus_keep_ghost)]
+        proof_decl! {
+            let ghost unsorted = tails@;
+        }
+        tails.sort_unstable();
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            assert(committed@.take(committed@.len() as int) =~= committed@);
+            lemma_same_listed(unsorted, tails@);
+            lemma_committed_tails(self@, key@);
+        }
+        tails
     }
 
     /// Mark a command executed from durable evidence (its executed identity
@@ -1677,10 +3579,22 @@ impl CommandTable {
     /// hid the execution -- `phase_of` answered none -- and a selection
     /// that named the command asked its payload for ever, since taking the
     /// payload of a command executed here initializes nothing.
+    #[cfg_attr(verus_keep_ghost, verus_spec(        requires
+            old(self).inv(),
+        ensures
+            final(self).inv(),
+            steps(old(self)@, Step::RestoreExecuted { c: *command }, final(self)@),
+    ))]
     pub fn restore_executed(&mut self, command: &CommandId) {
         self.last_executed = Some(*command);
         self.note_execution(*command);
         self.raise(*command);
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            let ghost record = CommandRecord { phase: Phase::Executed, ..self@.records[*command] };
+            lemma_open_insert(old(self)@.records, *command, record);
+            lemma_open_remove(old(self)@.records, *command);
+        }
         match self.records.get_mut(command) {
             Some(r) if r.payload.is_some() => {
                 if r.phase != Phase::Executed {
@@ -1690,14 +3604,25 @@ impl CommandTable {
                     self.unretired.push_back(*command);
                 }
             }
-            Some(r) if r.phase == Phase::Start => {
-                self.records.remove(command);
+            held => {
+                if held.is_some() {
+                    self.records.remove(command);
+                    self.accepted.remove(command);
+                }
                 self.history.insert(*command);
             }
-            Some(_) => {}
-            None => {
-                self.history.insert(*command);
+        }
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            if old(self)@.executed(*command) {
+                assert(self@.records =~= old(self)@.records);
             }
+            assert(self@.records =~= if old(self)@.initialized(*command) {
+                old(self)@.records.insert(*command, self@.records[*command])
+            } else {
+                old(self)@.records.remove(*command)
+            });
+            lemma_executes(*old(self), *self, *command);
         }
         self.executed_now(command);
     }
@@ -1742,71 +3667,325 @@ impl CommandTable {
     /// `capacity` retirements and every key's latest remembers every
     /// command a leader can still name. An unbounded table keeps them all,
     /// which is what unbounded means.
+    #[cfg_attr(verus_keep_ghost, verus_spec(r =>
+        requires
+            old(self).inv(),
+        ensures
+            final(self).inv(),
+            retired_one(old(self)@, final(self)@, *command, r),
+            r is Ok ==> steps(old(self)@, Step::Retire, final(self)@),
+            r is Err ==> final(self)@ == old(self)@,
+    ))]
     pub fn retire(&mut self, command: &CommandId) -> Result<(), RetireError> {
-        let (keys, nothing) = match self.records.get(command) {
+        match self.records.get(command) {
             None => return Err(RetireError::Unknown),
             Some(r) if r.phase != Phase::Executed => {
                 return Err(RetireError::NotExecuted(r.phase));
             }
-            Some(r) => (r.keys.clone(), r.is_nothing()),
-        };
-        self.records.remove(command);
-        // Reclaiming retires from the front and catch-up right after
-        // executing, from the back; anything else is a scan of records
-        // executed and not retired, which the table's capacity bounds.
-        if self.unretired.front() == Some(command) {
-            self.unretired.pop_front();
-        } else if self.unretired.back() == Some(command) {
-            self.unretired.pop_back();
-        } else if let Some(i) = self.unretired.iter().position(|c| c == command) {
-            self.unretired.remove(i);
+            Some(_) => {}
         }
+        let Some(record) = self.records.remove(command) else {
+            return Err(RetireError::Unknown);
+        };
+        self.forget_unretired(command);
         self.raise(*command);
-        for key in &keys {
+        #[cfg(verus_keep_ghost)]
+        proof_decl! {
+            let ghost gone = *self;
+        }
+        #[cfg_attr(verus_keep_ghost, verus_spec(iter =>
+            invariant
+                iter.seq().unref() == record.keys@,
+                self.keys_hold(),
+                *self == (CommandTable { keys: self.keys, ..gone }),
+                forgotten_on(
+                    old(self)@.keys, self@.keys, record.keys@.take(iter.index()), *command,
+                ),
+        ))]
+        for key in &record.keys {
+            #[cfg(verus_keep_ghost)]
+            proof! {
+                lemma_forgotten_next(record.keys@, iter.index(), *command);
+            }
+            #[cfg(verus_keep_ghost)]
+            proof_decl! {
+                let ghost before = self@.keys;
+            }
             if let Some(state) = self.keys.get_mut(key) {
                 state.log.forget(command);
             }
+            #[cfg(verus_keep_ghost)]
+            proof! {
+                assert(before.contains_key(key@)
+                    ==> self@.keys =~= before.insert(key@, self@.keys[key@]));
+                assert(self@.keys.dom() =~= before.dom());
+            }
+        }
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            assert(record.keys@.take(record.keys@.len() as int) =~= record.keys@);
         }
         self.history.insert(*command);
-        if nothing {
+        if record.is_nothing() {
             self.nothing_retired.insert(*command);
         }
-        if self.executed.insert(*command) {
-            self.retired.push_back(*command);
+        self.remember_recent(*command);
+        #[cfg(verus_keep_ghost)]
+        proof_decl! {
+            let ghost before_burial = self@;
         }
-        if let Some(bound) = self.capacity
-            && self.recent_set.insert(*command)
-        {
-            self.recent.push_back(*command);
-            while self.recent.len() > bound {
-                if let Some(oldest) = self.recent.pop_front() {
-                    self.recent_set.remove(&oldest);
-                }
-            }
-        }
-        if let Some(bound) = self.capacity {
-            let mut latest = Vec::new();
-            while self.retired.len() > bound {
-                let Some(oldest) = self.retired.pop_front() else {
-                    break;
-                };
-                if self
-                    .keys
-                    .values()
-                    .any(|k| k.last == Some(oldest) || k.also.contains(&oldest))
-                {
-                    latest.push(oldest);
-                } else {
-                    self.executed.remove(&oldest);
-                }
-            }
-            // Kept, and kept in the queue, so each goes in its turn once a
-            // newer command has taken its key.
-            for command in latest.into_iter().rev() {
-                self.retired.push_front(command);
-            }
+        self.bury(*command);
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            lemma_open_remove(old(self)@.records, *command);
+            lemma_retires(*old(self), *self, *command);
+            lemma_retired_last(old(self)@, before_burial, *command);
         }
         Ok(())
+    }
+
+    /// Take `command` out of the order [`CommandTable::reclaim`] retires in.
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        ensures
+            *final(self) == (CommandTable { unretired: final(self).unretired, ..*old(self) }),
+    ))]
+    fn forget_unretired(&mut self, command: &CommandId) {
+        // Reclaiming retires from the front and catch-up right after
+        // executing, from the back; anything else is a scan of records
+        // executed and not retired, which the table's capacity bounds.
+        let n = self.unretired.len();
+        if n == 0 {
+            return;
+        }
+        if self.unretired[0] == *command {
+            self.unretired.pop_front();
+        } else if self.unretired[n - 1] == *command {
+            self.unretired.pop_back();
+        } else {
+            let mut i = 0;
+            #[cfg_attr(verus_keep_ghost, verus_spec(
+                invariant
+                    i <= n == self.unretired@.len(),
+                    *self == *old(self),
+                decreases n - i,
+            ))]
+            while i < n {
+                if self.unretired[i] == *command {
+                    self.unretired.remove(i);
+                    return;
+                }
+                i += 1;
+            }
+        }
+    }
+
+    /// Put `command` last in the window a report still names, as long as
+    /// the table's capacity.
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        requires
+            old(self).recent_set@ == old(self).recent@.to_set(),
+            old(self).recent@.no_duplicates(),
+            !old(self).recent@.contains(command),
+        ensures
+            *final(self) == (CommandTable {
+                recent: final(self).recent,
+                recent_set: final(self).recent_set,
+                ..*old(self)
+            }),
+            final(self).recent_set@ == final(self).recent@.to_set(),
+            final(self).recent@.no_duplicates(),
+            final(self).recent@ == match old(self).capacity {
+                Some(capacity) => last_of(old(self).recent@.push(command), capacity as nat),
+                None => old(self).recent@,
+            },
+    ))]
+    fn remember_recent(&mut self, command: CommandId) {
+        let Some(bound) = self.capacity else {
+            return;
+        };
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            lemma_listed_push(self.recent@, command);
+        }
+        if self.recent_set.insert(command) {
+            self.recent.push_back(command);
+        }
+        #[cfg(verus_keep_ghost)]
+        proof_decl! {
+            let ghost all = self.recent@;
+        }
+        #[cfg_attr(verus_keep_ghost, verus_spec(
+            invariant
+                *self == (CommandTable {
+                    recent: self.recent,
+                    recent_set: self.recent_set,
+                    ..*old(self)
+                }),
+                self.recent_set@ == self.recent@.to_set(),
+                self.recent@.no_duplicates(),
+                self.recent@.len() <= all.len(),
+                self.recent@ == all.skip(all.len() - self.recent@.len()),
+                self.recent@.len() < all.len() ==> self.recent@.len() >= bound,
+            decreases self.recent@.len(),
+        ))]
+        while self.recent.len() > bound {
+            #[cfg(verus_keep_ghost)]
+            proof! {
+                lemma_first_leaves(self.recent@);
+            }
+            if let Some(oldest) = self.recent.pop_front() {
+                self.recent_set.remove(&oldest);
+            }
+            #[cfg(verus_keep_ghost)]
+            proof! {
+                assert(self.recent@ =~= all.skip(all.len() - self.recent@.len()));
+            }
+        }
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            assert(all.skip(0) =~= all);
+        }
+    }
+
+    /// Leave `command`'s tombstone, and drop the oldest past the capacity
+    /// that is no key's latest command.
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        requires
+            old(self).keys_hold(),
+            old(self).executed@ == old(self).retired@.to_set(),
+            old(self).retired@.no_duplicates(),
+            !old(self).retired@.contains(command),
+        ensures
+            *final(self) == (CommandTable {
+                retired: final(self).retired,
+                executed: final(self).executed,
+                ..*old(self)
+            }),
+            final(self).executed@ == final(self).retired@.to_set(),
+            final(self).retired@.no_duplicates(),
+            final(self).retired@ == kept(old(self)@, old(self).retired@.push(command)),
+    ))]
+    fn bury(&mut self, command: CommandId) {
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            lemma_listed_push(self.retired@, command);
+        }
+        if self.executed.insert(command) {
+            self.retired.push_back(command);
+        }
+        let Some(bound) = self.capacity else {
+            return;
+        };
+        let mut latest: Vec<CommandId> = Vec::new();
+        #[cfg(verus_keep_ghost)]
+        proof_decl! {
+            let ghost all = self.retired@;
+            let ghost mut gone: int = 0;
+        }
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            assert(all.skip(0) =~= all);
+            lemma_none_kept(self@, all);
+        }
+        #[cfg_attr(verus_keep_ghost, verus_spec(
+            invariant
+                self.keys_hold(),
+                *self == (CommandTable {
+                    retired: self.retired,
+                    executed: self.executed,
+                    ..*old(self)
+                }),
+                all.no_duplicates(),
+                0 <= gone <= all.len(),
+                gone > 0 ==> all.len() - gone >= bound,
+                self.retired@ == all.skip(gone),
+                latest@ == all.take(gone).filter(tail_of(old(self)@)),
+                self.executed@ == (latest@ + self.retired@).to_set(),
+            ensures
+                self.retired@.len() <= bound,
+            decreases self.retired@.len(),
+        ))]
+        while self.retired.len() > bound {
+            #[cfg(verus_keep_ghost)]
+            proof! {
+                lemma_one_buried(old(self)@, all, gone);
+                gone = gone + 1;
+            }
+            let Some(oldest) = self.retired.pop_front() else {
+                break;
+            };
+            if self.is_a_tail(&oldest) {
+                latest.push(oldest);
+            } else {
+                self.executed.remove(&oldest);
+            }
+        }
+        // Kept, and kept in the queue, so each goes in its turn once a
+        // newer command has taken its key.
+        #[cfg(verus_keep_ghost)]
+        proof_decl! {
+            let ghost whole = latest@ + self.retired@;
+        }
+        #[cfg_attr(verus_keep_ghost, verus_spec(
+            invariant
+                *self == (CommandTable {
+                    retired: self.retired,
+                    executed: self.executed,
+                    ..*old(self)
+                }),
+                latest@ + self.retired@ == whole,
+                self.executed@ == whole.to_set(),
+            ensures
+                latest@.len() == 0,
+            decreases latest@.len(),
+        ))]
+        while let Some(command) = latest.pop() {
+            self.retired.push_front(command);
+            #[cfg(verus_keep_ghost)]
+            proof! {
+                assert(latest@ + self.retired@ =~= whole);
+            }
+        }
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            assert(self.retired@ =~= whole);
+            lemma_kept_once(old(self)@, all, gone);
+        }
+    }
+
+    /// Whether `command` is what the next command on some key depends on.
+    #[cfg_attr(verus_keep_ghost, verus_spec(r =>
+        requires self.keys_hold(),
+        ensures r == self@.is_a_tail(*command),
+    ))]
+    fn is_a_tail(&self, command: &CommandId) -> bool {
+        let states = self.keys.values();
+        #[cfg(verus_keep_ghost)]
+        proof_decl! {
+            let ghost all = states.remaining().unref();
+        }
+        #[cfg_attr(verus_keep_ghost, verus_spec(iter =>
+            invariant
+                iter.seq().unref() == all,
+                all.to_set() == self.keys@.values(),
+                self.keys_hold(),
+                forall|i: int| 0 <= i < iter.index()
+                    ==> !(#[trigger] all[i])@.tails.contains(*command),
+        ))]
+        for state in states {
+            #[cfg(verus_keep_ghost)]
+            proof! {
+                lemma_state_of_a_key(*self, all, iter.index(), *command);
+            }
+            if state.names(command) {
+                return true;
+            }
+        }
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            lemma_no_key_names(*self, all, *command);
+        }
+        false
     }
 
     /// `command` is history here, executed as a decided nothing: its
@@ -1814,23 +3993,47 @@ impl CommandTable {
     /// 6). A restart reads it there, so the tombstone outlasts the row the
     /// retirement wrote it from. Nothing for a command that is not
     /// history: a live record answers for itself.
+    #[cfg_attr(verus_keep_ghost, verus_spec(        requires
+            old(self).inv(),
+        ensures
+            final(self).inv(),
+            final(self)@ == if old(self)@.history.contains(*command) {
+                Table { nothings: old(self)@.nothings.insert(*command), ..old(self)@ }
+            } else {
+                old(self)@
+            },
+            steps(
+                old(self)@,
+                Step::Note { durable: final(self)@.durable, nothings: final(self)@.nothings },
+                final(self)@,
+            ),
+    ))]
     pub fn restore_retired_nothing(&mut self, command: &CommandId) {
         if self.retired(command) {
             self.nothing_retired.insert(*command);
         }
     }
+}
 
+impl CommandTable {
     /// Commands this replica executed and retired, and still remembers
     /// having executed.
     pub fn tombstones(&self) -> &DigestSet<CommandId> {
-        &self.executed
+        self.executed.as_set()
     }
+}
 
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+impl CommandTable {
     /// Whether this replica executed `command` and retired its record,
     /// forgotten or still inside the window (task-d33). A command it
     /// retired is history here whatever else it holds: a submission of it
     /// again is a duplicate, never new work, even when no retry-key
     /// binding says so any more.
+    #[cfg_attr(verus_keep_ghost, verus_spec(r =>
+        requires self.inv(),
+        ensures r == self@.history.contains(*command),
+    ))]
     pub fn retired(&self, command: &CommandId) -> bool {
         !self.records.contains_key(command) && self.history.contains(command)
     }
@@ -1840,6 +4043,10 @@ impl CommandTable {
     /// leader, COMMIT is its count of a slow quorum; at a follower, the
     /// commit frontier, a Sync entry at COMMIT or a catch-up decided
     /// record. An acceptance is not a decision, whoever's it is.
+    #[cfg_attr(verus_keep_ghost, verus_spec(r =>
+        requires self.inv(),
+        ensures r == self@.decided_nothing(*command),
+    ))]
     pub fn decided_nothing(&self, command: &CommandId) -> bool {
         match self.records.get(command) {
             Some(r) => r.is_nothing() && r.phase >= Phase::Commit,
@@ -1850,10 +4057,18 @@ impl CommandTable {
     /// Whether `command`'s record here is a nothing below COMMIT
     /// (task-d121): accepted or demoted, and not decided. A later ballot
     /// can still recover the command's payload and commit it.
+    #[cfg_attr(verus_keep_ghost, verus_spec(r =>
+        requires self.inv(),
+        ensures
+            r == (self@.records.contains_key(*command)
+                && self@.records[*command].payload == Some(NOTHING_ADMISSION)
+                && rank(self@.records[*command].phase) < rank(Phase::Commit)),
+    ))]
     pub fn undecided_nothing(&self, command: &CommandId) -> bool {
-        self.records
-            .get(command)
-            .is_some_and(|r| r.is_nothing() && r.phase < Phase::Commit)
+        match self.records.get(command) {
+            Some(r) => r.is_nothing() && r.phase < Phase::Commit,
+            None => false,
+        }
     }
 
     /// Whether this replica executed `command` and retired it longer ago
@@ -1885,50 +4100,87 @@ impl CommandTable {
     /// durable ones (task-d90): what this replica forgets is a function
     /// of its journal, not of what it executed in memory, which a crash
     /// takes back.
+    #[cfg_attr(verus_keep_ghost, verus_spec(r =>
+        requires self.inv(),
+        ensures r == self@.is_forgotten(*command),
+    ))]
     pub fn forgotten(&self, command: &CommandId) -> bool {
+        if !self.history.contains(command) {
+            return false;
+        }
         let durable = self.durable_executions();
-        self.history.contains(command)
-            && self
-                .execution_order
-                .get(command)
-                .is_none_or(|at| *at < durable)
-            && match self.capacity {
-                Some(bound) => {
-                    !self.recent_set.contains(command)
-                        && self.execution_order.get(command).is_none_or(|at| {
-                            let past = durable.saturating_sub(at + 1);
-                            past >= bound as u64
-                        })
-                }
-                None => !self.executed.contains(command),
+        let place = self.execution_order.get(command);
+        if self.execution_undurable(command) {
+            return false;
+        }
+        match self.capacity {
+            Some(bound) => {
+                !self.recent_set.contains(command)
+                    && match place {
+                        Some(at) => durable - *at > bound as u64,
+                        None => true,
+                    }
             }
+            None => !self.executed.contains(command),
+        }
     }
 
     /// Start an exact closure traversal from an initialized command.
+    #[cfg_attr(verus_keep_ghost, verus_spec(r =>
+        requires self.inv(),
+        ensures
+            r is Ok <==> self@.initialized(root),
+            r matches Ok(cursor) ==> cursor.collections() && cursor@.root == root
+                && cursor@.traces(self@.graph(), self@.records[root].deps@)
+                && (!self@.executed(root) ==> cursor@.traces(
+                    self@.unexecuted_graph(), self@.records[root].deps@)),
+    ))]
     pub fn closure_start(&self, root: CommandId) -> Result<ClosureCursor, GuardViolation> {
         let record = self.initialized(&root)?;
         Ok(ClosureCursor::start(root, &record.deps))
     }
 
+    /// The dependencies of `command`, if its payload is here.
+    ///
+    /// A retired executed dependency is complete: nothing beyond it is still
+    /// needed for ordering. Any executed command, not only one still in the
+    /// tombstone window: a restart retires everything it executed at once,
+    /// and a record still live after it can reach further back than the
+    /// window (task-d05).
+    #[cfg_attr(verus_keep_ghost, verus_spec(r =>
+        requires self.held(),
+        ensures answers(self@.graph(), *command, r),
+    ))]
+    fn deps_of(&self, command: &CommandId) -> Option<Vec<CommandId>> {
+        match self.records.get(command) {
+            Some(r) if r.payload.is_some() => Some(copied_deps(&r.deps)),
+            Some(_) => None,
+            None if self.history.contains(command) => Some(Vec::new()),
+            None => None,
+        }
+    }
+
     /// Advance a traversal by at most `budget` visits; a placeholder or
     /// unknown dependency stops it as `DependencyUnknown`.
+    #[cfg_attr(verus_keep_ghost, verus_spec(r =>
+        requires
+            self.inv(),
+            cursor.collections(),
+        ensures
+            forall|deps: Seq<CommandId>| #[trigger] cursor@.traces(self@.graph(), deps)
+                ==> closure_stepped(self@.graph(), deps, cursor@.root, r),
+    ))]
     pub fn closure_step(
         &self,
         cursor: ClosureCursor,
         budget: usize,
     ) -> Result<ClosureProgress, GuardViolation> {
-        cursor
-            .step(budget, |c| match self.records.get(c) {
-                Some(r) => r.payload.is_some().then(|| r.deps.clone()),
-                // A retired executed dependency: complete, nothing beyond it
-                // is still needed for ordering. Any executed command, not
-                // only one still in the tombstone window: a restart retires
-                // everything it executed at once, and a record still live
-                // after it can reach further back than the window
-                // (task-d05).
-                None => self.history.contains(c).then(Vec::new),
-            })
-            .map_err(|dep| GuardViolation::DependencyUnknown { dep })
+        let deps_of = specified!((r => ensures answers(self@.graph(), *c, r))
+            |c: &CommandId| -> Option<Vec<CommandId>> { self.deps_of(c) });
+        match cursor.step(budget, deps_of) {
+            Ok(progress) => Ok(progress),
+            Err(dep) => Err(GuardViolation::DependencyUnknown { dep }),
+        }
     }
 
     /// Advance a traversal that stops at executed commands: an executed
@@ -1941,36 +4193,74 @@ impl CommandTable {
     /// still holds, up to its capacity, on every execution (task-d53). A
     /// placeholder or unknown dependency stops it as `DependencyUnknown`,
     /// as there.
+    #[cfg_attr(verus_keep_ghost, verus_spec(r =>
+        requires
+            self.inv(),
+            cursor.collections(),
+        ensures
+            forall|deps: Seq<CommandId>| #[trigger] cursor@.traces(self@.unexecuted_graph(), deps)
+                ==> closure_stepped(self@.unexecuted_graph(), deps, cursor@.root, r),
+    ))]
     pub fn unexecuted_closure_step(
         &self,
         cursor: ClosureCursor,
         budget: usize,
     ) -> Result<ClosureProgress, GuardViolation> {
-        cursor
-            .step(budget, |c| match self.records.get(c) {
-                Some(r) if r.payload.is_none() => None,
-                Some(r) if r.phase == Phase::Executed => Some(Vec::new()),
-                Some(r) => Some(r.deps.clone()),
-                None => self.history.contains(c).then(Vec::new),
-            })
-            .map_err(|dep| GuardViolation::DependencyUnknown { dep })
+        let deps_of = specified!((r => ensures answers(self@.unexecuted_graph(), *c, r))
+        |c: &CommandId| -> Option<Vec<CommandId>> {
+            match self.phase_of(c) {
+                Some(Phase::Executed) => Some(Vec::new()),
+                _ => self.deps_of(c),
+            }
+        });
+        match cursor.step(budget, deps_of) {
+            Ok(progress) => Ok(progress),
+            Err(dep) => Err(GuardViolation::DependencyUnknown { dep }),
+        }
     }
 
+    #[cfg_attr(verus_keep_ghost, verus_spec(r =>
+        requires self.held(),
+        ensures
+            r == if self@.initialized(*command) {
+                Ok::<_, GuardViolation>(&self@.records[*command])
+            } else {
+                Err(GuardViolation::DependencyUnknown { dep: *command })
+            },
+    ))]
     fn initialized(&self, command: &CommandId) -> Result<&CommandRecord, GuardViolation> {
-        self.records
-            .get(command)
-            .filter(|r| r.payload.is_some())
-            .ok_or(GuardViolation::DependencyUnknown { dep: *command })
+        match self.records.get(command) {
+            Some(r) if r.payload.is_some() => Ok(r),
+            _ => Err(GuardViolation::DependencyUnknown { dep: *command }),
+        }
     }
 
+    #[cfg_attr(verus_keep_ghost, verus_spec(r =>
+        requires
+            old(self).records.inv(),
+        ensures
+            final(self).records.inv(),
+            *final(self) == (CommandTable { records: final(self).records, ..*old(self) }),
+            match r {
+                Ok(record) => old(self)@.initialized(*command)
+                    && *record == old(self)@.records[*command]
+                    && final(self)@.records == old(self)@.records.insert(*command, *final(record)),
+                Err(error) => !old(self)@.initialized(*command)
+                    && error == GuardViolation::DependencyUnknown { dep: *command }
+                    && *final(self) == *old(self),
+            },
+    ))]
     fn initialized_mut(
         &mut self,
         command: &CommandId,
     ) -> Result<&mut CommandRecord, GuardViolation> {
-        self.records
-            .get_mut(command)
-            .filter(|r| r.payload.is_some())
-            .ok_or(GuardViolation::DependencyUnknown { dep: *command })
+        if !self.is_initialized(command) {
+            return Err(GuardViolation::DependencyUnknown { dep: *command });
+        }
+        match self.records.get_mut(command) {
+            Some(record) => Ok(record),
+            None => Err(GuardViolation::DependencyUnknown { dep: *command }),
+        }
     }
 
     /// Whether this table holds `command`'s payload, not merely its
@@ -1981,18 +4271,31 @@ impl CommandTable {
     /// have been told about it"; only an initialized record has the
     /// dependencies, the keys and the admission that make it a command
     /// this replica can accept an order for or execute.
+    #[cfg_attr(verus_keep_ghost, verus_spec(r =>
+        requires self.held(),
+        ensures r == self@.initialized(*command),
+    ))]
     pub fn is_initialized(&self, command: &CommandId) -> bool {
-        self.records
-            .get(command)
-            .is_some_and(|r| r.payload.is_some())
+        match self.records.get(command) {
+            Some(r) => r.payload.is_some(),
+            None => false,
+        }
     }
 
     /// Number of records (placeholders included).
+    #[cfg_attr(verus_keep_ghost, verus_spec(r =>
+        requires self.held(),
+        ensures r == self@.records.len(),
+    ))]
     pub fn len(&self) -> usize {
         self.records.len()
     }
 
     /// Whether the table is empty.
+    #[cfg_attr(verus_keep_ghost, verus_spec(r =>
+        requires self.held(),
+        ensures r == (self@.records.len() == 0),
+    ))]
     pub fn is_empty(&self) -> bool {
         self.records.is_empty()
     }
@@ -2040,10 +4343,14 @@ pub(crate) mod tests {
             match next() % 4 {
                 0 => {
                     let r = placeholder(step);
-                    assert_eq!(slab.insert(c, r.clone()), map.insert(c, r), "step {step}");
+                    slab.insert(c, r.clone());
+                    map.insert(c, r);
                 }
                 1 => {
-                    slab.or_insert_with(c, || placeholder(step)).synced_seq = Some(step + 1);
+                    if !slab.contains_key(&c) {
+                        slab.insert(c, placeholder(step));
+                    }
+                    slab.get_mut(&c).unwrap().synced_seq = Some(step + 1);
                     map.entry(c).or_insert_with(|| placeholder(step)).synced_seq = Some(step + 1);
                 }
                 _ => assert_eq!(slab.remove(&c), map.remove(&c), "step {step}"),
@@ -2142,6 +4449,99 @@ pub(crate) mod tests {
         assert_eq!(table.undecided().count(), 0);
     }
 
+    /// task-d139: so is a placeholder a row left past START. Kept as it
+    /// was, it hid the execution: the command had no phase, and what
+    /// depends on it was refused at commit and never became ready.
+    #[test]
+    fn a_placeholder_past_start_restored_as_executed_is_history() {
+        for phase in [Phase::PreAccept, Phase::Accept, Phase::Commit] {
+            let a = id(1);
+            let b = id(2);
+            let mut table = CommandTable::restore(
+                Some(64),
+                [
+                    (a, record(phase, Vec::new(), false)),
+                    (b, record(Phase::Accept, vec![a], true)),
+                ],
+            );
+            assert_eq!(table.phase_of(&a), None);
+            table.restore_executed(&a);
+            assert_eq!(table.phase_of(&a), Some(Phase::Executed), "{phase:?}");
+            assert!(table.record(&a).is_none(), "the placeholder stayed");
+            assert_eq!(table.in_accept(), vec![b]);
+            table.commit(b).unwrap();
+            assert_eq!(next(&table), Some(b));
+        }
+    }
+
+    /// task-d139: a payload that reaches a placeholder a row left at
+    /// ACCEPT starts it at PRE-ACCEPT, so it is no longer among the
+    /// commands at ACCEPT.
+    #[test]
+    fn a_payload_reaching_a_restored_accept_starts_it_again() {
+        let a = id(1);
+        let mut table =
+            CommandTable::restore(None, [(a, record(Phase::Accept, Vec::new(), false))]);
+        table
+            .initialize_beyond_capacity(a, Digest32([1; 32]), Vec::new())
+            .unwrap();
+        assert_eq!(table.phase_of(&a), Some(Phase::PreAccept));
+        assert_eq!(table.in_accept(), Vec::new());
+        table.accept(a, Vec::new()).unwrap();
+        assert_eq!(table.in_accept(), vec![a]);
+    }
+
+    /// #443 review: an executed row has no place in the order of the
+    /// executions until its identity is restored as executed, as
+    /// `Follower::restore_execution` does. Only with one does the window
+    /// wait for what is durable.
+    #[test]
+    fn a_restored_execution_is_kept_until_later_ones_are_durable_once_replayed() {
+        let (a, b, c) = (id(1), id(2), id(3));
+        let run = |table: &mut CommandTable, c: CommandId| {
+            table.initialize(c, Digest32([7; 32]), Vec::new()).unwrap();
+            table.accept(c, Vec::new()).unwrap();
+            table.commit(c).unwrap();
+            table.execute(c).unwrap();
+            table.retire(&c).unwrap();
+        };
+        for replayed in [true, false] {
+            let mut table =
+                CommandTable::restore(Some(1), [(a, record(Phase::Executed, Vec::new(), true))]);
+            if replayed {
+                table.restore_executed(&a);
+            }
+            table.track_execution_durability();
+            table.retire(&a).unwrap();
+            assert!(!table.forgotten(&a), "the last one retired");
+            // `b` takes the window of one, and is not durable yet.
+            run(&mut table, b);
+            table.executions_durable_except(1);
+            assert_eq!(table.forgotten(&a), !replayed);
+            table.executions_durable_except(0);
+            assert!(table.forgotten(&a));
+            run(&mut table, c);
+            assert!(!table.forgotten(&b), "`c` is not durable yet");
+        }
+    }
+
+    /// #443 review: the tombstones are the public set type, which a caller
+    /// may name and iterate.
+    #[test]
+    fn the_tombstones_are_a_set_a_caller_can_name() {
+        let mut table = CommandTable::new();
+        table.restore_executed(&id(1));
+        let none: &DigestSet<CommandId> = table.tombstones();
+        assert!(none.is_empty(), "history without a tombstone");
+        let mut table =
+            CommandTable::restore(None, [(id(1), record(Phase::Executed, Vec::new(), true))]);
+        table.retire(&id(1)).unwrap();
+        for c in table.tombstones() {
+            assert_eq!(*c, id(1));
+        }
+        assert_eq!(table.tombstones().len(), 1);
+    }
+
     /// The oldest unexecuted record is the first in its owner's order,
     /// and what holds it is named: a dependency this table has no record
     /// of, then, once that is restored executed, nothing in the table.
@@ -2220,7 +4620,7 @@ pub(crate) mod tests {
         assert_eq!(table.waiting.get(&root).map(Vec::len), Some(10));
         table.restore_executed(&root);
         assert_eq!(table.ready().count(), 10);
-        assert!(table.waiting.is_empty());
+        assert_eq!(table.waiting.len(), 0);
         assert_eq!(next(&table), Some(id(2)));
     }
 
@@ -2249,7 +4649,7 @@ pub(crate) mod tests {
         assert!(!table.holds_unexecuted());
         // Retired, the records leave no waiter or ready entry behind.
         assert_eq!(table.reclaim(), 2);
-        assert!(table.ready.is_empty() && table.waiting.is_empty());
+        assert_eq!((table.ready.len(), table.waiting.len()), (0, 0));
     }
 
     /// A record restored at COMMIT without its payload is not ready, and

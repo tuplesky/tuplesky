@@ -1,11 +1,12 @@
-# The Verus proofs (task-d137, task-d138)
+# The Verus proofs (task-d137 to task-d139)
 
 [Verus](https://github.com/verus-lang/verus) proves, for every input and
 every order of calls, that a function keeps the contract written on it. This
 directory says what is proved, what the proofs take on trust, and which
-changes they must reject. The plan entry is
-[task-d137](../docs/design/tuplesky-prs-plan.md#task-d137) and
-[task-d138](../docs/design/tuplesky-prs-plan.md#task-d138); TIP-0002 has the
+changes they must reject. The plan entries are
+[task-d137](../docs/design/tuplesky-prs-plan.md#task-d137),
+[task-d138](../docs/design/tuplesky-prs-plan.md#task-d138) and
+[task-d139](../docs/design/tuplesky-prs-plan.md#task-d139); TIP-0002 has the
 rest of the programme
 ([docs/tip-0002-verification.md](../docs/tip-0002-verification.md)). The
 bounded checks beside them, with Kani, are in [kani.md](kani.md).
@@ -24,7 +25,11 @@ bounded checks beside them, with Kani, are in [kani.md](kani.md).
 | [`graph/proof.rs`](../crates/coord-consensus/src/graph/proof.rs) | What a path digest is evidence of, the path log, and closures; [`trusted.rs`](../crates/coord-consensus/src/trusted.rs) is what they assume of the hash. |
 | [`ballot/proof.rs`](../crates/coord-consensus/src/ballot/proof.rs) | What a replica promised, and what it may still admit. |
 | [`recovery/proof.rs`](../crates/coord-consensus/src/recovery/proof.rs) | What an order of a selection's entries is, and that only a cycle has none. |
+| [`recovery/selection.rs`](../crates/coord-consensus/src/recovery/selection.rs) | What a selection carries, and that a slow decision survives it. |
+| [`recovery/order/proof.rs`](../crates/coord-consensus/src/recovery/order/proof.rs) | What the order check asks of a possible fast decision. |
+| [`recovery/fast.rs`](../crates/coord-consensus/src/recovery/fast.rs) | That a fast decision survives a selection, and that no selection makes a cycle. |
 | `feature`, `replay`, `speculation`, `learner` and `catch_up`, each with a `proof.rs` | What each decides alone, without the command table. |
+| [`commands/proof.rs`](../crates/coord-consensus/src/commands/proof.rs) | What the command table is, what each operation makes of it, and what holds over a run of them; [`index.rs`](../crates/coord-consensus/src/index.rs) is what they assume of its maps. |
 
 ## What is proved of the identifiers
 
@@ -259,10 +264,179 @@ covered that the root covers the successor set, which is its caller's.
   no entry waits on itself, through however many others. Without one, some of
   the entries it returned are such a cycle.
 
-Not covered: that `select_counted` never selects a cycle, nor anything else of
-the selection. Nor is it covered that the order is the one its comment describes,
-pass after pass in identity order: no property needs that, and what is proved
-holds for any order of the entries.
+Not covered: that the order is the one its comment describes, pass after pass in
+identity order: no property needs that, and what is proved holds for any order
+of the entries.
+
+## What is proved of a selection
+
+- **What it carries** (`selected`, the contract of `select_counted`, under every
+  `SelectionRules` and with `fire` on or off). The reports are of a majority of
+  the voters. The source is the highest ballot one of them is synchronized to.
+  Each acceptance there, and each commit anywhere, is an entry with the
+  dependencies and facts of the copy, at COMMIT if one copy is. An entry with no
+  such copy is the candidate's own execution, or a pre-acceptance at the source
+  with its payload.
+- **What it proposes again** is no entry, and nothing the candidate says it
+  executed.
+- **What it decides as nothing** is an entry below COMMIT, or a command that is
+  no entry and that no COMMIT entry waits on. No report holds a payload of it:
+  of an entry, none under its facts, and of the other, none at all. And the
+  candidate says that it knows of no decision, execution or payload.
+- **A slow decision survives** (`theorem_a_slow_decision_survives`, S2). It is
+  not decided as nothing. An entry for the command has the decision's
+  dependencies, and never other facts. It names the decision's facts if a copy
+  that the selection takes does, whether or not that copy has the payload: a
+  Sync can name the facts before the payload arrives. Without an entry, the
+  candidate executed the command, or a COMMIT entry waits on it and the
+  selection may propose it again, which is the case `Follower::selection_gap`
+  refuses as behind.
+
+The theorem assumes what the replicas leave in the reports
+(`SlowDecision::recorded`, `H(reports)` for one slow decision; design Section
+4.9). A majority of the same voters decided it. Each of them that reports is
+synchronized to the decision's ballot or a later one. Whoever holds the command
+at COMMIT, or at ACCEPT from that ballot on, holds this decision of it, and so
+does a candidate that executed it, which then never denies having decided it.
+And one of these holds:
+
+1. the candidate executed the command;
+2. a report has it at COMMIT;
+3. its voters among the reporters hold it accepted with its payload, and
+   so does, payload aside, every reporter synchronized to a later ballot;
+4. a report has a commit that waits on it, and no report at the source has it
+   accepted or as a possible fast vote.
+
+`tests/witness` asks the same in Rust, so that each of the four is met by a
+history that the replicas' own code made. `tests/model.rs` asks it of task-d123's
+16,192 selections, which are all the third case. `tests/activation.rs` asks it of
+the run behind seed 507 (`review_507_the_reports_remember_what_was_decided`).
+With the installer-side rule on (task-d147), as voters run now, that run's nine
+decisions are the third case too, and the first for the voter that executed
+them. With the rule off, four are the second case, one is the fourth, and the
+four decided before that one are none of them: the theorem says nothing of
+those, and `selection_gap`'s refusal is all that keeps them from being decided
+again. Proving that every history meets the premise is task-d139's and
+task-d142's.
+
+Not covered: that `selection_gap` refuses the fourth case, and that the Sync
+installed is the selection. Nor is anything assumed of two steps, so that the
+theorem holds whatever they answer: whether two entries would follow one gap
+unordered, and what is counted. `supplied`, which the candidate also asks before
+a nothing, is not in the contract.
+
+## What is proved of the possible fast decisions
+
+- **None is missed** (`finds_votes`). Under C2, if every member of the source's
+  fast set that reports there holds one vote for a command alike, the command is
+  an entry, or a candidate with that vote's dependencies, or the new leader says
+  that it decided it. The fast set is the one of the configuration the selection
+  read: the one the new leader knows for that ballot and these voters, or else
+  the default. Under C1, which no voter runs, only what a candidate is is proved,
+  not that all are found.
+- **The order check does what `Board` says** (`left_by_order`, the contract of
+  `possible_fast_decisions`). `Board::passes` is the check of one candidate
+  against the entries and the candidates still kept. A pass drops those that
+  fail and follow no other that fails, or all that fail if each follows another.
+  Every set of candidates that no pass drops, whatever else is kept beside it
+  (`Board::never_drops`), is left.
+- **A selection makes no cycle** (`theorem_a_selection_has_no_cycle`, S4). If the
+  entries carried from the reports and from the new leader's executions have
+  none, neither has the decision, and `entry_order` returns an order.
+- **A fast decision survives** (`theorem_a_fast_decision_survives`, S2), with the
+  conclusions of the slow one. Besides, an entry that the selection takes from no
+  accepted or committed copy names the decision's facts.
+
+The last theorem assumes `FastDecision::recorded`, which is `H(reports)` as for a
+slow decision, except that voters at the source may still hold only their votes.
+At the source ballot it also assumes that the selection read the configuration
+that the decision was made under, that this is C2, and that a fast quorum voted.
+And it assumes `in_order`: that no pass of the order check drops the decision,
+with the other fast decisions it was made among. So the proof says that the
+check loses no decision by the way it goes about it, not that the order in which
+members vote always passes the check.
+
+Neither `in_order` nor the missing cycle among the carried entries is proved of
+every history: those are task-d139's and task-d142's. `tests/model.rs` asks both,
+and `recorded`, of task-d123's 16,192 selections, and of a second selection that
+follows each. It asks `in_order` of 14 more scenarios in which a fast decision
+was once lost or could have been, and compares `Board`, written again in Rust,
+with what the check kept in every selection of that file made by `select`. Over
+two keys `in_order` can fail
+(`known_gap_a_fast_decision_after_an_acceptance_another_key_re_based_is_reproposed`),
+which `CONSERVATIVE_KEY` rules out.
+
+Not covered: `unordered_after`, `decided_without_a_payload` and what the check
+counts.
+
+## What is proved of the command table
+
+`Table` is what a `CommandTable` says: the records, the commands that executed
+and were retired, what the next command on each key depends on, each key's path
+log, and the order in which commands executed. Each operation's contract says
+which table it leaves, the refusals included, and nothing else of it changes. A
+run is any sequence of them: each operation's contract also ensures that it takes
+one step of a run (`steps`), so that none is left out, recovery into a full table
+included.
+
+- **What is kept beside the records agrees with them.** This is the table's
+  invariant, which every operation keeps. The unexecuted count, the commands at
+  ACCEPT and the slab's index are what a walk over the records would find. A
+  committed command with its payload is ready, or waits on one of its
+  dependencies that has not executed. A command is never both a record and
+  history.
+- **The ready set is exact** (`theorem_ready_is_exact`): it holds the committed
+  commands whose dependencies have all executed, and no others. The debug
+  assertion in `ready`, which walks the table for the same, stays.
+- **What is decided stays decided** (`theorem_decided_stays_decided`). Over any
+  run of operations, a command that executed stays executed, also once it is
+  retired. A committed one stays committed with the same dependencies, or has
+  executed. If every executed command has a place in the order of the executions,
+  that stays so too.
+- **The chain of a key survives retirement**
+  (`theorem_next_on_a_key_depends_on_the_last`). Of two commands initialized on
+  one key, the second depends on the first, if no other was initialized on it in
+  between, also where a full table retired the first (#99). Two operations end
+  that and the theorem excludes them: a release of the first, which hands its own
+  dependencies on instead, and `anchor`, by which a new leader sets what the next
+  command depends on.
+- **S8, the table's part** (`theorem_forgotten_is_durably_past`). A command that
+  a bounded table reports as forgotten executed durably, and at least as many
+  others as the table has room for executed durably after it, if the command has a
+  place in the order of the executions. Every command that executes here has one.
+  An executed row that a table is restored from has none until `restore_executed`
+  is called for it: before that, it is forgotten as soon as enough others retired,
+  durable or not. What counts as durable is what `executions_durable_except` was
+  told.
+- **Room.** New work is refused only when nothing left in the table has executed
+  and the table is full to the room that the work may take. A new record is made
+  only if it is not.
+
+The table assumes that a map is a map (`index.rs`): vstd has no contract for
+hashbrown's collections, nor for the order of byte strings. Its callers, which
+Verus does not check yet, owe it three things, listed in `trust.toml`. A command
+that is history is not started again, a command's keys are distinct, and the table
+has fewer than 2^32 records. The leader and the follower ask `phase_of` or
+`retired` before they start a command, and every command names one key,
+`CONSERVATIVE_KEY`. Whoever restores a table owes two more, which no contract can
+ask: its rows hold no executed command without a payload, and
+`restore_executed` is called for every executed one before any is retired, as
+`Follower::restore_execution` does for each executed identity it reads.
+
+Not covered:
+
+- **That a command executes from COMMIT.** `execute` asks only that the
+  dependencies executed. That its callers execute what is ready is theirs to
+  show.
+- **What the machines read to report or to wait**: `records`, `undecided`,
+  `waits`, `unordered`, `pending_in_logs`, `committed_records`, and the iterator
+  that `ready` returns.
+- **The watch sets** of `watch_raises` and `watch_moves`: nothing is said of what
+  is in them.
+- **The order in which `reclaim` retires** (task-d33). That each retirement puts
+  its command last in the recency window is proved; that a reclaim goes in the
+  order the commands executed rests on the tests.
+- **The debug checks**, `row_failed`'s among them.
 
 ## What is proved of the journal's frontiers
 
@@ -308,7 +482,7 @@ An assumption goes in a `trusted.rs` or, when it is about one function, on that
 function: Verus runs with
 `--no-cheating`, which refuses `assume`, `external_body` and the like outside an
 item marked `verus::trusted`. It also needs an entry in `trust.toml`, with its reason.
-Changing the trusted code, or a public function's `requires`, fails the
+Changing the trusted code, or the `requires` of a function that is not private, fails the
 check until `trust.toml` says the same; the failure prints what to put
 there.
 
@@ -319,7 +493,7 @@ python3 scripts/ci/install_tools.py --proofs   # verus, verus-z3 and verusfmt in
 rustup toolchain install 1.100.1 --profile minimal
 cargo xtask check-tools --proofs
 python3 scripts/ci/check_proofs.py              # trust, format, verify, mutants
-python3 scripts/ci/check_proofs.py verify       # about 40 seconds
+python3 scripts/ci/check_proofs.py verify       # about 100 seconds on 4 cores
 python3 scripts/ci/check_proofs.py measure      # proof lines to the code lines they cover, the slowest functions
 ```
 
