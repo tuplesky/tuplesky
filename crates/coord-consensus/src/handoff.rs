@@ -60,8 +60,7 @@
 //! stances live, what the terminal root is computed over and how a
 //! successor is staged are the implementing tasks' (task-55, task-56,
 //! task-57).
-
-use alloc::collections::{BTreeMap, BTreeSet};
+use alloc::collections::BTreeSet;
 use alloc::vec::Vec;
 
 use coord_types::identity::Digest32;
@@ -71,8 +70,19 @@ use serde::{Deserialize, Serialize};
 use crate::quorum::EpochVoters;
 
 #[cfg(verus_keep_ghost)]
-pub mod proof;
+use vstd::prelude::*;
 
+#[cfg(verus_keep_ghost)]
+pub mod proof;
+#[cfg(verus_keep_ghost)]
+use proof::*;
+
+#[cfg(verus_keep_ghost)]
+verus! {
+
+broadcast use {laws, configuration_epoch::comparisons, transition::comparisons};
+
+} // verus!
 /// One membership transition's identity.
 ///
 /// `subject` binds the domain, both epochs and the exact successor
@@ -82,7 +92,7 @@ pub mod proof;
 /// differing in any of those are different transitions, and a stale
 /// attempt is therefore a different subject rather than an older
 /// version of this one.
-#[cfg_attr(verus_keep_ghost, vstd::prelude::verus_verify)]
+#[cfg_attr(verus_keep_ghost, verus_verify)]
 #[cfg_attr(not(verus_keep_ghost), derive(Serialize, Deserialize))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Transition {
@@ -95,7 +105,9 @@ pub struct Transition {
 }
 
 /// What one old voter durably decided about one transition.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[cfg_attr(not(verus_keep_ghost), derive(Serialize, Deserialize))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Stance {
     /// Ordinary voting is fenced for the whole old configuration,
     /// across every ballot of it. Irreversible.
@@ -106,7 +118,9 @@ pub enum Stance {
 }
 
 /// One old voter's durable record about one transition.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[cfg_attr(not(verus_keep_ghost), derive(Serialize, Deserialize))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct StanceRecord {
     /// The recording voter.
     pub voter: ReplicaId,
@@ -164,7 +178,9 @@ pub enum TerminalReportError {
 /// subject, and a voter that had forgotten its refusal would record both
 /// stances for it. The tombstones grow by one per cancelled transition
 /// and are dropped with the epoch.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[cfg_attr(not(verus_keep_ghost), derive(PartialEq, Eq, Serialize))]
+#[derive(Clone, Debug)]
 pub struct StanceLedger {
     voter: ReplicaId,
     epoch: ConfigurationEpoch,
@@ -173,8 +189,15 @@ pub struct StanceLedger {
     terminal: Option<TerminalReport>,
 }
 
+#[cfg_attr(verus_keep_ghost, verus_verify)]
 impl StanceLedger {
     /// An empty ledger for `voter` of `epoch`.
+    #[cfg_attr(verus_keep_ghost, verus_spec(r =>
+        ensures
+            r.inv(),
+            r@.sound(),
+            r@ == Row::empty(voter, epoch),
+    ))]
     pub const fn new(voter: ReplicaId, epoch: ConfigurationEpoch) -> Self {
         StanceLedger {
             voter,
@@ -188,6 +211,12 @@ impl StanceLedger {
     /// Rebuild from a durable row: the current stance, the transitions
     /// cancelled earlier in the epoch, and the terminal report if one
     /// was made.
+    #[cfg_attr(verus_keep_ghost, verus_spec(r =>
+        requires btree_set_inv(&cancelled),
+        ensures
+            r.inv(),
+            r@ == (Row { voter, epoch, held, cancelled: cancelled@, terminal }),
+    ))]
     pub const fn recovered(
         voter: ReplicaId,
         epoch: ConfigurationEpoch,
@@ -205,36 +234,86 @@ impl StanceLedger {
     }
 
     /// What this voter holds, if anything.
+    #[cfg_attr(verus_keep_ghost, verus_spec(r => ensures r == self@.held))]
     pub const fn held(&self) -> Option<StanceRecord> {
         self.held
     }
 
     /// Transitions this voter cancelled before the one it holds.
+    #[cfg_attr(verus_keep_ghost, verus_spec(r => ensures r@ == self@.cancelled))]
     pub const fn cancelled(&self) -> &BTreeSet<Transition> {
         &self.cancelled
     }
 
     /// The terminal report this voter made, if any.
+    #[cfg_attr(verus_keep_ghost, verus_spec(r => ensures r == self@.terminal))]
     pub const fn terminal(&self) -> Option<TerminalReport> {
         self.terminal
     }
 
     /// Every stance this voter has recorded in the epoch: the retained
     /// cancellations and the current stance.
+    #[cfg_attr(verus_keep_ghost, verus_spec(r =>
+        requires self.inv(),
+        ensures self@.sound() ==> forall|record: StanceRecord|
+            #[trigger] r@.contains(record) <==> self@.says(record),
+    ))]
     pub fn records(&self) -> Vec<StanceRecord> {
-        self.cancelled
-            .iter()
-            .filter(|t| self.held.is_none_or(|h| h.transition != **t))
-            .map(|t| StanceRecord {
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            lemma_transitions_ordered();
+        }
+        let mut records = Vec::new();
+        #[cfg_attr(verus_keep_ghost, verus_spec(iter =>
+            invariant
+                iter.seq().unref().to_set() == self@.cancelled,
+                self@.sound() ==> refusals(
+                    records@,
+                    self@.voter,
+                    iter.seq().unref().take(iter.index()).to_set(),
+                ),
+                iter.index() == iter.seq().len() && self@.sound()
+                    ==> refusals(records@, self@.voter, self@.cancelled),
+        ))]
+        for transition in self.cancelled.iter() {
+            #[cfg(verus_keep_ghost)]
+            proof! {
+                lemma_take_next(iter.seq().unref(), iter.index());
+                assert(iter.seq().unref()[iter.index()] == *transition);
+                assert(iter.seq().unref().contains(*transition));
+                lemma_refusal(
+                    records@,
+                    self@.voter,
+                    iter.seq().unref().take(iter.index()).to_set(),
+                    *transition,
+                );
+            }
+            // Never so in a ledger that `record` wrote.
+            let held = match self.held {
+                Some(held) => held.transition == *transition,
+                None => false,
+            };
+            if held {
+                continue;
+            }
+            records.push(StanceRecord {
                 voter: self.voter,
-                transition: *t,
+                transition: *transition,
                 stance: Stance::Cancelled,
-            })
-            .chain(self.held)
-            .collect()
+            });
+        }
+        if let Some(held) = self.held {
+            #[cfg(verus_keep_ghost)]
+            proof! {
+                lemma_pushed(records@, held);
+            }
+            records.push(held);
+        }
+        records
     }
 
     /// Whether this voter's ordinary voting is fenced.
+    #[cfg_attr(verus_keep_ghost, verus_spec(r => ensures r == self@.fenced()))]
     pub fn fenced(&self) -> bool {
         matches!(
             self.held,
@@ -254,12 +333,51 @@ impl StanceLedger {
     /// a seal and a cancellation cannot both certify is that this
     /// refusal happens in one voter, once -- including for a transition
     /// it cancelled before the one it holds now.
+    #[cfg_attr(verus_keep_ghost, verus_spec(r =>
+        requires old(self).inv(),
+        ensures
+            final(self).inv(),
+            old(self)@.sound() ==> final(self)@.sound() && old(self)@.stands(final(self)@),
+            final(self)@.terminal == old(self)@.terminal,
+            match r {
+                Ok(record) => {
+                    &&& record == (StanceRecord { voter: old(self)@.voter, transition, stance })
+                    &&& voters@.contains(record.voter)
+                    &&& transition.from == old(self)@.epoch
+                    &&& voters.of_epoch() == old(self)@.epoch
+                    &&& final(self)@.says(record)
+                },
+                Err(why) => {
+                    &&& final(self)@ == old(self)@
+                    &&& match why {
+                        StanceError::NotAVoter => !voters@.contains(old(self)@.voter),
+                        StanceError::EpochMismatch => transition.from != old(self)@.epoch
+                            || voters.of_epoch() != old(self)@.epoch,
+                        StanceError::Reversal { held } => old(self)@.sound() ==> {
+                            &&& held != stance
+                            &&& old(self)@.says(
+                                StanceRecord { voter: old(self)@.voter, transition, stance: held },
+                            )
+                        },
+                        StanceError::Sealed { held } => {
+                            &&& old(self)@.fenced()
+                            &&& old(self)@.held->0.transition == held
+                            &&& held != transition
+                        },
+                    }
+                },
+            },
+    ))]
     pub fn record(
         &mut self,
         voters: &EpochVoters,
         transition: Transition,
         stance: Stance,
     ) -> Result<StanceRecord, StanceError> {
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            lemma_transitions_ordered();
+        }
         if !voters.is_voter(&self.voter) {
             return Err(StanceError::NotAVoter);
         }
@@ -271,12 +389,13 @@ impl StanceLedger {
             transition,
             stance,
         };
-        match self.held {
-            Some(held) if held == record => return Ok(record),
-            Some(held) if held.transition == transition => {
+        if let Some(held) = self.held {
+            if held == record {
+                return Ok(record);
+            }
+            if held.transition == transition {
                 return Err(StanceError::Reversal { held: held.stance });
             }
-            _ => {}
         }
         // A transition cancelled earlier stays cancelled. Its tombstone
         // answers a repeated refusal and refuses a late seal, which is
@@ -317,6 +436,35 @@ impl StanceLedger {
     /// intersection argument rests on: a voter that could report two
     /// roots would sit in one majority for each, and two coordinators
     /// could select two terminal certificates for one transition.
+    #[cfg_attr(verus_keep_ghost, verus_spec(r =>
+        requires old(self).inv(),
+        ensures
+            final(self).inv(),
+            old(self)@.sound() ==> final(self)@.sound() && old(self)@.stands(final(self)@),
+            match r {
+                Ok(report) => {
+                    &&& report == (TerminalReport {
+                        voter: old(self)@.voter,
+                        transition,
+                        terminal_root,
+                    })
+                    &&& old(self)@.held == Some(sealed_by(old(self)@.voter, transition))
+                    &&& final(self)@ == (Row { terminal: Some(report), ..old(self)@ })
+                },
+                Err(why) => {
+                    &&& final(self)@ == old(self)@
+                    &&& match why {
+                        TerminalReportError::NotSealed => old(self)@.held
+                            != Some(sealed_by(old(self)@.voter, transition)),
+                        TerminalReportError::Conflicting { held } => {
+                            &&& old(self)@.terminal matches Some(report)
+                            &&& report.terminal_root == held
+                            &&& old(self)@.sound() ==> held != terminal_root
+                        },
+                    }
+                },
+            },
+    ))]
     pub fn report_terminal(
         &mut self,
         transition: Transition,
@@ -327,8 +475,9 @@ impl StanceLedger {
             transition,
             stance: Stance::Sealed,
         };
-        if self.held != Some(sealed) {
-            return Err(TerminalReportError::NotSealed);
+        match self.held {
+            Some(held) if held == sealed => {}
+            _ => return Err(TerminalReportError::NotSealed),
         }
         let report = TerminalReport {
             voter: self.voter,
@@ -420,43 +569,93 @@ pub enum HandoffError {
 
 /// A majority of the old voters have durably fenced the old
 /// configuration.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[cfg_attr(not(verus_keep_ghost), derive(PartialEq, Eq, Serialize))]
+#[derive(Debug)]
 pub struct SealCertificate {
     transition: Transition,
     signers: BTreeSet<ReplicaId>,
 }
 
+// A derive cannot show that the copy's set is one the standard library made.
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+impl Clone for SealCertificate {
+    #[cfg_attr(verus_keep_ghost, verus_spec(r => ensures r@ == self@))]
+    fn clone(&self) -> Self {
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            use_type_invariant(self);
+        }
+        SealCertificate {
+            transition: self.transition,
+            signers: self.signers.clone(),
+        }
+    }
+}
+
+#[cfg_attr(verus_keep_ghost, verus_verify)]
 impl SealCertificate {
     /// The transition it seals.
+    #[cfg_attr(verus_keep_ghost, verus_spec(r => ensures r == self@.transition))]
     pub const fn transition(&self) -> Transition {
         self.transition
     }
 
     /// The voters that fenced.
+    #[cfg_attr(verus_keep_ghost, verus_spec(r =>
+        ensures
+            r@ == self@.signers,
+            btree_set_inv(r),
+    ))]
     pub const fn signers(&self) -> &BTreeSet<ReplicaId> {
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            use_type_invariant(self);
+        }
         &self.signers
     }
 }
 
 /// A majority of the old voters have durably refused the transition.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[cfg_attr(not(verus_keep_ghost), derive(PartialEq, Eq, Serialize))]
+#[derive(Clone, Debug)]
 pub struct CancellationCertificate {
     transition: Transition,
     signers: BTreeSet<ReplicaId>,
 }
 
+#[cfg_attr(verus_keep_ghost, verus_verify)]
 impl CancellationCertificate {
     /// The transition it cancels.
+    #[cfg_attr(verus_keep_ghost, verus_spec(r => ensures r == self@.transition))]
     pub const fn transition(&self) -> Transition {
         self.transition
     }
 
     /// The voters that refused.
+    #[cfg_attr(verus_keep_ghost, verus_spec(r => ensures r@ == self@.signers))]
     pub const fn signers(&self) -> &BTreeSet<ReplicaId> {
         &self.signers
     }
 }
 
+/// The voters that recorded `wanted` about `transition`, if they are a majority.
+#[cfg_attr(verus_keep_ghost, verus_spec(r =>
+    ensures match r {
+        Ok(signers) => {
+            &&& btree_set_inv(&signers)
+            &&& voters.of_epoch() == transition.from
+            &&& is_majority(voters@, signers@)
+            &&& took(stances@, transition, wanted, signers@)
+        },
+        Err(why) => {
+            &&& voters.of_epoch() == transition.from && all_about(stances@, transition, voters@)
+                ==> !certifies(voters@, stances@, transition, wanted)
+            &&& !(why is SealedAndCancelled)
+        },
+    },
+))]
 fn certify(
     voters: &EpochVoters,
     transition: Transition,
@@ -470,7 +669,19 @@ fn certify(
         return Err(HandoffError::EpochMismatch);
     }
     let mut signers = BTreeSet::new();
+    #[cfg_attr(verus_keep_ghost, verus_spec(iter =>
+        invariant
+            iter.seq().unref() == stances@,
+            btree_set_inv(&signers),
+            signers@.subset_of(voters@),
+            took(stances@.take(iter.index()), transition, wanted, signers@),
+    ))]
     for record in stances {
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            assert(stances@[iter.index()] == *record);
+            lemma_took_next(stances@, iter.index(), transition, wanted, signers@);
+        }
         if !voters.is_voter(&record.voter) {
             return Err(HandoffError::NotAVoter {
                 replica: record.voter,
@@ -483,6 +694,11 @@ fn certify(
             signers.insert(record.voter);
         }
     }
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        assert(stances@.take(stances.len() as int) =~= stances@);
+        lemma_took_one(stances@, transition, wanted, signers@);
+    }
     let need = voters.majority();
     if signers.len() < need {
         return Err(HandoffError::NoQuorum {
@@ -494,14 +710,35 @@ fn certify(
 }
 
 /// Certify that the old configuration is fenced.
+#[cfg_attr(verus_keep_ghost, verus_spec(r =>
+    ensures match r {
+        Ok(certificate) => {
+            &&& certificate@.transition == transition
+            &&& voters.of_epoch() == transition.from
+            &&& is_majority(voters@, certificate@.signers)
+            &&& took(stances@, transition, Stance::Sealed, certificate@.signers)
+            &&& fenced_by(stances@, transition)
+        },
+        Err(why) => {
+            &&& voters.of_epoch() == transition.from && all_about(stances@, transition, voters@)
+                ==> !certifies(voters@, stances@, transition, Stance::Sealed)
+            &&& !(why is SealedAndCancelled)
+        },
+    },
+))]
 pub fn seal(
     voters: &EpochVoters,
     transition: Transition,
     stances: &[StanceRecord],
 ) -> Result<SealCertificate, HandoffError> {
+    let signers = certify(voters, transition, stances, Stance::Sealed)?;
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        lemma_sealed_is_fenced(voters@, stances@, transition, signers@);
+    }
     Ok(SealCertificate {
         transition,
-        signers: certify(voters, transition, stances, Stance::Sealed)?,
+        signers,
     })
 }
 
@@ -511,15 +748,29 @@ pub fn seal(
 /// old configuration again whatever the others decided, so a
 /// cancellation formed beside it would authorize a return to `Stable`
 /// that the fence has already made impossible.
+#[cfg_attr(verus_keep_ghost, verus_spec(r =>
+    ensures match r {
+        Ok(certificate) => {
+            &&& certificate@.transition == transition
+            &&& voters.of_epoch() == transition.from
+            &&& is_majority(voters@, certificate@.signers)
+            &&& took(stances@, transition, Stance::Cancelled, certificate@.signers)
+            &&& !fenced_by(stances@, transition)
+        },
+        Err(why) => {
+            &&& voters.of_epoch() == transition.from && all_about(stances@, transition, voters@)
+                && !fenced_by(stances@, transition)
+                ==> !certifies(voters@, stances@, transition, Stance::Cancelled)
+            &&& !(why is SealedAndCancelled)
+        },
+    },
+))]
 pub fn cancel(
     voters: &EpochVoters,
     transition: Transition,
     stances: &[StanceRecord],
 ) -> Result<CancellationCertificate, HandoffError> {
-    if let Some(fence) = stances
-        .iter()
-        .find(|s| s.transition == transition && s.stance == Stance::Sealed)
-    {
+    if let Some(fence) = fence(stances, transition, true) {
         return Err(HandoffError::Fenced { by: fence.voter });
     }
     Ok(CancellationCertificate {
@@ -528,10 +779,45 @@ pub fn cancel(
     })
 }
 
+/// The first fence that `transition` left (`its_own`), or that another did.
+#[cfg_attr(verus_keep_ghost, verus_spec(r =>
+    ensures match r {
+        Some(fence) => {
+            &&& stances@.contains(fence)
+            &&& fence.stance == Stance::Sealed
+            &&& (fence.transition == transition) == its_own
+        },
+        None => forall|i: int| 0 <= i < stances.len()
+            && (#[trigger] stances[i]).stance == Stance::Sealed
+            ==> (stances[i].transition == transition) != its_own,
+    },
+))]
+fn fence(stances: &[StanceRecord], transition: Transition, its_own: bool) -> Option<StanceRecord> {
+    #[cfg_attr(verus_keep_ghost, verus_spec(iter =>
+        invariant
+            iter.seq().unref() == stances@,
+            forall|i: int| 0 <= i < iter.index()
+                && (#[trigger] stances[i]).stance == Stance::Sealed
+                ==> (stances[i].transition == transition) != its_own,
+    ))]
+    for record in stances {
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            assert(stances@[iter.index()] == *record);
+        }
+        if record.stance == Stance::Sealed && (record.transition == transition) == its_own {
+            return Some(*record);
+        }
+    }
+    None
+}
+
 /// One old voter's report of the terminal state, made after its own
 /// seal is durable and at most once per voter
 /// ([`StanceLedger::report_terminal`]).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[cfg_attr(not(verus_keep_ghost), derive(Serialize, Deserialize))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TerminalReport {
     /// The reporting voter.
     pub voter: ReplicaId,
@@ -544,7 +830,9 @@ pub struct TerminalReport {
 }
 
 /// The one terminal state and successor of a sealed transition.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[cfg_attr(not(verus_keep_ghost), derive(PartialEq, Eq, Serialize))]
+#[derive(Debug)]
 pub struct TerminalCertificate {
     transition: Transition,
     terminal_root: Digest32,
@@ -552,6 +840,25 @@ pub struct TerminalCertificate {
     signers: BTreeSet<ReplicaId>,
 }
 
+// As for `SealCertificate`.
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+impl Clone for TerminalCertificate {
+    #[cfg_attr(verus_keep_ghost, verus_spec(r => ensures r@ == self@))]
+    fn clone(&self) -> Self {
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            use_type_invariant(self);
+        }
+        TerminalCertificate {
+            transition: self.transition,
+            terminal_root: self.terminal_root,
+            successor: self.successor.clone(),
+            signers: self.signers.clone(),
+        }
+    }
+}
+
+#[cfg_attr(verus_keep_ghost, verus_verify)]
 impl TerminalCertificate {
     /// Rehydrate a certificate from a record this node made durable.
     ///
@@ -560,6 +867,17 @@ impl TerminalCertificate {
     /// being read back was written from one of its results. Naming it
     /// `recovered` rather than `new` is the point -- it reconstructs a
     /// conclusion, it does not reach one.
+    #[cfg_attr(verus_keep_ghost, verus_spec(r =>
+        requires
+            btree_set_inv(&successor),
+            btree_set_inv(&signers),
+        ensures r@ == (Terminal {
+            transition,
+            terminal_root,
+            successor: successor@,
+            signers: signers@,
+        }),
+    ))]
     pub const fn recovered(
         transition: Transition,
         terminal_root: Digest32,
@@ -575,22 +893,42 @@ impl TerminalCertificate {
     }
 
     /// The transition it settles.
+    #[cfg_attr(verus_keep_ghost, verus_spec(r => ensures r == self@.transition))]
     pub const fn transition(&self) -> Transition {
         self.transition
     }
 
     /// The terminal state the successor must install.
+    #[cfg_attr(verus_keep_ghost, verus_spec(r => ensures r == self@.terminal_root))]
     pub const fn terminal_root(&self) -> Digest32 {
         self.terminal_root
     }
 
     /// The exact successor.
+    #[cfg_attr(verus_keep_ghost, verus_spec(r =>
+        ensures
+            r@ == self@.successor,
+            btree_set_inv(r),
+    ))]
     pub const fn successor(&self) -> &BTreeSet<ReplicaId> {
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            use_type_invariant(self);
+        }
         &self.successor
     }
 
     /// The old voters that reported it.
+    #[cfg_attr(verus_keep_ghost, verus_spec(r =>
+        ensures
+            r@ == self@.signers,
+            btree_set_inv(r),
+    ))]
     pub const fn signers(&self) -> &BTreeSet<ReplicaId> {
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            use_type_invariant(self);
+        }
         &self.signers
     }
 }
@@ -621,6 +959,32 @@ impl TerminalCertificate {
 /// nothing here can compare it with the transition's opaque subject.
 /// The caller derives it from the reported terminal state, whose root
 /// must cover it, so a different successor is a different root.
+#[cfg_attr(verus_keep_ghost, verus_spec(r =>
+    requires btree_set_inv(successor),
+    ensures match r {
+        Ok(certificate) => {
+            &&& certificate@.transition == seal@.transition
+            &&& voters.of_epoch() == seal@.transition.from
+            &&& certificate@.successor == successor@
+            &&& is_majority(voters@, certificate@.signers)
+            &&& certificate@.signers.subset_of(seal@.signers)
+            &&& told(
+                reports@,
+                certificate@.transition,
+                certificate@.terminal_root,
+                certificate@.signers,
+            )
+            &&& forall|i: int| 0 <= i < reports.len()
+                ==> (#[trigger] reports[i]).terminal_root == certificate@.terminal_root
+        },
+        Err(HandoffError::MixedTerminal) => exists|i: int, j: int| 0 <= i < reports.len()
+            && 0 <= j < reports.len()
+            && (#[trigger] reports[i]).terminal_root != (#[trigger] reports[j]).terminal_root,
+        Err(HandoffError::ReporterNotSealed { replica }) => !seal@.signers.contains(replica),
+        Err(HandoffError::NoQuorum { have, need }) => have < need && need == majority_of(voters@),
+        Err(_) => true,
+    },
+))]
 pub fn select_terminal(
     voters: &EpochVoters,
     seal: &SealCertificate,
@@ -631,8 +995,36 @@ pub fn select_terminal(
     if voters.epoch() != transition.from {
         return Err(HandoffError::EpochMismatch);
     }
-    let mut roots: BTreeMap<Digest32, BTreeSet<ReplicaId>> = BTreeMap::new();
+    // The first root reported, and whether another was.
+    let mut root: Option<Digest32> = None;
+    let mut mixed = false;
+    let mut signers = BTreeSet::new();
+    #[cfg_attr(verus_keep_ghost, verus_spec(iter =>
+        invariant
+            iter.seq().unref() == reports@,
+            transition == seal@.transition,
+            btree_set_inv(&signers),
+            signers@.subset_of(voters@),
+            signers@.subset_of(seal@.signers),
+            match root {
+                None => iter.index() == 0 && signers@.is_empty() && !mixed,
+                Some(root) => {
+                    &&& reports.len() > 0
+                    &&& root == reports[0].terminal_root
+                    &&& mixed ==> exists|i: int| 0 <= i < reports.len()
+                        && (#[trigger] reports[i]).terminal_root != root
+                    &&& !mixed ==> forall|i: int| 0 <= i < iter.index()
+                        ==> (#[trigger] reports[i]).terminal_root == root
+                    &&& !mixed ==> told(reports@.take(iter.index()), transition, root, signers@)
+                },
+            },
+    ))]
     for report in reports {
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            assert(reports@[iter.index()] == *report);
+            lemma_told_next(reports@, iter.index(), transition, report.terminal_root, signers@);
+        }
         if !voters.is_voter(&report.voter) {
             return Err(HandoffError::NotAVoter {
                 replica: report.voter,
@@ -646,26 +1038,28 @@ pub fn select_terminal(
                 replica: report.voter,
             });
         }
-        roots
-            .entry(report.terminal_root)
-            .or_default()
-            .insert(report.voter);
+        match root {
+            Some(root) => mixed = mixed || root != report.terminal_root,
+            None => root = Some(report.terminal_root),
+        }
+        signers.insert(report.voter);
     }
-    if roots.len() > 1 {
+    if mixed {
         return Err(HandoffError::MixedTerminal);
     }
-    let Some((terminal_root, signers)) = roots.into_iter().next() else {
-        return Err(HandoffError::NoQuorum {
-            have: 0,
-            need: voters.majority(),
-        });
-    };
     let need = voters.majority();
+    let Some(terminal_root) = root else {
+        return Err(HandoffError::NoQuorum { have: 0, need });
+    };
     if signers.len() < need {
         return Err(HandoffError::NoQuorum {
             have: signers.len(),
             need,
         });
+    }
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        assert(reports@.take(reports.len() as int) =~= reports@);
     }
     Ok(TerminalCertificate {
         transition,
@@ -676,7 +1070,9 @@ pub fn select_terminal(
 }
 
 /// One successor replica's durable installation of the terminal state.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[cfg_attr(not(verus_keep_ghost), derive(Serialize, Deserialize))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct InstallRecord {
     /// The installing replica.
     pub replica: ReplicaId,
@@ -687,17 +1083,23 @@ pub struct InstallRecord {
 }
 
 /// The successor is authorized to serve.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[cfg_attr(not(verus_keep_ghost), derive(PartialEq, Eq, Serialize))]
+#[derive(Clone, Debug)]
 pub struct ActivationCertificate {
     transition: Transition,
     terminal_root: Digest32,
     installers: BTreeSet<ReplicaId>,
 }
 
+#[cfg_attr(verus_keep_ghost, verus_verify)]
 impl ActivationCertificate {
     /// Rehydrate an activation from a record this node made durable.
     /// See [`TerminalCertificate::recovered`]: it reconstructs a
     /// conclusion, it does not reach one.
+    #[cfg_attr(verus_keep_ghost, verus_spec(r =>
+        ensures r@ == (Activation { transition, terminal_root, installers: installers@ }),
+    ))]
     pub const fn recovered(
         transition: Transition,
         terminal_root: Digest32,
@@ -711,16 +1113,19 @@ impl ActivationCertificate {
     }
 
     /// The transition it completes.
+    #[cfg_attr(verus_keep_ghost, verus_spec(r => ensures r == self@.transition))]
     pub const fn transition(&self) -> Transition {
         self.transition
     }
 
     /// The terminal state the successor installed.
+    #[cfg_attr(verus_keep_ghost, verus_spec(r => ensures r == self@.terminal_root))]
     pub const fn terminal_root(&self) -> Digest32 {
         self.terminal_root
     }
 
     /// The successor replicas that installed it.
+    #[cfg_attr(verus_keep_ghost, verus_spec(r => ensures r@ == self@.installers))]
     pub const fn installers(&self) -> &BTreeSet<ReplicaId> {
         &self.installers
     }
@@ -734,6 +1139,28 @@ impl ActivationCertificate {
 /// counted. The successor set is the certificate's, not the caller's:
 /// a majority of some other set holding the root is a set the old
 /// majority never selected.
+#[cfg_attr(verus_keep_ghost, verus_spec(r =>
+    ensures match r {
+        Ok(activation) => {
+            &&& activation@.transition == certificate@.transition
+            &&& activation@.terminal_root == certificate@.terminal_root
+            &&& successor.of_epoch() == certificate@.transition.to
+            &&& successor@ == certificate@.successor
+            &&& is_majority(successor@, activation@.installers)
+            &&& installed(
+                installs@,
+                activation@.transition,
+                activation@.terminal_root,
+                activation@.installers,
+            )
+        },
+        Err(HandoffError::WrongSuccessor) => successor@ != certificate@.successor,
+        Err(HandoffError::NoQuorum { have, need }) => have < need
+            && need == majority_of(successor@)
+            && successor@ == certificate@.successor,
+        Err(why) => !(why is SealedAndCancelled),
+    },
+))]
 pub fn activate(
     successor: &EpochVoters,
     certificate: &TerminalCertificate,
@@ -742,11 +1169,34 @@ pub fn activate(
     if successor.epoch() != certificate.transition().to {
         return Err(HandoffError::EpochMismatch);
     }
-    if successor.voters() != certificate.successor() {
+    if !same(successor.voters(), certificate.successor()) {
         return Err(HandoffError::WrongSuccessor);
     }
     let mut installers = BTreeSet::new();
+    #[cfg_attr(verus_keep_ghost, verus_spec(iter =>
+        invariant
+            iter.seq().unref() == installs@,
+            btree_set_inv(&installers),
+            installers@.subset_of(successor@),
+            installed(
+                installs@.take(iter.index()),
+                certificate@.transition,
+                certificate@.terminal_root,
+                installers@,
+            ),
+    ))]
     for record in installs {
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            assert(installs@[iter.index()] == *record);
+            lemma_installed_next(
+                installs@,
+                iter.index(),
+                certificate@.transition,
+                certificate@.terminal_root,
+                installers@,
+            );
+        }
         if !successor.is_voter(&record.replica) {
             return Err(HandoffError::NotAVoter {
                 replica: record.replica,
@@ -760,6 +1210,10 @@ pub fn activate(
         }
         installers.insert(record.replica);
     }
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        assert(installs@.take(installs.len() as int) =~= installs@);
+    }
     let need = successor.majority();
     if installers.len() < need {
         return Err(HandoffError::NoQuorum {
@@ -772,6 +1226,43 @@ pub fn activate(
         terminal_root: certificate.terminal_root(),
         installers,
     })
+}
+
+/// Whether two sets have the same members.
+#[cfg_attr(verus_keep_ghost, verus_spec(r =>
+    requires
+        btree_set_inv(a),
+        btree_set_inv(b),
+    ensures r == (a@ == b@),
+))]
+fn same(a: &BTreeSet<ReplicaId>, b: &BTreeSet<ReplicaId>) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    #[cfg_attr(verus_keep_ghost, verus_spec(iter =>
+        invariant
+            btree_set_inv(b),
+            iter.seq().unref().to_set() == a@,
+            a@.len() == b@.len(),
+            iter.seq().unref().take(iter.index()).to_set().subset_of(b@),
+            iter.index() == iter.seq().len() ==> a@.subset_of(b@),
+    ))]
+    for member in a.iter() {
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            lemma_take_next(iter.seq().unref(), iter.index());
+            assert(iter.seq().unref()[iter.index()] == *member);
+            assert(iter.seq().unref().contains(*member));
+        }
+        if !b.contains(member) {
+            return false;
+        }
+    }
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        lemma_subset_equality(a@, b@);
+    }
+    true
 }
 
 /// Everything durable about one transition that a recovering
@@ -834,6 +1325,15 @@ pub enum Stage {
 /// first, because every later record implies the earlier ones happened
 /// and the opposite is never true. A stage is returned only when a
 /// record justifies it.
+#[cfg_attr(verus_keep_ghost, verus_spec(r =>
+    ensures
+        r matches Ok(stage) ==> {
+            &&& old.of_epoch() == transition.from
+            &&& successor.of_epoch() == transition.to
+            &&& justified(stage, old@, successor@, transition, evidence)
+        },
+        !(r matches Err(HandoffError::SealedAndCancelled)),
+))]
 pub fn resume(
     old: &EpochVoters,
     successor: &EpochVoters,
@@ -858,21 +1358,17 @@ pub fn resume(
     // A fence another transition left is still a fence. The domain
     // permits one transition at a time, so finding one means this one
     // is not what the configuration is in the middle of.
-    if let Some(elsewhere) = evidence
-        .stances
-        .iter()
-        .find(|s| s.transition != transition && s.stance == Stance::Sealed)
-    {
+    if let Some(elsewhere) = fence(evidence.stances, transition, false) {
         return Err(HandoffError::FencedByAnother {
             held: elsewhere.transition,
         });
     }
-    let mine: Vec<StanceRecord> = evidence
-        .stances
-        .iter()
-        .filter(|s| s.transition == transition)
-        .copied()
-        .collect();
+    // Every other stance is a refusal of another transition.
+    let mine = about(evidence.stances, transition);
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        lemma_about(evidence.stances@, mine@, transition, old@);
+    }
     let sealed = seal(old, transition, &mine);
     let cancelled = cancel(old, transition, &mine);
     if sealed.is_ok() && cancelled.is_ok() {
@@ -899,8 +1395,7 @@ pub fn resume(
     // seal is reconciled by continuing, never by clearing a fence: the
     // voters that sealed will not vote in the old configuration again
     // whatever a coordinator decides.
-    let fenced = mine.iter().any(|s| s.stance == Stance::Sealed);
-    if fenced {
+    if fence(&mine, transition, true).is_some() {
         return Ok(Stage::Sealing);
     }
     if cancelled.is_ok() {
@@ -912,6 +1407,47 @@ pub fn resume(
     Ok(Stage::Stable)
 }
 
+/// The stances about `transition`.
+#[cfg_attr(verus_keep_ghost, verus_spec(r =>
+    ensures forall|record: StanceRecord| #[trigger] r@.contains(record)
+        <==> stances@.contains(record) && record.transition == transition,
+))]
+fn about(stances: &[StanceRecord], transition: Transition) -> Vec<StanceRecord> {
+    let mut mine = Vec::new();
+    #[cfg_attr(verus_keep_ghost, verus_spec(iter =>
+        invariant
+            iter.seq().unref() == stances@,
+            kept_so_far(
+                iter.seq(),
+                iter.index(),
+                mine@,
+                |record: StanceRecord| record.transition == transition,
+            ),
+    ))]
+    for record in stances {
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            lemma_kept_next(
+                iter.seq(),
+                iter.index(),
+                mine@,
+                |record: StanceRecord| record.transition == transition,
+            );
+        }
+        if record.transition == transition {
+            mine.push(*record);
+        }
+    }
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        assert forall|record: StanceRecord| #[trigger] mine@.contains(record)
+            <==> stances@.contains(record) && record.transition == transition by {
+            assert(stances@.to_set().contains(record) == stances@.contains(record));
+        }
+    }
+    mine
+}
+
 /// Every stance a set of ledgers holds, retained cancellations
 /// included, for a coordinator assembling evidence.
 ///
@@ -919,6 +1455,38 @@ pub fn resume(
 /// transition's stances would hand [`resume`] evidence that cannot show
 /// it a fence another transition left, and that fence is the whole
 /// reason its transition has nothing to resume.
+#[cfg_attr(verus_keep_ghost, verus_spec(r =>
+    requires forall|i: int| 0 <= i < ledgers.len() ==> (#[trigger] ledgers[i]).inv(),
+    ensures
+        (forall|i: int| 0 <= i < ledgers.len() ==> (#[trigger] ledgers[i])@.sound())
+            ==> all_said(ledgers@, r@),
+))]
 pub fn stances_of(ledgers: &[StanceLedger]) -> Vec<StanceRecord> {
-    ledgers.iter().flat_map(StanceLedger::records).collect()
+    let mut stances = Vec::new();
+    #[cfg_attr(verus_keep_ghost, verus_spec(iter =>
+        invariant
+            iter.seq().unref() == ledgers@,
+            forall|i: int| 0 <= i < ledgers.len() ==> (#[trigger] ledgers[i]).inv(),
+            (forall|i: int| 0 <= i < ledgers.len() ==> (#[trigger] ledgers[i])@.sound())
+                ==> all_said(ledgers@.take(iter.index()), stances@),
+    ))]
+    for ledger in ledgers {
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            assert(ledgers@[iter.index()] == *ledger);
+        }
+        let mut records = ledger.records();
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            if (forall|i: int| 0 <= i < ledgers.len() ==> (#[trigger] ledgers[i])@.sound()) {
+                lemma_said_next(ledgers@, iter.index(), stances@, records@);
+            }
+        }
+        stances.append(&mut records);
+    }
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        assert(ledgers@.take(ledgers.len() as int) =~= ledgers@);
+    }
+    stances
 }

@@ -25,8 +25,13 @@ use serde::{Deserialize, Serialize};
 pub const MAX_SHARDS: u16 = 64;
 
 /// Identity of one journal stream on this node. Zero is never a stream.
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[cfg_attr(verus_keep_ghost, vstd::prelude::verus_verify)]
+#[cfg_attr(not(verus_keep_ghost), derive(Serialize, Deserialize))]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct StorageStreamId(u64);
+
+#[cfg(verus_keep_ghost)]
+coord_types::verus_serde!(StorageStreamId);
 
 impl StorageStreamId {
     /// The first identifier an allocator hands out.

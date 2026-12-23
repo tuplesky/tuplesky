@@ -45,7 +45,6 @@
 //! before append releases the reservation; an indeterminate failure after
 //! submission blocks further reservations until the actual durable head has
 //! been recovered and reconciled. Timeout never proves absence.
-
 use core::fmt;
 use core::num::NonZeroU32;
 
@@ -55,7 +54,20 @@ use coord_types::ids::LocalJournalSeq;
 use serde::{Deserialize, Serialize};
 
 use crate::stream::StorageStreamId;
+#[cfg(verus_keep_ghost)]
+use vstd::prelude::*;
 
+#[cfg(verus_keep_ghost)]
+pub mod proof;
+#[cfg(verus_keep_ghost)]
+use proof::*;
+
+#[cfg(verus_keep_ghost)]
+verus! {
+
+broadcast use laws;
+
+} // verus!
 /// A position inside one stream. A bare `LocalJournalSeq` is meaningless
 /// without its stream.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -164,6 +176,7 @@ impl From<CounterOverflow> for HeadError {
 }
 
 /// The accepted durable head of one stream.
+#[cfg_attr(verus_keep_ghost, verus_verify)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct StreamHead {
     stream: StorageStreamId,
@@ -176,10 +189,14 @@ pub struct StreamHead {
     settled: Option<PendingBatch>,
 }
 
+#[cfg_attr(verus_keep_ghost, verus_verify)]
 impl StreamHead {
     /// Open a head at the durable sequence recovered from the actual valid
     /// suffix (never a volatile head or an old completion token).
     /// `LocalJournalSeq::ZERO` means the stream is empty.
+    #[cfg_attr(verus_keep_ghost, verus_spec(r =>
+        ensures r@ == (Head { stream, durable: durable@, state: HeadState::Idle }),
+    ))]
     pub const fn open(stream: StorageStreamId, durable: LocalJournalSeq) -> Self {
         StreamHead {
             stream,
@@ -191,32 +208,72 @@ impl StreamHead {
     }
 
     /// Stream.
+    #[cfg_attr(verus_keep_ghost, verus_spec(r => ensures r == self@.stream))]
     pub const fn stream(&self) -> StorageStreamId {
         self.stream
     }
 
     /// Last durable sequence.
+    #[cfg_attr(verus_keep_ghost, verus_spec(r => ensures r@ == self@.durable))]
     pub const fn durable(&self) -> LocalJournalSeq {
         self.durable
     }
 
     /// Outstanding state.
+    #[cfg_attr(verus_keep_ghost, verus_spec(r => ensures r == self@.state))]
     pub const fn state(&self) -> HeadState {
         self.state
     }
 
     /// Sequence the next record will take.
+    #[cfg_attr(verus_keep_ghost, verus_spec(r =>
+        ensures match r {
+            Ok(next) => next@ == self@.durable + 1,
+            Err(why) => why is Overflow && self@.durable == u64::MAX,
+        },
+    ))]
     pub fn next_seq(&self) -> Result<LocalJournalSeq, HeadError> {
-        Ok(self.durable.checked_next()?)
+        match self.durable.checked_next() {
+            Ok(next) => Ok(next),
+            Err(_) => Err(HeadError::Overflow),
+        }
     }
 
     /// Reserve `records` contiguous sequences for one batch. Refused while
     /// a batch is outstanding or the head is uncertain.
+    #[cfg_attr(verus_keep_ghost, verus_spec(r =>
+        ensures
+            final(self)@ == old(self)@ || moves(old(self)@, final(self)@),
+            match r {
+            Ok(batch) => {
+                &&& old(self)@.state is Idle
+                &&& batch.barrier == barrier
+                &&& batch.first@ == old(self)@.durable + 1
+                &&& batch.last@ == old(self)@.durable + records@
+                &&& final(self)@ == (Head { state: HeadState::Pending(batch), ..old(self)@ })
+            },
+            Err(why) => {
+                &&& final(self)@ == old(self)@
+                &&& match old(self)@.state {
+                    HeadState::Idle => why is Overflow
+                        && old(self)@.durable + records@ > u64::MAX,
+                    HeadState::Pending(batch) => why
+                        == (HeadError::BatchOutstanding { barrier: batch.barrier }),
+                    HeadState::Uncertain(batch) => why
+                        == (HeadError::Uncertain { barrier: batch.barrier }),
+                }
+            },
+        },
+    ))]
     pub fn reserve(
         &mut self,
         barrier: BarrierId,
         records: NonZeroU32,
     ) -> Result<PendingBatch, HeadError> {
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            use_type_invariant(&*self);
+        }
         match self.state {
             HeadState::Idle => {}
             HeadState::Pending(p) => {
@@ -224,14 +281,17 @@ impl StreamHead {
             }
             HeadState::Uncertain(p) => return Err(HeadError::Uncertain { barrier: p.barrier }),
         }
-        let first = self.durable.checked_next()?;
-        let last = LocalJournalSeq::new(
-            first
-                .get()
-                .checked_add(u64::from(records.get()) - 1)
-                .ok_or(HeadError::Overflow)?,
-        )
-        .map_err(|_| HeadError::Overflow)?;
+        let first = self.next_seq()?;
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            axiom_nonzero_is_not_zero(records);
+        }
+        let Some(last) = first.get().checked_add(u64::from(records.get()) - 1) else {
+            return Err(HeadError::Overflow);
+        };
+        let Ok(last) = LocalJournalSeq::new(last) else {
+            return Err(HeadError::Overflow);
+        };
         let pending = PendingBatch {
             barrier,
             first,
@@ -241,7 +301,20 @@ impl StreamHead {
         Ok(pending)
     }
 
+    #[cfg_attr(verus_keep_ghost, verus_spec(r =>
+        ensures
+            final(self)@ == old(self)@,
+            match r {
+                Ok(batch) => old(self)@.state == HeadState::Pending(batch)
+                    && batch.barrier == barrier,
+                Err(why) => why is NotOutstanding && !old(self)@.awaits(barrier),
+            },
+    ))]
     fn take_pending(&mut self, barrier: BarrierId) -> Result<PendingBatch, HeadError> {
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            use_type_invariant(&*self);
+        }
         match self.state {
             HeadState::Pending(p) if p.barrier == barrier => Ok(p),
             // The negative control (task-j05 step 7): a completion of the
@@ -257,17 +330,61 @@ impl StreamHead {
 
     /// The outstanding batch is durable: the head advances to its last
     /// sequence.
+    #[cfg_attr(verus_keep_ghost, verus_spec(r =>
+        ensures
+            final(self)@ == old(self)@ || moves(old(self)@, final(self)@),
+            match r {
+            Ok(batch) => {
+                &&& old(self)@.state == HeadState::Pending(batch)
+                &&& batch.barrier == barrier
+                &&& final(self)@ == (Head {
+                    durable: batch.last@,
+                    state: HeadState::Idle,
+                    ..old(self)@
+                })
+            },
+            Err(why) => {
+                &&& why is NotOutstanding
+                &&& !old(self)@.awaits(barrier)
+                &&& final(self)@ == old(self)@
+            },
+        },
+    ))]
     pub fn complete_durable(&mut self, barrier: BarrierId) -> Result<PendingBatch, HeadError> {
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            use_type_invariant(&*self);
+        }
         let p = self.take_pending(barrier)?;
-        self.durable = p.last;
         self.state = HeadState::Idle;
+        self.durable = p.last;
         Ok(p)
     }
 
     /// The outstanding batch definitely did not append (guard rejection or
     /// specific noncommit evidence): the reservation is released and the
     /// sequences were never occupied.
+    #[cfg_attr(verus_keep_ghost, verus_spec(r =>
+        ensures
+            final(self)@ == old(self)@ || moves(old(self)@, final(self)@),
+            match r {
+            Ok(batch) => {
+                &&& old(self)@.state == HeadState::Pending(batch)
+                &&& batch.barrier == barrier
+                &&& final(self)@ == (Head { state: HeadState::Idle, ..old(self)@ })
+            },
+            Err(why) => {
+                &&& why is NotOutstanding
+                &&& !old(self)@.awaits(barrier)
+                &&& final(self)@ == old(self)@
+            },
+        },
+    ))]
     pub fn fail_definite(&mut self, barrier: BarrierId) -> Result<PendingBatch, HeadError> {
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            use_type_invariant(&*self);
+        }
         let p = self.take_pending(barrier)?;
         self.state = HeadState::Idle;
         Ok(p)
@@ -275,7 +392,27 @@ impl StreamHead {
 
     /// The outstanding batch's outcome is unknown: the head becomes
     /// uncertain and refuses reservations until reconciled.
+    #[cfg_attr(verus_keep_ghost, verus_spec(r =>
+        ensures
+            final(self)@ == old(self)@ || moves(old(self)@, final(self)@),
+            match r {
+            Ok(batch) => {
+                &&& old(self)@.state == HeadState::Pending(batch)
+                &&& batch.barrier == barrier
+                &&& final(self)@ == (Head { state: HeadState::Uncertain(batch), ..old(self)@ })
+            },
+            Err(why) => {
+                &&& why is NotOutstanding
+                &&& !old(self)@.awaits(barrier)
+                &&& final(self)@ == old(self)@
+            },
+        },
+    ))]
     pub fn fail_indeterminate(&mut self, barrier: BarrierId) -> Result<PendingBatch, HeadError> {
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            use_type_invariant(&*self);
+        }
         let p = self.take_pending(barrier)?;
         self.state = HeadState::Uncertain(p);
         Ok(p)
@@ -284,7 +421,46 @@ impl StreamHead {
     /// Resolve an uncertain head from the durable head actually recovered
     /// from valid records. Only the old head (batch absent) or the batch's
     /// last sequence (batch present) is acceptable.
+    #[cfg_attr(verus_keep_ghost, verus_spec(r =>
+        ensures
+            final(self)@ == old(self)@ || moves(old(self)@, final(self)@),
+            match r {
+            Ok(Reconciled::Absent(batch)) => {
+                &&& old(self)@.state == HeadState::Uncertain(batch)
+                &&& recovered@ == old(self)@.durable
+                &&& final(self)@ == (Head { state: HeadState::Idle, ..old(self)@ })
+            },
+            Ok(Reconciled::Present(batch)) => {
+                &&& old(self)@.state == HeadState::Uncertain(batch)
+                &&& recovered == batch.last
+                &&& final(self)@ == (Head {
+                    durable: batch.last@,
+                    state: HeadState::Idle,
+                    ..old(self)@
+                })
+            },
+            Err(why) => {
+                &&& final(self)@ == old(self)@
+                &&& match old(self)@.state {
+                    HeadState::Uncertain(batch) => {
+                        &&& recovered@ != old(self)@.durable
+                        &&& recovered != batch.last
+                        &&& if batch.first@ <= recovered@ < batch.last@ {
+                            why == HeadError::PartialBatch { recovered }
+                        } else {
+                            why == HeadError::HeadMismatch { recovered }
+                        }
+                    },
+                    _ => why is NotUncertain,
+                }
+            },
+        },
+    ))]
     pub fn reconcile(&mut self, recovered: LocalJournalSeq) -> Result<Reconciled, HeadError> {
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            use_type_invariant(&*self);
+        }
         let p = match self.state {
             HeadState::Uncertain(p) => p,
             _ => return Err(HeadError::NotUncertain),
@@ -297,8 +473,8 @@ impl StreamHead {
             self.state = HeadState::Idle;
             Ok(Reconciled::Absent(p))
         } else if recovered == p.last {
-            self.durable = p.last;
             self.state = HeadState::Idle;
+            self.durable = p.last;
             Ok(Reconciled::Present(p))
         } else if recovered >= p.first && recovered < p.last {
             Err(HeadError::PartialBatch { recovered })

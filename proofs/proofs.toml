@@ -10,7 +10,7 @@
 # occur once in `file` (under the crate's src/), becomes `new`, and Verus must
 # reject every function in `fails`. A mutant that still verifies, or that
 # Verus cannot read, fails the job.
-crates = ["coord-types", "coord-core", "coord-store-api", "coord-consensus"]
+crates = ["coord-types", "coord-core", "coord-store-api", "coord-consensus", "coord-journal-api"]
 without_proofs = ["coord-store-api"]
 measured = [
     { file = "crates/coord-core/src/outbox.rs", unproved = ["BarrierAllocator", "TimerTable"] },
@@ -33,7 +33,6 @@ measured = [
     { file = "crates/coord-consensus/src/graph/proof.rs" },
     { file = "crates/coord-consensus/src/ballot.rs" },
     { file = "crates/coord-consensus/src/ballot/proof.rs" },
-    { file = "crates/coord-consensus/src/handoff/proof.rs" },
     { file = "crates/coord-types/src/formats/proof.rs" },
     { file = "crates/coord-consensus/src/feature.rs" },
     { file = "crates/coord-consensus/src/feature/proof.rs" },
@@ -45,6 +44,14 @@ measured = [
     { file = "crates/coord-consensus/src/learner/proof.rs" },
     { file = "crates/coord-consensus/src/catch_up.rs", unproved = ["CatchUp"] },
     { file = "crates/coord-consensus/src/catch_up/proof.rs" },
+    { file = "crates/coord-consensus/src/floor.rs" },
+    { file = "crates/coord-consensus/src/floor/proof.rs" },
+    { file = "crates/coord-consensus/src/handoff.rs" },
+    { file = "crates/coord-consensus/src/handoff/proof.rs" },
+    { file = "crates/coord-journal-api/src/frontier.rs", unproved = ["CheckpointPointerV1", "select_recovery_pointer", "AppliedFrontier"] },
+    { file = "crates/coord-journal-api/src/frontier/proof.rs" },
+    { file = "crates/coord-journal-api/src/head.rs", unproved = ["StreamPosition", "WrittenBytes"] },
+    { file = "crates/coord-journal-api/src/head/proof.rs" },
 ]
 
 # Durability: the floors answer as the set of completed barriers does.
@@ -1176,6 +1183,40 @@ new = "ReleasedResult::from_gate(established, response, false)"
 fails = ["speculation::release"]
 
 [[mutant]]
+name = "speculation-released-past-no-outcome"
+what = "the walk goes on past a proposal that has no outcome"
+crate = "coord-consensus"
+file = "speculation.rs"
+old = """
+        let Some(t) = speculation.outcomes.get(&c) else {
+            return Ok(out);
+        };
+"""
+new = """
+        let Some(t) = speculation.outcomes.get(&c) else {
+            continue;
+        };
+"""
+fails = ["speculation::release"]
+
+[[mutant]]
+name = "speculation-release-stops-early"
+what = "the walk stops at a result that was released before"
+crate = "coord-consensus"
+file = "speculation.rs"
+old = """
+        if speculation.released.contains(&c) {
+            continue;
+        }
+"""
+new = """
+        if speculation.released.contains(&c) {
+            return Ok(out);
+        }
+"""
+fails = ["speculation::release"]
+
+[[mutant]]
 name = "speculation-released-twice"
 what = "a result released before is released again"
 crate = "coord-consensus"
@@ -1325,3 +1366,439 @@ file = "catch_up.rs"
 old = "        !self.expected.is_empty() || !self.outcomes.is_empty()\n"
 new = "        !self.expected.is_empty()\n"
 fails = ["catch_up::SinceBoot::waiting"]
+
+# The floor (S6): one certified at a position, and recovery finds the highest.
+
+[[mutant]]
+name = "floor-promise-lowered"
+what = "a voter ready for one position is ready for a lower one afterwards"
+crate = "coord-consensus"
+file = "floor.rs"
+old = """
+            if candidate.position < held.position {
+                return Err(ReadinessError::Regression { held });
+            }
+"""
+new = ""
+fails = ["floor::ReadinessLedger::record"]
+
+[[mutant]]
+name = "floor-two-subjects"
+what = "a voter is ready for two checkpoints at one position, so two majorities may certify different states"
+crate = "coord-consensus"
+file = "floor.rs"
+old = """
+            if candidate.position == held.position {
+                return Err(ReadinessError::Competing { held });
+            }
+"""
+new = ""
+fails = ["floor::ReadinessLedger::record"]
+
+[[mutant]]
+name = "floor-ready-without-a-vote"
+what = "a replica that does not vote records readiness"
+crate = "coord-consensus"
+file = "floor.rs"
+old = """
+        if !voters.is_voter(&self.voter) {
+            return Err(ReadinessError::NotAVoter);
+        }
+"""
+new = ""
+fails = ["floor::ReadinessLedger::record"]
+
+[[mutant]]
+name = "floor-certified-by-few"
+what = "fewer than a majority certify a floor"
+crate = "coord-consensus"
+file = "floor.rs"
+old = "    if signers.len() < need {\n"
+new = "    if signers.is_empty() {\n"
+fails = ["floor::activate"]
+
+[[mutant]]
+name = "floor-merges-candidates"
+what = "readiness for another candidate counts towards the first"
+crate = "coord-consensus"
+file = "floor.rs"
+old = """
+        if offered.candidate != candidate {
+            return Err(ActivationError::Divided);
+        }
+"""
+new = ""
+fails = ["floor::activate"]
+
+[[mutant]]
+name = "floor-signed-by-an-observer"
+what = "a replica that does not vote signs a floor"
+crate = "coord-consensus"
+file = "floor.rs"
+old = """
+        if !voters.is_voter(&offered.voter) {
+            return Err(ActivationError::NotAVoter {
+                replica: offered.voter,
+            });
+        }
+"""
+new = ""
+fails = ["floor::activate"]
+
+[[mutant]]
+name = "floor-admits-below"
+what = "a replica behind the floor votes"
+crate = "coord-consensus"
+file = "floor.rs"
+old = "        baseline >= self.position()\n"
+new = "        baseline <= self.position()\n"
+fails = ["floor::ActivatedFloor::admits_voter"]
+
+[[mutant]]
+name = "floor-fence-off-by-one"
+what = "a message about the floor itself is handled as ordinary traffic"
+crate = "coord-consensus"
+file = "floor.rs"
+old = "        if position <= self.position() {\n"
+new = "        if position < self.position() {\n"
+fails = ["floor::ActivatedFloor::verdict"]
+
+[[mutant]]
+name = "floor-discovery-takes-the-first"
+what = "discovery answers with the first report instead of the highest"
+crate = "coord-consensus"
+file = "floor.rs"
+old = """
+        if report.candidate.position > position {
+            position = report.candidate.position;
+        }
+"""
+new = ""
+fails = ["floor::discover"]
+
+[[mutant]]
+name = "floor-identified-by-few"
+what = "an image is named with fewer than a majority ready for it"
+crate = "coord-consensus"
+file = "floor.rs"
+old = "ready_voters(&self.ready_for(*subject), voters) >= voters.majority()"
+new = "ready_voters(&self.ready_for(*subject), voters) > 0"
+fails = ["floor::Discovered::certified"]
+
+[[mutant]]
+name = "floor-identified-by-observers"
+what = "replicas that do not vote count towards the majority that names an image"
+crate = "coord-consensus"
+file = "floor.rs"
+old = """
+        if voters.is_voter(voter) {
+            voting"""
+new = """
+        if true {
+            voting"""
+fails = ["floor::ready_voters"]
+
+[[mutant]]
+name = "floor-lowered"
+what = "an older certificate replaces the floor a replica holds"
+crate = "coord-consensus"
+file = "floor.rs"
+old = "            Some(held) if held.position() > floor.position() => Ok(FloorInstall::AlreadyCovered),\n"
+new = ""
+fails = ["floor::FloorLedger::install"]
+
+# The handoff (S6): sealed or cancelled, one terminal state, and where to resume.
+
+[[mutant]]
+name = "handoff-seal-after-cancel"
+what = "a delayed seal request for a transition cancelled earlier is taken"
+crate = "coord-consensus"
+file = "handoff.rs"
+old = """
+                Stance::Sealed => Err(StanceError::Reversal {
+                    held: Stance::Cancelled,
+                }),
+"""
+new = "                Stance::Sealed => Ok(record),\n"
+fails = ["handoff::StanceLedger::record"]
+
+[[mutant]]
+name = "handoff-stance-reversed"
+what = "a voter reverses the stance it holds"
+crate = "coord-consensus"
+file = "handoff.rs"
+old = """
+            if held.transition == transition {
+                return Err(StanceError::Reversal { held: held.stance });
+            }
+"""
+new = ""
+fails = ["handoff::StanceLedger::record"]
+
+[[mutant]]
+name = "handoff-tombstone-dropped"
+what = "a cancellation is overwritten by the next transition"
+crate = "coord-consensus"
+file = "handoff.rs"
+old = "                self.cancelled.insert(held.transition);\n"
+new = ""
+fails = ["handoff::StanceLedger::record"]
+
+[[mutant]]
+name = "handoff-fence-cleared"
+what = "a sealed voter takes a stance on another transition"
+crate = "coord-consensus"
+file = "handoff.rs"
+old = """
+            Some(held) if held.stance == Stance::Sealed => {
+                return Err(StanceError::Sealed {
+                    held: held.transition,
+                });
+            }
+"""
+new = ""
+fails = ["handoff::StanceLedger::record"]
+
+[[mutant]]
+name = "handoff-report-before-seal"
+what = "a voter that has not sealed reports a terminal state"
+crate = "coord-consensus"
+file = "handoff.rs"
+old = "            _ => return Err(TerminalReportError::NotSealed),\n"
+new = "            _ => {}\n"
+fails = ["handoff::StanceLedger::report_terminal"]
+
+[[mutant]]
+name = "handoff-second-report"
+what = "a voter reports a second terminal root"
+crate = "coord-consensus"
+file = "handoff.rs"
+old = """
+            Some(held) => Err(TerminalReportError::Conflicting {
+                held: held.terminal_root,
+            }),
+"""
+new = """
+            Some(_) => {
+                self.terminal = Some(report);
+                Ok(report)
+            }
+"""
+fails = ["handoff::StanceLedger::report_terminal"]
+
+[[mutant]]
+name = "handoff-certified-by-few"
+what = "fewer than a majority seal or cancel"
+crate = "coord-consensus"
+file = "handoff.rs"
+old = """
+    let need = voters.majority();
+    if signers.len() < need {
+        return Err(HandoffError::NoQuorum {
+            have: signers.len(),
+            need,
+        });
+    }
+    Ok(signers)
+"""
+new = "    Ok(signers)\n"
+fails = ["handoff::certify"]
+
+[[mutant]]
+name = "handoff-any-stance-counts"
+what = "a refusal counts towards the seal"
+crate = "coord-consensus"
+file = "handoff.rs"
+old = """
+        if record.stance == wanted {
+            signers.insert(record.voter);
+        }
+"""
+new = "        signers.insert(record.voter);\n"
+fails = ["handoff::certify"]
+
+[[mutant]]
+name = "handoff-cancelled-beside-a-fence"
+what = "a transition that a voter sealed is cancelled"
+crate = "coord-consensus"
+file = "handoff.rs"
+old = """
+    if let Some(fence) = fence(stances, transition, true) {
+        return Err(HandoffError::Fenced { by: fence.voter });
+    }
+"""
+new = ""
+fails = ["handoff::cancel"]
+
+[[mutant]]
+name = "handoff-report-of-the-unsealed"
+what = "a report counts of a voter whose seal is not in the certificate"
+crate = "coord-consensus"
+file = "handoff.rs"
+old = """
+        if !seal.signers().contains(&report.voter) {
+            return Err(HandoffError::ReporterNotSealed {
+                replica: report.voter,
+            });
+        }
+"""
+new = ""
+fails = ["handoff::select_terminal"]
+
+[[mutant]]
+name = "handoff-mixed-roots"
+what = "reports of two states make one certificate"
+crate = "coord-consensus"
+file = "handoff.rs"
+old = """
+    if mixed {
+        return Err(HandoffError::MixedTerminal);
+    }
+"""
+new = ""
+fails = ["handoff::select_terminal"]
+
+[[mutant]]
+name = "handoff-another-successor"
+what = "a set the old majority did not select activates"
+crate = "coord-consensus"
+file = "handoff.rs"
+old = """
+    if !same(successor.voters(), certificate.successor()) {
+        return Err(HandoffError::WrongSuccessor);
+    }
+"""
+new = ""
+fails = ["handoff::activate"]
+
+[[mutant]]
+name = "handoff-another-root-installed"
+what = "an installation of another state counts"
+crate = "coord-consensus"
+file = "handoff.rs"
+old = """
+        if record.terminal_root != certificate.terminal_root() {
+            return Err(HandoffError::WrongTerminalRoot);
+        }
+"""
+new = ""
+fails = ["handoff::activate"]
+
+[[mutant]]
+name = "handoff-resume-past-anothers-fence"
+what = "a coordinator resumes though another transition fenced the configuration"
+crate = "coord-consensus"
+file = "handoff.rs"
+old = """
+    if let Some(elsewhere) = fence(evidence.stances, transition, false) {
+        return Err(HandoffError::FencedByAnother {
+            held: elsewhere.transition,
+        });
+    }
+"""
+new = ""
+fails = ["handoff::resume"]
+
+[[mutant]]
+name = "handoff-resume-ignores-a-fence"
+what = "a coordinator returns to `Stable` or `Preparing` with a voter sealed"
+crate = "coord-consensus"
+file = "handoff.rs"
+old = """
+    if fence(&mine, transition, true).is_some() {
+        return Ok(Stage::Sealing);
+    }
+"""
+new = ""
+fails = ["handoff::resume"]
+
+# The journal's frontiers and stream heads.
+
+[[mutant]]
+name = "frontier-recovered-out-of-order"
+what = "a checkpoint ahead of what is materialized is taken at recovery"
+crate = "coord-journal-api"
+file = "frontier.rs"
+old = "        if checkpoint <= materialized && materialized <= durable {\n"
+new = "        if materialized <= durable {\n"
+fails = ["frontier::Frontiers::recovered"]
+
+[[mutant]]
+name = "frontier-materialized-before-durable"
+what = "a record is materialized before it is durable"
+crate = "coord-journal-api"
+file = "frontier.rs"
+old = "        if to <= self.materialized || to > self.durable {\n"
+new = "        if to <= self.materialized {\n"
+fails = ["frontier::Frontiers::advance_materialized"]
+
+[[mutant]]
+name = "frontier-checkpoint-ahead"
+what = "a checkpoint covers records that are not materialized, and the journal may drop them"
+crate = "coord-journal-api"
+file = "frontier.rs"
+old = "        if to < self.checkpoint || to > self.materialized {\n"
+new = "        if to < self.checkpoint {\n"
+fails = ["frontier::Frontiers::publish_checkpoint"]
+
+[[mutant]]
+name = "frontier-durable-goes-back"
+what = "the durable head goes back"
+crate = "coord-journal-api"
+file = "frontier.rs"
+old = """
+        if to <= self.durable {
+            return Err(FrontierError::DurableNotAdvancing);
+        }
+"""
+new = ""
+fails = ["frontier::Frontiers::advance_durable"]
+
+[[mutant]]
+name = "head-reserved-while-uncertain"
+what = "sequences are reserved before an uncertain batch is reconciled"
+crate = "coord-journal-api"
+file = "head.rs"
+old = "            HeadState::Uncertain(p) => return Err(HeadError::Uncertain { barrier: p.barrier }),\n"
+new = "            HeadState::Uncertain(_) => {}\n"
+fails = ["head::StreamHead::reserve"]
+
+[[mutant]]
+name = "head-two-batches"
+what = "a second batch takes the sequences of the one outstanding"
+crate = "coord-journal-api"
+file = "head.rs"
+old = """
+            HeadState::Pending(p) => {
+                return Err(HeadError::BatchOutstanding { barrier: p.barrier });
+            }
+"""
+new = "            HeadState::Pending(_) => {}\n"
+fails = ["head::StreamHead::reserve"]
+
+[[mutant]]
+name = "head-any-barrier-completes"
+what = "a completion of another batch settles the outstanding one"
+crate = "coord-journal-api"
+file = "head.rs"
+old = "            HeadState::Pending(p) if p.barrier == barrier => Ok(p),\n"
+new = "            HeadState::Pending(p) => Ok(p),\n"
+fails = ["head::StreamHead::take_pending"]
+
+[[mutant]]
+name = "head-partial-batch-taken"
+what = "a head inside the uncertain batch counts as the whole of it"
+crate = "coord-journal-api"
+file = "head.rs"
+old = "        } else if recovered == p.last {\n"
+new = "        } else if recovered >= p.first {\n"
+fails = ["head::StreamHead::reconcile"]
+
+[[mutant]]
+name = "head-absent-assumed"
+what = "an uncertain batch is taken as absent whatever was recovered"
+crate = "coord-journal-api"
+file = "head.rs"
+old = "        if recovered == self.durable {\n"
+new = "        if true {\n"
+fails = ["head::StreamHead::reconcile"]

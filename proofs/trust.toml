@@ -351,3 +351,86 @@ file = "crates/coord-consensus/src/catch_up/proof.rs"
 kind = "external_type_specification"
 names = ["OwnExecution", "SinceBoot"]
 why = "what waits for a donor to confirm it, as it is declared"
+
+[[trust]]
+file = "crates/coord-consensus/src/floor/proof.rs"
+kind = "external_type_specification"
+names = ["ReadinessError", "ActivationError", "FenceVerdict", "FloorConflict", "FloorInstall"]
+why = "why readiness, an activation or an installation is refused, and what a message under a floor may do, as they are declared"
+
+[[trust]]
+file = "crates/coord-consensus/src/floor.rs"
+kind = "differs"
+why = "vstd has no contract for the `==` of an ordered set, so Verus reads a stand-in for the derived `==` that no proof can use"
+
+[trust.sha256]
+ActivatedFloor = "4af04cda9d3c1df013c410f1191012a186018eaf085f2d40b23130384cdf1165"
+Discovered = "4af04cda9d3c1df013c410f1191012a186018eaf085f2d40b23130384cdf1165"
+FloorLedger = "4af04cda9d3c1df013c410f1191012a186018eaf085f2d40b23130384cdf1165"
+
+[[trust]]
+file = "crates/coord-consensus/src/floor.rs"
+kind = "precondition"
+why = "each asks that the set of subjects, a public field that `discover` fills, is one the standard library made"
+
+[trust.requires]
+"Discovered::subject" = "btree_set_inv(&self.subjects)"
+"Discovered::certified" = "btree_set_inv(&self.subjects)"
+
+[[trust]]
+file = "crates/coord-consensus/src/handoff/proof.rs"
+kind = "external_type_specification"
+names = ["StanceError", "TerminalReportError", "HandoffError", "Evidence<'a>", "Stage"]
+why = "why a stance, a report or a certificate is refused, the evidence a coordinator read, and where it resumes, as they are declared"
+
+[[trust]]
+file = "crates/coord-consensus/src/handoff.rs"
+kind = "differs"
+why = "vstd has no contract for the `==` of an ordered set, so Verus reads a stand-in for the derived `==` that no proof can use"
+
+[trust.sha256]
+StanceLedger = "4af04cda9d3c1df013c410f1191012a186018eaf085f2d40b23130384cdf1165"
+SealCertificate = "4af04cda9d3c1df013c410f1191012a186018eaf085f2d40b23130384cdf1165"
+CancellationCertificate = "4af04cda9d3c1df013c410f1191012a186018eaf085f2d40b23130384cdf1165"
+TerminalCertificate = "4af04cda9d3c1df013c410f1191012a186018eaf085f2d40b23130384cdf1165"
+ActivationCertificate = "4af04cda9d3c1df013c410f1191012a186018eaf085f2d40b23130384cdf1165"
+
+[[trust]]
+file = "crates/coord-consensus/src/handoff.rs"
+kind = "precondition"
+why = "each asks that a set it is given, or the set of a ledger, is one the standard library made; for a ledger that is its invariant"
+
+[trust.requires]
+"StanceLedger::records" = "self.inv()"
+"StanceLedger::record" = "old(self).inv()"
+"StanceLedger::report_terminal" = "old(self).inv()"
+select_terminal = "btree_set_inv(successor)"
+stances_of = "forall|i: int| 0 <= i < ledgers.len() ==> (#[trigger] ledgers[i]).inv()"
+
+[[trust]]
+file = "crates/coord-consensus/src/handoff.rs"
+kind = "precondition"
+why = "that the sets read from a durable record are ones the standard library made"
+
+[trust.requires]
+"StanceLedger::recovered" = "btree_set_inv(&cancelled)"
+
+[[trust]]
+file = "crates/coord-consensus/src/handoff.rs"
+kind = "precondition"
+why = "that the sets read from a durable record are ones the standard library made"
+
+[trust.requires]
+"TerminalCertificate::recovered" = "btree_set_inv(&successor), btree_set_inv(&signers)"
+
+[[trust]]
+file = "crates/coord-journal-api/src/frontier/proof.rs"
+kind = "external_type_specification"
+names = ["FrontierError"]
+why = "why a frontier may not move, as it is declared"
+
+[[trust]]
+file = "crates/coord-journal-api/src/head/proof.rs"
+kind = "external_type_specification"
+names = ["PendingBatch", "HeadState", "Reconciled", "HeadError"]
+why = "a batch, the state of a head, and what became of either, as they are declared"

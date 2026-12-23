@@ -5,7 +5,6 @@
 //! with `C <= M <= J`. Execution position and KV revision are tracked
 //! elsewhere and are not derivable from these. Native database visibility
 //! may precede callbacks; public views still require proven frontiers.
-
 use core::fmt;
 
 use coord_store_api::envelope::AppliedStamp;
@@ -15,7 +14,20 @@ use coord_types::ids::LocalJournalSeq;
 use serde::{Deserialize, Serialize};
 
 use crate::record::RecordOrigin;
+#[cfg(verus_keep_ghost)]
+use vstd::prelude::*;
 
+#[cfg(verus_keep_ghost)]
+pub mod proof;
+#[cfg(verus_keep_ghost)]
+use proof::*;
+
+#[cfg(verus_keep_ghost)]
+verus! {
+
+broadcast use laws;
+
+} // verus!
 /// Format version of `LocalRecoveryCheckpointV1` manifests a pointer may
 /// reference.
 pub const LOCAL_CHECKPOINT_FORMAT_V1: u16 =
@@ -94,16 +106,21 @@ impl fmt::Display for FrontierError {
 
 impl core::error::Error for FrontierError {}
 
-/// The three frontiers of one stream.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+/// The three frontiers of one stream. They are never decoded, which would
+/// pass over the check of [`Frontiers::recovered`].
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[cfg_attr(not(verus_keep_ghost), derive(Serialize))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Frontiers {
     durable: LocalJournalSeq,
     materialized: LocalJournalSeq,
     checkpoint: LocalJournalSeq,
 }
 
+#[cfg_attr(verus_keep_ghost, verus_verify)]
 impl Frontiers {
     /// An empty stream.
+    #[cfg_attr(verus_keep_ghost, verus_spec(ensures Frontiers::EMPTY@ == Marks::none()))]
     pub const EMPTY: Frontiers = Frontiers {
         durable: LocalJournalSeq::ZERO,
         materialized: LocalJournalSeq::ZERO,
@@ -112,6 +129,16 @@ impl Frontiers {
 
     /// Rebuild after crash from the actual valid suffix (`J`), the applied
     /// stamp (`M`) and the selected pointer (`C`).
+    #[cfg_attr(verus_keep_ghost, verus_spec(r =>
+        ensures match r {
+            Ok(frontiers) => frontiers@ == (Marks {
+                durable: durable@,
+                materialized: materialized@,
+                checkpoint: checkpoint@,
+            }),
+            Err(why) => why is Inconsistent && !(checkpoint@ <= materialized@ <= durable@),
+        },
+    ))]
     pub fn recovered(
         durable: LocalJournalSeq,
         materialized: LocalJournalSeq,
@@ -129,28 +156,52 @@ impl Frontiers {
     }
 
     /// `J`.
+    #[cfg_attr(verus_keep_ghost, verus_spec(r => ensures r@ == self@.durable))]
     pub const fn durable(&self) -> LocalJournalSeq {
         self.durable
     }
 
     /// `M`.
+    #[cfg_attr(verus_keep_ghost, verus_spec(r => ensures r@ == self@.materialized))]
     pub const fn materialized(&self) -> LocalJournalSeq {
         self.materialized
     }
 
     /// `C`.
+    #[cfg_attr(verus_keep_ghost, verus_spec(r => ensures r@ == self@.checkpoint))]
     pub const fn checkpoint(&self) -> LocalJournalSeq {
         self.checkpoint
     }
 
     /// Records through this sequence are represented by the published
     /// checkpoint and may be retired by a later durable compaction.
+    #[cfg_attr(verus_keep_ghost, verus_spec(r =>
+        ensures
+            r@ == self@.checkpoint,
+            r@ <= self@.materialized <= self@.durable,
+    ))]
     pub const fn reclaimable_through(&self) -> LocalJournalSeq {
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            use_type_invariant(self);
+        }
         self.checkpoint
     }
 
     /// The journal is durable through `to`.
+    #[cfg_attr(verus_keep_ghost, verus_spec(r =>
+        ensures
+            final(self)@ == old(self)@ || moves(old(self)@, final(self)@),
+            match r {
+            Ok(()) => !(to@ <= old(self)@.durable) && final(self)@ == (Marks { durable: to@, ..old(self)@ }),
+            Err(why) => why is DurableNotAdvancing && to@ <= old(self)@.durable && final(self)@ == old(self)@,
+        },
+    ))]
     pub fn advance_durable(&mut self, to: LocalJournalSeq) -> Result<(), FrontierError> {
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            use_type_invariant(&*self);
+        }
         if to <= self.durable {
             return Err(FrontierError::DurableNotAdvancing);
         }
@@ -159,7 +210,19 @@ impl Frontiers {
     }
 
     /// Materialization completed through `to` (durable first).
+    #[cfg_attr(verus_keep_ghost, verus_spec(r =>
+        ensures
+            final(self)@ == old(self)@ || moves(old(self)@, final(self)@),
+            match r {
+            Ok(()) => !((to@ <= old(self)@.materialized || to@ > old(self)@.durable)) && final(self)@ == (Marks { materialized: to@, ..old(self)@ }),
+            Err(why) => why is MaterializeOutOfRange && (to@ <= old(self)@.materialized || to@ > old(self)@.durable) && final(self)@ == old(self)@,
+        },
+    ))]
     pub fn advance_materialized(&mut self, to: LocalJournalSeq) -> Result<(), FrontierError> {
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            use_type_invariant(&*self);
+        }
         if to <= self.materialized || to > self.durable {
             return Err(FrontierError::MaterializeOutOfRange);
         }
@@ -168,7 +231,19 @@ impl Frontiers {
     }
 
     /// A checkpoint representing `to` is durably published.
+    #[cfg_attr(verus_keep_ghost, verus_spec(r =>
+        ensures
+            final(self)@ == old(self)@ || moves(old(self)@, final(self)@),
+            match r {
+            Ok(()) => !((to@ < old(self)@.checkpoint || to@ > old(self)@.materialized)) && final(self)@ == (Marks { checkpoint: to@, ..old(self)@ }),
+            Err(why) => why is CheckpointOutOfRange && (to@ < old(self)@.checkpoint || to@ > old(self)@.materialized) && final(self)@ == old(self)@,
+        },
+    ))]
     pub fn publish_checkpoint(&mut self, to: LocalJournalSeq) -> Result<(), FrontierError> {
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            use_type_invariant(&*self);
+        }
         if to < self.checkpoint || to > self.materialized {
             return Err(FrontierError::CheckpointOutOfRange);
         }
