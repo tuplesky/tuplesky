@@ -40,7 +40,8 @@ use crate::ballot::{
 };
 use crate::campaign::Campaign;
 use crate::catch_up::{
-    CatchUp, CatchUpDivergence, CatchUpPaths, DonorExecution, OwnExecution, Running, SinceBoot,
+    CatchUp, CatchUpDivergence, CatchUpPaths, Checked, Judged, OwnExecution, PageRefusal,
+    PageTaken, PulledEntry, SinceBoot, Unfit, install_decided,
 };
 use crate::commands::{
     CommandRecord, CommandTable, InitError, NOTHING_ADMISSION, RelayRoom, is_nothing,
@@ -583,17 +584,6 @@ enum RetiredFacts {
     WithoutRow,
     /// Its dependency row is still to be read.
     Unread,
-}
-
-/// What became of one pulled command offered to a window (task-d25).
-enum Pulled {
-    /// Installed in the window.
-    Installed,
-    /// Not in this window: the first of the next.
-    EndsWindow(alloc::boxed::Box<CatchUpEntry>),
-    /// The window's first, and what stops a page: nothing more of it is
-    /// installed.
-    Stopped,
 }
 
 /// A vote this replica produced whose supporting batch is not durable
@@ -2430,10 +2420,7 @@ impl Follower {
             // simulator shows its checks reach them: a campaign in
             // progress, and a catch-up window's batch.
             let campaigning = touches_only && self.campaign.is_some();
-            let window = touches_only
-                && event
-                    .barrier()
-                    .is_some_and(|b| self.catch_up.running.iter().any(|r| r.barrier == b));
+            let window = touches_only && event.barrier().is_some_and(|b| self.catch_up.waits_on(b));
             let skipped = self.learn_passes.skipped_storage;
             effects.extend(self.step(Event::Storage(event)));
             if self.learn_passes.skipped_storage > skipped {
@@ -3691,9 +3678,9 @@ impl Follower {
             return None;
         }
         if let Some(running) = self.catch_up.running.front() {
-            return (running.durable
-                && self.table.phase_of(&running.command) == Some(Phase::Commit))
-            .then_some(running.command);
+            let command = running.entry.command;
+            return (self.catch_up.durable && self.table.phase_of(&command) == Some(Phase::Commit))
+                .then_some(command);
         }
         let next = self
             .learner
@@ -4876,58 +4863,20 @@ impl Follower {
             result_digest: outcome.result_digest,
             response_len: outcome.response.len(),
         };
-        let pulled = match self.catch_up.running.front() {
-            Some(r) if r.command == command => self.catch_up.running.pop_front(),
-            _ => None,
-        };
-        let Some(Running { donor, entry, .. }) = pulled else {
-            self.catch_up.since_boot.note(command, own);
-            return;
-        };
-        // Every command a window runs was decided under the dependencies
-        // it was served with or committed with here: a window never
-        // installs an entry with no decided record (seed 73, #185).
-        debug_assert!(
-            entry.decided.is_some(),
-            "a window ran {command:?} with no decided record"
-        );
-        // Compared with the donor here, so a commit restored at boot and
-        // executed in a pulled window waits for nothing more. Left
-        // expected, it kept every later ask starting where the last page
-        // stopped rather than at this replica's frontier, and a donor with
-        // nothing past that page answers nothing that would end it (#213
-        // review).
-        let since_boot = &mut self.catch_up.since_boot;
-        if since_boot.expected.remove(&command) && !since_boot.waiting() {
-            since_boot.done();
+        match self.catch_up.check(command, own) {
+            Checked::NotPulled => {}
+            Checked::Diverged(found) => self.diverged = Some(found),
+            Checked::Confirmed => {
+                self.catch_up.executed += 1;
+                // Retired as soon as it is executed: pulled commands are let
+                // into the table past its capacity, and one left behind each
+                // would grow it by the whole missed history, since
+                // installation does not reclaim. Its row stays in the durable
+                // ledger until the history sweep, as any executed command's
+                // does.
+                let _ = self.table.retire(&command);
+            }
         }
-        if own.position != donor.position
-            || own.revision != donor.revision
-            || own.result_digest != donor.result_digest
-        {
-            self.diverge(command, donor, Some(own));
-            return;
-        }
-        self.catch_up.executed += 1;
-        // Retired as soon as it is executed: pulled commands are let into
-        // the table past its capacity, and one left behind each would grow
-        // it by the whole missed history, since installation does not
-        // reclaim. Its row stays in the durable ledger until the history
-        // sweep, as any executed command's does.
-        let _ = self.table.retire(&command);
-    }
-
-    fn diverge(&mut self, command: CommandId, donor: DonorExecution, own: Option<OwnExecution>) {
-        self.diverged = Some(CatchUpDivergence {
-            command,
-            donor,
-            own,
-        });
-        self.catch_up.queue.clear();
-        self.catch_up.running.clear();
-        self.catch_up.continue_from = None;
-        self.catch_up.chain_open = false;
-        self.catch_up.since_boot.done();
     }
 
     /// A pulled command whose execution here disagreed with the donor's,
@@ -5115,45 +5064,21 @@ impl Follower {
     }
 
     /// Go on with the chain of asks a full page left owed
-    /// (`continue_from`, task-d25): from this replica's frontier once
-    /// nothing is in hand, or, ahead, from the end of what it holds once
-    /// that is one page. So while one page executes the next is on its
-    /// way, and a page costs its execution rather than its execution and a
-    /// round trip. What is in hand is at most two pages, the one it holds
-    /// when it asks and the one it asks for, each at most
-    /// `MAX_CATCH_UP_COMMANDS` commands and `MAX_CATCH_UP_BYTES` unless it
-    /// is one command; and one ask is out: the continuation is one slot,
-    /// taken once.
-    ///
-    /// Pages, not commands (task-d25 review): asked ahead while at most a
-    /// page's worth of commands was held, a donor whose byte bound cut its
-    /// pages to one large command each was asked for the next on every
-    /// arrival, 126 pages in hand with nothing executed.
-    ///
-    /// Nothing is asked ahead after a boot while executions wait to be
-    /// compared: those asks go on from where the last page stopped.
+    /// ([`CatchUp::next_ask`]): from this replica's frontier once nothing
+    /// is in hand, or, ahead, from the end of what it holds.
     fn continue_catch_up(&mut self) -> Vec<Effect> {
-        if !self.catch_up.busy() {
-            return match self.catch_up.continue_from.take() {
-                Some(donor) => self.request_catch_up(donor),
-                None => Vec::new(),
-            };
+        match self.catch_up.next_ask() {
+            None => Vec::new(),
+            Some((donor, None)) => self.request_catch_up(donor),
+            Some((donor, Some(tail))) => {
+                let asked = self.catch_up.paths.asked;
+                let effects = self.ask_catch_up(donor, tail);
+                if self.catch_up.paths.asked > asked {
+                    self.catch_up.paths.asked_ahead += 1;
+                }
+                effects
+            }
         }
-        let Some(tail) = self.catch_up.tail() else {
-            return Vec::new();
-        };
-        if self.catch_up.since_boot.from.is_some() || self.catch_up.pages_held() > 1 {
-            return Vec::new();
-        }
-        let Some(donor) = self.catch_up.continue_from.take() else {
-            return Vec::new();
-        };
-        let asked = self.catch_up.paths.asked;
-        let effects = self.ask_catch_up(donor, tail);
-        if self.catch_up.paths.asked > asked {
-            self.catch_up.paths.asked_ahead += 1;
-        }
-        effects
     }
 
     /// Publish an ask to `donor` for what it executed after `after`.
@@ -5183,7 +5108,7 @@ impl Follower {
             .ballots
             .context(boot, self.ballots.promised(), LocalJournalSeq::ZERO);
         let frame = ProtocolMessage::CatchUpRequest { ballot, after }.encode();
-        self.catch_up.asked_after = Some(after);
+        self.catch_up.asks(after);
         if let Some(outbox) = self.outbox.as_mut() {
             outbox.publish(PendingSend {
                 context,
@@ -5249,7 +5174,7 @@ impl Follower {
         // only to this replica's latest ask: the caller's pacer reads the
         // count to end its probe.
         if entries.is_empty() && through <= after {
-            if self.catch_up.asked_after == Some(after) {
+            if self.catch_up.asked_from(after) {
                 self.catch_up.paths.level += 1;
             } else {
                 self.catch_up.paths.ignored_after += 1;
@@ -5257,182 +5182,60 @@ impl Follower {
             return Vec::new();
         }
         let executed = self.learner.executed_through();
-        // A page that starts below the frontier, outside the comparison
-        // after a boot: this replica executed past where it asked from
-        // while the page was on its way, from what the leader's traffic
-        // decided. What it carries past the frontier is taken; dropped
-        // whole, as before, the chain of asks broke and waited for the
-        // pacer, a second each time, which held a voter behind the
-        // domain's rate under load (#98, 6799183006).
-        let stale = self.catch_up.since_boot.from.is_none() && after < executed;
-        // The answer to the ask made ahead (task-d25): it follows exactly
-        // what is in hand, and is queued after it, outside the table.
-        let ahead = self.catch_up.busy()
-            && self.catch_up.since_boot.from.is_none()
-            && self.catch_up.tail() == Some(after)
-            && self.catch_up.asked_after == Some(after);
-        let ignored: Option<Path> = if self.catch_up.busy() && !ahead {
-            Some(|p| &mut p.ignored_busy)
-        } else if self.halted.is_some() || self.diverged.is_some() {
-            Some(|p| &mut p.ignored_stopped)
-        } else if self.campaign.is_some() {
-            Some(|p| &mut p.ignored_campaign)
-        } else if after != self.catch_up.since_boot.from.unwrap_or(executed) && !stale && !ahead {
-            Some(|p| &mut p.ignored_after)
-        } else {
-            None
-        };
-        if let Some(path) = ignored {
-            *path(&mut self.catch_up.paths) += 1;
-            if self.catch_up.busy() && self.catch_up.asked_after == Some(after) {
-                // The answer to the latest ask, while a window is still in
-                // hand: a late page of an earlier ask, taken and asking
-                // nothing. Dropped here, nothing would ask again once that
-                // window ran, and the chain would wait for the pacer. The
-                // next ask goes out when the window has executed, from the
-                // frontier, as one owed by this page.
-                self.catch_up.continue_from.get_or_insert(from);
-            }
-            return Vec::new();
-        }
-        let offered = entries.len();
-        let mut next = after;
-        let mut taken = 0usize;
-        // A page is bounded here as the donor bounds it, in commands and
-        // in bytes unless it is one command, whatever the donor sent: what
-        // is in hand is two pages at most, in both (task-d25 review). A
-        // page cut at these bounds and nowhere else goes on as a full page
-        // does, so a donor of a later build with a larger page is followed
-        // at full pace rather than at the pacer's.
-        let mut bytes = 0usize;
-        let mut at_bound = false;
-        let mut newest = None;
-        for entry in entries {
-            if taken == MAX_CATCH_UP_COMMANDS {
-                at_bound = true;
-                break;
-            }
-            let Ok(position) = next.checked_next() else {
-                break;
-            };
-            if entry.position != position || !pulled_entry_is_whole(&entry) {
-                break;
-            }
-            let len = entry.encoded_len();
-            if taken > 0 && bytes.saturating_add(len) > MAX_CATCH_UP_BYTES {
-                at_bound = true;
-                break;
-            }
-            bytes = bytes.saturating_add(len);
-            next = position;
-            taken += 1;
-            if position <= executed {
-                self.compare_since_boot(from, ballot, &entry);
-                if self.diverged.is_some() {
-                    return Vec::new();
+        debug_assert!(
+            self.catch_up
+                .head()
+                .is_none_or(|head| executed.checked_next() == Ok(head)),
+            "what is in hand doesn't start after this replica's frontier"
+        );
+        let stopped = self.halted.is_some() || self.diverged.is_some();
+        let placed = self
+            .catch_up
+            .place(after, executed, stopped, self.campaign.is_some());
+        let place = match placed {
+            Ok(place) => place,
+            Err(refusal) => {
+                let paths = &mut self.catch_up.paths;
+                *match refusal {
+                    PageRefusal::Busy => &mut paths.ignored_busy,
+                    PageRefusal::Stopped => &mut paths.ignored_stopped,
+                    PageRefusal::Campaign => &mut paths.ignored_campaign,
+                    PageRefusal::After => &mut paths.ignored_after,
+                } += 1;
+                if self.catch_up.busy() && self.catch_up.asked_from(after) {
+                    self.catch_up.owe_an_ask(from);
                 }
-                continue;
+                return Vec::new();
             }
-            newest.get_or_insert(position);
-            self.catch_up.queue.push_back((from, ballot, entry));
-        }
-        if newest.is_some() {
-            self.catch_up.newest_page = newest;
-        }
-        if self.catch_up.since_boot.from.is_some() {
-            if taken == 0 {
-                // A donor that cannot show those rows any more, which
-                // nothing asked again would change.
-                self.catch_up.since_boot.done();
-            } else if self.catch_up.since_boot.waiting() {
-                // Something kept is past this page, or something expected
-                // has not executed yet: the next ask goes on from where
-                // this page stopped.
-                self.catch_up.since_boot.from = Some(next);
-            } else {
-                self.catch_up.since_boot.done();
+        };
+        let offered = entries.len();
+        let page = whole_front(from, ballot, entries);
+        let taken = match self
+            .catch_up
+            .take_page(from, after, through, executed, place, page, offered)
+        {
+            PageTaken::Diverged(found) => {
+                self.diverged = Some(found);
+                return Vec::new();
             }
-        }
+            PageTaken::Commands(taken) => taken,
+        };
+        let paths = &mut self.catch_up.paths;
         if taken == 0 {
-            self.catch_up.paths.empty += 1;
+            paths.empty += 1;
             return Vec::new();
         }
-        if taken < offered {
-            self.catch_up.paths.cut_short += 1;
-        }
+        paths.cut_short += u64::from(taken < offered);
+        paths.taken_stale += u64::from(place.stale);
+        paths.stale_unasked += u64::from(place.stale && !place.answers);
+        paths.taken_ahead += u64::from(place.ahead);
         self.catch_up.pages += 1;
-        // A page taken whole that stops short of what the donor executed
-        // -- it hit the command bound or the byte bound -- is followed by
-        // the next ask as soon as it is executed: a replica thousands of
-        // commands behind should not wait a timer's period per page.
-        self.catch_up.continue_from =
-            ((taken == offered || at_bound) && next < through).then_some(from);
-        if self.catch_up.since_boot.from.is_some() && next < executed {
-            // Executions this replica has made past the page are still to
-            // be compared: asked for at once, as a full page's rest is.
-            self.catch_up.continue_from = Some(from);
-        }
-        if stale {
-            self.catch_up.paths.taken_stale += 1;
-            // One ask a page: only the answer to the last ask goes on.
-            // A late answer to an earlier one leaves the asking to the
-            // page the last ask brings.
-            if self.catch_up.asked_after != Some(after) {
-                self.catch_up.paths.stale_unasked += 1;
-                self.catch_up.continue_from = None;
-            }
-        }
-        // The page answering this replica's own chain says whether more
-        // is owed: open until a page reaches its donor's frontier (#226
-        // review). A late answer to an earlier ask says nothing of it.
-        //
-        // What it is owed through is the furthest any donor said while
-        // the chain was open, not this page's own donor's: a donor that is
-        // itself behind answers a chain another donor left open with a
-        // page that reaches its own frontier, short of what the first said
-        // (#236 review).
-        if !stale || self.catch_up.asked_after == Some(after) {
-            let owed = match self.catch_up.owed_through {
-                Some(said) if self.catch_up.chain_open => said.max(through),
-                _ => through,
-            };
-            self.catch_up.chain_open = next < owed || self.catch_up.continue_from.is_some();
-            self.catch_up.owed_through = Some(owed);
-        }
-        if ahead {
-            self.catch_up.paths.taken_ahead += 1;
-        }
         // Nothing to execute is a page of comparisons only, and asks again
         // from the frontier; otherwise its first window is installed, if
         // none is running, and the next page asked ahead of it.
         let mut effects = self.install_catch_up();
         effects.extend(self.continue_catch_up());
         effects
-    }
-
-    /// Compare a page's command at a position this replica executed since
-    /// its boot with what it executed there (task-d25). A difference, or
-    /// another command there, stops this replica as a pulled command's
-    /// does.
-    fn compare_since_boot(&mut self, donor: ReplicaId, ballot: Ballot, entry: &CatchUpEntry) {
-        let expected = DonorExecution {
-            donor,
-            ballot,
-            position: entry.position,
-            revision: entry.revision,
-            result_digest: entry.result_digest,
-        };
-        let Some((command, own)) = self.catch_up.since_boot.outcomes.remove(&entry.position) else {
-            // Not an execution of a commit restored at boot: nothing a
-            // window of an earlier boot could have left behind.
-            return;
-        };
-        if command != entry.command
-            || own.revision != expected.revision
-            || own.result_digest != expected.result_digest
-        {
-            self.diverge(entry.command, expected, Some(own));
-        }
     }
 
     /// Install the next window of pulled commands as decided commits, in
@@ -5472,49 +5275,23 @@ impl Follower {
         }
         let mut batch: Option<(BarrierId, Vec<StoreUpdate>)> = None;
         let mut bytes = 0usize;
-        // A window is at most one page, whatever is in hand: the table's
-        // recovery reserve is sized for one (`RECOVERY_RESERVE_PARTS`).
-        while self.catch_up.running.len() < MAX_CATCH_UP_COMMANDS
-            && let Some((donor, ballot, entry)) = self.catch_up.queue.pop_front()
-        {
-            let first = self.catch_up.running.is_empty();
-            if !first {
-                bytes = bytes.saturating_add(entry.encoded_len());
-                if bytes > MAX_CATCH_UP_BYTES {
-                    self.catch_up.queue.push_front((donor, ballot, entry));
-                    break;
-                }
-            } else {
-                bytes = entry.encoded_len();
+        while let Some(pulled) = self.catch_up.next_for_window(bytes) {
+            let more = bytes.saturating_add(pulled.bytes);
+            if !self.install_pulled(pulled, &mut batch) {
+                break;
             }
-            match self.install_pulled(donor, ballot, entry, &mut batch) {
-                Pulled::Installed => {}
-                Pulled::EndsWindow(entry) => {
-                    self.catch_up.queue.push_front((donor, ballot, *entry));
-                    break;
-                }
-                Pulled::Stopped => {
-                    self.catch_up.queue.clear();
-                    self.catch_up.continue_from = None;
-                    // The page's rest is dropped, so the next ask starts
-                    // no later than this replica's frontier. Left at the
-                    // page's end, every ask after it started past the
-                    // frontier, every page answered was stopped as stale,
-                    // and the positions between were never asked for
-                    // again (#213 review).
-                    let executed = self.learner.executed_through();
-                    let since_boot = &mut self.catch_up.since_boot;
-                    if since_boot.from.is_some_and(|from| from > executed) {
-                        since_boot.from = Some(executed);
-                    }
-                    break;
-                }
-            }
+            bytes = more;
         }
         let Some((barrier, updates)) = batch else {
             return Vec::new();
         };
-        let first = self.catch_up.running.front().expect("installed").command;
+        let first = self
+            .catch_up
+            .running
+            .front()
+            .expect("installed")
+            .entry
+            .command;
         self.pending.insert(barrier, Pending::Adoption(first));
         alloc::vec![Effect::Persist(PersistBatch {
             barrier,
@@ -5541,7 +5318,7 @@ impl Follower {
         let mut updates = Vec::new();
         let mut staged = Vec::new();
         for running in &self.catch_up.running {
-            let command = running.command;
+            let command = running.entry.command;
             let record = self
                 .table
                 .record(&command)
@@ -5558,10 +5335,14 @@ impl Follower {
         for (command, record) in staged {
             self.history.ledger.stage(barrier, command, record);
         }
-        for running in &mut self.catch_up.running {
-            running.barrier = barrier;
-        }
-        let first = self.catch_up.running.front().expect("in hand").command;
+        self.catch_up.write_again(barrier);
+        let first = self
+            .catch_up
+            .running
+            .front()
+            .expect("in hand")
+            .entry
+            .command;
         self.pending.insert(barrier, Pending::Adoption(first));
         alloc::vec![Effect::Persist(PersistBatch {
             barrier,
@@ -5571,162 +5352,50 @@ impl Follower {
     }
 
     /// Install one pulled command into the window `batch` is writing,
-    /// allocating its barrier for the first (task-d25). What would stop a
-    /// page ends the window instead, unless this is the window's first.
+    /// allocating its barrier for the first (task-d25), if it joins the
+    /// window ([`CatchUp::judge`]). Whether it did.
     fn install_pulled(
         &mut self,
-        donor: ReplicaId,
-        ballot: Ballot,
-        entry: CatchUpEntry,
+        pulled: PulledEntry,
         batch: &mut Option<(BarrierId, Vec<StoreUpdate>)>,
-    ) -> Pulled {
-        let previous = self
-            .catch_up
-            .running
-            .back()
-            .map(|r| (r.command, r.donor.position));
-        let ends = |entry: CatchUpEntry| Pulled::EndsWindow(alloc::boxed::Box::new(entry));
-        if self.catch_up_ballot() != Some(ballot) {
-            // The page was answered at a ballot this replica has left.
-            return if previous.is_some() {
-                ends(entry)
-            } else {
-                self.catch_up.paths.stopped_ballot += 1;
-                Pulled::Stopped
-            };
-        }
-        let command = entry.command;
+    ) -> bool {
+        let command = pulled.entry.command;
         // A nothing (task-d121) has no payload: its decided record says it.
-        let digest = entry.admission().expect("whole");
-        let expected = DonorExecution {
-            donor,
-            ballot,
-            position: entry.position,
-            revision: entry.revision,
-            result_digest: entry.result_digest,
-        };
-        let after = previous.map_or_else(|| self.learner.executed_through(), |(_, p)| p);
-        if after.checked_next().ok() != Some(entry.position) {
-            // This replica moved on by itself: the page is stale.
-            return if previous.is_some() {
-                ends(entry)
-            } else {
-                self.catch_up.paths.stopped_stale += 1;
-                Pulled::Stopped
-            };
-        }
-        if entry.decided.is_none() {
-            // The donor kept no record of the command's decision. Within an
-            // epoch every voter that executed it holds one, so the page ends
-            // here and the next ask goes to another donor (seed 73, #185).
-            // Installed with no dependencies of its own, the command ran at
-            // the donor's position and left this voter's report: a vote the
-            // voter had given it was gone from the selections that needed
-            // it, and its place in the voter's order from the ones that
-            // read a command missing from a report as executed before
-            // everything the report holds (task-d33's `from_below`).
-            //
-            // Each of the two holds within an epoch but for one case, and
-            // neither case is a window's. The first: a Sync's release
-            // (`on_sync`) drops a vote unexecuted, and the selection that
-            // released it read that vote. The second: a voter can accept a
-            // Sync entry naming a command it never held (node 1 at seed
-            // 147, #305); #305 covers it where another report holds the
-            // command, and task-d119 is open for where none does.
-            return if previous.is_some() {
-                ends(entry)
-            } else {
-                self.catch_up.paths.stopped_undecided += 1;
-                Pulled::Stopped
-            };
-        }
-        if self.table.phase_of(&command) == Some(Phase::Executed) {
-            if previous.is_some() {
-                return ends(entry);
+        let digest = pulled.entry.admission().expect("whole");
+        let at = self.catch_up_ballot();
+        let executed = self.learner.executed_through();
+        match self
+            .catch_up
+            .judge(at, executed, &self.table, &pulled, digest)
+        {
+            Judged::Joins => {}
+            Judged::EndsWindow => {
+                self.catch_up.give_back(pulled);
+                return false;
             }
-            // Executed here already, so at a position before the one the
-            // donor executed it at: the two executed the domain's commands
-            // in different orders.
-            self.diverge(command, expected, None);
-            return Pulled::Stopped;
+            Judged::Stops(unfit) => {
+                self.stop_page(&pulled, digest, unfit, executed);
+                return false;
+            }
         }
         let held = self.table.record(&command).and_then(|r| r.payload);
-        let committed = self.table.phase_of(&command) >= Some(Phase::Commit);
-        if let Some(held) = held
-            && held != digest
-            && committed
-        {
-            if previous.is_some() {
-                return ends(entry);
-            }
-            self.rejections
-                .push(FollowerRejection::IncompatibleAdmission {
-                    command,
-                    held,
-                    selected: digest,
-                });
-            self.halted = Some(command);
-            return Pulled::Stopped;
-        }
-        let decided = entry.decided.as_ref().expect("refused above");
-        let (deps, path) = (decided.deps.clone(), decided.path);
-        let paths = Some(decided.paths.clone());
-        // A command committed here already keeps the dependencies it was
-        // committed with: a decision is not taken twice. Either way, what
-        // it is executed under must be executed here already or earlier
-        // in the window, and name the command before it in the window.
-        let under = match self.table.record(&command) {
-            Some(record) if committed => record.deps.clone(),
-            _ => deps.clone(),
-        };
-        let window = &self.catch_up.running;
-        let executable = under.iter().all(|d| {
-            self.table.phase_of(d) == Some(Phase::Executed)
-                || window.iter().any(|r| r.command == *d)
-        }) && previous.is_none_or(|(before, _)| under.contains(&before));
-        if !executable {
-            if previous.is_some() {
-                return ends(entry);
-            }
-            self.rejections
-                .push(FollowerRejection::CatchUpNotInstalled(command));
-            return Pulled::Stopped;
-        }
         if is_nothing(&digest) {
             // Decided as nothing: it replaces what is held below COMMIT
             // under facts, payload and all, as a Sync's entry does, and
             // its batch deletes the payload row (task-d121).
             self.take_nothing(command);
-        } else if let Some(held) = held
-            && held != digest
-        {
-            self.table.rebind(&command, digest);
+        } else if held.is_some_and(|held| held != digest) {
             self.history.served_payloads.remove(&command);
         }
-        if self.table.phase_of(&command).is_none() {
-            let keys = alloc::vec![crate::leader::CONSERVATIVE_KEY.to_vec()];
-            let _ = self.table.initialize_installed(command, digest, keys);
-        }
-        let installed = committed
-            || (self
-                .table
-                .adopt(command, deps, paths.as_deref(), path)
-                .is_ok()
-                && self.table.commit(command).is_ok());
-        if !installed {
-            if previous.is_some() {
-                return ends(entry);
-            }
-            self.rejections
-                .push(FollowerRejection::CatchUpNotInstalled(command));
-            return Pulled::Stopped;
-        }
+        let decided = pulled.entry.decided.as_ref().expect("judged");
+        let keys = alloc::vec![crate::leader::CONSERVATIVE_KEY.to_vec()];
+        install_decided(&mut self.table, command, digest, decided, keys);
         // Decided here now: nothing the leader or a Sync offers for it is
         // to be adopted over the decision.
         self.held.remove(&command);
         self.unkeep(&command);
         self.sync_pending.remove(&command);
-        if let Some(payload) = &entry.payload {
+        if let Some(payload) = &pulled.entry.payload {
             self.history
                 .bindings
                 .entry(payload.retry_key)
@@ -5747,18 +5416,68 @@ impl Follower {
         // facts pulled over a nothing held here replace it in this batch.
         updates.push(self.dependency_row(&command, &record));
         updates.extend(nothing_purge(&command, &record));
-        if let Some(payload) = &entry.payload {
+        if let Some(payload) = &pulled.entry.payload {
             updates.push(payload_write(&self.table, &command, payload).expect("bounded"));
         }
         self.history.ledger.stage(barrier, command, record);
-        self.catch_up.running.push_back(Running {
-            command,
-            donor: expected,
-            barrier,
-            durable: false,
-            entry,
-        });
-        Pulled::Installed
+        self.catch_up.join(pulled, barrier);
+        true
+    }
+
+    /// `pulled`, the first command of a window, can't be installed: the
+    /// page stops there, and so does this replica if its executions or its
+    /// decisions differ from the donor's.
+    fn stop_page(
+        &mut self,
+        pulled: &PulledEntry,
+        digest: Digest32,
+        unfit: Unfit,
+        executed: ExecutionPosition,
+    ) {
+        let command = pulled.entry.command;
+        match unfit {
+            Unfit::Ballot => self.catch_up.paths.stopped_ballot += 1,
+            // This replica moved on by itself.
+            Unfit::Stale => self.catch_up.paths.stopped_stale += 1,
+            // Within an epoch every voter that executed the command holds
+            // a record of its decision, so the next ask goes to another
+            // donor (seed 73, #185). Installed with no dependencies of its
+            // own, the command ran at the donor's position and left this
+            // voter's report: a vote the voter had given it was gone from
+            // the selections that needed it, and its place in the voter's
+            // order from the ones that read a command missing from a report
+            // as executed before everything the report holds (task-d33's
+            // `from_below`).
+            //
+            // Each of the two holds within an epoch but for one case, and
+            // neither case is a window's. The first: a Sync's release
+            // (`on_sync`) drops a vote unexecuted, and the selection that
+            // released it read that vote. The second: a voter can accept a
+            // Sync entry naming a command it never held (node 1 at seed
+            // 147, #305); #305 covers it where another report holds the
+            // command, and task-d119 is open for where none does.
+            Unfit::Undecided => self.catch_up.paths.stopped_undecided += 1,
+            // Executed here at a position before the one the donor executed
+            // it at: the two executed the domain's commands in different
+            // orders.
+            Unfit::AlreadyExecuted => {
+                self.diverged = Some(self.catch_up.executed_before(pulled));
+            }
+            Unfit::OtherAdmission(held) => {
+                self.rejections
+                    .push(FollowerRejection::IncompatibleAdmission {
+                        command,
+                        held,
+                        selected: digest,
+                    });
+                self.halted = Some(command);
+            }
+            Unfit::NotExecutable => {
+                self.rejections
+                    .push(FollowerRejection::CatchUpNotInstalled(command));
+            }
+        }
+        self.catch_up.stop_page(executed);
     }
 
     /// What this replica keeps of each command, with what its indexes are
@@ -7786,13 +7505,15 @@ impl Follower {
             .iter()
             .filter(|b| !failed(b))
             .copied()
-            .chain(
-                self.catch_up
-                    .running
-                    .iter()
-                    .filter(|r| r.command == *command && !r.durable && !failed(&r.barrier))
-                    .map(|r| r.barrier),
-            )
+            .chain(self.catch_up.batch.filter(|batch| {
+                !self.catch_up.durable
+                    && !failed(batch)
+                    && self
+                        .catch_up
+                        .running
+                        .iter()
+                        .any(|r| r.entry.command == *command)
+            }))
             .collect();
         (!writing.is_empty()).then_some(writing)
     }
@@ -8354,15 +8075,8 @@ impl Follower {
                     }
                     // A window is one batch: every command of it is
                     // decided here now, and its payload is on disk.
-                    for running in &mut self.catch_up.running {
-                        if running.barrier == barrier {
-                            running.durable = true;
-                            // A nothing has no payload to serve (task-d121).
-                            if running.entry.payload.is_some() {
-                                self.history.served_payloads.insert(running.command);
-                            }
-                        }
-                    }
+                    self.catch_up
+                        .batch_durable(barrier, &mut self.history.served_payloads);
                     // The evidence this replica produced is a fact now.
                     if let Some(deferred) = self.deferred.remove(&barrier)
                         && let Some(set) = self.history.votes.get_mut(&deferred.command)
@@ -8391,12 +8105,7 @@ impl Follower {
                     // installation after a Sync of a new ballot stopped
                     // the page as one of a ballot left, which left the
                     // commands committed with no rows at all.
-                    if self
-                        .catch_up
-                        .running
-                        .front()
-                        .is_some_and(|r| r.barrier == barrier)
-                    {
+                    if self.catch_up.waits_on(barrier) {
                         reinstall = true;
                     }
                     // The batch never happened: its vote is not evidence.
@@ -9051,6 +8760,22 @@ fn pulled_entry_is_whole(entry: &CatchUpEntry) -> bool {
             .decided
             .as_ref()
             .is_none_or(|r| r.payload == Some(payload.admission_digest()))
+}
+
+/// The whole entries at the front of a page `donor` answered at `ballot`,
+/// as many as one page may hold here.
+fn whole_front(donor: ReplicaId, ballot: Ballot, entries: Vec<CatchUpEntry>) -> Vec<PulledEntry> {
+    entries
+        .into_iter()
+        .take(MAX_CATCH_UP_COMMANDS)
+        .take_while(pulled_entry_is_whole)
+        .map(|entry| PulledEntry {
+            donor,
+            ballot,
+            bytes: entry.encoded_len(),
+            entry,
+        })
+        .collect()
 }
 
 /// A selection's entries and their dependency edges, one unit each.

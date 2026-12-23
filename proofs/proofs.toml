@@ -42,7 +42,7 @@ measured = [
     { file = "crates/coord-consensus/src/speculation/proof.rs" },
     { file = "crates/coord-consensus/src/learner.rs" },
     { file = "crates/coord-consensus/src/learner/proof.rs" },
-    { file = "crates/coord-consensus/src/catch_up.rs", unproved = ["CatchUp"] },
+    { file = "crates/coord-consensus/src/catch_up.rs", unproved = ["CatchUpPaths"] },
     { file = "crates/coord-consensus/src/catch_up/proof.rs" },
     { file = "crates/coord-consensus/src/floor.rs" },
     { file = "crates/coord-consensus/src/floor/proof.rs" },
