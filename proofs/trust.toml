@@ -17,108 +17,85 @@
 #                                read
 #   external                     code Verus does not check and no proof uses
 #   external_type_specification  a type Verus reads the fields of
+#   differs                      code that Verus and a build do not both read,
+#                                other than ghost code and the derives of
+#                                `Debug` and serde
 #   precondition                 what a public function asks of its callers,
 #                                which Verus does not check yet
 
 [[trust]]
-file = "crates/coord-core/src/outbox/trusted.rs"
+file = "crates/coord-types/src/laws/trusted.rs"
 kind = "trusted"
-sha256 = { module = "419ddf4057e60b58860e57d734019b3a6d0a30ccae2b190743d996f6fb208334" }
-why = "the one module that holds assumptions; the rest of the outbox's proofs are checked"
+sha256 = { module = "7d73dd295af42737a1482ad1787bf02a115b68475f3e7e51c19a9c05f38ced9d" }
+why = "the one module that holds assumptions; the laws of every identifier are proved from it"
 
 [[trust]]
-file = "crates/coord-core/src/outbox/trusted.rs"
+file = "crates/coord-types/src/laws/trusted.rs"
 kind = "axiom"
-names = [
-    "axiom_barrier_id_ord",
-    "axiom_journal_seq_ord",
-    "axiom_journal_seq_obeys_partial_cmp",
-    "axiom_journal_seq_partial_cmp",
-    "axiom_journal_seq_cmp",
-    "axiom_epoch_obeys_partial_cmp",
-    "axiom_boot_id_obeys_eq",
-    "axiom_boot_id_eq",
-    "axiom_replica_incarnation_obeys_eq",
-    "axiom_replica_incarnation_eq",
-    "axiom_peer_id_obeys_eq",
-    "axiom_peer_id_eq",
-    "axiom_ballot_obeys_eq",
-    "axiom_ballot_eq",
-]
-why = "`==` and the order of identifiers are derived on their fields, so `==` is equality, the order is total, and a journal sequence orders as its number; Verus does not read a derive of a type outside its crate"
+names = ["axiom_bytes_ordered"]
+why = "the standard library orders arrays of bytes one byte at a time, so the order is total and equal arrays are the same; vstd specifies the `==` of an array and not its order"
 
 [[trust]]
-file = "crates/coord-core/src/outbox/trusted.rs"
+file = "crates/coord-types/src/laws/trusted.rs"
 kind = "assume_specification"
-names = ["LocalJournalSeq::ZERO", "Ballot::compare_same_epoch"]
-why = "`coord-types` is not proved: `ZERO` wraps 0, and the comparison is restated from its three lines"
+names = ["<[T; N] as Ord>::cmp"]
+why = "says no more than that the function exists, which vstd does not"
 
 [[trust]]
-file = "crates/coord-core/src/outbox/trusted.rs"
-kind = "uninterp"
-names = ["number", "effect_of"]
-why = "a journal sequence's private number, and the `Effect` built from a send: the axioms and `effect` say all the proofs know of them"
+file = "crates/coord-types/src/ids/proof.rs"
+kind = "external_type_specification"
+names = ["CounterOverflow", "DecodeError"]
+why = "the errors of the counters, as they are declared"
 
 [[trust]]
-file = "crates/coord-core/src/outbox/trusted.rs"
+file = "crates/coord-core/src/effect/proof.rs"
 kind = "external_type_specification"
 names = [
-    "ReplicaIncarnation",
-    "LocalJournalSeq",
-    "ConfigurationEpoch",
-    "Digest32",
-    "DomainId",
-    "ReplicaId",
-    "Ballot",
-    "BootId",
-    "BarrierId",
-    "PeerId",
     "EffectContext",
-    "PendingSend",
+    "CollectionId",
+    "StoreUpdate",
+    "ApplyBase",
+    "PersistBatch",
+    "ReadViewRequest",
+    "TimerId",
     "Effect",
 ]
-why = "the types of a send, as they are declared"
+why = "the effects and what they hold, as they are declared; no proof compares two of them"
 
 [[trust]]
-file = "crates/coord-core/src/outbox/trusted.rs"
+file = "crates/coord-core/src/capability/proof.rs"
+kind = "external_type_specification"
+names = ["EstablishmentEvidence", "EstablishError", "EstablishedRecord"]
+why = "the plain data a sealed result is made from and read back as, as it is declared"
+
+[[trust]]
+file = "crates/coord-core/src/outbox.rs"
+kind = "trusted"
+sha256 = { waiting_on = "30303b9d3f3cb9fe8ec226f2d280511096a04032a144b74f64867b0b4634584e" }
+why = "for its `external_body`, below"
+
+[[trust]]
+file = "crates/coord-core/src/outbox.rs"
 kind = "external_body"
-names = [
-    "ExReplicaIncarnation",
-    "ExLocalJournalSeq",
-    "ExConfigurationEpoch",
-    "ExDigest32",
-    "ExDomainId",
-    "ExReplicaId",
-    "ExEffect",
-]
-why = "types whose fields the proofs do not need"
+names = ["waiting_on"]
+why = "one `BTreeSet::range`, which vstd does not specify"
+
+[[trust]]
+file = "crates/coord-core/src/outbox.rs"
+kind = "differs"
+why = "a build with debug assertions runs `walk`, which `all_durable` serves, and compares `release` with it, and Verus proves that they agree instead; `new` fills in the ghost field"
+
+[trust.sha256]
+release = "6c227220a0f4bf96cc51b41132727832a493d4f93eb0bcb89e7be58d54e15494"
+walk = "c8749b3029b384ef1fcdfa48d004076f44db8416515328570e703b5d6f9de2c5"
+all_durable = "6de0b650dfdca530dcb995693ce92d183333f3e9444170bd17a7ce239ac78070"
+new = "9768e6de581ac8a0c56393f4679403ca23b01d3b28c9aeba815327eb5ec99d86"
 
 [[trust]]
 file = "crates/coord-core/src/outbox/proof.rs"
 kind = "external_type_specification"
-names = ["StorageError", "StorageEvent", "ReleaseError", "Held", "Filed"]
+names = ["PendingSend", "StorageError", "StorageEvent", "ReleaseError", "Held", "Filed"]
 why = "the outbox's own types, as they are declared"
-
-[[trust]]
-file = "crates/coord-core/src/outbox.rs"
-kind = "trusted"
-names = ["PendingSend"]
-why = "the trusted module names it"
-
-[[trust]]
-file = "crates/coord-core/src/outbox.rs"
-kind = "trusted"
-why = "for their `external_body`, below"
-
-[trust.sha256]
-effect = "4264f5c1580d2e031376167efad4a37b2cb4390da5dbba63e918590b40681ef5"
-waiting_on = "0b03f0a4ae7eecaf65341ee494e1cfad3e328a396cf6f7c43f752dc278473986"
-
-[[trust]]
-file = "crates/coord-core/src/outbox.rs"
-kind = "external_body"
-names = ["effect", "waiting_on"]
-why = "`effect` moves a send's four parts into `Effect::SendWhenDurable`; `waiting_on` is one `BTreeSet::range`, which vstd does not specify"
 
 [[trust]]
 file = "crates/coord-core/src/outbox.rs"
@@ -139,15 +116,3 @@ is_failed = "self.inv()"
 release = "old(self).inv()"
 held_to = "self.inv()"
 take_dropped = "old(self).inv()"
-
-[[trust]]
-file = "crates/coord-core/src/lib.rs"
-kind = "trusted"
-names = ["byte_string", "effect"]
-why = "the trusted module names their types; neither has an assumption"
-
-[[trust]]
-file = "crates/coord-core/src/capability.rs"
-kind = "trusted"
-names = ["EstablishedResult", "ReleasedResult"]
-why = "`Effect` holds them, so the trusted module names them; neither has an assumption"

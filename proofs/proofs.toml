@@ -1,6 +1,7 @@
 # What the proof job checks (task-d137, scripts/ci/check_proofs.py).
 #
-# `crates`: the crates Verus proves. `measured`: the sources `measure` counts
+# `crates`: the crates Verus proves, each after those it depends on, whose
+# contracts it reads. `measured`: the sources `measure` counts
 # proof and code lines in; `unproved` names the top-level items of one that no
 # proof covers, which the count of covered code leaves out.
 #
@@ -8,11 +9,17 @@
 # occur once in `file` (under the crate's src/), becomes `new`, and Verus must
 # reject every function in `fails`. A mutant that still verifies, or that
 # Verus cannot read, fails the job.
-crates = ["coord-core"]
+crates = ["coord-types", "coord-core"]
 measured = [
-    { file = "crates/coord-core/src/outbox.rs", unproved = ["is_application", "BarrierAllocator", "TimerTable"] },
+    { file = "crates/coord-core/src/outbox.rs", unproved = ["BarrierAllocator", "TimerTable"] },
     { file = "crates/coord-core/src/outbox/proof.rs" },
-    { file = "crates/coord-core/src/outbox/trusted.rs" },
+    { file = "crates/coord-types/src/ids.rs" },
+    { file = "crates/coord-types/src/ids/proof.rs" },
+    { file = "crates/coord-types/src/laws.rs" },
+    { file = "crates/coord-types/src/laws/trusted.rs" },
+    { file = "crates/coord-core/src/effect/proof.rs" },
+    { file = "crates/coord-core/src/capability.rs", unproved = ["EstablishError", "AdmissionPurpose", "CredentialDeadline", "AttestedAdmission", "AttestedEstablishment", "AdmissionFacts", "AdmissionReceipt", "VerifierToken"] },
+    { file = "crates/coord-core/src/capability/proof.rs" },
 ]
 
 # Durability: the floors answer as the set of completed barriers does.
@@ -160,3 +167,137 @@ file = "outbox.rs"
 old = "            if self.all_durable(&send.requires) && cut_durable {\n"
 new = "            if self.all_durable(&send.requires) {\n"
 fails = ["outbox::Outbox::walk"]
+
+# Identifiers and counters (task-d138): the laws the other proofs rest on.
+
+[[mutant]]
+name = "counter-wraps"
+what = "a counter advances past its maximum"
+crate = "coord-types"
+file = "ids.rs"
+old = "                if self.0 >= $max {\n"
+new = "                if false {\n"
+fails = ["ids::KvRevision::checked_next", "ids::ExecutionPosition::checked_next"]
+
+[[mutant]]
+name = "counter-unbounded"
+what = "a counter is made from a number above its maximum"
+crate = "coord-types"
+file = "ids.rs"
+old = "if value > $max { Err(DecodeError::OutOfRange) } else { Ok(Self(value)) }"
+new = "Ok(Self(value))"
+fails = ["ids::KvRevision::new"]
+
+[[mutant]]
+name = "ballots-of-two-epochs-compared"
+what = "ballots of different epochs are ordered by their numbers"
+crate = "coord-types"
+file = "ids.rs"
+old = """
+        if self.epoch != other.epoch {
+            return None;
+        }
+"""
+new = ""
+fails = ["ids::Ballot::compare_same_epoch"]
+
+[[mutant]]
+name = "ballot-tie-unbroken"
+what = "two leaders' ballots of one number compare as equal"
+crate = "coord-types"
+file = "ids.rs"
+old = "Ordering::Equal => Some(self.leader.cmp(&other.leader)),"
+new = "Ordering::Equal => Some(Ordering::Equal),"
+fails = ["ids::Ballot::compare_same_epoch"]
+
+[[mutant]]
+name = "barriers-ordered-by-sequence-first"
+what = "the fields of a barrier change places, and its derived order with them"
+crate = "coord-core"
+file = "effect.rs"
+old = """
+    /// Node incarnation.
+    pub node_generation: ReplicaIncarnation,
+    /// Boot that issued the barrier.
+    pub boot_id: BootId,
+    /// Per-boot sequence, allocated by the machine.
+    pub sequence: u64,
+"""
+new = """
+    pub sequence: u64,
+    pub node_generation: ReplicaIncarnation,
+    pub boot_id: BootId,
+"""
+fails = ["<effect::BarrierId as core::cmp::Ord>::cmp"]
+
+# Sealed results: `establish` and `restore` refuse what cannot be established,
+# and no other code makes one.
+
+[[mutant]]
+name = "epoch-unchecked"
+what = "evidence whose ballot is of another epoch is sealed"
+crate = "coord-core"
+file = "capability.rs"
+old = "        if evidence.ballot.epoch != evidence.epoch {\n"
+new = "        if false {\n"
+fails = ["capability::EstablishedResult::establish"]
+
+[[mutant]]
+name = "position-zero-established"
+what = "evidence at position zero is sealed"
+crate = "coord-core"
+file = "capability.rs"
+old = "        if evidence.position == ExecutionPosition::ZERO {\n"
+new = "        if false {\n"
+fails = ["capability::EstablishedResult::establish"]
+
+[[mutant]]
+name = "command-precedes-itself"
+what = "a closure may list the command itself"
+crate = "coord-core"
+file = "capability.rs"
+old = "if *p == evidence.command || !seen.insert(p) {"
+new = "if !seen.insert(p) {"
+fails = ["capability::EstablishedResult::establish"]
+
+[[mutant]]
+name = "closure-repeats"
+what = "a closure may list a predecessor twice"
+crate = "coord-core"
+file = "capability.rs"
+old = "if *p == evidence.command || !seen.insert(p) {"
+new = "if *p == evidence.command || (!seen.insert(p) && false) {"
+fails = ["capability::EstablishedResult::establish"]
+
+[[mutant]]
+name = "restore-epoch-unchecked"
+what = "a decoded record whose ballot is of another epoch is sealed"
+crate = "coord-core"
+file = "capability.rs"
+old = "        if record.ballot.epoch != record.epoch {\n"
+new = "        if false {\n"
+fails = ["capability::EstablishedResult::restore"]
+
+[[mutant]]
+name = "restore-position-zero"
+what = "a decoded record at position zero is sealed"
+crate = "coord-core"
+file = "capability.rs"
+old = "        if record.position == ExecutionPosition::ZERO {\n"
+new = "        if false {\n"
+fails = ["capability::EstablishedResult::restore"]
+
+[[mutant]]
+name = "release-hides-speculation"
+what = "a release does not say that it precedes materialization"
+crate = "coord-core"
+file = "capability.rs"
+old = """
+            response,
+            speculative,
+"""
+new = """
+            response,
+            speculative: false,
+"""
+fails = ["capability::ReleasedResult::from_gate"]

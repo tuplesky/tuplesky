@@ -38,10 +38,8 @@ extern crate alloc;
 
 #[cfg(any(kani, test))]
 mod bounded;
-#[cfg_attr(verus_keep_ghost, verus::trusted)]
 pub mod byte_string;
 pub mod capability;
-#[cfg_attr(verus_keep_ghost, verus::trusted)]
 pub mod effect;
 pub mod event;
 pub mod machine;

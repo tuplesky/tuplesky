@@ -9,7 +9,16 @@ use super::*;
 
 verus! {
 
-broadcast use trusted;
+pub broadcast group laws {
+    coord_types::laws::group_bytes,
+    coord_types::ids::proof::local_journal_seq::lemma_ordered,
+    crate::effect::proof::barrier_id::lemma_ordered,
+}
+
+broadcast use laws;
+
+#[verifier::external_type_specification]
+pub struct ExPendingSend(PendingSend);
 
 #[verifier::external_type_specification]
 pub struct ExStorageError(StorageError);
@@ -25,6 +34,16 @@ pub(super) struct ExHeld(Held);
 
 #[verifier::external_type_specification]
 pub(super) struct ExFiled(Filed);
+
+/// The effect that sends `send`.
+pub open spec fn effect_of(send: PendingSend) -> Effect {
+    Effect::SendWhenDurable {
+        context: send.context,
+        requires: send.requires,
+        to: send.to,
+        frame: send.frame,
+    }
+}
 
 pub open spec fn lane_start(lane: int) -> int {
     if lane <= 0 {
@@ -153,7 +172,7 @@ pub(super) proof fn floor_passes(
     ensures
         after.inv(failed),
 {
-    broadcast use trusted;
+    broadcast use laws;
 
     lane_bounds();
     let lane = lane_of(next.sequence);
@@ -216,7 +235,7 @@ pub open spec fn through_after(
 ) -> LocalJournalSeq {
     match event {
         StorageEvent::JournalDurable { barrier_id, journal_seq } if boot == Some(barrier_id.boot_id)
-            && number(journal_seq) > number(through) => journal_seq,
+            && journal_seq@ > through@ => journal_seq,
         _ => through,
     }
 }
@@ -232,11 +251,11 @@ pub open spec fn prerequisites_hold(
     through: LocalJournalSeq,
 ) -> bool {
     &&& all_seen(send.requires@, seen)
-    &&& number(send.context.required_journal_seq) <= number(through)
+    &&& send.context.required_journal_seq@ <= through@
 }
 
 pub open spec fn is_obsolete(ballot: Ballot, current: Ballot) -> bool {
-    match same_epoch_order(ballot, current) {
+    match ballot.same_epoch_order(current) {
         Some(order) => order == core::cmp::Ordering::Less,
         None => ballot.epoch.partial_cmp_spec(&current.epoch) == Some(core::cmp::Ordering::Less),
     }
@@ -409,7 +428,7 @@ pub(super) open spec fn filing(
 ) -> Filed {
     match newest_waiting(send.requires@, seen, send.requires@.len() as int) {
         Some(barrier) => Filed::Barrier(barrier),
-        None => if number(send.context.required_journal_seq) > number(through) {
+        None => if send.context.required_journal_seq@ > through@ {
             Filed::Cut(send.context.required_journal_seq)
         } else {
             Filed::Ready
@@ -646,7 +665,7 @@ impl Outbox {
     /// No send waits on a cut already reached.
     pub(super) open spec fn cut_ahead(self) -> bool {
         forall|key: (LocalJournalSeq, u64)| #[trigger]
-            self.on_cut@.contains(key) ==> number(key.0) > number(self.durable_through)
+            self.on_cut@.contains(key) ==> key.0@ > self.durable_through@
     }
 
     /// Every held send not published since the last release passed that
@@ -925,7 +944,7 @@ pub(super) proof fn completion_unfiles(
         new.durable.boot == old.boot,
         new.durable.inv(old.failed@),
         new.durable.seen@ == old.durable.seen@.insert(barrier),
-        number(new.durable_through) >= number(old.durable_through),
+        new.durable_through@ >= old.durable_through@,
         new.failed == old.failed,
         new.held_to == old.held_to,
         new.next == old.next,
@@ -1083,16 +1102,15 @@ pub(super) proof fn first_is_least(
     ensures
         on_cut.contains(*keys[0]),
         forall|key: (LocalJournalSeq, u64)| #[trigger]
-            on_cut.contains(key) ==> number(keys[0].0) <= number(key.0),
+            on_cut.contains(key) ==> keys[0].0@ <= key.0@,
 {
     broadcast use vstd::laws_cmp::group_laws_cmp;
 
     index_keys_ordered();
     assert(obeys_cmp::<&(LocalJournalSeq, u64)>());
     assert(keys.unref()[0] == *keys[0]);
-    assert forall|key: (LocalJournalSeq, u64)| #[trigger] on_cut.contains(key) implies number(
-        keys[0].0,
-    ) <= number(key.0) by {
+    assert forall|key: (LocalJournalSeq, u64)| #[trigger] on_cut.contains(key) implies keys[0].0@
+        <= key.0@ by {
         assert(keys.unref().contains(key));
         let j = choose|j: int| 0 <= j < keys.len() && keys.unref()[j] == key;
         assert(*keys[j] == key);
