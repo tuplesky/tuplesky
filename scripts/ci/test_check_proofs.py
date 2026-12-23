@@ -4,6 +4,7 @@ import shutil
 import tempfile
 import tomllib
 import unittest
+import unittest.mock as mock
 from pathlib import Path
 
 import check_proofs as cp
@@ -68,7 +69,7 @@ fn helper() {}
             ]),
         )
 
-    def test_only_a_public_functions_precondition_is_its_callers(self):
+    def test_a_precondition_is_its_callers_unless_private(self):
         spec = "#[cfg_attr(verus_keep_ghost, verus_spec(r => {} self.inv(), ensures true))]\n#[must_use]\n{} fn {}(&self) {{}}\n"
         text = "".join(
             spec.replace("{}", clause, 1).replace("{}", vis, 1).replace("{}", name, 1)
@@ -79,7 +80,9 @@ fn helper() {}
                 ("requires", "pub(super)", "inside"),
             )
         )
-        self.assertEqual(cp.trusted_in(text), [("precondition", "asks", "self.inv()")])
+        self.assertEqual(
+            cp.trusted_in(text), [("precondition", "asks", "self.inv()"), ("precondition", "inside", "self.inv()")]
+        )
 
     def test_a_precondition_is_read_whole_from_an_attribute_or_a_signature(self):
         attribute = (
@@ -92,10 +95,35 @@ fn helper() {}
         )
         signature = (
             "verus! {\npub exec fn f(a: u64) -> (r: u64)\n    requires\n        a < 3,\n        g(S { a }),\n"
-            "{\n    a\n}\npub fn g() { requires(1); }\npub(super) proof fn h() requires false, {}\n}\n"
+            "{\n    a\n}\npub fn g() { requires(1); }\npub(super) proof fn h() requires false, {}\n"
+            "pub(crate) exec fn i(x: u64)\n    requires\n        x < 3,\n{\n}\n"
+            "pub(in crate::a) fn j(x: u64)\n    requires\n        x < 4,\n{\n}\n"
+            "fn k(x: u64)\n    requires\n        x < 5,\n{\n}\n}\n"
         )
         self.assertEqual(cp.trusted_in(attribute), [("precondition", "f", 'self.inv(), forall|i: int| 0 <= i < 3 ==> f(i, "x")')])
-        self.assertEqual(cp.trusted_in(signature), [("precondition", "f", "a < 3, g(S { a })")])
+        self.assertEqual(
+            cp.trusted_in(signature),
+            [("precondition", "f", "a < 3, g(S { a })"), ("precondition", "i", "x < 3"), ("precondition", "j", "x < 4")],
+        )
+
+    def test_a_precondition_is_read_from_a_block_inside_a_module(self):
+        """Astra on #440: only a block that starts its line was read."""
+        for bound in ("3", "2"):
+            inline = (
+                "mod inner {\n    use super::*;\n\n    verus! {\n\n    pub(crate) exec fn i(x: u64)\n        requires\n"
+                f"            x < {bound},\n    {{\n    }}\n\n    }} // verus!\n}}\n"
+            )
+            self.assertEqual(cp.trusted_in(inline), [("precondition", "inner::i", f"x < {bound}")])
+
+    def test_a_block_inside_a_module_is_formatted(self):
+        with tempfile.TemporaryDirectory() as name:
+            source = Path(name) / "crates" / "c" / "src" / "lib.rs"
+            source.parent.mkdir(parents=True)
+            for text, asked in (("mod inner {\n    verus! {\n    }\n}\n", 1), ("// verus! {\nmod inner {}\n", 0)):
+                source.write_text(text, encoding="utf-8")
+                with mock.patch.object(cp, "run", return_value=mock.Mock(returncode=0)) as run:
+                    self.assertEqual(cp.format_errors(Path(name)), [])
+                self.assertEqual(run.call_count, asked, text)
 
     def test_a_member_named_like_a_clause_does_not_end_one(self):
         """Astra on #428: `send.requires` ended the clause, so a bound on it
@@ -126,8 +154,8 @@ fn helper() {}
         self.assertEqual(stated("#[verus::trusted]\npub struct S { a: u64 }\nfn f() {}\n"), [""])
 
     def test_what_no_proof_reads_is_not_covered(self):
-        """Astra on #439: `recovery.rs` counted the types that only the rest
-        of a selection reads as covered."""
+        """Astra on #439: `recovery.rs` counted types that no contract
+        names as covered."""
         path = "crates/coord-consensus/src/recovery.rs"
         text = (cp.ROOT / path).read_text(encoding="utf-8")
         with (cp.ROOT / "proofs/proofs.toml").open("rb") as manifest:
@@ -135,11 +163,9 @@ fn helper() {}
         unproved = next(entry["unproved"] for entry in measured if entry["file"] == path)
         covered = cp.lines_of(text, unproved)
         for item in (
-            "pub struct ReportEntry {\n",
-            "pub struct RecoveryReport {\n",
             "pub enum RecoveryError {\n",
-            "pub enum ExecutedFacts {\n",
-            "pub trait CandidateDecisions {\n",
+            "pub(crate) struct SelectionCounts {\n",
+            "pub(crate) trait Checks {\n",
         ):
             self.assertEqual(text.count(item), 1, item)
             self.assertEqual(cp.lines_of(text.replace(item, item + "    more,\n"), unproved)[0], covered[0], item)

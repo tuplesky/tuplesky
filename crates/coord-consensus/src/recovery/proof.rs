@@ -32,6 +32,30 @@ pub struct ExCountedStore(CountedStore);
 #[verifier::external_type_specification]
 pub struct ExSyncDecision(SyncDecision);
 
+#[verifier::external_type_specification]
+pub struct ExReportEntry(ReportEntry);
+
+#[verifier::external_type_specification]
+pub struct ExRecoveryReport(RecoveryReport);
+
+#[verifier::external_type_specification]
+pub struct ExRecoveryError(RecoveryError);
+
+#[verifier::external_type_specification]
+pub struct ExSelectionRules(SelectionRules);
+
+#[verifier::external_type_specification]
+pub struct ExSelectable(Selectable);
+
+#[verifier::external_type_specification]
+pub struct ExFastCandidates<'a>(FastCandidates<'a>);
+
+#[verifier::external_type_specification]
+pub struct ExCommandRecord(CommandRecord);
+
+#[verifier::external_type_specification]
+pub struct ExExecutedFacts(ExecutedFacts);
+
 pub type Entries = Map<CommandId, SyncEntry>;
 
 /// The entries that `command`, an entry, waits on.
@@ -387,12 +411,12 @@ pub proof fn lemma_push_fresh(s: Seq<CommandId>, c: CommandId)
     lemma_push_contains(s, c);
 }
 
-pub proof fn lemma_push_contains(s: Seq<CommandId>, c: CommandId)
+pub proof fn lemma_push_contains<T>(s: Seq<T>, c: T)
     ensures
-        forall|x: CommandId| #[trigger] s.push(c).contains(x) <==> s.contains(x) || x == c,
+        forall|x: T| #[trigger] s.push(c).contains(x) <==> s.contains(x) || x == c,
 {
     lemma_push_to_set(s, c);
-    assert forall|x: CommandId| #[trigger] s.push(c).contains(x) <==> s.contains(x) || x == c by {
+    assert forall|x: T| #[trigger] s.push(c).contains(x) <==> s.contains(x) || x == c by {
         assert(s.push(c).to_set().contains(x) <==> s.to_set().insert(c).contains(x));
     }
 }

@@ -48,8 +48,9 @@ measured = [
     { file = "crates/coord-consensus/src/floor/proof.rs" },
     { file = "crates/coord-consensus/src/handoff.rs" },
     { file = "crates/coord-consensus/src/handoff/proof.rs" },
-    { file = "crates/coord-consensus/src/recovery.rs", unproved = ["ReportEntry", "RecoveryReport", "RecoveryError", "MAX_TABLE_CAPACITY", "MAX_REPORT_ENTRIES", "CHECKED_SELECTION", "CandidateDecisions", "ExecutedFacts", "SelectionRules", "SelectionCounts", "select", "select_with", "select_from", "select_decided", "select_ruled", "source_ballot", "select_counted", "decide_nothing", "decided_without_a_payload", "unordered_after", "components", "within_bound", "possible_fast_decisions"] },
+    { file = "crates/coord-consensus/src/recovery.rs", unproved = ["RecoveryError", "CHECKED_SELECTION", "SelectionCounts", "Checks", "select", "select_with", "select_from", "select_decided", "select_ruled", "decided_without_a_payload", "unordered_after", "components", "possible_fast_decisions"] },
     { file = "crates/coord-consensus/src/recovery/proof.rs" },
+    { file = "crates/coord-consensus/src/recovery/selection.rs" },
     { file = "crates/coord-journal-api/src/frontier.rs", unproved = ["CheckpointPointerV1", "select_recovery_pointer", "AppliedFrontier"] },
     { file = "crates/coord-journal-api/src/frontier/proof.rs" },
     { file = "crates/coord-journal-api/src/head.rs", unproved = ["StreamPosition", "WrittenBytes"] },
@@ -1794,6 +1795,305 @@ file = "recovery.rs"
 old = "        if entries.contains_key(d) {\n            known.insert(*d);\n        }\n"
 new = "        known.insert(*d);\n"
 fails = ["recovery::entry_dependencies"]
+
+# A selection: what a replica decided on the slow path survives it (S2).
+
+[[mutant]]
+name = "selection-counts-a-replica-twice"
+what = "two reports of one replica count as two"
+crate = "coord-consensus"
+file = "recovery.rs"
+old = "if !seen.insert(r.replica) {\n            return Err(RecoveryError::DuplicateReport { replica: r.replica });\n        }"
+new = "seen.insert(r.replica);"
+fails = ["recovery::check_reports"]
+
+[[mutant]]
+name = "selection-counts-a-stranger"
+what = "a report of a replica that is no voter counts"
+crate = "coord-consensus"
+file = "recovery.rs"
+old = "        if !config.is_voter(&r.replica) {\n            return Err(RecoveryError::NotAVoter { replica: r.replica });\n        }\n"
+new = ""
+fails = ["recovery::check_reports"]
+
+[[mutant]]
+name = "selection-below-a-majority"
+what = "a selection is made from fewer reports than a majority"
+crate = "coord-consensus"
+file = "recovery.rs"
+old = "    if reports.len() < config.slow_size() {\n        return"
+new = "    if reports.len() < config.slow_size() - 1 {\n        return"
+fails = ["recovery::select_counted"]
+
+[[mutant]]
+name = "selection-from-the-lowest"
+what = "the source is the lowest ballot a report is synchronized to"
+crate = "coord-consensus"
+file = "recovery.rs"
+old = "                Some(Ordering::Greater) => Some(r.committed_ballot),\n                Some(_) => Some(highest),"
+new = "                Some(Ordering::Greater) => Some(highest),\n                Some(_) => Some(r.committed_ballot),"
+fails = ["recovery::source_ballot"]
+
+[[mutant]]
+name = "selection-drops-a-commit-below"
+what = "a commit of a report below the source is proposed again"
+crate = "coord-consensus"
+file = "recovery.rs"
+old = "    e.phase >= Phase::Commit || (at_source && e.phase >= Phase::Accept)"
+new = "    at_source && e.phase >= Phase::Accept"
+fails = ["recovery::eligible"]
+
+[[mutant]]
+name = "selection-takes-an-acceptance-below"
+what = "an acceptance below the source is taken"
+crate = "coord-consensus"
+file = "recovery.rs"
+old = "    e.phase >= Phase::Commit || (at_source && e.phase >= Phase::Accept)"
+new = "    e.phase >= Phase::Commit || e.phase >= Phase::Accept"
+fails = ["recovery::eligible"]
+
+[[mutant]]
+name = "selection-of-two-dependency-sets"
+what = "of two acceptances under different dependencies, the first is taken"
+crate = "coord-consensus"
+file = "recovery.rs"
+old = "            if !same_set(&existing.deps, &e.deps) {\n                return Err(RecoveryError::IncompatibleAccepted {\n                    command: e.command,\n                    first: existing.deps.clone(),\n                    second: e.deps.clone(),\n                });\n            }\n"
+new = ""
+fails = ["recovery::selectable"]
+
+[[mutant]]
+name = "selection-of-two-facts"
+what = "of two acceptances under different facts, the first is taken"
+crate = "coord-consensus"
+file = "recovery.rs"
+old = "                    if first != second {"
+new = "                    if false && first != second {"
+fails = ["recovery::selectable"]
+
+[[mutant]]
+name = "selection-names-two-facts"
+what = "of two facts named for a command, the last is kept"
+crate = "coord-consensus"
+file = "recovery.rs"
+old = "                    if *first != d {"
+new = "                    if false && *first != d {"
+fails = ["recovery::accepted_and_named"]
+
+[[mutant]]
+name = "selection-forgets-a-commit"
+what = "an entry accepted at one report and committed at another stays at ACCEPT"
+crate = "coord-consensus"
+file = "recovery.rs"
+old = "            if phase > existing.phase {\n                existing.phase = phase;\n            }\n"
+new = ""
+fails = ["recovery::selectable"]
+
+[[mutant]]
+name = "selection-loses-a-copy"
+what = "what a selection does not take from a report it does not propose again either"
+crate = "coord-consensus"
+file = "recovery.rs"
+old = "                reproposed.insert(e.command);\n                continue;"
+new = "                continue;"
+fails = ["recovery::selectable"]
+
+[[mutant]]
+name = "selection-proposes-the-executed-again"
+what = "a command the candidate executed under a row it has not read is proposed again"
+crate = "coord-consensus"
+file = "recovery.rs"
+old = "            ExecutedFacts::No => {}\n            ExecutedFacts::Unread => unread.push(*command),\n            ExecutedFacts::WithoutRow => {\n                return"
+new = "            ExecutedFacts::No | ExecutedFacts::Unread => {}\n            ExecutedFacts::WithoutRow => {\n                return"
+fails = ["recovery::carry_executed"]
+
+[[mutant]]
+name = "selection-proposes-the-rowless-again"
+what = "a command the candidate executed and keeps no row of is proposed again"
+crate = "coord-consensus"
+file = "recovery.rs"
+old = "                return Err(RecoveryError::ExecutedWithoutRow { command: *command });"
+new = "                continue;"
+fails = ["recovery::carry_executed"]
+
+[[mutant]]
+name = "selection-carries-an-execution-low"
+what = "what the candidate executed is carried at ACCEPT"
+crate = "coord-consensus"
+file = "recovery.rs"
+old = "                        phase: Phase::Commit,\n                        deps: record.deps,"
+new = "                        phase: Phase::Accept,\n                        deps: record.deps,"
+fails = ["recovery::carry_executed"]
+
+[[mutant]]
+name = "selection-row-of-other-facts"
+what = "a payload held only at a pre-acceptance is said to be held by nobody"
+crate = "coord-consensus"
+file = "recovery.rs"
+old = "            if e.payload_present {\n                reported.insert(e.command);\n                if ruled"
+new = "            if e.payload_present {\n                if e.phase >= Phase::Accept {\n                    reported.insert(e.command);\n                }\n                if ruled"
+fails = ["recovery::payloads"]
+
+[[mutant]]
+name = "fast-replaces-an-entry"
+what = "a pre-acceptance stands in for what the selection took from an acceptance"
+crate = "coord-consensus"
+file = "recovery.rs"
+old = "                || entries.contains_key(&e.command)\n"
+new = ""
+fails = ["recovery::fast_candidates"]
+
+[[mutant]]
+name = "fast-of-a-decided-command"
+what = "a command the candidate decided is a possible fast decision under a member's older dependencies"
+crate = "coord-consensus"
+file = "recovery.rs"
+old = "                || candidates.contains_key(&e.command)\n                || decided.decided(&e.command)\n"
+new = "                || candidates.contains_key(&e.command)\n"
+fails = ["recovery::fast_candidates"]
+
+[[mutant]]
+name = "fast-without-a-payload"
+what = "a pre-acceptance without its payload is evidence of a fast decision"
+crate = "coord-consensus"
+file = "recovery.rs"
+old = "e.phase == Phase::PreAccept && e.payload_present && e.path"
+new = "e.phase == Phase::PreAccept && e.path"
+fails = ["recovery::fast_evidence"]
+
+[[mutant]]
+name = "fast-of-a-demoted-record"
+what = "a pre-acceptance a Sync demoted is evidence of a fast decision"
+crate = "coord-consensus"
+file = "recovery.rs"
+old = " && e.path != crate::graph::demoted_path()"
+new = ""
+fails = ["recovery::fast_evidence"]
+
+[[mutant]]
+name = "fast-below-the-source"
+what = "a member synchronized to a lower ballot is counted"
+crate = "coord-consensus"
+file = "recovery.rs"
+old = "        if r.committed_ballot == source_ballot && source_config"
+new = "        if source_config"
+fails = ["recovery::fast_candidates"]
+
+[[mutant]]
+name = "nothing-for-a-commit"
+what = "an entry at COMMIT is decided as nothing"
+crate = "coord-consensus"
+file = "recovery.rs"
+old = "        if e.phase < Phase::Commit\n            && !names_nothing"
+new = "        if !names_nothing"
+fails = ["recovery::decide_nothing"]
+
+[[mutant]]
+name = "nothing-over-a-payload"
+what = "an entry whose payload a report holds is decided as nothing"
+crate = "coord-consensus"
+file = "recovery.rs"
+old = "            && !reported_payload.contains(c)\n"
+new = ""
+fails = ["recovery::decide_nothing"]
+
+[[mutant]]
+name = "nothing-for-a-commits-dependency"
+what = "a command an entry at COMMIT waits on, only proposed again, is decided as nothing"
+crate = "coord-consensus"
+file = "recovery.rs"
+old = "            && !held_anywhere.contains(c)\n            && !committed_deps.contains(c)\n"
+new = "            && !held_anywhere.contains(c)\n"
+fails = ["recovery::decide_nothing"]
+
+[[mutant]]
+name = "nothing-for-a-commits-gap"
+what = "a command an entry at COMMIT waits on, that no report names, is decided as nothing"
+crate = "coord-consensus"
+file = "recovery.rs"
+old = "            && !reproposed.contains(d)\n            && !committed_deps.contains(d)\n"
+new = "            && !reproposed.contains(d)\n"
+fails = ["recovery::decide_nothing"]
+
+[[mutant]]
+name = "nothing-over-a-decision"
+what = "a command the candidate decided is decided as nothing"
+crate = "coord-consensus"
+file = "recovery.rs"
+old = "    if decided.decided(command) || decided.holds"
+new = "    if decided.holds"
+fails = ["recovery::free"]
+
+[[mutant]]
+name = "nothing-over-an-execution"
+what = "a command the candidate executed under a row it has not read is decided as nothing"
+crate = "coord-consensus"
+file = "recovery.rs"
+old = "            unread.push(*command);\n            false"
+new = "            unread.push(*command);\n            true"
+fails = ["recovery::free"]
+
+[[mutant]]
+name = "nothing-waits-on-accepted"
+what = "only what entries at ACCEPT wait on is left out of the nothings"
+crate = "coord-consensus"
+file = "recovery.rs"
+old = "        if committed && e.phase < Phase::Commit {"
+new = "        if committed && e.phase >= Phase::Commit {"
+fails = ["recovery::waited_on"]
+
+[[mutant]]
+name = "bound-cuts-what-is-waited-on"
+what = "a selection over its bound leaves out a command an entry waits on"
+crate = "coord-consensus"
+file = "recovery.rs"
+old = "    let mut kept = both(&reproposed, &waited_on);"
+new = "    let mut kept = BTreeSet::new();"
+fails = ["recovery::within_bound"]
+
+[[mutant]]
+name = "nothing-for-a-payload-a-report-holds"
+what = "a command proposed again is decided as nothing though a report holds its payload"
+crate = "coord-consensus"
+file = "recovery.rs"
+old = "            && !held_anywhere.contains(c)\n"
+new = ""
+fails = ["recovery::decide_nothing"]
+
+[[mutant]]
+name = "held-misses-a-payload"
+what = "a payload held with a pre-acceptance is not counted as held"
+crate = "coord-consensus"
+file = "recovery.rs"
+old = "            if e.payload_present {\n                held.insert(e.command);"
+new = "            if e.payload_present && e.phase >= Phase::Accept {\n                held.insert(e.command);"
+fails = ["recovery::held_anywhere"]
+
+[[mutant]]
+name = "leave-out-a-held-command"
+what = "a command whose payload a report holds is left out as one that nobody holds"
+crate = "coord-consensus"
+file = "recovery.rs"
+old = "        let mut needed = held_anywhere(reports);\n"
+new = "        let mut needed: BTreeSet<CommandId> = BTreeSet::new();\n"
+fails = ["recovery::select_counted"]
+
+[[mutant]]
+name = "selection-proposes-an-entry-again"
+what = "an entry is proposed again too"
+crate = "coord-consensus"
+file = "recovery.rs"
+old = "    let mut reproposed = no_entries(&reproposed, &entries);\n"
+new = "    let mut reproposed = reproposed;\n"
+fails = ["recovery::select_counted"]
+
+[[mutant]]
+name = "selection-nothing-not-proposed"
+what = "a nothing that was cut from what is proposed again is still decided"
+crate = "coord-consensus"
+file = "recovery.rs"
+old = "    let nothing = both(&nothing, &reproposed);\n"
+new = ""
+fails = ["recovery::select_counted"]
 
 # The journal's frontiers and stream heads.
 

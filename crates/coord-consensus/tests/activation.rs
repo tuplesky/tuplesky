@@ -6,6 +6,8 @@
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
+mod witness;
+
 use coord_consensus::{
     AppliedOutcome, BallotConfiguration, CommandRecord, ConfigurationIdentity, Follower,
     FollowerConfig, FollowerRejection, Leader, LeaderConfig, PageError, Phase, ProtocolMessage,
@@ -27,6 +29,7 @@ use coord_types::ids::*;
 use coord_types::logical_v1::{CanonicalOperation, LogicalRequest, PutOp};
 use coord_types::wire_v1::{MessageV1, RequestV1};
 use coord_types::{CommandId, RetryKey};
+use witness::{ExecutedAs, Recorded, SlowDecision};
 
 fn r(i: u8) -> ReplicaId {
     ReplicaId([i; 16])
@@ -14080,6 +14083,18 @@ fn forgotten_decisions(
     rules: coord_consensus::SelectionRules,
     installer_rule: bool,
 ) -> (Cluster, Vec<CommandId>) {
+    let (mut c, decided) = forgotten_decisions_before_b12(lagging, installer_rule);
+    c.nodes[0].follower_mut().set_selection_rules(rules);
+    c.campaign(0, ballot(12, 0));
+    c.settle_resending(3);
+    (c, decided)
+}
+
+/// The schedule above as b12's campaign finds it.
+fn forgotten_decisions_before_b12(
+    lagging: Lagging,
+    installer_rule: bool,
+) -> (Cluster, Vec<CommandId>) {
     let capacity = 4usize;
     let mut c = Cluster::with_capacity(507, capacity);
     c.campaign(2, ballot(1, 2));
@@ -14163,9 +14178,6 @@ fn forgotten_decisions(
     c.cut = vec![(2, 0), (0, 2), (2, 1), (1, 2)];
     c.crash(0);
     c.revive(0, quorum(b4));
-    c.nodes[0].follower_mut().set_selection_rules(rules);
-    c.campaign(0, ballot(12, 0));
-    c.settle_resending(3);
     (c, decided)
 }
 
@@ -14233,6 +14245,98 @@ fn review_507_no_decided_command_is_reproposed_without_the_install() {
     for rules in RULES {
         let (mut c, decided) = forgotten_decisions_selected_again(Lagging::NeverInstalls, rules);
         given_up_as_behind(&mut c, 0, ballot(12, 0), decided[4]);
+    }
+}
+
+/// The premise of `theorem_a_slow_decision_survives` on the reports of these
+/// histories. Nodes 2 and 1 decided each command at b1, and node 2's rows
+/// say under what.
+///
+/// - The installer-side rule on, as voters run now: nobody installs b4, and
+///   node 1's report shows each decision to b12.
+/// - The rule off: nodes 0 and 1 hold b4, or node 0 alone. `y4` on is
+///   reported at COMMIT, and `y3`, which b4 left out, by `y4` after it. What
+///   was decided before `y3` is in no report that b12 may rest on, and meets
+///   no case: only the refusal on `y3` keeps b12 from deciding it again.
+/// - Node 2 itself, which executed them all, meets the premise for each.
+#[test]
+fn review_507_the_reports_remember_what_was_decided() {
+    let nobody = |_: &CommandId| false;
+    for lagging in [Lagging::Installs, Lagging::NeverInstalls] {
+        for installer_rule in [false, true] {
+            let (mut c, commands) = forgotten_decisions_before_b12(lagging, installer_rule);
+            let rows: BTreeMap<CommandId, CommandRecord> =
+                dependency_rows(&c.nodes[2].storage).into_iter().collect();
+            let decisions: Vec<SlowDecision> = commands
+                .iter()
+                .map(|d| SlowDecision {
+                    command: *d,
+                    deps: rows[d].deps.clone(),
+                    facts: rows[d].payload.expect("a decided command's facts"),
+                    ballot: ballot(1, 2),
+                    voted: BTreeSet::from([r(1), r(2)]),
+                })
+                .collect();
+            let recorded = |who: &ExecutedAs, reports: &[RecoveryReport]| -> Vec<_> {
+                decisions.iter().map(|d| d.recorded(who, reports)).collect()
+            };
+            let report = |c: &Cluster, i: usize, b| c.nodes[i].follower().report(b);
+            let b12 = ballot(12, 0);
+            let reports = [report(&c, 0, b12), report(&c, 1, b12)];
+            let expected = if installer_rule {
+                vec![Some(Recorded::Shown); 9]
+            } else {
+                let mut left = vec![None; 4];
+                left.push(Some(Recorded::LeftOut));
+                left.extend([Some(Recorded::Committed); 4]);
+                left
+            };
+            let context = format!("{lagging:?}, installer rule {installer_rule}");
+            assert_eq!(
+                recorded(&ExecutedAs(BTreeMap::new()), &reports),
+                expected,
+                "{context}"
+            );
+            for rules in RULES {
+                let selected = coord_consensus::select_ruled(
+                    &quorum(b12),
+                    &reports,
+                    |_, _| false,
+                    |_| None,
+                    &nobody,
+                    rules,
+                )
+                .unwrap();
+                for (d, how) in decisions.iter().zip(&expected) {
+                    let kept = selected.entries.get(&d.command);
+                    match how {
+                        Some(Recorded::Shown | Recorded::Committed) => {
+                            let kept = kept.expect("carried");
+                            assert_eq!(kept.deps, d.deps, "{context}");
+                            assert_eq!(kept.admission, Some(d.facts), "{context}");
+                        }
+                        _ => assert_eq!(kept, None, "{context}"),
+                    }
+                    assert!(!selected.nothing.contains(&d.command), "{context}");
+                }
+            }
+            // Node 2, back, campaigns with node 1's report.
+            c.crash(2);
+            c.revive(2, quorum(ballot(4, 2)));
+            let b14 = ballot(14, 2);
+            let executed = commands
+                .iter()
+                .map(|d| (*d, coord_consensus::ExecutedFacts::With(rows[d].clone())))
+                .collect();
+            assert_eq!(
+                recorded(
+                    &ExecutedAs(executed),
+                    &[report(&c, 1, b14), report(&c, 2, b14)]
+                ),
+                vec![Some(Recorded::Executed); 9],
+                "{context}"
+            );
+        }
     }
 }
 

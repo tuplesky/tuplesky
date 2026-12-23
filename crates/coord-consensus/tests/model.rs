@@ -8,6 +8,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
+mod witness;
+
 use coord_consensus::{
     BallotConfiguration, CommandRecord, ExecutedFacts, FastAck, GuardViolation, Learned,
     MissedFast, Phase, RecoveryError, RecoveryReport, ReportEntry, SlowAck, Vote, VoteError,
@@ -18,6 +20,7 @@ use coord_types::ids::*;
 use coord_types::logical_v1::{CanonicalOperation, LogicalRequest, PutOp};
 use coord_types::{CommandId, RetryKey};
 use serde::Serialize;
+use witness::{ExecutedAs, Recorded, SlowDecision};
 
 fn r(i: u8) -> ReplicaId {
     ReplicaId([i; 16])
@@ -2084,19 +2087,6 @@ impl coord_consensus::CandidateDecisions for Executed {
     }
 }
 
-/// What the candidate executed, and what it holds of each (task-d77).
-struct ExecutedAs(BTreeMap<CommandId, ExecutedFacts>);
-
-impl coord_consensus::CandidateDecisions for ExecutedAs {
-    fn decided(&self, command: &CommandId) -> bool {
-        self.0.contains_key(command)
-    }
-
-    fn executed(&self, command: &CommandId) -> ExecutedFacts {
-        self.0.get(command).cloned().unwrap_or(ExecutedFacts::No)
-    }
-}
-
 /// The durable row of a command executed under `deps`: a commit is not
 /// written as a row, so it says ACCEPT.
 fn executed_row(c: CommandId, deps: &[CommandId]) -> CommandRecord {
@@ -3006,6 +2996,54 @@ fn a_commit_entrys_dependency_held_only_below_the_source_is_never_decided_again(
     }
 }
 
+/// The selection carries the facts that a copy at COMMIT names, whichever
+/// report has it and whether or not the payload arrived there, and none
+/// where no copy names any. So a decision is carried under its own facts if
+/// anyone names them, and under no others.
+#[test]
+fn a_commit_is_carried_under_the_facts_that_a_copy_names() {
+    let cfg = config(3, 2, &[2, 0], 2);
+    let x = cmd(1);
+    let facts = Digest32([7; 32]);
+    let copy = |(admission, payload_present)| ReportEntry {
+        admission,
+        payload_present,
+        ..entry(x, Phase::Commit, &[])
+    };
+    let decided = |facts| SlowDecision {
+        command: x,
+        deps: vec![],
+        facts,
+        ballot: ballot(1, 0),
+        voted: BTreeSet::from([r(0), r(1), r(2)]),
+    };
+    // What a Sync left that named no facts, one that named them before the
+    // payload arrived, and a copy with its payload.
+    let (unnamed, named) = ((None, false), (Some(facts), false));
+    let held = (Some(facts), true);
+    let copies = [unnamed, named, held];
+    for (one, two) in copies.iter().flat_map(|a| copies.map(|b| (*a, b))) {
+        let carried = one.0.or(two.0);
+        let reports = vec![
+            report_for(1, ballot(2, 2), 1, vec![copy(one)]),
+            report_for(2, ballot(2, 2), 1, vec![copy(two)]),
+        ];
+        // The selection doesn't look for a payload of what it can supply.
+        let decision = coord_consensus::select_with(&cfg, &reports, |_, _| true).unwrap();
+        assert_eq!(decision.entries[&x].admission, carried, "{one:?}, {two:?}");
+        let who = |_: &CommandId| false;
+        assert_eq!(
+            decided(facts).recorded(&who, &reports),
+            Some(Recorded::Committed)
+        );
+        // Under other facts it is no decision that a copy names.
+        assert_eq!(
+            decided(Digest32([8; 32])).recorded(&who, &reports),
+            carried.is_none().then_some(Recorded::Committed)
+        );
+    }
+}
+
 /// A voter's recovery report read off its table, as `Follower::report`
 /// reads its ledger: every initialized record, with its phase,
 /// dependencies and path evidence.
@@ -3089,6 +3127,7 @@ fn task_d123_every_decision_a_bounded_member_log_allows_is_kept() {
     let set = |deps: &[CommandId]| deps.iter().copied().collect::<BTreeSet<_>>();
     let (mut checked, mut refused, mut fast_only, mut through_acceptance) =
         (0u64, 0u64, 0u64, 0u64);
+    let mut witnessed = 0u64;
     for order in arrangements(&[0usize, 1, 2]) {
         // r0's proposals: (seqnum, dependencies, paths, path).
         let mut leader = CommandTable::new();
@@ -3193,7 +3232,30 @@ fn task_d123_every_decision_a_bounded_member_log_allows_is_kept() {
                          r1 {schedule:?}, r2 adopted {adopted_at_r2}, reproposed {:?}",
                         decision.reproposed
                     );
+                    assert_eq!(decision.entries[&cmds[i]].admission, Some(payload));
                     if slow {
+                        // r0 adopted its own proposal, and with it whichever
+                        // of the two holds the command at ACCEPT.
+                        let mut voted = BTreeSet::from([r(0)]);
+                        if member.phase_of(&cmds[i]) == Some(Phase::Accept) {
+                            voted.insert(r(1));
+                        }
+                        if pos < adopted_at_r2 {
+                            voted.insert(r(2));
+                        }
+                        let decided = SlowDecision {
+                            command: cmds[i],
+                            deps: deps.clone(),
+                            facts: payload,
+                            ballot: b0,
+                            voted,
+                        };
+                        assert_eq!(
+                            decided.recorded(&Executed(Vec::new()), &reports),
+                            Some(Recorded::Shown),
+                            "decided {i}: order {order:?}, r1 {schedule:?}, r2 {adopted_at_r2}"
+                        );
+                        witnessed += 1;
                         continue;
                     }
                     fast_only += 1;
@@ -3222,5 +3284,6 @@ fn task_d123_every_decision_a_bounded_member_log_allows_is_kept() {
          through an acceptance past the member's record {through_acceptance}"
     );
     assert!(checked > 10_000, "{checked}");
+    assert!(witnessed > 10_000, "{witnessed}");
     assert!(through_acceptance > 0);
 }
