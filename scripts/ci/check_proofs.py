@@ -864,7 +864,7 @@ def lines_of(text: str, unproved: list[str] | None = None) -> tuple[int, int]:
     code = code_only(text)
     if unproved is not None:
         code = checked_only(without(code, unproved))
-    tests = re.search(r"^#\[cfg\(test\)\]\s*\n(?:#\[.*\]\s*\n)*mod\s+\w+\s*\{", code, re.M)
+    tests = re.search(r"^#\[cfg\(test\)\]\s*\n(?:#\[.*\]\s*\n)*(?:pub(?:\([^)]*\))?\s+)?mod\s+\w+\s*\{", code, re.M)
     code = code[: tests.start()] if tests else code
     if re.search(r"^verus!\s*\{", code, re.M) and not re.search(r"cfg\(verus_keep_ghost\)", code):
         return 0, sum(bool(line.strip()) for line in code.splitlines())
