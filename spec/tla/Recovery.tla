@@ -1421,11 +1421,10 @@ Install(v, b) ==
     /\ rprop' = IF Reads /\ v = LeaderOf(b)
                 THEN [rprop EXCEPT ![b] =
                         {c \in Cmds :
-                           LET mine == rec[v][c].ph = COM \/ c \in ExecSet(v) IN
                            \/ kind[b][c] = K_ACC
                            \/ (kind[b][c] = K_COM /\ c \notin ExecSet(v))
-                           \/ (kind[b][c] = K_REPROP /\ rec[v][c].ph \in {PRE, ACC} /\ ~mine)
-                           \/ (kind[b][c] = K_NOTHING /\ ~mine)}]
+                           \/ (kind[b][c] = K_REPROP /\ IsUndecided(rec[v][c].ph) /\ ~CandHas(v, c))
+                           \/ (kind[b][c] = K_NOTHING /\ ~CandHas(v, c))}]
                 ELSE rprop
     /\ UNCHANGED <<exec, row, pnothing, accepted, bound, kind, edeps,
                    reporters, cut, submitted, restarts, commitLinkRefusals, incompatible,
