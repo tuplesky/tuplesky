@@ -160,6 +160,21 @@ its history fails too.
   (`anchor_all`). `"fast"` runs without storage, the bag, catch-up or
   restarts (the model's `ASSUME`), which keeps the rule's selection to the
   live reports.
+- With `"wipe"` (task-d134 step 2, part 6), one voter may lose its storage
+  and start again empty under its own identity, from a new store
+  (`WipeVoter`), which design Section 5.4 rules out; and the peer store
+  (`peer_store.rs`, task-d121) as written. A promise, a report and a
+  `NewLeader` name the store they come from. The first one from a peer is
+  recorded (the code journals the row before the machine sees the
+  message; here the two are one step), one from the recorded store is
+  taken, and one from another is refused: a voter refuses a candidate it
+  recorded under another store, and a candidate a report from another
+  store than its row's, while counting its own report as it is. A Sync
+  names the store of each voter it counted; an installer records each it
+  has no row for, keeps a row that disagrees, and refuses the Sync only
+  when it recorded the leader under another store. `FixesOff`'s
+  `"peers"` takes the peer store away. Without `"wipe"` no voter is
+  wiped: Section 5.4 is the model's assumption, as it is the proof's.
 
 ## What it leaves out
 
@@ -175,7 +190,8 @@ checkpoint the code replays it from, and the materialized frontier M
 (`CommitHold`, task-d86) moves no protocol state; a batch that fails or is
 fenced, a staged execution batch and a promise's durability (the 26
 storage seeds below need one of them); rows in flight apart from the
-records they write; Section 5.4's axiom and the peer store; task-d27's
+records they write; without `Env`'s `"wipe"`, any wipe (Section 5.4's
+axiom), and with it storage, the bag and the fast path; task-d27's
 floor (rows are never trimmed); membership
 changes. The code gives every command one conflict key,
 `CONSERVATIVE_KEY`, so the model's one key is the code's.
@@ -246,6 +262,8 @@ for the bounds; Apalache 0.63.0). CI's runner has 4 cores too.
 | `fast`: `Env` {fast}, task-d125 on, 2 commands, ballots 0-2, 11 steps | pr | holds (`Safety`, `Progress`) | 0.74M | 196 s |
 | `find-pf`: `fast`'s bound with the possible-fast rule off (`FixesOff` {"pf"}) | pr | violates `Safety` (a fast decision re-proposed, found unaided) | 733 when found | 2 s |
 | Fast-path scripts: a fast decision kept (`fast-kept`) and lost without the rule (`fast-lost`), two pre-acceptances out of order adopted in the member's order (`fast-reordered`); Astra's round 1 on #432: a kept pre-acceptance demoted (`pre-demoted`), an empty takeover (`empty-takeover`), a fast decision committed only where adopted (`fast-commit-adopted`), a duplicate synchronization (`duplicate-sync`) | pr | violates `Safety` for `fast-lost`; the others run to their end | 5 to 10 | 1 s each |
+| `find-wipe`: `deep`'s bound with `Env` {wipe} and the peer store on | pr | violates `Safety` (a voter wiped before any peer recorded its store: first contact, found unaided in 7 steps) | 0.02M when found | 3 s |
+| Wipe scripts: a wiped reporter (`wipe-reporter-on`, `-off`) and candidate (`wipe-candidate-on`, `-off`) whose store a peer recorded, a wiped reporter on first contact (`wipe-first-contact`), a late install after a refused reply (`late-install`) a wiped leader's bound ballot (`wiped-leader`) and the genesis leader wiped (`genesis-wipe`) | pr | holds, refused / violates `Safety` (both); violates `Safety`; the last three hold | 5 to 21 | 1 s each |
 | Storage scripts: the early send at three voters (`early-three`) and five with the leader's crash after the third adoption (`early-five`), the hold off and on (`hold-off`, `hold-on`), an execution lost ahead of its durability (`behind`), a crash losing a caught-up execution under a Sync row's commit (`caught-crash`), a crash after installing a Sync (`behind-late`, `commit-late`), a takeover's re-proposal (`takeover-early`, `takeover-executed`) | pr | holds; violates `ExecutedDecidedAtEnd` / holds; holds otherwise | 10 to 16 | 1 s each |
 | `find-d77`: `deep` with task-d77's carry off | pr | violates `NoReproposalOfDecided` (task-d77's shape, found unaided) | 0.91M when found | 21 s |
 | Calibration scripts: task-d77 (`d77-off`, `-on`), task-d80 pending (`d80-off`, `-on`, `-off-check`) and held (`d80-held-off`, `-on`), task-d33 (`d33-off`, `-on`) | pr | violates `NoReproposalOfDecided` / holds; violates `NoReproposalOfDecided` / holds / holds, refused; violates `XStillCommitted` / holds; violates `NoIncompatible` / holds | 14 to 27 | 1 to 2 s each |
@@ -509,4 +527,39 @@ states they did (`deep` 4,259,286). The fast steps are kept out of
 model's new branches still cost Apalache about a fifth on the seed
 scripts. The calibration table's 28 fast-path seeds stay replay-only
 until the scope check re-reads each against this part.
+
+### A wipe and the peer store (task-d134 step 2, part 6)
+
+Design Section 5.4 says a voter that lost its storage does not restart
+empty under the same identity. The peer store (task-d121) refuses what it
+can see of one: a store other than the one a peer recorded. `Wipe.tla`'s
+scripts take its cases at three voters. In `wipe-reporter-off` command 1
+is decided at b1 by nodes 1 and 0, node 1 executes it, and node 0 is
+wiped; node 2 campaigns for b2 from nodes 0 and 2, neither of which holds
+1 now, binds without it, decides command 2 with no dependency and
+executes it where node 1 executed 1 (`OneOrder`). Node 2 had recorded node
+0's store from b1's Sync, so with the peer store (`wipe-reporter-on`) the
+campaign is refused. In `wipe-candidate-off` the wiped voter is the
+candidate, node 2, which counts its own empty report; node 0, which
+recorded node 2's store, refuses its `NewLeader` in `wipe-candidate-on`
+(C4). In `wipe-first-contact` node 2 never heard of node 0 before the
+wipe: it has no row to refuse by, and b2 loses command 1 with the peer
+store on. `find-wipe` finds the same unaided in 7 steps: a voter wiped
+before any campaign, when no peer has a row for anyone. So the peer store
+fences what a peer recorded, and only Section 5.4 rules out the rest:
+the model assumes it (no wipe without `Env`'s `"wipe"`), as TIP-0002
+says the proof must, and checks the peer store's refusals apart from it.
+Astra's round 1 on #434 added two more. A voter's promise and the
+candidate's count of its report are checked apart (`VoterPromises`,
+`Promises`): the daemon sends a Sync with its `NewLeader`, so a wiped
+voter whose late reply the leader refuses still promises and installs
+(`late-install`), and the leader keeps its row. A ballot binds once
+(`b \notin bound`): the model keeps one history per ballot, so a wiped
+leader, whose promise is gone, campaigns only for a ballot not yet bound,
+as if its ballots were fresh, and never reports late to itself
+(`wiped-leader`). The genesis leader wiped comes back to b0 with an empty
+table, so its next proposal depends on nothing (`genesis-wipe`). A wipe also clears the voter's durable prefix (`dur`).
+A voter that comes back as a new generation through membership (task-d41)
+does so under a new incarnation, which membership's absence from the
+model leaves out.
 

@@ -869,3 +869,76 @@ module = "Fast"
 config = "witness/duplicate-sync.cfg"
 expect = "violates:NotDone"
 
+[[check]]
+name = "find-wipe"
+set = "pr"
+tool = "tlc"
+module = "MC"
+config = "bounds/find-wipe.cfg"
+parallel = true
+minutes = 10
+expect = "violates:Safety"
+
+[[check]]
+name = "wipe-reporter-on"
+set = "pr"
+tool = "tlc"
+module = "Wipe"
+config = "witness/wipe-reporter-on.cfg"
+expect = "holds"
+
+[[check]]
+name = "late-install"
+set = "pr"
+tool = "tlc"
+module = "Wipe"
+config = "witness/late-install.cfg"
+expect = "holds"
+
+[[check]]
+name = "wiped-leader"
+set = "pr"
+tool = "tlc"
+module = "Wipe"
+config = "witness/wiped-leader.cfg"
+expect = "holds"
+
+[[check]]
+name = "genesis-wipe"
+set = "pr"
+tool = "tlc"
+module = "Wipe"
+config = "witness/genesis-wipe.cfg"
+expect = "holds"
+
+[[check]]
+name = "wipe-reporter-off"
+set = "pr"
+tool = "tlc"
+module = "Wipe"
+config = "witness/wipe-reporter-off.cfg"
+expect = "violates:Safety"
+
+[[check]]
+name = "wipe-first-contact"
+set = "pr"
+tool = "tlc"
+module = "Wipe"
+config = "witness/wipe-first-contact.cfg"
+expect = "violates:Safety"
+
+[[check]]
+name = "wipe-candidate-on"
+set = "pr"
+tool = "tlc"
+module = "Wipe"
+config = "witness/wipe-candidate-on.cfg"
+expect = "holds"
+
+[[check]]
+name = "wipe-candidate-off"
+set = "pr"
+tool = "tlc"
+module = "Wipe"
+config = "witness/wipe-candidate-off.cfg"
+expect = "violates:Safety"
