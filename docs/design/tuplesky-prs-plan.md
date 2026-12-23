@@ -3119,7 +3119,37 @@ The bounded harness also checks `is_durable` against the set of `JournalDurable`
 - **What the source paid.** `select_counted` was one function of 420 lines and is now steps of their own, with the same result and the same errors on 300,000 random selections. The proof assumes nothing of the counters, nor of the two order checks, which it reaches through a trait.
 - **Size.** 2,036 lines of proof for 745 lines of code, 2.7 to one, against 9.9 for the order.
 
-**Mutants (Dec 22).** Those that change the bodies of different functions share one copy of the crate, since Verus proves a function from its own body and the contracts of the rest. All 156 take about 2 minutes on 4 cores, where one at a time took about 12.
+**V2c, fast decisions and cycles (Dec 23).** The order check of the possible fast decisions is proved against a specification of it, `Board`, and two theorems rest on that.
+- **S4.** A selection has no cycle unless the entries it carries from the reports and the new leader's executions already have one.
+- **S2, for a fast decision.** One that its voters' reports still hold survives, if no pass of the order check would drop it. That premise, `in_order`, and the one of S4 are part of `H(reports)`, and task-d139 and task-d142 owe them for every history. They are checked in `tests/model.rs` on task-d123's bounded model and on the scenarios of the bugs found so far.
+- **Under C2 only.** That no possible fast decision is missed is proved for C2, the class every voter runs.
+- **What the source paid.** `possible_fast_decisions` was one function with closures and is a module of its own, `recovery/order.rs`. It selects the same on 1,300,000 random selections, a million of them made to have fast decisions, and takes 17% fewer steps in the worst case that the tests pin. The first version was slower in two shapes the tests didn't have, growing with the square of the candidates (300 ms against 4 at the largest report). Review found one and measuring the other, and tests now pin how both grow.
+- **Size.** 3,584 lines of proof for 612 lines of code, 5.9 to one: the walks and what each may stop at take most of it. V2c in all is 6,869 for 1,483, 4.6 to one.
+
+**Mutants (Dec 22).** Those that change the bodies of different functions share one copy of the crate, since Verus proves a function from its own body and the contracts of the rest. All 156 take about 2 minutes on 4 cores, where one at a time took about 12; with V2c's there are 230, in under 5.
+
+**The re-plan gate (Dec 23).** Rings 2 and 3 are estimated here from what task-d137 and this task measured.
+
+| What was proved | Lines of code | Lines of proof | Ratio |
+| --- | ---: | ---: | ---: |
+| The outbox: a state machine with rows in flight | 458 | 2,278 | 5.0 |
+| The path log and closures | 290 | 1,400 | 4.8 |
+| `entry_order` | 126 | 1,249 | 9.9 |
+| The order check of the possible fast decisions | 612 | 3,584 | 5.9 |
+| The rest: quorums, votes, ballots, floors, handoffs, frontiers, `select_counted` | 3,771 | 8,368 | 2.2 |
+| Together | 5,257 | 16,879 | 3.2 |
+
+Another 1,266 lines in the same files, 19%, are not proved and don't need to be: decoders, formatters and counts.
+
+- **What is left.** Ring 2 is 10,774 lines now. `campaign.rs` and `summary.rs`, 1,334 lines, are of Ring 1, but no step of V2 took them, since they feed the reports: they go with Ring 2. Ring 3 is 9,961 lines.
+- **Size.** If four fifths of the lines are proved, as in Ring 1, at 3.2 to 5.9 lines of proof for each: 31,000 to 57,000 for Ring 2 and 25,000 to 47,000 for Ring 3. Both together, 56,000 to 104,000, against the TIP's 80,000 to 120,000. Rings 2 and 3 are mostly state machines, as the outbox is, so the upper half is likelier.
+- **The system proof (task-d142) is not measured.** Nothing in V2 is like it. The bounded model it starts from is 1,740 lines of TLA+.
+- **Time.** V1d and V2 were written and reviewed on Dec 22 and 23. That pace doesn't carry over: Ring 1's functions are small and pure. Ring 2 has 18 functions of over 100 lines, up to 259, and about 300 closures passed to iterators. Each is rewritten as steps before Verus reads it, as `select_counted` was, and each rewrite needs its own check that nothing changed, its cost at the largest inputs included.
+- **Z3.** All of it verifies in about 80 seconds on 4 cores, and passes with five more seeds; no function takes over 6 seconds. The mutants take under 5 minutes. At four times the code the mutants pass 15 minutes, so CI splits them by crate or runs those of changed files on a PR.
+- **What V2c leaves to Ring 2.** That real histories meet `SlowDecision::recorded`, `FastDecision::recorded`, `FastDecision::in_order` and the premise of `theorem_a_selection_has_no_cycle`. Until then S2 and S4 rest on bounded checks of those premises. Of the leader and the follower themselves: `Follower::selection_gap` refuses what `theorem_a_slow_decision_survives` leaves to it, the leader's proposals are what `theorem_released_with_its_prefix` takes them for, and a stance is durable before it is answered (S6).
+- **task-d115's step-4 decision is not made.** B2, the reading that decides it, is deferred until after task-d117's step 4. If the frame goes ahead, it changes what the leader and the follower send and store, and little in `CommandTable`.
+
+**Proposed for task-d139.** Start with `commands.rs`, 1,442 lines on task-d128's slabs, which is needed with or without the frame. It gives `CONSERVATIVE_KEY`'s chains across `reclaim`, and with them part of what `in_order` needs. Measure again there, before the leader and the follower. The owner decides.
 
 **Review boundary:** Ring 1's modules and their specs. No change to messages, rows or the source rule.
 

@@ -450,6 +450,14 @@ why = "that the two closures it is given take every command and every ballot, as
 select_counted = "forall|c: &CommandId, f: Option<Digest32>| #[trigger] supplied.requires((c, f)), forall|b: &Ballot| #[trigger] source_configuration.requires((b,))"
 
 [[trust]]
+file = "crates/coord-consensus/src/recovery/order.rs"
+kind = "precondition"
+why = "that the maps and sets are ones the standard library made, and that the records are read as fast_candidates reads them; select_counted, its one caller, is proved to give both"
+
+[trust.requires]
+possible_fast_decisions = "btree_map_inv(entries), btree_set_inv(from_below), is_read(*fast), forall|c: CommandId| #[trigger] fast.candidates@.contains_key(c) ==> !entries@.contains_key(c)"
+
+[[trust]]
 file = "crates/coord-consensus/src/recovery/proof.rs"
 kind = "external_type_specification"
 names = ["SyncEntry", "CountedStore", "SyncDecision", "ReportEntry", "RecoveryReport", "RecoveryError", "SelectionRules", "Selectable", "FastCandidates<'a>", "CommandRecord", "ExecutedFacts"]

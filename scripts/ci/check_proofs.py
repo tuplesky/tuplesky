@@ -616,12 +616,18 @@ class Crate:
             "verified": verdict.get("verified", 0),
             "rejected": verdict.get("errors", 0),
             "read": was_read(verdict),
-            "failed": sorted({f["def-path"] for f in functions if not f["success"]}),
+            "failed": sorted({unlifetimed(f["def-path"]) for f in functions if not f["success"]}),
             "functions": functions,
             "smt_ms": result.get("times-ms", {}).get("smt", {}).get("smt-run", 0),
             "wall_s": time.monotonic() - started,
             "log": out.stderr,
         }
+
+
+def unlifetimed(path: str) -> str:
+    """A function's path without its type's lifetimes: Verus names a method of
+    `impl<'a> Orders<'a>` as one of `Orders::<'a>`."""
+    return re.sub(r"(?:::)?<'\w+(?:, '\w+)*>", "", path)
 
 
 def was_read(verdict: dict) -> bool:
@@ -693,7 +699,7 @@ def own_body(text: str, mutant: dict) -> tuple[str, int] | None:
             return None
     module = "::".join(part for part in Path(mutant["file"]).with_suffix("").parts if part != "lib")
     _, begins, ends = enclosing_item(code, start)
-    if mutant["fails"] == [f"{module}::{path_of(code, start)}".removeprefix("::")] and end < ends:
+    if mutant["fails"] == [unlifetimed(f"{module}::{path_of(code, start)}").removeprefix("::")] and end < ends:
         return mutant["file"], begins
     return None
 

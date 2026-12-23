@@ -48,9 +48,12 @@ measured = [
     { file = "crates/coord-consensus/src/floor/proof.rs" },
     { file = "crates/coord-consensus/src/handoff.rs" },
     { file = "crates/coord-consensus/src/handoff/proof.rs" },
-    { file = "crates/coord-consensus/src/recovery.rs", unproved = ["RecoveryError", "CHECKED_SELECTION", "SelectionCounts", "Checks", "select", "select_with", "select_from", "select_decided", "select_ruled", "decided_without_a_payload", "unordered_after", "components", "possible_fast_decisions"] },
+    { file = "crates/coord-consensus/src/recovery.rs", unproved = ["RecoveryError", "SelectionCounts", "Checks", "select", "select_with", "select_from", "select_decided", "select_ruled", "decided_without_a_payload", "unordered_after", "components"] },
     { file = "crates/coord-consensus/src/recovery/proof.rs" },
     { file = "crates/coord-consensus/src/recovery/selection.rs" },
+    { file = "crates/coord-consensus/src/recovery/order.rs" },
+    { file = "crates/coord-consensus/src/recovery/order/proof.rs" },
+    { file = "crates/coord-consensus/src/recovery/fast.rs" },
     { file = "crates/coord-journal-api/src/frontier.rs", unproved = ["CheckpointPointerV1", "select_recovery_pointer", "AppliedFrontier"] },
     { file = "crates/coord-journal-api/src/frontier/proof.rs" },
     { file = "crates/coord-journal-api/src/head.rs", unproved = ["StreamPosition", "WrittenBytes"] },
@@ -2094,6 +2097,323 @@ file = "recovery.rs"
 old = "    let nothing = both(&nothing, &reproposed);\n"
 new = ""
 fails = ["recovery::select_counted"]
+
+# The possible fast decisions, and the order each was voted for in (S2, S4).
+
+[[mutant]]
+name = "fast-one-member-is-enough"
+what = "under C2 a command is a possible fast decision without all the members that report"
+crate = "coord-consensus"
+file = "recovery.rs"
+old = "        return reporting;\n"
+new = "        return 1;\n"
+fails = ["recovery::needed_alike"]
+
+[[mutant]]
+name = "fast-asks-one-more-member"
+what = "a command that every member voted for is not a possible fast decision"
+crate = "coord-consensus"
+file = "recovery.rs"
+old = "members.len() >= needed &&"
+new = "members.len() > needed &&"
+fails = ["recovery::fast_candidates"]
+
+[[mutant]]
+name = "source-of-another-ballot"
+what = "a configuration the candidate knows is taken for the source's, whatever its ballot"
+crate = "coord-consensus"
+file = "recovery.rs"
+old = "            if c.ballot() == source_ballot\n                && c.epoch()"
+new = "            if c.epoch()"
+fails = ["recovery::of_source"]
+
+[[mutant]]
+name = "source-of-other-voters"
+what = "a configuration with other voters is taken for the source's"
+crate = "coord-consensus"
+file = "recovery.rs"
+old = "                && same_voters(c.voters(), config.voters()) =>"
+new = "                =>"
+fails = ["recovery::of_source"]
+
+[[mutant]]
+name = "adopt-without-dependencies"
+what = "a possible fast decision is kept without its dependencies"
+crate = "coord-consensus"
+file = "recovery.rs"
+old = "                    phase: Phase::Accept,\n                    deps: e.deps.clone(),"
+new = "                    phase: Phase::Accept,\n                    deps: Vec::new(),"
+fails = ["recovery::adopt"]
+
+[[mutant]]
+name = "adopt-none"
+what = "no possible fast decision is adopted"
+crate = "coord-consensus"
+file = "recovery.rs"
+old = "            adopt(&mut entries, &fast.candidates, &kept);\n"
+new = ""
+fails = ["recovery::select_counted"]
+
+[[mutant]]
+name = "order-checks-once"
+what = "the candidates left by a pass are not checked again"
+crate = "coord-consensus"
+file = "recovery/order.rs"
+old = "        kept = without(kept, &dropped);\n"
+new = "        return without(kept, &dropped);\n"
+fails = ["recovery::order::possible_fast_decisions"]
+
+[[mutant]]
+name = "order-path-ignored"
+what = "a candidate whose path does not account for what its member held is kept"
+crate = "coord-consensus"
+file = "recovery/order.rs"
+old = "            if verdict.ordered && verdict.path && !verdict.cycle {"
+new = "            if verdict.ordered && !verdict.cycle {"
+fails = ["recovery::order::Orders::failing"]
+
+[[mutant]]
+name = "order-entries-ignored"
+what = "a candidate voted for in another order than the entries' is kept"
+crate = "coord-consensus"
+file = "recovery/order.rs"
+old = "            if verdict.ordered && verdict.path && !verdict.cycle {"
+new = "            if verdict.path && !verdict.cycle {"
+fails = ["recovery::order::Orders::failing"]
+
+[[mutant]]
+name = "order-cycle-kept"
+what = "a candidate that waits on itself is kept"
+crate = "coord-consensus"
+file = "recovery/order.rs"
+old = "            if verdict.ordered && verdict.path && !verdict.cycle {"
+new = "            if verdict.ordered && verdict.path {"
+fails = ["recovery::order::Orders::failing"]
+
+[[mutant]]
+name = "order-drops-all-that-fail"
+what = "a candidate that fails only through another failing one is dropped with it"
+crate = "coord-consensus"
+file = "recovery/order.rs"
+old = "        if settled.is_empty() { all } else { settled }"
+new = "        all"
+fails = ["recovery::order::Orders::dropped_first"]
+
+[[mutant]]
+name = "order-itself-is-another"
+what = "a failing candidate on a cycle is behind itself"
+crate = "coord-consensus"
+file = "recovery/order.rs"
+old = "        if d != c && many.contains(d) {"
+new = "        if many.contains(d) {"
+fails = ["recovery::order::share_another"]
+
+[[mutant]]
+name = "order-an-entry-awaited"
+what = "an entry is waited on as a command proposed again"
+crate = "coord-consensus"
+file = "recovery/order.rs"
+old = "            if !self.selects(kept, d) && self.proposes_again(member, d, counts) {"
+new = "            if self.proposes_again(member, d, counts) {"
+fails = ["recovery::order::Orders::awaited"]
+
+[[mutant]]
+name = "order-commit-proposed-again"
+what = "a command that the member holds at COMMIT is one proposed again"
+crate = "coord-consensus"
+file = "recovery/order.rs"
+old = "                Some(own) => own.phase < Phase::Commit,"
+new = "                Some(_) => true,"
+fails = ["recovery::order::Orders::proposes_again"]
+
+[[mutant]]
+name = "order-unaccounted-passes"
+what = "a command that the member held before the candidate, and the selection leaves out, is passed over"
+crate = "coord-consensus"
+file = "recovery/order.rs"
+old = "                Some(own) if own.path != demoted_path() => return false,"
+new = "                Some(own) if own.path != demoted_path() => {}"
+fails = ["recovery::order::Orders::accounted_for"]
+
+[[mutant]]
+name = "order-demoted-is-unaccounted"
+what = "a record that a Sync demoted speaks against a candidate"
+crate = "coord-consensus"
+file = "recovery/order.rs"
+old = "                Some(own) if own.path != demoted_path() => return false,"
+new = "                Some(_) => return false,"
+fails = ["recovery::order::Orders::accounted_for"]
+
+[[mutant]]
+name = "order-what-follows-is-asked"
+what = "an entry that waits on the candidate is asked to come before it"
+crate = "coord-consensus"
+file = "recovery/order.rs"
+old = "            if following.contains(a) || executed.contains(a) {"
+new = "            if executed.contains(a) {"
+fails = ["recovery::order::Orders::after_the_entries"]
+
+[[mutant]]
+name = "order-below-source-is-asked"
+what = "an entry of an earlier ballot that the member forgot is asked to come before the candidate"
+crate = "coord-consensus"
+file = "recovery/order.rs"
+old = "                None => self.from_below.contains(a) || never_conflicts(entry, &e.keys),"
+new = "                None => never_conflicts(entry, &e.keys),"
+fails = ["recovery::order::Orders::after_the_entries"]
+
+[[mutant]]
+name = "order-below-source-is-exempt"
+what = "an entry of an earlier ballot is not asked for, though the member still holds it"
+crate = "coord-consensus"
+file = "recovery/order.rs"
+old = "                Some(own) => !conflict(&e.keys, &own.keys),"
+new = "                Some(own) => self.from_below.contains(a) || !conflict(&e.keys, &own.keys),"
+fails = ["recovery::order::Orders::after_the_entries"]
+
+[[mutant]]
+name = "order-entry-not-before-passes"
+what = "an entry that the member did not put before the candidate is passed over"
+crate = "coord-consensus"
+file = "recovery/order.rs"
+old = "            if !before {\n"
+new = "            if false {\n"
+fails = ["recovery::order::Orders::after_the_entries"]
+
+[[mutant]]
+name = "order-held-is-forgotten"
+what = "the entries before a command that the member still holds are taken for what it executed"
+crate = "coord-consensus"
+file = "recovery/order.rs"
+old = "            if self.record(member, d, counts).is_some() {\n                continue;\n            }\n            if let"
+new = "            if let"
+fails = ["recovery::order::Orders::before_forgotten"]
+
+[[mutant]]
+name = "order-beside-what-is-before"
+what = "an entry before the candidate is taken for one beside it"
+crate = "coord-consensus"
+file = "recovery/order.rs"
+old = "                && !before.contains(a)\n"
+new = ""
+fails = ["recovery::order::Orders::beside_the_reproposals"]
+
+[[mutant]]
+name = "order-beside-passes"
+what = "an entry that waits last on the same command proposed again is passed over"
+crate = "coord-consensus"
+file = "recovery/order.rs"
+old = "            if beside\n                && !following"
+new = "            if false\n                && !following"
+fails = ["recovery::order::Orders::beside_the_reproposals"]
+
+[[mutant]]
+name = "order-waits-on-an-entry"
+what = "a command of the selection is one that others wait on as proposed again"
+crate = "coord-consensus"
+file = "recovery/order.rs"
+old = "            if !self.selects(kept, d) {\n                again.push(*d);\n            }\n"
+new = "            again.push(*d);\n"
+fails = ["recovery::order::Orders::last_ones"]
+
+[[mutant]]
+name = "order-waits-on-a-later-one"
+what = "an entry that waits on a later command too waits last on this one"
+crate = "coord-consensus"
+file = "recovery/order.rs"
+old = "            if last.contains_key(&u) || !self.selects(kept, &u) {"
+new = "            if last.get(&u) == Some(d) || !self.selects(kept, &u) {"
+fails = ["recovery::order::Orders::name_waiting"]
+
+[[mutant]]
+name = "order-waits-on-nothing-further"
+what = "a command that waits on a re-proposal through another is not named as waiting"
+crate = "coord-consensus"
+file = "recovery/order.rs"
+old = "            if let Some(under) = self.dependents.get(&u) {"
+new = "            if let Some(under) = None::<&Vec<CommandId>> {"
+fails = ["recovery::order::Orders::name_waiting"]
+
+[[mutant]]
+name = "source-configuration-ignored"
+what = "the source ballot's own configuration is not read where it is known"
+crate = "coord-consensus"
+file = "recovery.rs"
+old = "    match known {\n"
+new = "    match None::<BallotConfiguration> {\n"
+fails = ["recovery::of_source"]
+
+[[mutant]]
+name = "order-walk-stops-at-once"
+what = "a walk reads only the first dependencies"
+crate = "coord-consensus"
+file = "recovery/order.rs"
+old = "            if let Some(next) = self.next(kept, through, &d, counts) {"
+new = "            if let Some(next) = None::<&Vec<CommandId>> {"
+fails = ["recovery::order::Orders::reached"]
+
+[[mutant]]
+name = "order-walk-past-a-commit"
+what = "the member's order is read on through what is committed"
+crate = "coord-consensus"
+file = "recovery/order.rs"
+old = "                    Some(entry) if entry.phase == Phase::Commit => None,\n"
+new = ""
+fails = ["recovery::order::Orders::next"]
+
+[[mutant]]
+name = "order-stale-record-read"
+what = "an acceptance on the member's own path is read by its older record"
+crate = "coord-consensus"
+file = "recovery/order.rs"
+old = "                    Some(entry) if entry.path == own.path => Some(&entry.deps),\n"
+new = ""
+fails = ["recovery::order::Orders::next"]
+
+[[mutant]]
+name = "order-executed-stops-at-undecided"
+what = "what the member executed is not read on through a command nobody decided"
+crate = "coord-consensus"
+file = "recovery/order.rs"
+old = "                            || kept.contains(c)\n                            || self.undecided.contains(c) =>"
+new = "                            || kept.contains(c) =>"
+fails = ["recovery::order::Orders::next"]
+
+[[mutant]]
+name = "order-executed-backwards"
+what = "what the candidate executed after an entry is taken for what it executed before it"
+crate = "coord-consensus"
+file = "recovery/order.rs"
+old = "        if decided.executed_before(a, d) {"
+new = "        if decided.executed_before(d, a) {"
+fails = ["recovery::order::executed_after"]
+
+[[mutant]]
+name = "order-conflict-over-other-keys"
+what = "two commands conflict over keys that they do not share"
+crate = "coord-consensus"
+file = "recovery/order.rs"
+old = "            if x == y {\n                #[cfg(verus_keep_ghost)]\n                proof! {\n                    assert(a@[at]"
+new = "            if x != y {\n                #[cfg(verus_keep_ghost)]\n                proof! {\n                    assert(a@[at]"
+fails = ["recovery::order::conflict"]
+
+[[mutant]]
+name = "order-no-path-never-conflicts"
+what = "an entry that names no key conflicts with nothing"
+crate = "coord-consensus"
+file = "recovery/order.rs"
+old = "    !entry.paths.is_empty()\n"
+new = "    true\n"
+fails = ["recovery::order::never_conflicts"]
+
+[[mutant]]
+name = "order-earlier-is-later"
+what = "of the commands a candidate waits on the first is taken for the last"
+crate = "coord-consensus"
+file = "recovery/order.rs"
+old = "                again.push(*d);"
+new = "                again.insert(0, *d);"
+fails = ["recovery::order::Orders::last_ones"]
 
 # The journal's frontiers and stream heads.
 
