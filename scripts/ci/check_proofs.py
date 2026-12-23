@@ -784,7 +784,7 @@ def without(code: str, items: list[str]) -> str:
     for name in items:
         spans = []
         for match in re.finditer(
-            rf"^(?:#\[[^\n]*\]\n)*(?:(?:pub(?:\([^)]*\))?\s+)?(?:const\s+)?(?:struct|enum|fn|const)\s+{name}\b|impl\b[^{{;]*\b{name}\b)",
+            rf"^(?:#\[[^\n]*\]\n)*(?:(?:pub(?:\([^)]*\))?\s+)?(?:const\s+)?(?:struct|enum|trait|fn|const)\s+{name}\b|impl\b[^{{;]*\b{name}\b)",
             code, re.M,
         ):
             end = min(i for i in (code.find("{", match.end()), code.find(";", match.end()), len(code)) if i >= 0)

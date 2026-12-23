@@ -48,7 +48,7 @@ measured = [
     { file = "crates/coord-consensus/src/floor/proof.rs" },
     { file = "crates/coord-consensus/src/handoff.rs" },
     { file = "crates/coord-consensus/src/handoff/proof.rs" },
-    { file = "crates/coord-consensus/src/recovery.rs", unproved = ["SelectionRules", "SelectionCounts", "select", "select_with", "select_from", "select_decided", "select_ruled", "source_ballot", "select_counted", "decide_nothing", "decided_without_a_payload", "unordered_after", "components", "within_bound", "possible_fast_decisions"] },
+    { file = "crates/coord-consensus/src/recovery.rs", unproved = ["ReportEntry", "RecoveryReport", "RecoveryError", "MAX_TABLE_CAPACITY", "MAX_REPORT_ENTRIES", "CHECKED_SELECTION", "CandidateDecisions", "ExecutedFacts", "SelectionRules", "SelectionCounts", "select", "select_with", "select_from", "select_decided", "select_ruled", "source_ballot", "select_counted", "decide_nothing", "decided_without_a_payload", "unordered_after", "components", "within_bound", "possible_fast_decisions"] },
     { file = "crates/coord-consensus/src/recovery/proof.rs" },
     { file = "crates/coord-journal-api/src/frontier.rs", unproved = ["CheckpointPointerV1", "select_recovery_pointer", "AppliedFrontier"] },
     { file = "crates/coord-journal-api/src/frontier/proof.rs" },

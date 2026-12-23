@@ -125,6 +125,25 @@ fn helper() {}
             self.assertNotEqual(stated(function), stated(function.replace(old, new)), old)
         self.assertEqual(stated("#[verus::trusted]\npub struct S { a: u64 }\nfn f() {}\n"), [""])
 
+    def test_what_no_proof_reads_is_not_covered(self):
+        """Astra on #439: `recovery.rs` counted the types that only the rest
+        of a selection reads as covered."""
+        path = "crates/coord-consensus/src/recovery.rs"
+        text = (cp.ROOT / path).read_text(encoding="utf-8")
+        with (cp.ROOT / "proofs/proofs.toml").open("rb") as manifest:
+            measured = tomllib.load(manifest)["measured"]
+        unproved = next(entry["unproved"] for entry in measured if entry["file"] == path)
+        covered = cp.lines_of(text, unproved)
+        for item in (
+            "pub struct ReportEntry {\n",
+            "pub struct RecoveryReport {\n",
+            "pub enum RecoveryError {\n",
+            "pub enum ExecutedFacts {\n",
+            "pub trait CandidateDecisions {\n",
+        ):
+            self.assertEqual(text.count(item), 1, item)
+            self.assertEqual(cp.lines_of(text.replace(item, item + "    more,\n"), unproved)[0], covered[0], item)
+
     def test_code_verus_does_not_check_is_not_covered(self):
         """Astra on #431: `ids.rs` counted the decoders and formatters inside
         its macros as covered code."""

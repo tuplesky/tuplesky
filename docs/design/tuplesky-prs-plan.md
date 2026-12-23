@@ -3111,7 +3111,7 @@ The bounded harness also checks `is_durable` against the set of `JournalDurable`
 **V2c, the order of a selection's entries (Dec 23).** V2c is three PRs: this one, then what a slow decision needs of `select_counted`, then a fast one.
 - **S4, in part.** `entry_order` returns an order of all the entries, or entries that hold each other up. It fails exactly when some entry waits on itself through others. That a selection never makes such a cycle comes with the third PR, from `H(reports)`.
 - **What the source paid.** The entries' dependencies come from a function of its own, and the map's `entry` calls, for which `vstd` has no contract, are lookups and inserts. On 200,000 random selections the result is the same as before.
-- **Size.** 1,252 lines of proof for 215 lines of code, about half of them the types'.
+- **Size.** 1,249 lines of proof for 126 lines of code, 9.9 to one: the order is the hardest function so far for its length, and the first part of `recovery.rs` paid for what the next two share.
 
 **Mutants (Dec 22).** Those that change the bodies of different functions share one copy of the crate, since Verus proves a function from its own body and the contracts of the rest. All 156 take about 2 minutes on 4 cores, where one at a time took about 12.
 

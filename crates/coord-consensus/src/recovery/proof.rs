@@ -391,12 +391,9 @@ pub proof fn lemma_push_contains(s: Seq<CommandId>, c: CommandId)
     ensures
         forall|x: CommandId| #[trigger] s.push(c).contains(x) <==> s.contains(x) || x == c,
 {
+    lemma_push_to_set(s, c);
     assert forall|x: CommandId| #[trigger] s.push(c).contains(x) <==> s.contains(x) || x == c by {
-        if s.contains(x) {
-            let i = choose|i: int| 0 <= i < s.len() && s[i] == x;
-            assert(s.push(c)[i] == x);
-        }
-        assert(s.push(c)[s.len() as int] == c);
+        assert(s.push(c).to_set().contains(x) <==> s.to_set().insert(c).contains(x));
     }
 }
 
