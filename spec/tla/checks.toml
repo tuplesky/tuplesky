@@ -942,3 +942,89 @@ tool = "tlc"
 module = "Wipe"
 config = "witness/wipe-candidate-off.cfg"
 expect = "violates:Safety"
+
+[[check]]
+name = "find-index"
+set = "pr"
+tool = "tlc"
+module = "MC"
+config = "bounds/find-index.cfg"
+parallel = true
+minutes = 10
+expect = "violates:Safety"
+
+[[check]]
+name = "stale-read-on"
+set = "pr"
+tool = "tlc"
+module = "Reads"
+config = "witness/stale-read-on.cfg"
+expect = "holds"
+
+[[check]]
+name = "stale-read-off"
+set = "pr"
+tool = "tlc"
+module = "Reads"
+config = "witness/stale-read-off.cfg"
+expect = "violates:Safety"
+
+[[check]]
+name = "current-read"
+set = "pr"
+tool = "tlc"
+module = "Reads"
+config = "witness/current-read.cfg"
+expect = "holds"
+
+[[check]]
+name = "read-index"
+set = "pr"
+tool = "tlc"
+module = "Reads"
+config = "witness/read-index.cfg"
+expect = "holds"
+
+[[check]]
+name = "confirm-synced"
+set = "pr"
+tool = "tlc"
+module = "Reads"
+config = "witness/confirm-synced.cfg"
+expect = "holds"
+
+[[check]]
+name = "answer-deposed"
+set = "pr"
+tool = "tlc"
+module = "Reads"
+config = "witness/answer-deposed.cfg"
+expect = "holds"
+
+[[check]]
+name = "read-reproposed"
+set = "pr"
+tool = "tlc"
+module = "Reads"
+config = "witness/read-reproposed.cfg"
+expect = "holds"
+
+[[check]]
+name = "reads"
+set = "pr"
+tool = "tlc"
+module = "MC"
+config = "bounds/reads.cfg"
+parallel = true
+minutes = 15
+expect = "holds"
+
+[[check]]
+name = "reads-deep"
+set = "weekly"
+tool = "tlc"
+module = "MC"
+config = "bounds/reads-deep.cfg"
+parallel = true
+minutes = 90
+expect = "holds"
