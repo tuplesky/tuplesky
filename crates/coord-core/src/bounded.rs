@@ -97,32 +97,42 @@ impl Place for BarrierId {
     }
 }
 
-macro_rules! pairs {
+/// What a pair may start with: a key that has a place in every pair.
+pub(crate) trait First: Place {
+    /// The pair of each place.
+    const PAIRS: &'static [(Self, u64)];
+}
+
+impl<A: First> Place for (A, u64) {
+    const KEYS: &'static [Self] = A::PAIRS;
+    fn place(&self) -> usize {
+        let (first, second) = (self.0.place(), self.1.place());
+        if first < VALUES && second < VALUES {
+            first * VALUES + second
+        } else {
+            PLACES
+        }
+    }
+}
+
+macro_rules! first {
     ($first:ty, $at:expr) => {
-        impl Place for ($first, u64) {
-            const KEYS: &'static [Self] = &{
+        impl First for $first {
+            const PAIRS: &'static [(Self, u64)] = &{
                 let at = $at;
-                let mut keys = [(at[0], 0); PLACES];
+                let mut pairs = [(at[0], 0); PLACES];
                 let mut place = 0;
                 while place < PLACES {
-                    keys[place] = (at[place / VALUES], (place % VALUES) as u64);
+                    pairs[place] = (at[place / VALUES], (place % VALUES) as u64);
                     place += 1;
                 }
-                keys
+                pairs
             };
-            fn place(&self) -> usize {
-                let (first, second) = (self.0.place(), self.1.place());
-                if first < VALUES && second < VALUES {
-                    first * VALUES + second
-                } else {
-                    PLACES
-                }
-            }
         }
     };
 }
-pairs!(BarrierId, [barrier(0), barrier(1), barrier(2), barrier(3)]);
-pairs!(LocalJournalSeq, [seq(0), seq(1), seq(2), seq(3)]);
+first!(BarrierId, [barrier(0), barrier(1), barrier(2), barrier(3)]);
+first!(LocalJournalSeq, [seq(0), seq(1), seq(2), seq(3)]);
 
 /// The keys of the places a mask holds, in order.
 pub(crate) struct Keys<'a, K> {
@@ -205,10 +215,7 @@ impl<K: Place> BTreeSet<K> {
     }
 }
 
-impl<A: Place> BTreeSet<(A, u64)>
-where
-    (A, u64): Place,
-{
+impl<A: First> BTreeSet<(A, u64)> {
     /// The pairs of one first key, which is the one range the outbox asks.
     pub(crate) fn range(&self, range: RangeInclusive<(A, u64)>) -> Keys<'_, (A, u64)> {
         let (first, last) = (range.start(), range.end());
@@ -396,10 +403,7 @@ mod tests {
         }
     }
 
-    fn ranges_agree<A: Place + Ord + Debug>()
-    where
-        (A, u64): Place,
-    {
+    fn ranges_agree<A: First + Ord + Debug>() {
         let mut random = Random(0x9e37_79b9_7f4a_7c15);
         let mut ours = BTreeSet::<(A, u64)>::new();
         let mut std = collections::BTreeSet::new();

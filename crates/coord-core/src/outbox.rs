@@ -20,33 +20,30 @@
 #[cfg(not(kani))]
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::vec::Vec;
+#[cfg(not(kani))]
+use core::cmp::Ord as Key;
 
 use coord_types::ids::{Ballot, LocalJournalSeq};
 
 #[cfg(kani)]
-use crate::bounded::{BTreeMap, BTreeSet};
+use crate::bounded::{BTreeMap, BTreeSet, First as Key};
 use crate::effect::{BarrierId, BootId, Effect, EffectContext, PeerId};
 use crate::event::{StorageError, StorageEvent};
 
 #[cfg(verus_keep_ghost)]
 mod proof;
 #[cfg(verus_keep_ghost)]
-mod trusted;
-#[cfg(verus_keep_ghost)]
 use proof::*;
-#[cfg(verus_keep_ghost)]
-use trusted::*;
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
 
 #[cfg(verus_keep_ghost)]
 verus! {
 
-broadcast use trusted;
+broadcast use laws;
 
 } // verus!
 /// A pending send.
-#[cfg_attr(verus_keep_ghost, verus::trusted)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PendingSend {
     /// Binding context.
@@ -537,7 +534,7 @@ impl Outbox {
             match r {
                 Some(first) => self.on_cut@.contains(first)
                     && forall|key: (LocalJournalSeq, u64)| #[trigger]
-                        self.on_cut@.contains(key) ==> number(first.0) <= number(key.0),
+                        self.on_cut@.contains(key) ==> first.0@ <= key.0@,
                 None => forall|key: (LocalJournalSeq, u64)| !#[trigger] self.on_cut@.contains(key),
             },
     ))]
@@ -1003,10 +1000,7 @@ impl Outbox {
 }
 
 /// The effect that sends `send`.
-#[cfg_attr(verus_keep_ghost, verus::trusted, verifier::external_body, verus_spec(r =>
-    ensures
-        r == effect_of(send),
-))]
+#[cfg_attr(verus_keep_ghost, verus_spec(r => ensures r == effect_of(send)))]
 fn effect(send: PendingSend) -> Effect {
     Effect::SendWhenDurable {
         context: send.context,
@@ -1016,15 +1010,18 @@ fn effect(send: PendingSend) -> Effect {
     }
 }
 
-/// The held sends filed under `barrier`, in publication order.
+/// The held sends filed under `barrier`, in publication order. A `Key` is
+/// what the set has a range of: any `Ord`, or for Kani's set a `First`.
 #[cfg_attr(verus_keep_ghost, verus::trusted, verifier::external_body, verus_spec(r =>
     requires
         btree_set_inv(on_barrier),
+        vstd::laws_cmp::obeys_cmp::<K>(),
+        vstd::laws_cmp::obeys_cmp_concrete_eq::<K>(),
     ensures
         r@.no_duplicates(),
         forall|order: u64| #[trigger] r@.contains(order) <==> on_barrier@.contains((barrier, order)),
 ))]
-fn waiting_on(on_barrier: &BTreeSet<(BarrierId, u64)>, barrier: BarrierId) -> Vec<u64> {
+fn waiting_on<K: Key + Copy>(on_barrier: &BTreeSet<(K, u64)>, barrier: K) -> Vec<u64> {
     on_barrier
         .range((barrier, 0)..=(barrier, u64::MAX))
         .map(|(_, order)| *order)

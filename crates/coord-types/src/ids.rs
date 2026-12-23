@@ -5,18 +5,34 @@
 //! crates. Counters are distinct newtypes without conversions between them:
 //! a [`LocalJournalSeq`] is not an [`ExecutionPosition`], a [`KvRevision`] is
 //! not a [`ConfigurationEpoch`], and none of them wrap.
-
+use core::cmp::Ordering;
 use core::fmt;
 
 use serde::{Deserialize, Serialize};
+#[cfg(verus_keep_ghost)]
+use vstd::prelude::*;
 
 use crate::error::{CounterOverflow, DecodeError};
 
+#[cfg(verus_keep_ghost)]
+pub mod proof;
+
+#[cfg(verus_keep_ghost)]
+verus! {
+
+broadcast use crate::laws::group_bytes;
+
+} // verus!
 macro_rules! fixed_id {
     ($(#[$doc:meta])* $name:ident) => {
         $(#[$doc])*
-        #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+        #[cfg_attr(verus_keep_ghost, verus_verify)]
+        #[cfg_attr(not(verus_keep_ghost), derive(Serialize, Deserialize))]
+        #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
         pub struct $name(pub [u8; 16]);
+
+        #[cfg(verus_keep_ghost)]
+        crate::verus_serde!($name);
 
         impl $name {
             /// Byte length of the identifier.
@@ -113,8 +129,13 @@ fixed_id!(
 macro_rules! checked_counter {
     ($(#[$doc:meta])* $name:ident, max = $max:expr) => {
         $(#[$doc])*
-        #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
+        #[cfg_attr(verus_keep_ghost, verus_verify)]
+        #[cfg_attr(not(verus_keep_ghost), derive(Serialize))]
+        #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
         pub struct $name(u64);
+
+        #[cfg(verus_keep_ghost)]
+        crate::verus_serde!($name, Serialize);
 
         /// Decoding goes through [`Self::new`], so a serialized value above
         /// [`Self::MAX`] is rejected exactly like a public construction.
@@ -130,23 +151,37 @@ macro_rules! checked_counter {
             }
         }
 
+        #[cfg_attr(verus_keep_ghost, verus_verify)]
         impl $name {
             /// Largest representable value.
+            #[cfg_attr(verus_keep_ghost, verus_spec(ensures $name::MAX@ == $name::last()))]
             pub const MAX: $name = $name($max);
             /// The zero value (no position/revision established yet).
+            #[cfg_attr(verus_keep_ghost, verus_spec(ensures $name::ZERO@ == 0))]
             pub const ZERO: $name = $name(0);
 
             /// Construct from a raw value, rejecting anything above [`Self::MAX`].
+            #[cfg_attr(verus_keep_ghost, verus_spec(r =>
+                ensures
+                    (r is Ok) == (value <= $name::last()),
+                    r is Err || r->Ok_0@ == value,
+            ))]
             pub const fn new(value: u64) -> Result<Self, DecodeError> {
                 if value > $max { Err(DecodeError::OutOfRange) } else { Ok(Self(value)) }
             }
 
             /// Raw value.
+            #[cfg_attr(verus_keep_ghost, verus_spec(r => ensures r == self@))]
             pub const fn get(self) -> u64 {
                 self.0
             }
 
             /// The next value, or an overflow error. Never wraps.
+            #[cfg_attr(verus_keep_ghost, verus_spec(r =>
+                ensures
+                    (r is Ok) == (self@ < $name::last()),
+                    r is Err || r->Ok_0@ == self@ + 1,
+            ))]
             pub const fn checked_next(self) -> Result<Self, CounterOverflow> {
                 if self.0 >= $max {
                     Err(CounterOverflow { counter: stringify!($name) })
@@ -156,6 +191,12 @@ macro_rules! checked_counter {
             }
 
             /// Advance in place; on overflow the counter is left unchanged.
+            #[cfg_attr(verus_keep_ghost, verus_spec(r =>
+                ensures
+                    (r is Ok) == (old(self)@ < $name::last()),
+                    r is Err || (r->Ok_0 == *final(self) && r->Ok_0@ == old(self)@ + 1),
+                    r is Ok || *final(self) == *old(self),
+            ))]
             pub const fn advance(&mut self) -> Result<Self, CounterOverflow> {
                 match self.checked_next() {
                     Ok(next) => {
@@ -165,7 +206,9 @@ macro_rules! checked_counter {
                     Err(e) => Err(e),
                 }
             }
+        }
 
+        impl $name {
             /// Big-endian fixed-width encoding used inside ordered keys.
             pub const fn to_be_bytes(self) -> [u8; 8] {
                 self.0.to_be_bytes()
@@ -200,6 +243,7 @@ macro_rules! checked_counter {
 }
 
 /// Revisions are capped so Kine can expose them as `int64`.
+#[cfg_attr(verus_keep_ghost, verus_verify)]
 pub const KV_REVISION_MAX: u64 = i64::MAX as u64;
 
 checked_counter!(
@@ -268,7 +312,9 @@ checked_counter!(
 /// Ballot: leadership and the source-defined fast set, subordinate to an
 /// epoch. Ballots in different epochs are incomparable; ordering within an
 /// epoch is by number, then leader (deterministic tie-break).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[cfg_attr(not(verus_keep_ghost), derive(Serialize, Deserialize))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Ballot {
     /// Epoch this ballot belongs to.
     pub epoch: ConfigurationEpoch,
@@ -278,21 +324,31 @@ pub struct Ballot {
     pub leader: ReplicaId,
 }
 
+#[cfg(verus_keep_ghost)]
+crate::verus_serde!(Ballot);
+
+#[cfg_attr(verus_keep_ghost, verus_verify)]
 impl Ballot {
     /// Compare two ballots of the same epoch; `None` when epochs differ.
-    pub fn compare_same_epoch(&self, other: &Ballot) -> Option<core::cmp::Ordering> {
+    #[cfg_attr(verus_keep_ghost, verus_spec(r => ensures r == self.same_epoch_order(*other)))]
+    pub fn compare_same_epoch(&self, other: &Ballot) -> Option<Ordering> {
         if self.epoch != other.epoch {
             return None;
         }
-        Some(
-            self.number
-                .cmp(&other.number)
-                .then_with(|| self.leader.cmp(&other.leader)),
-        )
+        match self.number.cmp(&other.number) {
+            Ordering::Equal => Some(self.leader.cmp(&other.leader)),
+            order => Some(order),
+        }
     }
 
     /// The next ballot number for the same epoch with a (possibly different)
     /// leader; a different fast set always requires a higher ballot.
+    #[cfg_attr(verus_keep_ghost, verus_spec(r =>
+        ensures
+            r is Ok <==> self.number < u64::MAX,
+            r matches Ok(next) ==> next.epoch == self.epoch && next.leader == leader
+                && next.number == self.number + 1,
+    ))]
     pub fn successor(&self, leader: ReplicaId) -> Result<Ballot, CounterOverflow> {
         let number = self
             .number
