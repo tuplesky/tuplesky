@@ -102,4 +102,23 @@ AnswerDeposed ==
        St("Execute", 0, 0, 1) >>
 NotAnswered == Done => /\ 1 \in ExecSet(0) /\ rd.st = 2 /\ ~ENABLED ReadAnswer
 
+
+\* Astra's round 2: node 2 holds command 1 accepted at b0, which b2's
+\* selection re-proposes (`decision.reproposed`), so a read arrives at b2
+\* with index {1} before any fresh proposal, and waits for 1 to execute
+\* (`read-reproposed`).
+\* @type: Seq({a: Str, v: Int, w: Int, b: Int, c: Int, q: Set(Int)});
+ReadReproposed ==
+    << St("Propose", 0, 0, 1),
+       St("Accept", 2, 0, 1),
+       Camp(1, 1, {0, 1}),
+       St("Install", 1, 1, 0),
+       Camp(2, 2, {1, 2}),
+       St("Install", 2, 2, 0),
+       St("ReadArrive", 2, 2, 0),
+       St("Install", 1, 2, 0),
+       Confirm({1, 2}) >>
+WaitsForReproposal == Done => /\ rd.idx = {1} /\ rd.st = 2 /\ 1 \notin ExecSet(2)
+                              /\ ~ENABLED ReadAnswer
+
 ================================================================================

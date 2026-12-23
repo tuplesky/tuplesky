@@ -293,9 +293,9 @@ for the bounds; Apalache 0.63.0). CI's runner has 4 cores too.
 | Fast-path scripts: a fast decision kept (`fast-kept`) and lost without the rule (`fast-lost`), two pre-acceptances out of order adopted in the member's order (`fast-reordered`); Astra's round 1 on #432: a kept pre-acceptance demoted (`pre-demoted`), an empty takeover (`empty-takeover`), a fast decision committed only where adopted (`fast-commit-adopted`), a duplicate synchronization (`duplicate-sync`) | pr | violates `Safety` for `fast-lost`; the others run to their end | 5 to 10 | 1 s each |
 | `find-wipe`: `deep`'s bound with `Env` {wipe} and the peer store on | pr | violates `Safety` (a voter wiped before any peer recorded its store: first contact, found unaided in 7 steps) | 0.02M when found | 3 s |
 | Wipe scripts: a wiped reporter (`wipe-reporter-on`, `-off`) and candidate (`wipe-candidate-on`, `-off`) whose store a peer recorded, a wiped reporter on first contact (`wipe-first-contact`), a late install after a refused reply (`late-install`), a wiped leader's bound ballot (`wiped-leader`) and the genesis leader wiped (`genesis-wipe`) | pr | holds, refused / violates `Safety` (both); violates `Safety`; the last three hold | 5 to 21 | 1 s each |
-| `reads`: `Env` {reads}, task-d125 on, 2 commands, ballots 0-2, 11 steps | pr | holds (`Safety` with `ReadsSeeAnswered`, `Progress`) | 1.18M | 153 s |
+| `reads`: `Env` {reads}, task-d125 on, 2 commands, ballots 0-2, 11 steps | pr | holds (`Safety` with `ReadsSeeAnswered`, `Progress`) | 1.18M | 148 s |
 | `find-index`: `deep`'s bound with `Env` {reads} and the read barrier's wait for its index off (`FixesOff` {"index"}) | pr | violates `Safety` (a leader answers before executing a command a follower executed, found unaided in 9 steps) | 0.04M when found | 7 s |
-| Read scripts: a read at a deposed leader, with the confirmation round (`stale-read-on`, never confirmed) and without it (`stale-read-off`), and at the current leader (`current-read`); Astra's round 1 on #436: no index before the leader proposes (`read-index`), a confirming voter synchronized (`confirm-synced`), no answer after the ballot is lost (`answer-deposed`) | pr | holds; violates `Safety`; holds otherwise | 6 to 20 | 1 s each |
+| Read scripts: a read at a deposed leader, with the confirmation round (`stale-read-on`, never confirmed) and without it (`stale-read-off`), and at the current leader (`current-read`); Astra's round 1 on #436: no index before the leader proposes (`read-index`), a confirming voter synchronized (`confirm-synced`), no answer after the ballot is lost (`answer-deposed`); round 2: a re-proposal's index (`read-reproposed`) | pr | holds; violates `Safety`; holds otherwise | 6 to 20 | 1 s each |
 | Storage scripts: the early send at three voters (`early-three`) and five with the leader's crash after the third adoption (`early-five`), the hold off and on (`hold-off`, `hold-on`), an execution lost ahead of its durability (`behind`), a crash losing a caught-up execution under a Sync row's commit (`caught-crash`), a crash after installing a Sync (`behind-late`, `commit-late`), a takeover's re-proposal (`takeover-early`, `takeover-executed`) | pr | holds; violates `ExecutedDecidedAtEnd` / holds; holds otherwise | 10 to 16 | 1 s each |
 | `find-d77`: `deep` with task-d77's carry off | pr | violates `NoReproposalOfDecided` (task-d77's shape, found unaided) | 0.91M when found | 21 s |
 | Calibration scripts: task-d77 (`d77-off`, `-on`), task-d80 pending (`d80-off`, `-on`, `-off-check`) and held (`d80-held-off`, `-on`), task-d33 (`d33-off`, `-on`) | pr | violates `NoReproposalOfDecided` / holds; violates `NoReproposalOfDecided` / holds / holds, refused; violates `XStillCommitted` / holds; violates `NoIncompatible` / holds | 14 to 27 | 1 to 2 s each |
@@ -315,7 +315,7 @@ for the bounds; Apalache 0.63.0). CI's runner has 4 cores too.
 | `storage-five`: `Env` {storage, early} at five voters (every follower gets early copies), ballots 0-1, a crash, 11 steps | weekly | holds | 3.87M | 1,408 s on CI (weekly run, Dec 21) |
 | `bag-storage`: `Env` {storage, bag}, with catch-up, a crash, ballots 0-2, 14 steps | weekly | holds | 7.59M (13.62M before a page carried only the donor's durable prefix, #430) | 736 s locally |
 | `fast-deep`: as `fast`, 12 steps | weekly | holds | 1.73M | 437 s |
-| `reads-deep`: as `reads`, 13 steps | weekly | holds | 6.71M | 791 s |
+| `reads-deep`: as `reads`, 13 steps | weekly | holds | 6.72M | 789 s |
 
 The runs with task-d121's rule on reach exactly the states the runs with it
 off reach. In this model the rule never fires: an ACCEPT entry's dependency
@@ -610,14 +610,18 @@ confirmed by nodes 1 and 2 and answered with both commands
 (`current-read`). With the wait for the index off, `find-index` finds a
 leader answering before it executed a command a follower had executed,
 unaided in 9 steps. `reads` (1.18M states to 11 steps, pull requests)
-and `reads-deep` (6.71M to 13, weekly) hold.
+and `reads-deep` (6.72M to 13, weekly) hold.
 
 The barrier follows the code in three more places (Astra's round 1 on
 #436). The index counts only what the leader proposed in its ballot:
 the activation re-proposes every Sync entry but a COMMIT it executed, so
 at b1, before command 2, node 1 has proposed nothing and no read arrives
 (`read-index`); an entry it re-proposed stays in the index once it
-executes. A voter confirms the round only promised and synchronized at
+executes. The activation's second pass counts too: a re-proposal it
+holds a record of below COMMIT, and a nothing it hasn't committed, so a
+read at b2 whose leader re-proposes command 1 (accepted at b0) arrives
+with index {1} before any fresh proposal and waits for 1 to execute
+(`read-reproposed`, Astra's round 2). A voter confirms the round only promised and synchronized at
 the read's ballot, so b1's read waits for node 2's install
 (`confirm-synced`). And the read is answered only while its leader still
 leads the ballot: a confirmed read at b0 whose leader promises b1 while

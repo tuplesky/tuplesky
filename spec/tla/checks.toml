@@ -1002,6 +1002,14 @@ config = "witness/answer-deposed.cfg"
 expect = "holds"
 
 [[check]]
+name = "read-reproposed"
+set = "pr"
+tool = "tlc"
+module = "Reads"
+config = "witness/read-reproposed.cfg"
+expect = "holds"
+
+[[check]]
 name = "reads"
 set = "pr"
 tool = "tlc"

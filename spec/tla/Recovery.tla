@@ -1410,10 +1410,18 @@ Install(v, b) ==
                                      \/ (kind[b][c] = K_COM /\ c \notin ExecSet(v))
                 THEN ready \cup {b} ELSE ready
     \* What the activation re-proposes starts b's proposals for the read
-    \* index; an entry executed later stays in it.
+    \* index; an entry executed later stays in it. Its first pass takes
+    \* the Sync's entries but a COMMIT it executed; its second
+    \* (`decision.reproposed`) a re-proposal it holds a record of below
+    \* COMMIT, and a nothing it hasn't committed (Astra on #436).
     /\ rprop' = IF Reads /\ v = LeaderOf(b)
-                THEN [rprop EXCEPT ![b] = {c \in Cmds : \/ kind[b][c] = K_ACC
-                                                    \/ (kind[b][c] = K_COM /\ c \notin ExecSet(v))}]
+                THEN [rprop EXCEPT ![b] =
+                        {c \in Cmds :
+                           LET mine == rec[v][c].ph = COM \/ c \in ExecSet(v) IN
+                           \/ kind[b][c] = K_ACC
+                           \/ (kind[b][c] = K_COM /\ c \notin ExecSet(v))
+                           \/ (kind[b][c] = K_REPROP /\ rec[v][c].ph \in {PRE, ACC} /\ ~mine)
+                           \/ (kind[b][c] = K_NOTHING /\ ~mine)}]
                 ELSE rprop
     /\ UNCHANGED <<exec, row, pnothing, accepted, bound, kind, edeps,
                    reporters, cut, submitted, restarts, commitLinkRefusals, incompatible,
