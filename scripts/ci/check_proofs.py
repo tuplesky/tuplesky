@@ -102,8 +102,9 @@ def attribute_start(code: str, at: int) -> int | None:
     return None
 
 
+VISIBLE = r"\bpub(?:\s*\([^)]*\))?\s+"
 ITEM = re.compile(
-    r"\s*(?:pub(?:\s*\([^)]*\))?\s+)?"
+    rf"\s*(?:{VISIBLE})?"
     r"(?:(?:default|const|async|unsafe|open|closed|broadcast|uninterp|axiom|proof|spec|exec)(?:\s*\([^)]*\))?\s+)*"
     r"(?P<kind>fn|struct|enum|union|mod|const|static|trait|type|impl)\b\s*(?P<rest>[^{;=]*)"
 )
@@ -422,8 +423,8 @@ def trusted_in(text: str) -> list[tuple[str, str, str]]:
         found.append((match.group(1), path_of(code, match.start()), ""))
     found += [("differs", name, content) for name, content in differences(code, written).items()]
     # The precondition of a function that is not private is its unchecked
-    # callers' to keep,
-    # whether an attribute states it or, inside `verus! { }`, the signature.
+    # callers' to keep, whether an attribute states it or, inside
+    # `verus! { }`, the signature.
     for match in re.finditer(r"\bverus_spec\s*(\()", code):
         start = attribute_start(code, match.start())
         if start is None:
@@ -431,10 +432,10 @@ def trusted_in(text: str) -> list[tuple[str, str, str]]:
         end = balanced(code, start)
         while attribute := re.compile(r"\s*#\s*\[").match(code, end):
             end = balanced(code, attribute.end() - 1)
-        if re.match(r"\s*pub(?:\([^)]*\))?\s+(?:const\s+)?fn\b", code[end:]):
+        if re.match(rf"\s*{VISIBLE}(?:const\s+)?fn\b", code[end:]):
             precondition(path_of(code, start - 1, item_after(code, end)), match.end(1), balanced(code, match.start(1)) - 1)
     for region in re.finditer(r"^verus!\s*(\{)", code, re.M):
-        for match in re.compile(r"\bpub\s+(?:(?:const|exec|unsafe)\s+)*fn\s+(\w+)").finditer(
+        for match in re.compile(rf"{VISIBLE}(?:(?:const|exec|unsafe)\s+)*fn\s+(\w+)").finditer(
             code, region.start(), balanced(code, region.start(1))
         ):
             precondition(path_of(code, match.start(), match.group(1)), match.end(), signature_end(code, match.end()))

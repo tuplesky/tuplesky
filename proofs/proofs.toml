@@ -2051,6 +2051,33 @@ new = "    let mut kept = BTreeSet::new();"
 fails = ["recovery::within_bound"]
 
 [[mutant]]
+name = "nothing-for-a-payload-a-report-holds"
+what = "a command proposed again is decided as nothing though a report holds its payload"
+crate = "coord-consensus"
+file = "recovery.rs"
+old = "            && !held_anywhere.contains(c)\n"
+new = ""
+fails = ["recovery::decide_nothing"]
+
+[[mutant]]
+name = "held-misses-a-payload"
+what = "a payload held with a pre-acceptance is not counted as held"
+crate = "coord-consensus"
+file = "recovery.rs"
+old = "            if e.payload_present {\n                held.insert(e.command);"
+new = "            if e.payload_present && e.phase >= Phase::Accept {\n                held.insert(e.command);"
+fails = ["recovery::held_anywhere"]
+
+[[mutant]]
+name = "leave-out-a-held-command"
+what = "a command whose payload a report holds is left out as one that nobody holds"
+crate = "coord-consensus"
+file = "recovery.rs"
+old = "        let mut needed = held_anywhere(reports);\n"
+new = "        let mut needed: BTreeSet<CommandId> = BTreeSet::new();\n"
+fails = ["recovery::select_counted"]
+
+[[mutant]]
 name = "selection-proposes-an-entry-again"
 what = "an entry is proposed again too"
 crate = "coord-consensus"

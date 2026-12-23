@@ -8,6 +8,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
+mod witness;
+
 use coord_consensus::{
     BallotConfiguration, CommandRecord, ExecutedFacts, FastAck, GuardViolation, Learned,
     MissedFast, Phase, RecoveryError, RecoveryReport, ReportEntry, SlowAck, Vote, VoteError,
@@ -18,6 +20,7 @@ use coord_types::ids::*;
 use coord_types::logical_v1::{CanonicalOperation, LogicalRequest, PutOp};
 use coord_types::{CommandId, RetryKey};
 use serde::Serialize;
+use witness::{ExecutedAs, Recorded, SlowDecision};
 
 fn r(i: u8) -> ReplicaId {
     ReplicaId([i; 16])
@@ -2070,112 +2073,6 @@ fn a_candidate_after_a_command_the_candidate_decided_is_not_ordered_by_its_repro
     );
 }
 
-/// A decision of the slow path, as `SlowDecision` of
-/// `recovery/selection.rs` says it to Verus.
-struct SlowDecision {
-    command: CommandId,
-    deps: Vec<CommandId>,
-    facts: Digest32,
-    ballot: Ballot,
-    voted: BTreeSet<ReplicaId>,
-}
-
-/// Which way the reports remember a slow decision.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Recorded {
-    Executed,
-    Committed,
-    Shown,
-    LeftOut,
-}
-
-impl SlowDecision {
-    /// `SlowDecision::recorded`, the premise of
-    /// `theorem_a_slow_decision_survives`, asked of real reports: `None` if
-    /// they don't meet it.
-    fn recorded(
-        &self,
-        who: &impl coord_consensus::CandidateDecisions,
-        reports: &[RecoveryReport],
-    ) -> Option<Recorded> {
-        let set = |deps: &[CommandId]| deps.iter().copied().collect::<BTreeSet<_>>();
-        let holds = |deps: &[CommandId], admission: Option<Digest32>| {
-            set(deps) == set(&self.deps) && admission.is_none_or(|a| a == self.facts)
-        };
-        let source = reports
-            .iter()
-            .map(|r| r.committed_ballot)
-            .max_by(|a, b| a.compare_same_epoch(b).expect("one epoch"))?;
-        let from = |r: &RecoveryReport| {
-            self.ballot == r.committed_ballot
-                || self.ballot.compare_same_epoch(&r.committed_ballot)
-                    == Some(core::cmp::Ordering::Less)
-        };
-        let copies = || {
-            reports
-                .iter()
-                .flat_map(|r| r.entries.iter().map(move |e| (r, e)))
-        };
-        let of_it = || copies().filter(|(_, e)| e.command == self.command);
-        let voters_synchronized = reports
-            .iter()
-            .all(|r| !self.voted.contains(&r.replica) || from(r));
-        let copies_agree = of_it().all(|(r, e)| {
-            e.phase < Phase::Accept
-                || (e.phase < Phase::Commit && !from(r))
-                || holds(&e.deps, e.admission)
-        });
-        let executed = match who.executed(&self.command) {
-            ExecutedFacts::No => false,
-            ExecutedFacts::With(row) => {
-                if set(&row.deps) != set(&self.deps) || row.payload != Some(self.facts) {
-                    return None;
-                }
-                true
-            }
-            ExecutedFacts::Unread | ExecutedFacts::WithoutRow => true,
-        };
-        if !voters_synchronized || !copies_agree || executed && !who.decided(&self.command) {
-            return None;
-        }
-        let held = |r: &RecoveryReport, with_payload: bool| {
-            r.entries.iter().any(|e| {
-                e.command == self.command
-                    && e.phase >= Phase::Accept
-                    && (!with_payload
-                        || e.admission == Some(self.facts)
-                            && (e.payload_present
-                                || self.facts == coord_consensus::NOTHING_ADMISSION))
-            })
-        };
-        let shown = reports.iter().all(|r| {
-            (!self.voted.contains(&r.replica) || held(r, true))
-                && (r.committed_ballot == self.ballot || !from(r) || held(r, false))
-        });
-        let left_out = copies()
-            .any(|(_, e)| e.phase >= Phase::Commit && e.deps.contains(&self.command))
-            && of_it().all(|(r, e)| {
-                r.committed_ballot != source
-                    || e.phase >= Phase::Commit
-                    || e.phase < Phase::Accept
-                        && !(e.phase == Phase::PreAccept
-                            && e.payload_present
-                            && e.path != coord_consensus::graph::demoted_path())
-            });
-        if executed {
-            Some(Recorded::Executed)
-        } else if of_it().any(|(_, e)| e.phase >= Phase::Commit) {
-            Some(Recorded::Committed)
-        } else if shown {
-            Some(Recorded::Shown)
-        } else if left_out {
-            Some(Recorded::LeftOut)
-        } else {
-            None
-        }
-    }
-}
-
 /// The candidate's own decisions, with the order it executed them in.
 struct Executed(Vec<CommandId>);
 
@@ -2187,19 +2084,6 @@ impl coord_consensus::CandidateDecisions for Executed {
     fn executed_before(&self, first: &CommandId, then: &CommandId) -> bool {
         let at = |c: &CommandId| self.0.iter().position(|e| e == c);
         matches!((at(first), at(then)), (Some(a), Some(b)) if a < b)
-    }
-}
-
-/// What the candidate executed, and what it holds of each (task-d77).
-struct ExecutedAs(BTreeMap<CommandId, ExecutedFacts>);
-
-impl coord_consensus::CandidateDecisions for ExecutedAs {
-    fn decided(&self, command: &CommandId) -> bool {
-        self.0.contains_key(command)
-    }
-
-    fn executed(&self, command: &CommandId) -> ExecutedFacts {
-        self.0.get(command).cloned().unwrap_or(ExecutedFacts::No)
     }
 }
 
@@ -2250,21 +2134,7 @@ fn a_command_the_candidate_executed_and_forgot_is_carried_at_commit_not_re_propo
                 &ExecutedAs(BTreeMap::from([(x, x_facts)])),
             )
         };
-        // x was decided at ballot 0 by the candidate and the voter lost, and
-        // the row is what the proof of the slow path asks of a candidate.
-        let row = ExecutedFacts::With(executed_row(x, &[a]));
-        let decided = SlowDecision {
-            command: x,
-            deps: vec![a],
-            facts: Digest32([7; 32]),
-            ballot: ballot(1, 0),
-            voted: BTreeSet::from([r(0), r(2)]),
-        };
-        assert_eq!(
-            decided.recorded(&ExecutedAs(BTreeMap::from([(x, row.clone())])), &reports),
-            Some(Recorded::Executed)
-        );
-        let decision = select_knowing(row).unwrap();
+        let decision = select_knowing(ExecutedFacts::With(executed_row(x, &[a]))).unwrap();
         let carried = decision.entries.get(&x).expect("carried");
         assert_eq!(carried.phase, Phase::Commit);
         assert_eq!(carried.deps, vec![a]);
@@ -3082,24 +2952,6 @@ fn a_commit_entrys_dependency_held_only_below_the_source_is_never_decided_again(
         report_for(1, ballot(2, 2), 0, vec![below]),
         report_for(2, ballot(2, 2), 1, vec![entry(y4, Phase::Commit, &[y3])]),
     ];
-    // y3 was decided under y2 by the candidate and the voter lost, which
-    // executed it and forgot it, and y4 after it.
-    for (command, deps, number, recorded) in [
-        (y3, vec![y2], 0, Recorded::LeftOut),
-        (y4, vec![y3], 1, Recorded::Committed),
-    ] {
-        let decided = SlowDecision {
-            command,
-            deps,
-            facts: Digest32([7; 32]),
-            ballot: ballot(number, 0),
-            voted: BTreeSet::from([r(0), r(2)]),
-        };
-        assert_eq!(
-            decided.recorded(&ExecutedAs(BTreeMap::new()), &reports),
-            Some(recorded)
-        );
-    }
     let rules = [
         coord_consensus::SelectionRules::default(),
         coord_consensus::SelectionRules {
@@ -3141,6 +2993,53 @@ fn a_commit_entrys_dependency_held_only_below_the_source_is_never_decided_again(
             (Phase::Commit, vec![y2])
         );
         assert!(!decision.reproposed.contains(&y3), "{rules:?}");
+    }
+}
+
+/// A replica that holds a command without its payload names no facts of it.
+/// The selection carries the facts that a copy at COMMIT names, whichever
+/// report has it, and none where no copy does. So a decision is carried
+/// under its own facts if anyone names them, and under no others.
+#[test]
+fn a_commit_is_carried_under_the_facts_that_a_copy_names() {
+    let cfg = config(3, 2, &[2, 0], 2);
+    let x = cmd(1);
+    let facts = Digest32([7; 32]);
+    let copy = |admission: Option<Digest32>| ReportEntry {
+        admission,
+        payload_present: admission.is_some(),
+        ..entry(x, Phase::Commit, &[])
+    };
+    let decided = |facts| SlowDecision {
+        command: x,
+        deps: vec![],
+        facts,
+        ballot: ballot(1, 0),
+        voted: BTreeSet::from([r(0), r(1), r(2)]),
+    };
+    for (one, two, carried) in [
+        (None, None, None),
+        (Some(facts), None, Some(facts)),
+        (None, Some(facts), Some(facts)),
+        (Some(facts), Some(facts), Some(facts)),
+    ] {
+        let reports = vec![
+            report_for(1, ballot(2, 2), 1, vec![copy(one)]),
+            report_for(2, ballot(2, 2), 1, vec![copy(two)]),
+        ];
+        // The selection doesn't look for a payload of what it can supply.
+        let decision = coord_consensus::select_with(&cfg, &reports, |_, _| true).unwrap();
+        assert_eq!(decision.entries[&x].admission, carried, "{one:?}, {two:?}");
+        let who = |_: &CommandId| false;
+        assert_eq!(
+            decided(facts).recorded(&who, &reports),
+            Some(Recorded::Committed)
+        );
+        // Under other facts it is no decision that a copy names.
+        assert_eq!(
+            decided(Digest32([8; 32])).recorded(&who, &reports),
+            carried.is_none().then_some(Recorded::Committed)
+        );
     }
 }
 
@@ -3332,6 +3231,7 @@ fn task_d123_every_decision_a_bounded_member_log_allows_is_kept() {
                          r1 {schedule:?}, r2 adopted {adopted_at_r2}, reproposed {:?}",
                         decision.reproposed
                     );
+                    assert_eq!(decision.entries[&cmds[i]].admission, Some(payload));
                     if slow {
                         // r0 adopted its own proposal, and with it whichever
                         // of the two holds the command at ACCEPT.

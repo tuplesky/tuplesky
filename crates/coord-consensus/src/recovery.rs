@@ -1788,15 +1788,58 @@ fn waited_on(entries: &BTreeMap<CommandId, SyncEntry>, committed: bool) -> BTree
 #[cfg_attr(verus_keep_ghost, verus_spec(r =>
     ensures
         btree_set_inv(&r),
+        forall|c: CommandId| !#[trigger] r@.contains(c) ==> unheld(copies(reports@), c),
 ))]
 fn held_anywhere(reports: &[RecoveryReport]) -> BTreeSet<CommandId> {
-    let mut held = BTreeSet::new();
-    #[cfg_attr(verus_keep_ghost, verus_spec(invariant btree_set_inv(&held)))]
+    let mut held: BTreeSet<CommandId> = BTreeSet::new();
+    #[cfg_attr(verus_keep_ghost, verus_spec(iter =>
+        invariant
+            iter.seq().unref() == reports@,
+            btree_set_inv(&held),
+            forall|i: int, j: int| 0 <= i < iter.index() && 0 <= j < reports@[i].entries@.len()
+                && (#[trigger] reports@[i].entries@[j]).payload_present
+                ==> held@.contains(reports@[i].entries@[j].command),
+    ))]
     for r in reports {
-        #[cfg_attr(verus_keep_ghost, verus_spec(invariant btree_set_inv(&held)))]
+        #[cfg(verus_keep_ghost)]
+        proof_decl! {
+            let ghost at = iter.index();
+        }
+        #[cfg_attr(verus_keep_ghost, verus_spec(iter =>
+            invariant
+                iter.seq().unref() == reports@[at].entries@,
+                btree_set_inv(&held),
+                forall|i: int, j: int| 0 <= i < at && 0 <= j < reports@[i].entries@.len()
+                    && (#[trigger] reports@[i].entries@[j]).payload_present
+                    ==> held@.contains(reports@[i].entries@[j].command),
+                forall|j: int| 0 <= j < iter.index()
+                    && (#[trigger] reports@[at].entries@[j]).payload_present
+                    ==> held@.contains(reports@[at].entries@[j].command),
+        ))]
         for e in &r.entries {
+            #[cfg(verus_keep_ghost)]
+            proof! {
+                assert(*e == reports@[at].entries@[iter.index()]);
+            }
             if e.payload_present {
                 held.insert(e.command);
+            }
+        }
+    }
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        lemma_copies(reports@);
+        assert forall|c: CommandId| !#[trigger] held@.contains(c) implies unheld(
+            copies(reports@),
+            c,
+        ) by {
+            assert forall|copy: Copy| #[trigger]
+                copies(reports@).contains(copy) && copy.1.command == c
+                    implies !copy.1.payload_present by {
+                assert(reported(reports@, copy));
+                let i = choose|i: int| 0 <= i < reports@.len() && reports@[i] == copy.0;
+                let j = choose|j: int| 0 <= j < copy.0.entries@.len() && copy.0.entries@[j] == copy.1;
+                assert(reports@[i].entries@[j] == copy.1);
             }
         }
     }
@@ -1963,10 +2006,27 @@ pub(crate) fn select_counted(
     // it (task-d33).
     if rules.leave_out_unheld {
         let mut needed = held_anywhere(reports);
+        #[cfg(verus_keep_ghost)]
+        proof_decl! {
+            let ghost held = needed@;
+        }
         let waited_on = waited_on(&entries, false);
-        #[cfg_attr(verus_keep_ghost, verus_spec(invariant btree_set_inv(&needed)))]
+        #[cfg_attr(verus_keep_ghost, verus_spec(
+            invariant
+                btree_set_inv(&needed),
+                held.subset_of(needed@),
+        ))]
         for d in waited_on.iter() {
             needed.insert(*d);
+        }
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            assert forall|copy: Copy| #[trigger] copies(reports@).contains(copy)
+                && copy.1.payload_present implies needed@.contains(copy.1.command) by {
+                if !held.contains(copy.1.command) {
+                    assert(unheld(copies(reports@), copy.1.command));
+                }
+            }
         }
         reproposed = both(&reproposed, &needed);
     }
@@ -2065,14 +2125,16 @@ pub(crate) fn select_counted(
         forall|c: CommandId| #[trigger] old(entries)@.contains_key(c) ==> old(entries)@[c].command == c,
         forall|c: CommandId| #[trigger] old(entries)@.contains_key(c) && !reported_payload@.contains(c)
             ==> no_payload(copies(reports@), old(entries)@[c]),
-        may_repropose(decided, old(entries)@, old(reproposed)@, Set::empty()),
+        may_repropose(decided, copies(reports@), old(entries)@, old(reproposed)@, Set::empty()),
+        held_are_placed(copies(reports@), old(entries)@, old(reproposed)@),
     ensures
         btree_map_inv(final(entries)),
         btree_set_inv(final(reproposed)),
         btree_set_inv(final(nothing)),
         r is Ok ==> {
             &&& some_nothings(decided, copies(reports@), old(entries)@, final(entries)@)
-            &&& may_repropose(decided, final(entries)@, final(reproposed)@, final(nothing)@)
+            &&& may_repropose(
+                decided, copies(reports@), final(entries)@, final(reproposed)@, final(nothing)@)
         },
 ))]
 fn decide_nothing(
@@ -2142,6 +2204,8 @@ fn decide_nothing(
         invariant
             before == entries@,
             asked == reproposed@,
+            read == copies(reports@),
+            forall|c: CommandId| !#[trigger] held_anywhere@.contains(c) ==> unheld(read, c),
             iter.seq().unref().to_set() == reproposed@,
             btree_set_inv(&waited_on_at_all),
             btree_set_inv(&held_anywhere),
@@ -2149,7 +2213,7 @@ fn decide_nothing(
             forall|d: CommandId| #[trigger] committed_deps@.contains(d) <==> some_waits_on(before, true, d),
             forall|c: &CommandId, f: Option<Digest32>| #[trigger] supplied.requires((c, f)),
             forall|c: CommandId| #[trigger] as_reproposals@.contains(c) ==> asked.contains(c)
-                && denies(decided, c) && !some_waits_on(before, true, c),
+                && may_be_no_entry(decided, read, before, c),
     ))]
     for c in reproposed.iter() {
         #[cfg(verus_keep_ghost)]
@@ -2171,18 +2235,21 @@ fn decide_nothing(
         invariant
             before == entries@,
             asked == reproposed@,
+            held_are_placed(read, before, asked),
             btree_map_inv(entries),
             btree_set_inv(reproposed),
             btree_set_inv(&committed_deps),
             forall|d: CommandId| #[trigger] committed_deps@.contains(d) <==> some_waits_on(before, true, d),
             forall|c: &CommandId, f: Option<Digest32>| #[trigger] supplied.requires((c, f)),
             forall|c: CommandId| #[trigger] gaps@.contains(c) ==> !before.contains_key(c)
-                && unknown_to(decided, c, None) && !some_waits_on(before, true, c),
+                && may_be_no_entry(decided, read, before, c),
     ))]
     for d in waited_on_at_all.iter() {
         #[cfg(verus_keep_ghost)]
         proof! {
             lemma_push_contains(gaps@, *d);
+            // A payload that a report held would have placed it.
+            assert(!before.contains_key(*d) && !asked.contains(*d) ==> unheld(read, *d));
         }
         if !entries.contains_key(d)
             && !reproposed.contains(d)
@@ -2258,9 +2325,9 @@ fn decide_nothing(
             iter.seq().unref() == as_reproposals@,
             btree_set_inv(nothing),
             forall|c: CommandId| #[trigger] as_reproposals@.contains(c) ==> asked.contains(c)
-                && denies(decided, c) && !some_waits_on(before, true, c),
+                && may_be_no_entry(decided, read, before, c),
             forall|c: CommandId| #[trigger] nothing@.contains(c) ==> asked.contains(c)
-                && denies(decided, c) && !some_waits_on(before, true, c),
+                && may_be_no_entry(decided, read, before, c),
     ))]
     for c in &as_reproposals {
         #[cfg(verus_keep_ghost)]
@@ -2274,10 +2341,10 @@ fn decide_nothing(
             iter.seq().unref() == gaps@,
             btree_set_inv(nothing),
             btree_set_inv(reproposed),
-            may_repropose(decided, before, asked, Set::empty()),
+            may_repropose(decided, read, before, asked, Set::empty()),
             forall|c: CommandId| #[trigger] gaps@.contains(c) ==> !before.contains_key(c)
-                && unknown_to(decided, c, None) && !some_waits_on(before, true, c),
-            may_repropose(decided, before, reproposed@, nothing@),
+                && may_be_no_entry(decided, read, before, c),
+            may_repropose(decided, read, before, reproposed@, nothing@),
     ))]
     for c in &gaps {
         #[cfg(verus_keep_ghost)]

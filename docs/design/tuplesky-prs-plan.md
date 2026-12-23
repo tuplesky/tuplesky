@@ -3114,10 +3114,10 @@ The bounded harness also checks `is_durable` against the set of `JournalDurable`
 - **Size.** 1,249 lines of proof for 126 lines of code, 9.9 to one: the order is the hardest function so far for its length, and the first part of `recovery.rs` paid for what the next two share.
 
 **V2c, slow decisions (Dec 23).** `select_counted` has a contract, and a slow decision that the reports remember survives it, under both rules and with the wait over or not.
-- **`H(reports)`, for a slow decision.** `SlowDecision::recorded` says what Section 4.9's two cases leave in the reports. `tests/model.rs` checks it on real histories, one for each way a decision can be remembered. task-d139 and task-d142 owe it for every history.
+- **`H(reports)`, for a slow decision.** `SlowDecision::recorded` says what Section 4.9's two cases leave in the reports. The tests check it on real histories, one for each way a decision can be remembered. With task-d147's installer-side rule off, seed 507's run has four decisions that meet none of them, and only a refusal keeps those. task-d139 and task-d142 owe it for every history.
 - **One case ends in a refusal.** A command that the source's Sync left out and a commit still names can be proposed again. `Follower::selection_gap` refuses that selection, and task-d139 proves that it does.
 - **What the source paid.** `select_counted` was one function of 420 lines and is now steps of their own, with the same result and the same errors on 300,000 random selections. The proof assumes nothing of the counters, nor of the two order checks, which it reaches through a trait.
-- **Size.** 1,911 lines of proof for 745 lines of code, 2.6 to one, against 9.9 for the order.
+- **Size.** 2,036 lines of proof for 745 lines of code, 2.7 to one, against 9.9 for the order.
 
 **Mutants (Dec 22).** Those that change the bodies of different functions share one copy of the crate, since Verus proves a function from its own body and the contracts of the rest. All 156 take about 2 minutes on 4 cores, where one at a time took about 12.
 

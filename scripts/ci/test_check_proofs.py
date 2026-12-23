@@ -94,10 +94,16 @@ fn helper() {}
         )
         signature = (
             "verus! {\npub exec fn f(a: u64) -> (r: u64)\n    requires\n        a < 3,\n        g(S { a }),\n"
-            "{\n    a\n}\npub fn g() { requires(1); }\npub(super) proof fn h() requires false, {}\n}\n"
+            "{\n    a\n}\npub fn g() { requires(1); }\npub(super) proof fn h() requires false, {}\n"
+            "pub(crate) exec fn i(x: u64)\n    requires\n        x < 3,\n{\n}\n"
+            "pub(in crate::a) fn j(x: u64)\n    requires\n        x < 4,\n{\n}\n"
+            "fn k(x: u64)\n    requires\n        x < 5,\n{\n}\n}\n"
         )
         self.assertEqual(cp.trusted_in(attribute), [("precondition", "f", 'self.inv(), forall|i: int| 0 <= i < 3 ==> f(i, "x")')])
-        self.assertEqual(cp.trusted_in(signature), [("precondition", "f", "a < 3, g(S { a })")])
+        self.assertEqual(
+            cp.trusted_in(signature),
+            [("precondition", "f", "a < 3, g(S { a })"), ("precondition", "i", "x < 3"), ("precondition", "j", "x < 4")],
+        )
 
     def test_a_member_named_like_a_clause_does_not_end_one(self):
         """Astra on #428: `send.requires` ended the clause, so a bound on it

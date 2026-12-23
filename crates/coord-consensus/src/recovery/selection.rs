@@ -870,12 +870,44 @@ pub open spec fn some_nothings<D: CandidateDecisions>(
         after.contains_key(c) ==> may_be_nothing(who, read, before[c], after[c])
 }
 
+/// No report holds a payload of `c`, under any facts.
+pub open spec fn unheld(read: Seq<Copy>, c: CommandId) -> bool {
+    forall|copy: Copy| #[trigger]
+        read.contains(copy) && copy.1.command == c ==> !copy.1.payload_present
+}
+
+/// Each command that a report holds a payload of is an entry, or proposed
+/// again.
+pub open spec fn held_are_placed(
+    read: Seq<Copy>,
+    entries: Entries,
+    reproposed: Set<CommandId>,
+) -> bool {
+    forall|copy: Copy| #[trigger]
+        read.contains(copy) && copy.1.payload_present ==> entries.contains_key(copy.1.command)
+            || reproposed.contains(copy.1.command)
+}
+
+/// `c`, which is no entry, may be decided as nothing.
+#[verifier::prophetic]
+pub open spec fn may_be_no_entry<D: CandidateDecisions>(
+    who: &D,
+    read: Seq<Copy>,
+    entries: Entries,
+    c: CommandId,
+) -> bool {
+    &&& unknown_to(who, c, None)
+    &&& unheld(read, c)
+    &&& !some_waits_on(entries, true, c)
+}
+
 /// What is proposed again is no entry, and the candidate did not execute it.
-/// What is proposed as nothing, the candidate knows of no decision of, and no
-/// entry at COMMIT waits on it.
+/// What is proposed as nothing, no report holds a payload of, the candidate
+/// knows of no decision or payload of, and no entry at COMMIT waits on.
 #[verifier::prophetic]
 pub open spec fn may_repropose<D: CandidateDecisions>(
     who: &D,
+    read: Seq<Copy>,
     entries: Entries,
     reproposed: Set<CommandId>,
     nothing: Set<CommandId>,
@@ -884,7 +916,7 @@ pub open spec fn may_repropose<D: CandidateDecisions>(
         reproposed.contains(c) ==> !entries.contains_key(c) && says(who, c, Executed::No)
     &&& nothing.subset_of(reproposed)
     &&& forall|c: CommandId| #[trigger]
-        nothing.contains(c) ==> denies(who, c) && !some_waits_on(entries, true, c)
+        nothing.contains(c) ==> may_be_no_entry(who, read, entries, c)
 }
 
 /// What the steps before the nothings leave: `first` by the source rule,
@@ -922,7 +954,14 @@ pub proof fn lemma_taken<D: CandidateDecisions>(
         adopted(carried, candidates, after),
     ensures
         taken(who, copies(reports), source, after),
-        may_repropose(who, after, reproposed.difference(after.dom()), Set::empty()),
+        may_repropose(
+            who,
+            copies(reports),
+            after,
+            reproposed.difference(after.dom()),
+            Set::empty(),
+        ),
+        held_are_placed(copies(reports), after, reproposed.difference(after.dom())),
         forall|c: CommandId| #[trigger]
             after.contains_key(c) ==> after[c].command == c && (!supplied.contains(c)
                 ==> no_payload(copies(reports), after[c])),
@@ -979,6 +1018,11 @@ pub proof fn lemma_taken<D: CandidateDecisions>(
             assert(binds(facts, source));
             assert(first.contains_key(c));
         }
+    }
+    assert forall|copy: Copy| #[trigger]
+        all.contains(copy) && copy.1.payload_present implies after.contains_key(copy.1.command)
+        || reproposed.difference(after.dom()).contains(copy.1.command) by {
+        assert(read.contains(copy));
     }
     assert forall|c: CommandId| #[trigger]
         reproposed.difference(after.dom()).contains(c) implies !after.contains_key(c) && says(
@@ -1067,7 +1111,13 @@ pub open spec fn selects<D: CandidateDecisions>(
     &&& is_source(reports, decision.source_ballot)
     &&& taken(who, copies(reports), decision.source_ballot, before)
     &&& some_nothings(who, copies(reports), before, decision.entries@)
-    &&& may_repropose(who, decision.entries@, decision.reproposed@, decision.nothing@)
+    &&& may_repropose(
+        who,
+        copies(reports),
+        decision.entries@,
+        decision.reproposed@,
+        decision.nothing@,
+    )
 }
 
 pub open spec fn reporters(reports: Seq<RecoveryReport>) -> Set<ReplicaId> {
@@ -1099,6 +1149,9 @@ pub ghost struct SlowDecision {
 }
 
 impl SlowDecision {
+    /// These are the decision's own dependencies, and its facts if any are
+    /// named: a replica that holds the command without its payload names
+    /// none.
     pub open spec fn holds(self, deps: Seq<CommandId>, admission: Option<Digest32>) -> bool {
         &&& deps.to_set() == self.deps
         &&& admission is Some ==> admission == Some(self.facts)
@@ -1115,6 +1168,13 @@ impl SlowDecision {
             report.entries@.contains(e) && e.command == self.command && accepted(e.phase)
                 && e.admission == Some(self.facts) && (e.payload_present || self.facts
                 == NOTHING_ADMISSION)
+    }
+
+    /// A copy that the selection takes names the facts.
+    pub open spec fn named_in(self, reports: Seq<RecoveryReport>, source: Ballot) -> bool {
+        exists|copy: Copy| #[trigger]
+            reported(reports, copy) && binds(copy, source) && copy.1.command == self.command
+                && copy.1.admission is Some
     }
 
     /// The candidate executed the command.
@@ -1215,7 +1275,8 @@ pub proof fn lemma_ballots(a: Ballot, b: Ballot, c: Ballot)
 }
 
 /// A slow decision survives a selection (S2). It is never decided as nothing.
-/// If the selection carries the command, it carries this decision of it. If
+/// If the selection carries the command, it carries this decision of it, and
+/// names its facts wherever a copy that the selection takes does. If
 /// not, whether or not the selection proposes the command again, the candidate
 /// executed it, or an entry at COMMIT waits on it and the candidate, holding
 /// no decision of it, is refused as behind (`Follower::selection_gap`). What
@@ -1238,6 +1299,9 @@ pub proof fn theorem_a_slow_decision_survives<D: CandidateDecisions>(
             decision.entries@[slow.command].deps@,
             decision.entries@[slow.command].admission,
         ),
+        slow.named_in(reports, decision.source_ballot) ==> decision.entries@.contains_key(
+            slow.command,
+        ) && decision.entries@[slow.command].admission == Some(slow.facts),
         decision.entries@.contains_key(slow.command) || slow.executed_by(who) || some_waits_on(
             decision.entries@,
             true,
@@ -1306,6 +1370,14 @@ pub proof fn theorem_a_slow_decision_survives<D: CandidateDecisions>(
     if entries.contains_key(c) {
         assert(before.contains_key(c));
         assert(has_origin(who, read, source, c, before[c]));
+        assert(may_be_nothing(who, read, before[c], entries[c]));
+    }
+    if slow.named_in(reports, source) {
+        let copy = choose|copy: Copy| #[trigger]
+            reported(reports, copy) && binds(copy, source) && copy.1.command == c
+                && copy.1.admission is Some;
+        assert(read.contains(copy));
+        assert(carries(before[c], copy.1));
         assert(may_be_nothing(who, read, before[c], entries[c]));
     }
 }

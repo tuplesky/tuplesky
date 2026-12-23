@@ -275,12 +275,16 @@ holds for any order of the entries.
   with its payload.
 - **What it proposes again** is no entry, and nothing the candidate says it
   executed.
-- **What it decides as nothing** is an entry below COMMIT, or a command that no
-  COMMIT entry waits on. No report holds a payload under the entry's facts, and
-  the candidate says that it knows of no decision, execution or payload.
+- **What it decides as nothing** is an entry below COMMIT, or a command that is
+  no entry and that no COMMIT entry waits on. No report holds a payload of it:
+  of an entry, none under its facts, and of the other, none at all. And the
+  candidate says that it knows of no decision, execution or payload.
 - **A slow decision survives** (`theorem_a_slow_decision_survives`, S2). It is
   not decided as nothing. An entry for the command has the decision's
-  dependencies and facts. Without an entry, the candidate executed the command,
+  dependencies, and never other facts. It names the decision's facts if a copy
+  that the selection takes does. A replica that holds a command without its
+  payload names none, and if every such copy is one of those, neither does the
+  entry. Without an entry, the candidate executed the command,
   or a COMMIT entry waits on it and the selection may propose it again, which
   is the case `Follower::selection_gap` refuses as behind.
 
@@ -299,10 +303,17 @@ And one of these holds:
 4. a report has a commit that waits on it, and no report at the source has it
    accepted or as a possible fast vote.
 
-`tests/model.rs` asks the same of its scenarios, in Rust, so that each of the
-four is met by a real history: task-d123's 16,192 selections and the two on
-commands executed and forgotten. Proving that every history meets them is
-task-d139's and task-d142's.
+`tests/witness` asks the same in Rust, so that each of the four is met by a
+history that the replicas' own code made. `tests/model.rs` asks it of task-d123's
+16,192 selections, which are all the third case. `tests/activation.rs` asks it of
+the run behind seed 507 (`review_507_the_reports_remember_what_was_decided`).
+With the installer-side rule on (task-d147), as voters run now, that run's nine
+decisions are the third case too, and the first for the voter that executed
+them. With the rule off, four are the second case, one is the fourth, and the
+four decided before that one are none of them: the theorem says nothing of
+those, and `selection_gap`'s refusal is all that keeps them from being decided
+again. Proving that every history meets the premise is task-d139's and
+task-d142's.
 
 Not covered: that `selection_gap` refuses the fourth case, and that the Sync
 installed is the selection. Nor is anything assumed of three steps, so that the
