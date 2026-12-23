@@ -3087,7 +3087,11 @@ The bounded harness also checks `is_durable` against the set of `JournalDurable`
 - **A rule that rested on the journal's order.** A new ballot was compared with the last promise in flight, which is the highest one only if rows complete in the order they were queued. With 6 in flight and 7 already durable, a ballot between them passed, and its row would have lowered the durable promise. Today's journal reports rows in order, so no daemon could reach it. The ballot is now compared with the highest promise, and a test has the case.
 - **Size.** 683 lines of proof for 449 lines of code, 1.5 to 1.
 
-**Mutants (Dec 22).** Those that change the bodies of different functions share one copy of the crate, since Verus proves a function from its own body and the contracts of the rest. The 82 take a little over a minute on 4 cores, a quarter of what they took one at a time.
+**V2b, features, replay, speculation, learning and catch-up (Dec 22).** Only what these modules decide alone. Where they scan the command table, the proof waits for Ring 2.
+- **Size.** 1,193 lines of proof for 594 lines of code, 2.0 to 1. 243 lines beside them are left for Ring 2.
+- **What the source paid.** `ReleaseGate::release`, `EvidenceStore` and `Learner::established` each hand their decision to a function of its own. No answer changes.
+
+**Mutants (Dec 22).** Those that change the bodies of different functions share one copy of the crate, since Verus proves a function from its own body and the contracts of the rest. The first 82 take a little over a minute on 4 cores, a quarter of what they took one at a time.
 
 **Review boundary:** Ring 1's modules and their specs. No change to messages, rows or the source rule.
 

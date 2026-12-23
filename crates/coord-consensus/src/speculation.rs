@@ -14,7 +14,6 @@
 //! result are determined by durable evidence. Overlays are bounded and
 //! discarded whenever the role changes; nothing tentative survives a
 //! deposition, and no event or credential is ever released here.
-
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::vec::Vec;
 
@@ -25,8 +24,22 @@ use coord_types::CommandId;
 use coord_types::identity::Digest32;
 use coord_types::ids::{Ballot, ConfigurationEpoch, ExecutionPosition, KvRevision};
 use serde::{Deserialize, Serialize};
+#[cfg(verus_keep_ghost)]
+use vstd::prelude::*;
 
+#[cfg(verus_keep_ghost)]
+pub mod proof;
+#[cfg(verus_keep_ghost)]
+use proof::*;
+
+#[cfg(verus_keep_ghost)]
+verus! {
+
+broadcast use laws;
+
+} // verus!
 /// Default number of unexecuted proposals the leader speculates ahead.
+#[cfg_attr(verus_keep_ghost, verus_verify)]
 pub const DEFAULT_SPECULATION_BOUND: usize = 64;
 
 /// What the leader asks the speculation companion to compute: the command
@@ -74,6 +87,7 @@ pub struct SpeculationMismatch {
 }
 
 /// Tentative outcomes of one leader ballot.
+#[cfg_attr(verus_keep_ghost, verus_verify)]
 #[derive(Clone, Debug, Default)]
 pub struct Speculation {
     outcomes: BTreeMap<CommandId, TentativeOutcome>,
@@ -84,21 +98,45 @@ pub struct Speculation {
     bound: usize,
 }
 
+#[cfg_attr(verus_keep_ghost, verus_verify)]
 impl Speculation {
     /// Empty state with the default bound.
+    #[cfg_attr(verus_keep_ghost, verus_spec(r =>
+        ensures
+            r.inv(),
+            r@ == Tentative::none(DEFAULT_SPECULATION_BOUND),
+    ))]
     pub fn new() -> Self {
+        Speculation::empty(DEFAULT_SPECULATION_BOUND)
+    }
+
+    #[cfg_attr(verus_keep_ghost, verus_spec(r =>
+        ensures
+            r.inv(),
+            r@ == Tentative::none(bound),
+    ))]
+    fn empty(bound: usize) -> Self {
         Speculation {
-            bound: DEFAULT_SPECULATION_BOUND,
-            ..Speculation::default()
+            outcomes: BTreeMap::new(),
+            declined: BTreeSet::new(),
+            released: BTreeSet::new(),
+            bound,
         }
     }
 
     /// Set the bound (zero disables speculation).
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        requires old(self).inv(),
+        ensures
+            final(self).inv(),
+            final(self)@ == (Tentative { bound, ..old(self)@ }),
+    ))]
     pub const fn set_bound(&mut self, bound: usize) {
         self.bound = bound;
     }
 
     /// The bound.
+    #[cfg_attr(verus_keep_ghost, verus_spec(r => ensures r == self@.bound))]
     pub const fn bound(&self) -> usize {
         self.bound
     }
@@ -109,16 +147,32 @@ impl Speculation {
     }
 
     /// The tentative outcome of a command, if computed.
+    #[cfg_attr(verus_keep_ghost, verus_spec(r =>
+        requires self.inv(),
+        ensures match r {
+            Some(outcome) => self@.outcomes.contains_key(*command)
+                && *outcome == self@.outcomes[*command],
+            None => !self@.outcomes.contains_key(*command),
+        },
+    ))]
     pub fn outcome(&self, command: &CommandId) -> Option<&TentativeOutcome> {
         self.outcomes.get(command)
     }
 
     /// Whether the companion declined the command.
+    #[cfg_attr(verus_keep_ghost, verus_spec(r =>
+        requires self.inv(),
+        ensures r == self@.declined.contains(*command),
+    ))]
     pub fn declined(&self, command: &CommandId) -> bool {
         self.declined.contains(command)
     }
 
     /// Whether the command's result was released speculatively.
+    #[cfg_attr(verus_keep_ghost, verus_spec(r =>
+        requires self.inv(),
+        ensures r == self@.released.contains(*command),
+    ))]
     pub fn released(&self, command: &CommandId) -> bool {
         self.released.contains(command)
     }
@@ -126,13 +180,32 @@ impl Speculation {
     /// The next request along the leader's order (`proposals`: unexecuted
     /// proposals in sequence order): the first proposal without an
     /// outcome, provided every earlier one has one and the bound allows.
+    #[cfg_attr(verus_keep_ghost, verus_spec(r =>
+        requires self.inv(),
+        ensures
+            r matches Some(request) ==> self@.asks(proposals@, executed_through, request),
+            r is None ==> !self@.may_ask(proposals@, executed_through),
+    ))]
     pub fn next_request(
         &self,
         proposals: &[CommandId],
         executed_through: ExecutionPosition,
     ) -> Option<SpeculationRequest> {
         let mut prefix = Vec::new();
+        #[cfg_attr(verus_keep_ghost, verus_spec(iter =>
+            invariant
+                self.inv(),
+                iter.seq().unref() == proposals@,
+                prefix@ == proposals@.take(iter.index()),
+                forall|i: int| 0 <= i < iter.index()
+                    ==> self@.outcomes.contains_key(#[trigger] proposals@[i]),
+        ))]
         for c in proposals {
+            #[cfg(verus_keep_ghost)]
+            proof! {
+                lemma_take_push(proposals@, iter.index());
+                assert(proposals@[iter.index()] == *c);
+            }
             if self.outcomes.contains_key(c) {
                 prefix.push(*c);
                 continue;
@@ -142,8 +215,10 @@ impl Speculation {
             }
             let position = executed_through
                 .get()
-                .checked_add(prefix.len() as u64 + 1)
-                .and_then(|p| ExecutionPosition::new(p).ok())?;
+                .checked_add(prefix.len() as u64 + 1)?;
+            let Ok(position) = ExecutionPosition::new(position) else {
+                return None;
+            };
             return Some(SpeculationRequest {
                 command: *c,
                 prefix,
@@ -154,17 +229,43 @@ impl Speculation {
     }
 
     /// Record a computed outcome.
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        requires old(self).inv(),
+        ensures
+            final(self).inv(),
+            final(self)@ == old(self)@.recording(outcome),
+    ))]
     pub fn record(&mut self, outcome: TentativeOutcome) {
         self.declined.remove(&outcome.command);
         self.outcomes.insert(outcome.command, outcome);
     }
 
     /// Record a refusal.
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        requires old(self).inv(),
+        ensures
+            final(self).inv(),
+            final(self)@ == (Tentative {
+                declined: old(self)@.declined.insert(command),
+                ..old(self)@
+            }),
+    ))]
     pub fn decline(&mut self, command: CommandId) {
         self.declined.insert(command);
     }
 
     /// Forget a command (executed, or its proposal gone).
+    #[cfg_attr(verus_keep_ghost, verus_spec(r =>
+        requires old(self).inv(),
+        ensures
+            final(self).inv(),
+            final(self)@ == old(self)@.forgetting(*command),
+            r == (if old(self)@.outcomes.contains_key(*command) {
+                Some(old(self)@.outcomes[*command])
+            } else {
+                None
+            }),
+    ))]
     pub fn forget(&mut self, command: &CommandId) -> Option<TentativeOutcome> {
         self.declined.remove(command);
         self.released.remove(command);
@@ -172,15 +273,24 @@ impl Speculation {
     }
 
     /// Discard everything (role change: nothing tentative survives).
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        ensures
+            final(self).inv(),
+            final(self)@ == Tentative::none(old(self)@.bound),
+    ))]
     pub fn clear(&mut self) {
-        *self = Speculation {
-            bound: self.bound,
-            ..Speculation::default()
-        };
+        *self = Speculation::empty(self.bound);
     }
 
     /// Check a materialized outcome against the tentative one, forgetting
     /// it either way.
+    #[cfg_attr(verus_keep_ghost, verus_spec(r =>
+        requires old(self).inv(),
+        ensures
+            final(self).inv(),
+            final(self)@ == old(self)@.forgetting(command),
+            r is Ok <==> !old(self)@.contradicts(command, position, result_digest),
+    ))]
     pub fn reconcile(
         &mut self,
         command: CommandId,
@@ -230,35 +340,116 @@ impl ReleaseGate<'_> {
         speculation: &mut Speculation,
         proposals: impl IntoIterator<Item = CommandId>,
     ) -> Result<Vec<ReleasedResult>, EstablishError> {
-        let mut out = Vec::new();
-        for c in proposals {
-            let c = &c;
-            if !(self.committed)(c) {
-                break;
-            }
-            let Some(t) = speculation.outcomes.get(c) else {
-                break;
-            };
-            if speculation.released.contains(c) {
-                continue;
-            }
-            let established = EstablishedResult::establish(EstablishmentEvidence {
-                command: *c,
-                epoch: self.epoch,
-                ballot: self.ballot,
-                position: t.position,
-                closed_predecessors: t.prefix.clone(),
-                result_digest: t.result_digest,
-                revision: t.revision,
-                fast_path: (self.fast)(c),
-            })?;
-            out.push(ReleasedResult::from_gate(
-                established,
-                t.response.clone(),
-                true,
-            ));
-            speculation.released.insert(*c);
-        }
-        Ok(out)
+        release(
+            speculation,
+            (self.epoch, self.ballot),
+            proposals.into_iter(),
+            self.committed,
+            self.fast,
+        )
     }
+}
+
+/// [`ReleaseGate::release`]'s walk.
+// Verus wants to see a `for` loop's iterator end, and no contract of this one
+// says that it does.
+#[allow(clippy::while_let_loop, clippy::while_let_on_iterator)]
+#[cfg_attr(verus_keep_ghost, verifier::exec_allows_no_decreases_clause, verus_spec(r =>
+    requires
+        old(speculation).inv(),
+        forall|c: &CommandId| #[trigger] committed.requires((c,)),
+        forall|c: &CommandId| #[trigger] fast.requires((c,)),
+    ensures
+        final(speculation).inv(),
+        final(speculation)@.outcomes == old(speculation)@.outcomes,
+        r is Ok ==> went(proposals, committed, old(speculation)@, ballot, r->Ok_0@),
+        r is Ok ==> marked(old(speculation)@, final(speculation)@, r->Ok_0@),
+))]
+fn release<C: Fn(&CommandId) -> bool, F: Fn(&CommandId) -> bool>(
+    speculation: &mut Speculation,
+    ballot: (ConfigurationEpoch, Ballot),
+    proposals: impl Iterator<Item = CommandId>,
+    committed: C,
+    fast: F,
+) -> Result<Vec<ReleasedResult>, EstablishError> {
+    let mut out: Vec<ReleasedResult> = Vec::new();
+    let mut rest = proposals;
+    #[cfg(verus_keep_ghost)]
+    proof_decl! {
+        let ghost mut walked: Seq<CommandId> = Seq::empty();
+        let ghost all = proposals.remaining();
+        let ghost lawful = proposals.obeys_prophetic_iter_laws();
+    }
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant
+            speculation.inv(),
+            speculation@.outcomes == old(speculation)@.outcomes,
+            forall|c: &CommandId| #[trigger] committed.requires((c,)),
+            forall|c: &CommandId| #[trigger] fast.requires((c,)),
+            rest.obeys_prophetic_iter_laws() == lawful,
+            lawful == proposals.obeys_prophetic_iter_laws(),
+            all == proposals.remaining(),
+            lawful ==> all == walked + rest.remaining(),
+            all_committed(committed, walked),
+            all_released(old(speculation)@, ballot, walked, out@),
+            marked(old(speculation)@, speculation@, out@),
+    ))]
+    loop {
+        #[cfg(verus_keep_ghost)]
+        proof_decl! {
+            let ghost left = rest.remaining();
+        }
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            assert(lawful ==> walked =~= all.take(walked.len() as int));
+            assert(all_released(old(speculation)@, ballot, walked, out@));
+            assert(went(proposals, committed, old(speculation)@, ballot, out@));
+        }
+        let Some(c) = rest.next() else {
+            break;
+        };
+        if !committed(&c) {
+            return Ok(out);
+        }
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            lemma_walked(old(speculation)@, ballot, walked, c, out@);
+            assert(lawful ==> left =~= seq![c] + rest.remaining());
+            assert(lawful ==> all =~= walked.push(c) + rest.remaining());
+            assert(lawful ==> walked.push(c) =~= all.take(walked.len() as int + 1));
+            lemma_all_committed(committed, walked, c);
+            walked = walked.push(c);
+        }
+        let Some(t) = speculation.outcomes.get(&c) else {
+            return Ok(out);
+        };
+        if speculation.released.contains(&c) {
+            continue;
+        }
+        let established = EstablishedResult::establish(EstablishmentEvidence {
+            command: c,
+            epoch: ballot.0,
+            ballot: ballot.1,
+            position: t.position,
+            closed_predecessors: t.prefix.clone(),
+            result_digest: t.result_digest,
+            revision: t.revision,
+            fast_path: fast(&c),
+        })?;
+        let response = t.response.clone();
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            assert(response@ =~= t.response@);
+            assert(walked[walked.len() - 1] == c);
+        }
+        out.push(ReleasedResult::from_gate(established, response, true));
+        speculation.released.insert(c);
+    }
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        assert(lawful ==> walked =~= all.take(walked.len() as int));
+        assert(all_released(old(speculation)@, ballot, walked, out@));
+        assert(went(proposals, committed, old(speculation)@, ballot, out@));
+    }
+    Ok(out)
 }

@@ -14,7 +14,6 @@
 //! [`EstablishedResult`] and only then does the machine emit
 //! `Effect::Established`. A leader reply, or any single response, can
 //! never establish anything here.
-
 use alloc::collections::BTreeSet;
 use alloc::vec::Vec;
 
@@ -28,7 +27,20 @@ use crate::commands::CommandTable;
 use crate::graph::ClosureProgress;
 use crate::phase::{GuardViolation, Phase, guard_execute};
 use crate::vote::{LearnedBy, VoteSet};
+#[cfg(verus_keep_ghost)]
+use vstd::prelude::*;
 
+#[cfg(verus_keep_ghost)]
+pub mod proof;
+#[cfg(verus_keep_ghost)]
+use proof::*;
+
+#[cfg(verus_keep_ghost)]
+verus! {
+
+broadcast use laws;
+
+} // verus!
 /// Which learning predicates a replica applies (design Section 18.3:
 /// the slow path is the reference; fast learning is the measured
 /// optimization with the same evidence structures).
@@ -88,6 +100,7 @@ pub enum LearnError {
 /// The learner of one replica: the execution frontier, the learning mode
 /// and which committed commands the fast predicate learned (measurement
 /// evidence carried into the established result).
+#[cfg_attr(verus_keep_ghost, verus_verify)]
 #[derive(Clone, Debug)]
 pub struct Learner {
     executed_through: ExecutionPosition,
@@ -95,14 +108,38 @@ pub struct Learner {
     fast: BTreeSet<CommandId>,
 }
 
+/// What learned the command `votes` are for, by the predicates `mode`
+/// applies.
+#[cfg_attr(verus_keep_ghost, verus_spec(r =>
+    requires votes.inv(),
+    ensures r == learned_in(mode, votes@),
+))]
+fn learned_in_mode(mode: LearningMode, votes: &VoteSet) -> Option<LearnedBy> {
+    match mode {
+        LearningMode::Full => votes.learned_by(),
+        LearningMode::SlowOnly => votes.learned_slow_by(),
+    }
+}
+
+#[cfg_attr(verus_keep_ghost, verus_verify)]
 impl Learner {
     /// A learner whose durable execution frontier is `executed_through`,
     /// with full learning.
+    #[cfg_attr(verus_keep_ghost, verus_spec(r =>
+        ensures
+            r.inv(),
+            r@ == Learning::from(executed_through, LearningMode::Full),
+    ))]
     pub const fn new(executed_through: ExecutionPosition) -> Self {
         Self::with_mode(executed_through, LearningMode::Full)
     }
 
     /// A learner with an explicit learning mode.
+    #[cfg_attr(verus_keep_ghost, verus_spec(r =>
+        ensures
+            r.inv(),
+            r@ == Learning::from(executed_through, mode),
+    ))]
     pub const fn with_mode(executed_through: ExecutionPosition, mode: LearningMode) -> Self {
         Learner {
             executed_through,
@@ -112,20 +149,106 @@ impl Learner {
     }
 
     /// The learning mode.
+    #[cfg_attr(verus_keep_ghost, verus_spec(r => ensures r == self@.mode))]
     pub const fn mode(&self) -> LearningMode {
         self.mode
     }
 
     /// Change the learning mode (a forced slow path for comparison runs).
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        requires old(self).inv(),
+        ensures
+            final(self).inv(),
+            final(self)@ == (Learning { mode, ..old(self)@ }),
+    ))]
     pub const fn set_mode(&mut self, mode: LearningMode) {
         self.mode = mode;
     }
 
     /// Highest executed position.
+    #[cfg_attr(verus_keep_ghost, verus_spec(r => ensures r == self@.executed_through))]
     pub const fn executed_through(&self) -> ExecutionPosition {
         self.executed_through
     }
 
+    /// Whether `command` was committed by the fast predicate here.
+    #[cfg_attr(verus_keep_ghost, verus_spec(r =>
+        requires self.inv(),
+        ensures r == self@.fast.contains(*command),
+    ))]
+    pub fn learned_fast(&self, command: &CommandId) -> bool {
+        self.fast.contains(command)
+    }
+
+    /// The position the next command executes at, if the materializer
+    /// executed at it (`got`).
+    #[cfg_attr(verus_keep_ghost, verus_spec(r =>
+        ensures match r {
+            Ok(position) => position == got && self@.is_next(position),
+            Err(LearnError::PositionMismatch { expected, got: said }) => {
+                said == got && got != expected && self@.is_next(expected)
+            },
+            Err(LearnError::Overflow) => self@.executed_through@ == u64::MAX,
+            Err(_) => false,
+        },
+    ))]
+    fn next_position(&self, got: ExecutionPosition) -> Result<ExecutionPosition, LearnError> {
+        let Ok(expected) = self.executed_through.checked_next() else {
+            return Err(LearnError::Overflow);
+        };
+        if got != expected {
+            return Err(LearnError::PositionMismatch { expected, got });
+        }
+        Ok(expected)
+    }
+
+    /// Take `command`'s turn at `position`, the next one, and seal what it
+    /// came to there.
+    #[cfg_attr(verus_keep_ghost, verus_spec(r =>
+        requires
+            old(self).inv(),
+            old(self)@.is_next(position),
+        ensures
+            final(self).inv(),
+            final(self)@ == old(self)@.executing(command, position),
+            r matches Ok(result) ==> {
+                &&& result@.command == command
+                &&& result@.epoch == under.0
+                &&& result@.ballot == under.1
+                &&& result@.position == position
+                &&& result@.result_digest == outcome.result_digest
+                &&& result@.revision == outcome.revision
+                &&& result@.fast_path == old(self)@.fast.contains(command)
+                &&& closes(command, closed@)
+            },
+            r is Err ==> under.0 != under.1.epoch || !closes(command, closed@),
+    ))]
+    fn execute(
+        &mut self,
+        command: CommandId,
+        under: (ConfigurationEpoch, Ballot),
+        position: ExecutionPosition,
+        closed: Vec<CommandId>,
+        outcome: &AppliedOutcome,
+    ) -> Result<EstablishedResult, EstablishError> {
+        self.executed_through = position;
+        let fast_path = self.fast.remove(&command);
+        EstablishedResult::establish(EstablishmentEvidence {
+            command,
+            epoch: under.0,
+            ballot: under.1,
+            position,
+            closed_predecessors: closed,
+            result_digest: outcome.result_digest,
+            revision: outcome.revision,
+            fast_path,
+        })
+    }
+}
+
+/// What the learner does with the command table, which is Ring 2's to prove
+/// (task-d139).
+impl Learner {
     /// Commit every accepted command whose learning predicate holds and
     /// whose dependencies are committed; repeat while progress is made.
     /// Returns the commands committed. Fast and slow learning yield the
@@ -163,11 +286,7 @@ impl Learner {
                 .filter(|c| eligible(c))
                 .filter_map(|c| {
                     let v = votes(&c)?;
-                    let learned = match self.mode {
-                        LearningMode::Full => v.learned_by(),
-                        LearningMode::SlowOnly => v.learned_slow_by(),
-                    }?;
-                    Some((c, learned))
+                    Some((c, learned_in_mode(self.mode, v)?))
                 })
                 .collect();
             let mut progressed = false;
@@ -184,11 +303,6 @@ impl Learner {
                 return committed;
             }
         }
-    }
-
-    /// Whether `command` was committed by the fast predicate here.
-    pub fn learned_fast(&self, command: &CommandId) -> bool {
-        self.fast.contains(command)
     }
 
     /// The next command to execute: committed, every dependency executed,
@@ -226,16 +340,7 @@ impl Learner {
             return Err(LearnError::NotExecutable(command));
         }
         guard_execute(&record.deps.clone(), |d| table.phase_of(d)).map_err(LearnError::Guard)?;
-        let expected = self
-            .executed_through
-            .checked_next()
-            .map_err(|_| LearnError::Overflow)?;
-        if outcome.position != expected {
-            return Err(LearnError::PositionMismatch {
-                expected,
-                got: outcome.position,
-            });
-        }
+        let position = self.next_position(outcome.position)?;
         let cursor = table.closure_start(command).map_err(LearnError::Guard)?;
         // Stop at what already executed: its predecessors were
         // established then (task-d53).
@@ -247,18 +352,7 @@ impl Learner {
             ClosureProgress::Continue(_) => Vec::new(),
         };
         table.execute(command).map_err(LearnError::Guard)?;
-        self.executed_through = expected;
-        let fast_path = self.fast.remove(&command);
-        EstablishedResult::establish(EstablishmentEvidence {
-            command,
-            epoch,
-            ballot,
-            position: expected,
-            closed_predecessors: closed,
-            result_digest: outcome.result_digest,
-            revision: outcome.revision,
-            fast_path,
-        })
-        .map_err(LearnError::Establish)
+        self.execute(command, (epoch, ballot), position, closed, outcome)
+            .map_err(LearnError::Establish)
     }
 }

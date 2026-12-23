@@ -1,0 +1,243 @@
+//! A tentative result is released only with its whole prefix committed
+//! (task-d138; design Sections 4.3, 4.5).
+#![allow(missing_docs)]
+
+pub use coord_core::capability::proof::sealed;
+pub use coord_types::laws::lemma_take_push;
+use vstd::prelude::*;
+pub use vstd::std_specs::btree::{btree_map_inv, btree_set_inv};
+pub use vstd::std_specs::iter::IteratorSpec;
+
+use super::*;
+
+verus! {
+
+pub broadcast group laws {
+    coord_types::laws::group_bytes,
+    coord_types::ids::proof::command_id::lemma_ordered,
+    coord_types::ids::proof::digest32::lemma_ordered,
+    coord_types::ids::proof::execution_position::lemma_ordered,
+}
+
+#[verifier::external_type_specification]
+pub struct ExSpeculationRequest(SpeculationRequest);
+
+#[verifier::external_type_specification]
+pub struct ExTentativeOutcome(TentativeOutcome);
+
+#[verifier::external_type_specification]
+pub struct ExSpeculationMismatch(SpeculationMismatch);
+
+/// The tentative outcomes of one leader ballot.
+pub struct Tentative {
+    pub outcomes: Map<CommandId, TentativeOutcome>,
+    pub declined: Set<CommandId>,
+    pub released: Set<CommandId>,
+    pub bound: usize,
+}
+
+impl Tentative {
+    pub open spec fn none(bound: usize) -> Tentative {
+        Tentative { outcomes: Map::empty(), declined: Set::empty(), released: Set::empty(), bound }
+    }
+
+    pub open spec fn recording(self, outcome: TentativeOutcome) -> Tentative {
+        Tentative {
+            outcomes: self.outcomes.insert(outcome.command, outcome),
+            declined: self.declined.remove(outcome.command),
+            ..self
+        }
+    }
+
+    pub open spec fn forgetting(self, command: CommandId) -> Tentative {
+        Tentative {
+            outcomes: self.outcomes.remove(command),
+            declined: self.declined.remove(command),
+            released: self.released.remove(command),
+            ..self
+        }
+    }
+
+    /// The proposals before `at` all have an outcome, and the one there may
+    /// be asked for.
+    pub open spec fn may_ask_at(
+        self,
+        proposals: Seq<CommandId>,
+        executed: ExecutionPosition,
+        at: int,
+    ) -> bool {
+        &&& 0 <= at < proposals.len()
+        &&& at < self.bound
+        &&& forall|i: int| 0 <= i < at ==> self.outcomes.contains_key(#[trigger] proposals[i])
+        &&& !self.outcomes.contains_key(proposals[at])
+        &&& !self.declined.contains(proposals[at])
+        &&& executed@ + at + 1 <= u64::MAX
+    }
+
+    pub open spec fn may_ask(self, proposals: Seq<CommandId>, executed: ExecutionPosition) -> bool {
+        exists|at: int| self.may_ask_at(proposals, executed, at)
+    }
+
+    /// `request` is for the first proposal with no outcome, after all those
+    /// before it, at the position it takes once they have executed.
+    pub open spec fn asks(
+        self,
+        proposals: Seq<CommandId>,
+        executed: ExecutionPosition,
+        request: SpeculationRequest,
+    ) -> bool {
+        let at = request.prefix@.len() as int;
+        &&& self.may_ask_at(proposals, executed, at)
+        &&& request.command == proposals[at]
+        &&& request.prefix@ == proposals.take(at)
+        &&& request.position@ == executed@ + at + 1
+    }
+
+    /// What was released for `command` is not what it came to.
+    pub open spec fn contradicts(
+        self,
+        command: CommandId,
+        position: ExecutionPosition,
+        result_digest: Digest32,
+    ) -> bool {
+        &&& self.released.contains(command)
+        &&& self.outcomes.contains_key(command)
+        &&& self.outcomes[command].position != position || self.outcomes[command].result_digest
+            != result_digest
+    }
+}
+
+impl Speculation {
+    /// Each outcome is of the command it is kept for.
+    pub open(in crate::speculation) spec fn inv(self) -> bool {
+        &&& btree_map_inv(&self.outcomes)
+        &&& btree_set_inv(&self.declined)
+        &&& btree_set_inv(&self.released)
+        &&& forall|c: CommandId| #[trigger]
+            self@.outcomes.contains_key(c) ==> self@.outcomes[c].command == c
+    }
+}
+
+impl View for Speculation {
+    type V = Tentative;
+
+    open(in crate::speculation) spec fn view(&self) -> Tentative {
+        Tentative {
+            outcomes: self.outcomes@,
+            declined: self.declined@,
+            released: self.released@,
+            bound: self.bound,
+        }
+    }
+}
+
+/// `result` is the tentative outcome of its command, sealed under `ballot`.
+pub open spec fn is_outcome(
+    result: ReleasedResult,
+    outcome: TentativeOutcome,
+    ballot: (ConfigurationEpoch, Ballot),
+) -> bool {
+    let record = result@.established@;
+    &&& record.command == outcome.command
+    &&& record.epoch == ballot.0
+    &&& record.ballot == ballot.1
+    &&& record.position == outcome.position
+    &&& record.result_digest == outcome.result_digest
+    &&& record.revision == outcome.revision
+    &&& result@.response == outcome.response@
+}
+
+/// Everything in `out` is the outcome of a command the walk went through and
+/// that was not released before.
+pub open spec fn all_released(
+    before: Tentative,
+    ballot: (ConfigurationEpoch, Ballot),
+    walked: Seq<CommandId>,
+    out: Seq<ReleasedResult>,
+) -> bool {
+    forall|i: int|
+        0 <= i < out.len() ==> {
+            let command = (#[trigger] out[i])@.established@.command;
+            &&& walked.contains(command)
+            &&& before.outcomes.contains_key(command)
+            &&& !before.released.contains(command)
+            &&& is_outcome(out[i], before.outcomes[command], ballot)
+        }
+}
+
+/// Everything released is marked so, for `reconcile` to check once it
+/// executes, and stays marked.
+pub open spec fn marked(before: Tentative, after: Tentative, out: Seq<ReleasedResult>) -> bool {
+    &&& before.released.subset_of(after.released)
+    &&& forall|i: int|
+        0 <= i < out.len() ==> after.released.contains((#[trigger] out[i])@.established@.command)
+}
+
+/// `committed` said yes to every command of `walked`.
+#[verifier::prophetic]
+pub open spec fn all_committed<C: Fn(&CommandId) -> bool>(
+    committed: C,
+    walked: Seq<CommandId>,
+) -> bool {
+    forall|i: int| 0 <= i < walked.len() ==> said_yes(committed, #[trigger] walked[i])
+}
+
+#[verifier::prophetic]
+pub open spec fn said_yes<C: Fn(&CommandId) -> bool>(committed: C, command: CommandId) -> bool {
+    committed.ensures((&command,), true)
+}
+
+pub proof fn lemma_all_committed<C: Fn(&CommandId) -> bool>(
+    committed: C,
+    walked: Seq<CommandId>,
+    next: CommandId,
+)
+    requires
+        all_committed(committed, walked),
+        said_yes(committed, next),
+    ensures
+        all_committed(committed, walked.push(next)),
+{
+}
+
+/// One more command walked keeps what was released.
+pub proof fn lemma_walked(
+    before: Tentative,
+    ballot: (ConfigurationEpoch, Ballot),
+    walked: Seq<CommandId>,
+    next: CommandId,
+    out: Seq<ReleasedResult>,
+)
+    requires
+        all_released(before, ballot, walked, out),
+    ensures
+        all_released(before, ballot, walked.push(next), out),
+{
+    let now = walked.push(next);
+    assert forall|c: CommandId| walked.contains(c) implies #[trigger] now.contains(c) by {
+        let i = choose|i: int| 0 <= i < walked.len() && walked[i] == c;
+        assert(now[i] == c);
+    }
+}
+
+/// `out` was released by a walk of `proposals` that stopped somewhere: all it
+/// went through was committed, and nothing else was released.
+#[verifier::prophetic]
+pub open spec fn went<I: Iterator<Item = CommandId>, C: Fn(&CommandId) -> bool>(
+    proposals: I,
+    committed: C,
+    before: Tentative,
+    ballot: (ConfigurationEpoch, Ballot),
+    out: Seq<ReleasedResult>,
+) -> bool {
+    exists|walked: Seq<CommandId>|
+        {
+            &&& all_committed(committed, walked)
+            &&& #[trigger] all_released(before, ballot, walked, out)
+            &&& proposals.obeys_prophetic_iter_laws() ==> walked == proposals.remaining().take(
+                walked.len() as int,
+            )
+        }
+}
+
+} // verus!

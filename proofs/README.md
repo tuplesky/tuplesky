@@ -23,6 +23,7 @@ bounded checks beside them, with Kani, are in [kani.md](kani.md).
 | [`vote/proof.rs`](../crates/coord-consensus/src/vote/proof.rs) | What a vote set counts, and what it may learn from it. |
 | [`graph/proof.rs`](../crates/coord-consensus/src/graph/proof.rs) | What a path digest is evidence of, the path log, and closures; [`trusted.rs`](../crates/coord-consensus/src/trusted.rs) is what they assume of the hash. |
 | [`ballot/proof.rs`](../crates/coord-consensus/src/ballot/proof.rs) | What a replica promised, and what it may still admit. |
+| `feature`, `replay`, `speculation`, `learner` and `catch_up`, each with a `proof.rs` | What each decides alone, without the command table. |
 
 ## What is proved of the identifiers
 
@@ -159,6 +160,32 @@ the theorem asks of the table; and `remaining`, a count.
 Not covered: the encoded rows and frames, which are the codec's. The proved
 functions take them as closures, and `seal`, `on_new_leader`, `refusal` and
 `promise_again` pass the real ones.
+
+## What is proved of features, replay, speculation, learning and catch-up
+
+- **Features.** A ledger holds only what a voter of its epoch reported for that
+  epoch, and a report that withdraws support is refused. A feature activates
+  only with every voter's support, and that support lasts
+  (`theorem_active_is_supported`). A binary is admitted exactly when it
+  supports all that is active.
+- **Replay.** What a replica publishes again is something it published: the same
+  bytes, held to the same requirements, of the ballot it is in, and from a batch
+  that is durable and did not fail. A refusal means that nothing kept may be
+  repeated. Not covered: which commands `EvidenceStore` keeps, and the count of
+  repairs.
+- **Speculation.** A request is for the first proposal with no outcome, at the
+  position it takes once those before it execute. A release walks the leader's
+  order and stops at the first command that is not committed, so what it
+  releases has its whole prefix committed; it releases nothing twice, and marks
+  what it releases. `reconcile` refuses a position or a digest other than the
+  one released. Not covered: that the prefix an outcome was computed on is the
+  one it executes after, which is Ring 2's order to prove.
+- **Learning.** A forced slow path never takes the fast predicate. Results are
+  sealed at one position after another, and each says which path learned it.
+  The scan of the command table is Ring 2's.
+- **Catch-up.** What a replica executed since it booted is compared only if it
+  was restored, and is waited for until a donor confirms it. The pages belong
+  to the follower, in Ring 2.
 
 ## How the source is written
 
