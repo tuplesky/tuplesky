@@ -2411,9 +2411,9 @@ name = "order-earlier-is-later"
 what = "of the commands a candidate waits on the first is taken for the last"
 crate = "coord-consensus"
 file = "recovery/order.rs"
-old = "    matches!(a.cmp(b), Ordering::Greater)"
-new = "    matches!(a.cmp(b), Ordering::Less)"
-fails = ["recovery::order::is_after"]
+old = "                again.push(*d);"
+new = "                again.insert(0, *d);"
+fails = ["recovery::order::Orders::last_ones"]
 
 # The journal's frontiers and stream heads.
 
