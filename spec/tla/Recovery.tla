@@ -108,8 +108,10 @@ CONSTANTS
     Env
 
 ASSUME K <= 4
-ASSUME FixesOff \subseteq {"d77", "d80", "d33", "d98", "pf"}
-ASSUME Env \subseteq {"storage", "early", "bag", "fast"}
+ASSUME FixesOff \subseteq {"d77", "d80", "d33", "d98", "pf", "peers"}
+ASSUME Env \subseteq {"storage", "early", "bag", "fast", "wipe"}
+\* A wipe is modelled with the live network and without storage so far.
+ASSUME "wipe" \in Env => "storage" \notin Env /\ "bag" \notin Env /\ "fast" \notin Env
 \* The fast path is modelled without storage, catch-up or restarts so far.
 ASSUME "fast" \in Env => "storage" \notin Env /\ "bag" \notin Env /\ ~CatchUp /\ MaxRestarts = 0
 ASSUME "early" \in Env => "storage" \in Env
@@ -121,6 +123,7 @@ Storage == "storage" \in Env
 Early == "early" \in Env
 Bag == "bag" \in Env
 Fast == "fast" \in Env
+Wipe == "wipe" \in Env
 
 Voters == 0..(N - 1)
 Cmds == 1..K
@@ -271,10 +274,21 @@ VARIABLES
     \* @type: Int -> Set(Int);
     fastd,
     \* @type: Int -> (Int -> Seq(Int));
-    epath
+    epath,
+    \* Env's "wipe" (part 6): each voter's store generation (a wipe makes
+    \* a new store under the same identity); the peer store's rows, the
+    \* store v recorded for w (-1: no row); and the stores a ballot's
+    \* Sync counted (-1: not counted).
+    \* @type: Int -> Int;
+    gen,
+    \* @type: Int -> (Int -> Int);
+    peerRow,
+    \* @type: Int -> (Int -> Int);
+    counted
 
+wipeVars == <<gen, peerRow, counted>>
 fastVars == <<rpath, plog, ktail, ppath, pseq, facks, fastd, epath>>
-envVars == <<dur, seen, deposed, sentEarly, ready, caught, prior, rep, fastVars>>
+envVars == <<dur, seen, deposed, sentEarly, ready, caught, prior, rep, fastVars, wipeVars>>
 
 vars == <<rec, exec, row, prom, sync, copyKind, copyDeps, pending, propd, pdeps,
           pnothing, accepted, bound, kind, edeps, reporters, cut, tail, submitted,
@@ -374,6 +388,9 @@ Init ==
     /\ facks = [b \in Ballots |-> [c \in Cmds |-> {}]]
     /\ fastd = [b \in Ballots |-> {}]
     /\ epath = [b \in Ballots |-> [c \in Cmds |-> <<>>]]
+    /\ gen = [v \in Voters |-> 0]
+    /\ peerRow = [v \in Voters |-> [w \in Voters |-> -1]]
+    /\ counted = [b \in Ballots |-> [w \in Voters |-> -1]]
 
 (***************************************************************************)
 (* Normal operation at the leader's bound ballot.                         *)
@@ -442,7 +459,7 @@ Propose(c) ==
         /\ UNCHANGED <<exec, row, prom, sync, copyKind, copyDeps, pending, pnothing,
                        accepted, bound, kind, edeps, reporters, cut, restarts,
                        commitLinkRefusals, incompatible,
-                       dur, seen, deposed, ready, caught, prior, rep, facks, fastd, epath>>
+                       dur, seen, deposed, ready, caught, prior, rep, facks, fastd, epath, wipeVars>>
 
 \* A voter synchronized at b adopts b's proposal of a new command or a
 \* re-proposal (the slow path's acknowledgement), under guard_accept:
@@ -473,7 +490,7 @@ Accept(v, b, c) ==
                    pnothing, bound, kind, edeps, reporters, cut, tail, submitted, restarts,
                    commitLinkRefusals, incompatible,
                    dur, seen, deposed, sentEarly, caught, prior, rep,
-                   ktail, ppath, pseq, facks, fastd, epath>>
+                   ktail, ppath, pseq, facks, fastd, epath, wipeVars>>
 
 \* A voter that accepted b's proposal learns that it was decided. (One
 \* that holds it below ACCEPT learns the decision through catch-up here:
@@ -492,7 +509,7 @@ Commit(v, b, c) ==
                    pnothing, accepted, bound, kind, edeps, reporters, cut, tail, submitted,
                    restarts, commitLinkRefusals, incompatible,
                    dur, seen, deposed, sentEarly, ready, caught, prior, rep,
-                   rpath, plog, ktail, ppath, pseq, facks, fastd, epath>>
+                   rpath, plog, ktail, ppath, pseq, facks, fastd, epath, wipeVars>>
 
 \* Env's "fast": a follower synchronized at b pre-accepts b's new command
 \* c when its payload arrives, on its own key log: depending on its key's
@@ -518,7 +535,7 @@ PreAccept(v, b, c) ==
                    pnothing, accepted, bound, kind, edeps, reporters, cut, tail, submitted,
                    restarts, commitLinkRefusals, incompatible,
                    dur, seen, deposed, sentEarly, ready, caught, prior, rep,
-                   ppath, pseq, fastd, epath>>
+                   ppath, pseq, fastd, epath, wipeVars>>
 
 \* b's leader, still leading b, learns c decided fast: the fast set's
 \* acknowledgements alike with its proposal, its own counted, make the
@@ -534,7 +551,7 @@ FastCommit(b, c) ==
                    pnothing, accepted, bound, kind, edeps, reporters, cut, tail, submitted,
                    restarts, commitLinkRefusals, incompatible,
                    dur, seen, deposed, sentEarly, ready, caught, prior, rep,
-                   rpath, plog, ktail, ppath, pseq, facks, epath>>
+                   rpath, plog, ktail, ppath, pseq, facks, epath, wipeVars>>
 
 \* The released order: v's executed order once it is longer than any
 \* before it (a re-execution after a crash re-releases what was seen).
@@ -553,7 +570,7 @@ Execute(v, c) ==
     /\ UNCHANGED <<rec, prom, sync, copyKind, copyDeps, pending, propd, pdeps, pnothing,
                    accepted, bound, kind, edeps, reporters, cut, tail, submitted, restarts,
                    commitLinkRefusals, incompatible, deposed, sentEarly, ready, caught, prior,
-                   rep, fastVars>>
+                   rep, fastVars, wipeVars>>
 
 \* Storage: the journal batch carrying v's next execution group becomes
 \* durable (D moves on; a live `Indeterminate` that `reconcile` finds
@@ -568,7 +585,7 @@ ExecDurable(v) ==
     /\ UNCHANGED <<rec, exec, row, prom, sync, copyKind, copyDeps, pending, propd, pdeps,
                    pnothing, accepted, bound, kind, edeps, reporters, cut, tail, submitted,
                    restarts, commitLinkRefusals, incompatible, seen, deposed, sentEarly, ready,
-                   rep, fastVars>>
+                   rep, fastVars, wipeVars>>
 
 \* Catch-up (task-d08): the next command of a peer's executed order,
 \* executed under the peer's row. A voter whose order is not a prefix of
@@ -597,7 +614,7 @@ CatchUpStep(v, w) ==
        /\ prior' = IF Storage THEN [prior EXCEPT ![v][c] = rec[v][c]] ELSE prior
     /\ UNCHANGED <<prom, sync, copyKind, copyDeps, propd, pdeps, pnothing, accepted,
                    bound, kind, edeps, reporters, cut, tail, submitted, restarts,
-                   commitLinkRefusals, incompatible, deposed, sentEarly, ready, rep, fastVars>>
+                   commitLinkRefusals, incompatible, deposed, sentEarly, ready, rep, fastVars, wipeVars>>
 
 \* A phase a report names as undecided, which a Sync that does not name the
 \* command releases (task-d24): one rule for the live rows, the rows a
@@ -677,7 +694,7 @@ RestartKeeping(v, k) ==
     /\ restarts' = restarts + 1
     /\ UNCHANGED <<prom, sync, copyKind, copyDeps, propd, pdeps,
                    pnothing, accepted, bound, kind, edeps, reporters, tail, submitted,
-                   commitLinkRefusals, incompatible, seen, sentEarly, ready, fastVars>>
+                   commitLinkRefusals, incompatible, seen, sentEarly, ready, fastVars, wipeVars>>
 
 Restart(v) == \E k \in 0..K : RestartKeeping(v, k)
 
@@ -1018,10 +1035,31 @@ Binds(s, Q, cand, P) ==
     /\ \A e \in Cmds : IsEntry(FinalKind(s, Q, cand, P, e)) =>
           \A d \in EntryDeps(s, Q, cand, P, e) : LinkBinds(s, Q, cand, P, e, d)
 
-Promises(v, cand, b) ==
+\* Env's "wipe": the peer store (`peer_store.rs`, task-d121). x reads y's
+\* promise or report page, or y's `NewLeader`, only if x has no row for y
+\* (first contact, which records one) or the row names y's store now.
+\* With "peers" in FixesOff there are no rows: every store is taken.
+PeerStore == Wipe /\ Fix("peers")
+\* (An IF: TLC takes a disjunction in a step's guard as two branches,
+\* which generated most successors twice.)
+StoreOK(x, y) == IF PeerStore THEN peerRow[x][y] \in {-1, gen[y]} ELSE TRUE
+\* x records y's store on first contact.
+\* @type: (Int -> (Int -> Int), Int, Set(Int)) => Int -> (Int -> Int);
+Record(kn, x, S) ==
+    [kn EXCEPT ![x] = [w \in Voters |-> IF w \in S /\ kn[x][w] = -1 THEN gen[w] ELSE kn[x][w]]]
+
+\* The voter's side of a promise: it refuses a candidate it recorded under
+\* another store (C4), and, task-d10, one more than `Window` executions
+\* behind.
+VoterPromises(v, cand, b) ==
     /\ prom[v] < b
-    \* task-d10: no candidate more than `Window` executions behind.
+    /\ IF v = cand THEN TRUE ELSE StoreOK(v, cand)
     /\ Len(exec[cand]) + Window >= Len(exec[v])
+\* A promise the campaign counts: the candidate also refuses a report from
+\* another store than its row's, and counts its own report as it is.
+Promises(v, cand, b) ==
+    /\ VoterPromises(v, cand, b)
+    /\ IF v = cand THEN TRUE ELSE StoreOK(cand, v)
 
 Max(S) == CHOOSE m \in S : \A x \in S : x <= m
 
@@ -1124,14 +1162,24 @@ CampaignFrom(cand, b, Q) ==
     /\ b \in Ballots
     /\ LeaderOf(b) = cand
     /\ b > prom[cand]
+    \* A ballot binds once: the model keeps one history per ballot, so a
+    \* wiped leader, whose promise is gone, campaigns only for a ballot
+    \* not yet bound (as if its new ballots were fresh; Astra on #434).
+    \* Without a wipe a leader's promise already rules it out.
+    /\ b \notin bound
     /\ cand \in Q
     /\ Cardinality(Q) = Maj
     /\ \A v \in Q : Promises(v, cand, b)
     /\ prom' = [v \in Voters |-> IF v \in Q THEN b ELSE prom[v]]
     /\ ~Fast
     /\ Bind(cand, b, Q, LIVE, {})
+    \* The candidate records each reporter's store on first contact, and
+    \* its Sync names the store of each voter it counted.
+    /\ peerRow' = IF PeerStore THEN Record(peerRow, cand, Q \ {cand}) ELSE peerRow
+    /\ counted' = IF PeerStore THEN [counted EXCEPT ![b] = [w \in Voters |-> IF w \in Q THEN gen[w] ELSE -1]]
+                  ELSE counted
     /\ UNCHANGED <<rec, exec, row, sync, copyKind, copyDeps, pending, accepted, submitted,
-                   restarts, dur, seen, deposed, sentEarly, ready, caught, prior, fastVars>>
+                   restarts, dur, seen, deposed, sentEarly, ready, caught, prior, fastVars, gen>>
 
 \* Env's "bag": v promises b to its candidate and sends its report, the
 \* rows it holds now and the cut a Sync of b may release (task-d24). A
@@ -1154,7 +1202,7 @@ Promise(v, cand, b) ==
     /\ UNCHANGED <<rec, exec, row, sync, copyKind, copyDeps, pending, propd, pdeps,
                    pnothing, accepted, bound, kind, edeps, reporters, tail, submitted,
                    restarts, commitLinkRefusals, incompatible,
-                   dur, seen, deposed, sentEarly, ready, caught, prior, fastVars>>
+                   dur, seen, deposed, sentEarly, ready, caught, prior, fastVars, wipeVars>>
 
 \* The candidate selects from the reports of a majority it holds, its own
 \* among them, while its own promise of b stands. Each report is the
@@ -1170,7 +1218,7 @@ Select(cand, b, Q) ==
     /\ \A v \in Q : rep[b][v].has
     /\ Bind(cand, b, Q, b, {})
     /\ UNCHANGED <<rec, exec, row, prom, sync, copyKind, copyDeps, pending, accepted, submitted,
-                   restarts, dur, seen, deposed, sentEarly, ready, caught, prior, fastVars>>
+                   restarts, dur, seen, deposed, sentEarly, ready, caught, prior, fastVars, wipeVars>>
 
 \* With "fast", a campaign's selection runs the possible-fast rule, and
 \* its entries carry their paths.
@@ -1179,6 +1227,11 @@ CampaignFast(cand, b, Q) ==
     /\ b \in Ballots
     /\ LeaderOf(b) = cand
     /\ b > prom[cand]
+    \* A ballot binds once: the model keeps one history per ballot, so a
+    \* wiped leader, whose promise is gone, campaigns only for a ballot
+    \* not yet bound (as if its new ballots were fresh; Astra on #434).
+    \* Without a wipe a leader's promise already rules it out.
+    /\ b \notin bound
     /\ cand \in Q
     /\ Cardinality(Q) = Maj
     /\ \A v \in Q : Promises(v, cand, b)
@@ -1190,7 +1243,7 @@ CampaignFast(cand, b, Q) ==
                    ELSE epath
     /\ UNCHANGED <<rec, exec, row, sync, copyKind, copyDeps, pending, accepted, submitted,
                    restarts, dur, seen, deposed, sentEarly, ready, caught, prior,
-                   rpath, plog, ktail, ppath, pseq, facks, fastd>>
+                   rpath, plog, ktail, ppath, pseq, facks, fastd, wipeVars>>
 
 Campaign(cand, b) == \E Q \in SUBSET Voters : CampaignFrom(cand, b, Q) \/ CampaignFast(cand, b, Q)
 
@@ -1199,14 +1252,23 @@ Campaign(cand, b) == \E Q \in SUBSET Voters : CampaignFrom(cand, b, Q) \/ Campai
 \* promised). Its report goes to a candidate that has selected; it names
 \* what the voter holds undecided, which the Sync then releases if it does
 \* not name it (task-d24).
+\* The daemon sends the Sync with the NewLeader (`voter.rs`, welcome), so
+\* the voter's side is all it takes: a leader that refuses the reply's
+\* store keeps its row, and the voter still promises and installs (Astra
+\* on #434). The leader itself never reports late: its campaign was its
+\* promise.
 LateReport(v, b) ==
     /\ b \in bound
-    /\ Promises(v, LeaderOf(b), b)
+    /\ v # LeaderOf(b)
+    /\ VoterPromises(v, LeaderOf(b), b)
     /\ prom' = [prom EXCEPT ![v] = b]
     /\ cut' = [cut EXCEPT ![v][b] = Undecided(v)]
+    /\ peerRow' = IF PeerStore THEN Record(peerRow, LeaderOf(b), {v}) ELSE peerRow
     /\ UNCHANGED <<rec, exec, row, sync, copyKind, copyDeps, pending, propd, pdeps,
                    pnothing, accepted, bound, kind, edeps, reporters, tail, submitted,
-                   restarts, commitLinkRefusals, incompatible, envVars>>
+                   restarts, commitLinkRefusals, incompatible,
+                   dur, seen, deposed, sentEarly, ready, caught, prior, rep,
+                   fastVars, gen, counted>>
 
 (***************************************************************************)
 (* Installing a Sync.                                                      *)
@@ -1233,6 +1295,17 @@ Install(v, b) ==
     /\ prom[v] = b
     /\ sync[v] < b
     /\ InstallerRule => ~OmitsUnexecuted(v, b)
+    \* The peer store: a Sync whose leader this voter recorded under
+    \* another store than the one the Sync counted for it is refused (C4);
+    \* otherwise each counted store with no row here is recorded, and a
+    \* row that disagrees is kept (the Sync installs all the same).
+    /\ IF PeerStore /\ v # LeaderOf(b)
+       THEN peerRow[v][LeaderOf(b)] \in {-1, counted[b][LeaderOf(b)]} ELSE TRUE
+    /\ peerRow' = IF PeerStore
+                THEN [peerRow EXCEPT ![v] =
+                        [w \in Voters |-> IF w # v /\ peerRow[v][w] = -1 /\ counted[b][w] # -1
+                                          THEN counted[b][w] ELSE peerRow[v][w]]]
+                ELSE peerRow
     \* With CodeTails the candidate's own install is its activation
     \* (`Leader::from_recovered`): it re-proposes and anchors its order
     \* from its table as it stands then, which executions since the
@@ -1315,7 +1388,7 @@ Install(v, b) ==
     /\ UNCHANGED <<exec, row, pnothing, accepted, bound, kind, edeps,
                    reporters, cut, submitted, restarts, commitLinkRefusals, incompatible,
                    dur, seen, deposed, sentEarly, caught, prior, rep,
-                   ppath, pseq, facks, fastd, epath>>
+                   ppath, pseq, facks, fastd, epath, gen, counted>>
 
 \* A pending entry installs once its dependencies are at ACCEPT or
 \* executed here (task-d26). An ACCEPT entry's installation is this
@@ -1342,7 +1415,35 @@ InstallEntry(v, c) ==
                    bound, kind, edeps, reporters, cut, tail, submitted, restarts,
                    commitLinkRefusals, incompatible,
                    dur, seen, deposed, sentEarly, ready, caught, prior, rep,
-                   ppath, pseq, facks, fastd, epath>>
+                   ppath, pseq, facks, fastd, epath, wipeVars>>
+
+\* Env's "wipe": v's storage is lost and v starts again empty under its
+\* own identity, from a new store, which Section 5.4 rules out. Its
+\* promise, rows, executions (and so their durable prefix) and its peer
+\* store's rows are gone; the ghost orders it released stay. One wipe a
+\* run.
+WipeVoter(v) ==
+    /\ Wipe
+    /\ \A w \in Voters : gen[w] = 0
+    /\ rec' = [rec EXCEPT ![v] = [c \in Cmds |-> NoRec]]
+    /\ exec' = [exec EXCEPT ![v] = <<>>]
+    /\ row' = [row EXCEPT ![v] = [c \in Cmds |-> {}]]
+    /\ prom' = [prom EXCEPT ![v] = 0]
+    /\ sync' = [sync EXCEPT ![v] = 0]
+    /\ copyKind' = [copyKind EXCEPT ![v] = [c \in Cmds |-> K_NONE]]
+    /\ copyDeps' = [copyDeps EXCEPT ![v] = [c \in Cmds |-> {}]]
+    /\ pending' = [pending EXCEPT ![v] = {}]
+    /\ cut' = [cut EXCEPT ![v] = [b \in Ballots |-> {}]]
+    /\ gen' = [gen EXCEPT ![v] = @ + 1]
+    /\ peerRow' = [peerRow EXCEPT ![v] = [w \in Voters |-> -1]]
+    /\ dur' = [dur EXCEPT ![v] = 0]
+    \* The genesis leader comes back to b0 with a new, empty table (no key
+    \* tail); b0's proposals and votes so far stay (Astra on #434).
+    /\ tail' = IF LeaderOf(0) = v THEN [tail EXCEPT ![0] = {}] ELSE tail
+    /\ UNCHANGED <<propd, pdeps, pnothing, accepted, bound, kind, edeps, reporters,
+                   submitted, restarts, commitLinkRefusals, incompatible,
+                   seen, deposed, sentEarly, ready, caught, prior, rep,
+                   fastVars, counted>>
 
 Next ==
     \/ \E c \in Cmds : Propose(c)
@@ -1359,6 +1460,7 @@ Next ==
     \/ \E v \in Voters, b \in Ballots, Q \in SUBSET Voters : Select(v, b, Q)
     \/ \E v \in Voters, b \in Ballots : LateReport(v, b)
     \/ \E v \in Voters, b \in Ballots : Install(v, b)
+    \/ \E v \in Voters : WipeVoter(v)
     \/ \E v \in Voters, c \in Cmds : InstallEntry(v, c)
 
 Spec == Init /\ [][Next]_vars
