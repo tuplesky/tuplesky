@@ -107,6 +107,43 @@ impl History {
         &&& waiting.sync_pending@[c].admission != Some(NOTHING_ADMISSION)
     }
 
+    /// Each index of what lacks a payload, or waits for the facts a Sync named,
+    /// is exact.
+    pub(in crate::follower) open spec fn indexes_lacking(self, waiting: Waiting) -> bool {
+        &&& forall|c: CommandId| #[trigger]
+            self.adopted_lacking@.contains(c) <==> self.adopted_lacks(waiting.table@, c)
+        &&& forall|c: CommandId| #[trigger]
+            self.held_lacking@.contains(c) <==> self.held_lacks(waiting, c)
+        &&& forall|c: CommandId| #[trigger]
+            self.sync_lacking@.contains(c) <==> self.sync_lacks(waiting, c)
+        &&& forall|c: CommandId| #[trigger]
+            self.sync_refacts@.contains(c) <==> waiting.sync_waits_facts(c)
+    }
+
+    /// Those indexes are read again for `c`.
+    pub(in crate::follower) open spec fn notes_lacking(
+        self,
+        c: CommandId,
+        waiting: Waiting,
+        after: History,
+    ) -> bool {
+        &&& after == History {
+            adopted_lacking: after.adopted_lacking,
+            held_lacking: after.held_lacking,
+            sync_lacking: after.sync_lacking,
+            sync_refacts: after.sync_refacts,
+            ..self
+        }
+        &&& after.adopted_lacking@ == noted(
+            self.adopted_lacking@,
+            c,
+            self.adopted_lacks(waiting.table@, c),
+        )
+        &&& after.held_lacking@ == noted(self.held_lacking@, c, self.held_lacks(waiting, c))
+        &&& after.sync_lacking@ == noted(self.sync_lacking@, c, self.sync_lacks(waiting, c))
+        &&& after.sync_refacts@ == noted(self.sync_refacts@, c, waiting.sync_waits_facts(c))
+    }
+
     /// The indexes of what lacks a payload are read again for `c`, and the held
     /// proposals that waited on it are to be looked at again.
     pub(in crate::follower) open spec fn looks_again(
@@ -186,20 +223,36 @@ impl History {
         &&& self@.sweeps_to(table, after@)
         &&& after.answer_on_release@ == self.answer_on_release@.intersect(table.records.dom())
         &&& after.frontier_ready@ == adoptions_named(after.adopted@, self.frontier_ready@)
-        &&& forall|c: CommandId| #[trigger]
-            after.adopted_lacking@.contains(c) <==> after.adopted_lacks(table, c)
-        &&& forall|c: CommandId| #[trigger]
-            after.held_lacking@.contains(c) <==> after.held_lacks(waiting, c)
-        &&& forall|c: CommandId| #[trigger]
-            after.sync_lacking@.contains(c) <==> after.sync_lacks(waiting, c)
-        &&& forall|c: CommandId| #[trigger]
-            after.sync_refacts@.contains(c) <==> waiting.sync_waits_facts(c)
+        &&& after.indexes_lacking(waiting)
         &&& waiters(after.held_waiters@) == still_waiting(
             waiters(self.held_waiters@),
             waiting.held@.dom(),
         )
         &&& after.held_check == self.held_check
     }
+}
+
+impl History {
+    /// Nothing is held, voted for or in need of a Sync's installation.
+    pub(in crate::follower) open spec fn waits_on_nothing(self) -> bool {
+        &&& self.votes@ == Map::<CommandId, VoteSet>::empty()
+        &&& self.held_lacking@ == Set::<CommandId>::empty()
+        &&& self.sync_lacking@ == Set::<CommandId>::empty()
+        &&& self.sync_refacts@ == Set::<CommandId>::empty()
+        &&& self.held_check@ == Set::<CommandId>::empty()
+        &&& self.held_waiters@ == Map::<CommandId, BTreeSet<CommandId>>::empty()
+        &&& self.answer_on_release@ == Set::<CommandId>::empty()
+        &&& self.frontier_ready@ == Set::<(u64, CommandId)>::empty()
+    }
+}
+
+/// Every command at ACCEPT or past it, as adopted in no order of a ballot's and
+/// durable.
+pub open spec fn accepted_adoptions(table: Table) -> Map<CommandId, (u64, bool)> {
+    Map::new(
+        table.records.dom().filter(|c: CommandId| table.has_reached(c, Phase::Accept)),
+        |c: CommandId| (u64::MAX, true),
+    )
 }
 
 impl View for History {

@@ -691,6 +691,17 @@ impl Table {
     }
 }
 
+/// What a table that agrees with itself says to who can't see its fields.
+pub broadcast proof fn lemma_agrees(table: CommandTable)
+    requires
+        #[trigger] table.inv(),
+    ensures
+        table.held(),
+        table@.is_sound(),
+        table@.is_ordered(),
+{
+}
+
 /// `c` has a record: the one it had, or a placeholder.
 pub open spec fn expecting(before: Table, after: Table, c: CommandId) -> bool {
     if before.records.contains_key(c) {

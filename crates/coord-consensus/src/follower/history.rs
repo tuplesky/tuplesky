@@ -10,7 +10,7 @@ use coord_types::{CommandId, RetryKey};
 use vstd::prelude::*;
 
 use super::HeldProposal;
-use crate::commands::{CommandTable, is_nothing};
+use crate::commands::{CommandRecord, CommandTable, is_nothing};
 #[cfg(debug_assertions)]
 use crate::forgetting::FORGET_CHECK_EVERY;
 use crate::forgetting::{
@@ -318,7 +318,7 @@ impl History {
             waiting.inv(),
         ensures
             final(self).inv(),
-            old(self)@.only_forgets(waiting.table@, final(self)@),
+            old(self)@.forgets_after(waiting.table@, executed, final(self)@),
             !sweep_waits(final(self).ledger@, waiting.table@, history_bound(capacity)),
             moves_on(
                 old(self).ledger@.queue.push(executed),
@@ -337,17 +337,12 @@ impl History {
         }
         #[cfg(verus_keep_ghost)]
         proof! {
-            assert(counted.ledger@.queue == old(self).ledger@.queue.push(executed));
-            old(self)@.lemma_counted(waiting.table@, counted@);
+            assert(counted@ == (HistoryView { ledger: counted.ledger@, ..old(self)@ }));
         }
         self.forget_in_order(waiting, threshold);
         #[cfg(verus_keep_ghost)]
         proof_decl! {
             let ghost in_order = *self;
-        }
-        #[cfg(verus_keep_ghost)]
-        proof! {
-            old(self)@.lemma_forgets_on(waiting.table@, counted@, in_order@);
         }
         #[cfg(all(debug_assertions, not(verus_keep_ghost)))]
         if self.ledger.executions().is_multiple_of(FORGET_CHECK_EVERY) {
@@ -361,7 +356,7 @@ impl History {
         #[cfg(verus_keep_ghost)]
         proof! {
             in_order@.lemma_counted(waiting.table@, asked@);
-            old(self)@.lemma_forgets_on(waiting.table@, in_order@, asked@);
+            counted@.lemma_forgets_on(waiting.table@, in_order@, asked@);
         }
         if due {
             self.sweep(waiting);
@@ -369,8 +364,12 @@ impl History {
             proof! {
                 lemma_none_owed(waiting.table@, asked.ledger@.owed);
                 asked@.lemma_swept(waiting.table@, self@);
-                old(self)@.lemma_forgets_on(waiting.table@, asked@, self@);
+                counted@.lemma_forgets_on(waiting.table@, asked@, self@);
             }
+        }
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            old(self)@.lemma_executed(waiting.table@, executed, counted@, self@);
         }
     }
 
@@ -538,7 +537,7 @@ impl History {
             btree_set_inv(&r),
             forall|c: CommandId| #[trigger] r@.contains(c) <==> self.adopted_lacks(table@, c),
     ))]
-    fn adopted_without_payload(&self, table: &CommandTable) -> BTreeSet<CommandId> {
+    pub(super) fn adopted_without_payload(&self, table: &CommandTable) -> BTreeSet<CommandId> {
         let mut lacking = BTreeSet::new();
         let adopted = self.adopted.commands();
         #[cfg_attr(verus_keep_ghost, verus_spec(iter =>
@@ -722,8 +721,20 @@ impl History {
     }
 }
 
+#[cfg_attr(verus_keep_ghost, verus_verify)]
 impl History {
     /// Nothing is kept yet.
+    #[cfg_attr(verus_keep_ghost, verus_spec(r =>
+        ensures
+            r.inv(),
+            r.waits_on_nothing(),
+            r.ledger@ == Ledger::empty(),
+            r.bindings@ == Map::<RetryKey, CommandId>::empty(),
+            r.payloads@ == Map::<CommandId, PayloadRecordV1>::empty(),
+            r.served_payloads@ == Set::<CommandId>::empty(),
+            r.adopted@ == Map::<CommandId, (u64, bool)>::empty(),
+            r.adopted_lacking@ == Set::<CommandId>::empty(),
+    ))]
     pub(super) fn new() -> Self {
         History {
             ledger: DurableLedger::new(),
@@ -745,6 +756,118 @@ impl History {
         }
     }
 
+    /// Every payload held is durable, and served to who asks for it: what
+    /// a restart reads from its rows.
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        requires
+            old(self).inv(),
+        ensures
+            final(self).inv(),
+            *final(self) == (History {
+                served_payloads: final(self).served_payloads,
+                ..*old(self)
+            }),
+            final(self).served_payloads@ == old(self).payloads@.dom(),
+    ))]
+    pub(super) fn serve_payloads(&mut self) {
+        let mut served = BTreeSet::new();
+        let held = self.payloads.keys();
+        #[cfg(verus_keep_ghost)]
+        proof_decl! {
+            let ghost listed = held.remaining().unref();
+        }
+        #[cfg_attr(verus_keep_ghost, verus_spec(iter =>
+            invariant
+                btree_set_inv(&served),
+                iter.seq().unref() == listed,
+                served@ == listed.take(iter.index()).to_set(),
+        ))]
+        for command in held {
+            #[cfg(verus_keep_ghost)]
+            proof! {
+                lemma_take_one(listed, iter.index());
+            }
+            served.insert(*command);
+        }
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            lemma_took_all(listed);
+        }
+        self.served_payloads = served;
+    }
+
+    /// As adopted, every command that `table` holds at ACCEPT or past it,
+    /// durable and with no order of a ballot's: what a restart reads from
+    /// its rows.
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        requires
+            old(self).inv(),
+            table.inv(),
+            old(self).adopted@ == Map::<CommandId, (u64, bool)>::empty(),
+        ensures
+            final(self).inv(),
+            *final(self) == (History { adopted: final(self).adopted, ..*old(self) }),
+            final(self).adopted@ == accepted_adoptions(table@),
+    ))]
+    pub(super) fn adopt_accepted(&mut self, table: &CommandTable) {
+        let accepted = table.commands_where(specified!(
+            (r: bool => ensures r == (record.payload is Some
+                && rank(record.phase) >= rank(Phase::Accept)))
+            |record: &CommandRecord| -> bool {
+                record.payload.is_some() && record.phase >= Phase::Accept
+            }
+        ));
+        #[cfg_attr(verus_keep_ghost, verus_spec(iter =>
+            invariant
+                iter.seq().unref() == accepted@,
+                self.inv(),
+                *self == (History { adopted: self.adopted, ..*old(self) }),
+                self.adopted@.dom() == accepted@.take(iter.index()).to_set(),
+                forall|c: CommandId| #[trigger] self.adopted@.contains_key(c)
+                    ==> self.adopted@[c] == (u64::MAX, true),
+        ))]
+        for command in &accepted {
+            #[cfg(verus_keep_ghost)]
+            proof! {
+                lemma_take_one(accepted@, iter.index());
+            }
+            self.adopted.insert(*command, (u64::MAX, true));
+        }
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            lemma_took_all(accepted@);
+            assert(self.adopted@ =~= accepted_adoptions(table@));
+        }
+    }
+
+    /// Re-read whether `command` is adopted or held here with no payload,
+    /// and whether it waits for a Sync's installation, after `adopted`,
+    /// `held`, `payloads` or its record's payload changed for it
+    /// (task-d46).
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        requires
+            old(self).inv(),
+            waiting.inv(),
+        ensures
+            final(self).inv(),
+            old(self).notes_lacking(command, *waiting, *final(self)),
+    ))]
+    pub(super) fn note_lacking(&mut self, command: CommandId, waiting: &Waiting) {
+        let lacks = !self.payloads.contains_key(&command);
+        let adopted = lacks
+            && self.adopted.contains_key(&command)
+            && !adopted_as_nothing(waiting.table, &command);
+        note(&mut self.adopted_lacking, command, adopted);
+        let held = lacks
+            && waiting.held.contains_key(&command)
+            && !waiting.kept.contains_key(&command)
+            && !proposes_nothing(waiting.held, &command);
+        note(&mut self.held_lacking, command, held);
+        self.note_sync(command, waiting);
+    }
+}
+
+impl History {
     /// Debug check of cut (d) against the sweep it replaces: every entry
     /// the sweep would drop now is of a command still in the forget queue,
     /// or one the queue let go unforgotten that no sweep has dropped yet,
@@ -753,8 +876,11 @@ impl History {
     #[cfg(debug_assertions)]
     fn check_forgetting(&self, table: &CommandTable) {
         let queued = self.ledger.forget_queued();
-        let kept =
-            |c: &CommandId| !table.forgotten(c) || queued.contains(c) || self.ledger.sweep_owes(c);
+        let kept = |c: &CommandId| {
+            table.phase_of(c) != Some(Phase::Executed)
+                || queued.contains(c)
+                || self.ledger.sweep_owes(c)
+        };
         let stray = [
             (
                 "ledger",

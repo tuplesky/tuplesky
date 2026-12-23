@@ -1162,7 +1162,7 @@ impl DurableLedger {
             final(self).inv(),
             final(self)@ == (Ledger { queue: old(self)@.queue.push(command), ..old(self)@ }),
     ))]
-    fn queue(&mut self, command: CommandId) {
+    pub(crate) fn queue(&mut self, command: CommandId) {
         self.forget_queue.push_back(command);
     }
 

@@ -46,7 +46,6 @@ use crate::commands::{
     CommandRecord, CommandTable, InitError, NOTHING_ADMISSION, RelayRoom, is_nothing,
 };
 use crate::forgetting;
-use crate::index::CommandMap;
 use crate::learner::{AppliedOutcome, LearnError, Learner, LearningMode};
 use crate::messages::{
     CatchUpEntry, MAX_CATCH_UP_BYTES, MAX_CATCH_UP_COMMANDS, MAX_PAYLOAD_TRANSFER,
@@ -69,6 +68,7 @@ use crate::vote::{
 };
 
 mod history;
+mod restart;
 use history::{
     History, Waiting, adopted_as_nothing, awaits_named_facts, carries_nothing, proposes_nothing,
 };
@@ -1149,19 +1149,6 @@ enum LearnScope {
     Storage,
 }
 
-/// The retry-key bindings a restart restores from the payload rows
-/// (task-d33).
-///
-/// A replica can hold two payload rows under one retry key: the payload
-/// fetched for a leader's proposal, a Sync entry or its own selection
-/// takes the binding over from a presentation this replica took first,
-/// and a pulled decision is written beside one it holds. The binding goes
-/// to the command the table holds furthest along. A tie is left unbound:
-/// the next exact presentation of either command binds it again
-/// (`on_request`, `AlreadyInitialized`). Collected in identity order, the
-/// binding went to whichever command sorted last, and a restart could
-/// restore the presentation the leader's had displaced and refuse exact
-/// retries of the leader's command as another command's.
 /// The commands of `known` with no payload (task-d46).
 ///
 /// A command `nothing` names is carried, held or adopted as nothing
@@ -1180,33 +1167,6 @@ fn lacking<'a>(
 /// Whether `table` holds `command` as nothing (task-d121).
 fn holds_nothing(table: &CommandTable, command: &CommandId) -> bool {
     table.record(command).is_some_and(CommandRecord::is_nothing)
-}
-
-fn restored_bindings<'a>(
-    table: &CommandTable,
-    payloads: impl IntoIterator<Item = (&'a CommandId, &'a PayloadRecordV1)>,
-) -> BTreeMap<RetryKey, CommandId> {
-    let mut furthest: BTreeMap<RetryKey, (Option<Phase>, Option<CommandId>)> = BTreeMap::new();
-    for (c, p) in payloads {
-        let phase = table.phase_of(c);
-        match furthest.get_mut(&p.retry_key) {
-            None => {
-                furthest.insert(p.retry_key, (phase, Some(*c)));
-            }
-            Some((at, bound)) => {
-                if phase > *at {
-                    *at = phase;
-                    *bound = Some(*c);
-                } else if phase == *at {
-                    *bound = None;
-                }
-            }
-        }
-    }
-    furthest
-        .into_iter()
-        .filter_map(|(key, (_, c))| c.map(|c| (key, c)))
-        .collect()
 }
 
 impl Follower {
@@ -1277,29 +1237,9 @@ impl Follower {
         let rows: Vec<(CommandId, CommandRecord)> = rows.into_iter().collect();
         let ledger = DurableLedger::restore(rows.iter().cloned());
         let table = CommandTable::restore(Some(config.capacity), rows);
-        // A promise not yet synchronized owes the Sync of its ballot its
-        // cut (task-d24). The report that named it went with the process,
-        // but nothing is admitted or adopted after a promise, so the
-        // undecided durable records are the ones it named.
         let report_cut = (ballots.promised() != ballots.synced())
-            .then(|| (ballots.promised(), table.undecided().copied().collect()));
-        let bindings = restored_bindings(&table, payloads.iter());
-        let mut adopted = CommandMap::new();
-        for (c, r) in table.records() {
-            if r.phase >= Phase::Accept {
-                adopted.insert(*c, (u64::MAX, true));
-            }
-        }
-        let adopted_lacking = lacking(adopted.keys(), &payloads, |c| adopted_as_nothing(&table, c));
-        let history = History {
-            ledger,
-            bindings,
-            served_payloads: payloads.keys().copied().collect(),
-            payloads,
-            adopted,
-            adopted_lacking,
-            ..History::new()
-        };
+            .then(|| (ballots.promised(), restart::undecided_records(&table)));
+        let history = restart::restored_history(ledger, payloads, &table);
         Follower {
             replay: crate::replay::EvidenceStore::new(config.capacity),
             relayed_taken: 0,
@@ -1422,15 +1362,8 @@ impl Follower {
             self.halt_on_cycle(cycle);
             return self;
         }
-        self.named_facts = named_facts(&decision);
-        for (c, e) in &decision.entries {
-            if self.table.phase_of(c).is_none() {
-                self.table.expect_beyond_capacity(*c);
-            }
-            if self.table.phase_of(c) < Some(Phase::Commit) {
-                self.sync_pending.insert(*c, e.clone());
-            }
-        }
+        self.named_facts = restart::named_facts(&decision);
+        self.sync_pending = restart::entries_to_install(&mut self.table, &decision);
         self.note_sync_all();
         self.sync_rescan = true;
         self.table.watch_raises(!self.sync_pending.is_empty());
@@ -1447,13 +1380,16 @@ impl Follower {
         mut self,
         nothings: impl IntoIterator<Item = CommandId>,
     ) -> Self {
-        for c in nothings {
-            self.table.restore_retired_nothing(&c);
-            // Restored as executed and still in the window, it was adopted
-            // and read as lacking its payload; a decided nothing has none
-            // to lack (task-d116's test found the index left stale).
-            self.note_lacking(c);
-        }
+        let nothings: Vec<CommandId> = nothings.into_iter().collect();
+        restart::restore_nothings(
+            &mut self.table,
+            &mut self.history,
+            &self.sync_pending,
+            &self.held,
+            &self.kept,
+            &self.named_facts,
+            &nothings,
+        );
         self
     }
 
@@ -1475,50 +1411,20 @@ impl Follower {
         executed: impl IntoIterator<Item = CommandId>,
     ) -> Self {
         let executed: Vec<CommandId> = executed.into_iter().collect();
-        for c in &executed {
-            self.table.restore_executed(c);
-            // An identity whose record is gone (deleted at its execution,
-            // or by a trim, or left out of a bounded read) is history, not
-            // an adoption: adopted, it was read as lacking its payload and
-            // asked of peers, whose answer is refused as a duplicate, for
-            // good (#420 review).
-            if self.table.record(c).is_some() && !self.history.adopted.contains_key(c) {
-                self.history.adopted.insert(*c, (u64::MAX, true));
-            }
-        }
-        for c in &executed {
-            let _ = self.table.retire(c);
-        }
-        // A resumed selection queued what the table did not hold then
-        // (`resume_sync`). A bounded read (task-d116) leaves out the
-        // records of commands executed below its window, so an entry
-        // naming one was queued, and would keep asking for a payload the
-        // sweep below forgets. Executed now, it is dropped, as a read of
-        // the whole history never queued it.
-        let table = &self.table;
-        self.sync_pending
-            .retain(|c, _| table.phase_of(c) < Some(Phase::Commit));
+        restart::restore_executions(
+            &mut self.table,
+            &mut self.history,
+            &mut self.sync_pending,
+            &self.held,
+            &self.kept,
+            &self.named_facts,
+            &executed,
+        );
         self.table.watch_raises(!self.sync_pending.is_empty());
-        self.sweep_history();
-        // What is not forgotten yet is dropped as the table forgets it,
-        // as if it had executed after the restart (task-d111's cut (d)).
-        // What the sweep just dropped is not queued: queued, the whole
-        // history would wait at the front for the first execution to let
-        // all but the queue's bound go, unforgotten as far as the queue
-        // knows, and owed to a sweep (#221 review).
-        let table = &self.table;
-        self.history
-            .ledger
-            .executed_before(executed.iter().copied().filter(|c| !table.forgotten(c)));
         self.learner = Learner::with_mode(through, self.learner.mode());
         // What executes from here on is compared with a donor's by the
         // first ask, which starts here (task-d25).
-        let restored = self
-            .table
-            .records()
-            .filter(|(_, r)| r.phase == Phase::Commit)
-            .map(|(c, _)| *c)
-            .collect();
+        let restored = restart::committed_records(&self.table);
         self.catch_up.since_boot = SinceBoot::at(through, restored);
         self
     }
@@ -1531,40 +1437,8 @@ impl Follower {
         mut self,
         payloads: impl IntoIterator<Item = (CommandId, PayloadRecordV1)>,
     ) -> Self {
-        let mut touched: BTreeSet<RetryKey> = BTreeSet::new();
-        for (c, p) in payloads {
-            if self.table.phase_of(&c).is_none() {
-                continue;
-            }
-            // History stays swept: `restore_execution` has just forgotten
-            // it, and reloading it here would hold a payload per command
-            // ever executed until the next sweep (task-d05), and a binding
-            // per command ever executed for good (task-d26).
-            if self.table.forgotten(&c) {
-                continue;
-            }
-            touched.insert(p.retry_key);
-            self.history.payloads.insert(c, p);
-            self.note_lacking(c);
-            self.history.served_payloads.insert(c);
-        }
-        let restored = restored_bindings(
-            &self.table,
-            self.history
-                .payloads
-                .iter()
-                .filter(|(_, p)| touched.contains(&p.retry_key)),
-        );
-        for key in touched {
-            match restored.get(&key) {
-                Some(c) => {
-                    self.history.bindings.insert(key, *c);
-                }
-                None => {
-                    self.history.bindings.remove(&key);
-                }
-            }
-        }
+        let (history, waiting) = self.history_and_waiting();
+        restart::restore_payloads(history, &waiting, payloads.into_iter().collect());
         self
     }
 
@@ -3139,7 +3013,7 @@ impl Follower {
         self.history.frontier_ready.clear();
         self.history.adopted_lacking.clear();
         self.leader_committed = None;
-        self.named_facts = named_facts(&decision);
+        self.named_facts = restart::named_facts(&decision);
         self.replace_sync_pending(&decision);
         effects.extend(self.advance_sync());
         effects.extend(self.replay_awaiting());
@@ -5932,30 +5806,13 @@ impl Follower {
     /// payload, and whether it awaits a rebind, after `adopted`, `held`,
     /// `payloads` or its record's payload changed for it (task-d46).
     fn note_lacking(&mut self, command: CommandId) {
-        let lacks = !self.history.payloads.contains_key(&command);
-        if lacks
-            && self.history.adopted.contains_key(&command)
-            && !adopted_as_nothing(&self.table, &command)
-        {
-            self.history.adopted_lacking.insert(command);
-        } else {
-            self.history.adopted_lacking.remove(&command);
-        }
-        if lacks
-            && self.held.contains_key(&command)
-            && !self.kept.contains_key(&command)
-            && !proposes_nothing(&self.held, &command)
-        {
-            self.history.held_lacking.insert(command);
-        } else {
-            self.history.held_lacking.remove(&command);
-        }
+        let (history, waiting) = self.history_and_waiting();
+        history.note_lacking(command, &waiting);
         if self.awaits_rebind(&command) {
             self.rebinds.insert(command);
         } else {
             self.rebinds.remove(&command);
         }
-        self.note_sync(command);
     }
 
     /// Re-read whether `command`, pending a Sync's installation, has no
@@ -9200,15 +9057,6 @@ fn pulled_entry_is_whole(entry: &CatchUpEntry) -> bool {
             .decided
             .as_ref()
             .is_none_or(|r| r.payload == Some(payload.admission_digest()))
-}
-
-/// The admission digest a selection names for each of its entries.
-fn named_facts(decision: &SyncDecision) -> BTreeMap<CommandId, Digest32> {
-    decision
-        .entries
-        .iter()
-        .filter_map(|(c, e)| e.admission.map(|d| (*c, d)))
-        .collect()
 }
 
 /// A selection's entries and their dependency edges, one unit each.

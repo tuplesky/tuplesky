@@ -661,7 +661,7 @@ fn copied(key: &[u8]) -> Vec<u8> {
 
 /// A copy of `deps`.
 #[cfg_attr(verus_keep_ghost, verus_spec(r => ensures r@ == deps@))]
-fn copied_deps(deps: &[CommandId]) -> Vec<CommandId> {
+pub(crate) fn copied_deps(deps: &[CommandId]) -> Vec<CommandId> {
     let mut copy = Vec::with_capacity(deps.len());
     copy.extend_from_slice(deps);
     #[cfg(verus_keep_ghost)]
@@ -673,7 +673,7 @@ fn copied_deps(deps: &[CommandId]) -> Vec<CommandId> {
 
 /// A copy of `paths`.
 #[cfg_attr(verus_keep_ghost, verus_spec(r => ensures same_paths(paths@, r@)))]
-fn copied_paths(paths: &[(Vec<u8>, Digest32)]) -> Vec<(Vec<u8>, Digest32)> {
+pub(crate) fn copied_paths(paths: &[(Vec<u8>, Digest32)]) -> Vec<(Vec<u8>, Digest32)> {
     let mut copy = Vec::with_capacity(paths.len());
     #[cfg_attr(verus_keep_ghost, verus_spec(iter =>
         invariant
@@ -1547,6 +1547,57 @@ impl CommandTable {
 
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 impl CommandTable {
+    /// The commands whose record `wanted` takes, placeholders included,
+    /// each once, in no order that means anything.
+    #[cfg_attr(verus_keep_ghost, verus_spec(r =>
+        requires
+            self.inv(),
+            forall|record: CommandRecord| #[trigger] wanted.requires((&record,)),
+        ensures
+            r@.no_duplicates(),
+            forall|c: CommandId| #[trigger] r@.contains(c) ==> self@.records.contains_key(c)
+                && wanted.ensures((&self@.records[c],), true),
+            forall|c: CommandId| #[trigger] self@.records.contains_key(c)
+                ==> r@.contains(c) || wanted.ensures((&self@.records[c],), false),
+    ))]
+    pub(crate) fn commands_where<F: Fn(&CommandRecord) -> bool>(
+        &self,
+        wanted: F,
+    ) -> Vec<CommandId> {
+        let mut found: Vec<CommandId> = Vec::new();
+        #[cfg_attr(verus_keep_ghost, verus_spec(iter =>
+            invariant
+                iter.seq().unref() == self.records.slots@,
+                self.records.inv(),
+                forall|record: CommandRecord| #[trigger] wanted.requires((&record,)),
+                found@.no_duplicates(),
+                forall|c: CommandId| #[trigger] found@.contains(c) ==> {
+                    let read = rows_held(self.records.slots@.take(iter.index()));
+                    read.contains_key(c) && wanted.ensures((&read[c],), true)
+                },
+                forall|c: CommandId|
+                    #[trigger] rows_held(self.records.slots@.take(iter.index())).contains_key(c)
+                        ==> found@.contains(c) || wanted.ensures(
+                            (&rows_held(self.records.slots@.take(iter.index()))[c],), false),
+        ))]
+        for (command, record) in &self.records.slots {
+            #[cfg(verus_keep_ghost)]
+            proof! {
+                lemma_slot_read(self.records, iter.index());
+                lemma_listed_push(found@, *command);
+            }
+            if wanted(record) {
+                found.push(*command);
+            }
+        }
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            assert(self.records.slots@.take(self.records.slots@.len() as int)
+                =~= self.records.slots@);
+        }
+        found
+    }
+
     /// Whether new admission has no room left: a bounded table admits new
     /// work only up to its capacity less the share reserved for recovery
     /// and catch-up ([`RECOVERY_RESERVE_PARTS`], task-d24).
