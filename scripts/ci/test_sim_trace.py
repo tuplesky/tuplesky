@@ -157,6 +157,19 @@ class CheckTests(unittest.TestCase):
         lines = [*DECIDED[:5], pulled, CRASH(2, 7), BOOT(2, 7), DECIDED[-1]]
         self.assertEqual(st.check(write(lines), None, 8, 5), "behaviour")
 
+    def test_an_install_that_changes_no_view_before_an_unchanged_boot(self):
+        # Astra on #441, round 5: node 1 learns A's commit itself, then
+        # pulls A, which node 0 made durable; the window's batch writes
+        # its COMMIT row, and node 1 crashes before executing A. Its boot
+        # shows COMMIT, as before.
+        commit1 = {"s": 3, "e": "1 Commit", "n": {"1": view(r=[(A, "Commit", [], True)])}}
+        lines = [*DECIDED[:3], commit1, *DECIDED[3:5], CRASH(1, 7), BOOT(1, 7), DECIDED[-1]]
+        self.assertEqual(st.check(write(lines), None, 8, 5), "behaviour")
+        # Without node 0's durable execution there is no page: the commit
+        # held only in memory is lost.
+        lines = [*DECIDED[:3], commit1, DECIDED[3], CRASH(1, 7), BOOT(1, 7), DECIDED[-1]]
+        self.assertEqual(st.check(write(lines), None, 8, 5), "refused")
+
     def test_another_voters_crash_explains_no_rollback(self):
         # Astra on #441: node 2's crash, before the rollback or after it.
         before = [*DECIDED[:3], CRASH(2, 5), BOOT(2, 5), ROLLED, DECIDED[-1]]

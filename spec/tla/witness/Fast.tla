@@ -381,7 +381,7 @@ SecondWaits == step = 17 => /\ ~ENABLED CatchUpStep(2, 0)
 (* round 4). As `FastWindowShared`, but node 2 pre-accepts, accepts and  *)
 (* commits command 1 itself first, and leaves it unexecuted. Catch-up     *)
 (* pulls 1 and 2 in one window, whose batch lands, and node 2 crashes     *)
-(* before running either: both rows come back at COMMIT.                  *)
+(* before running either: both rows come back at COMMIT (`BothKeptAtEnd`).*)
 (***************************************************************************)
 \* @type: Seq({a: Str, v: Int, w: Int, b: Int, c: Int, q: Set(Int)});
 FastWindowLive ==
@@ -393,9 +393,5 @@ FastWindowLive ==
     \o << St("Commit", 2, 0, 1) >>
     \o SubSeq(FastWindowShared, 6, 17)
     \o << St("Crash", 2, 0, 0) >>
-LiveKeptAtEnd ==
-    Done => /\ exec[2] = <<>>
-            /\ rec[2][1].ph = COM
-            /\ rec[2][2].ph = COM
 
 ================================================================================

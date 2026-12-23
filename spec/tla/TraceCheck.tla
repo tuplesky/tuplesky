@@ -73,7 +73,11 @@ Toward(i) ==
              \/ \E v \in V1 : ExecDurable(v)
              \* A window batch's durability shows in no view.
              \/ \E v \in Voters : WindowDurable(v)
-             \/ \E v \in V1, w \in Voters : CatchUpStep(v, w)
+             \* A catch-up install can leave the view as it was (a COMMIT the
+             \* voter held already, written in the window's batch): any
+             \* voter, as `TraceNext` keeps every view outside V1 (Astra on
+             \* #441, round 5).
+             \/ \E v, w \in Voters : CatchUpStep(v, w)
              \/ \E v \in Voters, b \in B1 : Campaign(v, b)
              \/ \E v \in V1, w \in Voters, b \in B1 : Promise(v, w, b)
              \/ \E v \in Voters, b \in B1, Q \in SUBSET Voters : Select(v, b, Q)

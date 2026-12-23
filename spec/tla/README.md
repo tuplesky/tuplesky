@@ -291,7 +291,7 @@ for the bounds; Apalache 0.63.0). CI's runner has 4 cores too.
 | Bag scripts: a selection reading a report older than its reporter (`stale-report`) or as sent where its reporter's live record differs (`saved-report`), a promise whose report it never reads (`lost-report`), a candidate's crash before its selection (`crashed-candidate`), a page its donor never served because a crash took the undurable execution (`stale-page`) and one it served after a durable execution and a crash (`durable-page`) | pr | holds | 4 to 10 | 1 to 2 s each |
 | `fast`: `Env` {fast}, task-d125 on, 2 commands, ballots 0-2, 11 steps | pr | holds (`Safety`, `Progress`) | 0.74M | 196 s |
 | `fast-bag`: `Env` {fast, bag}, task-d125 on, 2 commands, ballots 0-2, 12 steps | pr | holds | 0.78M | 175 s |
-| `fast-catchup`: as `fast`, with catch-up | pr | holds | 0.80M | 232 s |
+| `fast-catchup`: as `fast`, with catch-up | pr | holds | 0.83M | 242 s |
 | Fast-path scripts for task-d135: a fast decision recovered from reports as sent (`fast-bag-kept`), a follower's and the leader's restart after it (`fast-restarted`), a voter that never saw it catching it up (`fast-caught-up`), and that catch-up crashed before its window batch was durable (`fast-caught-lost`) or after, with its execution lost twice (`fast-caught-kept`), and a window of two commands durable as one batch (`fast-window-shared`), with no second window before the first has run (`fast-window-split`), and with a COMMIT held in memory (`fast-window-live`) | pr | run to their end | 6 to 22 | 1 s each |
 | `find-pf`: `fast`'s bound with the possible-fast rule off (`FixesOff` {"pf"}) | pr | violates `Safety` (a fast decision re-proposed, found unaided) | 599 when found | 1 s |
 | Fast-path scripts: a fast decision kept (`fast-kept`) and lost without the rule (`fast-lost`), two pre-acceptances out of order adopted in the member's order (`fast-reordered`); Astra's round 1 on #432: a kept pre-acceptance demoted (`pre-demoted`), an empty takeover (`empty-takeover`), a fast decision committed only where adopted (`fast-commit-adopted`), a duplicate synchronization (`duplicate-sync`) | pr | violates `Safety` for `fast-lost`; the others run to their end | 5 to 10 | 1 s each |
@@ -701,7 +701,10 @@ where the run crashed it: the restart writes a boot line after the
 crash, and the crash is spent there, on the boot's own line, or on a line
 of its own, as it was, when the boot changed nothing the model sees
 (Astra on #441, round 2). A line is reached only once its crashes are
-spent, so hidden steps can come before an unchanged boot's restart. `--explain N` prints a behaviour reaching
+spent, so hidden steps can come before an unchanged boot's restart,
+among them a catch-up install that leaves its voter's view as it was (a
+COMMIT it held already, written in the window's batch; Astra on #441,
+round 5). `--explain N` prints a behaviour reaching
 line N, and succeeds only when there is one. A
 full-length run is too large for TLC (60 commands and some 50 ballots
 check at about 40 states a second), so the checks take shortened runs
