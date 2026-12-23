@@ -15,8 +15,8 @@
 (* A voter restarts only where the run crashed it: `Steps[i].r` counts    *)
 (* each voter's crashes up to the next line, and every one is spent by    *)
 (* then (`rs`). A voter down on a line, crashed before it and not booted  *)
-(* yet (`Steps[i].d`), takes no step until its restart (Astra on #441,   *)
-(* round 6).                                                               *)
+(* yet (`Steps[i].d`), takes no step until its restart, which can come    *)
+(* lines later (Astra on #441, rounds 6 and 7).                            *)
 (*                                                                         *)
 (* The model's walks are unrolled for at most four commands (`KBound`),   *)
 (* so sim_trace.py takes traces of at most four commands.                 *)
@@ -30,7 +30,7 @@ EXTENDS Recovery
 CONSTANTS
     \* @type: Seq(Int -> {p: Int, y: Int, x: Seq(Int), d: Int, r: Set(<<Int, Int, Set(Int)>>)});
     Trace,
-    \* @type: Seq({v: Set(Int), c: Set(Int), b: Set(Int), h: Int, r: Int -> Int, d: Set(Int)});
+    \* @type: Seq({v: Set(Int), c: Set(Int), b: Set(Int), h: Int, r: Int -> Int, d: Set(Int), s: Int -> Int});
     Steps
 
 VARIABLES
@@ -85,10 +85,12 @@ Toward(i) ==
              \/ \E v \in Voters, b \in B1, Q \in SUBSET Voters : Select(v, b, Q)
              \/ \E v \in V1, b \in B1 : LateReport(v, b) \/ Install(v, b)
              \/ \E b \in B1, c \in C1 : FastCommit(b, c)
-          \* A voter down until its restart changes nothing, and no page or
-          \* durable write reaches it.
+          \* A voter down on the line changes nothing until it restarts, in
+          \* this step or a later one, and no page or durable write reaches
+          \* it (`.s`: each voter's restarts by the line; Astra on #441,
+          \* rounds 6 and 7).
           /\ \A v \in Steps[i].d :
-                rs[v] < Steps[i].r[v] =>
+                rs[v] = Steps[i].s[v] =>
                    /\ rec'[v] = rec[v] /\ exec'[v] = exec[v] /\ dur'[v] = dur[v]
                    /\ prom'[v] = prom[v] /\ sync'[v] = sync[v] /\ cwin'[v] = cwin[v]
                    /\ \A b \in Ballots : rep'[b][v] = rep[b][v]

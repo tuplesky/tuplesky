@@ -104,23 +104,25 @@ class Trace:
                     self.down[-1] = tuple(u for u in range(self.n) if down[u])
                 else:
                     # It changed nothing: a line of its own, as it was.
-                    self.obs.append(self.obs[-1])
-                    self.events.append(f'{line["s"]} {line["e"]}')
-                    self.crashes.append(tuple(crashed))
-                    self.down.append(tuple(u for u in range(self.n) if down[u]))
+                    self.line(self.obs[-1], line, crashed, down)
                 last_line = None
                 continue
             for node, view in line["n"].items():
                 state[int(node)] = self.view(view)
             frozen = self.freeze(state)
             if frozen != self.obs[-1]:
-                self.obs.append(frozen)
-                self.events.append(f'{line["s"]} {line["e"]}')
-                self.crashes.append(tuple(crashed))
-                self.down.append(tuple(u for u in range(self.n) if down[u]))
+                self.line(frozen, line, crashed, down)
                 last_line = (line["s"], int(v)) if what.startswith("Boot") else None
         # A voter down at the end restarted in no line: nothing to spend.
         self.restarts = sum(self.crashes[-1])
+
+    def line(self, obs: tuple, line: dict, crashed: list[int], down: list[int]) -> None:
+        """A line: its observation, its event, each voter's restarts by
+        it, and the voters down on it."""
+        self.obs.append(obs)
+        self.events.append(f'{line["s"]} {line["e"]}')
+        self.crashes.append(tuple(crashed))
+        self.down.append(tuple(u for u in range(self.n) if down[u]))
 
     def cmd(self, c: str) -> int:
         return self.ids[c]
@@ -201,7 +203,8 @@ def steps(trace: Trace, hidden: int) -> list[str]:
         out.append(
             f"[v |-> {tla_set(map(str, sorted(voters)))}, c |-> {tla_set(map(str, sorted(cmds)))}, "
             f"b |-> {tla_set(map(str, sorted(ballots)))}, h |-> {min(moved + 2, hidden) + restarts}, "
-            f"r |-> {tla_counts(trace.crashes[i + 1])}, d |-> {tla_set(map(str, trace.down[i]))}]"
+            f"r |-> {tla_counts(trace.crashes[i + 1])}, d |-> {tla_set(map(str, trace.down[i]))}, "
+            f"s |-> {tla_counts(trace.crashes[i])}]"
         )
     return out
 
