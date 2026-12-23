@@ -314,9 +314,9 @@ class TrustTests(unittest.TestCase):
         self.assertEqual(self.errors(source, self.ENTRY), ["crates/c/src/lib.rs: axiom `m::one` is not in proofs/trust.toml"])
 
     def test_methods_of_one_name_have_an_entry_each(self):
-        def source(of_a: str, of_b: str) -> str:
+        def source(of_a: str, of_b: str, generics: str = "", types: str = "") -> str:
             return "".join(
-                f"impl {name} {{\n#[cfg_attr(v, verus_spec(requires {asks}))]\npub fn of(&self) {{}}\n}}\n"
+                f"impl{generics} {name}{types} {{\n#[cfg_attr(v, verus_spec(requires {asks}))]\npub fn of(&self) {{}}\n}}\n"
                 for name, asks in (("A", of_a), ("B", of_b))
             )
 
@@ -336,6 +336,14 @@ class TrustTests(unittest.TestCase):
         self.assertEqual(len(errors), 2, errors)
         for name, error in zip("AB", errors):
             self.assertIn(f"precondition `{name}::of` is not what proofs/trust.toml says it is", error)
+        # And with an `=` in the types' bounds, which once cut the types off.
+        bound = ("<T: Iterator<Item = u8>>", "<T>")
+        a, b = (entry.replace("::of", "<T>::of") for entry in (a, b))
+        self.assertEqual(self.errors(source("a()", "b()", *bound), a + b), [])
+        errors = self.errors(source("b()", "a()", *bound), a + b)
+        self.assertEqual(len(errors), 2, errors)
+        for name, error in zip("AB", errors):
+            self.assertIn(f"precondition `{name}<T>::of` is not what proofs/trust.toml says it is", error)
 
     def test_a_name_is_a_path(self):
         code = """
@@ -345,11 +353,14 @@ mod m {
     impl<'a> From<&'a A> for b::B { fn from() { fn inner() { f2; } } }
 }
 verus! { impl C { proof fn p() { if x { f3; } } } }
-f4;
+impl<F: Fn(Vec<u8>) -> u8, const N: usize = { 1 + 1 }> Tr<{ N }> for D<F, [u8; 2]> where F: Fn() -> u8 { fn w() { f4; } }
+f5;
 """
-        paths = ["free", "m::Holder<T>::get", "m::<b::B as From<&'a A>>::from::inner", "C::p", "module"]
+        paths = ["free", "m::Holder<T>::get", "m::<b::B as From<&'a A>>::from::inner", "C::p", "<D<F, [u8; 2]> as Tr<{ N }>>::w", "module"]
         for i, path in enumerate(paths):
             self.assertEqual(cp.path_of(code, code.index(f"f{i}")), path)
+        with self.assertRaisesRegex(ValueError, "no end to what starts with"):
+            cp.item_after("impl<T: A<u8> B<T> { fn of() {} }", 0)
 
     def test_an_entry_the_sources_do_not_have_fails(self):
         self.assertEqual(self.errors("verus! {\n}\n", self.ENTRY), ["trust.toml: crates/c/src/lib.rs has no axiom `one`"])

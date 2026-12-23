@@ -109,6 +109,22 @@ ITEM = re.compile(
 )
 
 
+def outside_generics(code: str, start: int, stops: str) -> int:
+    """Where the first of ``stops`` after ``start`` is that no bracket holds,
+    an angle bracket included."""
+    angle, i = 0, start
+    while i < len(code):
+        arrow = code[i] == ">" and code[i - 1] in "-="
+        if angle == 0 and code[i] in stops and not arrow:
+            return i
+        if code[i] in OPEN:
+            i = balanced(code, i)
+            continue
+        angle += (code[i] == "<") - (code[i] == ">" and not arrow)
+        i += 1
+    raise ValueError(f"no end to what starts with `{' '.join(code[start:start + 60].split())}`")
+
+
 def item_after(code: str, end: int) -> str:
     """The name of the item an attribute that ends at ``end`` is on."""
     while attribute := re.compile(r"\s*#\s*\[").match(code, end):
@@ -117,7 +133,8 @@ def item_after(code: str, end: int) -> str:
     if item is None:
         return " ".join(code[end:end + 60].split())
     if item.group("kind") == "impl":
-        return "impl " + " ".join(item.group("rest").split())
+        start = item.start("rest")
+        return "impl " + " ".join(code[start:outside_generics(code, start, "{;")].split())
     name = re.match(r"\w+", item.group("rest"))
     return name.group() if name else "?"
 
@@ -268,12 +285,7 @@ def owner_name(item: str) -> str:
         return item
     header = item.removeprefix("impl ")
     if header.startswith("<"):
-        depth = 0
-        for end, char in enumerate(header):
-            depth += (char == "<") - (char == ">" and header[end - 1] != "-")
-            if depth == 0:
-                break
-        header = header[end + 1:]
+        header = header[outside_generics(header, 1, ">") + 1:]
     header = re.split(r"\bwhere\b", header)[0].strip()
     trait, of, owner = header.partition(" for ")
     return f"<{owner.strip()} as {trait.strip()}>" if of else header
