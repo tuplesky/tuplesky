@@ -12,7 +12,7 @@ use vstd::prelude::*;
 use super::HeldProposal;
 use crate::commands::{CommandRecord, CommandTable, is_nothing};
 #[cfg(debug_assertions)]
-use crate::forgetting::FORGET_CHECK_EVERY;
+use crate::forgetting::{FORGET_CHECK_EVERY, stray, unfound};
 use crate::forgetting::{
     FORGET_PER_EXECUTION, HISTORY_SWEEP, forget_shared, keep_recorded, keep_unforgotten_indexed,
     keep_waiting, note, sweep_due, sweep_shared, take_forgotten, wake_held,
@@ -320,9 +320,8 @@ impl History {
             final(self).inv(),
             old(self)@.forgets_after(waiting.table@, executed, final(self)@),
             !sweep_waits(final(self).ledger@, waiting.table@, history_bound(capacity)),
-            moves_on(
+            final(self).ledger@.queue == queue_left(
                 old(self).ledger@.queue.push(executed),
-                final(self).ledger@.queue,
                 waiting.table@,
                 FORGET_PER_EXECUTION,
                 history_bound(capacity),
@@ -382,9 +381,8 @@ impl History {
         ensures
             final(self).inv(),
             old(self)@.only_forgets(waiting.table@, final(self)@),
-            moves_on(
+            final(self).ledger@.queue == queue_left(
                 old(self).ledger@.queue,
-                final(self).ledger@.queue,
                 waiting.table@,
                 FORGET_PER_EXECUTION,
                 threshold,
@@ -400,6 +398,9 @@ impl History {
         #[cfg(verus_keep_ghost)]
         proof! {
             old(self)@.lemma_taken(waiting.table@, self@, gone@, FORGET_PER_EXECUTION, threshold);
+            lemma_queue_left(
+                old(self).ledger@, waiting.table@, gone@, self.ledger@, FORGET_PER_EXECUTION, threshold,
+            );
         }
         #[cfg(verus_keep_ghost)]
         proof_decl! {
@@ -875,34 +876,23 @@ impl History {
     /// would be left to the threshold's sweep alone.
     #[cfg(debug_assertions)]
     fn check_forgetting(&self, table: &CommandTable) {
-        let queued = self.ledger.forget_queued();
-        let kept = |c: &CommandId| {
-            table.phase_of(c) != Some(Phase::Executed)
-                || queued.contains(c)
-                || self.ledger.sweep_owes(c)
-        };
-        let stray = [
-            (
-                "ledger",
-                self.ledger.records().map(|(c, _)| *c).find(|c| !kept(c)),
-            ),
-            ("payloads", self.payloads.keys().copied().find(|c| !kept(c))),
-            (
-                "served payloads",
-                self.served_payloads.iter().copied().find(|c| !kept(c)),
-            ),
-            ("votes", self.votes.keys().copied().find(|c| !kept(c))),
-            ("adopted", self.adopted.keys().copied().find(|c| !kept(c))),
-            (
-                "bindings",
-                self.bindings.values().copied().find(|c| !kept(c)),
-            ),
-        ]
-        .into_iter()
-        .find_map(|(map, c)| c.map(|c| (map, c)));
+        let stray = stray(
+            &self.ledger,
+            &self.payloads,
+            &self.served_payloads,
+            &self.votes,
+            &self.adopted,
+            &self.bindings,
+            table,
+        );
         debug_assert!(
             stray.is_none(),
-            "a forgotten command's history was kept and is not in the forget queue: {stray:?}"
+            "an executed command's history is kept and it is not in the forget queue: {stray:?}"
+        );
+        let unfound = unfound(&self.ledger, &self.payloads, &self.bindings);
+        debug_assert!(
+            unfound.is_none(),
+            "a binding names a command that names another key: {unfound:?}"
         );
         // The commit frontier's index names only adoptions `adopted`
         // holds, so forgetting bounds it as it bounds `adopted` (Codex on

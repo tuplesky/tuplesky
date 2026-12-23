@@ -462,7 +462,7 @@ says which ledger it leaves, the batches in flight included.
   covered, because forgetting drops its sequence too: an older batch that
   completed after that would write the record again.
 - **A report** has each command whose durable record holds its payload, once, by
-  identity, as the record has it.
+  identity, as the record has it, its conflict keys and path digests included.
 - **The queue.** A command that the table has not forgotten when the queue is
   over its bound isn't lost: it is owed to a sweep, and a sweep is due once the
   table has forgotten the last one owed.
@@ -480,10 +480,10 @@ says which ledger it leaves, the batches in flight included.
   of waits in the queue or is owed to a sweep, and each binding is found by its
   command's payload or by the key noted for it (`bindings_found`), that is so
   afterwards.
-- **It keeps up.** Each execution takes four commands off the front of the queue,
-  or stops at the first that the table has not forgotten. The queue stays within
-  its bound; at the bound, where it lets go what isn't forgotten, only that is
-  said. Afterwards no sweep is due.
+- **It keeps up.** Each execution takes the forgotten commands off the front of
+  the queue, up to the first that isn't forgotten and four at most. If the queue is
+  then past its bound, it lets the first ones go, and they are owed to a sweep. The
+  rest stays in its order. Afterwards no sweep is due.
 - **One command at a time, or all at once.** Dropping one command takes it out of
   every map, and its proposal or adoption out of the indexes over those. Its
   bindings go as `bindings_found` says they are found. A sweep walks the bindings
@@ -504,7 +504,8 @@ Not covered:
   proved. That what they do between two calls keeps `bindings_found` and the
   bound, that the `Waiting` that a follower passes is made of its own maps, and
   that the position in the learner's fence is the durable one, is theirs to show.
-  The debug check `check_forgetting` walks the maps for the first two, and stays.
+  The debug check `check_forgetting` samples the first two at run time, every 64
+  executions: it walks what is kept, and each binding, for one that breaks them.
 - **What of a ledger is read at restart**: `restore` and `executed_before`, and the
   walks `records` and `in_flight`. Restart is the next part of the task.
 - **The pages of a report** (`paginate`, `ReportAssembler`) and their digests.

@@ -21,7 +21,7 @@ use serde::{Deserialize, Serialize};
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
 
-use crate::commands::CommandRecord;
+use crate::commands::{CommandRecord, copied_keys, copied_paths};
 use crate::index::{CommandMap, keep_in_map};
 use crate::recovery::{RecoveryReport, ReportEntry};
 
@@ -1545,9 +1545,9 @@ impl DurableLedger {
                     phase: record.phase,
                     deps: record.deps.clone(),
                     path: record.path,
-                    paths: record.paths.clone(),
+                    paths: copied_paths(&record.paths),
                     seqnum: record.synced_seq.unwrap_or(0),
-                    keys: record.keys.clone(),
+                    keys: copied_keys(&record.keys),
                     payload_present: true,
                     admission: record.payload,
                 });
@@ -1598,6 +1598,22 @@ impl DurableLedger {
     /// Every durable record.
     pub fn records(&self) -> impl Iterator<Item = (&CommandId, &CommandRecord)> {
         self.records.sorted().into_iter()
+    }
+
+    /// Every command the ledger has something of beside the queue: a
+    /// record, the sequence a removal left, or a retry key bound to it
+    /// with no payload here (debug checks).
+    #[cfg(debug_assertions)]
+    pub fn commands_kept(&self) -> impl Iterator<Item = &CommandId> {
+        let slots = self.records.slots.iter().map(|slot| &slot.command);
+        slots.chain(self.bare_bindings.keys())
+    }
+
+    /// The retry key bound to `command` with no payload here (debug
+    /// checks).
+    #[cfg(debug_assertions)]
+    pub fn bare_key(&self, command: &CommandId) -> Option<&RetryKey> {
+        self.bare_bindings.get(command)
     }
 
     /// Whether `command` left the forget queue unforgotten and no sweep

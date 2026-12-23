@@ -10,7 +10,7 @@ use vstd::prelude::*;
 use super::Proposal;
 use crate::commands::CommandTable;
 #[cfg(debug_assertions)]
-use crate::forgetting::FORGET_CHECK_EVERY;
+use crate::forgetting::{FORGET_CHECK_EVERY, stray, unfound};
 use crate::forgetting::{
     FORGET_PER_EXECUTION, HISTORY_SWEEP, forget_shared, keep_among, keep_barriers, keep_naming,
     keep_recorded, keep_unforgotten_indexed, sweep_due, sweep_shared, take_forgotten, unbind,
@@ -102,9 +102,8 @@ impl History {
             final(self).inv(),
             old(self)@.forgets_after(table@, executed, final(self)@),
             !sweep_waits(final(self).ledger@, table@, history_bound(capacity)),
-            moves_on(
+            final(self).ledger@.queue == queue_left(
                 old(self).ledger@.queue.push(executed),
-                final(self).ledger@.queue,
                 table@,
                 FORGET_PER_EXECUTION,
                 history_bound(capacity),
@@ -164,9 +163,8 @@ impl History {
         ensures
             final(self).inv(),
             old(self)@.only_forgets(table@, final(self)@),
-            moves_on(
+            final(self).ledger@.queue == queue_left(
                 old(self).ledger@.queue,
-                final(self).ledger@.queue,
                 table@,
                 FORGET_PER_EXECUTION,
                 threshold,
@@ -177,6 +175,9 @@ impl History {
         #[cfg(verus_keep_ghost)]
         proof! {
             old(self)@.lemma_taken(table@, self@, gone@, FORGET_PER_EXECUTION, threshold);
+            lemma_queue_left(
+                old(self).ledger@, table@, gone@, self.ledger@, FORGET_PER_EXECUTION, threshold,
+            );
         }
         #[cfg(verus_keep_ghost)]
         proof_decl! {
@@ -287,20 +288,23 @@ impl History {
     /// follower's (`Follower::check_forgetting`).
     #[cfg(debug_assertions)]
     fn check_forgetting(&self, table: &CommandTable) {
-        let queued = self.ledger.forget_queued();
-        let kept = |c: &CommandId| {
-            table.phase_of(c) != Some(crate::phase::Phase::Executed)
-                || queued.contains(c)
-                || self.ledger.sweep_owes(c)
-        };
+        let stray = stray(
+            &self.ledger,
+            &self.payloads,
+            &self.served_payloads,
+            &self.votes,
+            &self.proposals,
+            &self.bindings,
+            table,
+        );
         debug_assert!(
-            self.ledger.records().all(|(c, _)| kept(c))
-                && self.payloads.keys().all(kept)
-                && self.served_payloads.iter().all(kept)
-                && self.proposals.keys().all(kept)
-                && self.votes.keys().all(kept)
-                && self.bindings.values().all(kept),
-            "a forgotten command's history was kept and is not in the forget queue"
+            stray.is_none(),
+            "an executed command's history is kept and it is not in the forget queue: {stray:?}"
+        );
+        let unfound = unfound(&self.ledger, &self.payloads, &self.bindings);
+        debug_assert!(
+            unfound.is_none(),
+            "a binding names a command that names another key: {unfound:?}"
         );
         debug_assert!(
             self.held_back

@@ -5782,12 +5782,6 @@ impl Follower {
         history.forget(executed, &waiting, capacity);
     }
 
-    /// The sweep itself, whatever the ledger's size.
-    fn sweep_history(&mut self) {
-        let (history, waiting) = self.history_and_waiting();
-        history.sweep(&waiting);
-    }
-
     /// The votes counted for `command`, starting with none.
     fn votes_of(&mut self, command: CommandId) -> &mut VoteSet {
         if !self.history.votes.contains_key(&command) {
