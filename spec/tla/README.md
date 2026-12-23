@@ -136,12 +136,37 @@ its history fails too.
   enabled whenever its guards hold, in any order, and a frame not acted on
   is a frame lost; one for an older ballot meets the promise and Sync
   guards, and a duplicate finds its step done.
+- With `"fast"` (task-d134 step 2, part 5), the fast path and the
+  possible-fast rule. A follower synchronized at the proposal's ballot
+  pre-accepts a new command when its payload arrives (`PreAccept`), on its
+  own key log: it depends on its key's latest commands (`ktail`) and
+  carries the path through its log (`rpath`, `plog`), as
+  `CommandTable::initialize` does. A fast-set member's acknowledgement
+  counts when its path and dependencies are the proposal's, and the
+  leader, still leading, learns the command decided fast when those plus
+  its own make the fast size (`FastCommit`, `VoteSet::learned_by`); a
+  decided command may commit from PRE-ACCEPT. A campaign's selection
+  (`CampaignFast`) runs `possible_fast_decisions` as written: candidates
+  every reporting fast-set member at the source ballot holds at PRE-ACCEPT
+  alike, not on the demoted path and not decided by the candidate; the
+  order checks (`OrderedAfterAdopted` with task-d71's executed order and
+  `from_below`, task-d78's and task-d123's prefix, a candidate after
+  itself); failing ones dropped settled-first until none fails; the kept
+  ones bound at ACCEPT under the member's dependencies and path. An
+  install releases what its Sync leaves out from the key log, and the
+  key's tails take a released command's dependencies still known in its
+  place (`CommandTable::release`); a demoted record keeps the demoted
+  path, and the leader's activation anchors its key at its order's tails
+  (`anchor_all`). `"fast"` runs without storage, the bag, catch-up or
+  restarts (the model's `ASSUME`), which keeps the rule's selection to the
+  live reports.
 
 ## What it leaves out
 
-The fast path and the possible-fast rule (task-d34, d71, d78, d123), so no
-command is decided at PRE-ACCEPT; payloads, admission digests and task-d90's
-leave-out rule; without `Env`, the network as a bag (a campaign's reports
+Without `Env`'s `"fast"`, the fast path and the possible-fast rule
+(task-d34, d71, d78, d123), so no command is decided at PRE-ACCEPT, and
+with it storage, the bag, catch-up and restarts; payloads, admission
+digests and task-d90's leave-out rule; without `Env`, the network as a bag (a campaign's reports
 are read in the step that promises, and a catch-up page carries what its
 donor holds), the early send, the execution frontier D <= E and storage
 prefixes; the checkpoint frontiers C <= M <= J, which the model does not
@@ -152,9 +177,7 @@ fenced, a staged execution batch and a promise's durability (the 26
 storage seeds below need one of them); rows in flight apart from the
 records they write; Section 5.4's axiom and the peer store; task-d27's
 floor (rows are never trimmed); membership
-changes; and the tails a release leaves (`CommandTable::release`), which
-feed only a follower's own pre-acceptance dependencies and so come with
-the fast path. The code gives every command one conflict key,
+changes. The code gives every command one conflict key,
 `CONSERVATIVE_KEY`, so the model's one key is the code's.
 These are V1a's remaining scope (#427): a seed whose history needs them is
 checked by its Rust replay. Without `CodeTails` a command names its key's
@@ -220,6 +243,9 @@ for the bounds; Apalache 0.63.0). CI's runner has 4 cores too.
 | `find-hold`: `storage` with task-d98's commit hold off | pr | violates `ExecutedDecided` (found unaided) | 0.01M when found | 2 s |
 | `bag`: `Env` {bag}, task-d125 on, ballots 0-2, 14 steps (a campaign takes a step for each promise and one to select) | pr | holds | 2.20M | 171 s |
 | Bag scripts: a selection reading a report older than its reporter (`stale-report`) or as sent where its reporter's live record differs (`saved-report`), a promise whose report it never reads (`lost-report`), a candidate's crash before its selection (`crashed-candidate`), a page its donor never served because a crash took the undurable execution (`stale-page`) and one it served after a durable execution and a crash (`durable-page`) | pr | holds | 4 to 10 | 1 to 2 s each |
+| `fast`: `Env` {fast}, task-d125 on, 2 commands, ballots 0-2, 11 steps | pr | holds (`Safety`, `Progress`) | 0.74M | 196 s |
+| `find-pf`: `fast`'s bound with the possible-fast rule off (`FixesOff` {"pf"}) | pr | violates `Safety` (a fast decision re-proposed, found unaided) | 733 when found | 2 s |
+| Fast-path scripts: a fast decision kept (`fast-kept`) and lost without the rule (`fast-lost`), two pre-acceptances out of order adopted in the member's order (`fast-reordered`); Astra's round 1 on #432: a kept pre-acceptance demoted (`pre-demoted`), an empty takeover (`empty-takeover`), a fast decision committed only where adopted (`fast-commit-adopted`), a duplicate synchronization (`duplicate-sync`) | pr | violates `Safety` for `fast-lost`; the others run to their end | 5 to 10 | 1 s each |
 | Storage scripts: the early send at three voters (`early-three`) and five with the leader's crash after the third adoption (`early-five`), the hold off and on (`hold-off`, `hold-on`), an execution lost ahead of its durability (`behind`), a crash losing a caught-up execution under a Sync row's commit (`caught-crash`), a crash after installing a Sync (`behind-late`, `commit-late`), a takeover's re-proposal (`takeover-early`, `takeover-executed`) | pr | holds; violates `ExecutedDecidedAtEnd` / holds; holds otherwise | 10 to 16 | 1 s each |
 | `find-d77`: `deep` with task-d77's carry off | pr | violates `NoReproposalOfDecided` (task-d77's shape, found unaided) | 0.91M when found | 21 s |
 | Calibration scripts: task-d77 (`d77-off`, `-on`), task-d80 pending (`d80-off`, `-on`, `-off-check`) and held (`d80-held-off`, `-on`), task-d33 (`d33-off`, `-on`) | pr | violates `NoReproposalOfDecided` / holds; violates `NoReproposalOfDecided` / holds / holds, refused; violates `XStillCommitted` / holds; violates `NoIncompatible` / holds | 14 to 27 | 1 to 2 s each |
@@ -238,6 +264,7 @@ for the bounds; Apalache 0.63.0). CI's runner has 4 cores too.
 | `storage-catchup`: as `storage`, with catch-up, 13 steps | weekly | holds | 11.19M (18.44M before a page carried only the donor's durable prefix, #430) | 1,841 s locally |
 | `storage-five`: `Env` {storage, early} at five voters (every follower gets early copies), ballots 0-1, a crash, 11 steps | weekly | holds | 3.87M | 1,408 s on CI (weekly run, Dec 21) |
 | `bag-storage`: `Env` {storage, bag}, with catch-up, a crash, ballots 0-2, 14 steps | weekly | holds | 7.59M (13.62M before a page carried only the donor's durable prefix, #430) | 736 s locally |
+| `fast-deep`: as `fast`, 12 steps | weekly | holds | 1.73M | 437 s |
 
 The runs with task-d121's rule on reach exactly the states the runs with it
 off reach. In this model the rule never fires: an ACCEPT entry's dependency
@@ -434,4 +461,52 @@ catch-up). With `Env` without "bag", the runs reach the states they did
 bag's two campaign steps are kept out of `Scripted.tla`'s `Do`, in
 `Bag.tla`'s `BagNext`: in `Do` they doubled Apalache's time on the seed
 scripts, which never take them.
+
+### The fast path (task-d134 step 2, part 5)
+
+`Fast.tla`'s scripts take the rule's two sides. In `fast-kept` node 0
+proposes command 1 at b0, node 1 (in the fast set {0, 1}) pre-accepts it
+alike and node 0 learns it decided fast; node 1 then campaigns for b1 from
+nodes 1 and 2 before any acceptance, so only its pre-acceptance holds the
+command, and the selection carries 1 at ACCEPT under the dependencies it
+was decided with. `fast-lost` is the same history with the rule off: the
+selection re-proposes 1, a command already decided, and `Safety` fails
+(as `NoReproposalOfDecided` names it); `find-pf` finds that unaided in four steps (the campaign
+before the fast learning). In
+`fast-reordered` node 1 gets command 2's payload before 1's: its two
+acknowledgements are not alike, nothing is decided fast, and the selection
+adopts both in node 1's order (1 after 2), which is safe because neither
+was decided.
+
+Astra's round 1 on #432 brought four more, each failing on the model
+before it. A pre-acceptance a Sync keeps takes the demoted path, as an
+acceptance it does not carry does (`follower.rs`, task-d34, task-d74), so
+the next selection does not read it as a vote of the new ballot
+(`pre-demoted`: b2 re-proposes 1 where it adopted it before). A takeover
+with no tails leaves the key log as it is (`Leader::from_recovered`
+anchors only at a tail), so its first proposal can still be decided fast
+(`empty-takeover`). A command decided fast commits, as any, only where it
+was adopted (the learner tries the table's commands at ACCEPT), so a voter
+that never knew a dependency reports no COMMIT (`fast-commit-adopted`).
+A key log ignores a duplicate synchronization (`PathLog::sync`; the log
+keeps the commands applied, `ap`), so installing an adopted command again
+keeps the suffix after it (`duplicate-sync`). An entry counts as from
+below the source only if no source voter reports it at ACCEPT or above
+(`from_below`).
+
+The scripts check that they run to their end by `NotDone`,
+which each must violate after its other invariants held: TLC spent minutes
+on `ENABLED` over a campaign step with the rule.
+
+The bounded runs hold: `fast` (0.74M states to 11 steps, pull requests)
+and `fast-deep` (1.73M to 12, weekly). The rule is TLC's heaviest
+operator: its inputs (the member's records, the entries, their paths and
+dependencies) are evaluated once a selection (`PFCtx`, `TLCEval`) and each
+of its four rounds once (a nested `PFStep(PFStep(...))` call re-evaluated
+its argument at every use). With `Env` without "fast", the runs reach the
+states they did (`deep` 4,259,286). The fast steps are kept out of
+`Scripted.tla`'s `Do` (in `Fast.tla`'s `FastNext`), as the bag's are; the
+model's new branches still cost Apalache about a fifth on the seed
+scripts. The calibration table's 28 fast-path seeds stay replay-only
+until the scope check re-reads each against this part.
 
