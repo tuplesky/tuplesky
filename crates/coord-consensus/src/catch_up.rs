@@ -30,7 +30,6 @@
 //! restart the first ask starts at the frontier read at boot, so what the
 //! voter executed since then -- a window installed before the crash
 //! included -- is compared with the donor's too ([`SinceBoot`]).
-
 use alloc::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use coord_core::effect::BarrierId;
@@ -39,7 +38,20 @@ use coord_types::identity::Digest32;
 use coord_types::ids::{Ballot, ExecutionPosition, KvRevision, ReplicaId};
 
 use crate::messages::CatchUpEntry;
+#[cfg(verus_keep_ghost)]
+use vstd::prelude::*;
 
+#[cfg(verus_keep_ghost)]
+pub mod proof;
+#[cfg(verus_keep_ghost)]
+use proof::*;
+
+#[cfg(verus_keep_ghost)]
+verus! {
+
+broadcast use laws;
+
+} // verus!
 /// What a donor said a pulled command executed as (task-d08).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DonorExecution {
@@ -322,18 +334,44 @@ pub(crate) struct SinceBoot {
     pub(crate) outcomes: BTreeMap<ExecutionPosition, (CommandId, OwnExecution)>,
 }
 
+#[cfg_attr(verus_keep_ghost, verus_verify)]
 impl SinceBoot {
     /// Compare the executions of `expected` after `frontier`, the one
     /// read at boot.
+    #[cfg_attr(verus_keep_ghost, verus_spec(r =>
+        requires btree_set_inv(&expected),
+        ensures
+            is_whole(r),
+            r.expected@ == expected@,
+            r.outcomes@ == Map::<ExecutionPosition, (CommandId, OwnExecution)>::empty(),
+            r.from == (if expected@.is_empty() { None } else { Some(frontier) }),
+    ))]
     pub(crate) fn at(frontier: ExecutionPosition, expected: BTreeSet<CommandId>) -> Self {
         SinceBoot {
-            from: (!expected.is_empty()).then_some(frontier),
+            from: if expected.is_empty() {
+                None
+            } else {
+                Some(frontier)
+            },
             expected,
             outcomes: BTreeMap::new(),
         }
     }
 
     /// Keep this execution if it is one of the restored commits.
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        requires is_whole(*old(self)),
+        ensures
+            is_whole(*final(self)),
+            final(self).from == old(self).from,
+            if old(self).from is Some && old(self).expected@.contains(command) {
+                &&& final(self).expected@ == old(self).expected@.remove(command)
+                &&& final(self).outcomes@ == old(self).outcomes@.insert(own.position, (command, own))
+            } else {
+                &&& final(self).expected@ =~= old(self).expected@
+                &&& final(self).outcomes@ == old(self).outcomes@
+            },
+    ))]
     pub(crate) fn note(&mut self, command: CommandId, own: OwnExecution) {
         if self.from.is_some() && self.expected.remove(&command) {
             self.outcomes.insert(own.position, (command, own));
@@ -341,11 +379,22 @@ impl SinceBoot {
     }
 
     /// Whether anything still waits for a donor.
+    #[cfg_attr(verus_keep_ghost, verus_spec(r =>
+        requires is_whole(*self),
+        ensures r == (!self.expected@.is_empty() || !self.outcomes@.is_empty()),
+    ))]
     pub(crate) fn waiting(&self) -> bool {
         !self.expected.is_empty() || !self.outcomes.is_empty()
     }
 
     /// Nothing more to compare.
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        ensures
+            is_whole(*final(self)),
+            final(self).from is None,
+            final(self).expected@ == Set::<CommandId>::empty(),
+            final(self).outcomes@ == Map::<ExecutionPosition, (CommandId, OwnExecution)>::empty(),
+    ))]
     pub(crate) fn done(&mut self) {
         self.from = None;
         self.expected = BTreeSet::new();

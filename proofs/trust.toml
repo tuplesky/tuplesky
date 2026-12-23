@@ -259,3 +259,95 @@ why = "the first two ask that the voters are a set the standard library made; th
 "BallotState::on_storage" = "old(self)@.inv()"
 "BallotState::mark_synced" = "old(self)@.inv()"
 "BallotState::unmark_synced" = "old(self)@.inv()"
+
+[[trust]]
+file = "crates/coord-consensus/src/feature/proof.rs"
+kind = "external_type_specification"
+names = ["Support", "SupportError", "ActivationError"]
+why = "a voter's report, and why a report or an activation is refused, as they are declared"
+
+[[trust]]
+file = "crates/coord-consensus/src/feature.rs"
+kind = "differs"
+why = "vstd has no contract for the `==` of an ordered set, so Verus reads a stand-in for the derived `==` that no proof can use"
+
+[trust.sha256]
+ActiveFeatures = "adcdd77025b116d7bbb1a64a2ef1e84a27fa987789b9053550d62b95fccb8a56"
+
+[[trust]]
+file = "crates/coord-consensus/src/feature.rs"
+kind = "precondition"
+why = "each asks that a set it is given is one the standard library made, or for the invariant of a ledger or an active set, which says the same of the sets it holds"
+
+[trust.requires]
+"SupportLedger::recovered" = "forall|i: int| 0 <= i < reports.len() ==> btree_set_inv(&(#[trigger] reports[i]).features)"
+"SupportLedger::reported" = "self.inv()"
+"SupportLedger::record" = "old(self).inv(), btree_set_inv(&report.features)"
+"SupportLedger::unanimous" = "self.inv()"
+"SupportLedger::missing" = "self.inv()"
+"ActiveFeatures::is_active" = "self.inv()"
+"ActiveFeatures::activate" = "old(self).inv(), ledger.inv()"
+"ActiveFeatures::admits" = "self.inv(), btree_set_inv(supported)"
+
+[[trust]]
+file = "crates/coord-consensus/src/feature.rs"
+kind = "precondition"
+why = "that the active set read from a record is one the standard library made"
+
+[trust.requires]
+"ActiveFeatures::recovered" = "btree_set_inv(&active)"
+
+[[trust]]
+file = "crates/coord-consensus/src/replay/proof.rs"
+kind = "external_type_specification"
+names = ["ReplayRefusal", "RetainedEvidence"]
+why = "what is published again, and why it is not, as they are declared"
+
+[[trust]]
+file = "crates/coord-consensus/src/speculation/proof.rs"
+kind = "external_type_specification"
+names = ["SpeculationRequest", "TentativeOutcome", "SpeculationMismatch"]
+why = "a tentative outcome, the request for one, and a mismatch, as they are declared"
+
+[[trust]]
+file = "crates/coord-consensus/src/speculation.rs"
+kind = "exec_allows_no_decreases_clause"
+names = ["release"]
+why = "the walk ends when its caller's iterator does, which no contract says of every iterator; what is released is proved whether it ends or not"
+
+[[trust]]
+file = "crates/coord-consensus/src/speculation.rs"
+kind = "precondition"
+why = "each asks for the invariant, which `new` establishes and every function that changes the state keeps, and the fields are private to the module"
+
+[trust.requires]
+"Speculation::set_bound" = "old(self).inv()"
+"Speculation::outcome" = "self.inv()"
+"Speculation::declined" = "self.inv()"
+"Speculation::released" = "self.inv()"
+"Speculation::next_request" = "self.inv()"
+"Speculation::record" = "old(self).inv()"
+"Speculation::decline" = "old(self).inv()"
+"Speculation::forget" = "old(self).inv()"
+"Speculation::reconcile" = "old(self).inv()"
+
+[[trust]]
+file = "crates/coord-consensus/src/learner/proof.rs"
+kind = "external_type_specification"
+names = ["LearningMode", "AppliedOutcome", "LearnError"]
+why = "the learning mode, what the materializer reports, and why it is refused, as they are declared"
+
+[[trust]]
+file = "crates/coord-consensus/src/learner.rs"
+kind = "precondition"
+why = "each asks that the set of commands learned fast is one the standard library made, which it is from `with_mode` on"
+
+[trust.requires]
+"Learner::set_mode" = "old(self).inv()"
+"Learner::learned_fast" = "self.inv()"
+
+[[trust]]
+file = "crates/coord-consensus/src/catch_up/proof.rs"
+kind = "external_type_specification"
+names = ["OwnExecution", "SinceBoot"]
+why = "what waits for a donor to confirm it, as it is declared"
