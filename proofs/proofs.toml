@@ -48,6 +48,8 @@ measured = [
     { file = "crates/coord-consensus/src/floor/proof.rs" },
     { file = "crates/coord-consensus/src/handoff.rs" },
     { file = "crates/coord-consensus/src/handoff/proof.rs" },
+    { file = "crates/coord-consensus/src/recovery.rs", unproved = ["SelectionRules", "SelectionCounts", "select", "select_with", "select_from", "select_decided", "select_ruled", "source_ballot", "select_counted", "decide_nothing", "decided_without_a_payload", "unordered_after", "components", "within_bound", "possible_fast_decisions"] },
+    { file = "crates/coord-consensus/src/recovery/proof.rs" },
     { file = "crates/coord-journal-api/src/frontier.rs", unproved = ["CheckpointPointerV1", "select_recovery_pointer", "AppliedFrontier"] },
     { file = "crates/coord-journal-api/src/frontier/proof.rs" },
     { file = "crates/coord-journal-api/src/head.rs", unproved = ["StreamPosition", "WrittenBytes"] },
@@ -1736,6 +1738,62 @@ new = """
         }
 """
 fails = ["handoff::resume"]
+
+# Recovery: a selection's entries are ordered by what they wait on.
+
+[[mutant]]
+name = "order-one-pass"
+what = "an entry goes in its dependency's pass whichever comes first by identity"
+crate = "coord-consensus"
+file = "recovery.rs"
+old = "let after = if d < c { at } else { at + 1 };"
+new = "let after = at;"
+fails = ["recovery::entry_order"]
+
+[[mutant]]
+name = "order-forgets-the-latest"
+what = "the last dependency placed gives the pass, not the latest"
+crate = "coord-consensus"
+file = "recovery.rs"
+old = "pass.insert(c, if so_far < after { after } else { so_far });"
+new = "pass.insert(c, after);"
+fails = ["recovery::entry_order"]
+
+[[mutant]]
+name = "order-too-early"
+what = "an entry is ready with one dependency unplaced"
+crate = "coord-consensus"
+file = "recovery.rs"
+old = "                if *left == 0 {\n"
+new = "                if *left <= 1 {\n"
+fails = ["recovery::entry_order"]
+
+[[mutant]]
+name = "order-hides-a-cycle"
+what = "a cycle is left out of the order and not reported"
+crate = "coord-consensus"
+file = "recovery.rs"
+old = "    if !stuck.is_empty() {\n        return Err(stuck);\n    }\n    let mut passes"
+new = "    let mut passes"
+fails = ["recovery::entry_order"]
+
+[[mutant]]
+name = "order-blames-one"
+what = "only entries that wait on two others are reported stuck"
+crate = "coord-consensus"
+file = "recovery.rs"
+old = "        if *left > 0 {\n"
+new = "        if *left > 1 {\n"
+fails = ["recovery::entry_order"]
+
+[[mutant]]
+name = "order-waits-on-others"
+what = "a dependency that is no entry is waited on"
+crate = "coord-consensus"
+file = "recovery.rs"
+old = "        if entries.contains_key(d) {\n            known.insert(*d);\n        }\n"
+new = "        known.insert(*d);\n"
+fails = ["recovery::entry_dependencies"]
 
 # The journal's frontiers and stream heads.
 

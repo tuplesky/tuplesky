@@ -24,7 +24,6 @@
 //! saw a different path, proves no fast decision happened. This is the
 //! Fast Paxos recovery rule instantiated for C2 (intersection of one
 //! member), not a generic phase priority.
-
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::vec::Vec;
 use core::cell::Cell;
@@ -34,12 +33,25 @@ use coord_types::CommandId;
 use coord_types::identity::Digest32;
 use coord_types::ids::{Ballot, ReplicaId, ReplicaIncarnation, StoreInstanceId};
 use serde::{Deserialize, Serialize};
+#[cfg(verus_keep_ghost)]
+use vstd::prelude::*;
 
 use crate::commands::{CommandRecord, NOTHING_ADMISSION, is_nothing};
 use crate::phase::Phase;
 use crate::quorum::BallotConfiguration;
 use crate::vote::same_set;
 
+#[cfg(verus_keep_ghost)]
+pub mod proof;
+#[cfg(verus_keep_ghost)]
+use proof::*;
+
+#[cfg(verus_keep_ghost)]
+verus! {
+
+broadcast use laws;
+
+} // verus!
 /// One command in a recovery report.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct ReportEntry {
@@ -305,6 +317,15 @@ pub const MAX_REPORT_ENTRIES: usize = max_report_entries(MAX_TABLE_CAPACITY);
 /// returned as `Err` with every entry that could not be ordered, the
 /// cycle and whatever depends on it, in identity order. Nothing is
 /// guessed: no order of a cycle keeps every member's dependencies.
+#[cfg_attr(verus_keep_ghost, verus_spec(r =>
+    requires
+        btree_map_inv(&decision.entries),
+    ensures
+        match r {
+            Ok(order) => is_order(decision.entries@, order@),
+            Err(stuck) => is_stuck(decision.entries@, stuck@),
+        },
+))]
 pub fn entry_order(decision: &SyncDecision) -> Result<Vec<CommandId>, Vec<CommandId>> {
     // The order is that of placing, pass after pass in identity order,
     // every entry whose entry dependencies are placed: an entry goes in
@@ -318,51 +339,303 @@ pub fn entry_order(decision: &SyncDecision) -> Result<Vec<CommandId>, Vec<Comman
     let mut unplaced: BTreeMap<CommandId, usize> = BTreeMap::new();
     let mut dependents: BTreeMap<CommandId, Vec<CommandId>> = BTreeMap::new();
     let mut ready: Vec<CommandId> = Vec::new();
-    for (c, e) in entries {
-        let deps: BTreeSet<CommandId> = e
-            .deps
-            .iter()
-            .filter(|d| entries.contains_key(d))
-            .copied()
-            .collect();
+    let listed = entries.iter();
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        lemma_listing(entries@, listed.remaining());
+        lemma_nothing_read(entries@, listed.remaining());
+    }
+    #[cfg_attr(verus_keep_ghost, verus_spec(iter =>
+        invariant
+            btree_map_inv(entries),
+            listing(entries@, iter.seq()),
+            btree_map_inv(&unplaced),
+            btree_map_inv(&dependents),
+            counted(
+                entries@, names(iter.seq().take(iter.index())).to_set(), unplaced@, dependents@, ready@,
+            ),
+            iter.index() == iter.seq().len()
+                ==> counted(entries@, entries@.dom(), unplaced@, dependents@, ready@),
+    ))]
+    for (c, e) in listed {
+        let deps = entry_dependencies(entries, &e.deps);
+        #[cfg(verus_keep_ghost)]
+        proof_decl! {
+            let ghost read = names(iter.seq().take(iter.index())).to_set();
+            let ghost (counts, under, waiting_on_none) = (unplaced@, dependents@, ready@);
+        }
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            lemma_named_next(entries@, iter.seq(), iter.index());
+        }
         if deps.is_empty() {
             ready.push(*c);
         }
         unplaced.insert(*c, deps.len());
-        for d in deps {
-            dependents.entry(d).or_default().push(*c);
-        }
-    }
-    let mut pass: BTreeMap<CommandId, usize> = BTreeMap::new();
-    while let Some(d) = ready.pop() {
-        let at = pass.get(&d).copied().unwrap_or(1);
-        pass.insert(d, at);
-        for c in dependents.remove(&d).unwrap_or_default() {
-            let after = if d < c { at } else { at + 1 };
-            let p = pass.entry(c).or_insert(1);
-            *p = (*p).max(after);
-            // Every dependent is an entry, and every entry was counted
-            // above. One that was not could not be placed.
-            let Some(left) = unplaced.get_mut(&c) else {
-                return Err(alloc::vec![c]);
-            };
-            *left -= 1;
-            if *left == 0 {
-                ready.push(c);
+        #[cfg_attr(verus_keep_ghost, verus_spec(iter =>
+            invariant
+                iter.seq().unref().to_set() == needs(entries@, *c),
+                iter.seq().unref().no_duplicates(),
+                btree_map_inv(&dependents),
+                !read.contains(*c),
+                lists_and(
+                    entries@, read, *c, iter.seq().unref().take(iter.index()).to_set(), dependents@,
+                ),
+                iter.index() == iter.seq().len()
+                    ==> lists_and(entries@, read, *c, needs(entries@, *c), dependents@),
+        ))]
+        for d in deps.iter() {
+            #[cfg(verus_keep_ghost)]
+            proof_decl! {
+                let ghost before = dependents@;
+            }
+            #[cfg(verus_keep_ghost)]
+            proof! {
+                lemma_take_next(iter.seq().unref(), iter.index());
+            }
+            if let Some(waiting) = dependents.get_mut(d) {
+                waiting.push(*c);
+            } else {
+                dependents.insert(*d, alloc::vec![*c]);
+            }
+            #[cfg(verus_keep_ghost)]
+            proof! {
+                assert(listed_under(dependents@, *d) =~= listed_under(before, *d).push(*c));
+                lemma_listed_one_more(
+                    entries@,
+                    read,
+                    *c,
+                    iter.seq().unref().take(iter.index()).to_set(),
+                    *d,
+                    before,
+                    dependents@,
+                );
             }
         }
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            lemma_one_more_counted(
+                entries@, read, *c, unplaced@[*c], counts, under, dependents@, waiting_on_none,
+            );
+            assert(counts.insert(*c, unplaced@[*c]) =~= unplaced@);
+        }
     }
-    let stuck: Vec<CommandId> = unplaced
-        .iter()
-        .filter(|(_, left)| **left > 0)
-        .map(|(c, _)| *c)
-        .collect();
+    #[cfg(verus_keep_ghost)]
+    proof_decl! {
+        let ghost mut placed: Seq<CommandId> = Seq::empty();
+    }
+    let mut pass: BTreeMap<CommandId, usize> = BTreeMap::new();
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        lemma_nothing_placed(entries@, unplaced@, dependents@, ready@);
+    }
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant
+            btree_map_inv(&unplaced),
+            btree_map_inv(&dependents),
+            btree_map_inv(&pass),
+            entries@.dom().len() <= usize::MAX,
+            placing(entries@, placed, unplaced@, dependents@, ready@, pass@),
+            ready@.len() > 0 ==> ready@ =~= ready@.drop_last().push(ready@.last()),
+        ensures
+            ready@.len() == 0,
+        decreases
+            entries@.dom().len() - placed.len(),
+    ))]
+    while let Some(d) = ready.pop() {
+        #[cfg(verus_keep_ghost)]
+        proof_decl! {
+            let ghost before = placed;
+        }
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            lemma_place(entries@, placed, unplaced@, dependents@, ready@.push(d), pass@);
+            assert(ready@.push(d).drop_last() =~= ready@);
+            placed = placed.push(d);
+        }
+        let at = match pass.get(&d) {
+            Some(at) => *at,
+            None => 1,
+        };
+        pass.insert(d, at);
+        let after_it = dependents.remove(&d).unwrap_or_default();
+        #[cfg_attr(verus_keep_ghost, verus_spec(iter =>
+            invariant
+                iter.seq().unref() == after_it@,
+                after_it@.no_duplicates(),
+                btree_map_inv(&unplaced),
+                btree_map_inv(&pass),
+                entries@.dom().len() <= usize::MAX,
+                1 <= at <= before.len() + 1,
+                at == pass_of(pass@, d),
+                placed == before.push(d),
+                placing_one(
+                    entries@, before, d, after_it@.take(iter.index()).to_set(),
+                    unplaced@, dependents@, ready@, pass@,
+                ),
+                forall|c: CommandId| #[trigger] after_it@.contains(c)
+                    <==> entries@.contains_key(c) && needs(entries@, c).contains(d),
+        ))]
+        for c in &after_it {
+            let c = *c;
+            #[cfg(verus_keep_ghost)]
+            proof_decl! {
+                    let ghost some = after_it@.take(iter.index()).to_set();
+                    let ghost (unplaced0, ready0, pass0) = (unplaced@, ready@, pass@);
+            }
+            #[cfg(verus_keep_ghost)]
+            proof! {
+                    assert(after_it@.contains(c));
+                    lemma_take_next(after_it@, iter.index());
+                    lemma_one_left(entries@, before, d, some, unplaced@, dependents@, ready@, pass@, c);
+            }
+            let after = if d < c { at } else { at + 1 };
+            let so_far = match pass.get(&c) {
+                Some(so_far) => *so_far,
+                None => 1,
+            };
+            pass.insert(c, if so_far < after { after } else { so_far });
+            if let Some(left) = unplaced.get_mut(&c) {
+                *left -= 1;
+                if *left == 0 {
+                    ready.push(c);
+                }
+            }
+            #[cfg(verus_keep_ghost)]
+            proof! {
+                lemma_one_told(
+                    entries@, before, d, some, unplaced0, dependents@, ready0, pass0, c,
+                    unplaced@[c], ready@, pass@[c],
+                );
+            }
+        }
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            assert(after_it@.take(after_it@.len() as int) =~= after_it@);
+            lemma_all_told(entries@, before, d, after_it@.to_set(), unplaced@, dependents@, ready@, pass@);
+        }
+    }
+    let mut stuck: Vec<CommandId> = Vec::new();
+    let listed = unplaced.iter();
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        lemma_listing(unplaced@, listed.remaining());
+    }
+    #[cfg_attr(verus_keep_ghost, verus_spec(iter =>
+        invariant
+            listing(unplaced@, iter.seq()),
+            still_unplaced(unplaced@, names(iter.seq()), iter.index(), stuck@),
+            iter.index() == iter.seq().len() ==> forall|c: CommandId| #[trigger] stuck@.contains(c)
+                <==> unplaced@.contains_key(c) && unplaced@[c] > 0,
+    ))]
+    for (c, left) in listed {
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            lemma_named_next(unplaced@, iter.seq(), iter.index());
+            lemma_one_more_stuck(unplaced@, names(iter.seq()), iter.index(), stuck@);
+            assert(unplaced@.contains_key(*c));
+        }
+        if *left > 0 {
+            stuck.push(*c);
+        }
+    }
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        assert(ready@ =~= Seq::empty());
+        lemma_stuck(entries@, placed, unplaced@, dependents@, pass@, stuck@);
+    }
     if !stuck.is_empty() {
         return Err(stuck);
     }
-    let mut order: Vec<(usize, CommandId)> = pass.into_iter().map(|(c, p)| (p, c)).collect();
-    order.sort_unstable();
-    Ok(order.into_iter().map(|(_, c)| c).collect())
+    let mut passes: Vec<(usize, CommandId)> = Vec::with_capacity(pass.len());
+    let listed = pass.iter();
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        lemma_listing(pass@, listed.remaining());
+    }
+    #[cfg_attr(verus_keep_ghost, verus_spec(iter =>
+        invariant
+            listing(pass@, iter.seq()),
+            passes@ =~= iter.seq().take(iter.index()).map_values(|cp: (&CommandId, &usize)| (*cp.1, *cp.0)),
+            iter.index() == iter.seq().len() ==> collected(pass@, passes@),
+    ))]
+    for (c, p) in listed {
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            if iter.index() + 1 == iter.seq().len() {
+                assert(iter.seq().take(iter.index() + 1) =~= iter.seq());
+                lemma_collected(
+                    pass@,
+                    iter.seq(),
+                    iter.seq().map_values(|cp: (&CommandId, &usize)| (*cp.1, *cp.0)),
+                );
+                assert(passes@.push((*p, *c)) =~= iter.seq().map_values(
+                    |cp: (&CommandId, &usize)| (*cp.1, *cp.0),
+                ));
+            }
+        }
+        passes.push((*p, *c));
+    }
+    #[cfg(verus_keep_ghost)]
+    proof_decl! {
+        let ghost unsorted = passes@;
+    }
+    passes.sort_unstable();
+    let mut order = Vec::with_capacity(passes.len());
+    #[cfg_attr(verus_keep_ghost, verus_spec(iter =>
+        invariant
+            iter.seq().unref() == passes@,
+            order@ =~= commands_of(passes@.take(iter.index())),
+    ))]
+    for (_, c) in &passes {
+        order.push(*c);
+    }
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        assert(passes@.take(passes@.len() as int) =~= passes@);
+        lemma_sorted_is_order(entries@, placed, pass@, unsorted, passes@);
+    }
+    Ok(order)
+}
+
+/// The dependencies in `deps` that are entries themselves, each once.
+#[cfg_attr(verus_keep_ghost, verus_spec(r =>
+    requires
+        btree_map_inv(entries),
+    ensures
+        btree_set_inv(&r),
+        r@ == deps@.to_set().intersect(entries@.dom()),
+))]
+fn entry_dependencies(
+    entries: &BTreeMap<CommandId, SyncEntry>,
+    deps: &[CommandId],
+) -> BTreeSet<CommandId> {
+    let mut known = BTreeSet::new();
+    #[cfg_attr(verus_keep_ghost, verus_spec(iter =>
+        invariant
+            iter.seq().unref() == deps@,
+            btree_map_inv(entries),
+            btree_set_inv(&known),
+            known@ == deps@.take(iter.index()).to_set().intersect(entries@.dom()),
+    ))]
+    for d in deps {
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            lemma_take_next(deps@, iter.index());
+        }
+        if entries.contains_key(d) {
+            known.insert(*d);
+        }
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            assert(known@ =~= deps@.take(iter.index() + 1).to_set().intersect(entries@.dom()));
+        }
+    }
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        assert(deps@.take(deps@.len() as int) =~= deps@);
+    }
+    known
 }
 
 /// Select the Sync result from `reports` for the ballot of `config`.
