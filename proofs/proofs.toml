@@ -57,6 +57,14 @@ measured = [
     { file = "crates/coord-consensus/src/commands.rs", unproved = [] },
     { file = "crates/coord-consensus/src/commands/proof.rs" },
     { file = "crates/coord-consensus/src/index.rs" },
+    { file = "crates/coord-consensus/src/summary.rs", unproved = ["MAX_REPORT_PAGES", "MAX_PAGE_ENTRIES", "MAX_PAGE_ASK", "ServedReport", "ReportPage", "report_digest", "page_digest", "PageError", "paginate", "ReportAssembler", "HistoryMaps"] },
+    { file = "crates/coord-consensus/src/summary/proof.rs" },
+    { file = "crates/coord-consensus/src/forgetting.rs", unproved = [] },
+    { file = "crates/coord-consensus/src/forgetting/proof.rs" },
+    { file = "crates/coord-consensus/src/leader/history.rs", unproved = [] },
+    { file = "crates/coord-consensus/src/leader/history/proof.rs" },
+    { file = "crates/coord-consensus/src/follower/history.rs", unproved = [] },
+    { file = "crates/coord-consensus/src/follower/history/proof.rs" },
     { file = "crates/coord-journal-api/src/frontier.rs", unproved = ["CheckpointPointerV1", "select_recovery_pointer", "AppliedFrontier"] },
     { file = "crates/coord-journal-api/src/frontier/proof.rs" },
     { file = "crates/coord-journal-api/src/head.rs", unproved = ["StreamPosition", "WrittenBytes"] },
@@ -3074,3 +3082,648 @@ new = """
             Some(_) => Some(Vec::new()),
             None if self.history.contains(command) => Some(Vec::new()),"""
 fails = ["commands::CommandTable::deps_of"]
+
+# What both machines keep of a command beside the table (task-d139): the
+# ledger of durable records, and when a forgotten command's history is dropped.
+
+[[mutant]]
+name = "ledger-slab-older-write-wins"
+what = "a completion of an older batch replaces what a later one wrote"
+crate = "coord-consensus"
+file = "summary.rs"
+old = "            Some(seen) => seen > journal_seq,"
+new = "            Some(_) => false,"
+fails = ["summary::LedgerSlab::apply_durable"]
+
+[[mutant]]
+name = "ledger-slab-equal-write-lost"
+what = "the second record a batch writes for a command is dropped"
+crate = "coord-consensus"
+file = "summary.rs"
+old = "            Some(seen) => seen > journal_seq,"
+new = "            Some(seen) => seen >= journal_seq,"
+fails = ["summary::LedgerSlab::apply_durable"]
+
+[[mutant]]
+name = "ledger-slab-removal-drops-the-sequence"
+what = "a removal leaves no trace of when it was"
+crate = "coord-consensus"
+file = "summary.rs"
+old = "        self.place(command, record, Some(journal_seq));"
+new = "        if record.is_some() { self.place(command, record, Some(journal_seq)); } else { self.place(command, record, None); }"
+fails = ["summary::LedgerSlab::apply_durable"]
+
+[[mutant]]
+name = "ledger-slab-restored-loses-the-sequence"
+what = "setting a record forgets which batch wrote the command"
+crate = "coord-consensus"
+file = "summary.rs"
+old = """
+        let sequence = self.sequence(&command);
+        self.place(command, Some(record), sequence);"""
+new = "        self.place(command, Some(record), None);"
+fails = ["summary::LedgerSlab::set_record"]
+
+[[mutant]]
+name = "ledger-slab-count-replaced"
+what = "replacing a record counts it twice"
+crate = "coord-consensus"
+file = "summary.rs"
+old = """
+                if self.slots[slot].record.is_some() {
+                    self.records -= 1;
+                }
+"""
+new = ""
+fails = ["summary::LedgerSlab::place"]
+
+[[mutant]]
+name = "ledger-slab-moved-slot-lost"
+what = "the slot that takes a removed one's place is no longer found"
+crate = "coord-consensus"
+file = "summary.rs"
+old = "            self.index.insert(moved.command, slot);\n"
+new = ""
+fails = ["summary::LedgerSlab::remove_at"]
+
+[[mutant]]
+name = "ledger-slab-sweep-skips-a-slot"
+what = "a sweep passes over the slot that took a removed one's place"
+crate = "coord-consensus"
+file = "summary.rs"
+old = """
+                self.remove_at(slot);
+            }
+        }"""
+new = """
+                self.remove_at(slot);
+                slot += 1;
+            }
+        }"""
+fails = ["summary::LedgerSlab::retain"]
+
+[[mutant]]
+name = "ledger-slab-unsorted"
+what = "a walk of the records is in the order of the slots"
+crate = "coord-consensus"
+file = "summary.rs"
+old = "        sorted.sort_unstable_by_key(key);\n"
+new = ""
+fails = ["summary::LedgerSlab::sorted"]
+
+[[mutant]]
+name = "ledger-stage-replaces"
+what = "a batch that writes a second record forgets the first"
+crate = "coord-consensus"
+file = "summary.rs"
+old = """
+            Some(batch) => batch.push((command, record)),
+            None => {
+                self.staged.insert"""
+new = """
+            Some(batch) => *batch = alloc::vec![(command, record)],
+            None => {
+                self.staged.insert"""
+fails = ["summary::DurableLedger::stage"]
+
+[[mutant]]
+name = "ledger-durable-keeps-removals"
+what = "a removal made durable is not applied"
+crate = "coord-consensus"
+file = "summary.rs"
+old = "            self.records.apply_durable(*command, journal_seq, None);\n"
+new = ""
+fails = ["summary::DurableLedger::durable"]
+
+[[mutant]]
+name = "ledger-durable-leaves-the-removals-staged"
+what = "a durable batch's removals stay in flight"
+crate = "coord-consensus"
+file = "summary.rs"
+old = "        let removed = self.removals.remove(&barrier).unwrap_or_default();"
+new = "        let removed = match self.removals.get(&barrier) { Some(r) => r.clone(), None => Vec::new() };"
+fails = ["summary::DurableLedger::durable"]
+
+[[mutant]]
+name = "ledger-failed-keeps-the-batch"
+what = "a failed batch stays in flight"
+crate = "coord-consensus"
+file = "summary.rs"
+old = "        let rows = self.staged.remove(&barrier).unwrap_or_default();"
+new = "        let rows = match self.staged.get(&barrier) { Some(r) => r.clone(), None => Vec::new() };"
+fails = ["summary::DurableLedger::failed_rows"]
+
+[[mutant]]
+name = "ledger-failed-keeps-the-removals"
+what = "a failed batch's removals stay in flight"
+crate = "coord-consensus"
+file = "summary.rs"
+old = """
+        self.removals.remove(&barrier);
+        let rows"""
+new = "        let rows"
+fails = ["summary::DurableLedger::failed_rows"]
+
+[[mutant]]
+name = "ledger-first-of-batch"
+what = "a completion names the batch's last command, not its first"
+crate = "coord-consensus"
+file = "summary.rs"
+old = "        Some(batch[0].0)"
+new = "        Some(batch[batch.len() - 1].0)"
+fails = ["summary::first_command"]
+
+[[mutant]]
+name = "ledger-newest-prefers-durable"
+what = "the durable record hides a newer one in flight"
+crate = "coord-consensus"
+file = "summary.rs"
+old = """
+        match self.staged_newest(command) {
+            Some(record) => Some(record),
+            None => self.records.get(command),
+        }"""
+new = """
+        match self.records.get(command) {
+            Some(record) => Some(record),
+            None => self.staged_newest(command),
+        }"""
+fails = ["summary::DurableLedger::newest"]
+
+[[mutant]]
+name = "ledger-newest-first-batch"
+what = "the newest record in flight is the oldest batch's"
+crate = "coord-consensus"
+file = "summary.rs"
+old = "                newest = Some(record);"
+new = "                if newest.is_none() { newest = Some(record); }"
+fails = ["summary::DurableLedger::staged_newest"]
+
+[[mutant]]
+name = "ledger-last-write-first"
+what = "a batch's last write of a command is read as its first"
+crate = "coord-consensus"
+file = "summary.rs"
+old = "    let mut at = batch.len();"
+new = "    let mut at = if batch.len() > 1 { 1 } else { batch.len() };"
+fails = ["summary::last_write_of"]
+
+[[mutant]]
+name = "ledger-in-flight-first-wins"
+what = "the records in flight show an older batch's write"
+crate = "coord-consensus"
+file = "summary.rs"
+old = "                out.insert(*command, record);"
+new = "                if !out.contains_key(command) { out.insert(*command, record); }"
+fails = ["summary::DurableLedger::in_flight_records"]
+
+[[mutant]]
+name = "ledger-written-forgets-in-flight"
+what = "a command whose only record is in flight reads as unwritten"
+crate = "coord-consensus"
+file = "summary.rs"
+old = "        self.records.contains_key(command) || self.staged_newest(command).is_some()"
+new = "        self.records.contains_key(command)"
+fails = ["summary::DurableLedger::written"]
+
+[[mutant]]
+name = "ledger-outstanding-misses-removals"
+what = "a batch that only removes is not outstanding"
+crate = "coord-consensus"
+file = "summary.rs"
+old = """
+            if !self.staged.contains_key(b) {
+                out.push(*b);
+            }"""
+new = ""
+fails = ["summary::DurableLedger::outstanding"]
+
+[[mutant]]
+name = "ledger-reports-a-placeholder"
+what = "a report names a command whose payload is not durable"
+crate = "coord-consensus"
+file = "summary.rs"
+old = """
+            if record.payload.is_some() {
+                entries.push"""
+new = """
+            if record.payload.is_some() || record.synced_seq.is_some() {
+                entries.push"""
+fails = ["summary::DurableLedger::report"]
+
+[[mutant]]
+name = "ledger-report-phase"
+what = "a report says that every command is only accepted"
+crate = "coord-consensus"
+file = "summary.rs"
+old = "                    phase: record.phase,\n"
+new = "                    phase: crate::phase::Phase::Accept,\n"
+fails = ["summary::DurableLedger::report"]
+
+[[mutant]]
+name = "ledger-take-unforgotten"
+what = "a command is taken from the queue before the table forgets it"
+crate = "coord-consensus"
+file = "summary.rs"
+old = "            if queued == 0 || !forgotten(&self.forget_queue[0]) {"
+new = "            if queued == 0 {"
+fails = ["summary::DurableLedger::take_forgotten"]
+
+[[mutant]]
+name = "ledger-take-none"
+what = "the queue never gives up a forgotten command"
+crate = "coord-consensus"
+file = "summary.rs"
+old = "            if queued == 0 || !forgotten(&self.forget_queue[0]) {"
+new = "            if queued == 0 || forgotten(&self.forget_queue[0]) || true {"
+fails = ["summary::DurableLedger::take_forgotten"]
+
+[[mutant]]
+name = "ledger-let-go-not-owed"
+what = "a command the queue lets go is owed to no sweep"
+crate = "coord-consensus"
+file = "summary.rs"
+old = """
+                self.owed.push_back(command);
+            }
+"""
+new = "            }\n"
+fails = ["summary::DurableLedger::take_forgotten"]
+
+[[mutant]]
+name = "ledger-queue-unbounded"
+what = "the queue grows past its bound"
+crate = "coord-consensus"
+file = "summary.rs"
+old = "        while self.forget_queue.len() > bound {"
+new = "        while self.forget_queue.len() > bound && self.forget_queue.len() > limit {"
+fails = ["summary::DurableLedger::take_forgotten"]
+
+[[mutant]]
+name = "ledger-owed-sweep-first"
+what = "the sweep owed waits for the first command let go, not the last"
+crate = "coord-consensus"
+file = "summary.rs"
+old = "            owed => Some(&self.owed[owed - 1]),"
+new = "            _ => Some(&self.owed[0]),"
+fails = ["summary::DurableLedger::owed_sweep"]
+
+[[mutant]]
+name = "ledger-sweep-clears-what-is-owed"
+what = "a sweep clears a command it keeps from what is owed"
+crate = "coord-consensus"
+file = "summary.rs"
+old = """
+                if kept {
+                    self.owed"""
+new = """
+                if kept && false {
+                    self.owed"""
+fails = ["summary::DurableLedger::retain"]
+
+[[mutant]]
+name = "ledger-sweep-keeps-bare-keys"
+what = "a sweep keeps the bare binding of a forgotten command"
+crate = "coord-consensus"
+file = "summary.rs"
+old = "-> bool { keep(command) }"
+new = "-> bool { keep(command) || true }"
+fails = ["summary::DurableLedger::retain"]
+
+[[mutant]]
+name = "ledger-forget-keeps-the-key"
+what = "forgetting a command leaves its bare binding"
+crate = "coord-consensus"
+file = "summary.rs"
+old = """
+        self.records.remove(command);
+        self.bare_bindings.remove(command)
+"""
+new = """
+        self.records.remove(command);
+        None
+"""
+fails = ["summary::DurableLedger::forget"]
+
+[[mutant]]
+name = "ledger-sweep-never-due-by-executions"
+what = "executions alone never bring a sweep"
+crate = "coord-consensus"
+file = "summary.rs"
+old = "            && (len - self.swept_at).saturating_add(self.executed_since) > self.swept_at / 2"
+new = "            && (len - self.swept_at) > self.swept_at / 2"
+fails = ["summary::DurableLedger::sweep_due"]
+
+[[mutant]]
+name = "ledger-swept-keeps-the-count"
+what = "a sweep does not start the count of executions again"
+crate = "coord-consensus"
+file = "summary.rs"
+old = """
+        self.executed_since = 0;
+        self.sweeps"""
+new = "        self.sweeps"
+fails = ["summary::DurableLedger::swept"]
+
+[[mutant]]
+name = "history-unbinds-another"
+what = "forgetting a command unbinds a key that another command holds"
+crate = "coord-consensus"
+file = "forgetting.rs"
+old = "        Some(bound) => *bound == command,"
+new = "        Some(_) => true,"
+fails = ["forgetting::unbind"]
+
+[[mutant]]
+name = "history-forget-keeps-served"
+what = "a forgotten command's payload is still served"
+crate = "coord-consensus"
+file = "forgetting.rs"
+old = "    served.remove(&command);\n"
+new = ""
+fails = ["forgetting::forget_shared"]
+
+[[mutant]]
+name = "history-forget-keeps-votes"
+what = "a forgotten command's votes are kept"
+crate = "coord-consensus"
+file = "forgetting.rs"
+old = "    votes.remove(&command);\n"
+new = ""
+fails = ["forgetting::forget_shared"]
+
+[[mutant]]
+name = "history-forget-keeps-the-binding"
+what = "a forgotten command's retry key stays bound to it"
+crate = "coord-consensus"
+file = "forgetting.rs"
+old = "            unbind(bindings, payload.retry_key, command);\n"
+new = ""
+fails = ["forgetting::forget_shared"]
+
+[[mutant]]
+name = "history-sweep-keeps-payloads"
+what = "a sweep keeps the payloads of forgotten commands"
+crate = "coord-consensus"
+file = "forgetting.rs"
+old = "    keep_unforgotten(payloads, table);\n"
+new = ""
+fails = ["forgetting::sweep_shared"]
+
+[[mutant]]
+name = "history-sweep-not-noted"
+what = "a sweep is not counted, so the next is due at once"
+crate = "coord-consensus"
+file = "forgetting.rs"
+old = "    ledger.swept();\n"
+new = ""
+fails = ["forgetting::sweep_shared"]
+
+[[mutant]]
+name = "history-sweep-takes-the-rest"
+what = "a sweep drops the payloads of the commands the table holds"
+crate = "coord-consensus"
+file = "forgetting.rs"
+old = """
+fn keep_unforgotten<V>(map: &mut BTreeMap<CommandId, V>, table: &CommandTable) {
+    keep_in_map(
+        map,
+        specified!((r: bool => ensures r == !table@.is_forgotten(*c))
+            |c: &CommandId, _v: &V| -> bool { !table.forgotten(c) }),
+    );
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        assert(map@ =~= unforgotten(table@, old(map)@));
+    }"""
+new = """
+fn keep_unforgotten<V>(map: &mut BTreeMap<CommandId, V>, table: &CommandTable) {
+    keep_in_map(
+        map,
+        specified!((r: bool => ensures r == !table@.is_forgotten(*c))
+            |c: &CommandId, _v: &V| -> bool { table.forgotten(c) }),
+    );
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        assert(map@ =~= unforgotten(table@, old(map)@));
+    }"""
+fails = ["forgetting::keep_unforgotten"]
+
+[[mutant]]
+name = "history-owed-sweep-ignored"
+what = "a sweep owed is not run"
+crate = "coord-consensus"
+file = "forgetting.rs"
+old = "    owed || ledger.sweep_due(threshold)"
+new = "    ledger.sweep_due(threshold)"
+fails = ["forgetting::sweep_due"]
+
+[[mutant]]
+name = "history-waiter-set-kept-empty"
+what = "a wait on a command that nothing held waits on is kept"
+crate = "coord-consensus"
+file = "forgetting.rs"
+old = "                on.is_empty()\n"
+new = "                false\n"
+fails = ["forgetting::keep_waiting"]
+
+[[mutant]]
+name = "history-wakes-the-departed"
+what = "a proposal no longer held is to be looked at again"
+crate = "coord-consensus"
+file = "forgetting.rs"
+old = """
+        if held.contains_key(c) {
+            set.insert(*c);
+        }"""
+new = "        set.insert(*c);"
+fails = ["forgetting::add_held"]
+
+[[mutant]]
+name = "history-reports-the-forgotten"
+what = "a report names a command that the table has forgotten"
+crate = "coord-consensus"
+file = "forgetting.rs"
+old = "        if !table.forgotten(&entry.command) {"
+new = "        if !table.forgotten(&entry.command) || entry.payload_present {"
+fails = ["forgetting::leave_out_forgotten"]
+
+[[mutant]]
+name = "follower-forget-keeps-the-adoption"
+what = "a forgotten command stays adopted"
+crate = "coord-consensus"
+file = "follower/history.rs"
+old = """
+        drop_adoption(
+            &mut self.adopted,
+            &mut self.adopted_lacking,
+            &mut self.frontier_ready,
+            command,
+        );
+"""
+new = ""
+fails = ["follower::history::History::forget_one"]
+
+[[mutant]]
+name = "follower-forget-keeps-the-frontier"
+what = "a forgotten adoption stays in the index of what may commit"
+crate = "coord-consensus"
+file = "follower/history.rs"
+old = "        ready.remove(&(seqnum, command));\n"
+new = ""
+fails = ["follower::history::drop_adoption"]
+
+[[mutant]]
+name = "follower-forget-no-second-look"
+what = "held proposals that waited on a forgotten command are not looked at again"
+crate = "coord-consensus"
+file = "follower/history.rs"
+old = """
+        wake_held(
+            &mut self.held_check,
+            &mut self.held_waiters,
+            waiting.held,
+            command,
+        );
+"""
+new = ""
+fails = ["follower::history::History::look_again"]
+
+[[mutant]]
+name = "follower-forget-sync-not-reread"
+what = "a Sync that waits on a forgotten payload is not told"
+crate = "coord-consensus"
+file = "follower/history.rs"
+old = "        self.note_sync(command, waiting);\n"
+new = ""
+fails = ["follower::history::History::look_again"]
+
+[[mutant]]
+name = "follower-held-lacks-a-kept-payload"
+what = "a held proposal whose payload is kept reads as lacking it"
+crate = "coord-consensus"
+file = "follower/history.rs"
+old = "    if held.contains_key(&command) && !kept.contains_key(&command) {"
+new = "    if held.contains_key(&command) {"
+fails = ["follower::history::lack_held"]
+
+[[mutant]]
+name = "follower-forget-one-only"
+what = "of the commands the queue gives up, the first alone is forgotten"
+crate = "coord-consensus"
+file = "follower/history.rs"
+old = "            self.forget_one(c, waiting);\n"
+new = """
+            if self.payloads.contains_key(&c) {
+                self.forget_one(c, waiting);
+            }
+"""
+fails = ["follower::history::History::forget_in_order"]
+
+[[mutant]]
+name = "follower-sweep-not-run"
+what = "a sweep that is due does not run"
+crate = "coord-consensus"
+file = "follower/history.rs"
+old = """
+        if due {
+            self.sweep(waiting);"""
+new = """
+        if due && threshold == 0 {
+            self.sweep(waiting);"""
+fails = ["follower::history::History::forget"]
+
+[[mutant]]
+name = "follower-forgets-nothing-in-order"
+what = "an execution drops no forgotten command from the front of the queue"
+crate = "coord-consensus"
+file = "follower/history.rs"
+old = "        self.forget_in_order(waiting, threshold);\n"
+new = ""
+fails = ["follower::history::History::forget"]
+
+[[mutant]]
+name = "follower-sweep-keeps-adoptions"
+what = "a sweep keeps the adoptions of forgotten commands"
+crate = "coord-consensus"
+file = "follower/history.rs"
+old = "        keep_unforgotten_indexed(&mut self.adopted, table);\n"
+new = ""
+fails = ["follower::history::History::sweep"]
+
+[[mutant]]
+name = "follower-nothing-lacks-a-payload"
+what = "a command held as nothing reads as lacking its payload"
+crate = "coord-consensus"
+file = "follower/history.rs"
+old = "            if !self.payloads.contains_key(c) && !adopted_as_nothing(table, c) {"
+new = "            if !self.payloads.contains_key(c) {"
+fails = ["follower::history::History::adopted_without_payload"]
+
+[[mutant]]
+name = "history-durable-through"
+what = "the table is told that the executions past the journal are the durable ones"
+crate = "coord-consensus"
+file = "forgetting.rs"
+old = "    table.executions_durable_except(undurable);\n"
+new = "    table.executions_durable_except(position.get());\n"
+fails = ["forgetting::executions_durable_through"]
+
+[[mutant]]
+name = "leader-sweep-not-run"
+what = "a sweep that is due does not run at a leader"
+crate = "coord-consensus"
+file = "leader/history.rs"
+old = """
+        if due {
+            self.sweep(table);"""
+new = """
+        if due && threshold == 0 {
+            self.sweep(table);"""
+fails = ["leader::history::History::forget"]
+
+[[mutant]]
+name = "leader-forgets-one-at-a-time"
+what = "an execution drops one forgotten command at most, so a queue that fell behind never catches up"
+crate = "coord-consensus"
+file = "leader/history.rs"
+old = "take_forgotten(&mut self.ledger, table, FORGET_PER_EXECUTION, threshold)"
+new = "take_forgotten(&mut self.ledger, table, 1, threshold)"
+fails = ["leader::history::History::forget_in_order"]
+
+[[mutant]]
+name = "leader-forget-keeps-the-barrier"
+what = "a forgotten proposal is still found by its barrier"
+crate = "coord-consensus"
+file = "leader/history.rs"
+old = "            unbind(&mut self.by_barrier, proposal.barrier, command);\n"
+new = ""
+fails = ["leader::history::History::forget_one"]
+
+[[mutant]]
+name = "leader-forget-keeps-held-back"
+what = "a forgotten proposal stays held back"
+crate = "coord-consensus"
+file = "leader/history.rs"
+old = """
+            self.held_back.remove(&(proposal.seqnum, command));
+        """
+new = "        "
+fails = ["leader::history::History::forget_one"]
+
+[[mutant]]
+name = "leader-sweep-keeps-unsettled"
+what = "a sweep keeps forgotten proposals among the unsettled"
+crate = "coord-consensus"
+file = "leader/history.rs"
+old = "        keep_naming(&mut self.unsettled, &self.proposals);\n"
+new = ""
+fails = ["leader::history::History::sweep"]
+
+[[mutant]]
+name = "leader-forgets-the-table-s"
+what = "a sweep of the leader's relays looks at the wrong set"
+crate = "coord-consensus"
+file = "leader/history.rs"
+old = "        keep_among(&mut self.relayed, &self.answer_on_release);\n"
+new = "        keep_recorded(&mut self.relayed, table);\n"
+fails = ["leader::history::History::sweep"]

@@ -182,14 +182,20 @@ why = "the votes, and what is learned, as they are declared"
 [[trust]]
 file = "crates/coord-consensus/src/trusted.rs"
 kind = "trusted"
-sha256 = { module = "3b9fa270abf1934694e3c6c2baff88eb71a2b62a13924a1a601c716d9b8ab2c7" }
+sha256 = { module = "ccf45ae09081356acfef7f0e00f1b54be047c12ce7757930da40db5662e8557b" }
 why = "what the proofs assume of a digest and of a sort; nothing in it says that a digest has no collisions"
 
 [[trust]]
 file = "crates/coord-consensus/src/trusted.rs"
 kind = "external_type_specification"
-names = ["HashDomain"]
-why = "the digest domains, as they are declared"
+names = ["HashDomain", "AdmissionFacts"]
+why = "the digest domains, as they are declared, and the facts a verifier attested, of which a proof knows only that they are"
+
+[[trust]]
+file = "crates/coord-consensus/src/trusted.rs"
+kind = "external_body"
+names = ["ExAdmissionFacts"]
+why = "no proof reads what a payload's record says of its admission"
 
 [[trust]]
 file = "crates/coord-consensus/src/trusted.rs"
@@ -466,10 +472,9 @@ why = "a recovery report, a Sync's decision and what is held between them, as th
 [[trust]]
 file = "crates/coord-consensus/src/commands.rs"
 kind = "differs"
-why = "the macro gives a closure its contract, which stable Rust takes no attribute for: a build reads the closure alone; the three functions are three debug assertions, which only a build reads, of what the invariant or the function's own test says"
+why = "the three functions are three debug assertions, which only a build reads, of what the invariant or the function's own test says"
 
 [trust.sha256]
-"macro_rules! specified { (($($spec:tt)*) $($closure:tt)" = "a84347aee42543c2ad84090a4bfde86285ac7238f8c170687b60027e8c1cf6c5"
 "CommandTable::in_accept" = "8e7f00443cfafbf484bc61ddd0aabe57051c7f1395f621c4403e1b74da9fbe52"
 "CommandTable::commit_accepted" = "2e9b7c5363a07d8196981ecac372fd82aa308e7b1cfd8d681a7c42bd4cb9f938"
 "CommandTable::executions_durable_except" = "a7445749144c6ee9e869bc7e5ddd3317ce054e39f251387ff023e88a425417f5"
@@ -547,8 +552,8 @@ why = "what an initialization is asked for and answers, and why it or a retireme
 [[trust]]
 file = "crates/coord-consensus/src/index.rs"
 kind = "trusted"
-sha256 = { module = "88a6f767d1008ece2c0ed87686fcb5b1821f01b5d10fc7f18439e2b21b021774" }
-why = "a map and a set by a command's identity, and a map by a conflict key: each is one collection of hashbrown or the standard library and each function one call of it, and what is assumed is that a map is a map"
+sha256 = { module = "cbca3232434e07182ce032bd0314eb54787160babe9e1a25906bce84a9891a10" }
+why = "a map and a set by a command's identity, a map by a conflict key, and `retain` of the standard library's map and set: each is one collection of hashbrown or the standard library and each function one call of it, and what is assumed is that a map is a map, and that `retain` asks once about each key"
 
 [[trust]]
 file = "crates/coord-consensus/src/index.rs"
@@ -559,7 +564,7 @@ why = "what each holds, which the contracts of its functions define"
 [[trust]]
 file = "crates/coord-consensus/src/index.rs"
 kind = "external_body"
-names = ["CommandMap", "CommandSet", "KeyMap", "same_key", "CommandMap<V>::new", "CommandMap<V>::get", "CommandMap<V>::get_mut", "CommandMap<V>::contains_key", "CommandMap<V>::insert", "CommandMap<V>::remove", "CommandMap<V>::len", "CommandSet::new", "CommandSet::contains", "CommandSet::insert", "CommandSet::remove", "CommandSet::is_empty", "CommandSet::to_vec", "KeyMap<V>::new", "KeyMap<V>::get", "KeyMap<V>::get_mut", "KeyMap<V>::insert", "KeyMap<V>::into_entries", "KeyMap<V>::values", "<CommandMap<V> as Clone>::clone", "<CommandSet as Clone>::clone", "<KeyMap<V> as Clone>::clone"]
+names = ["CommandMap", "CommandSet", "KeyMap", "keep_in_map", "keep_in_set", "same_key", "CommandMap<V>::new", "CommandMap<V>::get", "CommandMap<V>::get_mut", "CommandMap<V>::contains_key", "CommandMap<V>::insert", "CommandMap<V>::remove", "CommandMap<V>::commands", "CommandMap<V>::clear", "CommandMap<V>::keep", "CommandMap<V>::len", "CommandSet::new", "CommandSet::contains", "CommandSet::insert", "CommandSet::remove", "CommandSet::is_empty", "CommandSet::to_vec", "KeyMap<V>::new", "KeyMap<V>::get", "KeyMap<V>::get_mut", "KeyMap<V>::insert", "KeyMap<V>::into_entries", "KeyMap<V>::values", "<CommandMap<V> as Clone>::clone", "<CommandSet as Clone>::clone", "<KeyMap<V> as Clone>::clone"]
 why = "their fields are hashbrown's and the standard library's collections, and their bodies are calls of those; vstd has no contract for the first, nor for the order or the `==` of byte strings"
 
 [[trust]]
@@ -567,6 +572,143 @@ file = "crates/coord-consensus/src/digest.rs"
 kind = "trusted"
 sha256 = { module = "95a37af9a512fc68707926221e8499434a4a11d4a371e5ee47ba8ffe876c168c" }
 why = "the hasher and the maps index.rs is made of, which code taken on trust may use only if it is too; no proof reads them, and what hashbrown asks of a hasher, that equal keys hash alike, holds since each map keeps its key"
+
+[[trust]]
+file = "crates/coord-consensus/src/index.rs"
+kind = "precondition"
+why = "that the map or the set is one the standard library made, and that the question can be asked of everything it holds, which a closure that does not panic can answer"
+
+[trust.requires]
+keep_in_map = "btree_map_inv(old(map)), forall|k: K| #[trigger] old(map)@.contains_key(k) ==> keep.requires((&k, &old(map)@[k]))"
+keep_in_set = "btree_set_inv(old(set)), forall|t: T| #[trigger] old(set)@.contains(t) ==> keep.requires((&t,))"
+"CommandMap<V>::keep" = "forall|c: CommandId| #[trigger] old(self)@.contains_key(c) ==> keep.requires((&c, &old(self)@[c]))"
+
+[[trust]]
+file = "crates/coord-consensus/src/lib.rs"
+kind = "differs"
+why = "the macro gives a closure its contract, which stable Rust takes no attribute for: a build reads the closure alone"
+
+[trust.sha256]
+"macro_rules! specified { (($($spec:tt)*) $($closure:tt)" = "a84347aee42543c2ad84090a4bfde86285ac7238f8c170687b60027e8c1cf6c5"
+
+[[trust]]
+file = "crates/coord-consensus/src/summary.rs"
+kind = "precondition"
+why = "each asks for the ledger's invariant, which `new` and `restore` establish and every function that changes the ledger keeps, and the fields are private to the module; two ask for the table's too"
+
+[trust.requires]
+"DurableLedger::stage" = "old(self).inv()"
+"DurableLedger::durable" = "old(self).inv()"
+"DurableLedger::failed" = "old(self).inv()"
+"DurableLedger::failed_rows" = "old(self).inv()"
+"DurableLedger::durable_noting" = "old(self).inv(), old(table).inv()"
+"DurableLedger::failed_noting" = "old(self).inv(), old(table).inv()"
+"DurableLedger::staged_commands" = "self.inv()"
+"DurableLedger::newest" = "self.inv()"
+"DurableLedger::record" = "self.inv()"
+"DurableLedger::in_flight_records" = "self.inv()"
+"DurableLedger::written" = "self.inv()"
+"DurableLedger::len" = "self.inv()"
+"DurableLedger::is_empty" = "self.inv()"
+"DurableLedger::executed" = "old(self).inv()"
+"DurableLedger::forget" = "old(self).inv()"
+"DurableLedger::bound_bare" = "old(self).inv()"
+"DurableLedger::unbind_bare" = "old(self).inv()"
+"DurableLedger::bare_bindings" = "self.inv()"
+"DurableLedger::sweep_due" = "old(self).inv()"
+"DurableLedger::swept" = "old(self).inv()"
+"DurableLedger::swept_at" = "self.inv()"
+"DurableLedger::stage_removal" = "old(self).inv()"
+"DurableLedger::outstanding" = "self.inv()"
+"DurableLedger::report" = "self.inv()"
+
+[[trust]]
+file = "crates/coord-consensus/src/summary.rs"
+kind = "precondition"
+why = "beside the invariant, that the question can be asked of any command, which a closure that does not panic can answer"
+
+[trust.requires]
+"DurableLedger::retain" = "old(self).inv(), forall|c: CommandId| #[trigger] keep.requires((&c,))"
+"DurableLedger::take_forgotten" = "old(self).inv(), forall|c: CommandId| #[trigger] forgotten.requires((&c,))"
+
+[[trust]]
+file = "crates/coord-consensus/src/forgetting.rs"
+kind = "precondition"
+why = "each asks for the invariants of the ledger and the table, and that the ordered collections it is given are ones the standard library made; no safe code can make another. The module is private to the crate, and the leader and the follower call it with their own fields"
+
+[trust.requires]
+keep_unforgotten_indexed = "table.inv()"
+keep_recorded = "btree_set_inv(old(set)), table.inv()"
+keep_among = "btree_set_inv(old(set)), btree_set_inv(others)"
+keep_naming = "btree_set_inv(old(set))"
+keep_barriers = "btree_map_inv(old(map))"
+keep_waiting = "sets_inv(old(waiting)), btree_map_inv(held)"
+wake_held = "btree_set_inv(old(check)), sets_inv(old(waiting)), btree_map_inv(held)"
+unbind = "btree_map_inv(old(bindings)), obeys_cmp::<K>(), obeys_cmp_concrete_eq::<K>()"
+take_forgotten = "old(ledger).inv(), table.inv()"
+forget_shared = "old(ledger).inv(), btree_map_inv(old(payloads)), btree_set_inv(old(served)), btree_map_inv(old(bindings))"
+sweep_shared = "old(ledger).inv(), btree_map_inv(old(payloads)), btree_set_inv(old(served)), btree_map_inv(old(bindings)), table.inv()"
+note = "btree_set_inv(old(index))"
+sweep_due = "old(ledger).inv(), table.inv()"
+leave_out_forgotten = "table.inv()"
+executions_durable_through = "old(table).inv()"
+
+[[trust]]
+file = "crates/coord-consensus/src/forgetting/proof.rs"
+kind = "external_type_specification"
+names = ["PayloadRecordV1"]
+why = "a payload's record, as it is declared"
+
+[[trust]]
+file = "crates/coord-consensus/src/leader/history.rs"
+kind = "differs"
+why = "every so many executions a debug build compares what is kept with what a sweep would keep; only a build with debug assertions reads that, and it changes nothing"
+
+[trust.sha256]
+"History::forget" = "f5cb896a4ef644e14aef22b18cc55b240faf3b8aed4795c8151ef855b58808d1"
+
+[[trust]]
+file = "crates/coord-consensus/src/leader/history.rs"
+kind = "precondition"
+why = "the ledger's invariant and the table's, and that the ordered collections are ones the standard library made: a leader makes its history with `History::new` or takes a recovered one, and nothing it does to a map of the standard library makes it another's"
+
+[trust.requires]
+"History::forget" = "old(self).inv(), table.inv()"
+
+[[trust]]
+file = "crates/coord-consensus/src/follower/history.rs"
+kind = "differs"
+why = "every so many executions a debug build compares what is kept with what a sweep would keep; only a build with debug assertions reads that, and it changes nothing"
+
+[trust.sha256]
+"History::forget" = "6a45113148d3f46c79f673e297554f5930b7b1f7de3d6a835df8a7244f52ddbe"
+
+[[trust]]
+file = "crates/coord-consensus/src/follower/history.rs"
+kind = "precondition"
+why = "the ledger's invariant and the table's, and that the ordered collections are ones the standard library made: a follower makes its history with `History::new` or takes a recovered one, and nothing it does to a map of the standard library makes it another's"
+
+[trust.requires]
+adopted_as_nothing = "table.inv()"
+proposes_nothing = "btree_map_inv(held)"
+carries_nothing = "btree_map_inv(pending)"
+awaits_named_facts = "table.inv(), btree_map_inv(named_facts)"
+"History::forget" = "old(self).inv(), waiting.inv()"
+"History::sweep" = "old(self).inv(), waiting.inv()"
+"History::note_sync" = "old(self).inv(), waiting.inv()"
+"History::note_sync_all" = "old(self).inv(), waiting.inv()"
+
+[[trust]]
+file = "crates/coord-consensus/src/leader/history/proof.rs"
+kind = "external_type_specification"
+names = ["Proposal"]
+why = "a proposal, as it is declared"
+
+[[trust]]
+file = "crates/coord-consensus/src/follower/history/proof.rs"
+kind = "external_type_specification"
+names = ["HeldProposal"]
+why = "a held proposal, as it is declared"
 
 [[trust]]
 file = "crates/coord-journal-api/src/frontier/proof.rs"

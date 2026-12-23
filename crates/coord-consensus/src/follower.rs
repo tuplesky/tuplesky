@@ -45,6 +45,8 @@ use crate::catch_up::{
 use crate::commands::{
     CommandRecord, CommandTable, InitError, NOTHING_ADMISSION, RelayRoom, is_nothing,
 };
+use crate::forgetting;
+use crate::index::CommandMap;
 use crate::learner::{AppliedOutcome, LearnError, Learner, LearningMode};
 use crate::messages::{
     CatchUpEntry, MAX_CATCH_UP_BYTES, MAX_CATCH_UP_COMMANDS, MAX_PAYLOAD_TRANSFER,
@@ -64,6 +66,11 @@ use crate::summary::DurableLedger;
 use crate::summary::PageError;
 use crate::vote::{
     FastAck, FastPathCounts, MissedFast, MissedLog, SlowAck, Vote, VoteError, VoteSet,
+};
+
+mod history;
+use history::{
+    History, Waiting, adopted_as_nothing, awaits_named_facts, carries_nothing, proposes_nothing,
 };
 
 /// Static configuration of a follower.
@@ -417,21 +424,6 @@ pub(crate) fn report_executed_as_committed(report: &mut RecoveryReport, table: &
     }
 }
 
-/// How many times the command table's capacity the durable ledger may
-/// hold before the records of forgotten commands are swept.
-pub(crate) const HISTORY_SWEEP: usize = 4;
-
-/// Forgotten commands whose history an execution drops at most, from the
-/// front of the forget queue (task-d111's cut (d)). More than one, so a
-/// queue that fell behind (a burst of retirements late against the
-/// executions that let them be forgotten) catches up.
-pub(crate) const FORGET_PER_EXECUTION: usize = 4;
-
-/// Executions between two debug checks that every forgotten command left
-/// in a map keyed by history is still in the forget queue.
-#[cfg(debug_assertions)]
-pub(crate) const FORGET_CHECK_EVERY: u64 = 64;
-
 /// How many times the command table's own capacity of leader proposals
 /// this replica will hold while it has no room to record them.
 ///
@@ -700,20 +692,10 @@ pub struct Follower {
     outbox: Option<Outbox>,
     ballots: BallotState,
     table: CommandTable,
-    bindings: BTreeMap<RetryKey, CommandId>,
+    /// What is kept of each command beside its record in the table, which
+    /// the table's forgetting drops.
+    history: History,
     held: BTreeMap<CommandId, HeldProposal>,
-    /// Adopted commands: leader sequence number and whether durable.
-    adopted: crate::digest::DigestMap<CommandId, (u64, bool)>,
-    /// The adopted commands with no payload here (task-d46): the part of
-    /// [`Follower::missing_payloads`] that `adopted` contributes, kept as
-    /// the two maps change. `adopted` keeps executed commands until the
-    /// history sweep, so reading it whole each turn cost the history.
-    adopted_lacking: alloc::collections::BTreeSet<CommandId>,
-    /// The held proposals with no payload here, kept like
-    /// `adopted_lacking` (task-d46). A replica that falls behind holds up
-    /// to `HELD_PROPOSAL_SLACK` tables of proposals, and reading them all
-    /// on every turn kept it behind.
-    held_lacking: alloc::collections::BTreeSet<CommandId>,
     /// Every held proposal that awaits a rebind ([`Follower::awaits_rebind`]),
     /// and perhaps some that no longer do (task-d46). A held command
     /// starts awaiting one only when it is held or its record's payload
@@ -721,21 +703,6 @@ pub struct Follower {
     /// stops when it is rebound, released, adopted or committed, which
     /// is why the set is filtered when it is read.
     rebinds: alloc::collections::BTreeSet<CommandId>,
-    /// The commands pending a Sync's installation with no payload here
-    /// (task-d109): the part of [`Follower::missing_payloads`] that
-    /// `sync_pending` contributes, kept as it and `payloads` change. Read
-    /// by walking `sync_pending` whole, twice a call and twice a turn, it
-    /// held a restarted voter's loop at a full core (#98, run
-    /// 42933821595).
-    sync_lacking: alloc::collections::BTreeSet<CommandId>,
-    /// Every command pending a Sync's installation that this replica
-    /// holds below COMMIT under other facts than the last Sync named
-    /// ([`Follower::awaits_named_facts`]), and perhaps some that no
-    /// longer do (task-d109). It starts to only when the Sync names its
-    /// facts, when it is pending again, or when its record's payload is
-    /// bound, and each of those notes it; the set is filtered when read,
-    /// as `rebinds` is.
-    sync_refacts: alloc::collections::BTreeSet<CommandId>,
     /// Commands [`Follower::missing_payload_count`] looked at (task-d109),
     /// for the tests that bound it.
     #[cfg(test)]
@@ -745,26 +712,8 @@ pub struct Follower {
     /// #98).
     #[cfg(test)]
     selection_read: core::cell::Cell<u64>,
-    /// Entries the history sweep looked at, for the test that measures
-    /// it (audit on #98, item 1).
-    #[cfg(test)]
-    swept: core::cell::Cell<u64>,
-    /// The held proposals to examine at the next `advance_pending`: the
-    /// ones held since, and the ones whose blocker the table noted a
-    /// change for (task-d46). Every held proposal that can be adopted is
-    /// here or in `held_waiters` under a command whose change is noted.
-    held_check: alloc::collections::BTreeSet<CommandId>,
-    /// The held proposals that cannot be adopted yet, under the one
-    /// command each waits on first (`held_blocker`), as task-d26 keeps
-    /// pending Sync entries: adopting no longer reads every held proposal
-    /// on every event, which kept a replica that had fallen behind there.
-    /// An entry may name a proposal no longer held; it is dropped when
-    /// read, and at the history sweep.
-    held_waiters: BTreeMap<CommandId, alloc::collections::BTreeSet<CommandId>>,
     pending: BTreeMap<BarrierId, Pending>,
     deferred: BTreeMap<BarrierId, DeferredVote>,
-    votes: crate::digest::DigestMap<CommandId, VoteSet>,
-    payloads: BTreeMap<CommandId, PayloadRecordV1>,
     durable_payloads: PayloadsInFlight,
     /// Commands whose record here is ahead of every row written of it,
     /// durable or in flight, because the batch that wrote it failed
@@ -797,7 +746,6 @@ pub struct Follower {
     /// a store that refuses every batch fails one window a delivery
     /// rather than looping (#197 review).
     catch_up_reinstall: bool,
-    served_payloads: alloc::collections::BTreeSet<CommandId>,
     /// Where the next bounded payload ask starts in the missing set, so
     /// that a bound on how many are asked for at once does not mean the
     /// same few are asked for every time and the rest never.
@@ -832,7 +780,6 @@ pub struct Follower {
     /// How many times a campaign of this replica read its whole
     /// selection after selecting it ([`Follower::campaign_selection_reads`]).
     campaign_selection_reads: u64,
-    ledger: DurableLedger,
     learner: Learner,
     campaign: Option<Campaign>,
     /// The rules its campaigns select under (task-d90): the default until
@@ -1030,11 +977,6 @@ pub struct Follower {
     /// it to the submitter again (task-c02). Never recovered: the outbox
     /// it went through is this boot's.
     replay: crate::replay::EvidenceStore,
-    /// The commands whose collector answers on the leader's release
-    /// alone (task-d100, step A), marked by the voter before each
-    /// submission of one is stepped: this replica's acknowledgements of
-    /// them go to the leader only, and it keeps nothing to repair.
-    answer_on_release: BTreeSet<CommandId>,
     /// Relayed proposals whose payload this replica took (task-d102):
     /// initialized from the proposal rather than fetched.
     relayed_taken: u64,
@@ -1076,16 +1018,6 @@ pub struct Follower {
     /// What its campaigns' selections dropped on the path check alone
     /// (task-d123).
     prefix_drops: PrefixDrops,
-    /// Durable adoptions with a sequence number of their ballot, by that
-    /// number: what [`Follower::commit_through_leader`] reads instead of
-    /// every accepted command (lever 2, step 1). An entry names its
-    /// command's adoption as `adopted` holds it: it goes when the frontier
-    /// passes its command committed, and with the adoption, wherever
-    /// `adopted` drops or replaces it (forgetting, the sweep, a release, a
-    /// proposal taken again), whether or not a frontier comes (Codex on
-    /// #269). One whose command is below ACCEPT stays. So it is never
-    /// larger than `adopted`, which forgetting bounds.
-    frontier_ready: BTreeSet<(u64, CommandId)>,
     /// Relayed payloads kept beside the proposals held for want of table
     /// room ([`MAX_KEPT_RELAYED_BYTES`]), with each proposal's sequence
     /// number. Every one is of a held proposal.
@@ -1250,40 +1182,6 @@ fn holds_nothing(table: &CommandTable, command: &CommandId) -> bool {
     table.record(command).is_some_and(CommandRecord::is_nothing)
 }
 
-/// Whether an adopted `command` has no payload to lack as a nothing
-/// (task-d121): its record a nothing, or the record retired as one. A
-/// nothing executed and retired stays adopted until the table forgets
-/// it, and the index of adopted commands lacking a payload must not take
-/// it back in the meantime.
-fn adopted_as_nothing(table: &CommandTable, command: &CommandId) -> bool {
-    table
-        .record(command)
-        .map_or_else(|| table.decided_nothing(command), CommandRecord::is_nothing)
-}
-
-/// Whether a held proposal is of a nothing (task-d121).
-fn proposes_nothing(held: &BTreeMap<CommandId, HeldProposal>, command: &CommandId) -> bool {
-    held.get(command)
-        .is_some_and(|h| is_nothing(&h.proposal.admission))
-}
-
-/// Whether a pending Sync entry carries a nothing (task-d121).
-fn carries_nothing(pending: &BTreeMap<CommandId, SyncEntry>, command: &CommandId) -> bool {
-    pending
-        .get(command)
-        .is_some_and(|e| e.admission.as_ref().is_some_and(is_nothing))
-}
-
-/// Whether `adopted` holds `command`'s durable adoption under `seqnum`:
-/// what an entry of the commit frontier's index names (Codex on #269).
-fn names_adoption(
-    adopted: &crate::digest::DigestMap<CommandId, (u64, bool)>,
-    seqnum: u64,
-    command: &CommandId,
-) -> bool {
-    matches!(adopted.get(command), Some(&(s, true)) if s == seqnum)
-}
-
 fn restored_bindings<'a>(
     table: &CommandTable,
     payloads: impl IntoIterator<Item = (&'a CommandId, &'a PayloadRecordV1)>,
@@ -1386,15 +1284,24 @@ impl Follower {
         let report_cut = (ballots.promised() != ballots.synced())
             .then(|| (ballots.promised(), table.undecided().copied().collect()));
         let bindings = restored_bindings(&table, payloads.iter());
-        let adopted: crate::digest::DigestMap<CommandId, (u64, bool)> = table
-            .records()
-            .filter(|(_, r)| r.phase >= Phase::Accept)
-            .map(|(c, _)| (*c, (u64::MAX, true)))
-            .collect();
+        let mut adopted = CommandMap::new();
+        for (c, r) in table.records() {
+            if r.phase >= Phase::Accept {
+                adopted.insert(*c, (u64::MAX, true));
+            }
+        }
         let adopted_lacking = lacking(adopted.keys(), &payloads, |c| adopted_as_nothing(&table, c));
+        let history = History {
+            ledger,
+            bindings,
+            served_payloads: payloads.keys().copied().collect(),
+            payloads,
+            adopted,
+            adopted_lacking,
+            ..History::new()
+        };
         Follower {
             replay: crate::replay::EvidenceStore::new(config.capacity),
-            answer_on_release: BTreeSet::new(),
             relayed_taken: 0,
             frames_taken: 0,
             taking_frame: false,
@@ -1408,7 +1315,6 @@ impl Follower {
             learn_passes: LearnPasses::default(),
             unreported_drops: UnreportedDrops::default(),
             prefix_drops: PrefixDrops::default(),
-            frontier_ready: BTreeSet::new(),
             kept: BTreeMap::new(),
             kept_order: BTreeSet::new(),
             kept_bytes: 0,
@@ -1428,29 +1334,18 @@ impl Follower {
             outbox: None,
             ballots,
             table,
-            bindings,
+            history,
             held: BTreeMap::new(),
-            adopted,
-            adopted_lacking,
-            held_lacking: alloc::collections::BTreeSet::new(),
             rebinds: alloc::collections::BTreeSet::new(),
-            sync_lacking: alloc::collections::BTreeSet::new(),
-            sync_refacts: alloc::collections::BTreeSet::new(),
             #[cfg(test)]
             missing_examined: core::cell::Cell::new(0),
             #[cfg(test)]
             selection_read: core::cell::Cell::new(0),
-            #[cfg(test)]
-            swept: core::cell::Cell::new(0),
-            held_check: alloc::collections::BTreeSet::new(),
-            held_waiters: BTreeMap::new(),
             pending: BTreeMap::new(),
             deferred: BTreeMap::new(),
-            votes: crate::digest::map(),
             // A payload this replica made durable stays servable after a
             // restart: a report claiming the payload is present must be one
             // this replica can honour.
-            served_payloads: payloads.keys().copied().collect(),
             payload_cursor: 0,
             payloads_answered: 0,
             fast_counts: FastPathCounts::default(),
@@ -1458,7 +1353,6 @@ impl Follower {
             payloads_asked: alloc::collections::BTreeSet::new(),
             payload_requests: 0,
             campaign_selection_reads: 0,
-            payloads,
             durable_payloads: PayloadsInFlight::new(),
             unwritten: BTreeSet::new(),
             payload_unwritten: BTreeSet::new(),
@@ -1466,7 +1360,6 @@ impl Follower {
             sync_reinstall: false,
             sync_examine: false,
             catch_up_reinstall: false,
-            ledger,
             learner: Learner::new(executed_through),
             campaign: None,
             selection_rules: crate::recovery::SelectionRules::default(),
@@ -1589,8 +1482,8 @@ impl Follower {
             // an adoption: adopted, it was read as lacking its payload and
             // asked of peers, whose answer is refused as a duplicate, for
             // good (#420 review).
-            if self.table.record(c).is_some() {
-                self.adopted.entry(*c).or_insert((u64::MAX, true));
+            if self.table.record(c).is_some() && !self.history.adopted.contains_key(c) {
+                self.history.adopted.insert(*c, (u64::MAX, true));
             }
         }
         for c in &executed {
@@ -1614,7 +1507,8 @@ impl Follower {
         // all but the queue's bound go, unforgotten as far as the queue
         // knows, and owed to a sweep (#221 review).
         let table = &self.table;
-        self.ledger
+        self.history
+            .ledger
             .executed_before(executed.iter().copied().filter(|c| !table.forgotten(c)));
         self.learner = Learner::with_mode(through, self.learner.mode());
         // What executes from here on is compared with a donor's by the
@@ -1650,23 +1544,24 @@ impl Follower {
                 continue;
             }
             touched.insert(p.retry_key);
-            self.payloads.insert(c, p);
+            self.history.payloads.insert(c, p);
             self.note_lacking(c);
-            self.served_payloads.insert(c);
+            self.history.served_payloads.insert(c);
         }
         let restored = restored_bindings(
             &self.table,
-            self.payloads
+            self.history
+                .payloads
                 .iter()
                 .filter(|(_, p)| touched.contains(&p.retry_key)),
         );
         for key in touched {
             match restored.get(&key) {
                 Some(c) => {
-                    self.bindings.insert(key, *c);
+                    self.history.bindings.insert(key, *c);
                 }
                 None => {
-                    self.bindings.remove(&key);
+                    self.history.bindings.remove(&key);
                 }
             }
         }
@@ -1720,25 +1615,20 @@ impl Follower {
             outbox: state.outbox,
             ballots: state.ballots,
             table: state.table,
-            bindings: state.bindings,
+            history: History {
+                ledger: state.ledger,
+                bindings: state.bindings,
+                payloads: state.payloads,
+                served_payloads: state.served_payloads,
+                ..History::new()
+            },
             held: BTreeMap::new(),
-            adopted: crate::digest::map(),
-            adopted_lacking: alloc::collections::BTreeSet::new(),
-            held_lacking: alloc::collections::BTreeSet::new(),
             rebinds: alloc::collections::BTreeSet::new(),
-            sync_lacking: alloc::collections::BTreeSet::new(),
-            sync_refacts: alloc::collections::BTreeSet::new(),
             #[cfg(test)]
             missing_examined: core::cell::Cell::new(0),
             #[cfg(test)]
             selection_read: core::cell::Cell::new(0),
-            #[cfg(test)]
-            swept: core::cell::Cell::new(0),
-            held_check: alloc::collections::BTreeSet::new(),
-            held_waiters: BTreeMap::new(),
             pending: BTreeMap::new(),
-            votes: crate::digest::map(),
-            payloads: state.payloads,
             durable_payloads: PayloadsInFlight::new(),
             unwritten: BTreeSet::new(),
             payload_unwritten,
@@ -1746,7 +1636,6 @@ impl Follower {
             sync_reinstall: false,
             sync_examine: false,
             catch_up_reinstall: false,
-            served_payloads: state.served_payloads,
             payload_cursor: 0,
             payloads_answered: 0,
             fast_counts: FastPathCounts::default(),
@@ -1754,7 +1643,6 @@ impl Follower {
             payloads_asked: alloc::collections::BTreeSet::new(),
             payload_requests: 0,
             campaign_selection_reads: 0,
-            ledger: state.ledger,
             learner: state.learner,
             deferred: BTreeMap::new(),
             campaign: None,
@@ -1809,7 +1697,6 @@ impl Follower {
             leader_committed: None,
             proposal_cursor: 0,
             replay: crate::replay::EvidenceStore::new(state.capacity),
-            answer_on_release: BTreeSet::new(),
             relayed_taken: 0,
             frames_taken: 0,
             taking_frame: false,
@@ -1823,7 +1710,6 @@ impl Follower {
             learn_passes: LearnPasses::default(),
             unreported_drops: UnreportedDrops::default(),
             prefix_drops: PrefixDrops::default(),
-            frontier_ready: BTreeSet::new(),
             kept: BTreeMap::new(),
             kept_order: BTreeSet::new(),
             kept_bytes: 0,
@@ -1867,10 +1753,10 @@ impl Follower {
             identity: self.config.identity,
             ballots: self.ballots,
             table: self.table,
-            ledger: self.ledger,
-            payloads: self.payloads,
-            bindings: self.bindings,
-            served_payloads: self.served_payloads,
+            ledger: self.history.ledger,
+            payloads: self.history.payloads,
+            bindings: self.history.bindings,
+            served_payloads: self.history.served_payloads,
             learner: self.learner,
             boot: self.boot,
             alloc: self.alloc,
@@ -2260,7 +2146,7 @@ impl Follower {
             return Vec::new();
         };
         if campaign.decision().is_none() {
-            let (table, payloads) = (&self.table, &self.payloads);
+            let (table, payloads) = (&self.table, &self.history.payloads);
             // A payload under other facts than the ones the reporters
             // name supplies nothing the selection can bind: it is fetched
             // like a missing one (task-d14).
@@ -2290,9 +2176,9 @@ impl Follower {
             // after the recovered order (task-d71).
             let decided = OwnDecisions {
                 table,
-                ledger: &self.ledger,
+                ledger: &self.history.ledger,
                 rows: &self.executed_rows,
-                payloads: &self.payloads,
+                payloads: &self.history.payloads,
             };
             let waited = campaign.waited();
             let selected = campaign
@@ -2348,7 +2234,7 @@ impl Follower {
             }
         }
         if campaign.binding().is_none() && !campaign.is_durable() {
-            let (table, payloads) = (&self.table, &self.payloads);
+            let (table, payloads) = (&self.table, &self.history.payloads);
             // The whole-selection checks and what the selection lacks are
             // read once per decision, not on every payload frame (the
             // takeover gap on #98): a candidate behind by P commands was
@@ -3147,11 +3033,11 @@ impl Follower {
                 // beside the marker, and every later report named an
                 // acceptance the Sync had released (task-d33,
                 // protocol_sim row 4, five voters, seed 6).
-                if self.ledger.written(command) {
+                if self.history.ledger.written(command) {
                     updates.push(dependency_delete(epoch, command));
-                    self.ledger.stage_removal(barrier, *command);
+                    self.history.ledger.stage_removal(barrier, *command);
                 }
-                if self.payloads.contains_key(command) {
+                if self.history.payloads.contains_key(command) {
                     updates.push(crate::rows::payload_delete(command));
                 }
             }
@@ -3197,12 +3083,14 @@ impl Follower {
                 updates.push(self.dependency_row(command, demoted));
                 updates.extend(nothing_purge(command, demoted));
                 if self.payload_row(command).is_none()
-                    && let Some(payload) = self.payloads.get(command)
+                    && let Some(payload) = self.history.payloads.get(command)
                 {
                     updates.push(payload_write(&self.table, command, payload).expect("bounded"));
                     self.durable_payloads.push(barrier, *command);
                 }
-                self.ledger.stage(barrier, *command, demoted.clone());
+                self.history
+                    .ledger
+                    .stage(barrier, *command, demoted.clone());
             }
             self.sync_demoted = demoted.into_iter().map(|(c, _)| c).collect();
             self.sync_released = released;
@@ -3238,18 +3126,18 @@ impl Follower {
             self.config.identity.voters.clone(),
         )
         .expect("valid ballot");
-        self.votes.clear();
+        self.history.votes.clear();
         self.held.clear();
         self.kept.clear();
         self.kept_order.clear();
         self.kept_bytes = 0;
-        self.held_lacking.clear();
+        self.history.held_lacking.clear();
         self.rebinds.clear();
-        self.held_check.clear();
-        self.held_waiters.clear();
-        self.adopted.clear();
-        self.frontier_ready.clear();
-        self.adopted_lacking.clear();
+        self.history.held_check.clear();
+        self.history.held_waiters.clear();
+        self.history.adopted.clear();
+        self.history.frontier_ready.clear();
+        self.history.adopted_lacking.clear();
         self.leader_committed = None;
         self.named_facts = named_facts(&decision);
         self.replace_sync_pending(&decision);
@@ -3282,12 +3170,12 @@ impl Follower {
                     && self.table.record(&command).is_some_and(|r| !r.is_nothing()) =>
             {
                 self.table.rebind(&command, NOTHING_ADMISSION);
-                if let Some(payload) = self.payloads.remove(&command)
-                    && self.bindings.get(&payload.retry_key) == Some(&command)
+                if let Some(payload) = self.history.payloads.remove(&command)
+                    && self.history.bindings.get(&payload.retry_key) == Some(&command)
                 {
-                    self.bindings.remove(&payload.retry_key);
+                    self.history.bindings.remove(&payload.retry_key);
                 }
-                self.served_payloads.remove(&command);
+                self.history.served_payloads.remove(&command);
                 self.payload_unwritten.remove(&command);
                 self.note_lacking(command);
             }
@@ -3302,18 +3190,18 @@ impl Follower {
         if !self.table.release(command) {
             return;
         }
-        if let Some(payload) = self.payloads.remove(command) {
-            self.bindings.remove(&payload.retry_key);
+        if let Some(payload) = self.history.payloads.remove(command) {
+            self.history.bindings.remove(&payload.retry_key);
         }
-        if let Some(key) = self.ledger.unbind_bare(command)
-            && self.bindings.get(&key) == Some(command)
+        if let Some(key) = self.history.ledger.unbind_bare(command)
+            && self.history.bindings.get(&key) == Some(command)
         {
-            self.bindings.remove(&key);
+            self.history.bindings.remove(&key);
         }
-        self.served_payloads.remove(command);
-        self.votes.remove(command);
-        if let Some((seqnum, _)) = self.adopted.remove(command) {
-            self.frontier_ready.remove(&(seqnum, *command));
+        self.history.served_payloads.remove(command);
+        self.history.votes.remove(command);
+        if let Some((seqnum, _)) = self.history.adopted.remove(command) {
+            self.history.frontier_ready.remove(&(seqnum, *command));
         }
         self.held.remove(command);
         self.unkeep(command);
@@ -3321,9 +3209,10 @@ impl Follower {
         // Nothing waits on a released command: it will not move here
         // again, and the sweep that pruned such an entry is rare now
         // (task-d111's cut (d)).
-        if let Some(waiting) = self.held_waiters.remove(command) {
+        if let Some(waiting) = self.history.held_waiters.remove(command) {
             let held = &self.held;
-            self.held_check
+            self.history
+                .held_check
                 .extend(waiting.into_iter().filter(|c| held.contains_key(c)));
         }
     }
@@ -3436,11 +3325,11 @@ impl Follower {
             .held
             .iter()
             .filter(|c| {
-                durable_commit(&self.ledger, c)
+                durable_commit(&self.history.ledger, c)
                     && self.table.record(c).is_some_and(|r| {
                         r.deps.iter().all(|d| {
                             matches!(self.table.phase_of(d), None | Some(Phase::Executed))
-                                || durable_commit(&self.ledger, d)
+                                || durable_commit(&self.history.ledger, d)
                                 || decision.entries.contains_key(d)
                         })
                     })
@@ -3457,7 +3346,7 @@ impl Follower {
         let writable: Vec<CommandId> = carried
             .held
             .iter()
-            .filter(|c| !durable_commit(&self.ledger, c) && self.commit_row_writable(c))
+            .filter(|c| !durable_commit(&self.history.ledger, c) && self.commit_row_writable(c))
             .copied()
             .collect();
         if writable.is_empty() || self.alloc.is_none() {
@@ -3491,8 +3380,8 @@ impl Follower {
         self.table.record(command).is_some_and(|r| {
             r.phase == Phase::Commit
                 && (r.facts().is_none()
-                    || self.served_payloads.contains(command)
-                    || self.payloads.contains_key(command))
+                    || self.history.served_payloads.contains(command)
+                    || self.history.payloads.contains_key(command))
         })
     }
 
@@ -3517,9 +3406,10 @@ impl Follower {
             // has no payload: its dependency row alone.
             let mut rows = alloc::vec![dependencies];
             rows.extend(nothing_purge(command, &record));
-            let payload = record.facts().is_some() && !self.served_payloads.contains(command);
+            let payload =
+                record.facts().is_some() && !self.history.served_payloads.contains(command);
             if payload {
-                let held = self.payloads.get(command).expect("writable");
+                let held = self.history.payloads.get(command).expect("writable");
                 rows.push(payload_write(&self.table, command, held).expect("bounded"));
             }
             let bytes: usize = rows.iter().map(row_bytes).sum();
@@ -3554,7 +3444,7 @@ impl Follower {
         let barrier = self.allocate();
         let first = staged.first().map(|(c, _)| *c).expect("one");
         for (c, r) in staged {
-            self.ledger.stage(barrier, c, r);
+            self.history.ledger.stage(barrier, c, r);
         }
         for c in payloads {
             self.durable_payloads.push(barrier, c);
@@ -3857,7 +3747,9 @@ impl Follower {
                 // durable without the payload row is a state a crash may
                 // leave already, which protocol_sim row 21 cuts at; written
                 // in this batch, no run reached it any more (#185).
-                if self.payloads.contains_key(&command) && self.payload_row(&command).is_none() {
+                if self.history.payloads.contains_key(&command)
+                    && self.payload_row(&command).is_none()
+                {
                     self.payload_unwritten.insert(command);
                 }
                 self.carry_unwritten(barrier, command, &record.deps, &mut updates);
@@ -3867,7 +3759,7 @@ impl Follower {
                     updates,
                 }));
                 self.pending.insert(barrier, Pending::Adoption(command));
-                self.ledger.stage(barrier, command, record);
+                self.history.ledger.stage(barrier, command, record);
                 self.installs
                     .insert(barrier, (self.ballots.synced(), command, entry));
             }
@@ -3931,10 +3823,14 @@ impl Follower {
         }
         let next = self
             .learner
-            .next_executable(&self.table, |c| self.adopted.get(c).map(|(s, _)| *s))
+            .next_executable(&self.table, |c| {
+                self.history.adopted.get(c).map(|(s, _)| *s)
+            })
             .filter(|c| !self.stale(c));
         debug_assert!(
-            next.is_none_or(|c| !self.payloads.contains_key(&c) || self.payload_row(&c).is_some()),
+            next.is_none_or(
+                |c| !self.history.payloads.contains_key(&c) || self.payload_row(&c).is_some()
+            ),
             "{next:?} is executable with its payload held and no payload row durable or in a \
              batch submitted"
         );
@@ -3949,7 +3845,7 @@ impl Follower {
         let Some(record) = self.table.record(command) else {
             return true;
         };
-        self.ledger.newest(command).is_some_and(|row| {
+        self.history.ledger.newest(command).is_some_and(|row| {
             row.payload == record.payload && crate::vote::same_set(&row.deps, &record.deps)
         })
     }
@@ -3970,9 +3866,9 @@ impl Follower {
     fn stale(&self, command: &CommandId) -> bool {
         (self.unwritten.contains(command) && !self.row_current(command))
             || (self.payload_unwritten.contains(command)
-                && self.payloads.contains_key(command)
+                && self.history.payloads.contains_key(command)
                 && self.payload_row(command).is_none()
-                && (self.ledger.written(command) || self.unwritten.contains(command)))
+                && (self.history.ledger.written(command) || self.unwritten.contains(command)))
     }
 
     /// Write again, in a batch of their own, the records the gate in
@@ -3997,7 +3893,7 @@ impl Follower {
             return Vec::new();
         }
         let table = &self.table;
-        let ledger = &self.ledger;
+        let ledger = &self.history.ledger;
         self.unwritten.retain(|c| {
             table.record(c).is_some_and(|record| {
                 ledger.newest(c).is_none_or(|row| {
@@ -4022,9 +3918,9 @@ impl Follower {
         let pending_payloads: Vec<CommandId> = self.payload_unwritten.iter().copied().collect();
         let mut payloads_due = Vec::new();
         for c in pending_payloads {
-            if self.payload_row(&c).is_some() || !self.payloads.contains_key(&c) {
+            if self.payload_row(&c).is_some() || !self.history.payloads.contains_key(&c) {
                 self.payload_unwritten.remove(&c);
-            } else if self.ledger.written(&c) && !due.contains(&c) {
+            } else if self.history.ledger.written(&c) && !due.contains(&c) {
                 payloads_due.push(c);
             }
         }
@@ -4035,7 +3931,7 @@ impl Follower {
         let mut updates = Vec::new();
         for c in payloads_due {
             updates.extend(self.row_over_nothing(barrier, &c));
-            let payload = self.payloads.get(&c).expect("held");
+            let payload = self.history.payloads.get(&c).expect("held");
             updates.push(payload_write(&self.table, &c, payload).expect("bounded"));
             self.durable_payloads.push(barrier, c);
             self.payload_unwritten.remove(&c);
@@ -4048,12 +3944,12 @@ impl Follower {
             updates.push(self.dependency_row(&c, &record));
             updates.extend(nothing_purge(&c, &record));
             if record.payload.is_some()
-                && let Some(payload) = self.payloads.get(&c)
+                && let Some(payload) = self.history.payloads.get(&c)
             {
                 updates.push(payload_write(&self.table, &c, payload).expect("bounded"));
                 self.durable_payloads.push(barrier, c);
             }
-            self.ledger.stage(barrier, c, record);
+            self.history.ledger.stage(barrier, c, record);
         }
         self.pending.insert(barrier, Pending::Carry(first));
         alloc::vec![Effect::Persist(PersistBatch {
@@ -4065,23 +3961,23 @@ impl Follower {
 
     /// The durable ledger (journal-durable records only).
     pub const fn ledger(&self) -> &DurableLedger {
-        &self.ledger
+        &self.history.ledger
     }
 
     /// What this replica keeps of its history beside the ledger, map by
     /// map (#221 review).
     pub fn history_maps(&self) -> crate::summary::HistoryMaps {
         crate::summary::HistoryMaps {
-            payloads: self.payloads.len(),
-            served_payloads: self.served_payloads.len(),
-            votes: self.votes.len(),
-            adopted: self.adopted.len(),
-            frontier_ready: self.frontier_ready.len(),
-            bindings: self.bindings.len(),
-            bare_bindings: self.ledger.bare_bindings(),
-            answer_on_release: self.answer_on_release.len(),
+            payloads: self.history.payloads.len(),
+            served_payloads: self.history.served_payloads.len(),
+            votes: self.history.votes.len(),
+            adopted: self.history.adopted.len(),
+            frontier_ready: self.history.frontier_ready.len(),
+            bindings: self.history.bindings.len(),
+            bare_bindings: self.history.ledger.bare_bindings(),
+            answer_on_release: self.history.answer_on_release.len(),
             relayed: 0,
-            held_waiters: self.held_waiters.len(),
+            held_waiters: self.history.held_waiters.len(),
             proposals: 0,
         }
     }
@@ -4089,7 +3985,7 @@ impl Follower {
     /// Retry keys bound to a command here (task-d26): the commands still
     /// live or recently retired, never every key submitted.
     pub fn bindings_held(&self) -> usize {
-        self.bindings.len()
+        self.history.bindings.len()
     }
 
     /// The recovery report for `ballot` from durable state at this cut.
@@ -4112,9 +4008,10 @@ impl Follower {
     /// installing.
     pub fn report(&self, ballot: Ballot) -> RecoveryReport {
         let mut report =
-            self.ledger
+            self.history
+                .ledger
                 .report(self.config.identity.replica, ballot, self.ballots.synced());
-        report_durable_payloads(&mut report, &self.served_payloads);
+        report_durable_payloads(&mut report, &self.history.served_payloads);
         // A command executed and retired here while the batch writing its
         // newest row is still in flight: execution runs ahead of the
         // journal (task-d90), so the table can let the record go before
@@ -4127,7 +4024,7 @@ impl Follower {
         // record as this replica executed it, and the one a restart
         // restores beside the execution, which the journal makes durable
         // after it.
-        for (command, record) in self.ledger.in_flight_records() {
+        for (command, record) in self.history.ledger.in_flight_records() {
             if record.payload.is_none()
                 || self.table.record(&command).is_some()
                 || self.table.phase_of(&command) != Some(Phase::Executed)
@@ -4142,7 +4039,7 @@ impl Follower {
                 paths: record.paths.clone(),
                 seqnum: record.synced_seq.unwrap_or(0),
                 keys: record.keys.clone(),
-                payload_present: self.served_payloads.contains(&command),
+                payload_present: self.history.served_payloads.contains(&command),
                 admission: record.payload,
             };
             match report.entries.iter_mut().find(|e| e.command == command) {
@@ -4208,7 +4105,7 @@ impl Follower {
         // candidate may need to install or fetch, and reporting the whole
         // history made a report, and the Sync selected from reports, grow
         // without bound (task-d05).
-        report.entries.retain(|e| !self.table.forgotten(&e.command));
+        report.entries = forgetting::leave_out_forgotten(report.entries, &self.table);
         report_executed_as_committed(&mut report, &self.table);
         report.entries.sort_by_key(|e| e.command);
         report
@@ -4288,10 +4185,10 @@ impl Follower {
     /// under: its payload where still kept (task-d14), else its ledger
     /// record, else its durable dependency row once read (task-d121).
     fn retired_facts(&self, command: &CommandId) -> RetiredFacts {
-        if let Some(payload) = self.payloads.get(command) {
+        if let Some(payload) = self.history.payloads.get(command) {
             return RetiredFacts::Under(payload.admission_digest());
         }
-        let row = match self.ledger.record(command) {
+        let row = match self.history.ledger.record(command) {
             Some(record) => Some(record),
             None => match self.executed_rows.get(command) {
                 None => return RetiredFacts::Unread,
@@ -4320,7 +4217,7 @@ impl Follower {
         // submission coming at all.
         let mut out: Vec<CommandId> = self
             .sync_missing()
-            .chain(self.adopted_lacking.iter())
+            .chain(self.history.adopted_lacking.iter())
             .chain(self.held_missing())
             .copied()
             .chain(self.campaign_missing())
@@ -4356,8 +4253,10 @@ impl Follower {
         let mut out: Vec<CommandId> = self
             .sync_pending
             .keys()
-            .filter(|c| !self.payloads.contains_key(c) && !carries_nothing(&self.sync_pending, c))
-            .chain(self.adopted_lacking.iter())
+            .filter(|c| {
+                !self.history.payloads.contains_key(c) && !carries_nothing(&self.sync_pending, c)
+            })
+            .chain(self.history.adopted_lacking.iter())
             .chain(self.held_missing())
             .copied()
             .chain(
@@ -4389,7 +4288,7 @@ impl Follower {
         };
         if limit == 0
             || self.sync_missing().any(&mut note)
-            || self.adopted_lacking.iter().any(&mut note)
+            || self.history.adopted_lacking.iter().any(&mut note)
             || self.held_missing().any(&mut note)
             || self.campaign_missing_iter().any(|c| note(&c))
         {
@@ -4730,7 +4629,7 @@ impl Follower {
     /// limit rather than build the list over a whole selection (audit
     /// item 5 on #98: 0.40 ms a call at 2,000 entries, twice a turn).
     fn campaign_missing_iter(&self) -> impl Iterator<Item = CommandId> + '_ {
-        let (table, payloads) = (&self.table, &self.payloads);
+        let (table, payloads) = (&self.table, &self.history.payloads);
         let campaign = self
             .campaign
             .as_ref()
@@ -4925,7 +4824,7 @@ impl Follower {
         if self.learner.mode() != LearningMode::Full {
             return None;
         }
-        self.votes.get(command)?.missed_fast()
+        self.history.votes.get(command)?.missed_fast()
     }
 
     /// Why `command` missed the fast path, taken once its establishment
@@ -4957,7 +4856,7 @@ impl Follower {
 
     /// The durable payload of an initialized command.
     pub fn payload(&self, command: &CommandId) -> Option<&PayloadRecordV1> {
-        self.payloads.get(command)
+        self.history.payloads.get(command)
     }
 
     /// The execution frontier.
@@ -5040,12 +4939,7 @@ impl Follower {
     /// This replica's journal holds its executions through `position`
     /// (task-d90): those may now be forgotten, in their turn.
     pub fn executions_durable_through(&mut self, position: ExecutionPosition) {
-        let undurable = self
-            .learner
-            .executed_through()
-            .get()
-            .saturating_sub(position.get());
-        self.table.executions_durable_except(undurable);
+        forgetting::executions_durable_through(&mut self.table, &self.learner, position);
     }
 
     /// The materializer applied `command`: seal and publish the established
@@ -5245,7 +5139,8 @@ impl Follower {
     /// window holds in hand, which execute first (task-d25, #98).
     pub fn table_waits(&self) -> (crate::TableWaits, usize) {
         (
-            self.table.waits(|c| self.adopted.get(c).map(|(s, _)| *s)),
+            self.table
+                .waits(|c| self.history.adopted.get(c).map(|(s, _)| *s)),
             self.catch_up.running.len(),
         )
     }
@@ -5787,7 +5682,7 @@ impl Follower {
             staged.push((command, record));
         }
         for (command, record) in staged {
-            self.ledger.stage(barrier, command, record);
+            self.history.ledger.stage(barrier, command, record);
         }
         for running in &mut self.catch_up.running {
             running.barrier = barrier;
@@ -5932,7 +5827,7 @@ impl Follower {
             && held != digest
         {
             self.table.rebind(&command, digest);
-            self.served_payloads.remove(&command);
+            self.history.served_payloads.remove(&command);
         }
         if self.table.phase_of(&command).is_none() {
             let keys = alloc::vec![crate::leader::CONSERVATIVE_KEY.to_vec()];
@@ -5958,8 +5853,11 @@ impl Follower {
         self.unkeep(&command);
         self.sync_pending.remove(&command);
         if let Some(payload) = &entry.payload {
-            self.bindings.entry(payload.retry_key).or_insert(command);
-            self.payloads.insert(command, payload.clone());
+            self.history
+                .bindings
+                .entry(payload.retry_key)
+                .or_insert(command);
+            self.history.payloads.insert(command, payload.clone());
         }
         self.note_lacking(command);
         assert!(
@@ -5978,7 +5876,7 @@ impl Follower {
         if let Some(payload) = &entry.payload {
             updates.push(payload_write(&self.table, &command, payload).expect("bounded"));
         }
-        self.ledger.stage(barrier, command, record);
+        self.history.ledger.stage(barrier, command, record);
         self.catch_up.running.push_back(Running {
             command,
             donor: expected,
@@ -5989,213 +5887,68 @@ impl Follower {
         Pulled::Installed
     }
 
-    /// Drop the durable records and payloads of commands this replica
-    /// keeps nothing else about ([`CommandTable::forgotten`]), once there
-    /// are enough of them to be worth a pass (task-d05).
-    ///
-    /// Neither is reported or served for such a command any more, so
-    /// keeping them made the memory of a long-running voter grow with its
-    /// history. The sweep runs when the ledger has outgrown a multiple of
-    /// the table, and the records added and the commands executed since
-    /// the last sweep come to more than half of what it kept
-    /// ([`DurableLedger::sweep_due`]). So it is amortized over the work
-    /// that made it necessary, also at a voter behind, whose ledger holds
-    /// more than that the table does not forget (task-d110).
-    ///
-    /// Each execution first drops the history of what the table has
-    /// forgotten since, in the order it executed (task-d111's cut (d)):
-    /// the entries of a few commands, not a walk of every map. In steady
-    /// state that keeps the ledger under the sweep's threshold, so the
-    /// sweep is a backstop, for what the queue let go unforgotten.
-    fn forget_history(&mut self, executed: CommandId) {
-        self.ledger.executed(executed);
-        self.forget_in_order();
-        #[cfg(debug_assertions)]
-        if self.ledger.executions().is_multiple_of(FORGET_CHECK_EVERY) {
-            self.check_forgetting();
-        }
-        let owed = self
-            .ledger
-            .owed_sweep()
-            .is_some_and(|c| self.table.forgotten(c));
-        if !owed
-            && !self
-                .ledger
-                .sweep_due(self.config.capacity.saturating_mul(HISTORY_SWEEP))
-        {
-            return;
-        }
-        self.sweep_history();
-    }
-
-    /// Drop the history of the commands at the front of the forget queue
-    /// that the table has forgotten (task-d111's cut (d)).
-    fn forget_in_order(&mut self) {
-        let table = &self.table;
-        let gone = self.ledger.take_forgotten(
-            |c| table.forgotten(c),
-            FORGET_PER_EXECUTION,
-            self.config.capacity.saturating_mul(HISTORY_SWEEP),
-        );
-        for c in gone {
-            self.forget_one(c);
-        }
-    }
-
-    /// Drop what this replica keeps about `command`, which the table has
-    /// forgotten, from every map the sweep walks: what
-    /// [`Follower::sweep_history`] does for it, and the indexes kept with
-    /// those maps updated for it alone.
-    fn forget_one(&mut self, command: CommandId) {
-        if let Some(key) = self.ledger.forget(&command)
-            && self.bindings.get(&key) == Some(&command)
-        {
-            self.bindings.remove(&key);
-        }
-        let payload = self.payloads.remove(&command);
-        self.served_payloads.remove(&command);
-        self.votes.remove(&command);
-        self.answer_on_release.remove(&command);
-        if let Some((seqnum, _)) = self.adopted.remove(&command) {
-            self.adopted_lacking.remove(&command);
-            self.frontier_ready.remove(&(seqnum, command));
-        }
-        if let Some(payload) = payload {
-            if self.bindings.get(&payload.retry_key) == Some(&command) {
-                self.bindings.remove(&payload.retry_key);
-            }
-            if self.held.contains_key(&command) && !self.kept.contains_key(&command) {
-                self.held_lacking.insert(command);
-            }
-        }
-        self.note_sync(command);
-        // Held proposals waiting on a command forgotten here wait on
-        // nothing that will move again: looked at again at the next
-        // adoption, as the sweep's pruning would leave them.
-        if let Some(waiting) = self.held_waiters.remove(&command) {
-            let held = &self.held;
-            self.held_check
-                .extend(waiting.into_iter().filter(|c| held.contains_key(c)));
-        }
-    }
-
-    /// Debug check of cut (d) against the sweep it replaces: every entry
-    /// the sweep would drop now is of a command still in the forget queue,
-    /// or one the queue let go unforgotten that no sweep has dropped yet,
-    /// so that a sweep is still owed (#221 review). One left out of both
-    /// would be left to the threshold's sweep alone.
-    #[cfg(debug_assertions)]
-    fn check_forgetting(&self) {
-        let queued = self.ledger.forget_queued();
-        let kept = |c: &CommandId| {
-            !self.table.forgotten(c) || queued.contains(c) || self.ledger.sweep_owes(c)
+    /// What this replica keeps of each command, with what its indexes are
+    /// read against.
+    fn history_and_waiting(&mut self) -> (&mut History, Waiting<'_>) {
+        let waiting = Waiting {
+            table: &self.table,
+            held: &self.held,
+            kept: &self.kept,
+            sync_pending: &self.sync_pending,
+            named_facts: &self.named_facts,
         };
-        let stray = [
-            (
-                "ledger",
-                self.ledger.records().map(|(c, _)| *c).find(|c| !kept(c)),
-            ),
-            ("payloads", self.payloads.keys().copied().find(|c| !kept(c))),
-            (
-                "served payloads",
-                self.served_payloads.iter().copied().find(|c| !kept(c)),
-            ),
-            ("votes", self.votes.keys().copied().find(|c| !kept(c))),
-            ("adopted", self.adopted.keys().copied().find(|c| !kept(c))),
-            (
-                "bindings",
-                self.bindings.values().copied().find(|c| !kept(c)),
-            ),
-        ]
-        .into_iter()
-        .find_map(|(map, c)| c.map(|c| (map, c)));
-        debug_assert!(
-            stray.is_none(),
-            "a forgotten command's history was kept and is not in the forget queue: {stray:?}"
-        );
-        // The commit frontier's index names only adoptions `adopted`
-        // holds, so forgetting bounds it as it bounds `adopted` (Codex on
-        // #269).
-        let unnamed = self
-            .frontier_ready
-            .iter()
-            .find(|(seqnum, c)| !names_adoption(&self.adopted, *seqnum, c));
-        debug_assert!(
-            unnamed.is_none(),
-            "the commit frontier's index names an adoption not held: {unnamed:?}"
-        );
+        (&mut self.history, waiting)
+    }
+
+    /// `executed` executed: drop the history of what the table has
+    /// forgotten since ([`History::forget`]).
+    fn forget_history(&mut self, executed: CommandId) {
+        let capacity = self.config.capacity;
+        let (history, waiting) = self.history_and_waiting();
+        history.forget(executed, &waiting, capacity);
     }
 
     /// The sweep itself, whatever the ledger's size.
     fn sweep_history(&mut self) {
-        #[cfg(test)]
-        self.swept.set(
-            self.swept.get()
-                + (self.ledger.len()
-                    + self.payloads.len()
-                    + self.votes.len()
-                    + self.adopted.len()
-                    + self.bindings.len()) as u64,
-        );
-        let table = &self.table;
-        self.ledger.retain(|c| !table.forgotten(c));
-        self.payloads.retain(|c, _| !table.forgotten(c));
-        self.served_payloads.retain(|c| !table.forgotten(c));
-        self.votes.retain(|c, _| !table.forgotten(c));
-        self.answer_on_release.retain(|c| table.record(c).is_some());
-        // The adoption order of a forgotten command decides nothing more,
-        // and kept without its payload it would read as a payload still
-        // missing.
-        self.adopted.retain(|c, _| !table.forgotten(c));
-        let adopted = &self.adopted;
-        self.frontier_ready
-            .retain(|(seqnum, c)| names_adoption(adopted, *seqnum, c));
-        // A retry of a forgotten command is refused from the table's
-        // executed answer (`on_request`), so its binding is not needed for
-        // that, and kept it grew with every key ever submitted -- at boot,
-        // with every payload row there is (task-d26).
-        self.bindings.retain(|_, c| !table.forgotten(c));
-        let table = &self.table;
-        self.adopted_lacking = lacking(self.adopted.keys(), &self.payloads, |c| {
-            adopted_as_nothing(table, c)
-        });
-        let kept = &self.kept;
-        let held = &self.held;
-        self.held_lacking = lacking(
-            self.held.keys().filter(|c| !kept.contains_key(c)),
-            &self.payloads,
-            |c| proposes_nothing(held, c),
-        );
-        self.note_sync_all();
-        let held = &self.held;
-        self.held_waiters.retain(|_, waiting| {
-            waiting.retain(|c| held.contains_key(c));
-            !waiting.is_empty()
-        });
-        self.ledger.swept();
+        let (history, waiting) = self.history_and_waiting();
+        history.sweep(&waiting);
+    }
+
+    /// The votes counted for `command`, starting with none.
+    fn votes_of(&mut self, command: CommandId) -> &mut VoteSet {
+        if !self.history.votes.contains_key(&command) {
+            let quorum = self.config.quorum.clone();
+            self.history
+                .votes
+                .insert(command, VoteSet::new(quorum, command));
+        }
+        self.history
+            .votes
+            .get_mut(&command)
+            .expect("inserted above")
     }
 
     /// Re-read whether `command` is adopted or held here with no
     /// payload, and whether it awaits a rebind, after `adopted`, `held`,
     /// `payloads` or its record's payload changed for it (task-d46).
     fn note_lacking(&mut self, command: CommandId) {
-        let lacks = !self.payloads.contains_key(&command);
+        let lacks = !self.history.payloads.contains_key(&command);
         if lacks
-            && self.adopted.contains_key(&command)
+            && self.history.adopted.contains_key(&command)
             && !adopted_as_nothing(&self.table, &command)
         {
-            self.adopted_lacking.insert(command);
+            self.history.adopted_lacking.insert(command);
         } else {
-            self.adopted_lacking.remove(&command);
+            self.history.adopted_lacking.remove(&command);
         }
         if lacks
             && self.held.contains_key(&command)
             && !self.kept.contains_key(&command)
             && !proposes_nothing(&self.held, &command)
         {
-            self.held_lacking.insert(command);
+            self.history.held_lacking.insert(command);
         } else {
-            self.held_lacking.remove(&command);
+            self.history.held_lacking.remove(&command);
         }
         if self.awaits_rebind(&command) {
             self.rebinds.insert(command);
@@ -6210,36 +5963,16 @@ impl Follower {
     /// after `sync_pending`, `payloads` or its record's payload changed
     /// for it (task-d109).
     fn note_sync(&mut self, command: CommandId) {
-        let pending = self.sync_pending.contains_key(&command);
-        if pending
-            && !self.payloads.contains_key(&command)
-            && !carries_nothing(&self.sync_pending, &command)
-        {
-            self.sync_lacking.insert(command);
-        } else {
-            self.sync_lacking.remove(&command);
-        }
-        if pending && self.awaits_named_facts(&command) {
-            self.sync_refacts.insert(command);
-        } else {
-            self.sync_refacts.remove(&command);
-        }
+        let (history, waiting) = self.history_and_waiting();
+        history.note_sync(command, &waiting);
     }
 
     /// [`Follower::note_sync`] for every command pending a Sync's
     /// installation, after `sync_pending` or the named facts were
     /// replaced whole: a Sync's installation, or a sweep of `payloads`.
     fn note_sync_all(&mut self) {
-        let pending = &self.sync_pending;
-        self.sync_lacking = lacking(self.sync_pending.keys(), &self.payloads, |c| {
-            carries_nothing(pending, c)
-        });
-        self.sync_refacts = self
-            .sync_pending
-            .keys()
-            .filter(|c| self.awaits_named_facts(c))
-            .copied()
-            .collect();
+        let (history, waiting) = self.history_and_waiting();
+        history.note_sync_all(&waiting);
     }
 
     /// The commands pending a Sync's installation that this replica lacks
@@ -6248,8 +5981,8 @@ impl Follower {
     /// campaign's selection while it is unbound.
     fn sync_missing(&self) -> impl Iterator<Item = &CommandId> {
         debug_assert_eq!(
-            self.sync_lacking,
-            lacking(self.sync_pending.keys(), &self.payloads, |c| {
+            self.history.sync_lacking,
+            lacking(self.sync_pending.keys(), &self.history.payloads, |c| {
                 carries_nothing(&self.sync_pending, c)
             }),
             "the commands pending installation lacking a payload were not kept with the maps"
@@ -6258,7 +5991,7 @@ impl Follower {
             self.sync_pending
                 .keys()
                 .filter(|c| self.awaits_named_facts(c))
-                .all(|c| self.sync_refacts.contains(c)),
+                .all(|c| self.history.sync_refacts.contains(c)),
             "a command pending installation under other facts than the Sync named was not noted"
         );
         // A selection the campaign has not bound names facts of its own,
@@ -6272,9 +6005,9 @@ impl Follower {
             .flat_map(|d| d.entries.iter())
             .filter(|(c, e)| e.admission.is_some() && self.sync_pending.contains_key(c))
             .map(|(c, _)| c);
-        self.sync_lacking.iter().chain(
+        self.history.sync_lacking.iter().chain(
             selected
-                .chain(self.sync_refacts.iter())
+                .chain(self.history.sync_refacts.iter())
                 .filter(|c| self.sync_pending.contains_key(c) && self.awaits_selected_facts(c)),
         )
     }
@@ -6283,17 +6016,17 @@ impl Follower {
     /// rebind, read from the indexes `note_lacking` keeps (task-d46).
     fn held_missing(&self) -> impl Iterator<Item = &CommandId> {
         debug_assert_eq!(
-            self.adopted_lacking,
-            lacking(self.adopted.keys(), &self.payloads, |c| {
+            self.history.adopted_lacking,
+            lacking(self.history.adopted.keys(), &self.history.payloads, |c| {
                 adopted_as_nothing(&self.table, c)
             }),
             "the adopted commands lacking a payload were not kept with the maps"
         );
         debug_assert_eq!(
-            self.held_lacking,
+            self.history.held_lacking,
             lacking(
                 self.held.keys().filter(|c| !self.kept.contains_key(c)),
-                &self.payloads,
+                &self.history.payloads,
                 |c| proposes_nothing(&self.held, c),
             ),
             "the held commands lacking a payload were not kept with the maps"
@@ -6316,7 +6049,8 @@ impl Follower {
                 .all(|c| self.rebinds.contains(c)),
             "a held command awaiting a rebind was not noted"
         );
-        self.held_lacking
+        self.history
+            .held_lacking
             .iter()
             .chain(self.rebinds.iter().filter(|c| self.awaits_rebind(c)))
     }
@@ -6380,7 +6114,7 @@ impl Follower {
         loop {
             let learned = self
                 .learner
-                .commit_learned(&mut self.table, |c| self.votes.get(c));
+                .commit_learned(&mut self.table, |c| self.history.votes.get(c));
             if !self.commit_through_leader() && learned.is_empty() {
                 break;
             }
@@ -6402,6 +6136,7 @@ impl Follower {
             return false;
         }
         let by_votes = self
+            .history
             .votes
             .get(command)
             .is_some_and(|v| match self.learner.mode() {
@@ -6409,7 +6144,7 @@ impl Follower {
                 LearningMode::SlowOnly => v.learned_slow_by().is_some(),
             });
         let by_frontier = self.leader_committed.is_some_and(|through| {
-            matches!(self.adopted.get(command), Some((seqnum, true)) if *seqnum <= through)
+            matches!(self.history.adopted.get(command), Some((seqnum, true)) if *seqnum <= through)
         });
         (by_votes || by_frontier)
             && crate::phase::guard_commit(&record.deps, |d| self.table.phase_of(d)).is_ok()
@@ -6452,11 +6187,12 @@ impl Follower {
         let mut ready: Vec<(u64, CommandId)> = Vec::new();
         let mut dropped: Vec<(u64, CommandId)> = Vec::new();
         for &(seqnum, c) in self
+            .history
             .frontier_ready
             .iter()
             .take_while(|(seqnum, _)| *seqnum <= through)
         {
-            match (self.adopted.get(&c), self.table.phase_of(&c)) {
+            match (self.history.adopted.get(&c), self.table.phase_of(&c)) {
                 (Some(&(s, true)), Some(phase)) if s == seqnum => match phase {
                     Phase::Accept => ready.push((seqnum, c)),
                     // Committed: a commit is final.
@@ -6476,7 +6212,7 @@ impl Follower {
                 .table
                 .in_accept()
                 .into_iter()
-                .filter_map(|c| match self.adopted.get(&c) {
+                .filter_map(|c| match self.history.adopted.get(&c) {
                     Some((seqnum, true)) if *seqnum <= through => Some((*seqnum, c)),
                     _ => None,
                 })
@@ -6488,12 +6224,12 @@ impl Follower {
             );
         }
         for key in &dropped {
-            self.frontier_ready.remove(key);
+            self.history.frontier_ready.remove(key);
         }
         let mut progressed = false;
         for key in ready {
             if self.table.commit_accepted(key.1) {
-                self.frontier_ready.remove(&key);
+                self.history.frontier_ready.remove(&key);
                 progressed = true;
             }
         }
@@ -6622,12 +6358,7 @@ impl Follower {
     /// part of [`Follower::awaits_selected_facts`] a selection the
     /// campaign has not bound does not override.
     fn awaits_named_facts(&self, command: &CommandId) -> bool {
-        let Some(named) = self.named_facts.get(command).filter(|d| !is_nothing(d)) else {
-            return false;
-        };
-        self.table
-            .record(command)
-            .is_some_and(|r| r.phase < Phase::Commit && r.payload.is_some_and(|p| p != *named))
+        awaits_named_facts(&self.table, &self.named_facts, command)
     }
 
     /// The leader of the current ballot announced its commit frontier.
@@ -6653,6 +6384,7 @@ impl Follower {
     fn unsequenced_adoptions(&self) -> Vec<CommandId> {
         // In identity order, as the ordered map gave them.
         let mut unsequenced: Vec<CommandId> = self
+            .history
             .adopted
             .iter()
             .filter(|(c, (seqnum, _))| {
@@ -6693,7 +6425,7 @@ impl Follower {
             .filter(|d| {
                 selection.reproposed.contains(d)
                     && !self.held.contains_key(d)
-                    && !self.adopted.contains_key(d)
+                    && !self.history.adopted.contains_key(d)
                     && self.table.phase_of(d) < Some(Phase::Accept)
             })
             .collect()
@@ -6815,7 +6547,7 @@ impl Follower {
 
     /// Collected acknowledgements for a command.
     pub fn votes(&self, command: &CommandId) -> Option<&VoteSet> {
-        self.votes.get(command)
+        self.history.votes.get(command)
     }
 
     /// Take the rejections recorded since the last call.
@@ -6846,7 +6578,7 @@ impl Follower {
     /// Mark `command` as answered by its collector on the leader's
     /// release alone (task-d100, step A).
     pub fn mark_answer_on_release(&mut self, command: CommandId) {
-        self.answer_on_release.insert(command);
+        self.history.answer_on_release.insert(command);
     }
 
     /// Mark the command the next admitted request becomes as answered on
@@ -6875,7 +6607,7 @@ impl Follower {
 
     /// Whether `command`'s collector answers it on the release alone.
     pub fn answers_on_release(&self, command: &CommandId) -> bool {
-        self.answer_on_release.contains(command)
+        self.history.answer_on_release.contains(command)
     }
 
     /// Drop `command`'s mark unless this replica's table holds it: the
@@ -6883,7 +6615,7 @@ impl Follower {
     /// initialized (#204 review). A later submission marks it again.
     pub fn keep_mark_if_held(&mut self, command: &CommandId) {
         if self.table.record(command).is_none() {
-            self.answer_on_release.remove(command);
+            self.history.answer_on_release.remove(command);
         }
     }
 
@@ -6944,7 +6676,7 @@ impl Follower {
         // A command answered on the leader's release alone (task-d100,
         // step A): its collector counts nothing, so nothing goes to the
         // frontend, and nothing is kept to offer it again.
-        if self.answer_on_release.contains(&command) {
+        if self.history.answer_on_release.contains(&command) {
             return;
         }
         outbox.publish(PendingSend {
@@ -7151,7 +6883,7 @@ impl Follower {
         let command = CommandId::from_canonical(&retry_key, &logical);
         self.admitted = Some(command);
         if self.mark_next_admitted {
-            self.answer_on_release.insert(command);
+            self.history.answer_on_release.insert(command);
         }
         let payload = PayloadRecordV1 {
             retry_key,
@@ -7175,14 +6907,14 @@ impl Follower {
                 .push(FollowerRejection::HeldOverNothing(command));
             return Vec::new();
         }
-        match self.bindings.get(&retry_key) {
+        match self.history.bindings.get(&retry_key) {
             Some(bound) if *bound != command => {
                 let bound = *bound;
                 self.rejections
                     .push(FollowerRejection::RequestIdentityConflict { retry_key, bound });
                 // Said only once the binding is durable: one a crash could
                 // still undo is no answer about the key.
-                if self.served_payloads.contains(&bound) {
+                if self.history.served_payloads.contains(&bound) {
                     return self.refuse(command, SubmissionRefusal::OtherCommand { bound });
                 }
                 return Vec::new();
@@ -7196,6 +6928,7 @@ impl Follower {
             // received what this replica already said about the command.
             Some(_) => {
                 let accepted = self
+                    .history
                     .payloads
                     .get(&command)
                     .map(PayloadRecordV1::admission_digest);
@@ -7299,9 +7032,9 @@ impl Follower {
             // `AlreadyInitialized` is an exact duplicate and
             // `PayloadConflict` is not.
             Err(InitError::AlreadyInitialized) => {
-                self.bindings.insert(retry_key, command);
-                if !self.payloads.contains_key(&command) {
-                    self.ledger.bound_bare(command, retry_key);
+                self.history.bindings.insert(retry_key, command);
+                if !self.history.payloads.contains_key(&command) {
+                    self.history.ledger.bound_bare(command, retry_key);
                 }
                 self.rejections.push(FollowerRejection::Duplicate(command));
                 return self.repair_evidence(command);
@@ -7317,8 +7050,8 @@ impl Follower {
                 };
             }
         };
-        self.bindings.insert(retry_key, command);
-        self.payloads.insert(command, payload.clone());
+        self.history.bindings.insert(retry_key, command);
+        self.history.payloads.insert(command, payload.clone());
         self.note_lacking(command);
         // The leader's proposal came first, under other attested facts:
         // held, and waiting for the leader's payload (`awaits_rebind`).
@@ -7355,13 +7088,11 @@ impl Follower {
             updates,
         })];
         self.pending.insert(barrier, Pending::Vote(command));
-        self.ledger.stage(barrier, command, record);
+        self.history.ledger.stage(barrier, command, record);
         self.durable_payloads.push(barrier, command);
         // Own vote joins whatever evidence (a held proposal) already
         // arrived for this command; it never replaces it.
-        self.votes
-            .entry(command)
-            .or_insert_with(|| VoteSet::new(self.config.quorum.clone(), command));
+        self.votes_of(command);
         // A payload can still arrive after a higher promise: fetched for a
         // held proposal or for a campaign's selection. It is recorded, so
         // the command can be installed or executed later, and it is not
@@ -7442,7 +7173,7 @@ impl Follower {
             && !is_nothing(&proposal.admission)
             && self.table.phase_of(&command) < Some(Phase::Commit)
             && holds_nothing(&self.table, &command)
-            && !self.payloads.contains_key(&command))
+            && !self.history.payloads.contains_key(&command))
         .then(|| payload.clone());
         let mut known = false;
         let mut kept = None;
@@ -7542,8 +7273,8 @@ impl Follower {
         if self.table.is_initialized(&command)
             || self.table.retired(&command)
             || self.table.phase_of(&command) == Some(Phase::Executed)
-            || self.payloads.contains_key(&command)
-            || self.bindings.contains_key(&payload.retry_key)
+            || self.history.payloads.contains_key(&command)
+            || self.history.bindings.contains_key(&payload.retry_key)
             || (self.sync_barrier.is_some() && self.sync_released.contains(&command))
             || self
                 .selected_admission(&command)
@@ -7584,9 +7315,9 @@ impl Follower {
         }
         // Never pre-accepted here, so no path evidence is kept for it.
         self.table.demote(&command);
-        self.bindings.insert(payload.retry_key, command);
-        self.payloads.insert(command, payload);
-        self.answer_on_release.insert(command);
+        self.history.bindings.insert(payload.retry_key, command);
+        self.history.payloads.insert(command, payload);
+        self.history.answer_on_release.insert(command);
         // A copy kept from an earlier relay of it is not wanted now.
         self.unkeep(&command);
         self.note_lacking(command);
@@ -7605,7 +7336,7 @@ impl Follower {
         }
         let size = kept_relayed_size(&payload);
         if !self.held.contains_key(&command)
-            || self.payloads.contains_key(&command)
+            || self.history.payloads.contains_key(&command)
             || self.kept_bytes.saturating_add(size) > self.kept_bound
         {
             self.relayed_not_taken = self.relayed_not_taken.saturating_add(1);
@@ -7662,7 +7393,7 @@ impl Follower {
             match self.take_relayed_payload(&proposal, payload, true) {
                 Relayed::Took => {
                     self.relayed_kept_taken = self.relayed_kept_taken.saturating_add(1);
-                    self.held_check.insert(command);
+                    self.history.held_check.insert(command);
                     took = true;
                 }
                 Relayed::NoRoom(payload) => {
@@ -7770,7 +7501,7 @@ impl Follower {
                 None => {
                     self.rejections
                         .push(FollowerRejection::HeldUnexamined(command));
-                    self.held_check.insert(command);
+                    self.history.held_check.insert(command);
                     self.advance_pending()
                 }
             };
@@ -7783,7 +7514,7 @@ impl Follower {
         if self.stops_on_decided(command, proposal.admission) {
             return Vec::new();
         }
-        if self.adopted.contains_key(&command) {
+        if self.history.adopted.contains_key(&command) {
             // Duplicate proposal: converges without change -- except that
             // the leader sends a proposal again only when it has no vote
             // from this replica for it (task-d07). An acknowledgement that
@@ -7806,8 +7537,8 @@ impl Follower {
             if self.table.phase_of(&command) >= Some(Phase::Commit) {
                 return self.acknowledge_decided(&proposal, from);
             }
-            if let Some((seqnum, _)) = self.adopted.remove(&command) {
-                self.frontier_ready.remove(&(seqnum, command));
+            if let Some((seqnum, _)) = self.history.adopted.remove(&command) {
+                self.history.frontier_ready.remove(&(seqnum, command));
             }
             self.note_lacking(command);
         }
@@ -7922,14 +7653,14 @@ impl Follower {
         // may have bound the facts being replaced, and `rebind` starts it
         // again from this proposal.
         if !rebinding {
-            if let Some(set) = self.votes.get_mut(&command) {
+            if let Some(set) = self.history.votes.get_mut(&command) {
                 if let Err(e) = set.add(Vote::Fast(proposal.clone())) {
                     self.rejections.push(FollowerRejection::Vote(e));
                 }
             } else {
                 let mut set = VoteSet::new(self.config.quorum.clone(), command);
                 let _ = set.add(Vote::Fast(proposal.clone()));
-                self.votes.insert(command, set);
+                self.history.votes.insert(command, set);
             }
             self.touch_learning(command);
         }
@@ -7937,7 +7668,7 @@ impl Follower {
         // Nothing is held before this, so nothing waits on a change the
         // table did not note.
         self.table.watch_moves(true);
-        self.held_check.insert(command);
+        self.history.held_check.insert(command);
         self.note_lacking(command);
         self.advance_pending()
     }
@@ -7964,7 +7695,7 @@ impl Follower {
         let Some(boot) = self.boot else {
             return Vec::new();
         };
-        let Some(record) = self.ledger.record(&proposal.command) else {
+        let Some(record) = self.history.ledger.record(&proposal.command) else {
             return Vec::new();
         };
         if !crate::vote::same_set(&record.deps, &proposal.deps)
@@ -7979,6 +7710,7 @@ impl Follower {
         let nothing = is_nothing(&proposal.admission);
         if !nothing
             && self
+                .history
                 .payloads
                 .get(&proposal.command)
                 .is_none_or(|p| p.admission_digest() != proposal.admission)
@@ -7999,7 +7731,7 @@ impl Follower {
                     .row_over_nothing(barrier, &proposal.command)
                     .into_iter()
                     .collect();
-                let payload = &self.payloads[&proposal.command];
+                let payload = &self.history.payloads[&proposal.command];
                 updates
                     .push(payload_write(&self.table, &proposal.command, payload).expect("bounded"));
                 effects.push(Effect::Persist(PersistBatch {
@@ -8088,7 +7820,9 @@ impl Follower {
             // payload for ever (protocol_sim row 21 with its queue
             // failed, five voters, seed 378).
             if !seen.insert(d)
-                || (self.ledger.written(&d) && !self.stale(&d) && self.payload_row(&d).is_some())
+                || (self.history.ledger.written(&d)
+                    && !self.stale(&d)
+                    && self.payload_row(&d).is_some())
             {
                 continue;
             }
@@ -8096,7 +7830,7 @@ impl Follower {
                 continue;
             };
             // A nothing's row is its dependency row alone (task-d121).
-            let payload = match self.payloads.get(&d) {
+            let payload = match self.history.payloads.get(&d) {
                 Some(payload) => Some(payload),
                 None if record.is_nothing() => None,
                 None => continue,
@@ -8133,10 +7867,12 @@ impl Follower {
     /// refused at every attempt and at every replay.
     fn row_over_nothing(&mut self, barrier: BarrierId, command: &CommandId) -> Option<StoreUpdate> {
         let over = self
+            .history
             .ledger
             .record(command)
             .is_some_and(CommandRecord::is_nothing)
             || self
+                .history
                 .ledger
                 .newest(command)
                 .is_some_and(CommandRecord::is_nothing);
@@ -8148,7 +7884,7 @@ impl Follower {
             return None;
         }
         let row = self.dependency_row(command, &record);
-        self.ledger.stage(barrier, *command, record);
+        self.history.ledger.stage(barrier, *command, record);
         Some(row)
     }
 
@@ -8160,7 +7896,7 @@ impl Follower {
     /// with their payload rows.
     fn stage_unwritten(&mut self, barrier: BarrierId, carried: Vec<(CommandId, CommandRecord)>) {
         for (d, record) in carried {
-            self.ledger.stage(barrier, d, record);
+            self.history.ledger.stage(barrier, d, record);
             self.durable_payloads.push(barrier, d);
         }
     }
@@ -8181,7 +7917,7 @@ impl Follower {
     /// acknowledgement safe is its dependency row, which the batch the
     /// acknowledgement follows writes.
     fn payload_row(&self, command: &CommandId) -> Option<Vec<BarrierId>> {
-        if self.served_payloads.contains(command)
+        if self.history.served_payloads.contains(command)
             || self
                 .table
                 .record(command)
@@ -8189,7 +7925,7 @@ impl Follower {
         {
             return Some(Vec::new());
         }
-        if !self.payloads.contains_key(command) {
+        if !self.history.payloads.contains_key(command) {
             return None;
         }
         let failed = |b: &BarrierId| self.outbox.as_ref().is_some_and(|o| o.is_failed(b));
@@ -8277,7 +8013,7 @@ impl Follower {
         if !is_nothing(&held.proposal.admission)
             && (!self.table.is_initialized(command)
                 || self.awaits_rebind(command)
-                || !self.payloads.contains_key(command))
+                || !self.history.payloads.contains_key(command))
         {
             return Some(*command);
         }
@@ -8298,22 +8034,23 @@ impl Follower {
     /// cannot waits again, under what it waits on now.
     fn held_ready(&mut self) -> Vec<CommandId> {
         for command in self.table.take_moved() {
-            if let Some(waiting) = self.held_waiters.remove(&command) {
-                self.held_check.extend(waiting);
+            if let Some(waiting) = self.history.held_waiters.remove(&command) {
+                self.history.held_check.extend(waiting);
             }
             if self.held.contains_key(&command) {
-                self.held_check.insert(command);
+                self.history.held_check.insert(command);
             }
         }
         let mut ready = Vec::new();
-        for command in core::mem::take(&mut self.held_check) {
+        for command in core::mem::take(&mut self.history.held_check) {
             let Some(held) = self.held.get(&command) else {
                 continue;
             };
             match self.held_blocker(&command, held) {
                 None => ready.push(command),
                 Some(blocker) => {
-                    self.held_waiters
+                    self.history
+                        .held_waiters
                         .entry(blocker)
                         .or_default()
                         .insert(command);
@@ -8419,10 +8156,11 @@ impl Follower {
                 // batch, so the table must not be demoted under it.
                 self.sync_demoted.retain(|c| *c != command);
                 if let Some((seqnum, _)) = self
+                    .history
                     .adopted
                     .insert(command, (held.proposal.seqnum.unwrap_or(u64::MAX), false))
                 {
-                    self.frontier_ready.remove(&(seqnum, command));
+                    self.history.frontier_ready.remove(&(seqnum, command));
                 }
                 self.touch_learning(command);
                 self.note_lacking(command);
@@ -8436,7 +8174,7 @@ impl Follower {
                 // that writes it either way.
                 let mut payload_written = false;
                 if self.payload_row(&command).is_none()
-                    && let Some(payload) = self.payloads.get(&command)
+                    && let Some(payload) = self.history.payloads.get(&command)
                 {
                     updates.push(payload_write(&self.table, &command, payload).expect("bounded"));
                     payload_written = true;
@@ -8483,7 +8221,7 @@ impl Follower {
                     self.pending.insert(barrier, Pending::Adoption(command));
                     self.deferred.insert(barrier, deferred);
                 }
-                self.ledger.stage(barrier, command, record);
+                self.history.ledger.stage(barrier, command, record);
                 self.publish_to_leader_and_frontend(
                     command,
                     barrier,
@@ -8567,7 +8305,8 @@ impl Follower {
         if let Some(barrier) = event.barrier() {
             match event {
                 StorageEvent::JournalDurable { journal_seq, .. } => {
-                    self.ledger
+                    self.history
+                        .ledger
                         .durable_noting(barrier, *journal_seq, &mut self.table);
                 }
                 StorageEvent::Failed { .. } => {
@@ -8584,7 +8323,7 @@ impl Follower {
                     // the newest written, is over a row the journal will
                     // not hold: noted for the table's check that it never
                     // goes durable (task-d124).
-                    for (c, _) in self.ledger.failed_noting(barrier, &mut self.table) {
+                    for (c, _) in self.history.ledger.failed_noting(barrier, &mut self.table) {
                         if !self.row_current(&c) {
                             self.unwritten.insert(c);
                         }
@@ -8625,10 +8364,10 @@ impl Follower {
                 }
                 match event {
                     StorageEvent::JournalDurable { .. }
-                        if self.payloads.contains_key(&c)
+                        if self.history.payloads.contains_key(&c)
                             && self.durable_payloads.writing(&c).is_empty() =>
                     {
-                        self.served_payloads.insert(c);
+                        self.history.served_payloads.insert(c);
                     }
                     // A payload batch of its own: an acknowledgement that
                     // waited on it was dropped, and published again it would
@@ -8659,7 +8398,7 @@ impl Follower {
                     // The demotions are durable with the marker, whether or
                     // not this ballot is still the one to activate: the
                     // table follows its rows.
-                    self.ledger.durable(barrier, *journal_seq);
+                    self.history.ledger.durable(barrier, *journal_seq);
                     if !decision.counted.is_empty() {
                         self.durable_counted
                             .push((decision.ballot, decision.counted.clone()));
@@ -8705,7 +8444,7 @@ impl Follower {
                     }
                 }
                 StorageEvent::Failed { .. } => {
-                    self.ledger.failed(barrier);
+                    self.history.ledger.failed(barrier);
                     self.sync_demoted.clear();
                     self.sync_released.clear();
                     self.sync_unwritten = Some(decision.ballot);
@@ -8734,13 +8473,13 @@ impl Follower {
         {
             match event {
                 StorageEvent::JournalDurable { journal_seq, .. } => {
-                    self.ledger.durable(barrier, *journal_seq);
+                    self.history.ledger.durable(barrier, *journal_seq);
                     if let Pending::Adoption(c) = &pending
-                        && let Some(entry) = self.adopted.get_mut(c)
+                        && let Some(entry) = self.history.adopted.get_mut(c)
                     {
                         entry.1 = true;
                         if entry.0 != u64::MAX {
-                            self.frontier_ready.insert((entry.0, *c));
+                            self.history.frontier_ready.insert((entry.0, *c));
                         }
                         self.touch_learning(*c);
                     }
@@ -8750,13 +8489,13 @@ impl Follower {
                     if let Pending::Adoptions(adoptions) = pending {
                         for deferred in adoptions {
                             let command = deferred.command;
-                            if let Some(entry) = self.adopted.get_mut(&command) {
+                            if let Some(entry) = self.history.adopted.get_mut(&command) {
                                 entry.1 = true;
                                 if entry.0 != u64::MAX {
-                                    self.frontier_ready.insert((entry.0, command));
+                                    self.history.frontier_ready.insert((entry.0, command));
                                 }
                             }
-                            if let Some(set) = self.votes.get_mut(&command) {
+                            if let Some(set) = self.history.votes.get_mut(&command) {
                                 let _ = set.add(deferred.vote);
                             }
                             self.touch_learning(command);
@@ -8769,13 +8508,13 @@ impl Follower {
                             running.durable = true;
                             // A nothing has no payload to serve (task-d121).
                             if running.entry.payload.is_some() {
-                                self.served_payloads.insert(running.command);
+                                self.history.served_payloads.insert(running.command);
                             }
                         }
                     }
                     // The evidence this replica produced is a fact now.
                     if let Some(deferred) = self.deferred.remove(&barrier)
-                        && let Some(set) = self.votes.get_mut(&deferred.command)
+                        && let Some(set) = self.history.votes.get_mut(&deferred.command)
                     {
                         let _ = set.add(deferred.vote);
                         self.touch_learning(deferred.command);
@@ -8811,7 +8550,7 @@ impl Follower {
                     }
                     // The batch never happened: its vote is not evidence.
                     self.deferred.remove(&barrier);
-                    self.ledger.failed(barrier);
+                    self.history.ledger.failed(barrier);
                     match pending {
                         Pending::Vote(c)
                         | Pending::Adoption(c)
@@ -9119,7 +8858,7 @@ impl Follower {
                 // Counted only as an answer to the outstanding ask, and
                 // once: see `payloads_answered`.
                 if asked
-                    && self.payloads.contains_key(&command)
+                    && self.history.payloads.contains_key(&command)
                     && !self.awaits_rebind(&command)
                     && !self.awaits_selected_facts(&command)
                 {
@@ -9130,7 +8869,7 @@ impl Follower {
                     // A campaign waiting for this payload can select or
                     // bind now.
                     c.supply_moved();
-                    let (table, payloads) = (&self.table, &self.payloads);
+                    let (table, payloads) = (&self.table, &self.history.payloads);
                     c.settle_awaited(Some(&command), |d, x| {
                         Self::still_awaited(table, payloads, d, x)
                     });
@@ -9166,9 +8905,10 @@ impl Follower {
             .context(boot, self.ballots.promised(), LocalJournalSeq::ZERO);
         let responses: Vec<ProtocolMessage> = commands
             .iter()
-            .filter(|c| self.served_payloads.contains(c))
+            .filter(|c| self.history.served_payloads.contains(c))
             .filter_map(|c| {
-                self.payloads
+                self.history
+                    .payloads
                     .get(c)
                     .map(|p| ProtocolMessage::PayloadResponse {
                         command: *c,
@@ -9237,7 +8977,7 @@ impl Follower {
         // nothing nothing asks facts for is not taken: no payload row is
         // written under a nothing, and none admits a command a proposal or
         // a Sync entry carries as nothing.
-        if !self.payloads.contains_key(&command) && holds_nothing(&self.table, &command) {
+        if !self.history.payloads.contains_key(&command) && holds_nothing(&self.table, &command) {
             let for_proposal = self
                 .held
                 .get(&command)
@@ -9252,7 +8992,7 @@ impl Follower {
         if proposes_nothing(&self.held, &command) || carries_nothing(&self.sync_pending, &command) {
             return Vec::new();
         }
-        if self.payloads.contains_key(&command) {
+        if self.history.payloads.contains_key(&command) {
             let for_proposal = self.awaits_rebind(&command)
                 && self
                     .held
@@ -9286,19 +9026,20 @@ impl Follower {
         // protocol_sim row 14, three voters, seeds 3 and 5).
         if !self.table.is_initialized(&command)
             && self
+                .history
                 .bindings
                 .get(&payload.retry_key)
                 .is_some_and(|bound| *bound != command)
             && (self.held.contains_key(&command)
                 || self.sync_pending.contains_key(&command)
-                || self.adopted.contains_key(&command)
+                || self.history.adopted.contains_key(&command)
                 || self.campaign.as_ref().is_some_and(|c| {
                     c.decision().is_some_and(|d| {
                         d.entries.contains_key(&command) || d.reproposed.contains(&command)
                     })
                 }))
         {
-            self.bindings.remove(&payload.retry_key);
+            self.history.bindings.remove(&payload.retry_key);
         }
         if !self.table.is_initialized(&command) {
             return self.on_request(
@@ -9327,8 +9068,8 @@ impl Follower {
         if self.boot.is_none() {
             return Vec::new();
         }
-        self.bindings.insert(payload.retry_key, command);
-        self.payloads.insert(command, payload.clone());
+        self.history.bindings.insert(payload.retry_key, command);
+        self.history.payloads.insert(command, payload.clone());
         self.note_lacking(command);
         let barrier = self.allocate();
         self.durable_payloads.push(barrier, command);
@@ -9345,7 +9086,7 @@ impl Follower {
         // A proposal held for this payload is adopted now, its
         // acknowledgement waiting on this batch (task-d90).
         if self.held.contains_key(&command) {
-            self.held_check.insert(command);
+            self.history.held_check.insert(command);
             effects.extend(self.advance_pending());
         }
         effects
@@ -9368,14 +9109,14 @@ impl Follower {
         if self.boot.is_none() || !self.table.rebind(&command, payload.admission_digest()) {
             return Vec::new();
         }
-        self.bindings.insert(payload.retry_key, command);
-        self.payloads.insert(command, payload.clone());
+        self.history.bindings.insert(payload.retry_key, command);
+        self.history.payloads.insert(command, payload.clone());
         self.note_lacking(command);
-        self.served_payloads.remove(&command);
+        self.history.served_payloads.remove(&command);
         if let Some(held) = self.held.get(&command) {
             let mut set = VoteSet::new(self.config.quorum.clone(), command);
             let _ = set.add(Vote::Fast(held.proposal.clone()));
-            self.votes.insert(command, set);
+            self.history.votes.insert(command, set);
         }
         let record = self.table.record(&command).expect("rebound").clone();
         let row = self.dependency_row(&command, &record);
@@ -9394,7 +9135,7 @@ impl Follower {
             updates,
         })];
         self.pending.insert(barrier, Pending::Vote(command));
-        self.ledger.stage(barrier, command, record);
+        self.history.ledger.stage(barrier, command, record);
         self.durable_payloads.push(barrier, command);
         effects.extend(self.advance_pending());
         effects
@@ -9425,11 +9166,7 @@ impl Follower {
         if self.table.forgotten(&command) {
             return Vec::new();
         }
-        let set = self
-            .votes
-            .entry(command)
-            .or_insert_with(|| VoteSet::new(self.config.quorum.clone(), command));
-        if let Err(e) = set.add(vote) {
+        if let Err(e) = self.votes_of(command).add(vote) {
             // Nothing was counted, so there is nothing new to learn: a
             // refusal costs the lookup that found it (task-d49).
             self.rejections.push(FollowerRejection::Vote(e));
@@ -9997,29 +9734,29 @@ mod tests {
                 [],
                 ExecutionPosition::ZERO,
             );
-            assert_eq!(follower.ledger.len(), behind as usize);
-            follower.swept.set(0);
+            assert_eq!(follower.history.ledger.len(), behind as usize);
+            follower.history.swept.set(0);
             // The first execution after the recovery: the ledger has
             // grown past the threshold from nothing, so it is swept once.
             follower.forget_history(id(u64::MAX));
-            let first = follower.swept.get();
+            let first = follower.history.swept.get();
             assert!(first >= behind, "{first} entries over {behind} behind");
             // Nine more executions' worth of the call `applied` makes.
             for _ in 0..9 {
                 follower.forget_history(id(u64::MAX));
             }
             assert_eq!(
-                follower.ledger.len(),
+                follower.history.ledger.len(),
                 behind as usize,
                 "nothing was forgotten"
             );
-            swept.push(follower.swept.get() - first);
+            swept.push(follower.history.swept.get() - first);
             // Executions alone bring the next sweep, half of what the
             // first kept later: a backlog that drains is reclaimed.
             for _ in 0..behind / 2 {
                 follower.forget_history(id(u64::MAX));
             }
-            assert_eq!(follower.swept.get(), 2 * first, "one more sweep");
+            assert_eq!(follower.history.swept.get(), 2 * first, "one more sweep");
         }
         // Before task-d110 each call looked at everything held, ten times
         // the ledger over ten calls. Now none of the nine after the first

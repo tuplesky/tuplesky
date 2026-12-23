@@ -8,7 +8,7 @@ use vstd::std_specs::cmp::OrdSpec;
 
 use super::*;
 use crate::error::{CounterOverflow, DecodeError};
-use crate::identity::{CommandId, Digest32};
+use crate::identity::{CommandId, Digest32, RetryKey};
 use crate::laws::trusted::axiom_bytes_ordered;
 
 verus! {
@@ -60,7 +60,46 @@ id!(StoreInstanceId, store_instance_id);
 
 crate::verus_ord!(Digest32, digest32, |digest| -> [u8; 32] { digest.0 }, [broadcast use axiom_bytes_ordered;]);
 crate::verus_ord!(CommandId, command_id, |id| -> Digest32 { id.0 }, [broadcast use digest32::lemma_ordered;]);
+crate::verus_ord!(
+    RetryKey,
+    retry_key,
+    |key| -> (ClusterId, DomainId, SessionId, ClientInstanceId, RequestSequence) {
+        (key.cluster_id, key.domain_id, key.session_id, key.client_instance_id, key.request_sequence)
+    },
+    [
+        broadcast use {
+            cluster_id::lemma_ordered, domain_id::lemma_ordered, session_id::lemma_ordered,
+            client_instance_id::lemma_ordered, request_sequence::lemma_ordered,
+        };
+        lemma_retry_key();
+    ]
+);
 
+verus! {
+
+/// The order of a retry key's fields tells two keys apart.
+proof fn lemma_retry_key()
+    ensures
+        vstd::laws_cmp::obeys_cmp_concrete_eq::<
+            (ClusterId, DomainId, SessionId, ClientInstanceId, RequestSequence),
+        >(),
+{
+    broadcast use {
+        cluster_id::lemma_ordered,
+        domain_id::lemma_ordered,
+        session_id::lemma_ordered,
+        client_instance_id::lemma_ordered,
+        request_sequence::lemma_ordered,
+    };
+
+    assert(vstd::laws_cmp::obeys_cmp::<ClusterId>());
+    assert(vstd::laws_cmp::obeys_cmp::<DomainId>());
+    assert(vstd::laws_cmp::obeys_cmp::<SessionId>());
+    assert(vstd::laws_cmp::obeys_cmp::<ClientInstanceId>());
+    assert(vstd::laws_cmp::obeys_cmp::<RequestSequence>());
+}
+
+} // verus!
 /// A counter is ordered by its number, which `@` is, and which never passes
 /// `last`.
 macro_rules! counter {

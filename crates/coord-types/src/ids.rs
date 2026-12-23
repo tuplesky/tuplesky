@@ -20,7 +20,7 @@ pub mod proof;
 #[cfg(verus_keep_ghost)]
 verus! {
 
-broadcast use crate::laws::group_bytes;
+broadcast use {crate::laws::group_bytes, proof::request_sequence::comparisons};
 
 } // verus!
 macro_rules! fixed_id {

@@ -39,17 +39,6 @@ use crate::graph::{ClosureCursor, ClosureProgress, PathLog, Position, combined_p
 use crate::index::{CommandMap, CommandSet, KeyMap, same_key};
 use crate::phase::{GuardViolation, Phase, guard_accept, guard_commit, guard_execute};
 
-/// A closure with its contract, which only Verus reads: a `verus_spec`
-/// attribute on an expression, which stable Rust does not take.
-#[cfg(not(verus_keep_ghost))]
-macro_rules! specified {
-    (($($spec:tt)*) $($closure:tt)*) => { $($closure)* };
-}
-#[cfg(verus_keep_ghost)]
-macro_rules! specified {
-    (($($spec:tt)*) $($closure:tt)*) => { #[verus_spec($($spec)*)] $($closure)* };
-}
-
 #[cfg(verus_keep_ghost)]
 pub mod proof;
 #[cfg(verus_keep_ghost)]

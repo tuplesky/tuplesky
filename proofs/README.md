@@ -30,6 +30,8 @@ bounded checks beside them, with Kani, are in [kani.md](kani.md).
 | [`recovery/fast.rs`](../crates/coord-consensus/src/recovery/fast.rs) | That a fast decision survives a selection, and that no selection makes a cycle. |
 | `feature`, `replay`, `speculation`, `learner` and `catch_up`, each with a `proof.rs` | What each decides alone, without the command table. |
 | [`commands/proof.rs`](../crates/coord-consensus/src/commands/proof.rs) | What the command table is, what each operation makes of it, and what holds over a run of them; [`index.rs`](../crates/coord-consensus/src/index.rs) is what they assume of its maps. |
+| [`summary/proof.rs`](../crates/coord-consensus/src/summary/proof.rs) | What the ledger of durable records says, the batches in flight included, and which record of a command wins. |
+| [`forgetting/proof.rs`](../crates/coord-consensus/src/forgetting/proof.rs) | What a machine may drop of a command's history, and when. The leader's and the follower's own parts are in [`leader/history/proof.rs`](../crates/coord-consensus/src/leader/history/proof.rs) and [`follower/history/proof.rs`](../crates/coord-consensus/src/follower/history/proof.rs). |
 
 ## What is proved of the identifiers
 
@@ -437,6 +439,75 @@ Not covered:
   its command last in the recency window is proved; that a reclaim goes in the
   order the commands executed rests on the tests.
 - **The debug checks**, `row_failed`'s among them.
+
+## What is proved of the history beside the table
+
+A replica keeps more of a command than its record in the table: its durable
+record, its payload, its votes, its retry key's binding, the leader's proposal
+or the follower's adoption, and the indexes over those. Each machine has them in
+one struct, `History`, and drops them once the table forgets the command (S8).
+
+**The ledger of durable records** (`DurableLedger`). Every operation's contract
+says which ledger it leaves, the batches in flight included.
+
+- **The newest record of a command** is what the newest batch in flight that
+  writes it stages, or else the durable one, whether or not a batch in flight
+  removes it.
+- **The latest batch in the journal wins** (`theorem_newest_completion_wins`).
+  Completions arrive in any order. Of a run of them, a command's durable record
+  is what the batch latest in the journal made of it. The theorem has three
+  premises: the newest batch writes or removes the command, every other batch of
+  the run that does is at a lower sequence, and so was whatever wrote the
+  command's row before the run. A run that forgets the command in between isn't
+  covered, because forgetting drops its sequence too: an older batch that
+  completed after that would write the record again.
+- **A report** has each command whose durable record holds its payload, once, by
+  identity, as the record has it.
+- **The queue.** A command that the table has not forgotten when the queue is
+  over its bound isn't lost: it is owed to a sweep, and a sweep is due once the
+  table has forgotten the last one owed.
+
+**Forgetting**, at a leader and at a follower (`forget`):
+
+- **Only a forgotten command's history is dropped.** Of every other command, the
+  durable record, the payload, the votes, the proposal or adoption and the
+  bindings are unchanged, and so are the batches in flight. With the table's part
+  of S8 above, a command's history is dropped only after it executed durably,
+  with a capacity of others durable after it, if the command has a place in the
+  order of the executions and the machine told the table the truth about what is
+  durable.
+- **What is kept is bounded.** If each forgotten command that one of those is kept
+  of waits in the queue or is owed to a sweep, and each binding is found by its
+  command's payload or by the key noted for it (`bindings_found`), that is so
+  afterwards.
+- **It keeps up.** Each execution takes four commands off the front of the queue,
+  or stops at the first that the table has not forgotten. The queue stays within
+  its bound; at the bound, where it lets go what isn't forgotten, only that is
+  said. Afterwards no sweep is due.
+- **One command at a time, or all at once.** Dropping one command takes it out of
+  every map, and its proposal or adoption out of the indexes over those. Its
+  bindings go as `bindings_found` says they are found. A sweep walks the bindings
+  themselves, and leaves nothing of any command that the table has forgotten. It
+  also drops the marks (`answer_on_release`, `relayed`) of a command that has no
+  record in the table, forgotten or not. What becomes of the marks and the indexes
+  is said of these two steps, and not of `forget` as a whole.
+- **What lacks a payload.** After a sweep, a follower's indexes of the adopted, the
+  held and the pending commands without a payload are what a walk over the maps
+  would find. When one command is dropped, they are read again for that command.
+- **Only what is durable counts.** `executions_durable_through` tells the table
+  that what the learner's fence has not passed is not durable, and changes nothing
+  else.
+
+Not covered:
+
+- **The rest of the machines.** `leader.rs` and `follower.rs` themselves are not
+  proved. That what they do between two calls keeps `bindings_found` and the
+  bound, that the `Waiting` that a follower passes is made of its own maps, and
+  that the position in the learner's fence is the durable one, is theirs to show.
+  The debug check `check_forgetting` walks the maps for the first two, and stays.
+- **What of a ledger is read at restart**: `restore` and `executed_before`, and the
+  walks `records` and `in_flight`. Restart is the next part of the task.
+- **The pages of a report** (`paginate`, `ReportAssembler`) and their digests.
 
 ## What is proved of the journal's frontiers
 
