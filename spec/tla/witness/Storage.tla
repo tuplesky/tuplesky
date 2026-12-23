@@ -159,7 +159,8 @@ BehindEnd == Done => exec[0] = <<1>> /\ dur[0] = 1 /\ seen[0] = <<1>>
 (***************************************************************************)
 (* A crash that loses an execution catch-up made, where the voter's Sync  *)
 (* row commits the command (found by `storage-catchup`). Node 2 pulls x   *)
-(* from node 0 by catch-up, holding no record of it, then installs b1,    *)
+(* from node 0 by catch-up (a page carries what node 0 made durable),    *)
+(* holding no record of it, then installs b1,                             *)
 (* whose Sync carries x at COMMIT. It crashes keeping none of its         *)
 (* executions: the Sync row's commit stands, so its campaign for b2 reads *)
 (* x at COMMIT and does not re-propose it. (Going back to the record      *)
@@ -172,6 +173,7 @@ CaughtCrash ==
        St("Accept", 1, 0, 1),
        St("Commit", 0, 0, 1),
        St("Execute", 0, 0, 1),
+       St("Durable", 0, 0, 0),
        [a |-> "CatchUp", v |-> 2, w |-> 0, b |-> 0, c |-> 0, q |-> {}],
        Camp(1, 1, {1, 2}),
        St("Install", 2, 1, 0),
