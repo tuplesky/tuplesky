@@ -355,7 +355,8 @@ impl ReleaseGate<'_> {
     }
 }
 
-/// [`ReleaseGate::release`]'s walk.
+/// [`ReleaseGate::release`]'s walk. A walk that fails releases nothing: what
+/// it had marked is unmarked, since its caller never gets those results.
 // Verus wants to see a `for` loop's iterator end, and no contract of this one
 // says that it does.
 #[allow(clippy::while_let_loop, clippy::while_let_on_iterator)]
@@ -367,7 +368,7 @@ impl ReleaseGate<'_> {
         forall|c: &CommandId| #[trigger] fast.requires((c,)),
     ensures
         final(speculation).inv(),
-        final(speculation)@.outcomes == old(speculation)@.outcomes,
+        r is Err ==> final(speculation)@ == old(speculation)@,
         r is Ok ==> went(proposals, committed, old(speculation)@, ballot, r->Ok_0@),
         r is Ok ==> marked(old(speculation)@, final(speculation)@, r->Ok_0@),
         r is Ok ==> each_once(r->Ok_0@),
@@ -386,10 +387,15 @@ fn release<C: Fn(&CommandId) -> bool, F: Fn(&CommandId) -> bool>(
         let ghost mut walked: Seq<CommandId> = Seq::empty();
         let ghost all = proposals.remaining();
     }
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        lemma_no_commands(out@);
+        assert(old(speculation)@.released.union(Set::empty()) =~= old(speculation)@.released);
+    }
     #[cfg_attr(verus_keep_ghost, verus_spec(
         invariant
+            old(speculation).inv(),
             speculation.inv(),
-            speculation@.outcomes == old(speculation)@.outcomes,
             forall|c: &CommandId| #[trigger] committed.requires((c,)),
             forall|c: &CommandId| #[trigger] fast.requires((c,)),
             rest.obeys_prophetic_iter_laws(),
@@ -432,7 +438,7 @@ fn release<C: Fn(&CommandId) -> bool, F: Fn(&CommandId) -> bool>(
         if speculation.released.contains(&c) {
             continue;
         }
-        let established = EstablishedResult::establish(EstablishmentEvidence {
+        let established = match EstablishedResult::establish(EstablishmentEvidence {
             command: c,
             epoch: ballot.0,
             ballot: ballot.1,
@@ -441,7 +447,17 @@ fn release<C: Fn(&CommandId) -> bool, F: Fn(&CommandId) -> bool>(
             result_digest: t.result_digest,
             revision: t.revision,
             fast_path: fast(&c),
-        })?;
+        }) {
+            Ok(established) => established,
+            Err(e) => {
+                unmark(speculation, &out);
+                #[cfg(verus_keep_ghost)]
+                proof! {
+                    lemma_unmarked(old(speculation)@, ballot, walked, out@);
+                }
+                return Err(e);
+            }
+        };
         let response = t.response.clone();
         #[cfg(verus_keep_ghost)]
         proof! {
@@ -452,6 +468,7 @@ fn release<C: Fn(&CommandId) -> bool, F: Fn(&CommandId) -> bool>(
         #[cfg(verus_keep_ghost)]
         proof! {
             lemma_once_more(old(speculation)@, speculation@, out@, result);
+            lemma_marked_next(old(speculation)@, speculation@, out@, result);
         }
         out.push(result);
         speculation.released.insert(c);
@@ -463,4 +480,51 @@ fn release<C: Fn(&CommandId) -> bool, F: Fn(&CommandId) -> bool>(
         assert(went(proposals, committed, old(speculation)@, ballot, out@));
     }
     Ok(out)
+}
+
+/// Take back the marks of `out`, which nobody receives.
+#[cfg_attr(verus_keep_ghost, verus_spec(
+    requires
+        old(speculation).inv(),
+    ensures
+        final(speculation).inv(),
+        final(speculation)@ == (Tentative {
+            released: old(speculation)@.released.difference(commands(out@).to_set()),
+            ..old(speculation)@
+        }),
+))]
+fn unmark(speculation: &mut Speculation, out: &[ReleasedResult]) {
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        lemma_no_commands(out@.take(0));
+        assert(speculation@.released.difference(Set::empty()) =~= speculation@.released);
+    }
+    #[cfg_attr(verus_keep_ghost, verus_spec(iter =>
+        invariant
+            iter.seq().unref() == out@,
+            speculation.inv(),
+            speculation@ == (Tentative {
+                released: old(speculation)@.released.difference(
+                    commands(out@.take(iter.index())).to_set(),
+                ),
+                ..old(speculation)@
+            }),
+    ))]
+    for result in out {
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            lemma_commands_next(out@, iter.index());
+        }
+        speculation.released.remove(&result.established().command());
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            assert(speculation@.released =~= old(speculation)@.released.difference(
+                commands(out@.take(iter.index() + 1)).to_set(),
+            ));
+        }
+    }
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        assert(out@.take(out@.len() as int) =~= out@);
+    }
 }

@@ -177,8 +177,9 @@ functions take them as closures, and `seal`, `on_new_leader`, `refusal` and
 - **Speculation.** A request is for the first proposal with no outcome, at the
   position it takes once those before it execute. A release walks the proposals
   it is given and stops at the first that its caller does not call committed; it
-  releases nothing twice, in one walk or over several, and marks what it
-  releases. What was released stays, whatever is recorded for the command after,
+  releases nothing twice, in one walk or over several. Each result says that it
+  is speculative, and a walk marks just what it returns, so one that fails marks
+  nothing. What was released stays, whatever is recorded for the command after,
   for `reconcile` to compare, which refuses another position or digest.
   A result therefore leaves only with its whole prefix committed
   (`theorem_released_with_its_prefix`), as long as the leader keeps its side:

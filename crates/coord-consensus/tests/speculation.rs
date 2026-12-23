@@ -1,6 +1,7 @@
 //! What left the replica is what a command's execution is compared with.
 
 use coord_consensus::{ReleaseGate, Speculation, TentativeOutcome};
+use coord_core::EstablishError;
 use coord_types::CommandId;
 use coord_types::identity::Digest32;
 use coord_types::ids::{Ballot, ConfigurationEpoch, ExecutionPosition, ReplicaId};
@@ -52,4 +53,46 @@ fn a_released_outcome_is_not_replaced() {
         speculation.reconcile(c, position, Digest32([2; 32])),
         Ok(())
     );
+}
+
+/// #435 review: a walk that failed at its second result dropped the first
+/// one and left it marked, so it was never released.
+#[test]
+fn a_failed_release_marks_nothing() {
+    let epoch = ConfigurationEpoch::new(1).unwrap();
+    let [first, a, b] = [1, 2, 3].map(|n| CommandId(Digest32([n; 32])));
+    let gate = ReleaseGate {
+        epoch,
+        ballot: Ballot {
+            epoch,
+            number: 1,
+            leader: ReplicaId([1; 16]),
+        },
+        committed: &|_| true,
+        fast: &|_| false,
+    };
+    let mut speculation = Speculation::new();
+    speculation.record(outcome(first, 1));
+    assert_eq!(gate.release(&mut speculation, [first]).unwrap().len(), 1);
+
+    speculation.record(outcome(a, 2));
+    speculation.record(TentativeOutcome {
+        prefix: vec![b],
+        ..outcome(b, 3)
+    });
+    assert_eq!(
+        gate.release(&mut speculation, [first, a, b]),
+        Err(EstablishError::InconsistentClosure)
+    );
+    assert_eq!(
+        [first, a, b].map(|c| speculation.released(&c)),
+        [true, false, false],
+        "only the mark of the earlier call is left"
+    );
+
+    speculation.record(outcome(b, 3));
+    let released = gate.release(&mut speculation, [first, a, b]).unwrap();
+    let commands: Vec<_> = released.iter().map(|r| r.established().command()).collect();
+    assert_eq!(commands, [a, b]);
+    assert!(released.iter().all(|r| r.speculative()));
 }

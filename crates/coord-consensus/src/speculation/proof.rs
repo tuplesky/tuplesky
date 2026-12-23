@@ -138,7 +138,8 @@ impl View for Speculation {
     }
 }
 
-/// `result` is the tentative outcome of its command, sealed under `ballot`.
+/// `result` is the tentative outcome of its command, sealed under `ballot`,
+/// and says that it is speculative.
 pub open spec fn is_outcome(
     result: ReleasedResult,
     outcome: TentativeOutcome,
@@ -152,6 +153,12 @@ pub open spec fn is_outcome(
     &&& record.result_digest == outcome.result_digest
     &&& record.revision == outcome.revision
     &&& result@.response == outcome.response@
+    &&& result@.speculative
+}
+
+/// The commands that `out` has results of.
+pub open spec fn commands(out: Seq<ReleasedResult>) -> Seq<CommandId> {
+    out.map_values(|result: ReleasedResult| result@.established@.command)
 }
 
 /// Everything in `out` is the outcome of a command the walk went through and
@@ -172,17 +179,102 @@ pub open spec fn all_released(
         }
 }
 
-/// Everything released is marked so, for `reconcile` to check once it
-/// executes, and stays marked.
+/// Everything in `out` is marked as released, for `reconcile` to check once it
+/// executes, on top of what was marked before, and nothing else changed.
 pub open spec fn marked(before: Tentative, after: Tentative, out: Seq<ReleasedResult>) -> bool {
-    &&& before.released.subset_of(after.released)
-    &&& forall|i: int|
-        0 <= i < out.len() ==> after.released.contains((#[trigger] out[i])@.established@.command)
+    after == (Tentative { released: before.released.union(commands(out).to_set()), ..before })
+}
+
+pub proof fn lemma_no_commands(out: Seq<ReleasedResult>)
+    requires
+        out.len() == 0,
+    ensures
+        commands(out).to_set() == Set::<CommandId>::empty(),
+{
+    assert(commands(out).to_set() =~= Set::<CommandId>::empty());
+}
+
+pub proof fn lemma_commands_next(out: Seq<ReleasedResult>, i: int)
+    requires
+        0 <= i < out.len(),
+    ensures
+        commands(out.take(i + 1)).to_set() == commands(out.take(i)).to_set().insert(
+            out[i]@.established@.command,
+        ),
+{
+    let next = out[i]@.established@.command;
+    assert(commands(out.take(i + 1)) =~= commands(out.take(i)).push(next));
+    lemma_push_to_set(commands(out.take(i)), next);
+}
+
+proof fn lemma_push_to_set(all: Seq<CommandId>, next: CommandId)
+    ensures
+        all.push(next).to_set() == all.to_set().insert(next),
+{
+    let after = all.push(next);
+    assert forall|c: CommandId|
+        all.to_set().insert(next).contains(c) implies #[trigger] after.to_set().contains(c) by {
+        if c == next {
+            assert(after[all.len() as int] == c);
+        } else {
+            let i = choose|i: int| 0 <= i < all.len() && all[i] == c;
+            assert(after[i] == c);
+        }
+    }
+    assert(after.to_set() =~= all.to_set().insert(next));
+}
+
+/// Marking the next result as well.
+pub proof fn lemma_marked_next(
+    before: Tentative,
+    now: Tentative,
+    out: Seq<ReleasedResult>,
+    next: ReleasedResult,
+)
+    requires
+        marked(before, now, out),
+    ensures
+        marked(
+            before,
+            Tentative { released: now.released.insert(next@.established@.command), ..now },
+            out.push(next),
+        ),
+{
+    let command = next@.established@.command;
+    assert(commands(out.push(next)) =~= commands(out).push(command));
+    lemma_push_to_set(commands(out), command);
+    assert(now.released.insert(command) =~= before.released.union(
+        commands(out.push(next)).to_set(),
+    ));
+}
+
+/// Without the marks of `out`, those from before are left, since none of
+/// `out` was released before.
+pub proof fn lemma_unmarked(
+    before: Tentative,
+    ballot: (ConfigurationEpoch, Ballot),
+    walked: Seq<CommandId>,
+    out: Seq<ReleasedResult>,
+)
+    requires
+        all_released(before, ballot, walked, out),
+    ensures
+        before.released.union(commands(out).to_set()).difference(commands(out).to_set())
+            == before.released,
+{
+    let gone = commands(out).to_set();
+    assert forall|c: CommandId| #[trigger] gone.contains(c) implies !before.released.contains(
+        c,
+    ) by {
+        let i = choose|i: int| 0 <= i < commands(out).len() && commands(out)[i] == c;
+        assert(out[i]@.established@.command == c);
+    }
+    assert(before.released.union(gone).difference(gone) =~= before.released);
 }
 
 /// No command's result is in `out` twice.
 pub open spec fn each_once(out: Seq<ReleasedResult>) -> bool {
-    out.map_values(|result: ReleasedResult| result@.established@.command).no_duplicates()
+    commands(out).no_duplicates()
 }
 
 /// The next result is of a command that none before it is of.
@@ -199,8 +291,7 @@ pub proof fn lemma_once_more(
     ensures
         each_once(out.push(next)),
 {
-    let of = |result: ReleasedResult| result@.established@.command;
-    assert(out.push(next).map_values(of) =~= out.map_values(of).push(of(next)));
+    assert(commands(out.push(next)) =~= commands(out).push(next@.established@.command));
 }
 
 /// Every call of `committed` for a command of `walked` said yes. What a yes

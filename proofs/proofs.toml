@@ -1158,6 +1158,24 @@ new = """
 fails = ["speculation::release"]
 
 [[mutant]]
+name = "speculation-failure-keeps-marks"
+what = "a walk that fails leaves the results it drops marked as released"
+crate = "coord-consensus"
+file = "speculation.rs"
+old = "                unmark(speculation, &out);\n"
+new = ""
+fails = ["speculation::release"]
+
+[[mutant]]
+name = "speculation-released-as-final"
+what = "the gate calls a tentative result a final one"
+crate = "coord-consensus"
+file = "speculation.rs"
+old = "ReleasedResult::from_gate(established, response, true)"
+new = "ReleasedResult::from_gate(established, response, false)"
+fails = ["speculation::release"]
+
+[[mutant]]
 name = "speculation-released-twice"
 what = "a result released before is released again"
 crate = "coord-consensus"
