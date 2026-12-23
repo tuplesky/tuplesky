@@ -64,6 +64,29 @@ WipeReporterOn == SeenReporter
 WipeReporterOff == SeenReporter \o LostAfterB2
 ReporterRefused == Done => ~ENABLED CampaignFrom(2, 2, {0, 2})
 
+\* The wiped reporter still installs b1 late (Astra on #434): node 1
+\* refuses its reply's new store and keeps its row, but the Sync came with
+\* the NewLeader.
+LateInstall == SeenReporter \o << St("Report", 0, 1, 0), St("Install", 0, 1, 0) >>
+LateInstalled == Done => /\ sync[0] = 1 /\ peerRow[1][0] = 0 /\ gen[0] = 1
+                        /\ ~ENABLED CampaignFrom(2, 2, {0, 2})
+
+\* A wiped leader neither binds its bound ballot again nor resumes it by a
+\* late report to itself (Astra on #434): b1, bound by nodes 0 and 1, has
+\* command 1 accepted by both when node 1 is wiped.
+\* @type: Seq({a: Str, v: Int, w: Int, b: Int, c: Int, q: Set(Int)});
+WipedLeader ==
+    << Camp(1, 1, {0, 1}),
+       St("Install", 1, 1, 0),
+       St("Install", 0, 1, 0),
+       St("Propose", 0, 0, 1),
+       St("Accept", 1, 1, 1),
+       St("Accept", 0, 1, 1),
+       St("Wipe", 1, 0, 0) >>
+WipedLeaderEnd == Done => /\ ~ENABLED CampaignFrom(1, 1, {1, 2})
+                          /\ ~ENABLED LateReport(1, 1)
+                          /\ accepted[1][1] = {0, 1} /\ 1 \in propd[1]
+
 \* First contact: node 2 never heard of node 0 before the wipe, so it has
 \* no row to refuse by, and b2 loses command 1 with the peer store on.
 \* @type: Seq({a: Str, v: Int, w: Int, b: Int, c: Int, q: Set(Int)});

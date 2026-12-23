@@ -888,6 +888,22 @@ config = "witness/wipe-reporter-on.cfg"
 expect = "holds"
 
 [[check]]
+name = "late-install"
+set = "pr"
+tool = "tlc"
+module = "Wipe"
+config = "witness/late-install.cfg"
+expect = "holds"
+
+[[check]]
+name = "wiped-leader"
+set = "pr"
+tool = "tlc"
+module = "Wipe"
+config = "witness/wiped-leader.cfg"
+expect = "holds"
+
+[[check]]
 name = "wipe-reporter-off"
 set = "pr"
 tool = "tlc"

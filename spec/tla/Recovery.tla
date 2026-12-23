@@ -1048,14 +1048,18 @@ StoreOK(x, y) == IF PeerStore THEN peerRow[x][y] \in {-1, gen[y]} ELSE TRUE
 Record(kn, x, S) ==
     [kn EXCEPT ![x] = [w \in Voters |-> IF w \in S /\ kn[x][w] = -1 THEN gen[w] ELSE kn[x][w]]]
 
-Promises(v, cand, b) ==
+\* The voter's side of a promise: it refuses a candidate it recorded under
+\* another store (C4), and, task-d10, one more than `Window` executions
+\* behind.
+VoterPromises(v, cand, b) ==
     /\ prom[v] < b
-    \* The voter refuses a candidate it recorded under another store (C4),
-    \* and the candidate a report from another store than its row's; the
-    \* candidate counts its own report as it is.
-    /\ IF v = cand THEN TRUE ELSE StoreOK(v, cand) /\ StoreOK(cand, v)
-    \* task-d10: no candidate more than `Window` executions behind.
+    /\ IF v = cand THEN TRUE ELSE StoreOK(v, cand)
     /\ Len(exec[cand]) + Window >= Len(exec[v])
+\* A promise the campaign counts: the candidate also refuses a report from
+\* another store than its row's, and counts its own report as it is.
+Promises(v, cand, b) ==
+    /\ VoterPromises(v, cand, b)
+    /\ IF v = cand THEN TRUE ELSE StoreOK(cand, v)
 
 Max(S) == CHOOSE m \in S : \A x \in S : x <= m
 
@@ -1158,6 +1162,11 @@ CampaignFrom(cand, b, Q) ==
     /\ b \in Ballots
     /\ LeaderOf(b) = cand
     /\ b > prom[cand]
+    \* A ballot binds once: the model keeps one history per ballot, so a
+    \* wiped leader, whose promise is gone, campaigns only for a ballot
+    \* not yet bound (as if its new ballots were fresh; Astra on #434).
+    \* Without a wipe a leader's promise already rules it out.
+    /\ b \notin bound
     /\ cand \in Q
     /\ Cardinality(Q) = Maj
     /\ \A v \in Q : Promises(v, cand, b)
@@ -1218,6 +1227,11 @@ CampaignFast(cand, b, Q) ==
     /\ b \in Ballots
     /\ LeaderOf(b) = cand
     /\ b > prom[cand]
+    \* A ballot binds once: the model keeps one history per ballot, so a
+    \* wiped leader, whose promise is gone, campaigns only for a ballot
+    \* not yet bound (as if its new ballots were fresh; Astra on #434).
+    \* Without a wipe a leader's promise already rules it out.
+    /\ b \notin bound
     /\ cand \in Q
     /\ Cardinality(Q) = Maj
     /\ \A v \in Q : Promises(v, cand, b)
@@ -1238,12 +1252,18 @@ Campaign(cand, b) == \E Q \in SUBSET Voters : CampaignFrom(cand, b, Q) \/ Campai
 \* promised). Its report goes to a candidate that has selected; it names
 \* what the voter holds undecided, which the Sync then releases if it does
 \* not name it (task-d24).
+\* The daemon sends the Sync with the NewLeader (`voter.rs`, welcome), so
+\* the voter's side is all it takes: a leader that refuses the reply's
+\* store keeps its row, and the voter still promises and installs (Astra
+\* on #434). The leader itself never reports late: its campaign was its
+\* promise.
 LateReport(v, b) ==
     /\ b \in bound
-    /\ Promises(v, LeaderOf(b), b)
+    /\ v # LeaderOf(b)
+    /\ VoterPromises(v, LeaderOf(b), b)
     /\ prom' = [prom EXCEPT ![v] = b]
     /\ cut' = [cut EXCEPT ![v][b] = Undecided(v)]
-    /\ peerRow' = IF PeerStore /\ v # LeaderOf(b) THEN Record(peerRow, LeaderOf(b), {v}) ELSE peerRow
+    /\ peerRow' = IF PeerStore THEN Record(peerRow, LeaderOf(b), {v}) ELSE peerRow
     /\ UNCHANGED <<rec, exec, row, sync, copyKind, copyDeps, pending, propd, pdeps,
                    pnothing, accepted, bound, kind, edeps, reporters, tail, submitted,
                    restarts, commitLinkRefusals, incompatible,
@@ -1399,8 +1419,9 @@ InstallEntry(v, c) ==
 
 \* Env's "wipe": v's storage is lost and v starts again empty under its
 \* own identity, from a new store, which Section 5.4 rules out. Its
-\* promise, rows, executions and its peer store's rows are gone; the
-\* ghost orders it released stay. One wipe a run.
+\* promise, rows, executions (and so their durable prefix) and its peer
+\* store's rows are gone; the ghost orders it released stay. One wipe a
+\* run.
 WipeVoter(v) ==
     /\ Wipe
     /\ \A w \in Voters : gen[w] = 0
@@ -1415,9 +1436,10 @@ WipeVoter(v) ==
     /\ cut' = [cut EXCEPT ![v] = [b \in Ballots |-> {}]]
     /\ gen' = [gen EXCEPT ![v] = @ + 1]
     /\ peerRow' = [peerRow EXCEPT ![v] = [w \in Voters |-> -1]]
+    /\ dur' = [dur EXCEPT ![v] = 0]
     /\ UNCHANGED <<propd, pdeps, pnothing, accepted, bound, kind, edeps, reporters, tail,
                    submitted, restarts, commitLinkRefusals, incompatible,
-                   dur, seen, deposed, sentEarly, ready, caught, prior, rep,
+                   seen, deposed, sentEarly, ready, caught, prior, rep,
                    fastVars, counted>>
 
 Next ==
