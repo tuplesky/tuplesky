@@ -260,7 +260,7 @@ FLAG = re.compile(r"\bverus_(?:keep_ghost(?:_body)?|only|verify_core|no_vstd)\b"
 def enclosing_item(code: str, at: int) -> tuple[str, int, int]:
     """The name of the innermost item whose braces ``at`` is inside, and where
     the item starts and ends: the module, if none are."""
-    depth, brace = 0, None
+    depth, brace, crossed = 0, None, False
     for i in range(at - 1, -2, -1):
         if i >= 0 and (depth or code[i] not in ";{}"):
             depth += (code[i] in CLOSE) - (code[i] in OPEN)
@@ -268,14 +268,27 @@ def enclosing_item(code: str, at: int) -> tuple[str, int, int]:
             continue
         # Outside every bracket between here and ``at`` or the last brace.
         if brace is not None:
-            if ITEM.match(code, attributes_end(code, i + 1)):
+            item = ITEM.match(code, attributes_end(code, i + 1))
+            if item and (not crossed or opens(code, item, brace)):
                 return item_after(code, i + 1), i + 1, balanced(code, brace)
-            brace = None
-        if i >= 0 and code[i] == "{":
-            brace = i
-        elif i >= 0 and code[i] == "}":
-            depth = 1
+        if i >= 0 and code[i] == "}":
+            # Of an item before this one, or in this one's own header.
+            depth, crossed = 1, True
+        else:
+            brace, crossed = (i if i >= 0 and code[i] == "{" else None), False
     return "module", 0, len(code)
+
+
+def opens(code: str, item: re.Match, brace: int) -> bool:
+    """Whether ``brace`` opens the body of ``item``, whose header may have
+    braces too: a constant's, as in ``A<{ N }>``, or a clause's."""
+    start = item.start("rest")
+    if item.group("kind") == "fn" and signature_end(code, start) == brace:
+        return True
+    try:
+        return outside_generics(code, start, "{;") == brace
+    except ValueError:
+        return False
 
 
 def owner_name(item: str) -> str:

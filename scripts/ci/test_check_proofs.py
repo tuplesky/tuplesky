@@ -354,9 +354,16 @@ mod m {
 }
 verus! { impl C { proof fn p() { if x { f3; } } } }
 impl<F: Fn(Vec<u8>) -> u8, const N: usize = { 1 + 1 }> Tr<{ N }> for D<F, [u8; 2]> where F: Fn() -> u8 { fn w() { f4; } }
-f5;
+verus! {
+fn a() {}
+fn b() -> (r: u8)
+    ensures
+        if x { y } else { z },
+{ f5; }
+}
+f6;
 """
-        paths = ["free", "m::Holder<T>::get", "m::<b::B as From<&'a A>>::from::inner", "C::p", "<D<F, [u8; 2]> as Tr<{ N }>>::w", "module"]
+        paths = ["free", "m::Holder<T>::get", "m::<b::B as From<&'a A>>::from::inner", "C::p", "<D<F, [u8; 2]> as Tr<{ N }>>::w", "b", "module"]
         for i, path in enumerate(paths):
             self.assertEqual(cp.path_of(code, code.index(f"f{i}")), path)
         with self.assertRaisesRegex(ValueError, "no end to what starts with"):
