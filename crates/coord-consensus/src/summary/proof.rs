@@ -12,7 +12,7 @@ pub use vstd::std_specs::iter::IteratorSpec;
 use vstd::std_specs::slice::{key_le, sorted_by_le};
 
 use super::*;
-pub use crate::commands::proof::{same_keys, same_paths};
+pub use crate::commands::proof::{rows_held, same_keys, same_paths, same_record};
 pub use crate::graph::proof::increasing;
 pub use crate::index::sieved;
 pub use crate::recovery::proof::{lemma_push_contains, names};
@@ -49,6 +49,16 @@ pub open spec fn row(rows: Rows, c: CommandId) -> Row {
     } else {
         Row { record: None, sequence: None }
     }
+}
+
+/// `rows` has each command's last record of `read`, by no batch of this boot.
+pub open spec fn restores_rows(read: Seq<(CommandId, CommandRecord)>, rows: Rows) -> bool {
+    &&& rows.dom() == rows_held(read).dom()
+    &&& forall|c: CommandId| #[trigger]
+        rows.contains_key(c) ==> rows[c].sequence is None && rows[c].record is Some && same_record(
+            rows_held(read)[c],
+            rows[c].record->0,
+        )
 }
 
 /// The commands with a record.

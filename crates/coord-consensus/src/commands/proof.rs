@@ -621,6 +621,16 @@ pub open spec fn distinct(keys: Seq<Vec<u8>>) -> bool {
         0 <= i < j < keys.len() ==> (#[trigger] keys[i])@ != (#[trigger] keys[j])@
 }
 
+pub open spec fn same_record(record: CommandRecord, copy: CommandRecord) -> bool {
+    &&& copy.phase == record.phase
+    &&& copy.deps@ == record.deps@
+    &&& same_keys(record.keys@, copy.keys@)
+    &&& copy.payload == record.payload
+    &&& same_paths(record.paths@, copy.paths@)
+    &&& copy.synced_seq == record.synced_seq
+    &&& copy.path == record.path
+}
+
 /// `copy` is `keys`, byte for byte.
 pub open spec fn same_keys(keys: Seq<Vec<u8>>, copy: Seq<Vec<u8>>) -> bool {
     &&& copy.len() == keys.len()

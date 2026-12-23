@@ -3184,6 +3184,12 @@ Another 1,266 lines in the same files, 19%, are not proved and don't need to be:
 - **Why a struct of its own.** A proof over a machine's 100 fields takes over 20 times as long as one over the dozen that forgetting changes, and `--no-cheating` allows no opaque stand-in for a type of the crate's own. Restart, catch-up and campaigns follow the same way.
 - **Size.** 3,644 lines of proof for 1,054 lines of code, 3.5 to one. 484 more lines of the files have no proof, most of them the pages of a report.
 
+**Restart (Dec 23).** What a follower makes of its rows is in `follower/restart.rs`, each step a function with a contract, over the table and the `History`.
+- **S8 across a restart.** Every executed identity is marked before any is retired, so a restart forgets a command only if a capacity of others executed after it. That asks for what coord-storage reads: every executed identity, once, in order.
+- **The bound holds between executions.** The contract of forgetting now speaks of every command that executed, not only of those forgotten by then, and a restart establishes it.
+- **One small change.** If a payload row replaces a payload held under another retry key, the key that nothing names any more is unbound. No daemon has two such rows.
+- **Size.** 1,542 lines of proof for 297 lines of code, 5.2 to one.
+
 **Review boundary:** Ring 2. No change to messages, rows or what the machines emit.
 
 <a id="task-d140"></a>

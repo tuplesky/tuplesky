@@ -227,7 +227,8 @@ pub proof fn lemma_payload_read(
     let here = reached(table, c);
     let (next, bound) = binds_next((furthest, bindings), asks(key), key, here, c);
     let more = read.insert(c);
-    assert forall|k: RetryKey| #[trigger] next.contains_key(k) implies exists|d: CommandId| #[trigger]
+    assert forall|k: RetryKey| #[trigger] next.contains_key(k) implies exists|d: CommandId|
+     #[trigger]
         more.contains(d) && payloads[d].retry_key == k && reached(table, d) == next[k] by {
         if k == key && next[k] == here && asks(key) {
             assert(more.contains(c));
@@ -397,7 +398,10 @@ pub open spec fn executes(before: Table, after: Table, done: Seq<CommandId>) -> 
         after.history.contains(c) <==> before.history.contains(c) || done.contains(c)
             && !before.initialized(c)
     &&& after.order.dom() == before.order.dom().union(done.to_set())
-    &&& before.order == Map::<CommandId, u64>::empty() && done.no_duplicates() ==> in_that_order(after.order, done)
+    &&& before.order == Map::<CommandId, u64>::empty() && done.no_duplicates() ==> in_that_order(
+        after.order,
+        done,
+    )
 }
 
 pub proof fn lemma_executes_none(table: Table)
@@ -480,7 +484,8 @@ pub open spec fn executions_restored(
     &&& after.capacity == before.capacity
     &&& after.durable == before.durable
     &&& after.order.dom() == before.order.dom().union(executed.to_set())
-    &&& before.order == Map::<CommandId, u64>::empty() && executed.no_duplicates() ==> in_that_order(after.order, executed)
+    &&& before.order == Map::<CommandId, u64>::empty() && executed.no_duplicates()
+        ==> in_that_order(after.order, executed)
 }
 
 pub proof fn lemma_executions_restored(
@@ -502,10 +507,41 @@ pub proof fn lemma_executions_restored(
     assert forall|key: Seq<u8>| #[trigger] after.tails(key) == before.tails(key) by {
         assert(after.tails(key) == marked.tails(key));
     }
-    assert forall|c: CommandId| #[trigger] after.executed(c) <==> before.executed(c)
-        || executed.contains(c) by {
+    assert forall|c: CommandId| #[trigger]
+        after.executed(c) <==> before.executed(c) || executed.contains(c) by {
         assert(after.phase_of(c) == marked.phase_of(c));
     }
+}
+
+/// A restart forgets a command only if at least a capacity of others executed
+/// after it, all of them durably, as before the restart (S8). The premises: the
+/// table comes from the rows, so nothing is history or placed yet; each command
+/// is executed once; and every row at EXECUTED is of one of them.
+pub proof fn theorem_restart_forgets_only_past(
+    before: Table,
+    after: Table,
+    executed: Seq<CommandId>,
+    c: CommandId,
+) -> (i: int)
+    requires
+        executions_restored(before, after, executed),
+        before.history == Set::<CommandId>::empty(),
+        before.order == Map::<CommandId, u64>::empty(),
+        before.durable is None,
+        executed.no_duplicates(),
+        forall|d: CommandId| #[trigger] before.executed(d) ==> executed.contains(d),
+        after.capacity is Some,
+        after.is_forgotten(c),
+    ensures
+        0 <= i < executed.len(),
+        executed[i] == c,
+        executed.len() - i > after.capacity->0,
+{
+    assert(executed.contains(c));
+    let i = choose|i: int| 0 <= i < executed.len() && executed[i] == c;
+    assert(executed.to_set().contains(c));
+    assert(after.order.contains_key(c));
+    i
 }
 
 /// What was adopted, and each command of `done` that has a record.
@@ -561,8 +597,10 @@ impl History {
         &&& self@.none_forgotten(table)
         &&& forall|c: CommandId| #[trigger]
             self.adopted@.contains_key(c) <==> kept(c) && (before.adopted@.contains_key(c)
-                || executed.contains(c) && was.initialized(c))
-        // The next executions forget the rest in turn.
+                || executed.contains(c) && was.initialized(
+                c,
+            ))
+            // The next executions forget the rest in turn.
         &&& self.ledger@.queue == before.ledger@.queue + executed.filter(kept)
         &&& (forall|c: CommandId| #[trigger] was.executed(c) ==> executed.contains(c))
             ==> self@.awaits_executed(table)
@@ -765,7 +803,12 @@ impl History {
             )
         &&& forall|key: RetryKey| #[trigger]
             now.contains_key(key) ==> was.contains_key(key) && now[key] == was[key]
-                || bound_to_furthest(table, self.payloads@, now, key)
+                || bound_to_furthest(
+                table,
+                self.payloads@,
+                now,
+                key,
+            )
         // So what is kept stays bounded.
         &&& before@.none_forgotten(table) ==> self@.none_forgotten(table)
         &&& bindings_found(was, before.ledger@.bare, before.payloads@) ==> bindings_found(
@@ -827,9 +870,8 @@ impl History {
                 }
             }
         }
-        assert forall|row: (CommandId, PayloadRecordV1)| #[trigger] done.contains(
-            row,
-        ) implies next.contains(row) by {
+        assert forall|row: (CommandId, PayloadRecordV1)| #[trigger]
+            done.contains(row) implies next.contains(row) by {
             let k = choose|k: int| 0 <= k < done.len() && done[k] == row;
             assert(next[k] == row);
         }

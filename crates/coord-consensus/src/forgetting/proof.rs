@@ -255,8 +255,7 @@ pub open spec fn awaited(ledger: Ledger) -> Set<CommandId> {
 
 /// Every command in `held` that executed is in `waiting`.
 pub open spec fn waits(table: Table, waiting: Set<CommandId>, held: Set<CommandId>) -> bool {
-    forall|c: CommandId| #[trigger]
-        held.contains(c) && table.executed(c) ==> waiting.contains(c)
+    forall|c: CommandId| #[trigger] held.contains(c) && table.executed(c) ==> waiting.contains(c)
 }
 
 /// The key each binding has is the one its command's payload names, or the one
@@ -560,9 +559,10 @@ impl<P> HistoryView<P> {
         reveal(HistoryView::keeps_unforgotten);
         reveal(HistoryView::waits);
         let p = |c: CommandId| !table.is_forgotten(c);
-        assert forall|c: CommandId| #[trigger] awaited(self.ledger).contains(c) && !table.is_forgotten(
-            c,
-        ) implies awaited(after.ledger).contains(c) by {
+        assert forall|c: CommandId| #[trigger]
+            awaited(self.ledger).contains(c) && !table.is_forgotten(c) implies awaited(
+            after.ledger,
+        ).contains(c) by {
             if self.ledger.owed.contains(c) {
                 let i = choose|i: int| 0 <= i < self.ledger.owed.len() && self.ledger.owed[i] == c;
                 self.ledger.owed.lemma_filter_contains(p, i);
@@ -670,7 +670,12 @@ impl<P> HistoryView<P> {
     /// `only_forgets` says, and what is kept of executed commands is bounded
     /// if it was but for `c`.
     #[verifier::opaque]
-    pub open spec fn forgets_after(self, table: Table, c: CommandId, after: HistoryView<P>) -> bool {
+    pub open spec fn forgets_after(
+        self,
+        table: Table,
+        c: CommandId,
+        after: HistoryView<P>,
+    ) -> bool {
         &&& self.keeps_unforgotten(table, after)
         &&& self.waits(table, awaited(self.ledger).insert(c)) ==> after.bounded(table)
     }

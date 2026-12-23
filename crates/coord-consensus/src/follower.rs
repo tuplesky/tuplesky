@@ -1235,7 +1235,7 @@ impl Follower {
             .find(|(b, _)| *b == ballots.synced())
             .map(|(_, d)| d);
         let rows: Vec<(CommandId, CommandRecord)> = rows.into_iter().collect();
-        let ledger = DurableLedger::restore(rows.iter().cloned());
+        let ledger = DurableLedger::restored(&rows);
         let table = CommandTable::restore(Some(config.capacity), rows);
         let report_cut = (ballots.promised() != ballots.synced())
             .then(|| (ballots.promised(), restart::undecided_records(&table)));

@@ -21,7 +21,7 @@ use serde::{Deserialize, Serialize};
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
 
-use crate::commands::{CommandRecord, copied_keys, copied_paths};
+use crate::commands::{CommandRecord, copied_keys, copied_paths, copied_record};
 use crate::index::{CommandMap, keep_in_map};
 use crate::recovery::{RecoveryReport, ReportEntry};
 
@@ -546,6 +546,36 @@ impl DurableLedger {
         proof! {
             assert(ledger@.staged =~= Map::empty());
             assert(ledger@.removals =~= Map::empty());
+        }
+        ledger
+    }
+
+    /// A ledger of the durable rows `rows`, the last one of each command.
+    #[cfg_attr(verus_keep_ghost, verus_spec(r =>
+        ensures
+            r.inv(),
+            r@ == (Ledger { rows: r@.rows, ..Ledger::empty() }),
+            restores_rows(rows@, r@.rows),
+    ))]
+    pub(crate) fn restored(rows: &[(CommandId, CommandRecord)]) -> Self {
+        let mut ledger = DurableLedger::new();
+        #[cfg_attr(verus_keep_ghost, verus_spec(iter =>
+            invariant
+                iter.seq().unref() == rows@,
+                ledger.inv(),
+                ledger@ == (Ledger { rows: ledger@.rows, ..Ledger::empty() }),
+                restores_rows(rows@.take(iter.index()), ledger@.rows),
+        ))]
+        for (command, record) in rows {
+            #[cfg(verus_keep_ghost)]
+            proof! {
+                assert(rows@.take(iter.index() + 1).drop_last() =~= rows@.take(iter.index()));
+            }
+            ledger.restore_row(*command, copied_record(record));
+        }
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            assert(rows@.take(rows@.len() as int) =~= rows@);
         }
         ledger
     }
@@ -1574,20 +1604,8 @@ impl DurableLedger {
 impl DurableLedger {
     /// A ledger seeded from durable rows (after a crash).
     pub fn restore(rows: impl IntoIterator<Item = (CommandId, CommandRecord)>) -> Self {
-        let mut ledger = DurableLedger::new();
-        for (command, record) in rows {
-            ledger.restore_row(command, record);
-        }
-        ledger
-    }
-
-    /// Queue `commands`, executed in this order before the owner was
-    /// built, for their history to be dropped as the table forgets them:
-    /// the executions a restart restores.
-    pub fn executed_before(&mut self, commands: impl IntoIterator<Item = CommandId>) {
-        for command in commands {
-            self.queue(command);
-        }
+        let rows: Vec<(CommandId, CommandRecord)> = rows.into_iter().collect();
+        DurableLedger::restored(&rows)
     }
 
     /// The barriers of the batches still in flight.

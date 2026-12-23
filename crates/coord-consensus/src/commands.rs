@@ -659,6 +659,20 @@ fn copied(key: &[u8]) -> Vec<u8> {
     copy
 }
 
+/// A copy of `record`.
+#[cfg_attr(verus_keep_ghost, verus_spec(r => ensures same_record(*record, r)))]
+pub(crate) fn copied_record(record: &CommandRecord) -> CommandRecord {
+    CommandRecord {
+        phase: record.phase,
+        deps: copied_deps(&record.deps),
+        keys: copied_keys(&record.keys),
+        payload: record.payload,
+        paths: copied_paths(&record.paths),
+        synced_seq: record.synced_seq,
+        path: record.path,
+    }
+}
+
 /// A copy of `keys`.
 #[cfg_attr(verus_keep_ghost, verus_spec(r => ensures same_keys(keys@, r@)))]
 pub(crate) fn copied_keys(keys: &[Vec<u8>]) -> Vec<Vec<u8>> {
@@ -1611,8 +1625,7 @@ impl CommandTable {
         }
         #[cfg(verus_keep_ghost)]
         proof! {
-            assert(self.records.slots@.take(self.records.slots@.len() as int)
-                =~= self.records.slots@);
+            lemma_slots_are_rows(self.records);
         }
         found
     }

@@ -65,6 +65,8 @@ measured = [
     { file = "crates/coord-consensus/src/leader/history/proof.rs" },
     { file = "crates/coord-consensus/src/follower/history.rs", unproved = [] },
     { file = "crates/coord-consensus/src/follower/history/proof.rs" },
+    { file = "crates/coord-consensus/src/follower/restart.rs", unproved = [] },
+    { file = "crates/coord-consensus/src/follower/restart/proof.rs" },
     { file = "crates/coord-journal-api/src/frontier.rs", unproved = ["CheckpointPointerV1", "select_recovery_pointer", "AppliedFrontier"] },
     { file = "crates/coord-journal-api/src/frontier/proof.rs" },
     { file = "crates/coord-journal-api/src/head.rs", unproved = ["StreamPosition", "WrittenBytes"] },
@@ -3611,8 +3613,15 @@ name = "follower-forget-sync-not-reread"
 what = "a Sync that waits on a forgotten payload is not told"
 crate = "coord-consensus"
 file = "follower/history.rs"
-old = "        self.note_sync(command, waiting);\n"
-new = ""
+old = """
+        self.note_sync(command, waiting);
+    }
+
+    /// The sweep itself"""
+new = """
+    }
+
+    /// The sweep itself"""
 fails = ["follower::history::History::look_again"]
 
 [[mutant]]
@@ -3697,6 +3706,180 @@ file = "forgetting.rs"
 old = "    table.executions_durable_except(undurable);\n"
 new = "    table.executions_durable_except(position.get());\n"
 fails = ["forgetting::executions_durable_through"]
+
+[[mutant]]
+name = "table-walk-leaves-out-placeholders"
+what = "a walk of the records leaves out the placeholders"
+crate = "coord-consensus"
+file = "commands.rs"
+old = "            if wanted(record) {"
+new = "            if wanted(record) && record.payload.is_some() {"
+fails = ["commands::CommandTable::commands_where"]
+
+[[mutant]]
+name = "ledger-restore-keeps-the-first"
+what = "a restart keeps the first row it reads of a command, not the last"
+crate = "coord-consensus"
+file = "summary.rs"
+old = "            ledger.restore_row(*command, copied_record(record));"
+new = """
+            if ledger.record(command).is_none() {
+                ledger.restore_row(*command, copied_record(record));
+            }"""
+fails = ["summary::DurableLedger::restored"]
+
+[[mutant]]
+name = "restart-binds-a-tie"
+what = "a retry key that two commands hold equally far along is bound to the first"
+crate = "coord-consensus"
+file = "follower/restart.rs"
+old = "                    bindings.remove(&key);\n"
+new = "                    let _ = &bindings;\n"
+fails = ["follower::restart::furthest_bindings"]
+
+[[mutant]]
+name = "restart-binds-the-last"
+what = "a retry key is bound to the last command read, not to the one furthest along"
+crate = "coord-consensus"
+file = "follower/restart.rs"
+old = "                Some(before) if before > here => {}\n"
+new = "                Some(before) if before > here && here == 0 => {}\n"
+fails = ["follower::restart::furthest_bindings"]
+
+[[mutant]]
+name = "restart-serves-nothing"
+what = "the durable payloads are not served after a restart"
+crate = "coord-consensus"
+file = "follower/restart.rs"
+old = "    history.serve_payloads();\n"
+new = ""
+fails = ["follower::restart::restored_history"]
+
+[[mutant]]
+name = "restart-lacks-nothing"
+what = "a restart does not notice that an adopted command lacks its payload"
+crate = "coord-consensus"
+file = "follower/restart.rs"
+old = "    history.adopted_lacking = history.adopted_without_payload(table);\n"
+new = ""
+fails = ["follower::restart::restored_history"]
+
+[[mutant]]
+name = "restart-adopts-preaccepted"
+what = "a command at PRE-ACCEPT comes back as adopted"
+crate = "coord-consensus"
+file = "follower/history.rs"
+old = "record.phase >= Phase::Accept"
+new = "record.phase >= Phase::PreAccept"
+fails = ["follower::history::History::adopt_accepted"]
+
+[[mutant]]
+name = "restart-cut-leaves-out-accepted"
+what = "the cut owed to a Sync leaves out what was accepted"
+crate = "coord-consensus"
+file = "follower/restart.rs"
+old = "record.phase < Phase::Commit }"
+new = "record.phase < Phase::Accept }"
+fails = ["follower::restart::undecided_records"]
+
+[[mutant]]
+name = "restart-installs-the-committed"
+what = "a resumed selection installs an entry again whose command is committed"
+crate = "coord-consensus"
+file = "follower/restart.rs"
+old = "        if undecided_here(table, command) {"
+new = "        if undecided_here(table, command) || entry.phase == Phase::Commit {"
+fails = ["follower::restart::entries_to_install"]
+
+[[mutant]]
+name = "restart-expects-nothing"
+what = "an entry of a resumed selection gets no placeholder"
+crate = "coord-consensus"
+file = "follower/restart.rs"
+old = "            table.expect_beyond_capacity(*command);\n"
+new = ""
+fails = ["follower::restart::entries_to_install"]
+
+[[mutant]]
+name = "restart-entry-loses-its-paths"
+what = "a resumed entry has lost its path digests"
+crate = "coord-consensus"
+file = "follower/restart.rs"
+old = "        paths: copied_paths(&entry.paths),"
+new = "        paths: Vec::new(),"
+fails = ["follower::restart::copied_entry"]
+
+[[mutant]]
+name = "restart-adopts-history"
+what = "a command with no record left is adopted, so its payload is asked for and never comes (#420)"
+crate = "coord-consensus"
+file = "follower/restart.rs"
+old = "        if table.record(command).is_some() && !adopted.contains_key(command) {"
+new = "        if !adopted.contains_key(command) {"
+fails = ["follower::restart::mark_executed"]
+
+[[mutant]]
+name = "restart-retires-nothing"
+what = "the executed records stay live after a restart"
+crate = "coord-consensus"
+file = "follower/restart.rs"
+old = "    retire_in_order(table, executed);\n"
+new = ""
+fails = ["follower::restart::restore_executions"]
+
+[[mutant]]
+name = "restart-sweeps-nothing"
+what = "what a restart leaves forgotten is not swept"
+crate = "coord-consensus"
+file = "follower/restart.rs"
+old = "    history.sweep(&waiting);\n"
+new = ""
+fails = ["follower::restart::restore_executions"]
+
+[[mutant]]
+name = "restart-queues-the-forgotten"
+what = "the commands forgotten at a restart wait at the front of the queue (#221)"
+crate = "coord-consensus"
+file = "follower/restart.rs"
+old = "        if !table.forgotten(command) {"
+new = "        if !table.forgotten(command) || ledger.is_empty() {"
+fails = ["follower::restart::queue_unforgotten"]
+
+[[mutant]]
+name = "restart-nothing-lacks-a-payload"
+what = "a decided nothing still reads as lacking its payload after a restart"
+crate = "coord-consensus"
+file = "follower/restart.rs"
+old = "        history.note_lacking(*command, &waiting);\n"
+new = ""
+fails = ["follower::restart::restore_nothings"]
+
+[[mutant]]
+name = "restart-reloads-the-forgotten"
+what = "the payload of a forgotten command is held again"
+crate = "coord-consensus"
+file = "follower/restart.rs"
+old = "        if waiting.table.phase_of(&command).is_some() && !waiting.table.forgotten(&command) {"
+new = "        if waiting.table.phase_of(&command).is_some() {"
+fails = ["follower::restart::restore_payloads"]
+
+[[mutant]]
+name = "restart-replaced-key-stays"
+what = "a key that only a replaced payload named stays bound"
+crate = "coord-consensus"
+file = "follower/restart.rs"
+old = "                touched.insert(replaced.retry_key);\n"
+new = "                let _ = replaced;\n"
+fails = ["follower::restart::restore_payloads"]
+
+[[mutant]]
+name = "kept-payload-reads-as-lacking"
+what = "a held proposal whose payload is kept beside it reads as lacking it"
+crate = "coord-consensus"
+file = "follower/history.rs"
+old = "            && !waiting.kept.contains_key(&command)\n"
+new = ""
+fails = ["follower::history::History::note_lacking"]
 
 [[mutant]]
 name = "leader-sweep-not-run"
