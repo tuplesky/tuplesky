@@ -228,7 +228,9 @@ impl Speculation {
         None
     }
 
-    /// Record a computed outcome.
+    /// Record a computed outcome. Once a command's outcome was released it
+    /// stays: what left the replica is what [`Speculation::reconcile`] must
+    /// compare with what the command came to.
     #[cfg_attr(verus_keep_ghost, verus_spec(
         requires old(self).inv(),
         ensures
@@ -236,6 +238,9 @@ impl Speculation {
             final(self)@ == old(self)@.recording(outcome),
     ))]
     pub fn record(&mut self, outcome: TentativeOutcome) {
+        if self.released.contains(&outcome.command) {
+            return;
+        }
         self.declined.remove(&outcome.command);
         self.outcomes.insert(outcome.command, outcome);
     }
@@ -357,6 +362,7 @@ impl ReleaseGate<'_> {
 #[cfg_attr(verus_keep_ghost, verifier::exec_allows_no_decreases_clause, verus_spec(r =>
     requires
         old(speculation).inv(),
+        proposals.obeys_prophetic_iter_laws(),
         forall|c: &CommandId| #[trigger] committed.requires((c,)),
         forall|c: &CommandId| #[trigger] fast.requires((c,)),
     ensures
@@ -364,6 +370,7 @@ impl ReleaseGate<'_> {
         final(speculation)@.outcomes == old(speculation)@.outcomes,
         r is Ok ==> went(proposals, committed, old(speculation)@, ballot, r->Ok_0@),
         r is Ok ==> marked(old(speculation)@, final(speculation)@, r->Ok_0@),
+        r is Ok ==> each_once(r->Ok_0@),
 ))]
 fn release<C: Fn(&CommandId) -> bool, F: Fn(&CommandId) -> bool>(
     speculation: &mut Speculation,
@@ -378,7 +385,6 @@ fn release<C: Fn(&CommandId) -> bool, F: Fn(&CommandId) -> bool>(
     proof_decl! {
         let ghost mut walked: Seq<CommandId> = Seq::empty();
         let ghost all = proposals.remaining();
-        let ghost lawful = proposals.obeys_prophetic_iter_laws();
     }
     #[cfg_attr(verus_keep_ghost, verus_spec(
         invariant
@@ -386,13 +392,13 @@ fn release<C: Fn(&CommandId) -> bool, F: Fn(&CommandId) -> bool>(
             speculation@.outcomes == old(speculation)@.outcomes,
             forall|c: &CommandId| #[trigger] committed.requires((c,)),
             forall|c: &CommandId| #[trigger] fast.requires((c,)),
-            rest.obeys_prophetic_iter_laws() == lawful,
-            lawful == proposals.obeys_prophetic_iter_laws(),
+            rest.obeys_prophetic_iter_laws(),
             all == proposals.remaining(),
-            lawful ==> all == walked + rest.remaining(),
+            all == walked + rest.remaining(),
             all_committed(committed, walked),
             all_released(old(speculation)@, ballot, walked, out@),
             marked(old(speculation)@, speculation@, out@),
+            each_once(out@),
     ))]
     loop {
         #[cfg(verus_keep_ghost)]
@@ -401,7 +407,7 @@ fn release<C: Fn(&CommandId) -> bool, F: Fn(&CommandId) -> bool>(
         }
         #[cfg(verus_keep_ghost)]
         proof! {
-            assert(lawful ==> walked =~= all.take(walked.len() as int));
+            assert(walked =~= all.take(walked.len() as int));
             assert(all_released(old(speculation)@, ballot, walked, out@));
             assert(went(proposals, committed, old(speculation)@, ballot, out@));
         }
@@ -414,9 +420,9 @@ fn release<C: Fn(&CommandId) -> bool, F: Fn(&CommandId) -> bool>(
         #[cfg(verus_keep_ghost)]
         proof! {
             lemma_walked(old(speculation)@, ballot, walked, c, out@);
-            assert(lawful ==> left =~= seq![c] + rest.remaining());
-            assert(lawful ==> all =~= walked.push(c) + rest.remaining());
-            assert(lawful ==> walked.push(c) =~= all.take(walked.len() as int + 1));
+            assert(left =~= seq![c] + rest.remaining());
+            assert(all =~= walked.push(c) + rest.remaining());
+            assert(walked.push(c) =~= all.take(walked.len() as int + 1));
             lemma_all_committed(committed, walked, c);
             walked = walked.push(c);
         }
@@ -442,12 +448,17 @@ fn release<C: Fn(&CommandId) -> bool, F: Fn(&CommandId) -> bool>(
             assert(response@ =~= t.response@);
             assert(walked[walked.len() - 1] == c);
         }
-        out.push(ReleasedResult::from_gate(established, response, true));
+        let result = ReleasedResult::from_gate(established, response, true);
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            lemma_once_more(old(speculation)@, speculation@, out@, result);
+        }
+        out.push(result);
         speculation.released.insert(c);
     }
     #[cfg(verus_keep_ghost)]
     proof! {
-        assert(lawful ==> walked =~= all.take(walked.len() as int));
+        assert(walked =~= all.take(walked.len() as int));
         assert(all_released(old(speculation)@, ballot, walked, out@));
         assert(went(proposals, committed, old(speculation)@, ballot, out@));
     }

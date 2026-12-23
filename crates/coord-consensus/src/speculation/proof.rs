@@ -41,11 +41,16 @@ impl Tentative {
         Tentative { outcomes: Map::empty(), declined: Set::empty(), released: Set::empty(), bound }
     }
 
+    /// What was released stays as it was.
     pub open spec fn recording(self, outcome: TentativeOutcome) -> Tentative {
-        Tentative {
-            outcomes: self.outcomes.insert(outcome.command, outcome),
-            declined: self.declined.remove(outcome.command),
-            ..self
+        if self.released.contains(outcome.command) {
+            self
+        } else {
+            Tentative {
+                outcomes: self.outcomes.insert(outcome.command, outcome),
+                declined: self.declined.remove(outcome.command),
+                ..self
+            }
         }
     }
 
@@ -108,13 +113,15 @@ impl Tentative {
 }
 
 impl Speculation {
-    /// Each outcome is of the command it is kept for.
+    /// Each outcome is of the command it is kept for, and each command that
+    /// was released has one.
     pub open(in crate::speculation) spec fn inv(self) -> bool {
         &&& btree_map_inv(&self.outcomes)
         &&& btree_set_inv(&self.declined)
         &&& btree_set_inv(&self.released)
         &&& forall|c: CommandId| #[trigger]
             self@.outcomes.contains_key(c) ==> self@.outcomes[c].command == c
+        &&& self@.released.subset_of(self@.outcomes.dom())
     }
 }
 
@@ -173,7 +180,31 @@ pub open spec fn marked(before: Tentative, after: Tentative, out: Seq<ReleasedRe
         0 <= i < out.len() ==> after.released.contains((#[trigger] out[i])@.established@.command)
 }
 
-/// `committed` said yes to every command of `walked`.
+/// No command's result is in `out` twice.
+pub open spec fn each_once(out: Seq<ReleasedResult>) -> bool {
+    out.map_values(|result: ReleasedResult| result@.established@.command).no_duplicates()
+}
+
+/// The next result is of a command that none before it is of.
+pub proof fn lemma_once_more(
+    before: Tentative,
+    now: Tentative,
+    out: Seq<ReleasedResult>,
+    next: ReleasedResult,
+)
+    requires
+        each_once(out),
+        marked(before, now, out),
+        !now.released.contains(next@.established@.command),
+    ensures
+        each_once(out.push(next)),
+{
+    let of = |result: ReleasedResult| result@.established@.command;
+    assert(out.push(next).map_values(of) =~= out.map_values(of).push(of(next)));
+}
+
+/// Every call of `committed` for a command of `walked` said yes. What a yes
+/// means is `committed`'s to say.
 #[verifier::prophetic]
 pub open spec fn all_committed<C: Fn(&CommandId) -> bool>(
     committed: C,
@@ -220,8 +251,8 @@ pub proof fn lemma_walked(
     }
 }
 
-/// `out` was released by a walk of `proposals` that stopped somewhere: all it
-/// went through was committed, and nothing else was released.
+/// `out` was released by a walk of `proposals` that stopped somewhere:
+/// `committed` said yes to all it went through, and nothing else was released.
 #[verifier::prophetic]
 pub open spec fn went<I: Iterator<Item = CommandId>, C: Fn(&CommandId) -> bool>(
     proposals: I,
@@ -234,10 +265,73 @@ pub open spec fn went<I: Iterator<Item = CommandId>, C: Fn(&CommandId) -> bool>(
         {
             &&& all_committed(committed, walked)
             &&& #[trigger] all_released(before, ballot, walked, out)
-            &&& proposals.obeys_prophetic_iter_laws() ==> walked == proposals.remaining().take(
-                walked.len() as int,
-            )
+            &&& walked.len() <= proposals.remaining().len()
+            &&& walked == proposals.remaining().take(walked.len() as int)
         }
+}
+
+/// `result` is of one of `proposals`, and it and all before it are
+/// `committed`.
+pub open spec fn whole_prefix_committed(
+    result: ReleasedResult,
+    proposals: Seq<CommandId>,
+    committed: Set<CommandId>,
+) -> bool {
+    exists|at: int|
+        {
+            &&& 0 <= at < proposals.len()
+            &&& #[trigger] proposals[at] == result@.established@.command
+            &&& forall|i: int| 0 <= i <= at ==> committed.contains(#[trigger] proposals[i])
+        }
+}
+
+/// A result is released only with its whole prefix committed, if its caller
+/// gives what this asks: `proposals` is the leader's order, and `says` answers
+/// yes only for what is `committed`. Both are the leader's, for Ring 2 to
+/// prove (task-d139).
+pub proof fn theorem_released_with_its_prefix<
+    I: Iterator<Item = CommandId>,
+    C: Fn(&CommandId) -> bool,
+>(
+    proposals: I,
+    says: C,
+    committed: Set<CommandId>,
+    before: Tentative,
+    ballot: (ConfigurationEpoch, Ballot),
+    out: Seq<ReleasedResult>,
+)
+    requires
+        went(proposals, says, before, ballot, out),
+        forall|c: CommandId| #[trigger] said_yes(says, c) ==> committed.contains(c),
+    ensures
+        forall|i: int|
+            0 <= i < out.len() ==> whole_prefix_committed(
+                #[trigger] out[i],
+                proposals.remaining(),
+                committed,
+            ),
+{
+    let all = proposals.remaining();
+    let walked = choose|walked: Seq<CommandId>|
+        {
+            &&& all_committed(says, walked)
+            &&& #[trigger] all_released(before, ballot, walked, out)
+            &&& walked.len() <= all.len()
+            &&& walked == all.take(walked.len() as int)
+        };
+    assert forall|i: int| 0 <= i < out.len() implies whole_prefix_committed(
+        #[trigger] out[i],
+        all,
+        committed,
+    ) by {
+        let command = out[i]@.established@.command;
+        assert(walked.contains(command));
+        let at = choose|at: int| 0 <= at < walked.len() && walked[at] == command;
+        assert(all[at] == command);
+        assert forall|j: int| 0 <= j <= at implies committed.contains(#[trigger] all[j]) by {
+            assert(walked[j] == all[j]);
+        }
+    }
 }
 
 } // verus!

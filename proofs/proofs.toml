@@ -1051,6 +1051,34 @@ new = "                requires: Vec::new(),\n"
 fails = ["replay::again"]
 
 [[mutant]]
+name = "replay-of-the-first-only"
+what = "the second publication that may be repeated is left out"
+crate = "coord-consensus"
+file = "replay.rs"
+old = """
+            sends.push(send);
+            continue;
+"""
+new = """
+            sends.push(send);
+            break;
+"""
+fails = ["replay::again"]
+
+[[mutant]]
+name = "replay-refusal-of-another"
+what = "a refusal says why the last publication is not repeated, not the first"
+crate = "coord-consensus"
+file = "replay.rs"
+old = """
+        if refused.is_none() {
+            refused = Some(why);
+        }
+"""
+new = "        refused = Some(why);\n"
+fails = ["replay::again"]
+
+[[mutant]]
 name = "replay-keeps-the-old-ones"
 what = "the newest publication is dropped when a third is kept"
 crate = "coord-consensus"
@@ -1141,6 +1169,42 @@ old = """
 """
 new = ""
 fails = ["speculation::release"]
+
+[[mutant]]
+name = "speculation-released-twice-at-once"
+what = "one walk releases a result two times"
+crate = "coord-consensus"
+file = "speculation.rs"
+old = "        out.push(result);\n"
+new = """
+        out.push(result);
+        let t = speculation.outcomes.get(&c).unwrap();
+        let again = EstablishedResult::establish(EstablishmentEvidence {
+            command: c,
+            epoch: ballot.0,
+            ballot: ballot.1,
+            position: t.position,
+            closed_predecessors: t.prefix.clone(),
+            result_digest: t.result_digest,
+            revision: t.revision,
+            fast_path: fast(&c),
+        })?;
+        out.push(ReleasedResult::from_gate(again, t.response.clone(), true));
+"""
+fails = ["speculation::release"]
+
+[[mutant]]
+name = "speculation-released-outcome-replaced"
+what = "an outcome recorded after the release takes the place of the released one"
+crate = "coord-consensus"
+file = "speculation.rs"
+old = """
+        if self.released.contains(&outcome.command) {
+            return;
+        }
+"""
+new = ""
+fails = ["speculation::Speculation::record"]
 
 [[mutant]]
 name = "speculation-release-unmarked"

@@ -168,24 +168,32 @@ functions take them as closures, and `seal`, `on_new_leader`, `refusal` and
   only with every voter's support, and that support lasts
   (`theorem_active_is_supported`). A binary is admitted exactly when it
   supports all that is active.
-- **Replay.** What a replica publishes again is something it published: the same
-  bytes, held to the same requirements, of the ballot it is in, and from a batch
-  that is durable and did not fail. A refusal means that nothing kept may be
-  repeated. Not covered: which commands `EvidenceStore` keeps, and the count of
-  repairs.
+- **Replay.** What a replica publishes again is all that may be repeated of what
+  it kept, in order, and nothing else: the same bytes, held to the same
+  requirements, of the ballot it is in, and from a batch that is durable and did
+  not fail. A refusal means that nothing kept may be repeated, and says why the
+  first was not. Not covered: which commands `EvidenceStore` keeps, and the
+  count of repairs with its refusal, `TooMany`.
 - **Speculation.** A request is for the first proposal with no outcome, at the
-  position it takes once those before it execute. A release walks the leader's
-  order and stops at the first command that is not committed, so what it
-  releases has its whole prefix committed; it releases nothing twice, and marks
-  what it releases. `reconcile` refuses a position or a digest other than the
-  one released. Not covered: that the prefix an outcome was computed on is the
-  one it executes after, which is Ring 2's order to prove.
+  position it takes once those before it execute. A release walks the proposals
+  it is given and stops at the first that its caller does not call committed; it
+  releases nothing twice, in one walk or over several, and marks what it
+  releases. What was released stays, whatever is recorded for the command after,
+  for `reconcile` to compare, which refuses another position or digest.
+  A result therefore leaves only with its whole prefix committed
+  (`theorem_released_with_its_prefix`), as long as the leader keeps its side:
+  the proposals are its unexecuted ones in order, from an iterator that keeps
+  the iterator laws, and it calls committed only what is. Not covered: that
+  side, and that the prefix an outcome was computed on is the one it executes
+  after. Both are Ring 2's.
 - **Learning.** A forced slow path never takes the fast predicate. Results are
   sealed at one position after another, and each says which path learned it.
   The scan of the command table is Ring 2's.
-- **Catch-up.** What a replica executed since it booted is compared only if it
-  was restored, and is waited for until a donor confirms it. The pages belong
-  to the follower, in Ring 2.
+- **Catch-up.** `SinceBoot` keeps what a replica executed since it booted only
+  if it was restored, and says that something is still to be compared as long as
+  it holds anything. Not covered: that a donor confirmed what it lets go. The
+  follower decides that, and gives up the comparison when a page has no row it
+  can use. Its pages are Ring 2's.
 
 ## How the source is written
 

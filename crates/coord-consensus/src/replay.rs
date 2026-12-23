@@ -300,11 +300,13 @@ fn keep(kept: &mut Vec<RetainedEvidence>, evidence: RetainedEvidence) {
     ensures match r {
         Ok(sends) => {
             &&& sends@.len() > 0
-            &&& forall|i: int| 0 <= i < sends@.len()
-                ==> of_kept(#[trigger] sends@[i], kept@, outbox, ballot, frontend)
+            &&& repeat_all(sends@, repeatable(kept@, outbox, ballot), frontend)
         },
-        Err(_) => forall|k: int| 0 <= k < kept@.len()
-            ==> !may_repeat(#[trigger] kept@[k], outbox, ballot),
+        Err(why) => {
+            &&& repeatable(kept@, outbox, ballot).len() == 0
+            &&& kept@.len() > 0 ==> why == refusal(kept@[0], outbox, ballot)
+            &&& kept@.len() == 0 ==> why is NothingToReplay
+        },
     },
 ))]
 fn again(
@@ -319,17 +321,16 @@ fn again(
         invariant
             outbox.inv(),
             iter.seq().unref() == kept@,
-            forall|i: int| 0 <= i < sends@.len()
-                ==> of_kept(#[trigger] sends@[i], kept@, outbox, ballot, frontend),
-            sends@.len() == 0 ==> forall|k: int| 0 <= k < iter.index()
-                ==> !may_repeat(#[trigger] kept@[k], outbox, ballot),
-            iter.index() == iter.seq().len() && sends@.len() == 0 ==> forall|k: int|
-                0 <= k < kept@.len() ==> !may_repeat(#[trigger] kept@[k], outbox, ballot),
+            repeat_all(sends@, repeatable(kept@.take(iter.index()), outbox, ballot), frontend),
+            sends@.len() == 0 && iter.index() > 0
+                ==> refused == Some(refusal(kept@[0], outbox, ballot)),
+            iter.index() == 0 ==> refused is None,
     ))]
     for e in kept {
         #[cfg(verus_keep_ghost)]
         proof! {
             assert(kept@[iter.index()] == *e);
+            lemma_repeatable_next(kept@, iter.index(), outbox, ballot);
         }
         let why = if e.ballot != ballot {
             ReplayRefusal::BallotMoved
@@ -348,8 +349,7 @@ fn again(
             proof! {
                 assert(send.requires@ =~= e.requires@);
                 assert(send.frame@ =~= e.frame@);
-                assert(may_repeat(kept@[iter.index()], outbox, ballot));
-                assert(of_kept(send, kept@, outbox, ballot, frontend));
+                assert(repeats(send, kept@[iter.index()], frontend));
             }
             sends.push(send);
             continue;
@@ -357,6 +357,10 @@ fn again(
         if refused.is_none() {
             refused = Some(why);
         }
+    }
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        assert(kept@.take(kept.len() as int) =~= kept@);
     }
     if sends.is_empty() {
         // `retain` and `drop_requiring` keep no command without a
