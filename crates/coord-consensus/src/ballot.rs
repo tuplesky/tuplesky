@@ -13,14 +13,14 @@
 //! Guards that never vote: an epoch other than the configuration's, a
 //! sender that is not a voter of the epoch, a ballot whose leader is not
 //! the sender, and a replica whose role is not `Voter`.
-
 use alloc::collections::BTreeSet;
 use alloc::vec::Vec;
 
-use coord_core::effect::{BarrierId, BootId, Effect, EffectContext, PeerId, PersistBatch};
+use coord_core::effect::{
+    BarrierId, BootId, Effect, EffectContext, PeerId, PersistBatch, StoreUpdate,
+};
 use coord_core::event::StorageEvent;
 use coord_core::outbox::{BarrierAllocator, PendingSend};
-use coord_store_api::engine::EngineError;
 use coord_types::ids::{
     Ballot, ClusterId, ConfigurationEpoch, DomainId, ExecutionPosition, LocalJournalSeq, ReplicaId,
     ReplicaIncarnation, StoreInstanceId,
@@ -30,9 +30,24 @@ use serde::{Deserialize, Serialize};
 use crate::handoff::Transition;
 use crate::messages::ProtocolMessage;
 use crate::rows::{PromiseRecordV1, SealRecordV1, promise_update, seal_update};
+#[cfg(verus_keep_ghost)]
+use vstd::prelude::*;
 
+#[cfg(verus_keep_ghost)]
+pub mod proof;
+#[cfg(verus_keep_ghost)]
+use proof::*;
+
+#[cfg(verus_keep_ghost)]
+verus! {
+
+broadcast use laws;
+
+} // verus!
 /// The role a replica holds in a configuration epoch.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[cfg_attr(not(verus_keep_ghost), derive(Serialize, Deserialize))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ReplicaRole {
     /// Votes and may lead.
     Voter,
@@ -216,6 +231,7 @@ pub struct SealEffects {
 }
 
 /// The promise state of one replica in one epoch.
+#[cfg_attr(verus_keep_ghost, verus_verify)]
 #[derive(Clone, Debug)]
 pub struct BallotState {
     identity: ConfigurationIdentity,
@@ -244,80 +260,56 @@ pub struct BallotState {
     outranked: Option<Ballot>,
 }
 
+/// The effect that writes one row behind `barrier`.
+#[cfg_attr(verus_keep_ghost, verus_spec(r =>
+    ensures
+        r matches Effect::Persist(batch) && batch.barrier == barrier && batch.base is None
+            && batch.updates@ == seq![update],
+))]
+fn persist(barrier: BarrierId, update: StoreUpdate) -> Effect {
+    Effect::Persist(PersistBatch {
+        barrier,
+        base: None,
+        updates: alloc::vec![update],
+    })
+}
+
+/// `outstanding`, and then `barrier`.
+#[cfg_attr(verus_keep_ghost, verus_spec(r => ensures r@ == outstanding@.push(barrier)))]
+fn with_barrier(outstanding: &[BarrierId], barrier: BarrierId) -> Vec<BarrierId> {
+    let mut requires = Vec::with_capacity(outstanding.len().saturating_add(1));
+    requires.extend_from_slice(outstanding);
+    requires.push(barrier);
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        assert(requires@ =~= outstanding@.push(barrier));
+    }
+    requires
+}
+
+/// Whether `ballot` is a later ballot of the epoch than `than`.
+#[cfg_attr(verus_keep_ghost, verus_spec(r => ensures r == higher(*ballot, *than)))]
+fn is_higher(ballot: &Ballot, than: &Ballot) -> bool {
+    matches!(
+        ballot.compare_same_epoch(than),
+        Some(core::cmp::Ordering::Greater)
+    )
+}
+
+/// The reply that promises what `record` says.
+fn promise_frame(identity: &ConfigurationIdentity, record: &PromiseRecordV1) -> Vec<u8> {
+    ProtocolMessage::Promise {
+        ballot: record.promised,
+        synced: record.synced,
+        replica: identity.replica,
+        store: identity.store,
+    }
+    .encode()
+}
+
+/// What binds the decisions below to the barriers, the row codecs and the
+/// frames, which Verus does not read.
 impl BallotState {
-    /// Recover from the durable promise row (`None` before any promise:
-    /// the genesis ballot of the configuration is promised implicitly).
-    pub fn recover(
-        identity: ConfigurationIdentity,
-        genesis: Ballot,
-        durable: Option<PromiseRecordV1>,
-    ) -> Self {
-        Self::recover_sealed(identity, genesis, durable, None)
-    }
-
-    /// Recover from the durable promise row and the durable seal row.
-    ///
-    /// A replica whose seal row is there comes back sealed, and that is
-    /// the whole of "restart cannot resume old service": it is not a
-    /// decision this type makes on recovery, it is a row it reads. The
-    /// absence of the row means this replica has no seal -- never that
-    /// the transition was cancelled, which is a quorum's fact and not
-    /// one replica's (task-55).
-    pub fn recover_sealed(
-        identity: ConfigurationIdentity,
-        genesis: Ballot,
-        durable: Option<PromiseRecordV1>,
-        seal: Option<SealRecordV1>,
-    ) -> Self {
-        let (promised, synced) = match durable {
-            Some(r) => (r.promised, r.synced),
-            None => (genesis, genesis),
-        };
-        BallotState {
-            identity,
-            promised,
-            synced,
-            in_flight: Vec::new(),
-            elections: 0,
-            sealed: seal,
-            sealing: Vec::new(),
-            outranked: None,
-        }
-    }
-
-    /// The durable seal, if this replica has one.
-    pub const fn sealed(&self) -> Option<&SealRecordV1> {
-        self.sealed.as_ref()
-    }
-
-    /// Whether the seal row is durable here.
-    pub const fn is_sealed(&self) -> bool {
-        self.sealed.is_some()
-    }
-
-    /// The transition this replica is sealed for or sealing for: the
-    /// durable seal, or else a seal row still in flight.
-    pub fn seal_held(&self) -> Option<Transition> {
-        self.sealed
-            .iter()
-            .chain(self.sealing.iter().map(|(_, r)| r))
-            .map(|r| r.transition)
-            .next()
-    }
-
-    /// Whether ordinary voting is over here: the seal is durable, or a
-    /// seal row is in flight.
-    ///
-    /// The fence starts at the cut, not at durability. The seal report
-    /// was built over the batches outstanding when the seal was asked
-    /// for, so a vote cast after that and before the row lands is one
-    /// the report does not cover, and an initiator counting the report
-    /// would count a fence this replica had already voted past. If the
-    /// row fails nothing was fenced, and voting resumes with it.
-    pub fn is_fenced(&self) -> bool {
-        self.sealed.is_some() || !self.sealing.is_empty()
-    }
-
     /// Seal this configuration for `transition`.
     ///
     /// The row is persisted and the report published through the
@@ -343,208 +335,25 @@ impl BallotState {
         alloc: &mut BarrierAllocator,
         outstanding: &[BarrierId],
     ) -> Result<SealEffects, SealRejection> {
-        if transition.from != self.identity.epoch {
-            return Err(SealRejection::WrongEpoch {
-                expected: self.identity.epoch,
-                got: transition.from,
-            });
-        }
-        if self.identity.role != ReplicaRole::Voter {
-            return Err(SealRejection::NotVoting {
-                role: self.identity.role,
-            });
-        }
-        for held in self
-            .sealed
-            .iter()
-            .chain(self.sealing.iter().map(|(_, r)| r))
-        {
-            if held.transition != transition {
-                return Err(SealRejection::AlreadySealed {
-                    held: held.transition,
-                });
-            }
-        }
-        // A retry of the recorded transition writes the recorded row
-        // again, not a new one: a promise that advanced in between must
-        // not give the same seal two different cuts on disk.
-        let record = self
-            .sealed
-            .iter()
-            .chain(self.sealing.iter().map(|(_, r)| r))
-            .next()
-            .copied()
-            .unwrap_or(SealRecordV1 {
-                transition,
-                at: self.promised,
-            });
-        let barrier = alloc.allocate();
-        let update = seal_update(self.identity.epoch, &record).map_err(|_: EngineError| {
-            SealRejection::WrongEpoch {
-                expected: self.identity.epoch,
-                got: transition.from,
-            }
-        })?;
-        let persist = Effect::Persist(PersistBatch {
-            barrier,
-            base: None,
-            updates: alloc::vec![update],
-        });
-        let mut requires: Vec<BarrierId> = outstanding.to_vec();
-        requires.push(barrier);
-        let report = PendingSend {
-            context: self.context(boot, self.promised, LocalJournalSeq::ZERO),
-            requires,
+        let epoch = self.identity.epoch;
+        self.seal_with(
+            transition,
             to,
-            frame: ProtocolMessage::Sealed {
-                transition,
-                at: record.at,
-                replica: self.identity.replica,
-            }
-            .encode(),
-        };
-        self.sealing.push((barrier, record));
-        Ok(SealEffects { persist, report })
-    }
-
-    /// Configuration identity.
-    pub const fn identity(&self) -> &ConfigurationIdentity {
-        &self.identity
-    }
-
-    /// Highest durably promised ballot: the ballot voting transitions are
-    /// admitted under, and the bound the outbox fences against.
-    pub const fn promised(&self) -> Ballot {
-        self.promised
-    }
-
-    /// Highest synchronized ballot.
-    pub const fn synced(&self) -> Ballot {
-        self.synced
-    }
-
-    /// The highest promise in flight, if any (the bound new ballots must
-    /// exceed).
-    pub fn in_flight(&self) -> Option<&PromiseInFlight> {
-        self.in_flight.last()
-    }
-
-    /// Every promise in flight, in ascending ballot order.
-    pub fn promises_in_flight(&self) -> &[PromiseInFlight] {
-        &self.in_flight
-    }
-
-    /// Number of durable promise advances since recovery (same-boot
-    /// elections).
-    pub const fn elections(&self) -> u64 {
-        self.elections
-    }
-
-    /// The context every effect of this replica binds: domain, incarnation,
-    /// boot, epoch and the ballot it was produced under.
-    pub fn context(
-        &self,
-        boot: BootId,
-        ballot: Ballot,
-        required_journal_seq: LocalJournalSeq,
-    ) -> EffectContext {
-        EffectContext {
-            domain: self.identity.domain,
-            replica_incarnation: self.identity.incarnation,
-            boot_id: boot,
-            configuration: self.identity.epoch,
-            ballot,
-            required_journal_seq,
-        }
-    }
-
-    fn bound(&self) -> Ballot {
-        match self.in_flight.last() {
-            Some(p) => p.ballot,
-            None => self.promised,
-        }
-    }
-
-    /// The checks every `NewLeader` must pass before this replica
-    /// promises or refuses anything: no seal, this epoch, a voter naming
-    /// itself as the ballot's leader, this replica a voter, and a ballot
-    /// above everything promised or in flight and above the highest ballot
-    /// refused as behind.
-    ///
-    /// The last is what makes a refusal stick (task-d10). The refused
-    /// candidate promised itself that ballot and hears nothing below it;
-    /// a lower ballot promised here could win without it, and then it
-    /// could never follow the leader it has to catch up from. Refusing
-    /// those as `NotHigher` makes the next winning ballot go above it.
-    fn check_candidate(&self, from: ReplicaId, ballot: Ballot) -> Result<(), PromiseRejection> {
-        // The seal comes first. A higher ballot is not an exception to
-        // a fence; it is the thing a fence exists to stop. A seal row in
-        // flight already binds: the report's cut is taken, and a promise
-        // made after it is one the report does not show.
-        if let Some(transition) = self.seal_held() {
-            return Err(PromiseRejection::Sealed { transition });
-        }
-        if ballot.epoch != self.identity.epoch {
-            return Err(PromiseRejection::WrongEpoch {
-                expected: self.identity.epoch,
-                got: ballot.epoch,
-            });
-        }
-        if !self.identity.voters.contains(&from) {
-            return Err(PromiseRejection::NotAVoter { from });
-        }
-        if ballot.leader != from {
-            return Err(PromiseRejection::LeaderMismatch {
-                leader: ballot.leader,
-                from,
-            });
-        }
-        if self.identity.role != ReplicaRole::Voter {
-            return Err(PromiseRejection::NotVoting {
-                role: self.identity.role,
-            });
-        }
-        let mut bound = self.bound();
-        if let Some(refused) = self.outranked
-            && refused.compare_same_epoch(&bound) == Some(core::cmp::Ordering::Greater)
-        {
-            bound = refused;
-        }
-        if ballot.compare_same_epoch(&bound) != Some(core::cmp::Ordering::Greater) {
-            return Err(PromiseRejection::NotHigher { promised: bound });
-        }
-        Ok(())
-    }
-
-    /// Whether to refuse `NewLeader { ballot }` from `from` because the
-    /// candidate, which executed through `candidate`, is more than
-    /// `window` commands behind this replica's `own` (task-d10).
-    ///
-    /// Only a `NewLeader` that would otherwise be promised is refused
-    /// this way; any other rejection is [`BallotState::on_new_leader`]'s
-    /// to give. A refused ballot is remembered as outranked: the next
-    /// campaign here goes above it. A ballot promised here is held to the
-    /// same rule once more when its report is cut
-    /// ([`crate::role::PendingReport::behind`], task-d119).
-    pub fn refuses_behind(
-        &mut self,
-        from: ReplicaId,
-        ballot: Ballot,
-        candidate: ExecutionPosition,
-        own: ExecutionPosition,
-        window: u64,
-    ) -> Option<PromiseRejection> {
-        self.check_candidate(from, ballot).ok()?;
-        if own.get() <= candidate.get().saturating_add(window) {
-            return None;
-        }
-        let higher = self
-            .outranked
-            .is_none_or(|o| ballot.compare_same_epoch(&o) == Some(core::cmp::Ordering::Greater));
-        if higher {
-            self.outranked = Some(ballot);
-        }
-        Some(PromiseRejection::CandidateBehind { candidate, own })
+            boot,
+            outstanding,
+            |record| {
+                let barrier = alloc.allocate();
+                Some((barrier, seal_update(epoch, record).ok()?))
+            },
+            |identity, record| {
+                ProtocolMessage::Sealed {
+                    transition: record.transition,
+                    at: record.at,
+                    replica: identity.replica,
+                }
+                .encode()
+            },
+        )
     }
 
     /// The reply refusing `ballot` to the candidate `to` as behind,
@@ -577,28 +386,18 @@ impl BallotState {
     /// is durable already, so the reply requires nothing. Not while a
     /// higher promise is in flight: that promise voids this one.
     pub fn promise_again(&self, to: PeerId, ballot: Ballot, boot: BootId) -> Option<PendingSend> {
-        (self.bound() == ballot
-            && self.promised() == ballot
-            && self.synced != ballot
-            && ballot.leader == to.replica)
-            .then(|| PendingSend {
-                context: self.context(boot, ballot, LocalJournalSeq::ZERO),
-                requires: Vec::new(),
-                to,
-                frame: ProtocolMessage::Promise {
-                    ballot,
+        (self.stands_unsynced(ballot) && ballot.leader == to.replica).then(|| PendingSend {
+            context: self.context(boot, ballot, LocalJournalSeq::ZERO),
+            requires: Vec::new(),
+            to,
+            frame: promise_frame(
+                &self.identity,
+                &PromiseRecordV1 {
+                    promised: ballot,
                     synced: self.synced,
-                    replica: self.identity.replica,
-                    store: self.identity.store,
-                }
-                .encode(),
-            })
-    }
-
-    /// The highest ballot refused as behind, which this replica's next
-    /// campaign has to go above.
-    pub const fn outranked(&self) -> Option<Ballot> {
-        self.outranked
+                },
+            ),
+        })
     }
 
     /// Handle `NewLeader { ballot }` from the candidate `from` (its
@@ -615,41 +414,487 @@ impl BallotState {
         alloc: &mut BarrierAllocator,
         outstanding: &[BarrierId],
     ) -> Result<PromiseEffects, PromiseRejection> {
+        let epoch = self.identity.epoch;
+        self.promise_with(
+            from,
+            ballot,
+            boot,
+            outstanding,
+            |record| {
+                let barrier = alloc.allocate();
+                Some((barrier, promise_update(epoch, record).ok()?))
+            },
+            promise_frame,
+        )
+    }
+}
+
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+impl BallotState {
+    /// Recover from the durable promise row (`None` before any promise:
+    /// the genesis ballot of the configuration is promised implicitly).
+    #[cfg_attr(verus_keep_ghost, verus_spec(r =>
+        requires
+            btree_set_inv(&identity.voters),
+        ensures
+            r@ == Promises::recovered(identity, genesis, durable, None),
+            r@.inv(),
+    ))]
+    pub fn recover(
+        identity: ConfigurationIdentity,
+        genesis: Ballot,
+        durable: Option<PromiseRecordV1>,
+    ) -> Self {
+        Self::recover_sealed(identity, genesis, durable, None)
+    }
+
+    /// Recover from the durable promise row and the durable seal row.
+    ///
+    /// A replica whose seal row is there comes back sealed, and that is
+    /// the whole of "restart cannot resume old service": it is not a
+    /// decision this type makes on recovery, it is a row it reads. The
+    /// absence of the row means this replica has no seal -- never that
+    /// the transition was cancelled, which is a quorum's fact and not
+    /// one replica's (task-55).
+    #[cfg_attr(verus_keep_ghost, verus_spec(r =>
+        requires
+            btree_set_inv(&identity.voters),
+        ensures
+            r@ == Promises::recovered(identity, genesis, durable, seal),
+            r@.inv(),
+    ))]
+    pub fn recover_sealed(
+        identity: ConfigurationIdentity,
+        genesis: Ballot,
+        durable: Option<PromiseRecordV1>,
+        seal: Option<SealRecordV1>,
+    ) -> Self {
+        let (promised, synced) = match durable {
+            Some(r) => (r.promised, r.synced),
+            None => (genesis, genesis),
+        };
+        BallotState {
+            identity,
+            promised,
+            synced,
+            in_flight: Vec::new(),
+            elections: 0,
+            sealed: seal,
+            sealing: Vec::new(),
+            outranked: None,
+        }
+    }
+
+    /// The durable seal, if this replica has one.
+    #[cfg_attr(verus_keep_ghost, verus_spec(r =>
+        ensures r == (match self@.sealed {
+            Some(record) => Some(&record),
+            None => None,
+        }),
+    ))]
+    pub const fn sealed(&self) -> Option<&SealRecordV1> {
+        self.sealed.as_ref()
+    }
+
+    /// Whether the seal row is durable here.
+    #[cfg_attr(verus_keep_ghost, verus_spec(r => ensures r == (self@.sealed is Some)))]
+    pub const fn is_sealed(&self) -> bool {
+        self.sealed.is_some()
+    }
+
+    /// The transition this replica is sealed for or sealing for: the
+    /// durable seal, or else a seal row still in flight.
+    #[cfg_attr(verus_keep_ghost, verus_spec(r =>
+        ensures r == (match self@.seal() {
+            Some(record) => Some(record.transition),
+            None => None,
+        }),
+    ))]
+    pub fn seal_held(&self) -> Option<Transition> {
+        let record = self.seal_record()?;
+        Some(record.transition)
+    }
+
+    /// The seal of this replica: the durable one, or else the one whose
+    /// rows are in flight, which all say the same.
+    #[cfg_attr(verus_keep_ghost, verus_spec(r => ensures r == self@.seal()))]
+    fn seal_record(&self) -> Option<SealRecordV1> {
+        if let Some(record) = self.sealed {
+            Some(record)
+        } else if self.sealing.is_empty() {
+            None
+        } else {
+            Some(self.sealing[0].1)
+        }
+    }
+
+    /// Whether ordinary voting is over here: the seal is durable, or a
+    /// seal row is in flight.
+    ///
+    /// The fence starts at the cut, not at durability. The seal report
+    /// was built over the batches outstanding when the seal was asked
+    /// for, so a vote cast after that and before the row lands is one
+    /// the report does not cover, and an initiator counting the report
+    /// would count a fence this replica had already voted past. If the
+    /// row fails nothing was fenced, and voting resumes with it.
+    #[cfg_attr(verus_keep_ghost, verus_spec(r => ensures r == (self@.seal() is Some)))]
+    pub fn is_fenced(&self) -> bool {
+        self.sealed.is_some() || !self.sealing.is_empty()
+    }
+
+    /// [`BallotState::seal`], given how to number and write its row (`row`)
+    /// and how to say so (`frame`), which it asks for once each and only
+    /// for a seal that is not refused.
+    #[cfg_attr(verus_keep_ghost, verus_spec(r =>
+        requires
+            old(self)@.inv(),
+            forall|record: &SealRecordV1| #[trigger] row.requires((record,)),
+            forall|identity: &ConfigurationIdentity, record: &SealRecordV1|
+                #[trigger] frame.requires((identity, record)),
+        ensures
+            final(self)@.inv(),
+            old(self)@.stands(final(self)@),
+            old(self)@.seal_refusal(transition) matches Some(why) ==> r == Err::<SealEffects, _>(why),
+            match r {
+                Ok(effects) => {
+                    let record = old(self)@.seal_record(transition);
+                    effects.persist matches Effect::Persist(batch) && {
+                        &&& batch.base is None
+                        &&& batch.updates.len() == 1
+                        &&& row.ensures((&record,), Some((batch.barrier, batch.updates[0])))
+                        &&& final(self)@ == (Promises {
+                            sealing: old(self)@.sealing.push((batch.barrier, record)),
+                            ..old(self)@
+                        })
+                        &&& effects.report.requires@ == outstanding@.push(batch.barrier)
+                        &&& effects.report.to == to
+                        &&& old(self)@.binds(effects.report.context, boot, old(self)@.promised)
+                        &&& frame.ensures((&old(self)@.identity, &record), effects.report.frame)
+                    }
+                },
+                Err(_) => final(self)@ == old(self)@,
+            },
+    ))]
+    fn seal_with(
+        &mut self,
+        transition: Transition,
+        to: PeerId,
+        boot: BootId,
+        outstanding: &[BarrierId],
+        row: impl FnOnce(&SealRecordV1) -> Option<(BarrierId, StoreUpdate)>,
+        frame: impl FnOnce(&ConfigurationIdentity, &SealRecordV1) -> Vec<u8>,
+    ) -> Result<SealEffects, SealRejection> {
+        if transition.from != self.identity.epoch {
+            return Err(SealRejection::WrongEpoch {
+                expected: self.identity.epoch,
+                got: transition.from,
+            });
+        }
+        if self.identity.role != ReplicaRole::Voter {
+            return Err(SealRejection::NotVoting {
+                role: self.identity.role,
+            });
+        }
+        // A retry of the recorded transition writes the recorded row
+        // again, not a new one: a promise that advanced in between must
+        // not give the same seal two different cuts on disk.
+        let record = match self.seal_record() {
+            Some(held) => {
+                if held.transition != transition {
+                    return Err(SealRejection::AlreadySealed {
+                        held: held.transition,
+                    });
+                }
+                held
+            }
+            None => SealRecordV1 {
+                transition,
+                at: self.promised,
+            },
+        };
+        let Some((barrier, update)) = row(&record) else {
+            return Err(SealRejection::WrongEpoch {
+                expected: self.identity.epoch,
+                got: transition.from,
+            });
+        };
+        let report = PendingSend {
+            context: self.context(boot, self.promised, LocalJournalSeq::ZERO),
+            requires: with_barrier(outstanding, barrier),
+            to,
+            frame: frame(&self.identity, &record),
+        };
+        self.sealing.push((barrier, record));
+        Ok(SealEffects {
+            persist: persist(barrier, update),
+            report,
+        })
+    }
+
+    /// Configuration identity.
+    #[cfg_attr(verus_keep_ghost, verus_spec(r => ensures *r == self@.identity))]
+    pub const fn identity(&self) -> &ConfigurationIdentity {
+        &self.identity
+    }
+
+    /// Highest durably promised ballot: the ballot voting transitions are
+    /// admitted under, and the bound the outbox fences against.
+    #[cfg_attr(verus_keep_ghost, verus_spec(r => ensures r == self@.promised))]
+    pub const fn promised(&self) -> Ballot {
+        self.promised
+    }
+
+    /// Highest synchronized ballot.
+    #[cfg_attr(verus_keep_ghost, verus_spec(r => ensures r == self@.synced))]
+    pub const fn synced(&self) -> Ballot {
+        self.synced
+    }
+
+    /// The highest promise in flight, if any (the bound new ballots must
+    /// exceed).
+    #[cfg_attr(verus_keep_ghost, verus_spec(r =>
+        ensures r == (if self@.in_flight.len() > 0 {
+            Some(&self@.in_flight.last())
+        } else {
+            None
+        }),
+    ))]
+    pub fn in_flight(&self) -> Option<&PromiseInFlight> {
+        self.in_flight.last()
+    }
+
+    /// Every promise in flight, in ascending ballot order.
+    #[cfg_attr(verus_keep_ghost, verus_spec(r => ensures r@ == self@.in_flight))]
+    pub fn promises_in_flight(&self) -> &[PromiseInFlight] {
+        &self.in_flight
+    }
+
+    /// Number of durable promise advances since recovery (same-boot
+    /// elections).
+    #[cfg_attr(verus_keep_ghost, verus_spec(r => ensures r == self@.elections))]
+    pub const fn elections(&self) -> u64 {
+        self.elections
+    }
+
+    /// The context every effect of this replica binds: domain, incarnation,
+    /// boot, epoch and the ballot it was produced under.
+    #[cfg_attr(verus_keep_ghost, verus_spec(r =>
+        ensures
+            r.required_journal_seq == required_journal_seq,
+            required_journal_seq@ == 0 ==> self@.binds(r, boot, ballot),
+    ))]
+    pub fn context(
+        &self,
+        boot: BootId,
+        ballot: Ballot,
+        required_journal_seq: LocalJournalSeq,
+    ) -> EffectContext {
+        EffectContext {
+            domain: self.identity.domain,
+            replica_incarnation: self.identity.incarnation,
+            boot_id: boot,
+            configuration: self.identity.epoch,
+            ballot,
+            required_journal_seq,
+        }
+    }
+
+    /// The checks every `NewLeader` must pass before this replica
+    /// promises or refuses anything: no seal, this epoch, a voter naming
+    /// itself as the ballot's leader, this replica a voter, and a ballot
+    /// above everything promised or in flight and above the highest ballot
+    /// refused as behind.
+    ///
+    /// The last is what makes a refusal stick (task-d10). The refused
+    /// candidate promised itself that ballot and hears nothing below it;
+    /// a lower ballot promised here could win without it, and then it
+    /// could never follow the leader it has to catch up from. Refusing
+    /// those as `NotHigher` makes the next winning ballot go above it.
+    #[cfg_attr(verus_keep_ghost, verus_spec(r =>
+        requires
+            self@.inv(),
+        ensures r == (match self@.refusal(from, ballot) {
+            Some(why) => Err(why),
+            None => Ok(()),
+        }),
+    ))]
+    fn check_candidate(&self, from: ReplicaId, ballot: Ballot) -> Result<(), PromiseRejection> {
+        // The seal comes first. A higher ballot is not an exception to
+        // a fence; it is the thing a fence exists to stop. A seal row in
+        // flight already binds: the report's cut is taken, and a promise
+        // made after it is one the report does not show.
+        if let Some(transition) = self.seal_held() {
+            return Err(PromiseRejection::Sealed { transition });
+        }
+        if ballot.epoch != self.identity.epoch {
+            return Err(PromiseRejection::WrongEpoch {
+                expected: self.identity.epoch,
+                got: ballot.epoch,
+            });
+        }
+        if !self.identity.voters.contains(&from) {
+            return Err(PromiseRejection::NotAVoter { from });
+        }
+        if ballot.leader != from {
+            return Err(PromiseRejection::LeaderMismatch {
+                leader: ballot.leader,
+                from,
+            });
+        }
+        if self.identity.role != ReplicaRole::Voter {
+            return Err(PromiseRejection::NotVoting {
+                role: self.identity.role,
+            });
+        }
+        let queued = self.highest_queued();
+        let bound = match self.outranked {
+            Some(refused) if is_higher(&refused, &queued) => refused,
+            _ => queued,
+        };
+        if !is_higher(&ballot, &bound) {
+            return Err(PromiseRejection::NotHigher { promised: bound });
+        }
+        Ok(())
+    }
+
+    /// Whether to refuse `NewLeader { ballot }` from `from` because the
+    /// candidate, which executed through `candidate`, is more than
+    /// `window` commands behind this replica's `own` (task-d10).
+    ///
+    /// Only a `NewLeader` that would otherwise be promised is refused
+    /// this way; any other rejection is [`BallotState::on_new_leader`]'s
+    /// to give. A refused ballot is remembered as outranked: the next
+    /// campaign here goes above it. A ballot promised here is held to the
+    /// same rule once more when its report is cut
+    /// ([`crate::role::PendingReport::behind`], task-d119).
+    #[cfg_attr(verus_keep_ghost, verus_spec(r =>
+        requires
+            old(self)@.inv(),
+        ensures
+            final(self)@.inv(),
+            old(self)@.stands(final(self)@),
+            match r {
+                Some(why) => {
+                    &&& old(self)@.refusal(from, ballot) is None
+                    &&& own@ > candidate@ + window
+                    &&& why == (PromiseRejection::CandidateBehind { candidate, own })
+                    &&& final(self)@ == (Promises { outranked: Some(ballot), ..old(self)@ })
+                },
+                None => {
+                    &&& final(self)@ == old(self)@
+                    &&& old(self)@.refusal(from, ballot) is Some || own@ <= candidate@ + window
+                },
+            },
+    ))]
+    pub fn refuses_behind(
+        &mut self,
+        from: ReplicaId,
+        ballot: Ballot,
+        candidate: ExecutionPosition,
+        own: ExecutionPosition,
+        window: u64,
+    ) -> Option<PromiseRejection> {
+        if self.check_candidate(from, ballot).is_err()
+            || own.get() <= candidate.get().saturating_add(window)
+        {
+            return None;
+        }
+        // Above the one refused before, which bounds a candidate too.
+        self.outranked = Some(ballot);
+        Some(PromiseRejection::CandidateBehind { candidate, own })
+    }
+
+    /// Whether `ballot` is this replica's durable promise, no row of a
+    /// higher one is queued, and it has not synchronized to it.
+    #[cfg_attr(verus_keep_ghost, verus_spec(r =>
+        ensures r == (ballot == self@.promised && ballot == self@.queued()
+            && ballot != self@.synced),
+    ))]
+    fn stands_unsynced(&self, ballot: Ballot) -> bool {
+        self.promised == ballot && self.highest_queued() == ballot && self.synced != ballot
+    }
+
+    /// The highest ballot refused as behind, which this replica's next
+    /// campaign has to go above.
+    #[cfg_attr(verus_keep_ghost, verus_spec(r => ensures r == self@.outranked))]
+    pub const fn outranked(&self) -> Option<Ballot> {
+        self.outranked
+    }
+
+    /// [`BallotState::on_new_leader`], given how to number and write its
+    /// row (`row`) and how to reply (`frame`), which it asks for once each
+    /// and only for a promise it makes.
+    #[cfg_attr(verus_keep_ghost, verus_spec(r =>
+        requires
+            old(self)@.inv(),
+            forall|record: &PromiseRecordV1| #[trigger] row.requires((record,)),
+            forall|identity: &ConfigurationIdentity, record: &PromiseRecordV1|
+                #[trigger] frame.requires((identity, record)),
+        ensures
+            final(self)@.inv(),
+            old(self)@.stands(final(self)@),
+            old(self)@.refusal(from.replica, ballot) matches Some(why)
+                ==> r == Err::<PromiseEffects, _>(why),
+            match r {
+                Ok(effects) => {
+                    let record = PromiseRecordV1 { promised: ballot, synced: old(self)@.synced };
+                    effects.persist matches Effect::Persist(batch) && {
+                        &&& batch.base is None
+                        &&& batch.updates.len() == 1
+                        &&& row.ensures((&record,), Some((batch.barrier, batch.updates[0])))
+                        &&& final(self)@ == (Promises {
+                            in_flight: old(self)@.in_flight.push(
+                                PromiseInFlight { ballot, barrier: batch.barrier, to: from },
+                            ),
+                            ..old(self)@
+                        })
+                        &&& effects.reply.requires@ == outstanding@.push(batch.barrier)
+                        &&& effects.reply.to == from
+                        &&& old(self)@.binds(effects.reply.context, boot, ballot)
+                        &&& frame.ensures((&old(self)@.identity, &record), effects.reply.frame)
+                    }
+                },
+                Err(_) => final(self)@ == old(self)@,
+            },
+    ))]
+    fn promise_with(
+        &mut self,
+        from: PeerId,
+        ballot: Ballot,
+        boot: BootId,
+        outstanding: &[BarrierId],
+        row: impl FnOnce(&PromiseRecordV1) -> Option<(BarrierId, StoreUpdate)>,
+        frame: impl FnOnce(&ConfigurationIdentity, &PromiseRecordV1) -> Vec<u8>,
+    ) -> Result<PromiseEffects, PromiseRejection> {
         self.check_candidate(from.replica, ballot)?;
-        let candidate = from;
-        let bound = self.bound();
-        let barrier = alloc.allocate();
         let record = PromiseRecordV1 {
             promised: ballot,
             synced: self.synced,
         };
-        let update = promise_update(self.identity.epoch, &record)
-            .map_err(|_: EngineError| PromiseRejection::NotHigher { promised: bound })?;
-        let persist = Effect::Persist(PersistBatch {
-            barrier,
-            base: None,
-            updates: alloc::vec![update],
-        });
-        let mut requires: Vec<BarrierId> = outstanding.to_vec();
-        requires.push(barrier);
+        let Some((barrier, update)) = row(&record) else {
+            return Err(PromiseRejection::NotHigher {
+                promised: self.highest_queued(),
+            });
+        };
         let reply = PendingSend {
             context: self.context(boot, ballot, LocalJournalSeq::ZERO),
-            requires,
-            to: candidate,
-            frame: ProtocolMessage::Promise {
-                ballot,
-                synced: self.synced,
-                replica: self.identity.replica,
-                store: self.identity.store,
-            }
-            .encode(),
+            requires: with_barrier(outstanding, barrier),
+            to: from,
+            frame: frame(&self.identity, &record),
         };
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            theorem_admitted_is_above(self@, from.replica, ballot);
+        }
         self.in_flight.push(PromiseInFlight {
             ballot,
             barrier,
-            to: candidate,
+            to: from,
         });
-        Ok(PromiseEffects { persist, reply })
+        Ok(PromiseEffects {
+            persist: persist(barrier, update),
+            reply,
+        })
     }
 
     /// Observe a storage fact about one in-flight promise: a durable row
@@ -657,60 +902,157 @@ impl BallotState {
     /// may complete in any order; the promise never moves backward), a
     /// failed one is dropped while the earlier promise, and every other
     /// promise in flight, stay in force.
+    #[cfg_attr(verus_keep_ghost, verus_spec(r =>
+        requires
+            old(self)@.inv(),
+        ensures
+            final(self)@.inv(),
+            old(self)@.stands(final(self)@),
+            (final(self)@, r) == old(self)@.stored(*event),
+    ))]
     pub fn on_storage(&mut self, event: &StorageEvent) -> Option<PromiseOutcome> {
-        if let Some(index) = self
-            .sealing
-            .iter()
-            .position(|(b, _)| Some(*b) == event.barrier())
-        {
-            return match event {
-                StorageEvent::JournalDurable { .. } => {
-                    let (_, record) = self.sealing.remove(index);
-                    // The first durable copy seals; a later one is the
-                    // same record and changes nothing.
-                    let sealed = *self.sealed.get_or_insert(record);
-                    Some(PromiseOutcome::Sealed(sealed.transition))
-                }
-                StorageEvent::Failed { .. } => {
-                    let (_, record) = self.sealing.remove(index);
-                    // One failed copy is a failed seal only when no other
-                    // copy is durable or still in flight: a retry's row
-                    // failing says nothing about a row that already
-                    // landed, and must not report this replica unfenced.
-                    (self.sealed.is_none() && self.sealing.is_empty())
-                        .then_some(PromiseOutcome::SealFailed(record.transition))
-                }
-                StorageEvent::Materialized { .. }
-                | StorageEvent::LocalCheckpointPublished { .. } => None,
-            };
-        }
-        let index = self
-            .in_flight
-            .iter()
-            .position(|p| Some(p.barrier) == event.barrier())?;
-        match event {
-            StorageEvent::JournalDurable { .. } => {
-                let ballot = self.in_flight.remove(index).ballot;
-                if ballot.compare_same_epoch(&self.promised) == Some(core::cmp::Ordering::Greater) {
-                    self.promised = ballot;
-                }
-                self.elections += 1;
-                Some(PromiseOutcome::Promised(ballot))
-            }
-            StorageEvent::Failed { .. } => {
-                let ballot = self.in_flight.remove(index).ballot;
-                Some(PromiseOutcome::Failed(ballot))
-            }
+        let (barrier, durable) = match event {
+            StorageEvent::JournalDurable { barrier_id, .. } => (*barrier_id, true),
+            StorageEvent::Failed { barrier_id, .. } => (*barrier_id, false),
             StorageEvent::Materialized { .. } | StorageEvent::LocalCheckpointPublished { .. } => {
-                None
+                return None;
             }
+        };
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            lemma_stored(self@, *event);
         }
+        if let Some(index) = self.seal_row(barrier) {
+            let (_, record) = self.sealing.remove(index);
+            if durable {
+                // The first durable copy seals; a later one is the same
+                // record and changes nothing.
+                let sealed = match self.sealed {
+                    Some(sealed) => sealed,
+                    None => record,
+                };
+                self.sealed = Some(sealed);
+                return Some(PromiseOutcome::Sealed(sealed.transition));
+            }
+            // One failed copy is a failed seal only when no other copy is
+            // durable or still in flight: a retry's row failing says
+            // nothing about a row that already landed, and must not report
+            // this replica unfenced.
+            if self.is_fenced() {
+                return None;
+            }
+            return Some(PromiseOutcome::SealFailed(record.transition));
+        }
+        let index = self.promise_row(barrier)?;
+        let ballot = self.in_flight.remove(index).ballot;
+        if !durable {
+            return Some(PromiseOutcome::Failed(ballot));
+        }
+        if is_higher(&ballot, &self.promised) {
+            self.promised = ballot;
+        }
+        self.elections = self.elections.saturating_add(1);
+        Some(PromiseOutcome::Promised(ballot))
+    }
+
+    /// Which seal row in flight is behind `barrier`.
+    #[cfg_attr(verus_keep_ghost, verus_spec(r =>
+        ensures
+            self@.seal_barriers().index_of_first(barrier) == (match r {
+                Some(i) => Some(i as int),
+                None => None,
+            }),
+            r matches Some(i) ==> i < self@.sealing.len(),
+    ))]
+    fn seal_row(&self, barrier: BarrierId) -> Option<usize> {
+        let mut i = 0;
+        #[cfg_attr(verus_keep_ghost, verus_spec(
+            invariant
+                i <= self.sealing.len(),
+                forall|j: int| 0 <= j < i ==> self@.seal_barriers()[j] != barrier,
+            decreases
+                self.sealing.len() - i,
+        ))]
+        while i < self.sealing.len() {
+            if self.sealing[i].0 == barrier {
+                #[cfg(verus_keep_ghost)]
+                proof! {
+                    lemma_first(self@.seal_barriers(), barrier, i as int);
+                }
+                return Some(i);
+            }
+            i += 1;
+        }
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            self@.seal_barriers().index_of_first_ensures(barrier);
+        }
+        None
+    }
+
+    /// Which promise in flight is behind `barrier`.
+    #[cfg_attr(verus_keep_ghost, verus_spec(r =>
+        ensures
+            self@.promise_barriers().index_of_first(barrier) == (match r {
+                Some(i) => Some(i as int),
+                None => None,
+            }),
+            r matches Some(i) ==> i < self@.in_flight.len(),
+    ))]
+    fn promise_row(&self, barrier: BarrierId) -> Option<usize> {
+        let mut i = 0;
+        #[cfg_attr(verus_keep_ghost, verus_spec(
+            invariant
+                i <= self.in_flight.len(),
+                forall|j: int| 0 <= j < i ==> self@.promise_barriers()[j] != barrier,
+            decreases
+                self.in_flight.len() - i,
+        ))]
+        while i < self.in_flight.len() {
+            if self.in_flight[i].barrier == barrier {
+                #[cfg(verus_keep_ghost)]
+                proof! {
+                    lemma_first(self@.promise_barriers(), barrier, i as int);
+                }
+                return Some(i);
+            }
+            i += 1;
+        }
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            self@.promise_barriers().index_of_first_ensures(barrier);
+        }
+        None
     }
 
     /// Record that this replica synchronized to `ballot` (adopted a Sync);
     /// the caller persists the row. The ballot must belong to this
     /// configuration and not precede the highest synchronized ballot: a
     /// delayed Sync of an older ballot changes nothing.
+    #[cfg_attr(verus_keep_ghost, verus_spec(r =>
+        requires
+            old(self)@.inv(),
+        ensures
+            final(self)@.inv(),
+            old(self)@.stands(final(self)@),
+            match r {
+                Ok(record) => {
+                    &&& ballot.epoch == old(self)@.epoch()
+                    &&& !higher(old(self)@.synced, ballot)
+                    &&& record.promised == old(self)@.queued()
+                    &&& record.synced == ballot
+                    &&& final(self)@ == (Promises { synced: ballot, ..old(self)@ })
+                },
+                Err(SyncRejection::WrongEpoch { expected, got }) => {
+                    &&& expected == old(self)@.epoch() && got == ballot.epoch && got != expected
+                    &&& final(self)@ == old(self)@
+                },
+                Err(SyncRejection::Regression { synced, got }) => {
+                    &&& synced == old(self)@.synced && got == ballot && higher(synced, got)
+                    &&& final(self)@ == old(self)@
+                },
+            },
+    ))]
     pub fn mark_synced(&mut self, ballot: Ballot) -> Result<PromiseRecordV1, SyncRejection> {
         if ballot.epoch != self.identity.epoch {
             return Err(SyncRejection::WrongEpoch {
@@ -718,7 +1060,7 @@ impl BallotState {
                 got: ballot.epoch,
             });
         }
-        if ballot.compare_same_epoch(&self.synced) == Some(core::cmp::Ordering::Less) {
+        if is_higher(&self.synced, &ballot) {
             return Err(SyncRejection::Regression {
                 synced: self.synced,
                 got: ballot,
@@ -736,6 +1078,17 @@ impl BallotState {
     /// another marker has taken its place since. Left at `ballot`, a
     /// report labelled the older rows with it, and a promise row written
     /// after made that durable.
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        requires
+            old(self)@.inv(),
+        ensures
+            final(self)@.inv(),
+            old(self)@.stands(final(self)@),
+            final(self)@ == (Promises {
+                synced: if old(self)@.synced == ballot { previous } else { old(self)@.synced },
+                ..old(self)@
+            }),
+    ))]
     pub fn unmark_synced(&mut self, ballot: Ballot, previous: Ballot) {
         if self.synced == ballot {
             self.synced = previous;
@@ -753,12 +1106,11 @@ impl BallotState {
     /// construction; a Sync's row carries this bound, so it can never fall
     /// below a promise in flight. (The seal writes its own row, not this
     /// one.)
+    #[cfg_attr(verus_keep_ghost, verus_spec(r => ensures r == self@.queued()))]
     pub fn highest_queued(&self) -> Ballot {
-        let bound = self.bound();
-        if bound.compare_same_epoch(&self.promised) == Some(core::cmp::Ordering::Greater) {
-            bound
-        } else {
-            self.promised
+        match self.in_flight.last() {
+            Some(last) if is_higher(&last.ballot, &self.promised) => last.ballot,
+            _ => self.promised,
         }
     }
 }

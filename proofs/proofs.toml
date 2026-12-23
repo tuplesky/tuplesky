@@ -1,7 +1,8 @@
 # What the proof job checks (task-d137, scripts/ci/check_proofs.py).
 #
 # `crates`: the crates Verus proves, each after those it depends on, whose
-# contracts it reads. `measured`: the sources `measure` counts
+# contracts it reads. `without_proofs`: those among them that have none yet,
+# and are here because a crate that has some depends on them. `measured`: the sources `measure` counts
 # proof and code lines in; `unproved` names the top-level items of one that no
 # proof covers, which the count of covered code leaves out.
 #
@@ -9,7 +10,8 @@
 # occur once in `file` (under the crate's src/), becomes `new`, and Verus must
 # reject every function in `fails`. A mutant that still verifies, or that
 # Verus cannot read, fails the job.
-crates = ["coord-types", "coord-core"]
+crates = ["coord-types", "coord-core", "coord-store-api", "coord-consensus"]
+without_proofs = ["coord-store-api"]
 measured = [
     { file = "crates/coord-core/src/outbox.rs", unproved = ["BarrierAllocator", "TimerTable"] },
     { file = "crates/coord-core/src/outbox/proof.rs" },
@@ -20,6 +22,18 @@ measured = [
     { file = "crates/coord-core/src/effect/proof.rs" },
     { file = "crates/coord-core/src/capability.rs", unproved = ["EstablishError", "AdmissionPurpose", "CredentialDeadline", "AttestedAdmission", "AttestedEstablishment", "AdmissionFacts", "AdmissionReceipt", "VerifierToken"] },
     { file = "crates/coord-core/src/capability/proof.rs" },
+    { file = "crates/coord-consensus/src/quorum.rs", unproved = ["RawConfiguration"] },
+    { file = "crates/coord-consensus/src/quorum/proof.rs" },
+    { file = "crates/coord-consensus/src/phase.rs" },
+    { file = "crates/coord-consensus/src/phase/proof.rs" },
+    { file = "crates/coord-consensus/src/vote.rs", unproved = ["MissedFast", "FastPathCounts", "MissedLog"] },
+    { file = "crates/coord-consensus/src/vote/proof.rs" },
+    { file = "crates/coord-consensus/src/trusted.rs" },
+    { file = "crates/coord-consensus/src/graph.rs", unproved = [] },
+    { file = "crates/coord-consensus/src/graph/proof.rs" },
+    { file = "crates/coord-consensus/src/ballot.rs" },
+    { file = "crates/coord-consensus/src/ballot/proof.rs" },
+    { file = "crates/coord-consensus/src/handoff/proof.rs" },
 ]
 
 # Durability: the floors answer as the set of completed barriers does.
@@ -301,3 +315,604 @@ new = """
             speculative: false,
 """
 fails = ["capability::ReleasedResult::from_gate"]
+
+# Quorums: every configuration is valid, and any two quorums meet.
+
+[[mutant]]
+name = "slow-quorum-of-half"
+what = "half the voters are a slow quorum"
+crate = "coord-consensus"
+file = "quorum.rs"
+old = """
+    pub fn slow_size(&self) -> usize {
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            use_type_invariant(self);
+        }
+        self.voters.len() / 2 + 1
+"""
+new = """
+    pub fn slow_size(&self) -> usize {
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            use_type_invariant(self);
+        }
+        self.voters.len() / 2
+"""
+fails = ["quorum::BallotConfiguration::slow_size"]
+
+[[mutant]]
+name = "certificate-of-half"
+what = "half the voters of an epoch sign a certificate"
+crate = "coord-consensus"
+file = "quorum.rs"
+old = """
+    pub fn majority(&self) -> usize {
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            use_type_invariant(self);
+        }
+        self.voters.len() / 2 + 1
+"""
+new = """
+    pub fn majority(&self) -> usize {
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            use_type_invariant(self);
+        }
+        self.voters.len() / 2
+"""
+fails = ["quorum::EpochVoters::majority"]
+
+[[mutant]]
+name = "fast-quorum-of-two-thirds"
+what = "a C1 fast quorum leaves out a third of the voters, and two of them do not meet in a majority"
+crate = "coord-consensus"
+file = "quorum.rs"
+old = "self.voters.len() - (self.voters.len() - 1) / 4"
+new = "self.voters.len() - (self.voters.len() - 1) / 3"
+fails = ["quorum::BallotConfiguration::fast_size"]
+
+[[mutant]]
+name = "fast-set-of-strangers"
+what = "the fast set may name a replica that does not vote"
+crate = "coord-consensus"
+file = "quorum.rs"
+old = "            if !voters.contains(replica) {\n"
+new = "            if false {\n"
+fails = ["quorum::BallotConfiguration::checked"]
+
+[[mutant]]
+name = "fast-set-without-leader"
+what = "the fast set may leave out the leader"
+crate = "coord-consensus"
+file = "quorum.rs"
+old = "        if !fast_set.contains(&ballot.leader) {\n"
+new = "        if false {\n"
+fails = ["quorum::BallotConfiguration::checked"]
+
+[[mutant]]
+name = "fast-set-too-small"
+what = "a C2 fast set may be smaller than a majority"
+crate = "coord-consensus"
+file = "quorum.rs"
+old = "        if class == FastQuorumClass::C2 && fast_set.len() != voters.len() / 2 + 1 {\n"
+new = "        if false {\n"
+fails = ["quorum::BallotConfiguration::checked"]
+
+[[mutant]]
+name = "leader-does-not-vote"
+what = "a ballot may be led by a replica that does not vote"
+crate = "coord-consensus"
+file = "quorum.rs"
+old = "        if !voters.contains(&ballot.leader) {\n"
+new = "        if false {\n"
+fails = ["quorum::BallotConfiguration::checked"]
+
+[[mutant]]
+name = "ballot-of-another-epoch"
+what = "a configuration may hold a ballot of another epoch"
+crate = "coord-consensus"
+file = "quorum.rs"
+old = "        if ballot.epoch != epoch {\n"
+new = "        if false {\n"
+fails = ["quorum::BallotConfiguration::checked"]
+
+# Phases: a guard passes only when every dependency has reached its phase.
+
+[[mutant]]
+name = "unknown-dependency-passes"
+what = "a dependency that is not known satisfies a guard"
+crate = "coord-consensus"
+file = "phase.rs"
+old = "            None => return Err(GuardViolation::DependencyUnknown { dep: *dep }),\n"
+new = "            None => {}\n"
+fails = ["phase::check"]
+
+[[mutant]]
+name = "guard-asks-too-little"
+what = "COMMIT is entered with a dependency at ACCEPT"
+crate = "coord-consensus"
+file = "phase.rs"
+old = "check(deps, phase_of, Phase::Commit)"
+new = "check(deps, phase_of, Phase::Accept)"
+fails = ["phase::guard_commit"]
+
+[[mutant]]
+name = "one-dependency-is-enough"
+what = "a guard passes on the first dependency that has reached its phase"
+crate = "coord-consensus"
+file = "phase.rs"
+old = "            Some(_) => {}\n"
+new = "            Some(_) => return Ok(()),\n"
+fails = ["phase::check"]
+
+# Votes: what is learned is backed by a quorum.
+
+[[mutant]]
+name = "vote-for-another-command"
+what = "a vote for another command counts"
+crate = "coord-consensus"
+file = "vote.rs"
+old = "        if vote.command() != self.command {\n"
+new = "        if false {\n"
+fails = ["vote::VoteSet::refuses"]
+
+[[mutant]]
+name = "vote-at-another-ballot"
+what = "a vote at another ballot counts"
+crate = "coord-consensus"
+file = "vote.rs"
+old = "        if vote.ballot() != self.config.ballot() {\n"
+new = "        if false {\n"
+fails = ["vote::VoteSet::refuses"]
+
+[[mutant]]
+name = "observer-votes"
+what = "a replica that does not vote counts"
+crate = "coord-consensus"
+file = "vote.rs"
+old = "        if !self.config.is_voter(&replica) {\n"
+new = "        if false {\n"
+fails = ["vote::VoteSet::refuses"]
+
+[[mutant]]
+name = "fast-ack-outside-the-set"
+what = "a fast acknowledgement from outside the fast set counts"
+crate = "coord-consensus"
+file = "vote.rs"
+old = "                if !self.config.fast_eligible(&replica) {\n"
+new = "                if false {\n"
+fails = ["vote::VoteSet::refuses"]
+
+[[mutant]]
+name = "proposal-without-order"
+what = "a proposal with no sequence number counts"
+crate = "coord-consensus"
+file = "vote.rs"
+old = "                if ack.seqnum.is_none() {\n"
+new = "                if false {\n"
+fails = ["vote::VoteSet::refuses"]
+
+[[mutant]]
+name = "second-proposal"
+what = "a second proposal replaces the first"
+crate = "coord-consensus"
+file = "vote.rs"
+old = "                if self.leader.is_some() {\n"
+new = "                if false {\n"
+fails = ["vote::VoteSet::refuses"]
+
+[[mutant]]
+name = "admissions-mixed"
+what = "votes under another admission count beside those under the first"
+crate = "coord-consensus"
+file = "vote.rs"
+old = "Some(counted) if counted != vote.admission() => {"
+new = "Some(counted) if false => {"
+fails = ["vote::VoteSet::refuses"]
+
+[[mutant]]
+name = "leader-counted-unadopted"
+what = "the leader counts toward the slow quorum by its proposal, with no adoption (task-d19)"
+crate = "coord-consensus"
+file = "vote.rs"
+old = "if self.slow.len() < self.config.slow_size() {"
+new = "if self.slow.len() + 1 < self.config.slow_size() {"
+fails = ["vote::VoteSet::learned_slow_by"]
+
+[[mutant]]
+name = "slow-without-proposal"
+what = "a majority of adoptions decides with no proposal to decide on"
+crate = "coord-consensus"
+file = "vote.rs"
+old = """
+        self.leader.as_ref()?;
+        if self.slow"""
+new = "        if self.slow"
+fails = ["vote::VoteSet::learned_slow_by"]
+
+[[mutant]]
+name = "path-not-compared"
+what = "a fast acknowledgement of another path agrees"
+crate = "coord-consensus"
+file = "vote.rs"
+old = "if ack.path == leader.path && same_set"
+new = "if same_set"
+fails = ["vote::VoteSet::learned_by"]
+
+[[mutant]]
+name = "dependencies-not-compared"
+what = "a fast acknowledgement of the path with other dependencies agrees (task-d34)"
+crate = "coord-consensus"
+file = "vote.rs"
+old = "if ack.path == leader.path && same_set(&ack.deps, &leader.deps) {"
+new = "if ack.path == leader.path {"
+fails = ["vote::VoteSet::learned_by"]
+
+[[mutant]]
+name = "fast-quorum-one-short"
+what = "a fast quorum is one acknowledgement short"
+crate = "coord-consensus"
+file = "vote.rs"
+old = "if agreeing >= self.config.fast_size() - 1 {"
+new = "if agreeing + 1 >= self.config.fast_size() - 1 {"
+fails = ["vote::VoteSet::learned_by"]
+
+[[mutant]]
+name = "dependencies-within"
+what = "fewer dependencies than the proposal has compare as the same"
+crate = "coord-consensus"
+file = "vote.rs"
+old = "    within(a, b) && within(b, a)\n"
+new = "    within(a, b)\n"
+fails = ["vote::same_set"]
+
+# Paths: what a digest is evidence of.
+
+[[mutant]]
+name = "link-without-its-past"
+what = "a link digests its command alone, so a path says only what came last"
+crate = "coord-consensus"
+file = "graph.rs"
+old = "let parts: [&[u8]; 2] = [&previous.0, command.as_bytes()];"
+new = "let parts: [&[u8]; 2] = [command.as_bytes(), command.as_bytes()];"
+fails = ["graph::chain"]
+
+[[mutant]]
+name = "anchor-is-demoted"
+what = "the head of a log anchored after no tails is the path of a demoted record"
+crate = "coord-consensus"
+file = "graph.rs"
+old = "parts.push(b\"anchored\");"
+new = "parts.push(b\"demoted\");"
+fails = ["graph::anchored_path"]
+
+[[mutant]]
+name = "key-left-out"
+what = "a combined path does not say which key each path is of"
+crate = "coord-consensus"
+file = "graph.rs"
+old = "        parts.push(path.0.as_slice());\n"
+new = ""
+fails = ["graph::combined_path"]
+
+# The path log.
+
+[[mutant]]
+name = "numbers-across-ballots"
+what = "sequence numbers of two ballots are compared (task-d68)"
+crate = "coord-consensus"
+file = "graph.rs"
+old = "self.ballot != other.ballot || self.seq > other.seq"
+new = "self.seq > other.seq"
+fails = ["graph::Position::is_above"]
+
+[[mutant]]
+name = "held-order-dropped"
+what = "a synchronization held for a command's append is not applied (task-d67)"
+crate = "coord-consensus"
+file = "graph.rs"
+old = """
+            self.apply(command, position, hash);
+            return hash;
+"""
+new = "            return hash;\n"
+fails = ["graph::PathLog::append"]
+
+[[mutant]]
+name = "held-after-applied"
+what = "a copy of an applied synchronization is held for an append that has been"
+crate = "coord-consensus"
+file = "graph.rs"
+old = "if self.applied.contains(&command) || self.early.contains_key(&command) {"
+new = "if self.early.contains_key(&command) {"
+fails = ["graph::PathLog::hold"]
+
+[[mutant]]
+name = "synchronized-twice"
+what = "a copy of an applied synchronization is applied again"
+crate = "coord-consensus"
+file = "graph.rs"
+old = "        if self.applied.contains(&command) {\n"
+new = "        if false {\n"
+fails = ["graph::PathLog::sync"]
+
+[[mutant]]
+name = "position-goes-back"
+what = "a synchronization below the log's position moves it back"
+crate = "coord-consensus"
+file = "graph.rs"
+old = "        if moves {\n"
+new = "        if true {\n"
+fails = ["graph::PathLog::apply"]
+
+[[mutant]]
+name = "passed-over-not-kept"
+what = "the commands a synchronization passed over are not set aside"
+crate = "coord-consensus"
+file = "graph.rs"
+old = "        self.set_aside(pending);\n"
+new = ""
+fails = ["graph::PathLog::apply"]
+
+[[mutant]]
+name = "head-not-recomputed"
+what = "the head still digests what a synchronization took out"
+crate = "coord-consensus"
+file = "graph.rs"
+old = """
+            self.set_aside(after);
+        }
+        self.recompute();
+"""
+new = """
+            self.set_aside(after);
+        }
+"""
+fails = ["graph::PathLog::apply"]
+
+[[mutant]]
+name = "released-in-head"
+what = "the head still digests a released command (task-d24)"
+crate = "coord-consensus"
+file = "graph.rs"
+old = """
+        self.set_aside.remove(command);
+        self.recompute();
+"""
+new = "        self.set_aside.remove(command);\n"
+fails = ["graph::PathLog::remove"]
+
+[[mutant]]
+name = "later-links-kept"
+what = "the commands after a retired one are not set aside"
+crate = "coord-consensus"
+file = "graph.rs"
+old = "            self.set_aside(later);\n"
+new = ""
+fails = ["graph::PathLog::forget"]
+
+# The closure of a command.
+
+[[mutant]]
+name = "dependency-not-followed"
+what = "a dependency that is new is not visited"
+crate = "coord-consensus"
+file = "graph.rs"
+old = "                    if !cursor.visited.contains(&d) {\n"
+new = "                    if false {\n"
+fails = ["graph::ClosureCursor::step"]
+
+[[mutant]]
+name = "first-dependency-skipped"
+what = "an expansion starts at the second dependency"
+crate = "coord-consensus"
+file = "graph.rs"
+old = "cursor.expanding = Some((deps, 0));"
+new = "cursor.expanding = Some((deps, 1));"
+fails = ["graph::ClosureCursor::step"]
+
+[[mutant]]
+name = "placeholder-passed-over"
+what = "a command with no record is left out of the closure instead of stopping it"
+crate = "coord-consensus"
+file = "graph.rs"
+old = "                return Err(next);\n"
+new = "                continue;\n"
+fails = ["graph::ClosureCursor::step"]
+
+[[mutant]]
+name = "root-in-its-closure"
+what = "a command that depends on itself through others is in its own closure"
+crate = "coord-consensus"
+file = "graph.rs"
+old = "                members.remove(&cursor.root);\n"
+new = ""
+fails = ["graph::ClosureCursor::step"]
+
+# Promises: what a ballot has to be, and what a reply waits for.
+
+[[mutant]]
+name = "last-in-flight-bounds"
+what = "a new ballot is held to the last promise in flight, though a higher one is durable (task-d138)"
+crate = "coord-consensus"
+file = "ballot.rs"
+old = "        let queued = self.highest_queued();\n"
+new = """
+        let queued = match self.in_flight.last() {
+            Some(last) => last.ballot,
+            None => self.promised,
+        };
+"""
+fails = ["ballot::BallotState::check_candidate"]
+
+[[mutant]]
+name = "same-ballot-twice"
+what = "a ballot already promised is promised again"
+crate = "coord-consensus"
+file = "ballot.rs"
+old = "        Some(core::cmp::Ordering::Greater)\n"
+new = "        Some(core::cmp::Ordering::Greater | core::cmp::Ordering::Equal)\n"
+fails = ["ballot::is_higher"]
+
+[[mutant]]
+name = "stranger-elected"
+what = "a replica that does not vote is promised a ballot"
+crate = "coord-consensus"
+file = "ballot.rs"
+old = "        if !self.identity.voters.contains(&from) {\n"
+new = "        if false {\n"
+fails = ["ballot::BallotState::check_candidate"]
+
+[[mutant]]
+name = "another-leaders-ballot"
+what = "a candidate is promised a ballot of another leader"
+crate = "coord-consensus"
+file = "ballot.rs"
+old = "        if ballot.leader != from {\n"
+new = "        if false {\n"
+fails = ["ballot::BallotState::check_candidate"]
+
+[[mutant]]
+name = "observer-promises"
+what = "a replica that does not vote promises"
+crate = "coord-consensus"
+file = "ballot.rs"
+old = """
+        if self.identity.role != ReplicaRole::Voter {
+            return Err(PromiseRejection"""
+new = """
+        if false {
+            return Err(PromiseRejection"""
+fails = ["ballot::BallotState::check_candidate"]
+
+[[mutant]]
+name = "refusal-forgotten"
+what = "a ballot refused as behind does not bound the next one (task-d10)"
+crate = "coord-consensus"
+file = "ballot.rs"
+old = "        self.outranked = Some(ballot);\n"
+new = ""
+fails = ["ballot::BallotState::refuses_behind"]
+
+[[mutant]]
+name = "reply-before-its-row"
+what = "a reply does not wait for the row it reports"
+crate = "coord-consensus"
+file = "ballot.rs"
+old = "    requires.push(barrier);\n"
+new = ""
+fails = ["ballot::with_barrier"]
+
+[[mutant]]
+name = "reply-before-the-cut"
+what = "a reply does not wait for the batches before the cut"
+crate = "coord-consensus"
+file = "ballot.rs"
+old = "    requires.extend_from_slice(outstanding);\n"
+new = ""
+fails = ["ballot::with_barrier"]
+
+[[mutant]]
+name = "promise-goes-back"
+what = "a lower promise that is durable later lowers the promise"
+crate = "coord-consensus"
+file = "ballot.rs"
+old = "        if is_higher(&ballot, &self.promised) {\n"
+new = "        if true {\n"
+fails = ["ballot::BallotState::on_storage"]
+
+[[mutant]]
+name = "sync-row-lowers-promise"
+what = "the row of a synchronization says less than a promise in flight (task-d18)"
+crate = "coord-consensus"
+file = "ballot.rs"
+old = """
+            promised: self.highest_queued(),
+            synced: self.synced,
+"""
+new = """
+            promised: self.promised,
+            synced: self.synced,
+"""
+fails = ["ballot::BallotState::mark_synced"]
+
+[[mutant]]
+name = "sync-goes-back"
+what = "a delayed Sync of an older ballot is recorded"
+crate = "coord-consensus"
+file = "ballot.rs"
+old = "        if is_higher(&self.synced, &ballot) {\n"
+new = "        if false {\n"
+fails = ["ballot::BallotState::mark_synced"]
+
+# Seals: a fence stands, and there is one (task-55).
+
+[[mutant]]
+name = "ballot-past-a-seal"
+what = "a sealed replica promises a higher ballot"
+crate = "coord-consensus"
+file = "ballot.rs"
+old = """
+        if let Some(transition) = self.seal_held() {
+            return Err(PromiseRejection::Sealed { transition });
+        }
+"""
+new = ""
+fails = ["ballot::BallotState::check_candidate"]
+
+[[mutant]]
+name = "fence-waits-for-the-row"
+what = "voting goes on until the seal's row is durable, past what its report says"
+crate = "coord-consensus"
+file = "ballot.rs"
+old = """
+        } else if self.sealing.is_empty() {
+            None
+        } else {
+            Some(self.sealing[0].1)
+        }
+"""
+new = """
+        } else {
+            None
+        }
+"""
+fails = ["ballot::BallotState::seal_record"]
+
+[[mutant]]
+name = "second-seal"
+what = "a replica sealed for one transition seals for another"
+crate = "coord-consensus"
+file = "ballot.rs"
+old = "                if held.transition != transition {\n"
+new = "                if false {\n"
+fails = ["ballot::BallotState::seal_with"]
+
+[[mutant]]
+name = "seal-at-two-cuts"
+what = "a seal asked for again is written with the promise of now"
+crate = "coord-consensus"
+file = "ballot.rs"
+old = """
+                held
+            }
+"""
+new = """
+                SealRecordV1 {
+                    transition,
+                    at: self.promised,
+                }
+            }
+"""
+fails = ["ballot::BallotState::seal_with"]
+
+[[mutant]]
+name = "fenced-says-unsealed"
+what = "a copy of the seal that failed is reported as no seal, though another stands"
+crate = "coord-consensus"
+file = "ballot.rs"
+old = "            if self.is_fenced() {\n"
+new = "            if false {\n"
+fails = ["ballot::BallotState::on_storage"]

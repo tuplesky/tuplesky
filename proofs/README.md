@@ -18,6 +18,11 @@ bounded checks beside them, with Kani, are in [kani.md](kani.md).
 | [`ids/proof.rs`](../crates/coord-types/src/ids/proof.rs) | Those laws for each identifier, counter and digest. |
 | [`capability/proof.rs`](../crates/coord-core/src/capability/proof.rs) | What a sealed result says. |
 | [`outbox/proof.rs`](../crates/coord-core/src/outbox/proof.rs) | What the outbox's contracts mean, and the lemmas behind them. |
+| [`quorum/proof.rs`](../crates/coord-consensus/src/quorum/proof.rs) | What a quorum is, and that quorums meet. |
+| [`phase/proof.rs`](../crates/coord-consensus/src/phase/proof.rs) | What a normal-operation guard establishes. |
+| [`vote/proof.rs`](../crates/coord-consensus/src/vote/proof.rs) | What a vote set counts, and what it may learn from it. |
+| [`graph/proof.rs`](../crates/coord-consensus/src/graph/proof.rs) | What a path digest is evidence of, the path log, and closures; [`trusted.rs`](../crates/coord-consensus/src/trusted.rs) is what they assume of the hash. |
+| [`ballot/proof.rs`](../crates/coord-consensus/src/ballot/proof.rs) | What a replica promised, and what it may still admit. |
 
 ## What is proved of the identifiers
 
@@ -75,6 +80,86 @@ Not covered: `BarrierAllocator`, `TimerTable`, `pending`, the counts
 contract), and every caller of the outbox. The callers are task-d138's and
 task-d139's.
 
+## What is proved of quorums
+
+- **Every configuration is valid.** The ballot is of its epoch, its leader
+  votes and stands in the fast set, the fast set holds voters only, and under
+  C2 it is exactly a majority. This is a type invariant: the constructors and
+  the decoder all end in one function that refuses anything else, with the
+  error that applies. `c2_default` succeeds whenever the leader votes and the
+  ballot is of the epoch.
+- **Quorums meet, for any number of voters.** Two majorities share a voter
+  (`theorem_majorities_meet`), which the floor and the handoff rest on. Two
+  fast quorums of a ballot share a majority (`theorem_fast_quorums_meet`), so
+  any majority recovery reads holds a voter that stood in both
+  (`theorem_recovery_sees_fast_quorums`). The sizes the code counts to are
+  those of the theorems.
+
+## What is proved of the phase guards
+
+A guard passes only when every dependency was read at its phase or a later
+one. Otherwise it names a dependency that is unknown, or one that is below the
+phase.
+
+## What is proved of votes
+
+- **What is counted.** `add` counts exactly the votes that `refusal` has no
+  reason against: of this command, at this ballot, from a voter, under the
+  admission counted first, once for each voter and kind, a fast one only from
+  who may stand in the fast quorum, and a sequence number from the leader and
+  nobody else. A refused vote changes nothing.
+- **What is learned** is backed, over any run of votes (`theorem_tally`). On
+  the fast path a whole fast quorum, the leader in it, acknowledged the
+  leader's path and dependencies (`theorem_fast_certificate`). On the slow path
+  a majority adopted its order (`theorem_slow_certificate`), and any majority
+  recovery reads holds one of those voters
+  (`theorem_recovery_sees_slow_decision`). Neither path learns without a
+  proposal, and what is learned is the proposal's dependencies.
+
+Not covered: that a sender says the truth in its vote, which is Ring 2's to
+prove; and the counts that explain a slow decision (`missed_fast`,
+`FastPathCounts`, `MissedLog`), which decide nothing.
+
+## What is proved of the graph
+
+- **A path digest is evidence.** Two equal digests are of the same commands,
+  in the same order, after the same start (`theorem_path_is_evidence`), or
+  an input of one path's digest and an input of the other's differ and have
+  one BLAKE3 digest (`paths_collide`). No path is the path of a demoted
+  record, and a log anchored after a recovered order's tails starts at a digest
+  of those tails and nothing else. `combined_path` is
+  evidence of each key's path in the same way, and does not depend on the order
+  of a list that names each key once.
+- **The path log** is a specification, `Log`, and every function does what it
+  says: the head is always the path of the suffix after the synchronized
+  prefix, a position of the same ballot never goes back, and a command a
+  synchronization passed over is set aside. A synchronization that moves the
+  log puts its head on the leader's path (`theorem_synchronized_head`).
+- **A closure is exact.** What `step` completes with is every command that can
+  be reached from the root through the dependencies, and no other, whatever
+  budget each step had. It stops at a command that has no record only if that
+  command is in the closure. It ends, and does no more than its budget.
+
+Not covered: that `deps_of` answers the same from one step to the next, which
+the theorem asks of the table; and `remaining`, a count.
+
+## What is proved of ballots
+
+- **A replica admits only what is above all it promised.** A ballot that is
+  not refused is higher than the durable promise, than every promise whose row
+  is still in flight, and than every ballot refused as behind
+  (`theorem_admitted_is_above`). A replica that is sealed, or is sealing,
+  admits none (`theorem_fenced_admits_nothing`).
+- **Promises stand.** Rows may complete or fail in any order: the durable
+  promise never goes down, and a seal, once durable, stays the one it was
+  (`theorem_promises_stand`).
+- **What is queued** binds this replica, this boot and the ballot, and says
+  "promised" to nobody before its row is durable.
+
+Not covered: the encoded rows and frames, which are the codec's. The proved
+functions take them as closures, and `seal`, `on_new_leader`, `refusal` and
+`promise_again` pass the real ones.
+
 ## How the source is written
 
 The contracts are attributes that only Verus reads
@@ -97,9 +182,10 @@ Verus proves what it reads, so it must read what ships. `trust` lists as
 `differs` any code that only one of Verus and a build reads, other than ghost
 code and the derives of `Debug` and serde.
 
-An assumption goes in a `trusted.rs`: Verus runs with `--no-cheating`, which
-refuses `assume`, `external_body` and the like outside an item marked
-`verus::trusted`. It also needs an entry in `trust.toml`, with its reason.
+An assumption goes in a `trusted.rs` or, when it is about one function, on that
+function: Verus runs with
+`--no-cheating`, which refuses `assume`, `external_body` and the like outside an
+item marked `verus::trusted`. It also needs an entry in `trust.toml`, with its reason.
 Changing the trusted code, or a public function's `requires`, fails the
 check until `trust.toml` says the same; the failure prints what to put
 there.
@@ -111,7 +197,7 @@ python3 scripts/ci/install_tools.py --proofs   # verus, verus-z3 and verusfmt in
 rustup toolchain install 1.100.1 --profile minimal
 cargo xtask check-tools --proofs
 python3 scripts/ci/check_proofs.py              # trust, format, verify, mutants
-python3 scripts/ci/check_proofs.py verify       # about 20 seconds
+python3 scripts/ci/check_proofs.py verify       # about 40 seconds
 python3 scripts/ci/check_proofs.py measure      # proof lines to the code lines they cover, the slowest functions
 ```
 

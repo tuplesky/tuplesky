@@ -24,4 +24,6 @@ coord-sim.workspace = true
 serde_json.workspace = true
 
 [lints.rust]
-unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }
+# Verus sets one when it checks the proofs (task-d138), and Kani the other
+# when it checks the harnesses (task-d136); no build does.
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(verus_keep_ghost)', 'cfg(kani)'] }
