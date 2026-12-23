@@ -416,6 +416,14 @@ config = "witness/caught-crash.cfg"
 expect = "holds"
 
 [[check]]
+name = "caught-twice"
+set = "pr"
+tool = "tlc"
+module = "Storage"
+config = "witness/caught-twice.cfg"
+expect = "holds"
+
+[[check]]
 name = "behind-late"
 set = "pr"
 tool = "tlc"
@@ -964,6 +972,14 @@ set = "pr"
 tool = "tlc"
 module = "Fast"
 config = "witness/fast-window-shared.cfg"
+expect = "violates:NotDone"
+
+[[check]]
+name = "fast-window-split"
+set = "pr"
+tool = "tlc"
+module = "Fast"
+config = "witness/fast-window-split.cfg"
 expect = "violates:NotDone"
 
 [[check]]

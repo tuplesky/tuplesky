@@ -106,9 +106,11 @@ OnTheWay(m, o, n, cs) ==
 TraceNext ==
     /\ ti < Len(Trace)
     /\ Toward(ti)
-    /\ IF Obs' = Trace[ti + 1]
-       \* Every crash up to this line is spent.
-       THEN ti' = ti + 1 /\ hs' = 0 /\ rs' = Steps[ti].r
+    \* The next line, once every crash up to it is spent: a boot that
+    \* changed nothing may need a hidden step before its restart (Astra on
+    \* #441, round 3).
+    /\ IF Obs' = Trace[ti + 1] /\ rs' = Steps[ti].r
+       THEN ti' = ti + 1 /\ hs' = 0
        ELSE /\ hs < Steps[ti].h
             /\ hs' = hs + 1
             /\ ti' = ti

@@ -149,6 +149,14 @@ class CheckTests(unittest.TestCase):
         lines = [*DECIDED[:3], CRASH(0, 5), PRE2, ROLLBACK, BOOT(0, 6), DECIDED[-1]]
         self.assertEqual(st.check(write(lines), None, 8, 5), "behaviour")
 
+    def test_an_unchanged_boot_after_a_durable_window_is_a_behaviour(self):
+        # Astra on #441, round 3: node 2 catches A up, its window's batch
+        # lands (no line shows it), and it crashes before executing A; its
+        # boot shows the same view, the row reloaded.
+        pulled = {"s": 6, "e": "2 Peer", "n": {"2": view(r=[(A, "Commit", [], True)])}}
+        lines = [*DECIDED[:5], pulled, CRASH(2, 7), BOOT(2, 7), DECIDED[-1]]
+        self.assertEqual(st.check(write(lines), None, 8, 5), "behaviour")
+
     def test_another_voters_crash_explains_no_rollback(self):
         # Astra on #441: node 2's crash, before the rollback or after it.
         before = [*DECIDED[:3], CRASH(2, 5), BOOT(2, 5), ROLLED, DECIDED[-1]]

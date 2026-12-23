@@ -361,11 +361,19 @@ FastWindowShared ==
        St("Execute", 2, 0, 1),
        St("Crash", 2, 0, 0) >>
 \* One step makes both rows durable: no second batch is left after it.
-OneBatch == step = 18 => cwin[2] = {}
+OneBatch == step = 18 => ~cwin[2].open
 BothKeptAtEnd ==
     Done => /\ exec[2] = <<>>
             /\ rec[2][1].ph = COM
             /\ rec[2][2].ph = COM
             /\ rec[2][2].deps = rec[0][2].deps
+
+\* Its negative (Astra on #441, round 3): the window's batch durable after
+\* the first install, a second window waits until command 1 has run, so
+\* no batch holds 2 alone while 1 is unexecuted.
+\* @type: Seq({a: Str, v: Int, w: Int, b: Int, c: Int, q: Set(Int)});
+FastWindowSplit == SubSeq(FastWindowShared, 1, 15) \o << St("Window", 2, 0, 0) >>
+SecondWaits == step = 17 => /\ ~ENABLED CatchUpStep(2, 0)
+                             /\ ENABLED Execute(2, 1)
 
 ================================================================================

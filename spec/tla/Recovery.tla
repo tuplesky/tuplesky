@@ -293,12 +293,13 @@ VARIABLES
     \* (task-d135; `prior`'s companion).
     \* @type: Int -> (Int -> Seq(Int));
     priorPath,
-    \* With "fast" and storage, the commands of v's catch-up window whose
-    \* batch is not durable yet (`Running::durable`): one batch, as a
-    \* window starts only once the last one has run (`install_catch_up`).
-    \* v executes none of them before it is durable, and a crash takes them
-    \* all back (task-d135; Astra on #441, rounds 1 and 2).
-    \* @type: Int -> Set(Int);
+    \* With "fast" and storage, v's catch-up window (`Running`): the
+    \* commands it installed, in one batch, and whether that batch is still
+    \* not durable (`open`). v executes none of them before it is, and a
+    \* crash then takes them all back; a window starts only once the last
+    \* one has run (`install_catch_up`; task-d135; Astra on #441, rounds 1
+    \* to 3).
+    \* @type: Int -> {cmds: Set(Int), open: Bool};
     cwin,
     \* Env's "wipe" (part 6): each voter's store generation (a wipe makes
     \* a new store under the same identity); the peer store's rows, the
@@ -336,6 +337,9 @@ NoRead == [st |-> 0, b |-> 0, l |-> 0, idx |-> {}, done |-> {}, ans |-> <<>>]
 
 \* @type: {ph: Int, deps: Set(Int), bal: Int};
 NoRec == [ph |-> NONE, deps |-> {}, bal |-> 0]
+\* A caught-up row a restart reloaded: durable, nothing to go back to.
+Restored == [ph |-> NONE, deps |-> {}, bal |-> -1]
+NoWindow == [cmds |-> {}, open |-> FALSE]
 
 \* @type: {synced: Seq(Int), pending: Seq(Int), pb: Int, ps: Int, ap: Set(Int)};
 NoLog == [synced |-> <<>>, pending |-> <<>>, pb |-> -1, ps |-> 0, ap |-> {}]
@@ -429,7 +433,7 @@ Init ==
     /\ fastd = [b \in Ballots |-> {}]
     /\ epath = [b \in Ballots |-> [c \in Cmds |-> <<>>]]
     /\ priorPath = [v \in Voters |-> [c \in Cmds |-> <<>>]]
-    /\ cwin = [v \in Voters |-> {}]
+    /\ cwin = [v \in Voters |-> NoWindow]
     /\ gen = [v \in Voters |-> 0]
     /\ peerRow = [v \in Voters |-> [w \in Voters |-> -1]]
     /\ counted = [b \in Ballots |-> [w \in Voters |-> -1]]
@@ -639,7 +643,7 @@ Execute(v, c) ==
     /\ c \notin ExecSet(v)
     \* A command catch-up installed runs once its window batch is durable
     \* (`next_executable`).
-    /\ c \notin cwin[v]
+    /\ ~(cwin[v].open /\ c \in cwin[v].cmds)
     /\ \A d \in rec[v][c].deps : d \in ExecSet(v)
     /\ exec' = [exec EXCEPT ![v] = Append(@, c)]
     /\ row' = [row EXCEPT ![v][c] = rec[v][c].deps]
@@ -709,8 +713,14 @@ CatchUpStep(v, w) ==
           THEN /\ rpath' = [rpath EXCEPT ![v][c] = rpath[w][c]]
                /\ ktail' = IF rec[v][c].ph = NONE THEN [ktail EXCEPT ![v] = {c}] ELSE ktail
                /\ priorPath' = IF Storage THEN [priorPath EXCEPT ![v][c] = rpath[v][c]] ELSE priorPath
-               \* c joins the window's batch.
-               /\ cwin' = IF Storage THEN [cwin EXCEPT ![v] = @ \cup {c}] ELSE cwin
+               \* c joins the window's batch while it is written, or starts
+               \* the next window once the last one has run.
+               /\ IF Storage
+                  THEN /\ cwin[v].open \/ cwin[v].cmds \subseteq ExecSet(v)
+                       /\ cwin' = [cwin EXCEPT ![v] =
+                                    IF @.open THEN [@ EXCEPT !.cmds = @ \cup {c}]
+                                    ELSE [cmds |-> {c}, open |-> TRUE]]
+                  ELSE UNCHANGED cwin
           ELSE UNCHANGED <<rpath, ktail, priorPath, cwin>>
     /\ UNCHANGED <<prom, sync, copyKind, copyDeps, propd, pdeps, pnothing, accepted,
                    bound, kind, edeps, reporters, cut, tail, submitted, restarts,
@@ -721,8 +731,8 @@ CatchUpStep(v, w) ==
 \* its commands' dependency and payload rows at once (one `PersistBatch`
 \* from `install_catch_up`; Astra on #441, round 2).
 WindowDurable(v) ==
-    /\ cwin[v] # {}
-    /\ cwin' = [cwin EXCEPT ![v] = {}]
+    /\ cwin[v].open
+    /\ cwin' = [cwin EXCEPT ![v].open = FALSE]
     /\ UNCHANGED <<rec, exec, row, prom, sync, copyKind, copyDeps, pending, propd, pdeps,
                    pnothing, accepted, bound, kind, edeps, reporters, cut, tail, submitted,
                    restarts, commitLinkRefusals, incompatible, dur, seen, deposed, sentEarly,
@@ -768,8 +778,8 @@ RestartKeeping(v, k) ==
     /\ k >= dur[v] /\ k <= Len(exec[v])
     /\ ~Storage => k = Len(exec[v])
     /\ LET lost0 == {exec[v][i] : i \in {j \in DOMAIN exec[v] : j > k}} IN
-       \E back \in IF Fast THEN {{c \in cwin[v] : copyKind[v][c] # K_COM}}
-                   ELSE SUBSET {c \in lost0 \cap caught[v] : copyKind[v][c] # K_COM} :
+       \E back \in IF Fast THEN {{c \in (IF cwin[v].open THEN cwin[v].cmds ELSE {}) : copyKind[v][c] # K_COM}}
+                   ELSE SUBSET {c \in lost0 \cap caught[v] : copyKind[v][c] # K_COM /\ prior[v][c] # Restored} :
        LET kept == SubSeq(exec[v], 1, k)
            lost == lost0
            \* A lost execution under the Sync row's commit keeps it.
@@ -815,7 +825,7 @@ RestartKeeping(v, k) ==
           /\ rpath' = [rpath EXCEPT ![v] = p1]
           \* A row that stays is what a later crash goes back to.
           /\ caught' = [caught EXCEPT ![v] = still]
-          /\ prior' = [prior EXCEPT ![v] = [c \in Cmds |-> IF c \in still THEN r3[c] ELSE NoRec]]
+          /\ prior' = [prior EXCEPT ![v] = [c \in Cmds |-> IF c \in still THEN Restored ELSE NoRec]]
           /\ priorPath' = [priorPath EXCEPT ![v] = [c \in Cmds |-> IF c \in still THEN p1[c] ELSE <<>>]]
           /\ IF Fast
              THEN LET members == {c \in Cmds : r3[c].ph # NONE}
@@ -825,7 +835,7 @@ RestartKeeping(v, k) ==
                                    [NoLog EXCEPT !.synced = IF lasts = {} THEN <<>> ELSE rpath'[v][top]]]
                      /\ ktail' = [ktail EXCEPT ![v] = IF lasts = {} THEN {} ELSE {top}]
              ELSE UNCHANGED <<plog, ktail>>
-    /\ cwin' = [cwin EXCEPT ![v] = {}]
+    /\ cwin' = [cwin EXCEPT ![v] = NoWindow]
     /\ deposed' = IF Storage \/ Fast THEN deposed \cup {b \in bound : LeaderOf(b) = v} ELSE deposed
     \* With the bag, a candidate restarting between its own promise and its
     \* selection restores no campaign (`Follower::restore` resumes only a
