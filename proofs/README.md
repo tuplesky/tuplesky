@@ -23,6 +23,7 @@ bounded checks beside them, with Kani, are in [kani.md](kani.md).
 | [`vote/proof.rs`](../crates/coord-consensus/src/vote/proof.rs) | What a vote set counts, and what it may learn from it. |
 | [`graph/proof.rs`](../crates/coord-consensus/src/graph/proof.rs) | What a path digest is evidence of, the path log, and closures; [`trusted.rs`](../crates/coord-consensus/src/trusted.rs) is what they assume of the hash. |
 | [`ballot/proof.rs`](../crates/coord-consensus/src/ballot/proof.rs) | What a replica promised, and what it may still admit. |
+| [`recovery/proof.rs`](../crates/coord-consensus/src/recovery/proof.rs) | What an order of a selection's entries is, and that only a cycle has none. |
 | `feature`, `replay`, `speculation`, `learner` and `catch_up`, each with a `proof.rs` | What each decides alone, without the command table. |
 
 ## What is proved of the identifiers
@@ -249,6 +250,20 @@ or the report; `coord-checkpoint` keeps the certificate, the installs and the
 activation, and a certificate does not tell what one voter reported. Nor is it
 covered that the root covers the successor set, which is its caller's.
 
+## What is proved of a selection's order
+
+- **An order, or what stops one.** `entry_order` returns every entry once, each
+  after all of its dependencies that are entries. Otherwise it returns entries
+  that each wait on another of them, and all the others have an order.
+- **Only a cycle stops it** (`theorem_an_order_unless_a_cycle`). With an order,
+  no entry waits on itself, through however many others. Without one, some of
+  the entries it returned are such a cycle.
+
+Not covered: that `select_counted` never selects a cycle, nor anything else of
+the selection. Nor is it covered that the order is the one its comment describes,
+pass after pass in identity order: no property needs that, and what is proved
+holds for any order of the entries.
+
 ## What is proved of the journal's frontiers
 
 - **`C <= M <= J`** is a type invariant of a stream's frontiers, and none of
@@ -277,7 +292,7 @@ depends on `vstd` or on Verus's macros, and `cargo xtask check-deps` refuses
 them if one ever does.
 
 `proof.rs` and `trusted.rs` are Verus syntax, inside `verus! { }`. rustfmt
-leaves those regions alone, and `verusfmt` formats them.
+leaves those regions alone, and `verusfmt --edition 2024` formats them.
 
 A crate is proved after those it depends on, and reads their contracts, so
 nothing proved in one is assumed in another. For a type whose `==` or order a

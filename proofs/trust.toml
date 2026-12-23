@@ -424,6 +424,20 @@ why = "that the sets read from a durable record are ones the standard library ma
 "TerminalCertificate::recovered" = "btree_set_inv(&successor), btree_set_inv(&signers)"
 
 [[trust]]
+file = "crates/coord-consensus/src/recovery.rs"
+kind = "precondition"
+why = "that a decision's entries are a map the standard library made"
+
+[trust.requires]
+entry_order = "btree_map_inv(&decision.entries)"
+
+[[trust]]
+file = "crates/coord-consensus/src/recovery/proof.rs"
+kind = "external_type_specification"
+names = ["SyncEntry", "CountedStore", "SyncDecision"]
+why = "a Sync's decision and what it holds, as they are declared"
+
+[[trust]]
 file = "crates/coord-journal-api/src/frontier/proof.rs"
 kind = "external_type_specification"
 names = ["FrontierError"]

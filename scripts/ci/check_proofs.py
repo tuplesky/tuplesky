@@ -499,9 +499,9 @@ def format_errors(root: Path) -> list[str]:
     for path in sources(root):
         if not re.search(r"^verus!\s*\{", path.read_text(encoding="utf-8"), re.M):
             continue
-        out = run(["verusfmt", "--check", str(path)])
+        out = run(["verusfmt", "--edition", "2024", "--check", str(path)])
         if out.returncode != 0:
-            errors.append(f"{path.relative_to(root)} is not as verusfmt writes it (run `verusfmt` on it):\n{out.stdout}{out.stderr}")
+            errors.append(f"{path.relative_to(root)} is not as verusfmt writes it (run `verusfmt --edition 2024` on it):\n{out.stdout}{out.stderr}")
     return errors
 
 
@@ -784,7 +784,7 @@ def without(code: str, items: list[str]) -> str:
     for name in items:
         spans = []
         for match in re.finditer(
-            rf"^(?:#\[[^\n]*\]\n)*(?:(?:pub(?:\([^)]*\))?\s+)?(?:const\s+)?(?:struct|enum|fn|const)\s+{name}\b|impl\b[^{{;]*\b{name}\b)",
+            rf"^(?:#\[[^\n]*\]\n)*(?:(?:pub(?:\([^)]*\))?\s+)?(?:const\s+)?(?:struct|enum|trait|fn|const)\s+{name}\b|impl\b[^{{;]*\b{name}\b)",
             code, re.M,
         ):
             end = min(i for i in (code.find("{", match.end()), code.find(";", match.end()), len(code)) if i >= 0)
