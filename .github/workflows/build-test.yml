@@ -152,7 +152,7 @@ jobs:
     # (`--shard`, balanced by each run's limit): one job ran out of its 300
     # minutes once task-d134's storage bounds joined the set. spec/tla/checks.toml lists every run with the
     # outcome it must have and its time.
-    name: model (TLA+) ${{ matrix.shard }}/${{ inputs.full && 4 || 3 }}
+    name: model (TLA+) ${{ matrix.shard }}/${{ strategy.job-total }}
     runs-on: ubuntu-24.04
     timeout-minutes: ${{ inputs.full && 300 || 75 }}
     strategy:
@@ -187,7 +187,7 @@ jobs:
       - name: Check the model
         run: >-
           python3 scripts/ci/check_model.py --set ${{ inputs.full && 'all' || 'pr' }}
-          --shard ${{ matrix.shard }}/${{ inputs.full && 4 || 3 }}
+          --shard ${{ matrix.shard }}/${{ strategy.job-total }}
 
   proofs:
     # task-d137: the Verus proofs (proofs/README.md). Everything the proofs
