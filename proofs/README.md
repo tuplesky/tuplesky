@@ -176,17 +176,18 @@ functions take them as closures, and `seal`, `on_new_leader`, `refusal` and
   count of repairs with its refusal, `TooMany`.
 - **Speculation.** A request is for the first proposal with no outcome, at the
   position it takes once those before it execute. A release walks the proposals
-  it is given and stops at the first that its caller does not call committed; it
-  releases nothing twice, in one walk or over several. Each result says that it
-  is speculative, and a walk marks just what it returns, so one that fails marks
-  nothing. What was released stays, whatever is recorded for the command after,
-  for `reconcile` to compare, which refuses another position or digest.
-  A result therefore leaves only with its whole prefix committed
-  (`theorem_released_with_its_prefix`), as long as the leader keeps its side:
-  the proposals are its unexecuted ones in order, from an iterator that keeps
-  the iterator laws, and it calls committed only what is. Not covered: that
-  side, and that the prefix an outcome was computed on is the one it executes
-  after. Both are Ring 2's.
+  it is given and stops only at one that its caller does not call committed or
+  that has no outcome, with all before it released; it releases nothing twice,
+  in one walk or over several. Each result says that it is speculative, and a
+  walk marks just what it returns, so one that fails marks nothing. What was
+  released stays, whatever is recorded for the command after, for `reconcile` to
+  compare, which refuses another position or digest. A result therefore leaves
+  only with its whole prefix committed (`theorem_released_with_its_prefix`), as
+  long as the leader keeps its side: the proposals are its unexecuted ones in
+  order, from an iterator that keeps the iterator laws, and it calls committed
+  only what is. Not covered: that side, that the leader begins its next walk
+  past released proposals alone (`release_from`), and that the prefix an outcome
+  was computed on is the one it executes after. All three are Ring 2's.
 - **Learning.** A forced slow path never takes the fast predicate. Results are
   sealed at one position after another, and each says which path learned it.
   The scan of the command table is Ring 2's.
@@ -195,6 +196,76 @@ functions take them as closures, and `seal`, `on_new_leader`, `refusal` and
   it holds anything. Not covered: that a donor confirmed what it lets go. The
   follower decides that, and gives up the comparison when a page has no row it
   can use. Its pages are Ring 2's.
+
+## What is proved of floors
+
+- **One floor at a position.** A voter's promise only moves up, and it is never
+  ready for two checkpoints at one position. So two floors that majorities
+  certified at one position are the same (`theorem_one_floor`).
+- **Recovery finds the highest.** Where a majority answers, and each reader
+  that signed a floor still holds that promise or a higher one, `discover`
+  returns a position no lower than any certified floor, and at that floor's own
+  position its subject is among those found
+  (`theorem_discovery_reaches_every_floor`). `certified` names an image only
+  with a majority of voters ready for it.
+- **A floor held is never lowered**, and a certificate of its epoch for another
+  subject at its position is a conflict, not an update.
+
+The theorems are of the promises a voter held one after another, as `record`
+returns them. Not covered, and `coord-checkpoint`'s to give: that a promise is
+durable before its readiness is sent, that a restarted voter begins from the one
+it wrote, and that a recovery has a majority's answers before it calls
+`discover`.
+
+## What is proved of handoffs
+
+- **Sealed or cancelled.** Majorities never do both to one transition
+  (`theorem_seal_or_cancel`), and never seal a configuration for two
+  (`theorem_one_seal`): a voter's stance stands, refusals from before included,
+  and a fence is never cleared.
+- **One terminal state.** Two terminal certificates of a configuration are of
+  one transition and one root (`theorem_one_terminal`), and only voters whose
+  seal is in evidence count.
+- **Activation** takes a majority of the exact successor the certificate names,
+  each with that root installed.
+- **Where to resume.** Each stage that `resume` returns is justified by the
+  records it read, as `justified` says, and no other stage is
+  (`theorem_one_stage`): it is `Activating` once a majority of the successor has
+  installed, and `Installing` before. It returns `Stable` or `Preparing` only
+  with no fence in them. That no majority had cancelled at `Preparing`, or
+  sealed at `Sealing`, holds where every stance about the transition is an old
+  voter's: `seal` and `cancel` refuse the records if one is not. `cancel` also
+  refuses where any voter fenced, so `resume` never finds a transition both
+  sealed and cancelled.
+
+The theorems are of the rows a voter wrote with `record` and
+`report_terminal`, one after another, so they hold across a restart only if
+`StanceLedger::recovered` is given all of the last one: the stance held, every
+transition refused before, and the terminal report. Not covered, and owed by an
+old voter's persistence and recovery: that each row is durable before its stance
+or report is sent, and is read back whole. Nothing in the workspace does this
+yet. `SealRecordV1` has the seal's transition and ballot, and not the refusals
+or the report; `coord-checkpoint` keeps the certificate, the installs and the
+activation, and a certificate does not tell what one voter reported. Nor is it
+covered that the root covers the successor set, which is its caller's.
+
+## What is proved of the journal's frontiers
+
+- **`C <= M <= J`** is a type invariant of a stream's frontiers, and none of
+  the three goes back (`theorem_none_goes_back`). They are no longer decoded
+  anywhere, since a decoder would pass over the check.
+- **What is durable is never reserved again.** A stream has one batch
+  outstanding, right after its durable head. While an append's outcome is
+  unknown nothing is reserved, and `reconcile` takes only a head at one end of
+  the batch or the other. Over any run, the durable head never goes back, and
+  what is reserved comes after all that was durable by then
+  (`theorem_durable_is_not_reserved_again`).
+
+Each function that changes a head or a set of frontiers ensures that it takes
+one step of those runs, or none. Not covered, and the journal's to give: that an
+append reported as failed for certain left nothing behind, and that the head
+`reconcile` is given is the one on disk. Nor are the stream allocator, the
+records and their digests, and `select_recovery_pointer`.
 
 ## How the source is written
 

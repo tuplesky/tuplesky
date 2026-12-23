@@ -3095,10 +3095,16 @@ The bounded harness also checks `is_durable` against the set of `JournalDurable`
 - **A released result could be replaced.** An outcome recorded after its command's was released took its place, and `reconcile` then compared the execution with a result nobody had been sent. It now stays, and a test has the case. No daemon speculates yet, so none could reach it.
 - **A failed release kept its marks.** A walk that failed at a later result dropped the earlier ones and left them marked, so no retry released them and the leader held back their final results. It now marks only what it returns, and the leader walks again from where it was. Found in review (#435).
 - **Left to the leader, for Ring 2.** That the proposals a release walks are its unexecuted ones in order, and that it calls committed only what is (`theorem_released_with_its_prefix`).
-- **Size.** 1,444 lines of proof for 609 lines of code, 2.4 to 1. 243 lines beside them are left for Ring 2.
+- **Size.** 1,460 lines of proof for 609 lines of code, 2.4 to 1. 243 lines beside them are left for Ring 2.
 - **What the source paid.** `ReleaseGate::release`, `EvidenceStore` and `Learner::established` each hand their decision to a function of its own.
 
-**Mutants (Dec 22).** Those that change the bodies of different functions share one copy of the crate, since Verus proves a function from its own body and the contracts of the rest. The first 82 take a little over a minute on 4 cores, a quarter of what they took one at a time.
+**V2d, floors, handoffs and the journal's frontiers (Dec 22).**
+- **S6.** Of any number of voters: one floor is certified at a position, a majority's answers reach the highest one, a transition is sealed or cancelled and not both, and a configuration has one terminal state. The floor's bounded test checks three to five voters.
+- **Frontiers.** `C <= M <= J` is a type invariant, and a sequence that a durable record took is never reserved again.
+- **`Frontiers` is no longer decoded.** It derived `Deserialize`, which nothing used and which would have skipped the check of `recovered`.
+- **Size.** 2,428 lines of proof for 1,128 lines of code, 2.2 to 1. `coord-journal-api` takes 3 seconds.
+
+**Mutants (Dec 22).** Those that change the bodies of different functions share one copy of the crate, since Verus proves a function from its own body and the contracts of the rest. All 156 take about 2 minutes on 4 cores, where one at a time took about 12.
 
 **Review boundary:** Ring 1's modules and their specs. No change to messages, rows or the source rule.
 

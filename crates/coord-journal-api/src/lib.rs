@@ -38,6 +38,7 @@
 #![forbid(unsafe_code)]
 #![no_std]
 #![warn(missing_docs)]
+#![cfg_attr(verus_keep_ghost, feature(proc_macro_hygiene))]
 
 // task-j05 step 7's negative control removes a guard so the suite can show
 // it catches the removal. A build without debug assertions refuses it:

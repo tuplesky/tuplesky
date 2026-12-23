@@ -84,6 +84,21 @@ pub proof fn lemma_take_push<T>(all: Seq<T>, read: int)
     }
 }
 
+/// One more in a sequence is one more in its set.
+pub proof fn lemma_push_to_set<T>(all: Seq<T>, next: T)
+    ensures
+        all.push(next).to_set() == all.to_set().insert(next),
+{
+    let after = all.push(next);
+    assert(after.to_set() =~= all.to_set().insert(next)) by {
+        assert(after[all.len() as int] == next);
+        assert forall|x: T| all.contains(x) implies #[trigger] after.contains(x) by {
+            let i = choose|i: int| 0 <= i < all.len() && all[i] == x;
+            assert(after[i] == x);
+        }
+    }
+}
+
 /// One more read of a sequence, as the set of what is read.
 pub proof fn lemma_take_next<T>(all: Seq<T>, read: int)
     requires
@@ -92,18 +107,8 @@ pub proof fn lemma_take_next<T>(all: Seq<T>, read: int)
         all.take(read + 1).to_set() == all.take(read).to_set().insert(all[read]),
         read + 1 == all.len() ==> all.take(read + 1) == all,
 {
-    let now = all.take(read);
-    assert(all.take(read + 1) =~= now.push(all[read]));
-    assert(now.push(all[read]).to_set() =~= now.to_set().insert(all[read])) by {
-        assert(now.push(all[read])[read] == all[read]);
-        assert forall|x: T| now.contains(x) implies #[trigger] now.push(all[read]).contains(x) by {
-            let i = choose|i: int| 0 <= i < now.len() && now[i] == x;
-            assert(now.push(all[read])[i] == x);
-        }
-    }
-    if read + 1 == all.len() {
-        assert(all.take(read + 1) =~= all);
-    }
+    lemma_take_push(all, read);
+    lemma_push_to_set(all.take(read), all[read]);
 }
 
 } // verus!

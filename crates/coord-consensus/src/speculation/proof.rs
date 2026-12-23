@@ -3,7 +3,7 @@
 #![allow(missing_docs)]
 
 pub use coord_core::capability::proof::sealed;
-pub use coord_types::laws::lemma_take_push;
+pub use coord_types::laws::{lemma_push_to_set, lemma_take_push};
 use vstd::prelude::*;
 pub use vstd::std_specs::btree::{btree_map_inv, btree_set_inv};
 pub use vstd::std_specs::iter::IteratorSpec;
@@ -207,23 +207,6 @@ pub proof fn lemma_commands_next(out: Seq<ReleasedResult>, i: int)
     lemma_push_to_set(commands(out.take(i)), next);
 }
 
-proof fn lemma_push_to_set(all: Seq<CommandId>, next: CommandId)
-    ensures
-        all.push(next).to_set() == all.to_set().insert(next),
-{
-    let after = all.push(next);
-    assert forall|c: CommandId|
-        all.to_set().insert(next).contains(c) implies #[trigger] after.to_set().contains(c) by {
-        if c == next {
-            assert(after[all.len() as int] == c);
-        } else {
-            let i = choose|i: int| 0 <= i < all.len() && all[i] == c;
-            assert(after[i] == c);
-        }
-    }
-    assert(after.to_set() =~= all.to_set().insert(next));
-}
-
 /// Marking the next result as well.
 pub proof fn lemma_marked_next(
     before: Tentative,
@@ -342,13 +325,35 @@ pub proof fn lemma_walked(
     }
 }
 
-/// `out` was released by a walk of `proposals` that stopped somewhere:
-/// `committed` said yes to all it went through, and nothing else was released.
+/// `committed` said no to `proposals[at]`, or it has no outcome. Past the last
+/// one there is nothing left to ask.
+#[verifier::prophetic]
+pub open spec fn stops_at<C: Fn(&CommandId) -> bool>(
+    committed: C,
+    before: Tentative,
+    proposals: Seq<CommandId>,
+    at: int,
+) -> bool {
+    at < proposals.len() ==> {
+        ||| committed.ensures((&proposals[at],), false)
+        ||| !before.outcomes.contains_key(proposals[at])
+    }
+}
+
+/// All of `walked` is marked as released, by this walk or one before.
+pub open spec fn all_marked(after: Tentative, walked: Seq<CommandId>) -> bool {
+    forall|i: int| 0 <= i < walked.len() ==> after.released.contains(#[trigger] walked[i])
+}
+
+/// `out` was released by a walk of `proposals` that went as far as it could:
+/// `committed` said yes to all it went through, all of that is marked, and
+/// nothing else was released.
 #[verifier::prophetic]
 pub open spec fn went<I: Iterator<Item = CommandId>, C: Fn(&CommandId) -> bool>(
     proposals: I,
     committed: C,
     before: Tentative,
+    after: Tentative,
     ballot: (ConfigurationEpoch, Ballot),
     out: Seq<ReleasedResult>,
 ) -> bool {
@@ -356,6 +361,8 @@ pub open spec fn went<I: Iterator<Item = CommandId>, C: Fn(&CommandId) -> bool>(
         {
             &&& all_committed(committed, walked)
             &&& #[trigger] all_released(before, ballot, walked, out)
+            &&& all_marked(after, walked)
+            &&& stops_at(committed, before, proposals.remaining(), walked.len() as int)
             &&& walked.len() <= proposals.remaining().len()
             &&& walked == proposals.remaining().take(walked.len() as int)
         }
@@ -388,11 +395,12 @@ pub proof fn theorem_released_with_its_prefix<
     says: C,
     committed: Set<CommandId>,
     before: Tentative,
+    after: Tentative,
     ballot: (ConfigurationEpoch, Ballot),
     out: Seq<ReleasedResult>,
 )
     requires
-        went(proposals, says, before, ballot, out),
+        went(proposals, says, before, after, ballot, out),
         forall|c: CommandId| #[trigger] said_yes(says, c) ==> committed.contains(c),
     ensures
         forall|i: int|

@@ -369,7 +369,14 @@ impl ReleaseGate<'_> {
     ensures
         final(speculation).inv(),
         r is Err ==> final(speculation)@ == old(speculation)@,
-        r is Ok ==> went(proposals, committed, old(speculation)@, ballot, r->Ok_0@),
+        r is Ok ==> went(
+            proposals,
+            committed,
+            old(speculation)@,
+            final(speculation)@,
+            ballot,
+            r->Ok_0@,
+        ),
         r is Ok ==> marked(old(speculation)@, final(speculation)@, r->Ok_0@),
         r is Ok ==> each_once(r->Ok_0@),
 ))]
@@ -404,7 +411,10 @@ fn release<C: Fn(&CommandId) -> bool, F: Fn(&CommandId) -> bool>(
             all_committed(committed, walked),
             all_released(old(speculation)@, ballot, walked, out@),
             marked(old(speculation)@, speculation@, out@),
+            all_marked(speculation@, walked),
             each_once(out@),
+        ensures
+            rest.remaining().len() == 0,
     ))]
     loop {
         #[cfg(verus_keep_ghost)]
@@ -414,27 +424,30 @@ fn release<C: Fn(&CommandId) -> bool, F: Fn(&CommandId) -> bool>(
         #[cfg(verus_keep_ghost)]
         proof! {
             assert(walked =~= all.take(walked.len() as int));
-            assert(all_released(old(speculation)@, ballot, walked, out@));
-            assert(went(proposals, committed, old(speculation)@, ballot, out@));
+            assert(stops_at(committed, old(speculation)@, all, walked.len() as int)
+                ==> went(proposals, committed, old(speculation)@, speculation@, ballot, out@));
         }
         let Some(c) = rest.next() else {
             break;
         };
-        if !committed(&c) {
-            return Ok(out);
-        }
         #[cfg(verus_keep_ghost)]
         proof! {
-            lemma_walked(old(speculation)@, ballot, walked, c, out@);
             assert(left =~= seq![c] + rest.remaining());
-            assert(all =~= walked.push(c) + rest.remaining());
-            assert(walked.push(c) =~= all.take(walked.len() as int + 1));
-            lemma_all_committed(committed, walked, c);
-            walked = walked.push(c);
+            assert(all[walked.len() as int] == c);
+        }
+        if !committed(&c) {
+            return Ok(out);
         }
         let Some(t) = speculation.outcomes.get(&c) else {
             return Ok(out);
         };
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            lemma_walked(old(speculation)@, ballot, walked, c, out@);
+            lemma_all_committed(committed, walked, c);
+            walked = walked.push(c);
+            assert(all =~= walked + rest.remaining());
+        }
         if speculation.released.contains(&c) {
             continue;
         }
@@ -477,7 +490,7 @@ fn release<C: Fn(&CommandId) -> bool, F: Fn(&CommandId) -> bool>(
     proof! {
         assert(walked =~= all.take(walked.len() as int));
         assert(all_released(old(speculation)@, ballot, walked, out@));
-        assert(went(proposals, committed, old(speculation)@, ballot, out@));
+        assert(went(proposals, committed, old(speculation)@, speculation@, ballot, out@));
     }
     Ok(out)
 }
