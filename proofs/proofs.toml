@@ -54,6 +54,9 @@ measured = [
     { file = "crates/coord-consensus/src/recovery/order.rs" },
     { file = "crates/coord-consensus/src/recovery/order/proof.rs" },
     { file = "crates/coord-consensus/src/recovery/fast.rs" },
+    { file = "crates/coord-consensus/src/commands.rs", unproved = [] },
+    { file = "crates/coord-consensus/src/commands/proof.rs" },
+    { file = "crates/coord-consensus/src/index.rs" },
     { file = "crates/coord-journal-api/src/frontier.rs", unproved = ["CheckpointPointerV1", "select_recovery_pointer", "AppliedFrontier"] },
     { file = "crates/coord-journal-api/src/frontier/proof.rs" },
     { file = "crates/coord-journal-api/src/head.rs", unproved = ["StreamPosition", "WrittenBytes"] },
@@ -2505,3 +2508,569 @@ file = "head.rs"
 old = "        if recovered == self.durable {\n"
 new = "        if true {\n"
 fails = ["head::StreamHead::reconcile"]
+
+# The command table (task-d139): the guards of a phase, the chain of a key across
+# release and retirement, what may be forgotten, what is ready, and the room.
+
+[[mutant]]
+name = "table-accept-unguarded"
+what = "a command is accepted before its dependencies are initialized"
+crate = "coord-consensus"
+file = "commands.rs"
+old = "        self.guard(&deps, Phase::Accept)?;\n"
+new = ""
+fails = ["commands::CommandTable::accept"]
+
+[[mutant]]
+name = "table-accept-over-a-decision"
+what = "an accept replaces the dependencies of a committed command"
+crate = "coord-consensus"
+file = "commands.rs"
+old = """
+        if self.is_decided(&command) {
+            return Ok(());
+        }
+"""
+new = ""
+fails = ["commands::CommandTable::accept"]
+
+[[mutant]]
+name = "table-commit-unguarded"
+what = "a command is committed before its dependencies"
+crate = "coord-consensus"
+file = "commands.rs"
+old = "        self.guard(&record.deps, Phase::Commit)?;\n"
+new = ""
+fails = ["commands::CommandTable::commit"]
+
+[[mutant]]
+name = "table-execute-unguarded"
+what = "a command is executed before its dependencies"
+crate = "coord-consensus"
+file = "commands.rs"
+old = "        self.guard(&record.deps, Phase::Executed)?;\n"
+new = ""
+fails = ["commands::CommandTable::execute"]
+
+[[mutant]]
+name = "table-commit-always-refused"
+what = "a command is refused at COMMIT with all of its dependencies there"
+crate = "coord-consensus"
+file = "commands.rs"
+old = "        self.guard(&record.deps, Phase::Commit)?;\n"
+new = """
+        if true {
+            return Err(GuardViolation::DependencyUnknown { dep: command });
+        }
+"""
+fails = ["commands::CommandTable::commit"]
+
+[[mutant]]
+name = "table-execute-always-refused"
+what = "a command is refused execution with all of its dependencies executed"
+crate = "coord-consensus"
+file = "commands.rs"
+old = "        self.guard(&record.deps, Phase::Executed)?;\n"
+new = """
+        if true {
+            return Err(GuardViolation::DependencyUnknown { dep: command });
+        }
+"""
+fails = ["commands::CommandTable::execute"]
+
+[[mutant]]
+name = "table-restored-without-a-place"
+what = "a command restored as executed has no place in the order, so it is forgotten whatever is durable"
+crate = "coord-consensus"
+file = "commands.rs"
+old = "        self.note_execution(*command);\n"
+new = ""
+fails = ["commands::CommandTable::restore_executed"]
+
+[[mutant]]
+name = "table-guard-as-accept"
+what = "the guard of an execution asks no more than that of a commit"
+crate = "coord-consensus"
+file = "commands.rs"
+old = "            Phase::Executed => guard_execute(deps, phase_of),"
+new = "            Phase::Executed => guard_commit(deps, phase_of),"
+fails = ["commands::CommandTable::guard"]
+
+[[mutant]]
+name = "table-phase-of-placeholder"
+what = "a command whose payload never came has a phase"
+crate = "coord-consensus"
+file = "commands.rs"
+old = """
+            Some(_) => None,
+            None if self.history.contains(command) => Some(Phase::Executed),"""
+new = """
+            Some(r) => Some(r.phase),
+            None if self.history.contains(command) => Some(Phase::Executed),"""
+fails = ["commands::CommandTable::phase_of"]
+
+[[mutant]]
+name = "table-retired-unknown"
+what = "a command executed and retired is no longer known to be executed"
+crate = "coord-consensus"
+file = "commands.rs"
+old = "            None if self.history.contains(command) => Some(Phase::Executed),\n"
+new = ""
+fails = ["commands::CommandTable::phase_of"]
+
+[[mutant]]
+name = "table-demote-decided"
+what = "a committed command goes back to PRE-ACCEPT"
+crate = "coord-consensus"
+file = "commands.rs"
+old = "                    && (record.phase == Phase::PreAccept || record.phase == Phase::Accept) =>"
+new = "                    && record.phase < Phase::Executed =>"
+fails = ["commands::CommandTable::demote"]
+
+[[mutant]]
+name = "table-rebind-decided"
+what = "a committed command takes another payload"
+crate = "coord-consensus"
+file = "commands.rs"
+old = "            Some(record) if record.payload.is_some() && record.phase <= Phase::Accept => {"
+new = "            Some(record) if record.payload.is_some() => {"
+fails = ["commands::CommandTable::rebind"]
+
+[[mutant]]
+name = "table-release-decided"
+what = "a committed command is released"
+crate = "coord-consensus"
+file = "commands.rs"
+old = """
+            Some(r) if r.phase < Phase::Commit => {}
+            _ => return false,"""
+new = """
+            Some(_) => {}
+            _ => return false,"""
+fails = ["commands::CommandTable::release"]
+
+[[mutant]]
+name = "table-payload-replaced"
+what = "a second payload is answered as the one the command has"
+crate = "coord-consensus"
+file = "commands.rs"
+old = "                        InitError::PayloadConflict\n"
+new = "                        InitError::AlreadyInitialized\n"
+fails = ["commands::CommandTable::initialize_bounded"]
+
+[[mutant]]
+name = "table-retire-drops-the-tail"
+what = "a retired command is no longer the last on its keys, so the next on them depends on nothing (#99)"
+crate = "coord-consensus"
+file = "commands.rs"
+old = "                state.log.forget(command);\n"
+new = """
+                state.log.forget(command);
+                state.set_tails(&[]);
+"""
+fails = ["commands::CommandTable::retire"]
+
+[[mutant]]
+name = "table-release-drops-the-chain"
+what = "the next command on a key does not depend on what a released one did"
+crate = "coord-consensus"
+file = "commands.rs"
+old = "                add_all(known, &mut repaired_tails);\n"
+new = ""
+fails = ["commands::KeyState::release"]
+
+[[mutant]]
+name = "table-release-names-the-unknown"
+what = "the next command on a key depends on one that was released"
+crate = "coord-consensus"
+file = "commands.rs"
+old = """
+            if self.records.contains_key(c) || self.history.contains(c) {
+                known.push(*c);
+            }
+"""
+new = "            known.push(*c);\n"
+fails = ["commands::CommandTable::known_of"]
+
+[[mutant]]
+name = "table-release-forgets-history"
+what = "the next command on a key does not depend on a retired one a released one did"
+crate = "coord-consensus"
+file = "commands.rs"
+old = "            if self.records.contains_key(c) || self.history.contains(c) {\n"
+new = "            if self.records.contains_key(c) {\n"
+fails = ["commands::CommandTable::known_of"]
+
+[[mutant]]
+name = "table-initialize-not-the-tail"
+what = "the next command on a key does not depend on this one"
+crate = "coord-consensus"
+file = "commands.rs"
+old = "            state.set_tails(&[command]);\n"
+new = ""
+fails = ["commands::CommandTable::follow_keys"]
+
+[[mutant]]
+name = "table-initialize-depends-on-nothing"
+what = "a command does not depend on the last one on its key"
+crate = "coord-consensus"
+file = "commands.rs"
+old = "            state.add_tails(Some(command), &mut deps);\n"
+new = ""
+fails = ["commands::CommandTable::follow_keys"]
+
+[[mutant]]
+name = "table-installed-in-the-log"
+what = "a command installed as decided is appended to the pending log of its keys"
+crate = "coord-consensus"
+file = "commands.rs"
+old = "                state.log.install(command)\n"
+new = "                state.log.append(command)\n"
+fails = ["commands::CommandTable::follow_keys"]
+
+[[mutant]]
+name = "table-restored-tail-depended-on"
+what = "a restored key ends at a command that another on it depends on"
+crate = "coord-consensus"
+file = "commands.rs"
+old = "        if later && !depended.contains(c) {\n"
+new = "        if later {\n"
+fails = ["commands::resumed"]
+
+[[mutant]]
+name = "table-anchor-keeps-one-tail"
+what = "only the first of the commands a key is anchored at is depended on"
+crate = "coord-consensus"
+file = "commands.rs"
+old = "            self.also.extend_from_slice(&tails[1..]);\n"
+new = ""
+fails = ["commands::KeyState::set_tails"]
+
+[[mutant]]
+name = "table-forgotten-undurable"
+what = "a command is forgotten before its execution is durable"
+crate = "coord-consensus"
+file = "commands.rs"
+old = """
+        if self.execution_undurable(command) {
+            return false;
+        }
+"""
+new = ""
+fails = ["commands::CommandTable::forgotten"]
+
+[[mutant]]
+name = "table-forgotten-recent"
+what = "a command is forgotten while it is one of the last to retire"
+crate = "coord-consensus"
+file = "commands.rs"
+old = """
+                !self.recent_set.contains(command)
+                    && match place"""
+new = "                match place"
+fails = ["commands::CommandTable::forgotten"]
+
+[[mutant]]
+name = "table-forgotten-one-early"
+what = "a command is forgotten one execution early"
+crate = "coord-consensus"
+file = "commands.rs"
+old = "durable - *at > bound as u64"
+new = "durable - *at >= bound as u64"
+fails = ["commands::CommandTable::forgotten"]
+
+[[mutant]]
+name = "table-durable-goes-back"
+what = "the count of durable executions goes back"
+crate = "coord-consensus"
+file = "commands.rs"
+old = """
+            if now > durable {
+                self.durable_executions = Some(now);
+            }
+"""
+new = "            self.durable_executions = Some(now);\n"
+fails = ["commands::CommandTable::executions_durable_except"]
+
+[[mutant]]
+name = "table-execution-order-rewritten"
+what = "a command executed again takes a later place in the order"
+crate = "coord-consensus"
+file = "commands.rs"
+old = """
+        if !self.execution_order.contains_key(&command) {
+            let next = self.execution_order.len() as u64;
+            self.execution_order.insert(command, next);
+        }
+"""
+new = """
+        let next = self.execution_order.len() as u64;
+        self.execution_order.insert(command, next);
+"""
+fails = ["commands::CommandTable::note_execution"]
+
+[[mutant]]
+name = "table-retire-unexecuted"
+what = "a command is retired before it is executed"
+crate = "coord-consensus"
+file = "commands.rs"
+old = """
+            Some(r) if r.phase != Phase::Executed => {
+                return Err(RetireError::NotExecuted(r.phase));
+            }
+            Some(_) => {}
+"""
+new = "            Some(_) => {}\n"
+fails = ["commands::CommandTable::retire"]
+
+[[mutant]]
+name = "table-retire-leaves-no-history"
+what = "a retired command leaves nothing that says it was executed"
+crate = "coord-consensus"
+file = "commands.rs"
+old = """
+        self.history.insert(*command);
+        if record.is_nothing()"""
+new = "        if record.is_nothing()"
+fails = ["commands::CommandTable::retire"]
+
+[[mutant]]
+name = "table-retired-nothing-lost"
+what = "a retired command that was decided as nothing is taken for one with a payload"
+crate = "coord-consensus"
+file = "commands.rs"
+old = """
+        if record.is_nothing() {
+            self.nothing_retired.insert(*command);
+        }
+"""
+new = ""
+fails = ["commands::CommandTable::retire"]
+
+[[mutant]]
+name = "table-bury-drops-a-tail"
+what = "the tombstone of the last command on a key is dropped"
+crate = "coord-consensus"
+file = "commands.rs"
+old = "            if self.is_a_tail(&oldest) {"
+new = "            if false {"
+fails = ["commands::CommandTable::bury"]
+
+[[mutant]]
+name = "table-window-unbounded"
+what = "the window of commands retired last grows past the capacity"
+crate = "coord-consensus"
+file = "commands.rs"
+old = "        while self.recent.len() > bound {"
+new = "        while self.recent.len() > bound + 1 {"
+fails = ["commands::CommandTable::remember_recent"]
+
+[[mutant]]
+name = "table-execute-wakes-nothing"
+what = "what waits for an execution is never ready"
+crate = "coord-consensus"
+file = "commands.rs"
+old = "        let woken = self.waiting.remove(command);\n"
+new = "        let woken: Option<Vec<CommandId>> = None;\n"
+fails = ["commands::CommandTable::executed_now"]
+
+[[mutant]]
+name = "table-executed-stays-ready"
+what = "an executed command is still handed out as ready"
+crate = "coord-consensus"
+file = "commands.rs"
+old = "        self.ready.remove(command);\n"
+new = ""
+fails = ["commands::CommandTable::executed_now"]
+
+[[mutant]]
+name = "table-ready-behind-a-dependency"
+what = "a committed command is ready with a dependency not executed"
+crate = "coord-consensus"
+file = "commands.rs"
+old = """
+                Some(Phase::Executed) => {}
+                _ => {"""
+new = """
+                Some(Phase::Executed | Phase::Commit) => {}
+                _ => {"""
+fails = ["commands::CommandTable::first_unexecuted"]
+
+[[mutant]]
+name = "table-commit-not-examined"
+what = "a committed command is neither ready nor waiting"
+crate = "coord-consensus"
+file = "commands.rs"
+old = "        self.examine(command);\n"
+new = ""
+fails = ["commands::CommandTable::commit"]
+
+[[mutant]]
+name = "table-commit-stays-accepted"
+what = "a committed command is still a candidate of the learner"
+crate = "coord-consensus"
+file = "commands.rs"
+old = """
+        self.accepted.remove(&command);
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            lemma_open_insert(old(self)@.records, command, self@.records[command]);
+            lemma_commits(*old(self), *self, command);
+        }
+        #[cfg(verus_keep_ghost)]
+        proof_decl! {
+            let ghost decided = *self;
+        }
+        self.examine(command);
+"""
+new = """
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            lemma_open_insert(old(self)@.records, command, self@.records[command]);
+            lemma_commits(*old(self), *self, command);
+        }
+        #[cfg(verus_keep_ghost)]
+        proof_decl! {
+            let ghost decided = *self;
+        }
+        self.examine(command);
+"""
+fails = ["commands::CommandTable::commit"]
+
+[[mutant]]
+name = "table-restored-execution-hidden"
+what = "a placeholder left past START hides that its command was executed"
+crate = "coord-consensus"
+file = "commands.rs"
+old = """
+                if held.is_some() {
+                    self.records.remove(command);
+                    self.accepted.remove(command);
+                }
+                self.history.insert(*command);
+"""
+new = """
+                if held.is_none() {
+                    self.history.insert(*command);
+                }
+"""
+fails = ["commands::CommandTable::restore_executed"]
+
+[[mutant]]
+name = "table-initialize-stays-accepted"
+what = "a restored placeholder at ACCEPT stays a candidate of the learner when its payload comes"
+crate = "coord-consensus"
+file = "commands.rs"
+old = """
+                self.accepted.remove(&command);
+            }
+            None => {"""
+new = """
+            }
+            None => {"""
+fails = ["commands::CommandTable::initialize_bounded"]
+
+[[mutant]]
+name = "table-release-miscounts"
+what = "a released command still counts as unexecuted"
+crate = "coord-consensus"
+file = "commands.rs"
+old = """
+        if record.payload.is_some() {
+            self.unexecuted -= 1;
+        }
+"""
+new = ""
+fails = ["commands::CommandTable::release"]
+
+[[mutant]]
+name = "table-full-admits"
+what = "a full table admits a command that is not recovery work"
+crate = "coord-consensus"
+file = "commands.rs"
+old = "                    RelayRoom::Admission => self.full_after_reclaim(),"
+new = "                    RelayRoom::Admission => false,"
+fails = ["commands::CommandTable::initialize_bounded"]
+
+[[mutant]]
+name = "table-expect-when-full"
+what = "a full table takes a placeholder"
+crate = "coord-consensus"
+file = "commands.rs"
+old = """
+        if self.full_after_reclaim() {
+            return Err(InitError::Backpressure);
+        }
+"""
+new = ""
+fails = ["commands::CommandTable::expect"]
+
+[[mutant]]
+name = "table-refuses-before-reclaim"
+what = "new work is refused while the table holds commands it may retire"
+crate = "coord-consensus"
+file = "commands.rs"
+old = """
+        self.reclaim();
+        self.full()
+"""
+new = "        self.full()\n"
+fails = ["commands::CommandTable::full_after_reclaim"]
+
+[[mutant]]
+name = "table-reserve-is-admission"
+what = "admitted work is refused the room kept for recovery"
+crate = "coord-consensus"
+file = "commands.rs"
+old = "                    RelayRoom::Reserve => self.at_capacity_after_reclaim(),"
+new = "                    RelayRoom::Reserve => self.full_after_reclaim(),"
+fails = ["commands::CommandTable::initialize_bounded"]
+
+[[mutant]]
+name = "table-forget-a-record"
+what = "forgetting a placeholder forgets a command that has its payload"
+crate = "coord-consensus"
+file = "commands.rs"
+old = "            Some(r) if r.payload.is_none() && r.phase == Phase::Start => {}"
+new = "            Some(r) if r.phase == Phase::Start || r.phase == Phase::PreAccept => {}"
+fails = ["commands::CommandTable::forget_placeholder"]
+
+[[mutant]]
+name = "slab-moved-slot-lost"
+what = "the record that takes a removed one's slot is no longer found"
+crate = "coord-consensus"
+file = "commands.rs"
+old = "            self.index.insert(*moved, slot);\n"
+new = ""
+fails = ["commands::CommandSlab::remove"]
+
+[[mutant]]
+name = "table-leader-path-older"
+what = "an older path of the leader replaces a newer one"
+crate = "coord-consensus"
+file = "commands.rs"
+old = "                Some(held) => seqnum >= held,"
+new = "                Some(_) => true,"
+fails = ["commands::CommandTable::record_leader_path"]
+
+[[mutant]]
+name = "table-leader-path-held-synced"
+what = "the leader's path of a command that is not here yet counts as synchronized"
+crate = "coord-consensus"
+file = "commands.rs"
+old = "                state.log.hold(command, position, *digest);\n"
+new = "                state.log.sync(command, position, *digest);\n"
+fails = ["commands::CommandTable::record_leader_path"]
+
+[[mutant]]
+name = "table-closure-skips-a-gap"
+what = "the closure of a command passes over a dependency whose payload is missing"
+crate = "coord-consensus"
+file = "commands.rs"
+old = """
+            Some(_) => None,
+            None if self.history.contains(command) => Some(Vec::new()),"""
+new = """
+            Some(_) => Some(Vec::new()),
+            None if self.history.contains(command) => Some(Vec::new()),"""
+fails = ["commands::CommandTable::deps_of"]

@@ -1,11 +1,12 @@
-# The Verus proofs (task-d137, task-d138)
+# The Verus proofs (task-d137 to task-d139)
 
 [Verus](https://github.com/verus-lang/verus) proves, for every input and
 every order of calls, that a function keeps the contract written on it. This
 directory says what is proved, what the proofs take on trust, and which
-changes they must reject. The plan entry is
-[task-d137](../docs/design/tuplesky-prs-plan.md#task-d137) and
-[task-d138](../docs/design/tuplesky-prs-plan.md#task-d138); TIP-0002 has the
+changes they must reject. The plan entries are
+[task-d137](../docs/design/tuplesky-prs-plan.md#task-d137),
+[task-d138](../docs/design/tuplesky-prs-plan.md#task-d138) and
+[task-d139](../docs/design/tuplesky-prs-plan.md#task-d139); TIP-0002 has the
 rest of the programme
 ([docs/tip-0002-verification.md](../docs/tip-0002-verification.md)). The
 bounded checks beside them, with Kani, are in [kani.md](kani.md).
@@ -28,6 +29,7 @@ bounded checks beside them, with Kani, are in [kani.md](kani.md).
 | [`recovery/order/proof.rs`](../crates/coord-consensus/src/recovery/order/proof.rs) | What the order check asks of a possible fast decision. |
 | [`recovery/fast.rs`](../crates/coord-consensus/src/recovery/fast.rs) | That a fast decision survives a selection, and that no selection makes a cycle. |
 | `feature`, `replay`, `speculation`, `learner` and `catch_up`, each with a `proof.rs` | What each decides alone, without the command table. |
+| [`commands/proof.rs`](../crates/coord-consensus/src/commands/proof.rs) | What the command table is, what each operation makes of it, and what holds over a run of them; [`index.rs`](../crates/coord-consensus/src/index.rs) is what they assume of its maps. |
 
 ## What is proved of the identifiers
 
@@ -367,6 +369,75 @@ which `CONSERVATIVE_KEY` rules out.
 Not covered: `unordered_after`, `decided_without_a_payload` and what the check
 counts.
 
+## What is proved of the command table
+
+`Table` is what a `CommandTable` says: the records, the commands that executed
+and were retired, what the next command on each key depends on, each key's path
+log, and the order in which commands executed. Each operation's contract says
+which table it leaves, the refusals included, and nothing else of it changes. A
+run is any sequence of them: each operation's contract also ensures that it takes
+one step of a run (`steps`), so that none is left out, recovery into a full table
+included.
+
+- **What is kept beside the records agrees with them.** This is the table's
+  invariant, which every operation keeps. The unexecuted count, the commands at
+  ACCEPT and the slab's index are what a walk over the records would find. A
+  committed command with its payload is ready, or waits on one of its
+  dependencies that has not executed. A command is never both a record and
+  history.
+- **The ready set is exact** (`theorem_ready_is_exact`): it holds the committed
+  commands whose dependencies have all executed, and no others. The debug
+  assertion in `ready`, which walks the table for the same, stays.
+- **What is decided stays decided** (`theorem_decided_stays_decided`). Over any
+  run of operations, a command that executed stays executed, also once it is
+  retired. A committed one stays committed with the same dependencies, or has
+  executed. If every executed command has a place in the order of the executions,
+  that stays so too.
+- **The chain of a key survives retirement**
+  (`theorem_next_on_a_key_depends_on_the_last`). Of two commands initialized on
+  one key, the second depends on the first, if no other was initialized on it in
+  between, also where a full table retired the first (#99). Two operations end
+  that and the theorem excludes them: a release of the first, which hands its own
+  dependencies on instead, and `anchor`, by which a new leader sets what the next
+  command depends on.
+- **S8, the table's part** (`theorem_forgotten_is_durably_past`). A command that
+  a bounded table reports as forgotten executed durably, and at least as many
+  others as the table has room for executed durably after it, if the command has a
+  place in the order of the executions. Every command that executes here has one.
+  An executed row that a table is restored from has none until `restore_executed`
+  is called for it: before that, it is forgotten as soon as enough others retired,
+  durable or not. What counts as durable is what `executions_durable_except` was
+  told.
+- **Room.** New work is refused only when nothing left in the table has executed
+  and the table is full to the room that the work may take. A new record is made
+  only if it is not.
+
+The table assumes that a map is a map (`index.rs`): vstd has no contract for
+hashbrown's collections, nor for the order of byte strings. Its callers, which
+Verus does not check yet, owe it three things, listed in `trust.toml`. A command
+that is history is not started again, a command's keys are distinct, and the table
+has fewer than 2^32 records. The leader and the follower ask `phase_of` or
+`retired` before they start a command, and every command names one key,
+`CONSERVATIVE_KEY`. Whoever restores a table owes two more, which no contract can
+ask: its rows hold no executed command without a payload, and
+`restore_executed` is called for every executed one before any is retired, as
+`Follower::restore_execution` does for each executed identity it reads.
+
+Not covered:
+
+- **That a command executes from COMMIT.** `execute` asks only that the
+  dependencies executed. That its callers execute what is ready is theirs to
+  show.
+- **What the machines read to report or to wait**: `records`, `undecided`,
+  `waits`, `unordered`, `pending_in_logs`, `committed_records`, and the iterator
+  that `ready` returns.
+- **The watch sets** of `watch_raises` and `watch_moves`: nothing is said of what
+  is in them.
+- **The order in which `reclaim` retires** (task-d33). That each retirement puts
+  its command last in the recency window is proved; that a reclaim goes in the
+  order the commands executed rests on the tests.
+- **The debug checks**, `row_failed`'s among them.
+
 ## What is proved of the journal's frontiers
 
 - **`C <= M <= J`** is a type invariant of a stream's frontiers, and none of
@@ -422,7 +493,7 @@ python3 scripts/ci/install_tools.py --proofs   # verus, verus-z3 and verusfmt in
 rustup toolchain install 1.100.1 --profile minimal
 cargo xtask check-tools --proofs
 python3 scripts/ci/check_proofs.py              # trust, format, verify, mutants
-python3 scripts/ci/check_proofs.py verify       # about 40 seconds
+python3 scripts/ci/check_proofs.py verify       # about 100 seconds on 4 cores
 python3 scripts/ci/check_proofs.py measure      # proof lines to the code lines they cover, the slowest functions
 ```
 

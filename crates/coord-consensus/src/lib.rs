@@ -130,6 +130,7 @@ pub mod graph;
 pub mod handoff;
 #[cfg(kani)]
 mod harnesses;
+mod index;
 pub mod leader;
 pub mod learner;
 pub mod messages;

@@ -4505,6 +4505,42 @@ mod tests {
         }
     }
 
+    /// What a new leader selects from two reports, one of a fast-set member
+    /// that is not the source's leader and one of the other voter, and what
+    /// it took.
+    fn select_from_two(
+        of_member: Vec<ReportEntry>,
+        of_other: Vec<ReportEntry>,
+    ) -> (SyncDecision, SelectionCounts) {
+        let epoch = ConfigurationEpoch::new(1).unwrap();
+        let voters: BTreeSet<ReplicaId> = (0..3).map(r).collect();
+        let source = BallotConfiguration::c2_default(epoch, ballot(0, 0), voters.clone()).unwrap();
+        let member = (1u8..3)
+            .find(|v| source.fast_set().contains(&r(*v)))
+            .unwrap();
+        let other = 3 - member;
+        let config = BallotConfiguration::c2_default(epoch, ballot(1, other), voters).unwrap();
+        let report = |replica: u8, entries: Vec<ReportEntry>| RecoveryReport {
+            replica: r(replica),
+            ballot: ballot(1, other),
+            committed_ballot: ballot(0, 0),
+            entries,
+        };
+        let counts = SelectionCounts::default();
+        let decision = select_counted(
+            &config,
+            &[report(member, of_member), report(other, of_other)],
+            |_, _| false,
+            |_| None,
+            &|_: &CommandId| false,
+            SelectionRules::default(),
+            false,
+            &counts,
+        )
+        .unwrap();
+        (decision, counts)
+    }
+
     /// A takeover whose candidates are all dropped, the counting walk's
     /// worst shape (#309 review): `accepted` commands at ACCEPT chained on
     /// one key, X at ACCEPT after all but the last of them and naming a D
@@ -4515,16 +4551,6 @@ mod tests {
     /// selection takes, the candidates it re-proposed, and the ones the
     /// walk counted behind D.
     fn dropped_work(accepted: u64, dropped: u64) -> (u64, usize, u64) {
-        let epoch = ConfigurationEpoch::new(1).unwrap();
-        let source =
-            BallotConfiguration::c2_default(epoch, ballot(0, 0), (0..3).map(r).collect()).unwrap();
-        let member = (1u8..3)
-            .find(|v| source.fast_set().contains(&r(*v)))
-            .unwrap();
-        let other = 3 - member;
-        let config =
-            BallotConfiguration::c2_default(epoch, ballot(1, other), (0..3).map(r).collect())
-                .unwrap();
         // Every command on key 0.
         let on_key = |i: u64| 5 * i;
         let (d, x) = (on_key(accepted), on_key(accepted + 1));
@@ -4545,24 +4571,7 @@ mod tests {
         for c in &candidates {
             of_member.push(entry(*c, Phase::PreAccept, alloc::vec![id(x)], 1));
         }
-        let report = |replica: u8, entries: Vec<ReportEntry>| RecoveryReport {
-            replica: r(replica),
-            ballot: ballot(1, other),
-            committed_ballot: ballot(0, 0),
-            entries,
-        };
-        let counts = SelectionCounts::default();
-        let decision = select_counted(
-            &config,
-            &[report(member, of_member), report(other, held)],
-            |_, _| false,
-            |_| None,
-            &|_: &CommandId| false,
-            SelectionRules::default(),
-            false,
-            &counts,
-        )
-        .unwrap();
+        let (decision, counts) = select_from_two(of_member, held);
         let reproposed = candidates
             .iter()
             .filter(|c| decision.reproposed.contains(&id(**c)))
@@ -4594,15 +4603,6 @@ mod tests {
     #[test]
     fn candidates_that_wait_on_a_re_proposal_each_share_one_walk() {
         let work = |candidates: u64| {
-            let epoch = ConfigurationEpoch::new(1).unwrap();
-            let voters: BTreeSet<ReplicaId> = (0..3).map(r).collect();
-            let source =
-                BallotConfiguration::c2_default(epoch, ballot(0, 0), voters.clone()).unwrap();
-            let member = (1u8..3)
-                .find(|v| source.fast_set().contains(&r(*v)))
-                .unwrap();
-            let config =
-                BallotConfiguration::c2_default(epoch, ballot(1, 3 - member), voters).unwrap();
             // Every command on key 0.
             let (again, candidate) = (|i: u64| 5 * i, |i: u64| 5 * (candidates + i));
             let mut entries = Vec::new();
@@ -4614,24 +4614,7 @@ mod tests {
                 let deps = alloc::vec![id(again(i))];
                 entries.push(entry(candidate(i), Phase::PreAccept, deps, 1));
             }
-            let report = |replica: u8, entries: Vec<ReportEntry>| RecoveryReport {
-                replica: r(replica),
-                ballot: ballot(1, 3 - member),
-                committed_ballot: ballot(0, 0),
-                entries,
-            };
-            let counts = SelectionCounts::default();
-            let decision = select_counted(
-                &config,
-                &[report(member, entries), report(3 - member, Vec::new())],
-                |_, _| false,
-                |_| None,
-                &|_: &CommandId| false,
-                SelectionRules::default(),
-                false,
-                &counts,
-            )
-            .unwrap();
+            let (decision, counts) = select_from_two(entries, Vec::new());
             assert_eq!(decision.entries.len() as u64, candidates, "all kept");
             assert_eq!(decision.reproposed.len() as u64, candidates);
             counts.work.get()
