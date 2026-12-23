@@ -65,4 +65,69 @@ ReorderedEnd ==
     Done => /\ 1 \in bound
             /\ kind[1][1] = K_ACC /\ edeps[1][1] = {2}
             /\ kind[1][2] = K_ACC /\ edeps[1][2] = {}
+
+(***************************************************************************)
+(* Astra on #432, round 1.                                                 *)
+(* A pre-acceptance the Sync keeps is no vote of the new ballot. Node 2,  *)
+(* outside b0's fast set, pre-accepts 1; b1 (node 1 from nodes 1 and 2)   *)
+(* re-proposes it, since its one reporting fast-set member lacks it, and  *)
+(* node 2 installs b1 before the re-proposal reaches it. At b2 node 2 is  *)
+(* the one reporting member of b1's fast set: its record of 1 carries the *)
+(* demoted path, so b2 re-proposes 1 rather than adopt it as fast.        *)
+(***************************************************************************)
+\* @type: Seq({a: Str, v: Int, w: Int, b: Int, c: Int, q: Set(Int)});
+PreDemoted ==
+    << St("Propose", 0, 0, 1),
+       St("PreAccept", 2, 0, 1),
+       Camp(1, 1, {1, 2}),
+       St("Install", 2, 1, 0),
+       Camp(2, 2, {0, 2}) >>
+PreDemotedEnd == Done => /\ 2 \in bound /\ rpath[2][1] = DEMOTED /\ kind[2][1] = K_REPROP
+
+(* An empty takeover leaves the key log as it is (`Leader::from_recovered` *)
+(* anchors only at a tail), so the first proposal of b1 can be decided    *)
+(* fast on node 2's pre-acceptance.                                        *)
+\* @type: Seq({a: Str, v: Int, w: Int, b: Int, c: Int, q: Set(Int)});
+EmptyTakeover ==
+    << Camp(1, 1, {1, 2}),
+       St("Install", 1, 1, 0),
+       St("Install", 2, 1, 0),
+       St("Propose", 0, 0, 1),
+       St("PreAccept", 2, 1, 1),
+       St("FastCommit", 0, 1, 1) >>
+EmptyTakeoverEnd == Done => 1 \in fastd[1]
+
+(* A fast decision commits only where it was adopted. Node 1 pre-accepts  *)
+(* 1 and 2 and the leader learns 2 fast; node 2 pre-accepts only 2, on    *)
+(* its own log, and can neither adopt it (1 is unknown there) nor commit  *)
+(* it.                                                                     *)
+\* @type: Seq({a: Str, v: Int, w: Int, b: Int, c: Int, q: Set(Int)});
+FastCommitAdopted ==
+    << St("Propose", 0, 0, 1),
+       St("Propose", 0, 0, 2),
+       St("PreAccept", 1, 0, 1),
+       St("PreAccept", 1, 0, 2),
+       St("FastCommit", 0, 0, 2),
+       St("PreAccept", 2, 0, 2) >>
+FastCommitAdoptedEnd ==
+    Done => /\ 2 \in fastd[0]
+            /\ ~ENABLED Commit(2, 0, 2) /\ ~ENABLED Accept(2, 0, 2)
+
+(* A duplicate synchronization keeps the suffix (`PathLog::sync`). Node 2 *)
+(* pre-accepts 1 and 2 and adopts 1, so 2 is pending on its log after it. *)
+(* b1's Sync carries 1 at ACCEPT and re-proposes 2; installing 1 again    *)
+(* leaves 2 on the log.                                                    *)
+\* @type: Seq({a: Str, v: Int, w: Int, b: Int, c: Int, q: Set(Int)});
+DuplicateSync ==
+    << St("Propose", 0, 0, 1),
+       St("Propose", 0, 0, 2),
+       St("PreAccept", 2, 0, 1),
+       St("PreAccept", 2, 0, 2),
+       St("Accept", 0, 0, 1),
+       St("Accept", 2, 0, 1),
+       Camp(1, 1, {1, 2}),
+       St("Install", 2, 1, 0),
+       St("InstallEntry", 2, 0, 1) >>
+DuplicateSyncEnd == Done => /\ kind[1][1] = K_ACC /\ kind[1][2] = K_REPROP
+                            /\ rec[2][1].ph = ACC /\ plog[2].pending = <<2>>
 ================================================================================

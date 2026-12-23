@@ -253,7 +253,7 @@ VARIABLES
     \* Each voter's key log (`PathLog`): the synchronized path, the suffix
     \* pre-accepted after it, and the position of that synchronization
     \* (the ballot and number of a proposal; ballot -1 for none).
-    \* @type: Int -> {synced: Seq(Int), pending: Seq(Int), pb: Int, ps: Int};
+    \* @type: Int -> {synced: Seq(Int), pending: Seq(Int), pb: Int, ps: Int, ap: Set(Int)};
     plog,
     \* Each voter's key index: the commands its next initialization on the
     \* key depends on (`last` and `also`).
@@ -283,8 +283,8 @@ vars == <<rec, exec, row, prom, sync, copyKind, copyDeps, pending, propd, pdeps,
 \* @type: {ph: Int, deps: Set(Int), bal: Int};
 NoRec == [ph |-> NONE, deps |-> {}, bal |-> 0]
 
-\* @type: {synced: Seq(Int), pending: Seq(Int), pb: Int, ps: Int};
-NoLog == [synced |-> <<>>, pending |-> <<>>, pb |-> -1, ps |-> 0]
+\* @type: {synced: Seq(Int), pending: Seq(Int), pb: Int, ps: Int, ap: Set(Int)};
+NoLog == [synced |-> <<>>, pending |-> <<>>, pb |-> -1, ps |-> 0, ap |-> {}]
 
 \* @type: {ph: Int -> Int, deps: Int -> Set(Int), lab: Int -> Int, sync: Int, has: Bool};
 NoView == [ph |-> [c \in Cmds |-> NONE], deps |-> [c \in Cmds |-> {}],
@@ -320,15 +320,18 @@ IndexOf(q, c) == IF \E i \in DOMAIN q : q[i] = c THEN CHOOSE i \in DOMAIN q : q[
 \* position (pb, ps), or at none (pb = -1, a Sync's entry). Every suffix
 \* command before c is set aside; a position above the log's moves it to
 \* h, and the suffix after c chains through it; otherwise that is set
-\* aside too.
-\* @type: (Int, Int, Int, Int, Seq(Int)) => {synced: Seq(Int), pending: Seq(Int), pb: Int, ps: Int};
+\* aside too. `ap` is the commands applied so far (`PathLog::sync`): a
+\* duplicate synchronization changes nothing (Astra on #432).
+\* @type: (Int, Int, Int, Int, Seq(Int)) => {synced: Seq(Int), pending: Seq(Int), pb: Int, ps: Int, ap: Set(Int)};
 Apply(v, c, pb, ps, h) ==
     LET q == plog[v].pending
         i == IndexOf(q, c)
         after == IF i > 0 THEN SubSeq(q, i + 1, Len(q)) ELSE <<>>
         moves == pb # -1 /\ (plog[v].pb = -1 \/ pb # plog[v].pb \/ ps > plog[v].ps)
-    IN IF moves THEN [synced |-> h, pending |-> after, pb |-> pb, ps |-> ps]
-       ELSE [plog[v] EXCEPT !.pending = <<>>]
+    IN IF c \in plog[v].ap THEN plog[v]
+       ELSE IF moves THEN [synced |-> h, pending |-> after, pb |-> pb, ps |-> ps,
+                           ap |-> plog[v].ap \cup {c}]
+       ELSE [plog[v] EXCEPT !.pending = <<>>, !.ap = @ \cup {c}]
 \* @type: (Seq(Int), Set(Int)) => Seq(Int);
 Without(q, Gone) == SelectSeq(q, LAMBDA x : x \notin Gone)
 
@@ -479,19 +482,17 @@ Commit(v, b, c) ==
     /\ c \in propd[b]
     /\ MayCommit(b, c)
     /\ sync[v] = b
-    \* A command decided fast commits at a voter that pre-accepted it,
-    \* under the leader's dependencies and path.
-    /\ \/ rec[v][c].ph = ACC /\ rec[v][c].bal = b
-       \/ Fast /\ c \in fastd[b] /\ rec[v][c].ph = PRE /\ rec[v][c].bal = b
+    \* A command decided fast commits, as any, at a voter that adopted it
+    \* (`Learner` tries only the table's commands at ACCEPT; Astra on #432).
+    /\ rec[v][c].ph = ACC /\ rec[v][c].bal = b
     /\ c \notin pending[v]
     /\ c \notin ExecSet(v)
     /\ rec' = [rec EXCEPT ![v][c] = [ph |-> COM, deps |-> pdeps[b][c], bal |-> b]]
-    /\ rpath' = IF Fast /\ rec[v][c].ph = PRE THEN [rpath EXCEPT ![v][c] = ppath[b][c]] ELSE rpath
     /\ UNCHANGED <<exec, row, prom, sync, copyKind, copyDeps, pending, propd, pdeps,
                    pnothing, accepted, bound, kind, edeps, reporters, cut, tail, submitted,
                    restarts, commitLinkRefusals, incompatible,
                    dur, seen, deposed, sentEarly, ready, caught, prior, rep,
-                   plog, ktail, ppath, pseq, facks, fastd, epath>>
+                   rpath, plog, ktail, ppath, pseq, facks, fastd, epath>>
 
 \* Env's "fast": a follower synchronized at b pre-accepts b's new command
 \* c when its payload arrives, on its own key log: depending on its key's
@@ -805,7 +806,7 @@ PFCtx(Q, cand) ==
                 ed |-> [c \in Cmds |-> IF c \in e THEN EntryDeps0(LIVE, Q, cand, c) ELSE {}],
                 ep |-> [c \in Cmds |-> IF c \in e THEN E0Path(Q, cand, c) ELSE <<>>],
                 fb |-> {c \in e : /\ SelKind0(LIVE, Q, cand, c) = K_COM
-                                  /\ \A v \in ComSrc(LIVE, Q, c) : sync[v] # PFSrc(Q)},
+                                  /\ ~\E v \in Q : sync[v] = PFSrc(Q) /\ RepPh(v, c) >= ACC},
                 hu |-> {d \in Cmds : \E v \in Q : RepPh(v, d) \in {PRE, ACC}},
                 mph |-> [d \in Cmds |-> RepPh(m, d)],
                 md |-> [d \in Cmds |-> RepDeps(m, d)],
@@ -1279,22 +1280,27 @@ Install(v, b) ==
           \* With "fast": a released record leaves the key log and the key's
           \* tails, which take its dependencies still known here in its
           \* place (`CommandTable::release`); a demoted one keeps its
-          \* record under the demoted path. The leader's activation anchors
-          \* its key at its order's tails (`anchor_all`).
+          \* record under the demoted path, as does every pre-acceptance
+          \* the Sync does not release (task-d34, task-d74). The leader's
+          \* activation anchors its key at its order's tails (`anchor_all`),
+          \* when there are any (`Leader::from_recovered`; Astra on #432).
           /\ IF Fast
              THEN LET known == {d \in Cmds : r2[d].ph # NONE \/ d \in ExecSet(v)}
                       Sub(T) == (T \ released) \cup UNION {rec[v][d].deps : d \in T \cap released}
                       lead == v = LeaderOf(b)
                   IN /\ rpath' = [rpath EXCEPT ![v] =
                                     [c \in Cmds |-> IF c \in released THEN <<>>
-                                                    ELSE IF c \in demoted THEN DEMOTED
+                                                    ELSE IF c \in demoted \/ r2[c].ph = PRE THEN DEMOTED
                                                     ELSE rpath[v][c]]]
                      /\ plog' = [plog EXCEPT ![v] =
-                                   IF lead THEN [synced |-> Anchor(tail'[b]), pending |-> <<>>,
-                                                 pb |-> -1, ps |-> 0]
-                                   ELSE [@ EXCEPT !.pending = Without(@, released)]]
+                                   IF lead /\ tail'[b] # {}
+                                   THEN [synced |-> Anchor(tail'[b]), pending |-> <<>>,
+                                         pb |-> -1, ps |-> 0, ap |-> {}]
+                                   ELSE [@ EXCEPT !.pending = Without(@, released),
+                                                  !.ap = @ \ released]]
                      /\ ktail' = [ktail EXCEPT ![v] =
-                                    IF lead THEN tail'[b] ELSE Sub(Sub(Sub(ktail[v]))) \cap known]
+                                    IF lead /\ tail'[b] # {} THEN tail'[b]
+                                    ELSE Sub(Sub(Sub(ktail[v]))) \cap known]
              ELSE UNCHANGED <<rpath, plog, ktail>>
     /\ prom' = [prom EXCEPT ![v] = b]
     /\ sync' = [sync EXCEPT ![v] = b]

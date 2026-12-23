@@ -243,9 +243,9 @@ for the bounds; Apalache 0.63.0). CI's runner has 4 cores too.
 | `find-hold`: `storage` with task-d98's commit hold off | pr | violates `ExecutedDecided` (found unaided) | 0.01M when found | 2 s |
 | `bag`: `Env` {bag}, task-d125 on, ballots 0-2, 14 steps (a campaign takes a step for each promise and one to select) | pr | holds | 2.20M | 171 s |
 | Bag scripts: a selection reading a report older than its reporter (`stale-report`) or as sent where its reporter's live record differs (`saved-report`), a promise whose report it never reads (`lost-report`), a candidate's crash before its selection (`crashed-candidate`), a page its donor never served because a crash took the undurable execution (`stale-page`) and one it served after a durable execution and a crash (`durable-page`) | pr | holds | 4 to 10 | 1 to 2 s each |
-| `fast`: `Env` {fast}, task-d125 on, 2 commands, ballots 0-2, 11 steps | pr | holds (`Safety`, `Progress`) | 1.13M | 334 s |
-| `find-pf`: `fast`'s bound with the possible-fast rule off (`FixesOff` {"pf"}) | pr | violates `Safety` (a fast decision re-proposed, found unaided) | 629 when found | 2 s |
-| Fast-path scripts: a fast decision kept (`fast-kept`) and lost without the rule (`fast-lost`), two pre-acceptances out of order adopted in the member's order (`fast-reordered`) | pr | run to their end / violates `Safety` / run to their end | 5 / 5 / 6 | 1 s each |
+| `fast`: `Env` {fast}, task-d125 on, 2 commands, ballots 0-2, 11 steps | pr | holds (`Safety`, `Progress`) | 0.74M | 196 s |
+| `find-pf`: `fast`'s bound with the possible-fast rule off (`FixesOff` {"pf"}) | pr | violates `Safety` (a fast decision re-proposed, found unaided) | 733 when found | 2 s |
+| Fast-path scripts: a fast decision kept (`fast-kept`) and lost without the rule (`fast-lost`), two pre-acceptances out of order adopted in the member's order (`fast-reordered`); Astra's round 1 on #432: a kept pre-acceptance demoted (`pre-demoted`), an empty takeover (`empty-takeover`), a fast decision committed only where adopted (`fast-commit-adopted`), a duplicate synchronization (`duplicate-sync`) | pr | violates `Safety` for `fast-lost`; the others run to their end | 5 to 10 | 1 s each |
 | Storage scripts: the early send at three voters (`early-three`) and five with the leader's crash after the third adoption (`early-five`), the hold off and on (`hold-off`, `hold-on`), an execution lost ahead of its durability (`behind`), a crash losing a caught-up execution under a Sync row's commit (`caught-crash`), a crash after installing a Sync (`behind-late`, `commit-late`), a takeover's re-proposal (`takeover-early`, `takeover-executed`) | pr | holds; violates `ExecutedDecidedAtEnd` / holds; holds otherwise | 10 to 16 | 1 s each |
 | `find-d77`: `deep` with task-d77's carry off | pr | violates `NoReproposalOfDecided` (task-d77's shape, found unaided) | 0.91M when found | 21 s |
 | Calibration scripts: task-d77 (`d77-off`, `-on`), task-d80 pending (`d80-off`, `-on`, `-off-check`) and held (`d80-held-off`, `-on`), task-d33 (`d33-off`, `-on`) | pr | violates `NoReproposalOfDecided` / holds; violates `NoReproposalOfDecided` / holds / holds, refused; violates `XStillCommitted` / holds; violates `NoIncompatible` / holds | 14 to 27 | 1 to 2 s each |
@@ -264,7 +264,7 @@ for the bounds; Apalache 0.63.0). CI's runner has 4 cores too.
 | `storage-catchup`: as `storage`, with catch-up, 13 steps | weekly | holds | 11.19M (18.44M before a page carried only the donor's durable prefix, #430) | 1,841 s locally |
 | `storage-five`: `Env` {storage, early} at five voters (every follower gets early copies), ballots 0-1, a crash, 11 steps | weekly | holds | 3.87M | 1,408 s on CI (weekly run, Dec 21) |
 | `bag-storage`: `Env` {storage, bag}, with catch-up, a crash, ballots 0-2, 14 steps | weekly | holds | 7.59M (13.62M before a page carried only the donor's durable prefix, #430) | 736 s locally |
-| `fast-deep`: as `fast`, 12 steps | weekly | holds | 2.83M | 737 s |
+| `fast-deep`: as `fast`, 12 steps | weekly | holds | 1.73M | 437 s |
 
 The runs with task-d121's rule on reach exactly the states the runs with it
 off reach. In this model the rule never fires: an ACCEPT entry's dependency
@@ -476,12 +476,30 @@ before the fast learning). In
 `fast-reordered` node 1 gets command 2's payload before 1's: its two
 acknowledgements are not alike, nothing is decided fast, and the selection
 adopts both in node 1's order (1 after 2), which is safe because neither
-was decided. The scripts check that they run to their end by `NotDone`,
+was decided.
+
+Astra's round 1 on #432 brought four more, each failing on the model
+before it. A pre-acceptance a Sync keeps takes the demoted path, as an
+acceptance it does not carry does (`follower.rs`, task-d34, task-d74), so
+the next selection does not read it as a vote of the new ballot
+(`pre-demoted`: b2 re-proposes 1 where it adopted it before). A takeover
+with no tails leaves the key log as it is (`Leader::from_recovered`
+anchors only at a tail), so its first proposal can still be decided fast
+(`empty-takeover`). A command decided fast commits, as any, only where it
+was adopted (the learner tries the table's commands at ACCEPT), so a voter
+that never knew a dependency reports no COMMIT (`fast-commit-adopted`).
+A key log ignores a duplicate synchronization (`PathLog::sync`; the log
+keeps the commands applied, `ap`), so installing an adopted command again
+keeps the suffix after it (`duplicate-sync`). An entry counts as from
+below the source only if no source voter reports it at ACCEPT or above
+(`from_below`).
+
+The scripts check that they run to their end by `NotDone`,
 which each must violate after its other invariants held: TLC spent minutes
 on `ENABLED` over a campaign step with the rule.
 
-The bounded runs hold: `fast` (1.13M states to 11 steps, pull requests)
-and `fast-deep` (2.83M to 12, weekly). The rule is TLC's heaviest
+The bounded runs hold: `fast` (0.74M states to 11 steps, pull requests)
+and `fast-deep` (1.73M to 12, weekly). The rule is TLC's heaviest
 operator: its inputs (the member's records, the entries, their paths and
 dependencies) are evaluated once a selection (`PFCtx`, `TLCEval`) and each
 of its four rounds once (a nested `PFStep(PFStep(...))` call re-evaluated

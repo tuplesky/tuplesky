@@ -837,3 +837,35 @@ module = "Fast"
 config = "witness/fast-reordered.cfg"
 expect = "violates:NotDone"
 
+[[check]]
+name = "pre-demoted"
+set = "pr"
+tool = "tlc"
+module = "Fast"
+config = "witness/pre-demoted.cfg"
+expect = "violates:NotDone"
+
+[[check]]
+name = "empty-takeover"
+set = "pr"
+tool = "tlc"
+module = "Fast"
+config = "witness/empty-takeover.cfg"
+expect = "violates:NotDone"
+
+[[check]]
+name = "fast-commit-adopted"
+set = "pr"
+tool = "tlc"
+module = "Fast"
+config = "witness/fast-commit-adopted.cfg"
+expect = "violates:NotDone"
+
+[[check]]
+name = "duplicate-sync"
+set = "pr"
+tool = "tlc"
+module = "Fast"
+config = "witness/duplicate-sync.cfg"
+expect = "violates:NotDone"
+
