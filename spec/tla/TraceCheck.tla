@@ -12,6 +12,12 @@
 (* takes in one transition (a leader's proposal is its acceptance too, a  *)
 (* Sync installs several entries), and steps no voter's view shows (a     *)
 (* fast learning). A voter the line leaves as it was stays as it was.     *)
+(* A voter restarts only where the run crashed it: `Steps[i].r` counts    *)
+(* each voter's crashes up to the next line, and every one is spent by    *)
+(* then (`rs`).                                                            *)
+(*                                                                         *)
+(* The model's walks are unrolled for at most four commands (`KBound`),   *)
+(* so sim_trace.py takes traces of at most four commands.                 *)
 (*                                                                         *)
 (* `Unchecked` is violated once the last line is reached: the trace is a  *)
 (* behaviour. If TLC ends with no violation, it is not, and `Furthest`    *)
@@ -22,16 +28,17 @@ EXTENDS Recovery
 CONSTANTS
     \* @type: Seq(Int -> {p: Int, y: Int, x: Seq(Int), d: Int, r: Set(<<Int, Int, Set(Int)>>)});
     Trace,
-    \* @type: Seq({v: Set(Int), c: Set(Int), b: Set(Int), h: Int});
-    Steps,
-    \* @type: Int;
-    TraceK
+    \* @type: Seq({v: Set(Int), c: Set(Int), b: Set(Int), h: Int, r: Int -> Int});
+    Steps
 
 VARIABLES
     \* @type: Int;
     ti,
     \* @type: Int;
-    hs
+    hs,
+    \* Each voter's restarts so far.
+    \* @type: Int -> Int;
+    rs
 
 \* A voter's view: records executed here are seen in the order only.
 ObsOf(v) ==
@@ -42,7 +49,7 @@ ObsOf(v) ==
 
 Obs == [v \in Voters |-> ObsOf(v)]
 
-TraceInit == Init /\ ti = 1 /\ hs = 0 /\ Obs = Trace[1]
+TraceInit == Init /\ ti = 1 /\ hs = 0 /\ rs = [v \in Voters |-> 0] /\ Obs = Trace[1]
 
 \* The steps that may lead from line i to the next: those of the voters
 \* the next line changes (`Steps[i].v`), on the commands it changes there
@@ -54,18 +61,24 @@ Toward(i) ==
     LET V1 == Steps[i].v
         C1 == Steps[i].c
         B1 == Steps[i].b
-    IN \/ \E c \in C1 : Propose(c)
-       \/ \E v \in V1, b \in B1, c \in C1 : \/ Accept(v, b, c)
-                                          \/ Commit(v, b, c)
-                                          \/ PreAccept(v, b, c)
-       \/ \E v \in V1, c \in C1 : Execute(v, c) \/ InstallEntry(v, c)
-       \/ \E v \in V1 : ExecDurable(v) \/ Restart(v)
-       \/ \E v \in V1, w \in Voters : CatchUpStep(v, w)
-       \/ \E v \in Voters, b \in B1 : Campaign(v, b)
-       \/ \E v \in V1, w \in Voters, b \in B1 : Promise(v, w, b)
-       \/ \E v \in Voters, b \in B1, Q \in SUBSET Voters : Select(v, b, Q)
-       \/ \E v \in V1, b \in B1 : LateReport(v, b) \/ Install(v, b)
-       \/ \E b \in B1, c \in C1 : FastCommit(b, c)
+    IN \/ \E v \in Voters : /\ rs[v] < Steps[i].r[v]
+                        /\ Restart(v)
+                        /\ rs' = [rs EXCEPT ![v] = @ + 1]
+       \/ /\ UNCHANGED rs
+          /\ \/ \E c \in C1 : Propose(c)
+             \/ \E v \in V1, b \in B1, c \in C1 : \/ Accept(v, b, c)
+                                                \/ Commit(v, b, c)
+                                                \/ PreAccept(v, b, c)
+             \/ \E v \in V1, c \in C1 : Execute(v, c) \/ InstallEntry(v, c)
+             \/ \E v \in V1 : ExecDurable(v)
+             \* A window batch's durability shows in no view.
+             \/ \E v \in Voters, c \in Cmds : WindowDurable(v, c)
+             \/ \E v \in V1, w \in Voters : CatchUpStep(v, w)
+             \/ \E v \in Voters, b \in B1 : Campaign(v, b)
+             \/ \E v \in V1, w \in Voters, b \in B1 : Promise(v, w, b)
+             \/ \E v \in Voters, b \in B1, Q \in SUBSET Voters : Select(v, b, Q)
+             \/ \E v \in V1, b \in B1 : LateReport(v, b) \/ Install(v, b)
+             \/ \E b \in B1, c \in C1 : FastCommit(b, c)
 
 \* A command's phase on a line: executed (4) once in the order, else its
 \* record's phase, NONE if it has none; and its record's dependencies.
@@ -94,7 +107,8 @@ TraceNext ==
     /\ ti < Len(Trace)
     /\ Toward(ti)
     /\ IF Obs' = Trace[ti + 1]
-       THEN ti' = ti + 1 /\ hs' = 0
+       \* Every crash up to this line is spent.
+       THEN ti' = ti + 1 /\ hs' = 0 /\ rs' = Steps[ti].r
        ELSE /\ hs < Steps[ti].h
             /\ hs' = hs + 1
             /\ ti' = ti
@@ -103,30 +117,13 @@ TraceNext ==
                   THEN OnTheWay(ObsOf(v)', Trace[ti][v], Trace[ti + 1][v], Steps[ti].c)
                   ELSE ObsOf(v)' = Trace[ti][v]
 
-TraceSpec == TraceInit /\ [][TraceNext]_<<vars, ti, hs>>
+TraceSpec == TraceInit /\ [][TraceNext]_<<vars, ti, hs, rs>>
 
 Unchecked == ti < Len(Trace)
 
 \* Prints each line first reached, so a refused trace shows where.
 Furthest ==
     IF ti > TLCGet(1) THEN TLCSet(1, ti) /\ PrintT(<<"reached", ti>>) ELSE TRUE
-
-\* Selection's reachability to a fixed point, for any number of commands:
-\* a known command is latest when no known command reaches it.
-TDeps(cand, entries, ed, c) == IF c \in entries THEN ed[c] ELSE row[cand][c]
-RECURSIVE TReach(_, _, _, _, _)
-TReach(cand, entries, ed, known, S) ==
-    LET T == S \cup UNION {TDeps(cand, entries, ed, d) : d \in S \cap known}
-    IN IF T = S THEN S ELSE TReach(cand, entries, ed, known, T)
-
-TraceLatestKnown(cand, entries, ed) ==
-    LET known == entries \cup ExecSet(cand)
-        reached == TReach(cand, entries, ed, known,
-                          UNION {TDeps(cand, entries, ed, u) : u \in known})
-        tops == known \ reached
-    IN IF known = {} THEN {0} ELSE IF tops = {} THEN {0} ELSE tops
-
-TraceKBound == TraceK
 
 ASSUME TLCSet(1, 1)
 ================================================================================

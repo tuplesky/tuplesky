@@ -19,6 +19,7 @@ FastNext ==
          [] s.a = "CampaignFast" -> CampaignFast(s.v, s.b, s.q)
          [] s.a = "Promise" -> Promise(s.v, s.w, s.b)
          [] s.a = "Select" -> Select(s.v, s.b, s.q)
+         [] s.a = "Window" -> WindowDurable(s.v, s.c)
          [] OTHER -> Do(s)
     /\ step' = step + 1
 
@@ -277,9 +278,9 @@ CaughtAtEnd ==
 
 (***************************************************************************)
 (* With storage (task-d135): FastCaughtUp's catch-up at node 2, from node *)
-(* 0's durable execution, lost in a crash before it was durable at node   *)
-(* 2. The record goes back to what it was, nothing, with its path, and    *)
-(* the key log resumes empty.                                             *)
+(* 0's durable execution, and a crash at node 2 before the window batch   *)
+(* is durable, which it executes nothing before. The record goes back to  *)
+(* what it was, nothing, with its path, and the key log resumes empty.    *)
 (***************************************************************************)
 \* @type: Seq({a: Str, v: Int, w: Int, b: Int, c: Int, q: Set(Int)});
 FastCaughtLost ==
@@ -291,7 +292,6 @@ FastCaughtLost ==
        St("Execute", 0, 0, 1),
        St("Durable", 0, 0, 0),
        [a |-> "CatchUp", v |-> 2, w |-> 0, b |-> 0, c |-> 0, q |-> {}],
-       St("Execute", 2, 0, 1),
        St("Crash", 2, 0, 0) >>
 LostAtEnd ==
     Done => /\ exec[2] = <<>>
@@ -299,5 +299,33 @@ LostAtEnd ==
             /\ rpath[2][1] = <<>>
             /\ ktail[2] = {}
             /\ plog[2].synced = <<>>
+\* Execute waits for the window batch (`next_executable`).
+CaughtWaits == step = 9 => ~ENABLED Execute(2, 1)
+
+(***************************************************************************)
+(* The other crash point (Astra on #441): the window batch is durable and *)
+(* node 2 executes command 1, then crashes before the execution is. The   *)
+(* catch-up row comes back at COMMIT, with the decided path, and only the *)
+(* execution is lost.                                                     *)
+(***************************************************************************)
+\* @type: Seq({a: Str, v: Int, w: Int, b: Int, c: Int, q: Set(Int)});
+FastCaughtKept ==
+    << St("Propose", 0, 0, 1),
+       St("PreAccept", 1, 0, 1),
+       St("FastCommit", 0, 0, 1),
+       St("Accept", 0, 0, 1),
+       St("Commit", 0, 0, 1),
+       St("Execute", 0, 0, 1),
+       St("Durable", 0, 0, 0),
+       [a |-> "CatchUp", v |-> 2, w |-> 0, b |-> 0, c |-> 0, q |-> {}],
+       St("Window", 2, 0, 1),
+       St("Execute", 2, 0, 1),
+       St("Crash", 2, 0, 0) >>
+RowKeptAtEnd ==
+    Done => /\ exec[2] = <<>>
+            /\ rec[2][1].ph = COM
+            /\ rec[2][1].deps = rec[0][1].deps
+            /\ rpath[2][1] = rpath[0][1]
+            /\ ktail[2] = {1}
 
 ================================================================================

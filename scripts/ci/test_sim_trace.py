@@ -61,28 +61,66 @@ class ParseTests(unittest.TestCase):
         )
         trace = st.Trace(path)
         self.assertEqual(len(trace.obs), 1)
+        # A crash after the last change shows in no line: nothing to spend.
+        self.assertEqual(trace.restarts, 0)
+
+    def test_a_crash_belongs_to_its_voter_up_to_the_next_line(self):
+        lines = [*DECIDED[:3], {"s": 4, "e": "2 crash", "n": {}}, *DECIDED[3:]]
+        trace = st.Trace(write(lines))
         self.assertEqual(trace.restarts, 1)
+        steps = st.steps(trace, 8)
+        # Lines: the start, then DECIDED's five; the crash comes between
+        # the third and fourth of those, steps[3].
+        self.assertTrue(steps[3].endswith("h |-> 5, r |-> (0 :> 0 @@ 1 :> 0 @@ 2 :> 1)]"))
+        self.assertTrue(steps[2].endswith("r |-> (0 :> 0 @@ 1 :> 0 @@ 2 :> 0)]"))
 
     def test_steps_name_what_the_next_line_changes(self):
         trace = st.Trace(write(DECIDED))
         steps = st.steps(trace, 8)
         self.assertEqual(len(steps), len(trace.obs) - 1)
-        self.assertEqual(steps[0], "[v |-> {0}, c |-> {1}, b |-> {0}, h |-> 3]")
-        self.assertEqual(steps[3], "[v |-> {0}, c |-> {1}, b |-> {0}, h |-> 4]")
+        none = "r |-> (0 :> 0 @@ 1 :> 0 @@ 2 :> 0)"
+        self.assertEqual(steps[0], f"[v |-> {{0}}, c |-> {{1}}, b |-> {{0}}, h |-> 3, {none}]")
+        self.assertEqual(steps[3], f"[v |-> {{0}}, c |-> {{1}}, b |-> {{0}}, h |-> 4, {none}]")
 
     def test_the_end_line_keeps_the_counters(self):
         self.assertEqual(st.Trace(write(DECIDED)).end, {"crashes": 0, "healed": True})
 
 
+class UnsupportedTests(unittest.TestCase):
+    def test_a_trace_without_its_counters_is_not_checked(self):
+        self.assertEqual(st.check(write(DECIDED[:2]), None, 8, 5), "unsupported")
+
+    def test_a_trace_of_more_than_four_commands_is_not_checked(self):
+        ids = [f"{i:02x}00000000000000" for i in range(5)]
+        lines = [{"s": 1, "e": "0 Admitted", "n": {"0": view(r=[(c, "PreAccept", [], True) for c in ids])}}]
+        self.assertEqual(st.check(write([*lines, DECIDED[-1]]), None, 8, 5), "unsupported")
+
+
+# Node 0's commit taken back to an acceptance: only a restart of node 0 does
+# that.
+ROLLBACK = {"s": 6, "e": "0 Storage", "n": {"0": view(r=[(A, "Accept", [], True)])}}
+
+
 @unittest.skipUnless(shutil.which("tlc"), "needs tlc")
 class CheckTests(unittest.TestCase):
     def test_a_decided_execution_is_a_behaviour(self):
-        self.assertTrue(st.check(write(DECIDED), None, 8, 5))
+        self.assertEqual(st.check(write(DECIDED), None, 8, 5), "behaviour")
 
     def test_an_execution_without_a_quorum_is_refused(self):
         # Node 0 commits command A with only its own acceptance.
         lines = [DECIDED[0], {"s": 3, "e": "0 SlowAck", "n": {"0": view(r=[(A, "Commit", [], True)])}}]
-        self.assertFalse(st.check(write(lines), None, 8, 5))
+        self.assertEqual(st.check(write([*lines, DECIDED[-1]]), None, 8, 5), "refused")
+
+    def test_a_commit_lost_in_its_voters_crash_is_a_behaviour(self):
+        lines = [*DECIDED[:3], {"s": 5, "e": "0 crash", "n": {}}, ROLLBACK, DECIDED[-1]]
+        self.assertEqual(st.check(write(lines), None, 8, 5), "behaviour")
+
+    def test_another_voters_crash_explains_no_rollback(self):
+        # Astra on #441: node 2's crash, before the rollback or after it.
+        before = [*DECIDED[:3], {"s": 5, "e": "2 crash", "n": {}}, ROLLBACK, DECIDED[-1]]
+        self.assertEqual(st.check(write(before), None, 8, 5), "refused")
+        after = [*DECIDED[:3], ROLLBACK, {"s": 7, "e": "2 crash", "n": {}}, DECIDED[-1]]
+        self.assertEqual(st.check(write(after), None, 8, 5), "refused")
 
 
 if __name__ == "__main__":

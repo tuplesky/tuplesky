@@ -9,7 +9,13 @@ line with the run's fault and heal counters. This script turns a trace into
 `TraceCheck.tla`, and runs TLC: the trace is a behaviour of the model when
 TLC reports `Unchecked` violated (the last line reached).
 
-    sim_trace.py check TRACE.jsonl [--keep DIR] [--hidden N]
+    sim_trace.py check TRACE.jsonl [--keep DIR] [--hidden N] [--prefix]
+
+The model's walks over dependencies are unrolled for at most four commands
+(`KBound`), so a trace may name at most four: a run shortened with
+`PROTOCOL_SIM_SCALE=4,STEPS`. A trace must end with its counters line, so a
+cut-off file is not taken for a whole run (`--prefix` checks one anyway,
+to debug).
 """
 
 from __future__ import annotations
@@ -24,10 +30,18 @@ import tempfile
 import time
 from pathlib import Path
 
+from check_model import tlc_outcome
+
 ROOT = Path(__file__).resolve().parents[2]
 SPEC = ROOT / "spec" / "tla"
 
 PHASES = {"PreAccept": 1, "Accept": 2, "Commit": 3}
+# The model's unrolled walks (Recovery.tla's KBound).
+MAX_COMMANDS = 4
+
+
+class Unsupported(Exception):
+    """A trace this checker does not take."""
 
 
 class Trace:
@@ -49,7 +63,12 @@ class Trace:
         self.ids: dict[str, int] = {c: i + 1 for i, c in enumerate(sorted(seen))}
         self.n = int(self.head["voters"])
         self.end = None
+        self.ends = 0
         self.restarts = 0
+        # Each voter's crashes before each line: a restart is the crashed
+        # voter's, after its crash.
+        crashed = [0] * self.n
+        self.crashes = [tuple(crashed)]
         self.max_ballot = 0
         empty = {"p": 0, "y": 0, "x": (), "d": 0, "r": frozenset()}
         state = [dict(empty) for _ in range(self.n)]
@@ -59,9 +78,12 @@ class Trace:
             line = json.loads(raw)
             if "end" in line:
                 self.end = line["end"]
+                self.ends += 1
                 continue
+            if self.ends:
+                raise Unsupported("a line after the counters")
             if line["e"].endswith(" crash"):
-                self.restarts += 1
+                crashed[int(line["e"].split()[0])] += 1
                 continue
             for node, view in line["n"].items():
                 state[int(node)] = self.view(view)
@@ -69,6 +91,9 @@ class Trace:
             if frozen != self.obs[-1]:
                 self.obs.append(frozen)
                 self.events.append(f'{line["s"]} {line["e"]}')
+                self.crashes.append(tuple(crashed))
+        # Crashes after the last change show in no line: nothing to spend.
+        self.restarts = sum(self.crashes[-1])
 
     def cmd(self, c: str) -> int:
         return self.ids[c]
@@ -115,11 +140,18 @@ def tla_obs(obs: tuple) -> str:
     return "(" + " @@ ".join(voters) + ")"
 
 
+def tla_counts(counts: tuple) -> str:
+    return "(" + " @@ ".join(f"{v} :> {n}" for v, n in enumerate(counts)) + ")"
+
+
 def steps(trace: Trace, hidden: int) -> list[str]:
     """For each line but the last, the voters the next line changes, the
-    commands it changes there and the ballots those voters are at."""
+    commands it changes there, the ballots those voters are at, and each
+    voter's crashes up to the next line."""
     out = []
-    for old, new in zip(trace.obs, trace.obs[1:]):
+    for i, (old, new) in enumerate(zip(trace.obs, trace.obs[1:])):
+        # Each restart the run took here is one more step.
+        restarts = sum(trace.crashes[i + 1]) - sum(trace.crashes[i])
         voters, cmds, ballots = set(), set(), set()
         moved = 0
         for v, (a, b) in enumerate(zip(old, new)):
@@ -141,14 +173,16 @@ def steps(trace: Trace, hidden: int) -> list[str]:
             cmds.update(b[2][k:])
         out.append(
             f"[v |-> {tla_set(map(str, sorted(voters)))}, c |-> {tla_set(map(str, sorted(cmds)))}, "
-            f"b |-> {tla_set(map(str, sorted(ballots)))}, h |-> {min(moved + 2, hidden)}]"
+            f"b |-> {tla_set(map(str, sorted(ballots)))}, h |-> {min(moved + 2, hidden) + restarts}, "
+            f"r |-> {tla_counts(trace.crashes[i + 1])}]"
         )
     return out
 
 
 def write_run(trace: Trace, work: Path, hidden: int) -> None:
     body = ",\n    ".join(tla_obs(o) for o in trace.obs)
-    moves = ",\n    ".join(steps(trace, hidden)) or "[v |-> {}, c |-> {}, b |-> {}, h |-> 0]"
+    zero = tla_counts((0,) * trace.n)
+    moves = ",\n    ".join(steps(trace, hidden)) or f"[v |-> {{}}, c |-> {{}}, b |-> {{}}, h |-> 0, r |-> {zero}]"
     (work / "TraceRun.tla").write_text(
         "------------------------------- MODULE TraceRun -------------------------------\n"
         "EXTENDS TraceCheck\n\n"
@@ -162,9 +196,6 @@ def write_run(trace: Trace, work: Path, hidden: int) -> None:
         "CONSTANTS\n"
         f"    N = {trace.n}\n"
         f"    K = {k}\n"
-        f"    TraceK = {k}\n"
-        "    KBound <- TraceKBound\n"
-        "    LatestKnown <- TraceLatestKnown\n"
         f"    MaxBallot = {max(trace.max_ballot, 1)}\n"
         f"    Window = {int(head.get('capacity', 32))}\n"
         f"    MaxRestarts = {trace.restarts}\n"
@@ -206,8 +237,21 @@ def run_tlc(work: Path, minutes: int) -> tuple[str, bool]:
     return log.read_text(), ended
 
 
-def check(path: Path, keep: Path | None, hidden: int, minutes: int, explain: int | None = None) -> bool:
-    trace = Trace(path)
+def check(
+    path: Path, keep: Path | None, hidden: int, minutes: int, explain: int | None = None, prefix: bool = False
+) -> str:
+    """The check's outcome: "behaviour" (the trace is one), "refused" (TLC
+    found it is not), "timeout", "error" (TLC failed), "unsupported" (not
+    checked), or "explained" (`explain`)."""
+    try:
+        trace = Trace(path)
+        if trace.ends != 1 and not prefix:
+            raise Unsupported("no counters line: the run did not end" if not trace.ends else "two counters lines")
+        if len(trace.ids) > MAX_COMMANDS:
+            raise Unsupported(f"{len(trace.ids)} commands, more than the model's {MAX_COMMANDS}")
+    except Unsupported as e:
+        print(f"FAIL: {path.name}: not checked: {e}")
+        return "unsupported"
     with tempfile.TemporaryDirectory(prefix="sim-trace-") as tmp:
         work = Path(keep) if keep else Path(tmp)
         work.mkdir(parents=True, exist_ok=True)
@@ -226,25 +270,26 @@ def check(path: Path, keep: Path | None, hidden: int, minutes: int, explain: int
     secs = time.monotonic() - started
     if explain:
         sys.stdout.write(text)
-        return True
+        return "explained"
     reached = [int(m) for m in re.findall(r'<<"reached", (\d+)>>', text)]
     furthest = max(reached, default=1)
     total = len(trace.obs)
     what = f"{total} lines, {len(trace.ids)} commands, ballots to {trace.max_ballot}, {trace.restarts} restarts"
-    if "Invariant Unchecked is violated" in text:
+    outcome = tlc_outcome(text) if ended else "timeout"
+    if outcome == "violates:Unchecked":
         print(f"ok: {path.name}: a behaviour of the model ({what}), {secs:.0f} s")
-        return True
-    if "No error has been found" in text or not ended:
+        return "behaviour"
+    if outcome in ("holds", "timeout"):
         nxt = trace.events[furthest] if furthest < total else "end"
         why = "refused" if ended else f"no outcome within {minutes} min, furthest"
         print(f"FAIL: {path.name}: {why} after line {furthest} of {total} ({what}); next: {nxt}, {secs:.0f} s")
         print(f"  line {furthest}: {tla_obs(trace.obs[furthest - 1])}")
         if furthest < total:
             print(f"  line {furthest + 1}: {tla_obs(trace.obs[furthest])}")
-        return False
+        return "refused" if ended else "timeout"
     print(f"FAIL: {path.name}: TLC error ({what})")
     sys.stdout.write(text[-4000:])
-    return False
+    return "error"
 
 
 def main() -> int:
@@ -256,8 +301,10 @@ def main() -> int:
     c.add_argument("--hidden", type=int, default=8, help="most steps between two lines")
     c.add_argument("--minutes", type=int, default=20)
     c.add_argument("--explain", type=int, help="print a behaviour reaching this line")
+    c.add_argument("--prefix", action="store_true", help="check a trace with no counters line (debugging)")
     args = parser.parse_args()
-    ok = all([check(t, args.keep, args.hidden, args.minutes, args.explain) for t in args.traces])
+    done = [check(t, args.keep, args.hidden, args.minutes, args.explain, args.prefix) for t in args.traces]
+    ok = all(d in ("behaviour", "explained") for d in done)
     return 0 if ok else 1
 
 

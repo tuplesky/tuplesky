@@ -951,6 +951,14 @@ config = "witness/fast-caught-lost.cfg"
 expect = "violates:NotDone"
 
 [[check]]
+name = "fast-caught-kept"
+set = "pr"
+tool = "tlc"
+module = "Fast"
+config = "witness/fast-caught-kept.cfg"
+expect = "violates:NotDone"
+
+[[check]]
 name = "fast-lost"
 set = "pr"
 tool = "tlc"
