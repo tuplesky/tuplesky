@@ -2996,18 +2996,18 @@ fn a_commit_entrys_dependency_held_only_below_the_source_is_never_decided_again(
     }
 }
 
-/// A replica that holds a command without its payload names no facts of it.
 /// The selection carries the facts that a copy at COMMIT names, whichever
-/// report has it, and none where no copy does. So a decision is carried
-/// under its own facts if anyone names them, and under no others.
+/// report has it and whether or not the payload arrived there, and none
+/// where no copy names any. So a decision is carried under its own facts if
+/// anyone names them, and under no others.
 #[test]
 fn a_commit_is_carried_under_the_facts_that_a_copy_names() {
     let cfg = config(3, 2, &[2, 0], 2);
     let x = cmd(1);
     let facts = Digest32([7; 32]);
-    let copy = |admission: Option<Digest32>| ReportEntry {
+    let copy = |(admission, payload_present)| ReportEntry {
         admission,
-        payload_present: admission.is_some(),
+        payload_present,
         ..entry(x, Phase::Commit, &[])
     };
     let decided = |facts| SlowDecision {
@@ -3017,12 +3017,13 @@ fn a_commit_is_carried_under_the_facts_that_a_copy_names() {
         ballot: ballot(1, 0),
         voted: BTreeSet::from([r(0), r(1), r(2)]),
     };
-    for (one, two, carried) in [
-        (None, None, None),
-        (Some(facts), None, Some(facts)),
-        (None, Some(facts), Some(facts)),
-        (Some(facts), Some(facts), Some(facts)),
-    ] {
+    // What a Sync left that named no facts, one that named them before the
+    // payload arrived, and a copy with its payload.
+    let (unnamed, named) = ((None, false), (Some(facts), false));
+    let held = (Some(facts), true);
+    let copies = [unnamed, named, held];
+    for (one, two) in copies.iter().flat_map(|a| copies.map(|b| (*a, b))) {
+        let carried = one.0.or(two.0);
         let reports = vec![
             report_for(1, ballot(2, 2), 1, vec![copy(one)]),
             report_for(2, ballot(2, 2), 1, vec![copy(two)]),

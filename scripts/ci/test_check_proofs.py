@@ -4,6 +4,7 @@ import shutil
 import tempfile
 import tomllib
 import unittest
+import unittest.mock as mock
 from pathlib import Path
 
 import check_proofs as cp
@@ -104,6 +105,25 @@ fn helper() {}
             cp.trusted_in(signature),
             [("precondition", "f", "a < 3, g(S { a })"), ("precondition", "i", "x < 3"), ("precondition", "j", "x < 4")],
         )
+
+    def test_a_precondition_is_read_from_a_block_inside_a_module(self):
+        """Astra on #440: only a block that starts its line was read."""
+        for bound in ("3", "2"):
+            inline = (
+                "mod inner {\n    use super::*;\n\n    verus! {\n\n    pub(crate) exec fn i(x: u64)\n        requires\n"
+                f"            x < {bound},\n    {{\n    }}\n\n    }} // verus!\n}}\n"
+            )
+            self.assertEqual(cp.trusted_in(inline), [("precondition", "inner::i", f"x < {bound}")])
+
+    def test_a_block_inside_a_module_is_formatted(self):
+        with tempfile.TemporaryDirectory() as name:
+            source = Path(name) / "crates" / "c" / "src" / "lib.rs"
+            source.parent.mkdir(parents=True)
+            for text, asked in (("mod inner {\n    verus! {\n    }\n}\n", 1), ("// verus! {\nmod inner {}\n", 0)):
+                source.write_text(text, encoding="utf-8")
+                with mock.patch.object(cp, "run", return_value=mock.Mock(returncode=0)) as run:
+                    self.assertEqual(cp.format_errors(Path(name)), [])
+                self.assertEqual(run.call_count, asked, text)
 
     def test_a_member_named_like_a_clause_does_not_end_one(self):
         """Astra on #428: `send.requires` ended the clause, so a bound on it

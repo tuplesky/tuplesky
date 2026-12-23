@@ -282,9 +282,9 @@ holds for any order of the entries.
 - **A slow decision survives** (`theorem_a_slow_decision_survives`, S2). It is
   not decided as nothing. An entry for the command has the decision's
   dependencies, and never other facts. It names the decision's facts if a copy
-  that the selection takes does. A replica that holds a command without its
-  payload names none, and if every such copy is one of those, neither does the
-  entry. Without an entry, the candidate executed the command,
+  that the selection takes does, whether or not that copy has the payload: a
+  Sync can name the facts before the payload arrives. If no such copy names
+  any, neither does the entry. Without an entry, the candidate executed the command,
   or a COMMIT entry waits on it and the selection may propose it again, which
   is the case `Follower::selection_gap` refuses as behind.
 

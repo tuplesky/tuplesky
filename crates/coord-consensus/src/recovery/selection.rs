@@ -1150,8 +1150,8 @@ pub ghost struct SlowDecision {
 
 impl SlowDecision {
     /// These are the decision's own dependencies, and its facts if any are
-    /// named: a replica that holds the command without its payload names
-    /// none.
+    /// named: a replica names none where the Sync that gave it the command
+    /// named none and no payload has arrived.
     pub open spec fn holds(self, deps: Seq<CommandId>, admission: Option<Digest32>) -> bool {
         &&& deps.to_set() == self.deps
         &&& admission is Some ==> admission == Some(self.facts)

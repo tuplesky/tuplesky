@@ -229,6 +229,8 @@ def signature_end(code: str, start: int) -> int:
 # A source Verus may read more of than a plain build does: everything the
 # proofs use is named through one of these.
 VERUS = re.compile(r"\bverus(?:!|_|\s*::)|\bvstd\b")
+# A `verus! { }` block, at the top of a source or inside a module or a macro.
+BLOCK = re.compile(r"\bverus!\s*(\{)")
 
 
 # What a type may have in a build and not under Verus, which no proof uses, and
@@ -434,7 +436,7 @@ def trusted_in(text: str) -> list[tuple[str, str, str]]:
             end = balanced(code, attribute.end() - 1)
         if re.match(rf"\s*{VISIBLE}(?:const\s+)?fn\b", code[end:]):
             precondition(path_of(code, start - 1, item_after(code, end)), match.end(1), balanced(code, match.start(1)) - 1)
-    for region in re.finditer(r"^verus!\s*(\{)", code, re.M):
+    for region in BLOCK.finditer(code):
         for match in re.compile(rf"{VISIBLE}(?:(?:const|exec|unsafe)\s+)*fn\s+(\w+)").finditer(
             code, region.start(), balanced(code, region.start(1))
         ):
@@ -499,7 +501,7 @@ def run(argv: list[str], **kwargs) -> subprocess.CompletedProcess:
 def format_errors(root: Path) -> list[str]:
     errors = []
     for path in sources(root):
-        if not re.search(r"^verus!\s*\{", path.read_text(encoding="utf-8"), re.M):
+        if not BLOCK.search(code_only(path.read_text(encoding="utf-8"))):
             continue
         out = run(["verusfmt", "--edition", "2024", "--check", str(path)])
         if out.returncode != 0:
@@ -811,7 +813,7 @@ def checked_only(code: str) -> str:
         nonlocal code
         code = code[:start] + re.sub(r"[^\n]", " ", code[start:end]) + code[end:]
 
-    ghost = proof_spans(code) + [(m.start(), balanced(code, m.end() - 1)) for m in re.finditer(r"\bverus!\s*\{", code)]
+    ghost = proof_spans(code) + [(m.start(), balanced(code, m.start(1))) for m in BLOCK.finditer(code)]
     at = 0
     for item in re.finditer(rf"^[ \t]*(?P<item>impl\b|{FUNCTION})", code, re.M):
         start = item.start("item")
