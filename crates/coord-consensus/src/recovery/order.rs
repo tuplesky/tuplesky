@@ -3,7 +3,6 @@
 //! already.
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::vec::Vec;
-use core::cmp::Ordering;
 
 use coord_types::CommandId;
 #[cfg(verus_keep_ghost)]
@@ -617,8 +616,8 @@ impl<'a> Orders<'a> {
     ) -> (BTreeSet<CommandId>, BTreeSet<CommandId>) {
         let mut failing: BTreeSet<CommandId> = BTreeSet::new();
         let mut path_only: BTreeSet<CommandId> = BTreeSet::new();
-        // What waits last on a re-proposal, found once a pass.
-        let mut last: BTreeMap<CommandId, BTreeSet<CommandId>> = BTreeMap::new();
+        // The last re-proposal each waits on, found once a pass.
+        let mut last: Option<BTreeMap<CommandId, CommandId>> = None;
         let listed = self.fast.candidates.iter();
         #[cfg(verus_keep_ghost)]
         proof! {
@@ -632,8 +631,7 @@ impl<'a> Orders<'a> {
                 btree_set_inv(kept),
                 btree_set_inv(&failing),
                 btree_set_inv(&path_only),
-                btree_map_inv(&last),
-                self.found_last(kept@, last@),
+                self.found_last(kept@, last),
                 failing@.subset_of(kept@),
                 forall|c: CommandId| #[trigger]
                     names(iter.seq().take(iter.index())).to_set().contains(c) && kept@.contains(c)
@@ -733,7 +731,7 @@ impl<'a> Orders<'a> {
             }
             all.push(*c);
             let before = self.reached(kept, Through::Selection, &e.deps, counts);
-            if !any_other(failing, c, &before) {
+            if !share_another(failing, c, &before, counts) {
                 settled.push(*c);
             }
         }
@@ -876,14 +874,12 @@ impl<'a> Orders<'a> {
             btree_set_inv(kept),
             self.on().told_by(decided),
             kept@.contains(*c),
-            btree_map_inv(old(last)),
-            self.found_last(kept@, old(last)@),
+            self.found_last(kept@, *old(last)),
             self.on().candidates.contains_key(*c),
             self.on().candidates[*c] == (e, member as int),
             member < self.on().records.len(),
         ensures
-            btree_map_inv(final(last)),
-            self.found_last(kept@, final(last)@),
+            self.found_last(kept@, *final(last)),
             self.on().before(kept@, *c, *c) ==> r.cycle,
             self.on().passes(decided, kept@, *c, true) ==> r.ordered && r.path && !r.cycle,
             r.ordered && r.path && !r.cycle ==> self.on().passes(decided, kept@, *c, false),
@@ -894,7 +890,7 @@ impl<'a> Orders<'a> {
         c: &CommandId,
         e: &ReportEntry,
         member: usize,
-        last: &mut BTreeMap<CommandId, BTreeSet<CommandId>>,
+        last: &mut Option<BTreeMap<CommandId, CommandId>>,
         decided: &impl CandidateDecisions,
         counts: &impl Checks,
     ) -> Verdict {
@@ -1285,7 +1281,6 @@ impl<'a> Orders<'a> {
     /// one are re-proposed beside each other with their own dependencies and
     /// no edge between them (row 2, seed 3), so only a command with no
     /// conflict is exempt.
-    #[expect(clippy::map_entry, reason = "vstd has no contract for a map's `entry`")]
     #[cfg_attr(verus_keep_ghost, verus_spec(r =>
         requires
             self.inv(),
@@ -1299,11 +1294,9 @@ impl<'a> Orders<'a> {
                 #![trigger before@.contains(d)]
                 #![trigger self.on().before(kept@, d, *c)]
                 before@.contains(d) <==> self.on().before(kept@, d, *c),
-            btree_map_inv(old(last)),
-            self.found_last(kept@, old(last)@),
+            self.found_last(kept@, *old(last)),
         ensures
-            btree_map_inv(final(last)),
-            self.found_last(kept@, final(last)@),
+            self.found_last(kept@, *final(last)),
             (forall|a: CommandId| #[trigger] self.on().entries.contains_key(a)
                 ==> self.on().before(kept@, *c, a) || self.on().beside(kept@, a, *c)) <==> r,
     ))]
@@ -1313,17 +1306,16 @@ impl<'a> Orders<'a> {
         c: &CommandId,
         e: &ReportEntry,
         before: &BTreeSet<CommandId>,
-        last: &mut BTreeMap<CommandId, BTreeSet<CommandId>>,
+        last: &mut Option<BTreeMap<CommandId, CommandId>>,
         counts: &impl Checks,
     ) -> bool {
-        let Some(on) = self.last_of(kept, before) else {
+        if last.is_none() {
+            *last = Some(self.last_ones(kept, counts));
+        }
+        let Some(last_of) = last.as_ref() else {
             return true;
         };
-        if !last.contains_key(&on) {
-            let waiting = self.waiting_last(kept, &on, counts);
-            last.insert(on, waiting);
-        }
-        let Some(beside) = last.get(&on) else {
+        let Some(on) = last_of.get(c) else {
             return true;
         };
         let following = self.waiting_on(kept, c, counts);
@@ -1337,18 +1329,16 @@ impl<'a> Orders<'a> {
             invariant
                 listing(self.entries@, iter.seq()),
                 self.inv(),
-                btree_map_inv(last),
-                self.found_last(kept@, last@),
+                btree_map_inv(last_of),
+                self.names_last(kept@, last_of@),
+                self.found_last(kept@, *last),
                 btree_set_inv(&following),
-                btree_set_inv(beside),
                 btree_set_inv(before),
                 exists|d: CommandId| self.on().awaits(kept@, *c, d),
-                self.on().waits_last(kept@, *c, on),
+                self.on().waits_last(kept@, *c, *on),
                 self.on().candidates[*c].0 == e,
                 forall|u: CommandId| #[trigger] self.on().selected(kept@, u)
                     ==> (following@.contains(u) <==> self.on().before(kept@, *c, u)),
-                forall|u: CommandId| #[trigger] self.on().selected(kept@, u)
-                    ==> (beside@.contains(u) <==> self.on().waits_last(kept@, u, on)),
                 forall|d: CommandId| #[trigger] before@.contains(d)
                     <==> self.on().before(kept@, d, *c),
                 forall|a: CommandId| #[trigger]
@@ -1365,12 +1355,19 @@ impl<'a> Orders<'a> {
                 assert(self.on().selected(kept@, *a));
                 assert(self.on().entries[*a] == *entry);
                 assert forall|d: CommandId| #[trigger] self.on().waits_last(kept@, *a, d)
-                    && self.on().waits_last(kept@, *c, d) implies d == on by {
-                    self.on().lemma_one_last(kept@, *c, d, on);
+                    && self.on().waits_last(kept@, *c, d) implies last_of@.contains_key(*a)
+                        && last_of@[*a] == *on by {
+                    self.on().lemma_one_last(kept@, *c, d, *on);
+                    assert(self.on().waits_on(kept@, *a, d));
+                    self.on().lemma_one_last(kept@, *a, d, last_of@[*a]);
                 }
             }
             counts.step();
-            if beside.contains(a)
+            let beside = match last_of.get(a) {
+                Some(other) => other == on,
+                None => false,
+            };
+            if beside
                 && !following.contains(a)
                 && !before.contains(a)
                 && !never_conflicts(entry, &e.keys)
@@ -1379,7 +1376,7 @@ impl<'a> Orders<'a> {
                 proof! {
                     assert(self.on().entries.contains_key(*a));
                     assert(self.on().selected(kept@, *a));
-                    assert(self.on().waits_last(kept@, *a, on));
+                    assert(self.on().waits_last(kept@, *a, *on));
                     assert(!self.on().beside(kept@, *a, *c));
                 }
                 return false;
@@ -1388,180 +1385,183 @@ impl<'a> Orders<'a> {
         true
     }
 
-    /// The last, by identity, of the re-proposals in `before`.
-    #[cfg_attr(verus_keep_ghost, verus_spec(r =>
-        requires
-            self.inv(),
-            btree_set_inv(kept),
-            btree_set_inv(before),
-        ensures
-            r is None ==> forall|d: CommandId| #[trigger] before@.contains(d)
-                ==> !self.on().again(kept@, d),
-            r matches Some(last) ==> before@.contains(last) && self.on().again(kept@, last)
-                && forall|d: CommandId| #[trigger] before@.contains(d) && self.on().again(kept@, d)
-                    ==> !later_than(d, last),
-    ))]
-    fn last_of(
-        &self,
-        kept: &BTreeSet<CommandId>,
-        before: &BTreeSet<CommandId>,
-    ) -> Option<CommandId> {
-        let mut last: Option<CommandId> = None;
-        #[cfg_attr(verus_keep_ghost, verus_spec(iter =>
-            invariant
-                iter.seq().unref().to_set() == before@,
-                self.inv(),
-                btree_set_inv(kept),
-                last is None ==> forall|d: CommandId| #[trigger]
-                    iter.seq().unref().take(iter.index()).to_set().contains(d)
-                        ==> !self.on().again(kept@, d),
-                last matches Some(last) ==> before@.contains(last) && self.on().again(kept@, last)
-                    && forall|d: CommandId| #[trigger]
-                        iter.seq().unref().take(iter.index()).to_set().contains(d)
-                            && self.on().again(kept@, d) ==> !later_than(d, last),
-                iter.index() == iter.seq().len()
-                    ==> iter.seq().unref().take(iter.index()).to_set() == before@,
-        ))]
-        for d in before.iter() {
-            #[cfg(verus_keep_ghost)]
-            proof! {
-                lemma_read_next(iter.seq().unref(), iter.index());
-                if last is Some {
-                    lemma_later(*d, last->0);
-                }
-            }
-            if self.selects(kept, d) || !self.held.contains(d) {
-                continue;
-            }
-            last = match last {
-                Some(found) if !is_after(d, &found) => Some(found),
-                _ => Some(*d),
-            };
-        }
-        last
-    }
-
-    /// The commands of the selection that wait on the re-proposal `on` and on
-    /// no later one.
-    #[cfg_attr(verus_keep_ghost, verus_spec(r =>
-        requires
-            self.inv(),
-            btree_set_inv(kept),
-            self.on().again(kept@, *on),
-        ensures
-            btree_set_inv(&r),
-            forall|u: CommandId| #[trigger] self.on().selected(kept@, u)
-                ==> (r@.contains(u) <==> self.on().waits_last(kept@, u, *on)),
-    ))]
-    fn waiting_last(
-        &self,
-        kept: &BTreeSet<CommandId>,
-        on: &CommandId,
-        counts: &impl Checks,
-    ) -> BTreeSet<CommandId> {
-        let mut later: Vec<CommandId> = Vec::new();
-        #[cfg_attr(verus_keep_ghost, verus_spec(iter =>
-            invariant
-                iter.seq().unref().to_set() == self.held@,
-                self.inv(),
-                btree_set_inv(kept),
-                forall|d: CommandId| #[trigger] later@.contains(d) <==> {
-                    &&& iter.seq().unref().take(iter.index()).to_set().contains(d)
-                    &&& later_than(d, *on)
-                    &&& self.on().again(kept@, d)
-                },
-                iter.index() == iter.seq().len()
-                    ==> iter.seq().unref().take(iter.index()).to_set() == self.held@,
-        ))]
-        for d in self.held.iter() {
-            #[cfg(verus_keep_ghost)]
-            proof! {
-                lemma_read_next(iter.seq().unref(), iter.index());
-                lemma_push_contains(later@, *d);
-            }
-            if is_after(d, on) && !self.selects(kept, d) {
-                later.push(*d);
-            }
-        }
-        let past = self.waiting(kept, &later, counts);
-        let mut waiting: BTreeSet<CommandId> = BTreeSet::new();
-        let from = self.waiting_on(kept, on, counts);
-        #[cfg_attr(verus_keep_ghost, verus_spec(iter =>
-            invariant
-                iter.seq().unref().to_set() == from@,
-                btree_set_inv(&past),
-                btree_set_inv(&waiting),
-                forall|u: CommandId| #[trigger] waiting@.contains(u) <==> !past@.contains(u)
-                    && iter.seq().unref().take(iter.index()).to_set().contains(u),
-                iter.index() == iter.seq().len()
-                    ==> iter.seq().unref().take(iter.index()).to_set() == from@,
-        ))]
-        for u in from.iter() {
-            #[cfg(verus_keep_ghost)]
-            proof! {
-                lemma_read_next(iter.seq().unref(), iter.index());
-            }
-            if !past.contains(u) {
-                waiting.insert(*u);
-            }
-        }
-        #[cfg(verus_keep_ghost)]
-        proof! {
-            self.lemma_waiting_last(kept@, *on, later@, from@, past@, waiting@);
-        }
-        waiting
-    }
-
-    /// Every command of the selection that waits on one of `on`: read back from
-    /// them, found in one walk for all of the selection. Walked from each
-    /// entry for every candidate, it cost a walk of the selection per pair
+    /// The last, by identity, of the re-proposals that each command of the
+    /// selection waits on. Read back from them, the last first, each command
+    /// named once: one walk for all of the selection. Walked from each entry
+    /// for every candidate, it cost a walk of the selection per pair
     /// (task-d108).
     #[cfg_attr(verus_keep_ghost, verus_spec(r =>
         requires
             self.inv(),
             btree_set_inv(kept),
         ensures
-            btree_set_inv(&r),
-            forall|u: CommandId| #[trigger] self.on().selected(kept@, u)
-                ==> (r@.contains(u) <==> self.on().waits_for(kept@, u, on@)),
+            btree_map_inv(&r),
+            self.names_last(kept@, r@),
     ))]
-    fn waiting(
+    fn last_ones(
         &self,
         kept: &BTreeSet<CommandId>,
-        on: &[CommandId],
         counts: &impl Checks,
-    ) -> BTreeSet<CommandId> {
-        let mut from: Vec<CommandId> = Vec::new();
+    ) -> BTreeMap<CommandId, CommandId> {
+        let mut again: Vec<CommandId> = Vec::new();
+        let held = self.held.iter();
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            lemma_ascending(held.remaining());
+        }
         #[cfg_attr(verus_keep_ghost, verus_spec(iter =>
             invariant
-                iter.seq().unref() == on@,
+                iter.seq().unref().to_set() == self.held@,
+                ascending(iter.seq().unref()),
                 self.inv(),
-                forall|u: CommandId| #[trigger] from@.contains(u)
-                    <==> self.under_one(on@.take(iter.index()), u),
+                btree_set_inv(kept),
+                forall|d: CommandId| #[trigger] again@.contains(d) <==> {
+                    &&& iter.seq().unref().take(iter.index()).to_set().contains(d)
+                    &&& self.on().again(kept@, d)
+                },
+                ascending(again@),
+                iter.index() == iter.seq().len()
+                    ==> iter.seq().unref().take(iter.index()).to_set() == self.held@,
         ))]
-        for d in on {
-            #[cfg(verus_keep_ghost)]
-            proof_decl! {
-                let ghost so_far = from@;
-            }
+        for d in held {
             #[cfg(verus_keep_ghost)]
             proof! {
-                self.lemma_under_next(on@, iter.index(), so_far);
+                lemma_read_next(iter.seq().unref(), iter.index());
+                lemma_push_contains(again@, *d);
+                lemma_ascending_next(iter.seq().unref(), iter.index(), again@);
             }
-            if let Some(under) = self.dependents.get(d) {
-                from.extend_from_slice(under);
+            counts.step();
+            if !self.selects(kept, d) {
+                again.push(*d);
             }
+        }
+        let mut last: BTreeMap<CommandId, CommandId> = BTreeMap::new();
+        #[cfg(verus_keep_ghost)]
+        proof_decl! {
+            let ghost mut read: Seq<CommandId> = Seq::empty();
+        }
+        #[cfg_attr(verus_keep_ghost, verus_spec(
+            invariant
+                self.inv(),
+                btree_set_inv(kept),
+                btree_map_inv(&last),
+                ascending(again@),
+                forall|d: CommandId|
+                    #![trigger again@.contains(d)]
+                    #![trigger read.contains(d)]
+                    #![trigger self.on().again(kept@, d)]
+                    self.on().again(kept@, d) <==> again@.contains(d) || read.contains(d),
+                forall|d: CommandId, x: CommandId| #[trigger] again@.contains(d)
+                    && #[trigger] read.contains(x) ==> later_than(x, d),
+                self.names_last_of(kept@, last@, read),
+                again@.len() > 0 ==> again@ =~= again@.drop_last().push(again@.last()),
+            ensures
+                again@.len() == 0,
+            decreases again@.len(),
+        ))]
+        while let Some(d) = again.pop() {
             #[cfg(verus_keep_ghost)]
             proof! {
-                assert(from@ =~= so_far + listed_under(self.dependents@, *d));
+                assert(again@.push(d).drop_last() =~= again@);
+                lemma_ascending_last(again@, d);
+                lemma_push_contains(again@, d);
+                lemma_push_contains(read, d);
+                assert(again@.push(d).contains(d));
+            }
+            self.name_waiting(kept, &d, &mut last, counts);
+            #[cfg(verus_keep_ghost)]
+            proof! {
+                assert forall|c: CommandId, x: CommandId| #[trigger] again@.contains(c)
+                    && #[trigger] read.push(d).contains(x) implies later_than(x, c) by {
+                    assert(again@.push(d).contains(c));
+                }
+                read = read.push(d);
             }
         }
         #[cfg(verus_keep_ghost)]
         proof! {
-            assert(on@.take(on@.len() as int) =~= on@);
-            self.lemma_waiting(kept@, on@, from@);
+            self.lemma_named_last(kept@, last@, read);
         }
-        self.reached(kept, Through::Dependents, &from, counts)
+        last
+    }
+
+    /// Names the re-proposal `d` as the last of each command of the selection
+    /// that waits on it and is not named yet.
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        requires
+            self.inv(),
+            btree_set_inv(kept),
+            btree_map_inv(old(last)),
+        ensures
+            btree_map_inv(final(last)),
+            forall|read: Seq<CommandId>| #[trigger] self.names_last_of(kept@, old(last)@, read)
+                && (forall|x: CommandId| #[trigger] read.contains(x) ==> later_than(x, *d))
+                ==> self.names_last_of(kept@, final(last)@, read.push(*d)),
+    ))]
+    fn name_waiting(
+        &self,
+        kept: &BTreeSet<CommandId>,
+        d: &CommandId,
+        last: &mut BTreeMap<CommandId, CommandId>,
+        counts: &impl Checks,
+    ) {
+        #[cfg(verus_keep_ghost)]
+        proof_decl! {
+            let ghost before = last@;
+        }
+        let mut stack: Vec<CommandId> = Vec::new();
+        if let Some(under) = self.dependents.get(d) {
+            stack.extend_from_slice(under);
+        }
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            assert(stack@ =~= listed_under(self.dependents@, *d));
+            self.lemma_naming_starts(kept@, before, *d);
+        }
+        #[cfg_attr(verus_keep_ghost, verus_spec(
+            invariant
+                self.inv(),
+                btree_set_inv(kept),
+                btree_map_inv(last),
+                self.naming(kept@, before, last@, *d, stack@),
+                stack@.len() > 0 ==> stack@ =~= stack@.drop_last().push(stack@.last()),
+            ensures
+                stack@.len() == 0,
+            decreases self.domain(Through::Dependents).difference(last@.dom()).len(), stack@.len(),
+        ))]
+        while let Some(u) = stack.pop() {
+            #[cfg(verus_keep_ghost)]
+            proof_decl! {
+                let ghost named = last@;
+                let ghost rest = stack@;
+            }
+            #[cfg(verus_keep_ghost)]
+            proof! {
+                assert(rest.push(u).drop_last() =~= rest);
+                self.lemma_naming_next(kept@, before, named, *d, rest, u);
+            }
+            counts.step();
+            if last.contains_key(&u) || !self.selects(kept, &u) {
+                continue;
+            }
+            last.insert(u, *d);
+            if let Some(under) = self.dependents.get(&u) {
+                stack.extend_from_slice(under);
+            }
+            #[cfg(verus_keep_ghost)]
+            proof! {
+                assert(stack@ =~= rest + listed_under(self.dependents@, u));
+            }
+        }
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            assert(stack@ =~= Seq::empty());
+            assert forall|read: Seq<CommandId>| #[trigger] self.names_last_of(kept@, before, read)
+                && (forall|x: CommandId| #[trigger] read.contains(x) ==> later_than(x, *d))
+                implies self.names_last_of(kept@, last@, read.push(*d)) by {
+                self.lemma_naming_ends(kept@, before, last@, *d, read);
+            }
+        }
     }
 
     /// Every command of the selection that waits on `on`.
@@ -1580,13 +1580,14 @@ impl<'a> Orders<'a> {
         on: &CommandId,
         counts: &impl Checks,
     ) -> BTreeSet<CommandId> {
-        let one = [*on];
         #[cfg(verus_keep_ghost)]
         proof! {
-            assert(one@ =~= seq![*on]);
-            self.on().lemma_waits_for_one(kept@, *on, one@);
+            self.lemma_waiting(kept@, *on);
         }
-        self.waiting(kept, &one, counts)
+        match self.dependents.get(on) {
+            Some(under) => self.reached(kept, Through::Dependents, under, counts),
+            None => BTreeSet::new(),
+        }
     }
 
     /// Every command a walk from `from` comes to.
@@ -1814,31 +1815,50 @@ impl<'a> Orders<'a> {
     }
 }
 
-/// Whether `found` has one of `among` other than `c`.
+/// Whether `a` and `b` share a command other than `c`. Reads the smaller one,
+/// so that few of many are not looked up many times over.
 #[cfg_attr(verus_keep_ghost, verus_spec(r =>
     requires
-        btree_set_inv(among),
-        btree_set_inv(found),
+        btree_set_inv(a),
+        btree_set_inv(b),
     ensures
-        r <==> exists|d: CommandId| #[trigger] among@.contains(d) && d != *c && found@.contains(d),
+        r <==> exists|d: CommandId| #[trigger] a@.contains(d) && d != *c && b@.contains(d),
 ))]
-fn any_other(among: &BTreeSet<CommandId>, c: &CommandId, found: &BTreeSet<CommandId>) -> bool {
+fn share_another(
+    a: &BTreeSet<CommandId>,
+    c: &CommandId,
+    b: &BTreeSet<CommandId>,
+    counts: &impl Checks,
+) -> bool {
+    let (few, many) = if a.len() <= b.len() { (a, b) } else { (b, a) };
     #[cfg_attr(verus_keep_ghost, verus_spec(iter =>
         invariant
-            iter.seq().unref().to_set() == among@,
-            btree_set_inv(found),
+            iter.seq().unref().to_set() == few@,
+            btree_set_inv(many),
+            few@ == a@ && many@ == b@ || few@ == b@ && many@ == a@,
             forall|d: CommandId| #[trigger] iter.seq().unref().take(iter.index()).to_set().contains(d)
-                ==> d == *c || !found@.contains(d),
+                ==> d == *c || !many@.contains(d),
             iter.index() == iter.seq().len()
-                ==> iter.seq().unref().take(iter.index()).to_set() == among@,
+                ==> iter.seq().unref().take(iter.index()).to_set() == few@,
     ))]
-    for d in among.iter() {
+    for d in few.iter() {
         #[cfg(verus_keep_ghost)]
         proof! {
             lemma_read_next(iter.seq().unref(), iter.index());
         }
-        if d != c && found.contains(d) {
+        counts.step();
+        if d != c && many.contains(d) {
+            #[cfg(verus_keep_ghost)]
+            proof! {
+                assert(a@.contains(*d) && b@.contains(*d));
+            }
             return true;
+        }
+    }
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        assert forall|d: CommandId| #[trigger] a@.contains(d) && d != *c implies !b@.contains(d) by {
+            assert(few@.contains(d) || !b@.contains(d));
         }
     }
     false
@@ -1880,19 +1900,6 @@ fn executed_after(
         }
     }
     false
-}
-
-/// Whether `a` is after `b` by identity.
-#[cfg_attr(verus_keep_ghost, verus_spec(r =>
-    ensures
-        r == later_than(*a, *b),
-))]
-fn is_after(a: &CommandId, b: &CommandId) -> bool {
-    #[cfg(verus_keep_ghost)]
-    proof! {
-        lemma_later(*a, *b);
-    }
-    matches!(a.cmp(b), Ordering::Greater)
 }
 
 /// Whether a key is in both.

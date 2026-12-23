@@ -162,16 +162,6 @@ impl<'a> Board<'a> {
         self.before(kept, d, x) && self.again(kept, d)
     }
 
-    /// The selection orders `x` after one of `on`.
-    pub open spec fn waits_for(
-        self,
-        kept: Set<CommandId>,
-        x: CommandId,
-        on: Seq<CommandId>,
-    ) -> bool {
-        exists|d: CommandId| #[trigger] on.contains(d) && self.before(kept, d, x)
-    }
-
     /// `d` is the last, by identity, that `x` waits on.
     pub open spec fn waits_last(self, kept: Set<CommandId>, x: CommandId, d: CommandId) -> bool {
         &&& self.waits_on(kept, x, d)
@@ -364,17 +354,6 @@ impl<'a> Board<'a> {
         lemma_later(a, b);
         assert(self.waits_on(kept, x, a) && self.waits_on(kept, x, b));
         assert(!later_than(a, b) && !later_than(b, a));
-    }
-
-    pub proof fn lemma_waits_for_one(self, kept: Set<CommandId>, on: CommandId, one: Seq<CommandId>)
-        requires
-            one == seq![on],
-        ensures
-            forall|u: CommandId| #[trigger]
-                self.waits_for(kept, u, one) <==> self.before(kept, on, u),
-    {
-        assert(one[0] == on);
-        assert(one.contains(on));
     }
 }
 
@@ -740,19 +719,67 @@ impl<'a> Orders<'a> {
         )
     }
 
-    /// Each command waited on last that was asked for has its answer.
+    /// `last` names the last re-proposal of each, once asked for.
     pub(super) open spec fn found_last(
         self,
         kept: Set<CommandId>,
-        last: Map<CommandId, BTreeSet<CommandId>>,
+        last: Option<BTreeMap<CommandId, CommandId>>,
     ) -> bool {
-        forall|on: CommandId| #[trigger]
-            last.contains_key(on) ==> btree_set_inv(&last[on]) && forall|u: CommandId| #[trigger]
-                self.on().selected(kept, u) ==> (last[on]@.contains(u) <==> self.on().waits_last(
-                    kept,
-                    u,
-                    on,
-                ))
+        last matches Some(last) ==> btree_map_inv(&last) && self.names_last(kept, last@)
+    }
+
+    /// `last` names the last re-proposal that each command of the selection
+    /// waits on.
+    pub(super) open spec fn names_last(
+        self,
+        kept: Set<CommandId>,
+        last: Map<CommandId, CommandId>,
+    ) -> bool {
+        &&& forall|u: CommandId| #[trigger]
+            last.contains_key(u) ==> self.on().waits_last(kept, u, last[u])
+        &&& forall|u: CommandId, d: CommandId| #[trigger]
+            self.on().waits_on(kept, u, d) ==> last.contains_key(u)
+    }
+
+    /// `last` names the last of `read` that each command waits on.
+    pub(super) open spec fn names_last_of(
+        self,
+        kept: Set<CommandId>,
+        last: Map<CommandId, CommandId>,
+        read: Seq<CommandId>,
+    ) -> bool {
+        &&& forall|u: CommandId| #[trigger]
+            last.contains_key(u) ==> read.contains(last[u]) && self.on().before(kept, last[u], u)
+        &&& forall|u: CommandId, d: CommandId|
+            #![trigger self.on().before(kept, d, u), read.contains(d)]
+            read.contains(d) && self.on().before(kept, d, u) ==> last.contains_key(u)
+                && !later_than(d, last[u])
+    }
+
+    /// `last` is `before` with `d` named for some that wait on it, and `stack`
+    /// has the rest of what depends on `d` and on those.
+    pub(super) open spec fn naming(
+        self,
+        kept: Set<CommandId>,
+        before: Map<CommandId, CommandId>,
+        last: Map<CommandId, CommandId>,
+        d: CommandId,
+        stack: Seq<CommandId>,
+    ) -> bool {
+        &&& forall|u: CommandId| #[trigger]
+            before.contains_key(u) ==> last.contains_key(u) && last[u] == before[u]
+        &&& forall|u: CommandId| #[trigger]
+            last.contains_key(u) && !before.contains_key(u) ==> last[u] == d && self.on().before(
+                kept,
+                d,
+                u,
+            )
+        &&& forall|u: CommandId| #[trigger]
+            stack.contains(u) && self.on().selected(kept, u) ==> self.on().before(kept, d, u)
+        &&& forall|x: CommandId, y: CommandId| #[trigger]
+            listed_under(self.dependents@, x).contains(y) && self.on().selected(kept, y) && (x == d
+                || last.contains_key(x) && !before.contains_key(x)) ==> last.contains_key(y)
+                || stack.contains(y)
     }
 
     /// `d` is one of `read` that the member of report `m` forgot, and an entry
@@ -780,12 +807,6 @@ impl<'a> Orders<'a> {
             found.contains(a) <==> exists|d: CommandId| #[trigger]
                 executed.contains(d) && !self.on().records[m].contains_key(d)
                     && self.entries@.contains_key(d) && self.on().before(kept, a, d)
-    }
-
-    /// `u` is listed under one of `on`.
-    pub(super) open spec fn under_one(self, on: Seq<CommandId>, u: CommandId) -> bool {
-        exists|d: CommandId| #[trigger]
-            on.contains(d) && listed_under(self.dependents@, d).contains(u)
     }
 
     pub(super) proof fn lemma_candidate(self, c: CommandId)
@@ -883,65 +904,44 @@ impl<'a> Orders<'a> {
         }
     }
 
-    /// The next of the commands waited on is read.
-    pub(super) proof fn lemma_under_next(self, on: Seq<CommandId>, i: int, from: Seq<CommandId>)
-        requires
-            0 <= i < on.len(),
-            forall|u: CommandId| #[trigger] from.contains(u) <==> self.under_one(on.take(i), u),
-        ensures
-            forall|u: CommandId| #[trigger]
-                (from + listed_under(self.dependents@, on[i])).contains(u) <==> self.under_one(
-                    on.take(i + 1),
-                    u,
-                ),
-            forall|u: CommandId| #[trigger]
-                self.under_one(on.take(i + 1), u) <==> from.contains(u) || listed_under(
-                    self.dependents@,
-                    on[i],
-                ).contains(u),
-    {
-        let under = listed_under(self.dependents@, on[i]);
-        let more = on.take(i + 1);
-        assert(more =~= on.take(i).push(on[i]));
-        lemma_push_contains(on.take(i), on[i]);
-        assert forall|u: CommandId| #[trigger]
-            self.under_one(more, u) <==> from.contains(u) || under.contains(u) by {
-            if from.contains(u) {
-                let d = choose|d: CommandId| #[trigger]
-                    on.take(i).contains(d) && listed_under(self.dependents@, d).contains(u);
-                assert(more.contains(d));
-            }
-            if under.contains(u) {
-                assert(more.contains(on[i]));
-            }
-        }
-        assert forall|u: CommandId| #[trigger]
-            (from + under).contains(u) <==> self.under_one(more, u) by {
-            lemma_joined(from, under, u);
-        }
-    }
-
-    /// The walk back from the commands under `on` comes to what waits on them.
-    pub(super) proof fn lemma_waiting(
-        self,
-        kept: Set<CommandId>,
-        on: Seq<CommandId>,
-        from: Seq<CommandId>,
-    )
+    /// A command of the selection is listed under what it depends on.
+    pub(super) proof fn lemma_under(self, kept: Set<CommandId>, d: CommandId, u: CommandId)
         requires
             self.inv(),
-            forall|u: CommandId| #[trigger] from.contains(u) <==> self.under_one(on, u),
+            self.on().selected(kept, u),
+        ensures
+            listed_under(self.dependents@, d).contains(u) <==> leads(
+                self.on().selection(kept),
+                u,
+                d,
+            ),
+    {
+        let all = all_deps(self.entries@, *self.fast);
+        assert(all(u) == self.on().selection(kept)(u));
+        assert(listed_under(self.dependents@, d).contains(u) <==> all(u) is Some && all(
+            u,
+        )->0.contains(d));
+    }
+
+    /// The walk back from the commands under `on` comes to what waits on it.
+    pub(super) proof fn lemma_waiting(self, kept: Set<CommandId>, on: CommandId)
+        requires
+            self.inv(),
         ensures
             forall|u: CommandId| #[trigger]
                 self.on().selected(kept, u) ==> (reachable(
                     self.graph(kept, Through::Dependents),
-                    from,
+                    listed_under(self.dependents@, on),
                     u,
-                ) <==> self.on().waits_for(kept, u, on)),
+                ) <==> self.on().before(kept, on, u)),
+            !self.dependents@.contains_key(on) ==> forall|u: CommandId| #[trigger]
+                self.on().selected(kept, u) ==> !self.on().before(kept, on, u),
     {
         let selection = self.on().selection(kept);
         let back = self.back(kept);
-        let all = all_deps(self.entries@, *self.fast);
+        let first = listed_under(self.dependents@, on);
+        let one = seq![on];
+        assert(one[0] == on);
         assert(goes_back(selection, back)) by {
             assert forall|x: CommandId, y: CommandId|
                 #![trigger leads(back, x, y)]
@@ -951,33 +951,213 @@ impl<'a> Orders<'a> {
                 y,
                 x,
             )) by {
-                assert(all(y) == selection(y));
-                assert(listed_under(self.dependents@, x).contains(y) <==> leads(selection, y, x));
+                self.lemma_under(kept, x, y);
             }
         }
-        assert(starts_back(selection, on, from)) by {
-            assert forall|x: CommandId| selection(x) is Some implies (#[trigger] from.contains(x)
-                <==> exists|d: CommandId| #[trigger] on.contains(d) && leads(selection, x, d)) by {
-                assert(all(x) == selection(x));
-                if from.contains(x) {
-                    let d = choose|d: CommandId| #[trigger]
-                        on.contains(d) && listed_under(self.dependents@, d).contains(x);
-                    assert(leads(selection, x, d));
-                }
-                if exists|d: CommandId| #[trigger] on.contains(d) && leads(selection, x, d) {
-                    let d = choose|d: CommandId| #[trigger]
-                        on.contains(d) && leads(selection, x, d);
-                    assert(listed_under(self.dependents@, d).contains(x));
-                    assert(self.under_one(on, x));
-                }
+        assert(starts_back(selection, one, first)) by {
+            assert forall|x: CommandId| selection(x) is Some implies (#[trigger] first.contains(x)
+                <==> exists|d: CommandId| #[trigger] one.contains(d) && leads(selection, x, d)) by {
+                self.lemma_under(kept, on, x);
+                assert(one.contains(on));
             }
         }
         assert forall|u: CommandId| #[trigger] self.on().selected(kept, u) implies (reachable(
             back,
-            from,
+            first,
             u,
-        ) <==> self.on().waits_for(kept, u, on)) by {
-            lemma_walk_back(selection, back, from, on, u);
+        ) <==> self.on().before(kept, on, u)) && (!self.dependents@.contains_key(on)
+            ==> !self.on().before(kept, on, u)) by {
+            lemma_walk_back(selection, back, first, one, u);
+            assert(one.contains(on));
+            if !self.dependents@.contains_key(on) && reachable(back, first, u) {
+                let walk = choose|walk: Seq<CommandId>| #[trigger]
+                    is_walk(back, first, walk) && walk.last() == u;
+                assert(first.contains(walk[0]));
+            }
+        }
+    }
+
+    pub(super) proof fn lemma_naming_starts(
+        self,
+        kept: Set<CommandId>,
+        before: Map<CommandId, CommandId>,
+        d: CommandId,
+    )
+        requires
+            self.inv(),
+        ensures
+            self.naming(kept, before, before, d, listed_under(self.dependents@, d)),
+    {
+        let selection = self.on().selection(kept);
+        assert forall|u: CommandId| #[trigger]
+            listed_under(self.dependents@, d).contains(u) && self.on().selected(
+                kept,
+                u,
+            ) implies self.on().before(kept, d, u) by {
+            self.lemma_under(kept, d, u);
+            lemma_reach_first(selection, selection(u)->0, d);
+        }
+    }
+
+    /// `u` came off the stack: it is passed over, or named, with what depends
+    /// on it on the stack.
+    pub(super) proof fn lemma_naming_next(
+        self,
+        kept: Set<CommandId>,
+        before: Map<CommandId, CommandId>,
+        last: Map<CommandId, CommandId>,
+        d: CommandId,
+        rest: Seq<CommandId>,
+        u: CommandId,
+    )
+        requires
+            self.inv(),
+            self.naming(kept, before, last, d, rest.push(u)),
+        ensures
+            last.contains_key(u) || !self.on().selected(kept, u) ==> self.naming(
+                kept,
+                before,
+                last,
+                d,
+                rest,
+            ),
+            !last.contains_key(u) && self.on().selected(kept, u) ==> self.naming(
+                kept,
+                before,
+                last.insert(u, d),
+                d,
+                rest + listed_under(self.dependents@, u),
+            ) && self.domain(Through::Dependents).difference(last.insert(u, d).dom()).len()
+                < self.domain(Through::Dependents).difference(last.dom()).len(),
+            rest + Seq::<CommandId>::empty() == rest,
+    {
+        lemma_push_contains(rest, u);
+        assert(rest + Seq::<CommandId>::empty() =~= rest);
+        assert forall|x: CommandId| #[trigger]
+            rest.contains(x) && self.on().selected(kept, x) implies self.on().before(
+            kept,
+            d,
+            x,
+        ) by {
+            assert(rest.push(u).contains(x));
+        }
+        assert forall|x: CommandId, y: CommandId| #[trigger]
+            listed_under(self.dependents@, x).contains(y) && self.on().selected(kept, y) && (x == d
+                || last.contains_key(x) && !before.contains_key(x)) implies last.contains_key(y)
+            || rest.contains(y) || y == u by {
+            assert(rest.push(u).contains(y) || last.contains_key(y));
+        }
+        if !last.contains_key(u) && self.on().selected(kept, u) {
+            let selection = self.on().selection(kept);
+            let under = listed_under(self.dependents@, u);
+            let next = last.insert(u, d);
+            assert forall|x: CommandId| #[trigger]
+                (rest + under).contains(x) <==> rest.contains(x) || under.contains(x) by {
+                lemma_joined(rest, under, x);
+            }
+            assert forall|x: CommandId| #[trigger]
+                (rest + under).contains(x) && self.on().selected(kept, x) implies self.on().before(
+                kept,
+                d,
+                x,
+            ) by {
+                if under.contains(x) {
+                    assert(rest.push(u).contains(u));
+                    self.lemma_under(kept, u, x);
+                    lemma_reach_before(selection, selection(x)->0, u, d);
+                }
+            }
+            assert forall|x: CommandId, y: CommandId| #[trigger]
+                listed_under(self.dependents@, x).contains(y) && self.on().selected(kept, y) && (x
+                    == d || next.contains_key(x) && !before.contains_key(
+                    x,
+                )) implies next.contains_key(y) || (rest + under).contains(y) by {
+                assert((rest + under).contains(y) <==> rest.contains(y) || under.contains(y));
+            }
+            assert(rest.push(u).contains(u));
+            assert(self.on().before(kept, d, u));
+            assert(self.naming(kept, before, next, d, rest + under));
+            let all = self.domain(Through::Dependents);
+            assert(all.contains(u));
+            assert(all.difference(next.dom()) =~= all.difference(last.dom()).remove(u));
+        }
+    }
+
+    pub(super) proof fn lemma_naming_ends(
+        self,
+        kept: Set<CommandId>,
+        before: Map<CommandId, CommandId>,
+        last: Map<CommandId, CommandId>,
+        d: CommandId,
+        read: Seq<CommandId>,
+    )
+        requires
+            self.inv(),
+            self.names_last_of(kept, before, read),
+            self.naming(kept, before, last, d, Seq::empty()),
+            forall|x: CommandId| #[trigger] read.contains(x) ==> later_than(x, d),
+        ensures
+            self.names_last_of(kept, last, read.push(d)),
+    {
+        let selection = self.on().selection(kept);
+        lemma_push_contains(read, d);
+        // Whatever depends on one that is named is named.
+        assert forall|x: CommandId, y: CommandId| #[trigger]
+            leads(selection, y, x) && (x == d || last.contains_key(x)) implies last.contains_key(
+            y,
+        ) by {
+            self.lemma_under(kept, x, y);
+            if x != d && before.contains_key(x) {
+                let by = before[x];
+                lemma_reach_before(selection, selection(y)->0, x, by);
+                assert(self.on().before(kept, by, y));
+            }
+        }
+        assert forall|u: CommandId, x: CommandId|
+            #![trigger self.on().before(kept, x, u), read.push(d).contains(x)]
+            read.push(d).contains(x) && self.on().before(kept, x, u) implies last.contains_key(u)
+            && !later_than(x, last[u]) by {
+            if read.contains(x) {
+                assert(before.contains_key(u));
+            } else {
+                let walk = choose|walk: Seq<CommandId>| #[trigger]
+                    is_walk(selection, selection(u)->0, walk) && walk.last() == d;
+                lemma_all_named(selection, last.dom(), d, u, walk);
+                lemma_later(d, last[u]);
+                lemma_later(last[u], d);
+            }
+        }
+    }
+
+    pub(super) proof fn lemma_named_last(
+        self,
+        kept: Set<CommandId>,
+        last: Map<CommandId, CommandId>,
+        read: Seq<CommandId>,
+    )
+        requires
+            self.names_last_of(kept, last, read),
+            forall|d: CommandId|
+                #![trigger read.contains(d)]
+                #![trigger self.on().again(kept, d)]
+                self.on().again(kept, d) <==> read.contains(d),
+        ensures
+            self.names_last(kept, last),
+    {
+        assert forall|u: CommandId| #[trigger] last.contains_key(u) implies self.on().waits_last(
+            kept,
+            u,
+            last[u],
+        ) by {
+            assert(read.contains(last[u]));
+            assert forall|d: CommandId| #[trigger]
+                self.on().waits_on(kept, u, d) implies !later_than(d, last[u]) by {
+                assert(read.contains(d));
+            }
+        }
+        assert forall|u: CommandId, d: CommandId| #[trigger]
+            self.on().waits_on(kept, u, d) implies last.contains_key(u) by {
+            assert(read.contains(d));
         }
     }
 
@@ -1073,59 +1253,6 @@ impl<'a> Orders<'a> {
             }
         }
     }
-
-    pub(super) proof fn lemma_waiting_last(
-        self,
-        kept: Set<CommandId>,
-        on: CommandId,
-        later: Seq<CommandId>,
-        from: Set<CommandId>,
-        past: Set<CommandId>,
-        waiting: Set<CommandId>,
-    )
-        requires
-            self.on().again(kept, on),
-            forall|d: CommandId| #[trigger]
-                later.contains(d) <==> later_than(d, on) && self.on().again(kept, d),
-            forall|u: CommandId| #[trigger]
-                self.on().selected(kept, u) ==> (from.contains(u) <==> self.on().before(
-                    kept,
-                    on,
-                    u,
-                )),
-            forall|u: CommandId| #[trigger]
-                self.on().selected(kept, u) ==> (past.contains(u) <==> self.on().waits_for(
-                    kept,
-                    u,
-                    later,
-                )),
-            forall|u: CommandId| #[trigger]
-                waiting.contains(u) <==> !past.contains(u) && from.contains(u),
-        ensures
-            forall|u: CommandId| #[trigger]
-                self.on().selected(kept, u) ==> (waiting.contains(u) <==> self.on().waits_last(
-                    kept,
-                    u,
-                    on,
-                )),
-    {
-        assert forall|u: CommandId| #[trigger] self.on().selected(kept, u) implies (
-        waiting.contains(u) <==> self.on().waits_last(kept, u, on)) by {
-            if self.on().waits_for(kept, u, later) {
-                let d = choose|d: CommandId| #[trigger]
-                    later.contains(d) && self.on().before(kept, d, u);
-                assert(self.on().waits_on(kept, u, d));
-            }
-            if !self.on().waits_for(kept, u, later) {
-                assert forall|d: CommandId| #[trigger]
-                    self.on().waits_on(kept, u, d) implies !later_than(d, on) by {
-                    if later_than(d, on) {
-                        assert(later.contains(d));
-                    }
-                }
-            }
-        }
-    }
 }
 
 /// Every command `kept` holds may be kept, so this is what the check leaves.
@@ -1179,6 +1306,112 @@ pub proof fn lemma_read_next(listed: Seq<CommandId>, i: int)
     lemma_take_next(listed, i);
     if i + 1 == listed.len() {
         assert(listed.take(i + 1) =~= listed);
+    }
+}
+
+/// Each is later than those before it.
+pub open spec fn ascending(listed: Seq<CommandId>) -> bool {
+    forall|i: int, j: int|
+        #![trigger listed[i], listed[j]]
+        0 <= i < j < listed.len() ==> later_than(listed[j], listed[i])
+}
+
+/// What `iter` says of a set.
+pub proof fn lemma_ascending(listed: Seq<&CommandId>)
+    requires
+        increasing_seq(listed),
+    ensures
+        ascending(listed.unref()),
+{
+    broadcast use vstd::laws_cmp::group_laws_cmp;
+
+    assert(obeys_cmp::<CommandId>());
+    assert(obeys_cmp::<&CommandId>());
+    let all = listed.unref();
+    assert forall|i: int, j: int|
+        #![trigger all[i], all[j]]
+        0 <= i < j < all.len() implies later_than(all[j], all[i]) by {
+        assert(<&CommandId as OrdSpec>::cmp_spec(&listed[i], &listed[j]) is Less);
+        assert(<CommandId as OrdSpec>::cmp_spec(listed[i], listed[j]) is Less);
+        lemma_later(all[i], all[j]);
+    }
+}
+
+/// The next of `listed` is later than some of those before it.
+pub proof fn lemma_ascending_next(listed: Seq<CommandId>, i: int, some: Seq<CommandId>)
+    requires
+        0 <= i < listed.len(),
+        ascending(listed),
+        ascending(some),
+        forall|c: CommandId| #[trigger] some.contains(c) ==> listed.take(i).to_set().contains(c),
+    ensures
+        ascending(some.push(listed[i])),
+{
+    let more = some.push(listed[i]);
+    assert forall|a: int, b: int|
+        #![trigger more[a], more[b]]
+        0 <= a < b < more.len() implies later_than(more[b], more[a]) by {
+        assert(more[a] == some[a]);
+        if b < some.len() {
+            assert(more[b] == some[b]);
+        } else {
+            assert(some.contains(some[a]));
+            assert(listed.take(i).contains(some[a]));
+            let k = choose|k: int| 0 <= k < i && listed.take(i)[k] == some[a];
+            assert(listed[k] == some[a]);
+        }
+    }
+}
+
+/// The last is later than the rest.
+pub proof fn lemma_ascending_last(rest: Seq<CommandId>, last: CommandId)
+    requires
+        ascending(rest.push(last)),
+    ensures
+        ascending(rest),
+        forall|c: CommandId| #[trigger] rest.contains(c) ==> later_than(last, c),
+{
+    let all = rest.push(last);
+    assert forall|i: int, j: int|
+        #![trigger rest[i], rest[j]]
+        0 <= i < j < rest.len() implies later_than(rest[j], rest[i]) by {
+        assert(all[i] == rest[i] && all[j] == rest[j]);
+    }
+    assert forall|c: CommandId| #[trigger] rest.contains(c) implies later_than(last, c) by {
+        let i = choose|i: int| 0 <= i < rest.len() && rest[i] == c;
+        assert(all[i] == c && all[rest.len() as int] == last);
+    }
+}
+
+/// Where whatever depends on `d` or on one of `named` is one of them, so is
+/// each that a walk leads from to `d`.
+proof fn lemma_all_named(
+    selection: Graph,
+    named: Set<CommandId>,
+    d: CommandId,
+    u: CommandId,
+    walk: Seq<CommandId>,
+)
+    requires
+        selection(u) is Some,
+        is_walk(selection, selection(u)->0, walk),
+        walk.last() == d,
+        forall|x: CommandId, y: CommandId| #[trigger]
+            leads(selection, y, x) && (x == d || named.contains(x)) ==> named.contains(y),
+    ensures
+        named.contains(u),
+    decreases walk.len(),
+{
+    let x = walk[0];
+    assert(leads(selection, u, x));
+    if walk.len() > 1 {
+        let rest = walk.skip(1);
+        assert(follows(selection, walk, 1));
+        assert forall|i: int| 0 < i < rest.len() implies #[trigger] follows(selection, rest, i) by {
+            assert(follows(selection, walk, i + 1));
+        }
+        assert(is_walk(selection, selection(x)->0, rest));
+        lemma_all_named(selection, named, d, x, rest);
     }
 }
 

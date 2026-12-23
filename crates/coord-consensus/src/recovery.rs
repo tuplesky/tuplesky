@@ -2805,7 +2805,7 @@ fn alike(e: &ReportEntry, other: &ReportEntry) -> bool {
         btree_set_inv(a),
         btree_set_inv(b),
     ensures
-        r ==> a@ == b@,
+        r == (a@ == b@),
 ))]
 fn same_voters(a: &BTreeSet<ReplicaId>, b: &BTreeSet<ReplicaId>) -> bool {
     if a.len() != b.len() {
@@ -2819,6 +2819,11 @@ fn same_voters(a: &BTreeSet<ReplicaId>, b: &BTreeSet<ReplicaId>) -> bool {
     ))]
     for v in a.iter() {
         if !b.contains(v) {
+            #[cfg(verus_keep_ghost)]
+            proof! {
+                assert(iter.seq().unref()[iter.index()] == *v);
+                assert(a@.contains(*v));
+            }
             return false;
         }
     }
@@ -2839,6 +2844,8 @@ fn same_voters(a: &BTreeSet<ReplicaId>, b: &BTreeSet<ReplicaId>) -> bool {
             None => !config@.voters.contains(source_ballot.leader)
                 || source_ballot.epoch != config@.epoch,
         },
+        known matches Some(c) ==> c@.ballot == source_ballot && c@.epoch == config@.epoch
+            && c@.voters == config@.voters ==> r == Some(c),
 ))]
 fn of_source(
     config: &BallotConfiguration,
@@ -4567,11 +4574,77 @@ mod tests {
         )
     }
 
+    /// The steps grow no faster than the candidates where each fails and
+    /// follows few commands (Astra on #442). Which failing candidate follows
+    /// another was looked for among all of them, once for each, and no step
+    /// counted it.
+    #[test]
+    fn many_dropped_candidates_are_not_each_looked_for_in_the_others() {
+        let steps = [125, 250, 500, 1_000].map(|dropped| {
+            let (steps, reproposed, _) = dropped_work(2, dropped);
+            assert_eq!(reproposed as u64, dropped, "every candidate dropped");
+            steps
+        });
+        assert!(steps.windows(2).all(|s| s[1] <= 2 * s[0]), "{steps:?}");
+    }
+
+    /// Nor where each candidate waits last on a re-proposal of its own: what
+    /// waits last on each is found in one walk for all of them, not in one
+    /// for each.
+    #[test]
+    fn candidates_that_wait_on_a_re_proposal_each_share_one_walk() {
+        let work = |candidates: u64| {
+            let epoch = ConfigurationEpoch::new(1).unwrap();
+            let voters: BTreeSet<ReplicaId> = (0..3).map(r).collect();
+            let source =
+                BallotConfiguration::c2_default(epoch, ballot(0, 0), voters.clone()).unwrap();
+            let member = (1u8..3)
+                .find(|v| source.fast_set().contains(&r(*v)))
+                .unwrap();
+            let config =
+                BallotConfiguration::c2_default(epoch, ballot(1, 3 - member), voters).unwrap();
+            // Every command on key 0.
+            let (again, candidate) = (|i: u64| 5 * i, |i: u64| 5 * (candidates + i));
+            let mut entries = Vec::new();
+            for i in 0..candidates {
+                // No vote: its payload has not arrived.
+                let mut held = entry(again(i), Phase::PreAccept, Vec::new(), 1);
+                held.payload_present = false;
+                entries.push(held);
+                let deps = alloc::vec![id(again(i))];
+                entries.push(entry(candidate(i), Phase::PreAccept, deps, 1));
+            }
+            let report = |replica: u8, entries: Vec<ReportEntry>| RecoveryReport {
+                replica: r(replica),
+                ballot: ballot(1, 3 - member),
+                committed_ballot: ballot(0, 0),
+                entries,
+            };
+            let counts = SelectionCounts::default();
+            let decision = select_counted(
+                &config,
+                &[report(member, entries), report(3 - member, Vec::new())],
+                |_, _| false,
+                |_| None,
+                &|_: &CommandId| false,
+                SelectionRules::default(),
+                false,
+                &counts,
+            )
+            .unwrap();
+            assert_eq!(decision.entries.len() as u64, candidates, "all kept");
+            assert_eq!(decision.reproposed.len() as u64, candidates);
+            counts.work.get()
+        };
+        let steps = [125, 250, 500, 1_000].map(work);
+        assert!(steps.windows(2).all(|s| s[1] <= 2 * s[0]), "{steps:?}");
+    }
+
     /// The counting walk's steps are the selection's work (#309 review).
     /// In its worst shape the walk reads the whole chain once a dropped
     /// candidate, `accepted + 1` steps; the order check already reads it
-    /// about nine times a candidate there (68,954 steps at 250 accepted
-    /// and 30 dropped without the walk, 76,484 with it). The steps grow
+    /// about nine times a candidate there (69,854 steps at 250 accepted
+    /// and 30 dropped without the walk, 77,384 with it). The steps grow
     /// linearly in the commands reported, under a bound of sixteen walks
     /// of the selection a candidate. (At 2,000 accepted the selection
     /// passes [`MAX_REPORT_ENTRIES`] and re-proposes none of them.)
@@ -4589,13 +4662,13 @@ mod tests {
                 "{steps} steps over {accepted} accepted, bound {bound}"
             );
             // The walk's own steps, pinned (#310 review): the order check
-            // takes 68,954 here, and each dropped candidate's walk reads
+            // takes 69,854 here, and each dropped candidate's walk reads
             // the chain once, `accepted + 1` steps. Left uncounted, the
             // bounds above still hold.
             if accepted == 250 {
                 assert_eq!(
                     steps,
-                    68_954 + DROPPED * (accepted + 1),
+                    69_854 + DROPPED * (accepted + 1),
                     "the counting walk's steps over {accepted} accepted"
                 );
             }

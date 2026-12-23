@@ -2204,9 +2204,9 @@ name = "order-itself-is-another"
 what = "a failing candidate on a cycle is behind itself"
 crate = "coord-consensus"
 file = "recovery/order.rs"
-old = "        if d != c && found.contains(d) {"
-new = "        if found.contains(d) {"
-fails = ["recovery::order::any_other"]
+old = "        if d != c && many.contains(d) {"
+new = "        if many.contains(d) {"
+fails = ["recovery::order::share_another"]
 
 [[mutant]]
 name = "order-an-entry-awaited"
@@ -2303,27 +2303,45 @@ name = "order-beside-passes"
 what = "an entry that waits last on the same command proposed again is passed over"
 crate = "coord-consensus"
 file = "recovery/order.rs"
-old = "            if beside.contains(a)\n                && !following"
+old = "            if beside\n                && !following"
 new = "            if false\n                && !following"
 fails = ["recovery::order::Orders::beside_the_reproposals"]
 
 [[mutant]]
-name = "order-waits-on-what-nobody-holds"
-what = "a command that no report holds is one the candidate waits on"
+name = "order-waits-on-an-entry"
+what = "a command of the selection is one that others wait on as proposed again"
 crate = "coord-consensus"
 file = "recovery/order.rs"
-old = "            if self.selects(kept, d) || !self.held.contains(d) {"
-new = "            if self.selects(kept, d) {"
-fails = ["recovery::order::Orders::last_of"]
+old = "            if !self.selects(kept, d) {\n                again.push(*d);\n            }\n"
+new = "            again.push(*d);\n"
+fails = ["recovery::order::Orders::last_ones"]
 
 [[mutant]]
 name = "order-waits-on-a-later-one"
 what = "an entry that waits on a later command too waits last on this one"
 crate = "coord-consensus"
 file = "recovery/order.rs"
-old = "            if !past.contains(u) {\n                waiting.insert(*u);\n            }\n"
-new = "            waiting.insert(*u);\n"
-fails = ["recovery::order::Orders::waiting_last"]
+old = "            if last.contains_key(&u) || !self.selects(kept, &u) {"
+new = "            if last.get(&u) == Some(d) || !self.selects(kept, &u) {"
+fails = ["recovery::order::Orders::name_waiting"]
+
+[[mutant]]
+name = "order-waits-on-nothing-further"
+what = "a command that waits on a re-proposal through another is not named as waiting"
+crate = "coord-consensus"
+file = "recovery/order.rs"
+old = "            if let Some(under) = self.dependents.get(&u) {"
+new = "            if let Some(under) = None::<&Vec<CommandId>> {"
+fails = ["recovery::order::Orders::name_waiting"]
+
+[[mutant]]
+name = "source-configuration-ignored"
+what = "the source ballot's own configuration is not read where it is known"
+crate = "coord-consensus"
+file = "recovery.rs"
+old = "    match known {\n"
+new = "    match None::<BallotConfiguration> {\n"
+fails = ["recovery::of_source"]
 
 [[mutant]]
 name = "order-walk-stops-at-once"
