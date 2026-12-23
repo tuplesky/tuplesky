@@ -158,4 +158,26 @@ D34On == D34Shape
 \* Node 2's acknowledgement carries the leader's path, not its dependencies.
 PathAlike == step = 10 => rpath[2][2] = ppath[1][2] /\ rec[2][2].deps # pdeps[1][2]
 NotLearned == Done => facks[1][2] = {} /\ ~ENABLED FastCommit(1, 2)
+
+(***************************************************************************)
+(* The member's walk at a COMMIT entry, seed 4/3/720's shape (Astra on    *)
+(* #438). The member holds f (2) under its own dependency e (1), which no *)
+(* ballot decided; the selection holds f at COMMIT under b (3), on the    *)
+(* same path. Task-d78 stops the walk at f; without it the walk reads     *)
+(* the member's record and reaches e, as before task-d78, not the         *)
+(* selection's b (task-d123's walk takes an acceptance only).             *)
+(***************************************************************************)
+Px720 ==
+    [m |-> 1, e |-> {2, 3}, ec |-> {2, 3},
+     ed |-> [d \in 1..3 |-> IF d = 2 THEN {3} ELSE {}],
+     ep |-> [d \in 1..3 |-> IF d = 2 THEN <<6>> ELSE <<>>],
+     fb |-> {}, hu |-> {1},
+     mph |-> [d \in 1..3 |-> IF d = 1 THEN PRE ELSE IF d = 2 THEN ACC ELSE NONE],
+     md |-> [d \in 1..3 |-> IF d = 2 THEN {1} ELSE {}],
+     mp |-> [d \in 1..3 |-> IF d = 2 THEN <<6>> ELSE <<>>],
+     ch |-> {}, x |-> <<>>]
+MExpAtCommit == MExp(Px720, 2) = IF Fix("d78") THEN {} ELSE {1}
+\* @type: Seq({a: Str, v: Int, w: Int, b: Int, c: Int, q: Set(Int)});
+NoSteps == SubSeq(FastRecovered, 1, 0)
+
 ================================================================================

@@ -808,7 +808,7 @@ parallel = true
 minutes = 60
 expect = "holds"
 
-# Calibration's search for task-d71's order check: `fast`'s bound with it off holds
+# Calibration's search for task-d71's two exceptions to the order check: `fast`'s bound with them off holds
 # (seeds not reached; their shapes need a third command).
 [[check]]
 name = "find-d71"
@@ -1100,3 +1100,19 @@ tool = "tlc"
 module = "Fast"
 config = "witness/d34-on.cfg"
 expect = "violates:NotDone"
+
+[[check]]
+name = "mexp-d78-on"
+set = "pr"
+tool = "tlc"
+module = "Fast"
+config = "witness/mexp-d78-on.cfg"
+expect = "holds"
+
+[[check]]
+name = "mexp-d78-off"
+set = "pr"
+tool = "tlc"
+module = "Fast"
+config = "witness/mexp-d78-off.cfg"
+expect = "holds"

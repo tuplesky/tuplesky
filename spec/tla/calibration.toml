@@ -332,10 +332,10 @@ seed = 822
 observable = "a fast candidate dropped"
 fix = "task-d71"
 model = "not reached"
-why = "task-d71's order check (`OrderedAfterAdopted`: the selection's order, the member's records, the candidate's executed order) can be switched off; the shape needs two re-proposals the adopted command and the candidate wait on, past two commands"
+why = "the order check without task-d71's two exceptions (`\"d71\"`: a candidate and an adopted command waiting last on different re-proposals, and the candidate's executed order across what the member retired); the shape needs two re-proposals the adopted command and the candidate wait on, past two commands"
 witnesses = ["find-d71"]
 checker = "model and replay"
-result = "fix off: `find-d71` holds at 783,979 states (742,643 with it on: the rule keeps more candidates, none a second decision); fix on: `fast` holds"
+result = "fix off: `find-d71` holds at 742,643 states, the same states as with it on (neither exception is needed at two commands); fix on: `fast` holds"
 case = "d71"
 
 [[seed]]
@@ -390,10 +390,10 @@ seed = 11
 observable = "a member's closure cut"
 fix = "task-d71"
 model = "not reached"
-why = "task-d71's order check reads the candidate's executed order across what the member retired (`ExecBefore`); the shape needs a retired command between an adopted one and the candidate, past two commands"
+why = "the order check without task-d71's exception for the candidate's executed order across what the member retired (`ExecBefore`, off with `\"d71\"`); the shape needs a retired command between an adopted one and the candidate, past two commands"
 witnesses = ["find-d71"]
 checker = "model and replay"
-result = "fix off: `find-d71` holds at 783,979 states (742,643 with it on); fix on: `fast` holds"
+result = "fix off: `find-d71` holds at 742,643 states, the same as with it on; fix on: `fast` holds"
 case = "d71"
 
 [[seed]]
@@ -565,7 +565,7 @@ model = "not reached"
 why = "the shape needs a third command: the member's stale pre-acceptance of a command the selection holds at COMMIT names a command no ballot decided, behind the fast candidate; at two commands the switch changes no selection"
 witnesses = ["find-d78"]
 checker = "model and replay"
-result = "fix off: `find-d78` holds at 742,643 states, the same states as with it on (the walk through a COMMIT entry never reaches an undecided command at two commands); fix on: `fast` holds"
+result = "fix off: `find-d78` holds at 742,643 states, the same states as with it on (the walk through a COMMIT entry's member record never reaches an undecided command at two commands; `mexp-d78-off` / `-on` pin the walk at this shape); fix on: `fast` holds"
 case = "d78"
 
 [[seed]]

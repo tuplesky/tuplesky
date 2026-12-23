@@ -291,10 +291,11 @@ for the bounds; Apalache 0.63.0). CI's runner has 4 cores too.
 | `fast`: `Env` {fast}, task-d125 on, 2 commands, ballots 0-2, 11 steps | pr | holds (`Safety`, `Progress`) | 0.74M | 196 s |
 | `find-pf`: `fast`'s bound with the possible-fast rule off (`FixesOff` {"pf"}) | pr | violates `Safety` (a fast decision re-proposed, found unaided) | 733 when found | 2 s |
 | Fast-path scripts: a fast decision kept (`fast-kept`) and lost without the rule (`fast-lost`), two pre-acceptances out of order adopted in the member's order (`fast-reordered`); Astra's round 1 on #432: a kept pre-acceptance demoted (`pre-demoted`), an empty takeover (`empty-takeover`), a fast decision committed only where adopted (`fast-commit-adopted`), a duplicate synchronization (`duplicate-sync`) | pr | violates `Safety` for `fast-lost`; the others run to their end | 5 to 10 | 1 s each |
-| `find-d71`: `fast`'s bound with task-d71's order check off (`FixesOff` {"d71"}) | weekly | holds | 783,979 | 210 s |
-| `find-d78`: `fast`'s bound with task-d78's stop at a COMMIT entry off (`FixesOff` {"d78"}) | weekly | holds | 742,643 | 184 s |
-| `find-d123`: `fast`'s bound with task-d123's walk through an acceptance off (`FixesOff` {"d123"}) | weekly | holds | 742,643 | 202 s |
+| `find-d71`: `fast`'s bound with task-d71's two exceptions to the order check off (`FixesOff` {"d71"}) | weekly | holds | 742,643 | 192 s |
+| `find-d78`: `fast`'s bound with task-d78's stop at a COMMIT entry off (`FixesOff` {"d78"}) | weekly | holds | 742,643 | 206 s |
+| `find-d123`: `fast`'s bound with task-d123's walk through an acceptance off (`FixesOff` {"d123"}) | weekly | holds | 742,643 | 201 s |
 | `d34-off`, `d34-on`: task-d34's part 2 (seed 2/3/6), fix off and on | pr | violates `Safety`; runs to its end (`NotDone`) | 12; 11 | 2 s each |
+| `mexp-d78-off`, `mexp-d78-on`: the member's walk at a COMMIT entry (seed 4/3/720's shape) with task-d78 off and on | pr | holds (the walk reads `{e}` off, stops on) | 1 | 1 s each |
 | `find-wipe`: `deep`'s bound with `Env` {wipe} and the peer store on | pr | violates `Safety` (a voter wiped before any peer recorded its store: first contact, found unaided in 7 steps) | 0.02M when found | 3 s |
 | Wipe scripts: a wiped reporter (`wipe-reporter-on`, `-off`) and candidate (`wipe-candidate-on`, `-off`) whose store a peer recorded, a wiped reporter on first contact (`wipe-first-contact`), a late install after a refused reply (`late-install`), a wiped leader's bound ballot (`wiped-leader`) and the genesis leader wiped (`genesis-wipe`) | pr | holds, refused / violates `Safety` (both); violates `Safety`; the last three hold | 5 to 21 | 1 s each |
 | `reads`: `Env` {reads}, task-d125 on, 2 commands, ballots 0-2, 11 steps | pr | holds (`Safety` with `ReadsSeeAnswered`, `Progress`) | 1.18M | 148 s |
@@ -394,12 +395,16 @@ What the model does not reach is left to the Rust replay, as each entry's
     (`NoReproposalOfDecided`); `d34-on` runs to its end with nothing
     decided fast. `fast`'s bound with the fix off found the shape.
 - **Not reached (5).** The possible-fast rule's switches for task-d71's
-  order check (`"d71"`), task-d78's stop at a COMMIT entry (`"d78"`) and
-  task-d123's walk through an acceptance (`"d123"`): `find-d71`,
-  `find-d78` and `find-d123` (`fast`'s bound with each off, weekly) hold.
-  With `"d78"` or `"d123"` off the bound reaches the same 742,643 states
-  as with them on: at two commands the walk never meets a command it
-  would read differently. 4/3/720 (task-d78), 5/3/771 and 21/3/469
+  two exceptions to the order check (`"d71"`: a candidate and an adopted
+  command waiting last on different re-proposals, and the candidate's
+  executed order across what the member retired), task-d78's stop at a
+  COMMIT entry (`"d78"`: the walk reads the member's record there, not
+  the selection's, as `mexp-d78-off` / `-on` pin) and task-d123's walk
+  through an acceptance (`"d123"`): `find-d71`, `find-d78` and
+  `find-d123` (`fast`'s bound with each off, weekly) hold. Each reaches
+  the same 742,643 states as with it on: at two commands the rule never
+  meets a command it would read differently (Astra's round 1 on #438
+  narrowed the first two switches to what the old rules lacked). 4/3/720 (task-d78), 5/3/771 and 21/3/469
   (task-d123), 5/3/822 and 14/3/11 (task-d71) each need a third command
   behind the fast candidate. Three commands past ten steps is beyond a
   local run; the Rust replay keeps them.

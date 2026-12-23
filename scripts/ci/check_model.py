@@ -98,6 +98,16 @@ def cfg_settings(text: str) -> tuple[dict, list[str]]:
     return assignments(body)
 
 
+def cfg_invariants(text: str) -> list[str]:
+    """A TLC configuration's invariants, in the order TLC checks them
+    (comments out)."""
+    text = strip_comments(text)
+    sections = re.split(CFG_KEYWORDS, text)
+    heads = re.findall(CFG_KEYWORDS, text)
+    return [name for head, part in zip(heads, sections[1:]) if head.startswith("INVARIANT")
+            for name in re.findall(r"\w+", part)]
+
+
 def apalache_settings(module_text: str, cinit: str) -> tuple[dict, list[str]]:
     """An Apalache run's constants: its ConstInit, ``cinit == Constants(V)``,
     applied to the module's ``Constants(check) ==`` conjunction."""
@@ -186,6 +196,13 @@ def case_errors(checks: list[dict], read=lambda path: (SPEC / path).read_text(en
         # for a never-stuck check.
         if role == "on" and check["expect"] not in {"holds", "violates:NotDone"}:
             errors.append(f"check {name}: an on run must hold or run to its end")
+        # TLC reports the first invariant a state breaks, so `NotDone` goes
+        # last, after the script's own: ahead of them it would hide one
+        # broken at the last step.
+        if role == "on" and check["expect"] == "violates:NotDone" and check["tool"] == "tlc":
+            invariants = cfg_invariants(read(check["config"]))
+            if len(invariants) < 2 or invariants[-1] != "NotDone" or invariants.count("NotDone") > 1:
+                errors.append(f"check {name}: NotDone must be its last invariant, after the script's own")
         if role in {"off", "on"} and not (check.get("variant") and check.get("seeds")):
             errors.append(f"check {name}: an {role} run needs its variant and seeds")
         found, problems = settings_of(check, read)

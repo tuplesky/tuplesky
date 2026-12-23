@@ -889,12 +889,14 @@ AfterC(Px, C, c) == {u \in Px.e \cup C : c \in SelBefore(Px, C, u)}
 \* command the selection holds at COMMIT (task-d78) and through one it
 \* holds at ACCEPT under the record's path by the acceptance's
 \* dependencies (task-d123). ("d78", "d123" in FixesOff: the walk reads
-\* through such a command's record, as before each.)
+\* through such a command's record, as before each; with "d78" off a
+\* COMMIT entry's record is read too, as task-d123's walk takes an
+\* acceptance only.)
 \* @type: ($pfctx, Int) => Set(Int);
 MExp(Px, d) ==
     IF Px.mph[d] = NONE THEN {}
     ELSE IF Fix("d78") /\ d \in Px.ec THEN {}
-    ELSE IF Fix("d123") /\ d \in Px.e /\ Px.ep[d] = Px.mp[d] THEN Px.ed[d]
+    ELSE IF Fix("d123") /\ d \in Px.e \ Px.ec /\ Px.ep[d] = Px.mp[d] THEN Px.ed[d]
     ELSE Px.md[d]
 \* @type: ($pfctx, Int) => Set(Int);
 Closure(Px, c) ==
@@ -951,13 +953,16 @@ Lasts(Px, C, u) ==
 ExecBefore(Px, a, d) ==
     \E i, j \in DOMAIN Px.x : i < j /\ Px.x[i] = a /\ Px.x[j] = d
 \* a precedes c by what the member retired: the candidate's order, or the
-\* selection's order behind a retired entry c follows.
+\* selection's order behind a retired entry c follows. ("d71" in
+\* FixesOff: the order check without task-d71's two exceptions, the
+\* candidate's executed order here and different last re-proposals in
+\* `OrderedAfterAdopted`, as seeds 5/3/822 and 14/3/11 ran.)
 \* @type: ($pfctx, Set(Int), Set(Int), Int) => Bool;
 ForgottenBefore(Px, C, ord, a) ==
     LET gone == {d \in ord : Px.mph[d] = NONE /\ d \in Px.e}
     IN \/ a \in ord
        \/ a \in PFReach(Px, C, UNION {PFDeps(Px, C, d) : d \in gone})
-       \/ \E d \in ord : ExecBefore(Px, a, d)
+       \/ (Fix("d71") /\ \E d \in ord : ExecBefore(Px, a, d))
 \* @type: ($pfctx, Set(Int), Int) => Bool;
 OrderedAfterAdopted(Px, C, c) ==
     LET after == AfterC(Px, C, c)
@@ -968,7 +973,8 @@ OrderedAfterAdopted(Px, C, c) ==
     IN \A a \in Px.e :
         IF a \in after THEN TRUE
         ELSE IF awaited # {}
-             THEN \/ Lasts(Px, C, a) = 0 \/ a \in before \/ Lasts(Px, C, a) # own
+             THEN \/ Lasts(Px, C, a) = 0 \/ a \in before
+                  \/ (Fix("d71") /\ Lasts(Px, C, a) # own)
         ELSE IF Px.mph[a] # NONE THEN ForgottenBefore(Px, C, ord, a)
         ELSE a \in Px.fb \/ ForgottenBefore(Px, C, ord, a)
 \* @type: ($pfctx, Set(Int), Int) => Bool;
@@ -977,10 +983,9 @@ PrefixDecided(Px, C, c) ==
     \A d \in Closure(Px, c) :
         \/ d \in Px.e \/ d \in C \/ d \in awaited
         \/ Px.mph[d] = NONE \/ Px.mp[d] = DEMOTED
-\* ("d71" in FixesOff: no order check, as before task-d71.)
 \* @type: ($pfctx, Set(Int)) => Set(Int);
 Failing(Px, C) ==
-    {c \in C : \/ Fix("d71") /\ ~OrderedAfterAdopted(Px, C, c)
+    {c \in C : \/ ~OrderedAfterAdopted(Px, C, c)
                \/ ~PrefixDecided(Px, C, c)
                \/ c \in AfterC(Px, C, c)}
 \* A failing candidate that follows another failing one waits for it to
