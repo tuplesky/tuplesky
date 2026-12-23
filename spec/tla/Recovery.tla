@@ -40,7 +40,7 @@
 (* reads its reports atomically), the checkpoint frontiers C <= M <= J,   *)
 (* Section 5.4's axiom and the peer store. spec/tla/README.md lists them.  *)
 (***************************************************************************)
-EXTENDS Integers, FiniteSets, Sequences
+EXTENDS Integers, FiniteSets, Sequences, TLC
 
 CONSTANTS
     \* @type: Int;
@@ -100,13 +100,18 @@ CONSTANTS
     \* (task-d98), which needs "storage"; "bag" (part 4), the network as a
     \* bag of frames: a report is the reporter's state when it promised,
     \* and a selection reads a majority of them later; a catch-up page is
-    \* the donor's order and rows when it served them, a crash since or not.
+    \* the donor's order and rows when it served them, a crash since or not;
+    \* "fast" (part 5), the fast path: followers pre-accept on their own
+    \* key log, a fast quorum decides at PRE-ACCEPT, and recovery keeps
+    \* what one may have decided by the possible-fast rule.
     \* @type: Set(Str);
     Env
 
 ASSUME K <= 4
-ASSUME FixesOff \subseteq {"d77", "d80", "d33", "d98"}
-ASSUME Env \subseteq {"storage", "early", "bag"}
+ASSUME FixesOff \subseteq {"d77", "d80", "d33", "d98", "pf"}
+ASSUME Env \subseteq {"storage", "early", "bag", "fast"}
+\* The fast path is modelled without storage, catch-up or restarts so far.
+ASSUME "fast" \in Env => "storage" \notin Env /\ "bag" \notin Env /\ ~CatchUp /\ MaxRestarts = 0
 ASSUME "early" \in Env => "storage" \in Env
 
 \* @type: Str => Bool;
@@ -115,6 +120,7 @@ Fix(f) == f \notin FixesOff
 Storage == "storage" \in Env
 Early == "early" \in Env
 Bag == "bag" \in Env
+Fast == "fast" \in Env
 
 Voters == 0..(N - 1)
 Cmds == 1..K
@@ -238,9 +244,37 @@ VARIABLES
     \* Env's "bag": the report each voter sent for a ballot when it
     \* promised it.
     \* @type: Int -> (Int -> {ph: Int -> Int, deps: Int -> Set(Int), lab: Int -> Int, sync: Int, has: Bool});
-    rep
+    rep,
+    \* Env's "fast". The path each record carries: the key log's chain
+    \* through the command when it was pre-accepted, or the leader's once
+    \* adopted (a sequence of commands, as the digest is injective).
+    \* @type: Int -> (Int -> Seq(Int));
+    rpath,
+    \* Each voter's key log (`PathLog`): the synchronized path, the suffix
+    \* pre-accepted after it, and the position of that synchronization
+    \* (the ballot and number of a proposal; ballot -1 for none).
+    \* @type: Int -> {synced: Seq(Int), pending: Seq(Int), pb: Int, ps: Int, ap: Set(Int)};
+    plog,
+    \* Each voter's key index: the commands its next initialization on the
+    \* key depends on (`last` and `also`).
+    \* @type: Int -> Set(Int);
+    ktail,
+    \* A proposal's path and number, the fast acknowledgements its leader
+    \* counted as alike (path and dependencies), the commands decided
+    \* fast, and the path a Sync's entry carries.
+    \* @type: Int -> (Int -> Seq(Int));
+    ppath,
+    \* @type: Int -> (Int -> Int);
+    pseq,
+    \* @type: Int -> (Int -> Set(Int));
+    facks,
+    \* @type: Int -> Set(Int);
+    fastd,
+    \* @type: Int -> (Int -> Seq(Int));
+    epath
 
-envVars == <<dur, seen, deposed, sentEarly, ready, caught, prior, rep>>
+fastVars == <<rpath, plog, ktail, ppath, pseq, facks, fastd, epath>>
+envVars == <<dur, seen, deposed, sentEarly, ready, caught, prior, rep, fastVars>>
 
 vars == <<rec, exec, row, prom, sync, copyKind, copyDeps, pending, propd, pdeps,
           pnothing, accepted, bound, kind, edeps, reporters, cut, tail, submitted,
@@ -248,6 +282,9 @@ vars == <<rec, exec, row, prom, sync, copyKind, copyDeps, pending, propd, pdeps,
 
 \* @type: {ph: Int, deps: Set(Int), bal: Int};
 NoRec == [ph |-> NONE, deps |-> {}, bal |-> 0]
+
+\* @type: {synced: Seq(Int), pending: Seq(Int), pb: Int, ps: Int, ap: Set(Int)};
+NoLog == [synced |-> <<>>, pending |-> <<>>, pb |-> -1, ps |-> 0, ap |-> {}]
 
 \* @type: {ph: Int -> Int, deps: Int -> Set(Int), lab: Int -> Int, sync: Int, has: Bool};
 NoView == [ph |-> [c \in Cmds |-> NONE], deps |-> [c \in Cmds |-> {}],
@@ -264,7 +301,39 @@ Pos(v, c) ==
 \* (`executions_durable_except`), so the window counts durable executions.
 Forgotten(v, c) == c \in ExecSet(v) /\ Pos(v, c) <= dur[v] /\ dur[v] - Pos(v, c) >= Window
 
-Decided(c, b) == Cardinality(accepted[b][c]) >= Maj
+Decided(c, b) == Cardinality(accepted[b][c]) >= Maj \/ c \in fastd[b]
+
+\* Env's "fast": a key log's head, the path its next command is
+\* pre-accepted with; the path a new leader's log is anchored at (its
+\* tails' digest, `anchored_path`); and a re-proposal's, which no
+\* follower's own log reaches.
+\* @type: Int => Seq(Int);
+KeyHead(v) == plog[v].synced \o plog[v].pending
+\* @type: Set(Int) => Seq(Int);
+Anchor(ts) == << -1 - (IF 1 \in ts THEN 1 ELSE 0) - (IF 2 \in ts THEN 2 ELSE 0)
+                    - (IF 3 \in ts THEN 4 ELSE 0) - (IF 4 \in ts THEN 8 ELSE 0) >>
+\* @type: (Int, Int) => Seq(Int);
+ReproposalPath(b, c) == << -100 - b, c >>
+\* @type: (Seq(Int), Int) => Int;
+IndexOf(q, c) == IF \E i \in DOMAIN q : q[i] = c THEN CHOOSE i \in DOMAIN q : q[i] = c ELSE 0
+\* `PathLog::apply`: a leader ordered c with path h, at the proposal
+\* position (pb, ps), or at none (pb = -1, a Sync's entry). Every suffix
+\* command before c is set aside; a position above the log's moves it to
+\* h, and the suffix after c chains through it; otherwise that is set
+\* aside too. `ap` is the commands applied so far (`PathLog::sync`): a
+\* duplicate synchronization changes nothing (Astra on #432).
+\* @type: (Int, Int, Int, Int, Seq(Int)) => {synced: Seq(Int), pending: Seq(Int), pb: Int, ps: Int, ap: Set(Int)};
+Apply(v, c, pb, ps, h) ==
+    LET q == plog[v].pending
+        i == IndexOf(q, c)
+        after == IF i > 0 THEN SubSeq(q, i + 1, Len(q)) ELSE <<>>
+        moves == pb # -1 /\ (plog[v].pb = -1 \/ pb # plog[v].pb \/ ps > plog[v].ps)
+    IN IF c \in plog[v].ap THEN plog[v]
+       ELSE IF moves THEN [synced |-> h, pending |-> after, pb |-> pb, ps |-> ps,
+                           ap |-> plog[v].ap \cup {c}]
+       ELSE [plog[v] EXCEPT !.pending = <<>>, !.ap = @ \cup {c}]
+\* @type: (Seq(Int), Set(Int)) => Seq(Int);
+Without(q, Gone) == SelectSeq(q, LAMBDA x : x \notin Gone)
 
 Init ==
     /\ rec = [v \in Voters |-> [c \in Cmds |-> NoRec]]
@@ -297,6 +366,14 @@ Init ==
     /\ caught = [v \in Voters |-> {}]
     /\ prior = [v \in Voters |-> [c \in Cmds |-> NoRec]]
     /\ rep = [b \in Ballots |-> [v \in Voters |-> NoView]]
+    /\ rpath = [v \in Voters |-> [c \in Cmds |-> <<>>]]
+    /\ plog = [v \in Voters |-> NoLog]
+    /\ ktail = [v \in Voters |-> {}]
+    /\ ppath = [b \in Ballots |-> [c \in Cmds |-> <<>>]]
+    /\ pseq = [b \in Ballots |-> [c \in Cmds |-> 0]]
+    /\ facks = [b \in Ballots |-> [c \in Cmds |-> {}]]
+    /\ fastd = [b \in Ballots |-> {}]
+    /\ epath = [b \in Ballots |-> [c \in Cmds |-> <<>>]]
 
 (***************************************************************************)
 (* Normal operation at the leader's bound ballot.                         *)
@@ -351,10 +428,21 @@ Propose(c) ==
         /\ tail' = [tail EXCEPT ![b] = {c}]
         /\ sentEarly' = IF Early /\ EarlyReady(b)
                         THEN [sentEarly EXCEPT ![b] = @ \cup {c}] ELSE sentEarly
-        /\ UNCHANGED <<rec, exec, row, prom, sync, copyKind, copyDeps, pending, pnothing,
+        \* With "fast" the leader initializes c on its key log: its record
+        \* at PRE-ACCEPT, and the path the proposal carries.
+        /\ IF Fast
+           THEN LET h == KeyHead(l) \o <<c>> IN
+                /\ rec' = [rec EXCEPT ![l][c] = [ph |-> PRE, deps |-> tail[b], bal |-> b]]
+                /\ rpath' = [rpath EXCEPT ![l][c] = h]
+                /\ plog' = [plog EXCEPT ![l].pending = Append(@, c)]
+                /\ ktail' = [ktail EXCEPT ![l] = {c}]
+                /\ ppath' = [ppath EXCEPT ![b][c] = h]
+                /\ pseq' = [pseq EXCEPT ![b][c] = Cardinality(propd[b]) + 1]
+           ELSE UNCHANGED <<rec, rpath, plog, ktail, ppath, pseq>>
+        /\ UNCHANGED <<exec, row, prom, sync, copyKind, copyDeps, pending, pnothing,
                        accepted, bound, kind, edeps, reporters, cut, restarts,
                        commitLinkRefusals, incompatible,
-                       dur, seen, deposed, ready, caught, prior, rep>>
+                       dur, seen, deposed, ready, caught, prior, rep, facks, fastd, epath>>
 
 \* A voter synchronized at b adopts b's proposal of a new command or a
 \* re-proposal (the slow path's acknowledgement), under guard_accept:
@@ -366,15 +454,26 @@ Accept(v, b, c) ==
     /\ sync[v] = b /\ prom[v] = b
     /\ Reached(v, b, c)
     /\ rec[v][c].ph \in {NONE, PRE}
+    \* With "fast" a new command's proposal waits for its payload, whose
+    \* arrival pre-accepted it (PreAccept).
+    /\ Fast /\ kind[b][c] = K_NONE => rec[v][c].ph = PRE
     /\ c \notin ExecSet(v)
     /\ \A d \in pdeps[b][c] : rec[v][d].ph >= ACC \/ d \in ExecSet(v)
     /\ rec' = [rec EXCEPT ![v][c] = [ph |-> ACC, deps |-> pdeps[b][c], bal |-> b]]
     /\ accepted' = [accepted EXCEPT ![b][c] = @ \cup {v}]
     /\ ready' = IF Early /\ v = LeaderOf(b) THEN ready \cup {b} ELSE ready
+    \* The record takes the leader's path, and the key log the leader's
+    \* order (`CommandTable::adopt`, `PathLog::sync`).
+    /\ IF Fast
+       THEN LET h == IF kind[b][c] = K_NONE THEN ppath[b][c] ELSE ReproposalPath(b, c) IN
+            /\ rpath' = [rpath EXCEPT ![v][c] = h]
+            /\ plog' = [plog EXCEPT ![v] = Apply(v, c, b, pseq[b][c], h)]
+       ELSE UNCHANGED <<rpath, plog>>
     /\ UNCHANGED <<exec, row, prom, sync, copyKind, copyDeps, pending, propd, pdeps,
                    pnothing, bound, kind, edeps, reporters, cut, tail, submitted, restarts,
                    commitLinkRefusals, incompatible,
-                   dur, seen, deposed, sentEarly, caught, prior, rep>>
+                   dur, seen, deposed, sentEarly, caught, prior, rep,
+                   ktail, ppath, pseq, facks, fastd, epath>>
 
 \* A voter that accepted b's proposal learns that it was decided. (One
 \* that holds it below ACCEPT learns the decision through catch-up here:
@@ -383,13 +482,59 @@ Commit(v, b, c) ==
     /\ c \in propd[b]
     /\ MayCommit(b, c)
     /\ sync[v] = b
+    \* A command decided fast commits, as any, at a voter that adopted it
+    \* (`Learner` tries only the table's commands at ACCEPT; Astra on #432).
     /\ rec[v][c].ph = ACC /\ rec[v][c].bal = b
     /\ c \notin pending[v]
     /\ c \notin ExecSet(v)
     /\ rec' = [rec EXCEPT ![v][c] = [ph |-> COM, deps |-> pdeps[b][c], bal |-> b]]
     /\ UNCHANGED <<exec, row, prom, sync, copyKind, copyDeps, pending, propd, pdeps,
                    pnothing, accepted, bound, kind, edeps, reporters, cut, tail, submitted,
-                   restarts, commitLinkRefusals, incompatible, envVars>>
+                   restarts, commitLinkRefusals, incompatible,
+                   dur, seen, deposed, sentEarly, ready, caught, prior, rep,
+                   rpath, plog, ktail, ppath, pseq, facks, fastd, epath>>
+
+\* Env's "fast": a follower synchronized at b pre-accepts b's new command
+\* c when its payload arrives, on its own key log: depending on its key's
+\* latest commands, with the path through its log (`CommandTable::
+\* initialize`). A fast-set member's acknowledgement the leader counts
+\* toward a fast quorum when it carries the proposal's path and
+\* dependencies (`VoteSet::learned_by`).
+PreAccept(v, b, c) ==
+    /\ Fast
+    /\ c \in propd[b] /\ kind[b][c] = K_NONE
+    /\ v # LeaderOf(b)
+    /\ sync[v] = b /\ prom[v] = b
+    /\ rec[v][c].ph = NONE /\ c \notin ExecSet(v)
+    /\ LET d == ktail[v] \ {c}
+           h == KeyHead(v) \o <<c>>
+       IN /\ rec' = [rec EXCEPT ![v][c] = [ph |-> PRE, deps |-> d, bal |-> b]]
+          /\ rpath' = [rpath EXCEPT ![v][c] = h]
+          /\ plog' = [plog EXCEPT ![v].pending = Append(@, c)]
+          /\ ktail' = [ktail EXCEPT ![v] = {c}]
+          /\ facks' = IF v \in FastSet(b) /\ d = pdeps[b][c] /\ h = ppath[b][c]
+                      THEN [facks EXCEPT ![b][c] = @ \cup {v}] ELSE facks
+    /\ UNCHANGED <<exec, row, prom, sync, copyKind, copyDeps, pending, propd, pdeps,
+                   pnothing, accepted, bound, kind, edeps, reporters, cut, tail, submitted,
+                   restarts, commitLinkRefusals, incompatible,
+                   dur, seen, deposed, sentEarly, ready, caught, prior, rep,
+                   ppath, pseq, fastd, epath>>
+
+\* b's leader, still leading b, learns c decided fast: the fast set's
+\* acknowledgements alike with its proposal, its own counted, make the
+\* fast size.
+FastCommit(b, c) ==
+    /\ Fast
+    /\ c \in propd[b] /\ kind[b][c] = K_NONE
+    /\ c \notin fastd[b]
+    /\ prom[LeaderOf(b)] = b /\ sync[LeaderOf(b)] = b
+    /\ Cardinality(facks[b][c]) + 1 >= Cardinality(FastSet(b))
+    /\ fastd' = [fastd EXCEPT ![b] = @ \cup {c}]
+    /\ UNCHANGED <<rec, exec, row, prom, sync, copyKind, copyDeps, pending, propd, pdeps,
+                   pnothing, accepted, bound, kind, edeps, reporters, cut, tail, submitted,
+                   restarts, commitLinkRefusals, incompatible,
+                   dur, seen, deposed, sentEarly, ready, caught, prior, rep,
+                   rpath, plog, ktail, ppath, pseq, facks, epath>>
 
 \* The released order: v's executed order once it is longer than any
 \* before it (a re-execution after a crash re-releases what was seen).
@@ -408,7 +553,7 @@ Execute(v, c) ==
     /\ UNCHANGED <<rec, prom, sync, copyKind, copyDeps, pending, propd, pdeps, pnothing,
                    accepted, bound, kind, edeps, reporters, cut, tail, submitted, restarts,
                    commitLinkRefusals, incompatible, deposed, sentEarly, ready, caught, prior,
-                   rep>>
+                   rep, fastVars>>
 
 \* Storage: the journal batch carrying v's next execution group becomes
 \* durable (D moves on; a live `Indeterminate` that `reconcile` finds
@@ -423,7 +568,7 @@ ExecDurable(v) ==
     /\ UNCHANGED <<rec, exec, row, prom, sync, copyKind, copyDeps, pending, propd, pdeps,
                    pnothing, accepted, bound, kind, edeps, reporters, cut, tail, submitted,
                    restarts, commitLinkRefusals, incompatible, seen, deposed, sentEarly, ready,
-                   rep>>
+                   rep, fastVars>>
 
 \* Catch-up (task-d08): the next command of a peer's executed order,
 \* executed under the peer's row. A voter whose order is not a prefix of
@@ -452,7 +597,7 @@ CatchUpStep(v, w) ==
        /\ prior' = IF Storage THEN [prior EXCEPT ![v][c] = rec[v][c]] ELSE prior
     /\ UNCHANGED <<prom, sync, copyKind, copyDeps, propd, pdeps, pnothing, accepted,
                    bound, kind, edeps, reporters, cut, tail, submitted, restarts,
-                   commitLinkRefusals, incompatible, deposed, sentEarly, ready, rep>>
+                   commitLinkRefusals, incompatible, deposed, sentEarly, ready, rep, fastVars>>
 
 \* A phase a report names as undecided, which a Sync that does not name the
 \* command releases (task-d24): one rule for the live rows, the rows a
@@ -532,7 +677,7 @@ RestartKeeping(v, k) ==
     /\ restarts' = restarts + 1
     /\ UNCHANGED <<prom, sync, copyKind, copyDeps, propd, pdeps,
                    pnothing, accepted, bound, kind, edeps, reporters, tail, submitted,
-                   commitLinkRefusals, incompatible, seen, sentEarly, ready>>
+                   commitLinkRefusals, incompatible, seen, sentEarly, ready, fastVars>>
 
 Restart(v) == \E k \in 0..K : RestartKeeping(v, k)
 
@@ -598,7 +743,7 @@ AccSrc(s, Q, c) ==
     ELSE {v \in Q : SPh(s, v, c) = ACC /\ SSync(s, v) = Src(s, Q)}
 CandHas(cand, d) == rec[cand][d].ph = COM \/ d \in ExecSet(cand)
 
-SelKind(s, Q, cand, c) ==
+SelKind0(s, Q, cand, c) ==
     IF ComSrc(s, Q, c) # {} \/ (Fix("d77") /\ c \in ExecSet(cand) /\ Held(s, Q, c) # {})
     THEN K_COM
     ELSE IF AccSrc(s, Q, c) # {} THEN K_ACC
@@ -607,11 +752,226 @@ SelKind(s, Q, cand, c) ==
 
 \* An entry's dependencies: a commit's, the candidate's row for what it
 \* executed (task-d77), or the eligible acceptance's.
-EntryDeps(s, Q, cand, c) ==
+EntryDeps0(s, Q, cand, c) ==
     IF ComSrc(s, Q, c) # {} THEN SDeps(s, CHOOSE v \in ComSrc(s, Q, c) : TRUE, c)
     ELSE IF Fix("d77") /\ c \in ExecSet(cand) THEN row[cand][c]
     ELSE IF AccSrc(s, Q, c) # {} THEN SDeps(s, CHOOSE v \in AccSrc(s, Q, c) : TRUE, c)
     ELSE {}
+
+(***************************************************************************)
+(* The possible-fast rule (Env's "fast"; `possible_fast_decisions`).      *)
+(* A command every reporting member of the source ballot's fast set holds *)
+(* at PRE-ACCEPT alike (path and dependencies) may have been decided fast.*)
+(* It is adopted, as an ACCEPT entry under that member's dependencies and *)
+(* path, when everything the selection adopts is ordered before it, the   *)
+(* member's records before it are decided, and it closes no cycle; the    *)
+(* order comes from the three places task-d71 names and no other. One     *)
+(* conflict key, `CONSERVATIVE_KEY`: every command conflicts.              *)
+(***************************************************************************)
+\* @type: Seq(Int);
+DEMOTED == <<0>>
+
+\* What v's report gives as c's path: a pending entry's laid over its
+\* record, else the record's.
+RepPath(v, c) == IF Overlaid(v, c) /\ ~Forgotten(v, c) THEN epath[sync[v]][c] ELSE rpath[v][c]
+
+PFSrc(Q) == Src(LIVE, Q)
+\* The source ballot's fast-set members that report at it, and the first.
+FR(Q) == {v \in Q : sync[v] = PFSrc(Q) /\ v \in FastSet(PFSrc(Q))}
+PFm(Q) == CHOOSE m \in FR(Q) : \A u \in FR(Q) : m <= u
+
+\* The entries the source rule and the commits give, before the rule.
+E0(Q, cand) == {c \in Cmds : SelKind0(LIVE, Q, cand, c) \in {K_ACC, K_COM}}
+\* @type: (Set(Int), Int, Int) => Seq(Int);
+E0Path(Q, cand, c) ==
+    IF ComSrc(LIVE, Q, c) # {} THEN RepPath(CHOOSE v \in ComSrc(LIVE, Q, c) : TRUE, c)
+    ELSE IF Fix("d77") /\ c \in ExecSet(cand) THEN rpath[cand][c]
+    ELSE IF AccSrc(LIVE, Q, c) # {} THEN RepPath(CHOOSE v \in AccSrc(LIVE, Q, c) : TRUE, c)
+    ELSE <<>>
+
+\* What the rule reads, evaluated once a selection: the member m; the
+\* entries E (at COMMIT: EC), their dependencies and paths; the entries
+\* whose evidence is a report below the source or the candidate's own
+\* execution (task-d77), with no at-source copy (`from_below`); what the
+\* reports hold undecided; the member's report; what the candidate
+\* decided; and its executed order.
+\* @typeAlias: pfctx = {m: Int, e: Set(Int), ec: Set(Int), ed: Int -> Set(Int), ep: Int -> Seq(Int), fb: Set(Int), hu: Set(Int), mph: Int -> Int, md: Int -> Set(Int), mp: Int -> Seq(Int), ch: Set(Int), x: Seq(Int)};
+\* @type: (Set(Int), Int) => $pfctx;
+PFCtx(Q, cand) ==
+    LET m == PFm(Q)
+        e == E0(Q, cand)
+    IN TLCEval([m |-> m,
+                e |-> e,
+                ec |-> {c \in e : SelKind0(LIVE, Q, cand, c) = K_COM},
+                ed |-> [c \in Cmds |-> IF c \in e THEN EntryDeps0(LIVE, Q, cand, c) ELSE {}],
+                ep |-> [c \in Cmds |-> IF c \in e THEN E0Path(Q, cand, c) ELSE <<>>],
+                fb |-> {c \in e : /\ SelKind0(LIVE, Q, cand, c) = K_COM
+                                  /\ ~\E v \in Q : sync[v] = PFSrc(Q) /\ RepPh(v, c) >= ACC},
+                hu |-> {d \in Cmds : \E v \in Q : RepPh(v, d) \in {PRE, ACC}},
+                mph |-> [d \in Cmds |-> RepPh(m, d)],
+                md |-> [d \in Cmds |-> RepDeps(m, d)],
+                mp |-> [d \in Cmds |-> RepPath(m, d)],
+                ch |-> {d \in Cmds : CandHas(cand, d)},
+                x |-> exec[cand]])
+
+\* Held alike at PRE-ACCEPT by every reporting member, not demoted, not an
+\* entry, and not decided by the candidate.
+\* @type: (Set(Int), $pfctx) => Set(Int);
+Cand0(Q, Px) ==
+    {c \in Cmds : /\ c \notin Px.e
+                  /\ c \notin Px.ch
+                  /\ Px.mph[c] = PRE /\ Px.mp[c] # DEMOTED
+                  /\ \A v \in FR(Q) : /\ RepPh(v, c) = PRE
+                                      /\ RepPath(v, c) = Px.mp[c]
+                                      /\ RepDeps(v, c) = Px.md[c]}
+
+\* The order the selection gives: an entry's or a kept candidate's
+\* dependencies.
+\* @type: ($pfctx, Set(Int), Int) => Set(Int);
+PFDeps(Px, C, u) == IF u \in Px.e THEN Px.ed[u] ELSE IF u \in C THEN Px.md[u] ELSE {}
+\* Everything reached from S through the selection's order, K steps.
+\* @type: ($pfctx, Set(Int), Set(Int)) => Set(Int);
+PFReach(Px, C, S) ==
+    LET R1 == S \cup UNION {PFDeps(Px, C, u) : u \in S}
+        R2 == R1 \cup UNION {PFDeps(Px, C, u) : u \in R1}
+        R3 == R2 \cup UNION {PFDeps(Px, C, u) : u \in R2}
+    IN R3 \cup UNION {PFDeps(Px, C, u) : u \in R3}
+\* What the selection orders before c, and the commands it orders after c.
+\* @type: ($pfctx, Set(Int), Int) => Set(Int);
+SelBefore(Px, C, c) == PFReach(Px, C, PFDeps(Px, C, c))
+\* @type: ($pfctx, Set(Int), Int) => Set(Int);
+AfterC(Px, C, c) == {u \in Px.e \cup C : c \in SelBefore(Px, C, u)}
+
+\* The member's records before c, read along dependencies, stopped at a
+\* command the selection holds at COMMIT (task-d78) and through one it
+\* holds at ACCEPT under the record's path by the acceptance's
+\* dependencies (task-d123).
+\* @type: ($pfctx, Int) => Set(Int);
+MExp(Px, d) ==
+    IF Px.mph[d] = NONE THEN {}
+    ELSE IF d \in Px.ec THEN {}
+    ELSE IF d \in Px.e /\ Px.ep[d] = Px.mp[d] THEN Px.ed[d]
+    ELSE Px.md[d]
+\* @type: ($pfctx, Int) => Set(Int);
+Closure(Px, c) ==
+    LET R0 == Px.md[c]
+        R1 == R0 \cup UNION {MExp(Px, d) : d \in R0}
+        R2 == R1 \cup UNION {MExp(Px, d) : d \in R1}
+        R3 == R2 \cup UNION {MExp(Px, d) : d \in R2}
+    IN R3 \cup UNION {MExp(Px, d) : d \in R3}
+\* The member's records as an order the selection executes (task-d71):
+\* the entries', and records at ACCEPT or above, kept candidates, or
+\* commands the candidate did not decide.
+\* @type: ($pfctx, Set(Int), Int) => Set(Int);
+OExp(Px, C, d) ==
+    IF d \in Px.e THEN Px.ed[d]
+    ELSE IF Px.mph[d] # NONE /\ (Px.mph[d] >= ACC \/ d \in C \/ d \notin Px.ch) THEN Px.md[d]
+    ELSE {}
+\* @type: ($pfctx, Set(Int), Int) => Set(Int);
+Ordered(Px, C, c) ==
+    LET R0 == Px.md[c]
+        R1 == R0 \cup UNION {OExp(Px, C, d) : d \in R0}
+        R2 == R1 \cup UNION {OExp(Px, C, d) : d \in R1}
+        R3 == R2 \cup UNION {OExp(Px, C, d) : d \in R2}
+    IN R3 \cup UNION {OExp(Px, C, d) : d \in R3}
+\* Undecided commands c's dependencies reach that the selection does not
+\* hold: re-proposals c waits on (task-d33).
+\* @type: ($pfctx, Set(Int), Int) => Bool;
+UndecidedHere(Px, C, d) ==
+    /\ d \notin Px.e \cup C
+    /\ d \notin Px.ch
+    /\ IF Px.mph[d] # NONE THEN Px.mph[d] < COM ELSE d \in Px.hu
+\* @type: ($pfctx, Set(Int), Int) => Set(Int);
+AExp(Px, C, d) ==
+    IF d \in Px.e \cup C THEN PFDeps(Px, C, d)
+    ELSE IF UndecidedHere(Px, C, d) /\ Px.mph[d] # NONE THEN Px.md[d]
+    ELSE {}
+\* @type: ($pfctx, Set(Int), Int) => Set(Int);
+Awaited(Px, C, c) ==
+    LET R0 == Px.md[c]
+        R1 == R0 \cup UNION {AExp(Px, C, d) : d \in R0}
+        R2 == R1 \cup UNION {AExp(Px, C, d) : d \in R1}
+        R3 == R2 \cup UNION {AExp(Px, C, d) : d \in R2}
+        R == R3 \cup UNION {AExp(Px, C, d) : d \in R3}
+    IN {d \in R : UndecidedHere(Px, C, d)}
+\* The last re-proposal (highest identity) u waits on through the
+\* selection's order, 0 for none (`last_undecided`).
+\* @type: ($pfctx, Set(Int), Int) => Int;
+Lasts(Px, C, u) ==
+    LET W == {d \in Cmds : /\ d \notin Px.e \cup C
+                           /\ d \in Px.hu /\ d \notin Px.ch
+                           /\ \E w \in ({u} \cup SelBefore(Px, C, u)) \cap (Px.e \cup C) :
+                                 d \in PFDeps(Px, C, w)}
+    IN IF W = {} THEN 0 ELSE CHOOSE d \in W : \A y \in W : y <= d
+\* @type: ($pfctx, Int, Int) => Bool;
+ExecBefore(Px, a, d) ==
+    \E i, j \in DOMAIN Px.x : i < j /\ Px.x[i] = a /\ Px.x[j] = d
+\* a precedes c by what the member retired: the candidate's order, or the
+\* selection's order behind a retired entry c follows.
+\* @type: ($pfctx, Set(Int), Set(Int), Int) => Bool;
+ForgottenBefore(Px, C, ord, a) ==
+    LET gone == {d \in ord : Px.mph[d] = NONE /\ d \in Px.e}
+    IN \/ a \in ord
+       \/ a \in PFReach(Px, C, UNION {PFDeps(Px, C, d) : d \in gone})
+       \/ \E d \in ord : ExecBefore(Px, a, d)
+\* @type: ($pfctx, Set(Int), Int) => Bool;
+OrderedAfterAdopted(Px, C, c) ==
+    LET after == AfterC(Px, C, c)
+        awaited == Awaited(Px, C, c)
+        before == SelBefore(Px, C, c)
+        ord == Ordered(Px, C, c)
+        own == Lasts(Px, C, c)
+    IN \A a \in Px.e :
+        IF a \in after THEN TRUE
+        ELSE IF awaited # {}
+             THEN \/ Lasts(Px, C, a) = 0 \/ a \in before \/ Lasts(Px, C, a) # own
+        ELSE IF Px.mph[a] # NONE THEN ForgottenBefore(Px, C, ord, a)
+        ELSE a \in Px.fb \/ ForgottenBefore(Px, C, ord, a)
+\* @type: ($pfctx, Set(Int), Int) => Bool;
+PrefixDecided(Px, C, c) ==
+    LET awaited == Awaited(Px, C, c) IN
+    \A d \in Closure(Px, c) :
+        \/ d \in Px.e \/ d \in C \/ d \in awaited
+        \/ Px.mph[d] = NONE \/ Px.mp[d] = DEMOTED
+\* @type: ($pfctx, Set(Int)) => Set(Int);
+Failing(Px, C) ==
+    {c \in C : \/ ~OrderedAfterAdopted(Px, C, c)
+               \/ ~PrefixDecided(Px, C, c)
+               \/ c \in AfterC(Px, C, c)}
+\* A failing candidate that follows another failing one waits for it to
+\* go first.
+\* @type: ($pfctx, Set(Int), Set(Int), Int) => Bool;
+FollowsFailing(Px, C, F, c) ==
+    LET FFNext(S) == UNION {PFDeps(Px, C, u) : u \in S \ {c}}
+        R0 == PFDeps(Px, C, c)
+        R1 == R0 \cup FFNext(R0)
+        R2 == R1 \cup FFNext(R1)
+        R3 == R2 \cup FFNext(R2)
+    IN ((R3 \cup FFNext(R3)) \ {c}) \cap F # {}
+\* @type: ($pfctx, Set(Int)) => Set(Int);
+PFStep(Px, C) ==
+    LET F == TLCEval(Failing(Px, C))
+        settled == {c \in F : ~FollowsFailing(Px, C, F, c)}
+    IN TLCEval(IF F = {} THEN C ELSE C \ (IF settled # {} THEN settled ELSE F))
+\* The commands the rule adopts ("pf" in FixesOff: none, as with no rule).
+PF(Q, cand) ==
+    IF ~Fix("pf") \/ FR(Q) = {} THEN {}
+    ELSE LET PX == PFCtx(Q, cand)
+             C0 == TLCEval(Cand0(Q, PX))
+             C1 == PFStep(PX, C0)
+             C2 == PFStep(PX, C1)
+             C3 == PFStep(PX, C2)
+         IN PFStep(PX, C3)
+\* @type: (Set(Int), Int, Set(Int), Int) => Seq(Int);
+EntryPath(Q, cand, P, c) == IF c \in P THEN RepPath(PFm(Q), c) ELSE E0Path(Q, cand, c)
+
+\* With the fast path (Env's "fast"), the possible-fast rule adopts the
+\* set P of commands a fast quorum may have decided, as ACCEPT entries
+\* under the member's dependencies (`possible_fast_decisions`); without it
+\* P is empty.
+SelKind(s, Q, cand, P, c) == IF c \in P THEN K_ACC ELSE SelKind0(s, Q, cand, c)
+EntryDeps(s, Q, cand, P, c) ==
+    IF c \in P THEN RepDeps(PFm(Q), c) ELSE EntryDeps0(s, Q, cand, c)
 
 \* Two copies of an entry under different dependencies: the campaign
 \* fails as IncompatibleAccepted.
@@ -624,11 +984,11 @@ Unheld(s, Q, cand, d) == Held(s, Q, d) = {} /\ ~CandHas(cand, d)
 
 \* An unheld dependency of an acceptance may be decided as nothing,
 \* never one of a COMMIT entry.
-FinalKind(s, Q, cand, c) ==
-    LET k == SelKind(s, Q, cand, c) IN
+FinalKind(s, Q, cand, P, c) ==
+    LET k == SelKind(s, Q, cand, P, c) IN
     IF /\ k = K_NONE /\ DecideNothing /\ Unheld(s, Q, cand, c)
-       /\ (\E e \in Cmds : SelKind(s, Q, cand, e) = K_ACC /\ c \in EntryDeps(s, Q, cand, e))
-       /\ ~(\E e \in Cmds : SelKind(s, Q, cand, e) = K_COM /\ c \in EntryDeps(s, Q, cand, e))
+       /\ (\E e \in Cmds : SelKind(s, Q, cand, P, e) = K_ACC /\ c \in EntryDeps(s, Q, cand, P, e))
+       /\ ~(\E e \in Cmds : SelKind(s, Q, cand, P, e) = K_COM /\ c \in EntryDeps(s, Q, cand, P, e))
     THEN K_NOTHING
     ELSE k
 
@@ -636,27 +996,27 @@ IsEntry(k) == k \in {K_ACC, K_COM}
 
 \* A link from entry e to a dependency d the selection does not carry
 \* (Follower::selection_gap). Otherwise the campaign is given up as Behind.
-LinkBinds(s, Q, cand, e, d) ==
-    LET ke == FinalKind(s, Q, cand, e)
-        kd == FinalKind(s, Q, cand, d)
+LinkBinds(s, Q, cand, P, e, d) ==
+    LET ke == FinalKind(s, Q, cand, P, e)
+        kd == FinalKind(s, Q, cand, P, d)
     IN \/ IsEntry(kd)
        \/ CandHas(cand, d)
        \/ (ke = K_COM /\ ~CommitLinkCheck /\ kd = K_REPROP)
        \/ (ke = K_ACC /\ kd \in {K_REPROP, K_NOTHING})
 
-CommitLinkRefused(s, Q, cand) ==
+CommitLinkRefused(s, Q, cand, P) ==
     /\ CommitLinkCheck
-    /\ \E e \in Cmds : \E d \in EntryDeps(s, Q, cand, e) :
-          /\ FinalKind(s, Q, cand, e) = K_COM
-          /\ FinalKind(s, Q, cand, d) = K_REPROP
+    /\ \E e \in Cmds : \E d \in EntryDeps(s, Q, cand, P, e) :
+          /\ FinalKind(s, Q, cand, P, e) = K_COM
+          /\ FinalKind(s, Q, cand, P, d) = K_REPROP
           /\ ~CandHas(cand, d)
 
 AnyIncompatible(s, Q) == \E c \in Cmds : Incompatible(s, Q, c)
 
-Binds(s, Q, cand) ==
+Binds(s, Q, cand, P) ==
     /\ ~AnyIncompatible(s, Q)
-    /\ \A e \in Cmds : IsEntry(FinalKind(s, Q, cand, e)) =>
-          \A d \in EntryDeps(s, Q, cand, e) : LinkBinds(s, Q, cand, e, d)
+    /\ \A e \in Cmds : IsEntry(FinalKind(s, Q, cand, P, e)) =>
+          \A d \in EntryDeps(s, Q, cand, P, e) : LinkBinds(s, Q, cand, P, e, d)
 
 Promises(v, cand, b) ==
     /\ prom[v] < b
@@ -713,12 +1073,13 @@ Anchors(cand, kd, ed, t0) ==
 Undecided(v) == {c \in Cmds : IsUndecided(rec[v][c].ph)}
 
 \* The selection of b by its leader from the reports of the majority Q,
-\* read live (s = LIVE) or as sent (s = b, Env's "bag"): b binds, or the
-\* campaign is refused.
-Bind(cand, b, Q, s) ==
-    IF Binds(s, Q, cand)
-       THEN LET kd == [c \in Cmds |-> FinalKind(s, Q, cand, c)]
-                ed == [c \in Cmds |-> EntryDeps(s, Q, cand, c)]
+\* read live (s = LIVE) or as sent (s = b, Env's "bag"), with P the
+\* commands the possible-fast rule adopts: b binds, or the campaign is
+\* refused.
+Bind(cand, b, Q, s, P) ==
+    IF Binds(s, Q, cand, P)
+       THEN LET kd == [c \in Cmds |-> FinalKind(s, Q, cand, P, c)]
+                ed == [c \in Cmds |-> EntryDeps(s, Q, cand, P, c)]
                 entries == {c \in Cmds : IsEntry(kd[c])}
                 repr == {c \in Cmds : kd[c] \in {K_REPROP, K_NOTHING}}
             IN
@@ -748,7 +1109,7 @@ Bind(cand, b, Q, s) ==
                 /\ UNCHANGED <<commitLinkRefusals, incompatible>>
        ELSE /\ RefusedCampaigns
             /\ commitLinkRefusals' =
-                  IF CommitLinkRefused(s, Q, cand) THEN commitLinkRefusals + 1
+                  IF CommitLinkRefused(s, Q, cand, P) THEN commitLinkRefusals + 1
                   ELSE commitLinkRefusals
             /\ incompatible' = IF AnyIncompatible(s, Q) THEN incompatible + 1 ELSE incompatible
             \* The campaign is over: with the bag, its own report is
@@ -767,9 +1128,10 @@ CampaignFrom(cand, b, Q) ==
     /\ Cardinality(Q) = Maj
     /\ \A v \in Q : Promises(v, cand, b)
     /\ prom' = [v \in Voters |-> IF v \in Q THEN b ELSE prom[v]]
-    /\ Bind(cand, b, Q, LIVE)
+    /\ ~Fast
+    /\ Bind(cand, b, Q, LIVE, {})
     /\ UNCHANGED <<rec, exec, row, sync, copyKind, copyDeps, pending, accepted, submitted,
-                   restarts, dur, seen, deposed, sentEarly, ready, caught, prior>>
+                   restarts, dur, seen, deposed, sentEarly, ready, caught, prior, fastVars>>
 
 \* Env's "bag": v promises b to its candidate and sends its report, the
 \* rows it holds now and the cut a Sync of b may release (task-d24). A
@@ -792,7 +1154,7 @@ Promise(v, cand, b) ==
     /\ UNCHANGED <<rec, exec, row, sync, copyKind, copyDeps, pending, propd, pdeps,
                    pnothing, accepted, bound, kind, edeps, reporters, tail, submitted,
                    restarts, commitLinkRefusals, incompatible,
-                   dur, seen, deposed, sentEarly, ready, caught, prior>>
+                   dur, seen, deposed, sentEarly, ready, caught, prior, fastVars>>
 
 \* The candidate selects from the reports of a majority it holds, its own
 \* among them, while its own promise of b stands. Each report is the
@@ -806,11 +1168,31 @@ Select(cand, b, Q) ==
     /\ cand \in Q
     /\ Cardinality(Q) = Maj
     /\ \A v \in Q : rep[b][v].has
-    /\ Bind(cand, b, Q, b)
+    /\ Bind(cand, b, Q, b, {})
     /\ UNCHANGED <<rec, exec, row, prom, sync, copyKind, copyDeps, pending, accepted, submitted,
-                   restarts, dur, seen, deposed, sentEarly, ready, caught, prior>>
+                   restarts, dur, seen, deposed, sentEarly, ready, caught, prior, fastVars>>
 
-Campaign(cand, b) == \E Q \in SUBSET Voters : CampaignFrom(cand, b, Q)
+\* With "fast", a campaign's selection runs the possible-fast rule, and
+\* its entries carry their paths.
+CampaignFast(cand, b, Q) ==
+    /\ Fast
+    /\ b \in Ballots
+    /\ LeaderOf(b) = cand
+    /\ b > prom[cand]
+    /\ cand \in Q
+    /\ Cardinality(Q) = Maj
+    /\ \A v \in Q : Promises(v, cand, b)
+    /\ prom' = [v \in Voters |-> IF v \in Q THEN b ELSE prom[v]]
+    /\ LET P == PF(Q, cand) IN
+       /\ Bind(cand, b, Q, LIVE, P)
+       /\ epath' = IF Binds(LIVE, Q, cand, P)
+                   THEN [epath EXCEPT ![b] = [c \in Cmds |-> EntryPath(Q, cand, P, c)]]
+                   ELSE epath
+    /\ UNCHANGED <<rec, exec, row, sync, copyKind, copyDeps, pending, accepted, submitted,
+                   restarts, dur, seen, deposed, sentEarly, ready, caught, prior,
+                   rpath, plog, ktail, ppath, pseq, facks, fastd>>
+
+Campaign(cand, b) == \E Q \in SUBSET Voters : CampaignFrom(cand, b, Q) \/ CampaignFast(cand, b, Q)
 
 \* A voter outside the campaign's majority promises its ballot after it
 \* bound, as a Sync it is sent asks (a voter installs only the ballot it
@@ -851,6 +1233,20 @@ Install(v, b) ==
     /\ prom[v] = b
     /\ sync[v] < b
     /\ InstallerRule => ~OmitsUnexecuted(v, b)
+    \* With CodeTails the candidate's own install is its activation
+    \* (`Leader::from_recovered`): it re-proposes and anchors its order
+    \* from its table as it stands then, which executions since the
+    \* campaign moved (Astra on #423).
+    /\ IF CodeTails /\ v = LeaderOf(b) /\ b \notin deposed
+       THEN \E t0 \in LatestKnown(v, {c \in Cmds : IsEntry(kind[b][c])}, edeps[b]) :
+              LET repr == {c \in Cmds : kind[b][c] \in {K_REPROP, K_NOTHING}}
+                  anc == Anchors(v, kind[b], edeps[b], t0)
+              IN /\ propd' = [propd EXCEPT ![b] = @ \cup repr]
+                 /\ pdeps' = [pdeps EXCEPT ![b] =
+                                [c \in Cmds |-> IF c \in repr THEN ReproposalDeps(repr, anc, c)
+                                                ELSE pdeps[b][c]]]
+                 /\ tail' = [tail EXCEPT ![b] = IF repr # {} THEN {Max(repr)} ELSE anc]
+       ELSE UNCHANGED <<propd, pdeps, tail>>
     /\ LET merged == MergedIn(v, b)
            nk == [c \in Cmds |->
                     IF kind[b][c] \in {K_ACC, K_COM} THEN kind[b][c]
@@ -881,6 +1277,31 @@ Install(v, b) ==
           /\ pending' = [pending EXCEPT ![v] =
                            {c \in Cmds : nk[c] # K_NONE /\ c \notin ExecSet(v)
                                          /\ r2[c].ph # COM}]
+          \* With "fast": a released record leaves the key log and the key's
+          \* tails, which take its dependencies still known here in its
+          \* place (`CommandTable::release`); a demoted one keeps its
+          \* record under the demoted path, as does every pre-acceptance
+          \* the Sync does not release (task-d34, task-d74). The leader's
+          \* activation anchors its key at its order's tails (`anchor_all`),
+          \* when there are any (`Leader::from_recovered`; Astra on #432).
+          /\ IF Fast
+             THEN LET known == {d \in Cmds : r2[d].ph # NONE \/ d \in ExecSet(v)}
+                      Sub(T) == (T \ released) \cup UNION {rec[v][d].deps : d \in T \cap released}
+                      lead == v = LeaderOf(b)
+                  IN /\ rpath' = [rpath EXCEPT ![v] =
+                                    [c \in Cmds |-> IF c \in released THEN <<>>
+                                                    ELSE IF c \in demoted \/ r2[c].ph = PRE THEN DEMOTED
+                                                    ELSE rpath[v][c]]]
+                     /\ plog' = [plog EXCEPT ![v] =
+                                   IF lead /\ tail'[b] # {}
+                                   THEN [synced |-> Anchor(tail'[b]), pending |-> <<>>,
+                                         pb |-> -1, ps |-> 0, ap |-> {}]
+                                   ELSE [@ EXCEPT !.pending = Without(@, released),
+                                                  !.ap = @ \ released]]
+                     /\ ktail' = [ktail EXCEPT ![v] =
+                                    IF lead /\ tail'[b] # {} THEN tail'[b]
+                                    ELSE Sub(Sub(Sub(ktail[v]))) \cap known]
+             ELSE UNCHANGED <<rpath, plog, ktail>>
     /\ prom' = [prom EXCEPT ![v] = b]
     /\ sync' = [sync EXCEPT ![v] = b]
     \* The leader's activation re-proposes every entry but a COMMIT it
@@ -891,23 +1312,10 @@ Install(v, b) ==
                    /\ \E c \in Cmds : \/ kind[b][c] = K_ACC
                                      \/ (kind[b][c] = K_COM /\ c \notin ExecSet(v))
                 THEN ready \cup {b} ELSE ready
-    \* With CodeTails the candidate's own install is its activation
-    \* (`Leader::from_recovered`): it re-proposes and anchors its order
-    \* from its table as it stands then, which executions since the
-    \* campaign moved (Astra on #423).
-    /\ IF CodeTails /\ v = LeaderOf(b) /\ b \notin deposed
-       THEN \E t0 \in LatestKnown(v, {c \in Cmds : IsEntry(kind[b][c])}, edeps[b]) :
-              LET repr == {c \in Cmds : kind[b][c] \in {K_REPROP, K_NOTHING}}
-                  anc == Anchors(v, kind[b], edeps[b], t0)
-              IN /\ propd' = [propd EXCEPT ![b] = @ \cup repr]
-                 /\ pdeps' = [pdeps EXCEPT ![b] =
-                                [c \in Cmds |-> IF c \in repr THEN ReproposalDeps(repr, anc, c)
-                                                ELSE pdeps[b][c]]]
-                 /\ tail' = [tail EXCEPT ![b] = IF repr # {} THEN {Max(repr)} ELSE anc]
-       ELSE UNCHANGED <<propd, pdeps, tail>>
     /\ UNCHANGED <<exec, row, pnothing, accepted, bound, kind, edeps,
                    reporters, cut, submitted, restarts, commitLinkRefusals, incompatible,
-                   dur, seen, deposed, sentEarly, caught, prior, rep>>
+                   dur, seen, deposed, sentEarly, caught, prior, rep,
+                   ppath, pseq, facks, fastd, epath>>
 
 \* A pending entry installs once its dependencies are at ACCEPT or
 \* executed here (task-d26). An ACCEPT entry's installation is this
@@ -922,9 +1330,19 @@ InstallEntry(v, c) ==
                    THEN [accepted EXCEPT ![sync[v]][c] = @ \cup {v}]
                    ELSE accepted
     /\ pending' = [pending EXCEPT ![v] = @ \ {c}]
+    \* With "fast" the record takes the entry's path, and the key log the
+    \* entry, at no proposal position (`PathLog::sync`); a command new
+    \* here is initialized as the key's latest.
+    /\ IF Fast
+       THEN /\ rpath' = [rpath EXCEPT ![v][c] = epath[sync[v]][c]]
+            /\ plog' = [plog EXCEPT ![v] = Apply(v, c, -1, 0, epath[sync[v]][c])]
+            /\ ktail' = IF rec[v][c].ph = NONE THEN [ktail EXCEPT ![v] = {c}] ELSE ktail
+       ELSE UNCHANGED <<rpath, plog, ktail>>
     /\ UNCHANGED <<exec, row, prom, sync, copyKind, copyDeps, propd, pdeps, pnothing,
                    bound, kind, edeps, reporters, cut, tail, submitted, restarts,
-                   commitLinkRefusals, incompatible, envVars>>
+                   commitLinkRefusals, incompatible,
+                   dur, seen, deposed, sentEarly, ready, caught, prior, rep,
+                   ppath, pseq, facks, fastd, epath>>
 
 Next ==
     \/ \E c \in Cmds : Propose(c)
@@ -936,6 +1354,8 @@ Next ==
     \/ \E v \in Voters : Restart(v)
     \/ \E v \in Voters, b \in Ballots : Campaign(v, b)
     \/ \E v, w \in Voters, b \in Ballots : Promise(v, w, b)
+    \/ \E v \in Voters, b \in Ballots, c \in Cmds : PreAccept(v, b, c)
+    \/ \E b \in Ballots, c \in Cmds : FastCommit(b, c)
     \/ \E v \in Voters, b \in Ballots, Q \in SUBSET Voters : Select(v, b, Q)
     \/ \E v \in Voters, b \in Ballots : LateReport(v, b)
     \/ \E v \in Voters, b \in Ballots : Install(v, b)
@@ -972,7 +1392,7 @@ CanLeadAmong(S) ==
     \E cand \in S : \E Q \in SUBSET S :
         /\ cand \in Q /\ Cardinality(Q) = Maj
         /\ \A v \in Q : Len(exec[cand]) + Window >= Len(exec[v])
-        /\ Binds(LIVE, Q, cand)
+        /\ Binds(LIVE, Q, cand, IF Fast THEN PF(Q, cand) ELSE {})
 
 Progress == CanLeadAmong(Voters)
 
