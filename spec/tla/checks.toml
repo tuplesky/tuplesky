@@ -49,6 +49,11 @@ off_script = "D80HeldRestart"
 module = "Calibration"
 script = "D33"
 
+[variants.d34]
+module = "Fast"
+script = "D34On"
+off_script = "D34Off"
+
 # Seeds 19/3/507 and 19/3/2564's shapes (task-d125), replayed by TLC.
 [[check]]
 name = "seed507-off"
@@ -803,6 +808,48 @@ parallel = true
 minutes = 60
 expect = "holds"
 
+# Calibration's search for task-d71's two exceptions to the order check: `fast`'s bound with them off holds
+# (seeds not reached; their shapes need a third command).
+[[check]]
+name = "find-d71"
+case = "d71"
+role = "search"
+set = "weekly"
+tool = "tlc"
+module = "MC"
+config = "bounds/find-d71.cfg"
+parallel = true
+minutes = 30
+expect = "holds"
+
+# Calibration's search for task-d78's stop at a COMMIT entry: `fast`'s bound with it off holds
+# (seeds not reached; their shapes need a third command).
+[[check]]
+name = "find-d78"
+case = "d78"
+role = "search"
+set = "weekly"
+tool = "tlc"
+module = "MC"
+config = "bounds/find-d78.cfg"
+parallel = true
+minutes = 30
+expect = "holds"
+
+# Calibration's search for task-d123's walk through an acceptance: `fast`'s bound with it off holds
+# (seeds not reached; their shapes need a third command).
+[[check]]
+name = "find-d123"
+case = "d123"
+role = "search"
+set = "weekly"
+tool = "tlc"
+module = "MC"
+config = "bounds/find-d123.cfg"
+parallel = true
+minutes = 30
+expect = "holds"
+
 [[check]]
 name = "find-pf"
 set = "pr"
@@ -1027,4 +1074,61 @@ module = "MC"
 config = "bounds/reads-deep.cfg"
 parallel = true
 minutes = 90
+expect = "holds"
+
+# task-d34's part 2 on the fast path (step 2, part 8).
+[[check]]
+name = "d34-off"
+case = "d34"
+role = "off"
+variant = "d34"
+seeds = ["2/3/6"]
+set = "pr"
+tool = "tlc"
+module = "Fast"
+config = "witness/d34-off.cfg"
+expect = "violates:Safety"
+
+[[check]]
+name = "d34-on"
+case = "d34"
+role = "on"
+variant = "d34"
+seeds = ["2/3/6"]
+set = "pr"
+tool = "tlc"
+module = "Fast"
+config = "witness/d34-on.cfg"
+expect = "violates:NotDone"
+
+[[check]]
+name = "mexp-d78-on"
+set = "pr"
+tool = "tlc"
+module = "Fast"
+config = "witness/mexp-d78-on.cfg"
+expect = "holds"
+
+[[check]]
+name = "mexp-d78-off"
+set = "pr"
+tool = "tlc"
+module = "Fast"
+config = "witness/mexp-d78-off.cfg"
+expect = "holds"
+
+[[check]]
+name = "d71-cases-on"
+set = "pr"
+tool = "tlc"
+module = "Fast"
+config = "witness/d71-cases-on.cfg"
+expect = "holds"
+
+[[check]]
+name = "d71-cases-off"
+set = "pr"
+tool = "tlc"
+module = "Fast"
+config = "witness/d71-cases-off.cfg"
 expect = "holds"

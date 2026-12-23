@@ -259,6 +259,25 @@ class CaseTests(unittest.TestCase):
         c = check("x", "d99", "off", "off.cfg", "violates:Safety", "v", ["1/3/7"])
         self.assertTrue(any("unknown case" in e for e in self.errors([c])))
 
+    def test_an_on_run_holds_or_runs_its_script_to_the_end(self):
+        configs = {"on.cfg": "CONSTANTS CommitLinkCheck = TRUE DecideNothing = FALSE FixesOff = {}"}
+        ran = check("x", "d34", "on", "on.cfg", "violates:NotDone", "v", ["1/3/7"])
+        self.assertFalse(any("must hold" in e for e in self.errors([ran], configs)))
+        unsafe = check("y", "d34", "on", "on.cfg", "violates:Safety", "v", ["1/3/7"])
+        self.assertTrue(any("must hold or run to its end" in e for e in self.errors([unsafe], configs)))
+
+    def test_a_run_to_its_end_checks_not_done_last(self):
+        head = "CONSTANTS CommitLinkCheck = TRUE DecideNothing = FALSE FixesOff = {}\nSPECIFICATION S\n"
+        configs = {"last.cfg": head + "INVARIANT Safety\nINVARIANT NotLearned\nINVARIANT NotDone\n",
+                   "first.cfg": head + "INVARIANT Safety\nINVARIANT NotDone\nINVARIANT NotLearned\n",
+                   "alone.cfg": head + "INVARIANT NotDone\n\\* INVARIANT NotLearned\n"}
+        runs = [check(n, "d34", "on", f"{n}.cfg", "violates:NotDone", "v", ["1/3/7"])
+                for n in ("last", "first", "alone")]
+        errors = self.errors(runs, configs)
+        self.assertFalse(any("last:" in e for e in errors))
+        self.assertTrue(any("first: NotDone must be its last invariant" in e for e in errors))
+        self.assertTrue(any("alone: NotDone must be its last invariant" in e for e in errors))
+
 
 class BindingTests(unittest.TestCase):
     VARIANTS = {"v": {"module": "Calibration", "script": "D80Held", "off_script": "D80HeldRestart"},

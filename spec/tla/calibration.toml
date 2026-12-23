@@ -18,7 +18,7 @@ seed = 7
 observable = "two decisions of a command decided fast"
 fix = "task-d34"
 model = "not represented"
-why = "the fast path and possible-fast rule (decided at PRE-ACCEPT, path evidence)"
+why = "a fast decision's leader crashed before its ACCEPT row was durable: `fast` runs without crashes or storage (it assumes no restarts)"
 checker = "replay"
 
 [[seed]]
@@ -28,9 +28,12 @@ voters = 3
 seed = 6
 observable = "two dependency sets from a fast acknowledgement"
 fix = "task-d34"
-model = "not represented"
-why = "the fast path and possible-fast rule (decided at PRE-ACCEPT, path evidence)"
-checker = "replay"
+model = "represented"
+why = "fast path (part 5): an acknowledgement with the leader's path and its member's own dependencies counted toward a fast quorum (task-d34's part 2)"
+witnesses = ["d34-off", "d34-on"]
+checker = "model and replay"
+result = "fix off: `d34-off` learns command 2 fast under the leader's dependencies from node 2's acknowledgement on its own, and b2 re-proposes it (Safety: NoReproposalOfDecided); fix on: `d34-on` runs to its end with the acknowledgement not counted and nothing decided fast. The schedule is task-d34 part 2's shape, not the seed's own"
+case = "d34"
 
 [[seed]]
 fixture = "4ba9f13f0c951236"
@@ -62,7 +65,7 @@ seed = 75
 observable = "a candidate kept ahead of a decided command"
 fix = "task-d34"
 model = "not represented"
-why = "the fast path and possible-fast rule (decided at PRE-ACCEPT, path evidence)"
+why = "the possible-fast rule as task-d34's fifth case fixed it: the model's rule has no switch back to the old one, so the fast bounds (`fast`, `fast-deep`) check only the fix"
 checker = "replay"
 
 [[seed]]
@@ -139,7 +142,7 @@ seed = 10
 observable = "a fast candidate dropped"
 fix = "task-d33"
 model = "not represented"
-why = "the fast path and possible-fast rule (decided at PRE-ACCEPT, path evidence)"
+why = "the possible-fast rule as task-d33 fixed it: the model's rule has no switch back to the old one, so the fast bounds (`fast`, `fast-deep`) check only the fix"
 checker = "replay"
 
 [[seed]]
@@ -150,7 +153,7 @@ seed = 79
 observable = "a fast candidate dropped"
 fix = "task-d33"
 model = "not represented"
-why = "the fast path and possible-fast rule (decided at PRE-ACCEPT, path evidence)"
+why = "the possible-fast rule as task-d33 fixed it: the model's rule has no switch back to the old one, so the fast bounds (`fast`, `fast-deep`) check only the fix; and a member's retirement order"
 checker = "replay"
 
 [[seed]]
@@ -161,7 +164,7 @@ seed = 9
 observable = "a fast candidate dropped"
 fix = "task-d33"
 model = "not represented"
-why = "the fast path and possible-fast rule (decided at PRE-ACCEPT, path evidence)"
+why = "the possible-fast rule as task-d33 fixed it: the model's rule has no switch back to the old one, so the fast bounds (`fast`, `fast-deep`) check only the fix; and a member's retirement order"
 checker = "replay"
 
 [[seed]]
@@ -172,7 +175,7 @@ seed = 85
 observable = "a fast candidate dropped"
 fix = "task-d33"
 model = "not represented"
-why = "the fast path and possible-fast rule (decided at PRE-ACCEPT, path evidence)"
+why = "the possible-fast rule as task-d33 fixed it: the model's rule has no switch back to the old one, so the fast bounds (`fast`, `fast-deep`) check only the fix; and a Sync's demotion of a member's record"
 checker = "replay"
 
 [[seed]]
@@ -263,7 +266,7 @@ seed = 31
 observable = "a fast candidate dropped"
 fix = "task-d33"
 model = "not represented"
-why = "the fast path and possible-fast rule (decided at PRE-ACCEPT, path evidence)"
+why = "the possible-fast rule as task-d33 fixed it: the model's rule has no switch back to the old one, so the fast bounds (`fast`, `fast-deep`) check only the fix"
 checker = "replay"
 
 [[seed]]
@@ -285,7 +288,7 @@ seed = 3
 observable = "a fast candidate kept"
 fix = "task-d33"
 model = "not represented"
-why = "the fast path and possible-fast rule (decided at PRE-ACCEPT, path evidence)"
+why = "the possible-fast rule as task-d33 fixed it: the model's rule has no switch back to the old one, so the fast bounds (`fast`, `fast-deep`) check only the fix"
 checker = "replay"
 
 [[seed]]
@@ -296,7 +299,7 @@ seed = 70
 observable = "a fast candidate ordered through a re-proposal"
 fix = "task-d33"
 model = "not represented"
-why = "the fast path and possible-fast rule (decided at PRE-ACCEPT, path evidence)"
+why = "the possible-fast rule as task-d33 fixed it: the model's rule has no switch back to the old one, so the fast bounds (`fast`, `fast-deep`) check only the fix"
 checker = "replay"
 
 [[seed]]
@@ -307,7 +310,7 @@ seed = 14
 observable = "a fast candidate ordered through a re-proposal"
 fix = "task-d33"
 model = "not represented"
-why = "the fast path and possible-fast rule (decided at PRE-ACCEPT, path evidence)"
+why = "the possible-fast rule as task-d33 fixed it: the model's rule has no switch back to the old one, so the fast bounds (`fast`, `fast-deep`) check only the fix; and five voters"
 checker = "replay"
 
 [[seed]]
@@ -328,9 +331,12 @@ voters = 3
 seed = 822
 observable = "a fast candidate dropped"
 fix = "task-d71"
-model = "not represented"
-why = "the fast path and possible-fast rule (decided at PRE-ACCEPT, path evidence)"
-checker = "replay"
+model = "not reached"
+why = "the order check without task-d71's two exceptions (`\"d71\"`: a candidate and an adopted command waiting last on different re-proposals, and the candidate's executed order across what the member retired); the shape needs two re-proposals the adopted command and the candidate wait on, past two commands"
+witnesses = ["find-d71"]
+checker = "model and replay"
+result = "fix off: `find-d71` holds at 742,643 states, the same states as with it on (neither exception is needed at two commands); fix on: `fast` holds; the rule alone on the seed's report shape drops the candidate off and keeps it on (`d71-cases-off` / `-on`)"
+case = "d71"
 
 [[seed]]
 fixture = "79465362bc12c7be"
@@ -362,7 +368,7 @@ seed = 387
 observable = "two orders after a fast candidate"
 fix = "task-d71"
 model = "not represented"
-why = "the fast path and possible-fast rule (decided at PRE-ACCEPT, path evidence)"
+why = "the possible-fast rule as task-d71's `select_decided` fixed it: the model's rule has no switch back to the old one, so the fast bounds (`fast`, `fast-deep`) check only the fix; and a command the new leader executed and forgot long before"
 checker = "replay"
 
 [[seed]]
@@ -373,7 +379,7 @@ seed = 884
 observable = "a cycle from a fast candidate's stale dependencies"
 fix = "task-d71"
 model = "not represented"
-why = "the fast path and possible-fast rule (decided at PRE-ACCEPT, path evidence)"
+why = "the possible-fast rule as task-d71's `select_decided` fixed it: the model's rule has no switch back to the old one, so the fast bounds (`fast`, `fast-deep`) check only the fix; and a command the new leader executed and forgot long before"
 checker = "replay"
 
 [[seed]]
@@ -383,9 +389,12 @@ voters = 3
 seed = 11
 observable = "a member's closure cut"
 fix = "task-d71"
-model = "not represented"
-why = "the fast path and possible-fast rule (decided at PRE-ACCEPT, path evidence)"
-checker = "replay"
+model = "not reached"
+why = "the order check without task-d71's exception for the candidate's executed order across what the member retired (`ExecBefore`, off with `\"d71\"`); the shape needs a retired command between an adopted one and the candidate, past two commands"
+witnesses = ["find-d71"]
+checker = "model and replay"
+result = "fix off: `find-d71` holds at 742,643 states, the same as with it on; fix on: `fast` holds; the rule alone on the seed's report shape drops the candidate off and keeps it on (`d71-cases-off` / `-on`)"
+case = "d71"
 
 [[seed]]
 fixture = "3fa93869826d41eb"
@@ -395,7 +404,7 @@ seed = 52
 observable = "recovery could not rebuild a fast decision's ancestors"
 fix = "task-d34"
 model = "not represented"
-why = "the fast path and possible-fast rule (decided at PRE-ACCEPT, path evidence)"
+why = "a fast-set member that recorded the leader's path for commands it had not adopted (task-d34's F7): the model's member takes the leader's path only when it adopts (Accept, Commit)"
 checker = "replay"
 
 [[seed]]
@@ -406,7 +415,7 @@ seed = 86
 observable = "recovery could not rebuild a fast decision's ancestors"
 fix = "task-d34"
 model = "not represented"
-why = "the fast path and possible-fast rule (decided at PRE-ACCEPT, path evidence)"
+why = "a fast-set member that recorded the leader's path for commands it had not adopted (task-d34's F7): the model's member takes the leader's path only when it adopts (Accept, Commit)"
 checker = "replay"
 
 [[seed]]
@@ -417,7 +426,7 @@ seed = 376
 observable = "a pre-acceptance adopted as a fast decision"
 fix = "task-d74"
 model = "not represented"
-why = "the fast path and possible-fast rule (decided at PRE-ACCEPT, path evidence) and task-d74's routing"
+why = "acknowledgements to the leader only (task-d74's routing), and an earlier ballot's pre-acceptance reported under a later ballot's path: the model pre-accepts only at the ballot a voter is promised and synchronized at"
 checker = "replay"
 
 [[seed]]
@@ -428,7 +437,7 @@ seed = 841
 observable = "a pre-acceptance adopted as a fast decision"
 fix = "task-d74"
 model = "not represented"
-why = "the fast path and possible-fast rule (decided at PRE-ACCEPT, path evidence) and task-d74's routing"
+why = "acknowledgements to the leader only (task-d74's routing), and an earlier ballot's pre-acceptance reported under a later ballot's path: the model pre-accepts only at the ballot a voter is promised and synchronized at"
 checker = "replay"
 
 [[seed]]
@@ -439,7 +448,7 @@ seed = 528
 observable = "a pre-acceptance adopted as a fast decision"
 fix = "task-d74"
 model = "not represented"
-why = "the fast path and possible-fast rule (decided at PRE-ACCEPT, path evidence) and task-d74's routing"
+why = "acknowledgements to the leader only (task-d74's routing), and an earlier ballot's pre-acceptance reported under a later ballot's path: the model pre-accepts only at the ballot a voter is promised and synchronized at; and five voters"
 checker = "replay"
 
 [[seed]]
@@ -450,7 +459,7 @@ seed = 372
 observable = "a payload adopted as a fast decision"
 fix = "task-d74"
 model = "not represented"
-why = "the fast path and possible-fast rule (decided at PRE-ACCEPT, path evidence) and task-d74's routing"
+why = "acknowledgements to the leader only (task-d74's routing), and a payload recorded after a higher promise without a vote: the model pre-accepts only at the ballot a voter is promised and synchronized at"
 checker = "replay"
 
 [[seed]]
@@ -461,7 +470,7 @@ seed = 729
 observable = "a payload adopted as a fast decision"
 fix = "task-d74"
 model = "not represented"
-why = "the fast path and possible-fast rule (decided at PRE-ACCEPT, path evidence) and task-d74's routing"
+why = "acknowledgements to the leader only (task-d74's routing), and a payload recorded after a higher promise without a vote: the model pre-accepts only at the ballot a voter is promised and synchronized at"
 checker = "replay"
 
 [[seed]]
@@ -472,7 +481,7 @@ seed = 144
 observable = "a payload adopted as a fast decision"
 fix = "task-d74"
 model = "not represented"
-why = "the fast path and possible-fast rule (decided at PRE-ACCEPT, path evidence) and task-d74's routing"
+why = "acknowledgements to the leader only (task-d74's routing), and a payload recorded after a higher promise without a vote: the model pre-accepts only at the ballot a voter is promised and synchronized at"
 checker = "replay"
 
 [[seed]]
@@ -552,9 +561,12 @@ voters = 3
 seed = 720
 observable = "another command at a fast decision's position"
 fix = "task-d78"
-model = "not represented"
-why = "the fast path and possible-fast rule (decided at PRE-ACCEPT, path evidence)"
-checker = "replay"
+model = "not reached"
+why = "the shape needs a third command: the member's stale pre-acceptance of a command the selection holds at COMMIT names a command no ballot decided, behind the fast candidate; at two commands the switch changes no selection"
+witnesses = ["find-d78"]
+checker = "model and replay"
+result = "fix off: `find-d78` holds at 742,643 states, the same states as with it on (the walk through a COMMIT entry's member record never reaches an undecided command at two commands; `mexp-d78-off` / `-on` pin the walk at this shape); fix on: `fast` holds"
+case = "d78"
 
 [[seed]]
 fixture = "dcc6433dba87c772"
@@ -1205,7 +1217,7 @@ seed = 147
 observable = "a fast-set member's closure"
 fix = "task-d119"
 model = "not represented"
-why = "the fast path and possible-fast rule (decided at PRE-ACCEPT, path evidence)"
+why = "a durable Sync's acceptance of a command the member refused while its promise was in flight: the model installs a Sync in one step, with no promise in flight"
 checker = "replay"
 
 [[seed]]
@@ -1403,7 +1415,7 @@ seed = 2490
 observable = "a fast candidate dropped"
 fix = "task-d119"
 model = "not represented"
-why = "the fast path and possible-fast rule (decided at PRE-ACCEPT, path evidence)"
+why = "the fix is to the simulator's oracle (its count of bound selections past a drop, through demoted records), which the model has no counterpart of; and ballots 12 and 13, past MaxBallot"
 checker = "replay"
 
 [[seed]]
@@ -1425,9 +1437,12 @@ seed = 771
 decide_nothing = true
 observable = "two dependency sets from a fast quorum"
 fix = "task-d123"
-model = "not represented"
-why = "the fast path and possible-fast rule (decided at PRE-ACCEPT, path evidence) (task-d123)"
-checker = "replay"
+model = "not reached"
+why = "the shape needs a third command: the member's record of an accepted command, under the leader's path, names a candidate the order check drops, behind the fast candidate; at two commands the switch changes no selection"
+witnesses = ["find-d123"]
+checker = "model and replay"
+result = "fix off: `find-d123` holds at 742,643 states, the same as with it on; fix on: `fast` holds"
+case = "d123"
 
 [[seed]]
 fixture = "889efc06c133f7e4"
@@ -1437,9 +1452,12 @@ seed = 469
 decide_nothing = true
 observable = "two dependency sets from a fast quorum"
 fix = "task-d123"
-model = "not represented"
-why = "the fast path and possible-fast rule (decided at PRE-ACCEPT, path evidence) (task-d123)"
-checker = "replay"
+model = "not reached"
+why = "as 5/3/771: a third command behind the fast candidate, which the order check drops"
+witnesses = ["find-d123"]
+checker = "model and replay"
+result = "fix off: `find-d123` holds at 742,643 states, the same as with it on; fix on: `fast` holds"
+case = "d123"
 
 [[seed]]
 fixture = "210ee3cf15ffbd68"

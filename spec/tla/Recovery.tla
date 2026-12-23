@@ -108,7 +108,7 @@ CONSTANTS
     Env
 
 ASSUME K <= 4
-ASSUME FixesOff \subseteq {"d77", "d80", "d33", "d98", "pf", "peers", "confirm", "index"}
+ASSUME FixesOff \subseteq {"d77", "d80", "d33", "d98", "pf", "peers", "confirm", "index", "d34", "d71", "d78", "d123"}
 ASSUME Env \subseteq {"storage", "early", "bag", "fast", "wipe", "reads"}
 \* A wipe is modelled with the live network and without storage so far.
 ASSUME "wipe" \in Env => "storage" \notin Env /\ "bag" \notin Env /\ "fast" \notin Env
@@ -553,7 +553,9 @@ PreAccept(v, b, c) ==
           /\ rpath' = [rpath EXCEPT ![v][c] = h]
           /\ plog' = [plog EXCEPT ![v].pending = Append(@, c)]
           /\ ktail' = [ktail EXCEPT ![v] = {c}]
-          /\ facks' = IF v \in FastSet(b) /\ d = pdeps[b][c] /\ h = ppath[b][c]
+          \* ("d34" in FixesOff: an acknowledgement counts on its path alone,
+          \* as before task-d34's part 2.)
+          /\ facks' = IF v \in FastSet(b) /\ (d = pdeps[b][c] \/ ~Fix("d34")) /\ h = ppath[b][c]
                       THEN [facks EXCEPT ![b][c] = @ \cup {v}] ELSE facks
     /\ UNCHANGED <<exec, row, prom, sync, copyKind, copyDeps, pending, propd, pdeps,
                    pnothing, accepted, bound, kind, edeps, reporters, cut, tail, submitted,
@@ -886,12 +888,15 @@ AfterC(Px, C, c) == {u \in Px.e \cup C : c \in SelBefore(Px, C, u)}
 \* The member's records before c, read along dependencies, stopped at a
 \* command the selection holds at COMMIT (task-d78) and through one it
 \* holds at ACCEPT under the record's path by the acceptance's
-\* dependencies (task-d123).
+\* dependencies (task-d123). ("d78", "d123" in FixesOff: the walk reads
+\* through such a command's record, as before each; with "d78" off a
+\* COMMIT entry's record is read too, as task-d123's walk takes an
+\* acceptance only.)
 \* @type: ($pfctx, Int) => Set(Int);
 MExp(Px, d) ==
     IF Px.mph[d] = NONE THEN {}
-    ELSE IF d \in Px.ec THEN {}
-    ELSE IF d \in Px.e /\ Px.ep[d] = Px.mp[d] THEN Px.ed[d]
+    ELSE IF Fix("d78") /\ d \in Px.ec THEN {}
+    ELSE IF Fix("d123") /\ d \in Px.e \ Px.ec /\ Px.ep[d] = Px.mp[d] THEN Px.ed[d]
     ELSE Px.md[d]
 \* @type: ($pfctx, Int) => Set(Int);
 Closure(Px, c) ==
@@ -948,13 +953,16 @@ Lasts(Px, C, u) ==
 ExecBefore(Px, a, d) ==
     \E i, j \in DOMAIN Px.x : i < j /\ Px.x[i] = a /\ Px.x[j] = d
 \* a precedes c by what the member retired: the candidate's order, or the
-\* selection's order behind a retired entry c follows.
+\* selection's order behind a retired entry c follows. ("d71" in
+\* FixesOff: the order check without task-d71's two exceptions, the
+\* candidate's executed order here and different last re-proposals in
+\* `OrderedAfterAdopted`, as seeds 5/3/822 and 14/3/11 ran.)
 \* @type: ($pfctx, Set(Int), Set(Int), Int) => Bool;
 ForgottenBefore(Px, C, ord, a) ==
     LET gone == {d \in ord : Px.mph[d] = NONE /\ d \in Px.e}
     IN \/ a \in ord
        \/ a \in PFReach(Px, C, UNION {PFDeps(Px, C, d) : d \in gone})
-       \/ \E d \in ord : ExecBefore(Px, a, d)
+       \/ (Fix("d71") /\ \E d \in ord : ExecBefore(Px, a, d))
 \* @type: ($pfctx, Set(Int), Int) => Bool;
 OrderedAfterAdopted(Px, C, c) ==
     LET after == AfterC(Px, C, c)
@@ -965,7 +973,8 @@ OrderedAfterAdopted(Px, C, c) ==
     IN \A a \in Px.e :
         IF a \in after THEN TRUE
         ELSE IF awaited # {}
-             THEN \/ Lasts(Px, C, a) = 0 \/ a \in before \/ Lasts(Px, C, a) # own
+             THEN \/ Lasts(Px, C, a) = 0 \/ a \in before
+                  \/ (Fix("d71") /\ Lasts(Px, C, a) # own)
         ELSE IF Px.mph[a] # NONE THEN ForgottenBefore(Px, C, ord, a)
         ELSE a \in Px.fb \/ ForgottenBefore(Px, C, ord, a)
 \* @type: ($pfctx, Set(Int), Int) => Bool;
@@ -1417,11 +1426,10 @@ Install(v, b) ==
     /\ rprop' = IF Reads /\ v = LeaderOf(b)
                 THEN [rprop EXCEPT ![b] =
                         {c \in Cmds :
-                           LET mine == rec[v][c].ph = COM \/ c \in ExecSet(v) IN
                            \/ kind[b][c] = K_ACC
                            \/ (kind[b][c] = K_COM /\ c \notin ExecSet(v))
-                           \/ (kind[b][c] = K_REPROP /\ rec[v][c].ph \in {PRE, ACC} /\ ~mine)
-                           \/ (kind[b][c] = K_NOTHING /\ ~mine)}]
+                           \/ (kind[b][c] = K_REPROP /\ IsUndecided(rec[v][c].ph) /\ ~CandHas(v, c))
+                           \/ (kind[b][c] = K_NOTHING /\ ~CandHas(v, c))}]
                 ELSE rprop
     /\ UNCHANGED <<exec, row, pnothing, accepted, bound, kind, edeps,
                    reporters, cut, submitted, restarts, commitLinkRefusals, incompatible,

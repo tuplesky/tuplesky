@@ -291,6 +291,12 @@ for the bounds; Apalache 0.63.0). CI's runner has 4 cores too.
 | `fast`: `Env` {fast}, task-d125 on, 2 commands, ballots 0-2, 11 steps | pr | holds (`Safety`, `Progress`) | 0.74M | 196 s |
 | `find-pf`: `fast`'s bound with the possible-fast rule off (`FixesOff` {"pf"}) | pr | violates `Safety` (a fast decision re-proposed, found unaided) | 733 when found | 2 s |
 | Fast-path scripts: a fast decision kept (`fast-kept`) and lost without the rule (`fast-lost`), two pre-acceptances out of order adopted in the member's order (`fast-reordered`); Astra's round 1 on #432: a kept pre-acceptance demoted (`pre-demoted`), an empty takeover (`empty-takeover`), a fast decision committed only where adopted (`fast-commit-adopted`), a duplicate synchronization (`duplicate-sync`) | pr | violates `Safety` for `fast-lost`; the others run to their end | 5 to 10 | 1 s each |
+| `find-d71`: `fast`'s bound with task-d71's two exceptions to the order check off (`FixesOff` {"d71"}) | weekly | holds | 742,643 | 192 s |
+| `find-d78`: `fast`'s bound with task-d78's stop at a COMMIT entry off (`FixesOff` {"d78"}) | weekly | holds | 742,643 | 206 s |
+| `find-d123`: `fast`'s bound with task-d123's walk through an acceptance off (`FixesOff` {"d123"}) | weekly | holds | 742,643 | 201 s |
+| `d34-off`, `d34-on`: task-d34's part 2 (seed 2/3/6), fix off and on | pr | violates `Safety`; runs to its end (`NotDone`) | 12; 11 | 2 s each |
+| `mexp-d78-off`, `mexp-d78-on`: the member's walk at a COMMIT entry (seed 4/3/720's shape) with task-d78 off and on | pr | holds (the walk reads `{e}` off, stops on) | 1 | 1 s each |
+| `d71-cases-on`, `d71-cases-off`: the order check on seeds 5/3/822's and 14/3/11's report shapes (four commands, the rule alone) with task-d71's exceptions on and off | pr | holds (the candidate kept on, dropped off; 14/3/11 executed the other way dropped either way) | 1 | 1 s each |
 | `find-wipe`: `deep`'s bound with `Env` {wipe} and the peer store on | pr | violates `Safety` (a voter wiped before any peer recorded its store: first contact, found unaided in 7 steps) | 0.02M when found | 3 s |
 | Wipe scripts: a wiped reporter (`wipe-reporter-on`, `-off`) and candidate (`wipe-candidate-on`, `-off`) whose store a peer recorded, a wiped reporter on first contact (`wipe-first-contact`), a late install after a refused reply (`late-install`), a wiped leader's bound ballot (`wiped-leader`) and the genesis leader wiped (`genesis-wipe`) | pr | holds, refused / violates `Safety` (both); violates `Safety`; the last three hold | 5 to 21 | 1 s each |
 | `reads`: `Env` {reads}, task-d125 on, 2 commands, ballots 0-2, 11 steps | pr | holds (`Safety` with `ReadsSeeAnswered`, `Progress`) | 1.18M | 148 s |
@@ -332,7 +338,7 @@ whether the model has it. Every seed is replayed in Rust by
 `protocol_sim::every_kept_seed_passes`; the table says which also have a
 checker in the model, and what that checker shows. A calibration check in
 `checks.toml` names its `case` (the fix: `FixesOff`'s `"d77"`, `"d80"`,
-`"d33"`, or task-d125's check) and its `role` ("off", "on", "search",
+`"d33"`, `"d34"`, `"d71"`, `"d78"`, `"d123"`, or task-d125's check) and its `role` ("off", "on", "search",
 "related"); an off or on run also names its `variant` and the `seeds` it
 reproduces, and `checks.toml`'s `variants` table gives each variant's module
 and script once (an off run may extend the script, as `D80HeldRestart`
@@ -352,7 +358,7 @@ Apalache check alike; the Apalache runs of seeds 507 and 2564's scripts stay.
 What the model does not reach is left to the Rust replay, as each entry's
 `result` says.
 
-- **Represented (10).**
+- **Represented (11).**
   - Rows 16 and 17, task-d77's five seeds: `d77-off` scripts the shape
     `find-d77` finds unaided at `deep`'s bound. The candidate executed and
     forgot x, a voter behind holds it below the source, and without the
@@ -383,8 +389,33 @@ What the model does not reach is left to the Rust replay, as each entry's
     dependencies are the copy's. `find-d33` (`deep`'s bound with catch-up,
     weekly) does not reach it: the script reaches ballot 4 in 26 steps,
     beyond that bound (6,028,088 states, 6,075,504 with the fix on).
-- **Not represented (131).** The seed's history needs what the model
-  leaves out: payloads (44), the fast path and possible-fast rule (28),
+  - 2/3/6, task-d34's part 2: a fast-set member's acknowledgement carries
+    the leader's path under dependencies of its own. With the fix off
+    (`"d34"`) it counts toward the fast quorum: `d34-off` learns command 2
+    fast under the leader's dependencies, and b2 re-proposes it
+    (`NoReproposalOfDecided`); `d34-on` runs to its end with nothing
+    decided fast. `fast`'s bound with the fix off found the shape.
+- **Not reached (5).** The possible-fast rule's switches for task-d71's
+  two exceptions to the order check (`"d71"`: a candidate and an adopted
+  command waiting last on different re-proposals, and the candidate's
+  executed order across what the member retired), task-d78's stop at a
+  COMMIT entry (`"d78"`: the walk reads the member's record there, not
+  the selection's, as `mexp-d78-off` / `-on` pin) and task-d123's walk
+  through an acceptance (`"d123"`): `find-d71`, `find-d78` and
+  `find-d123` (`fast`'s bound with each off, weekly) hold. Each reaches
+  the same 742,643 states as with it on: at two commands the rule never
+  meets a command it would read differently (Astra's round 1 on #438
+  narrowed the first two switches to what the old rules lacked). The
+  rule alone, on 5/3/822's and 14/3/11's report shapes at four commands,
+  drops the candidate with `"d71"` off and keeps it on (`d71-cases-*`).
+  For 4/3/720, `mexp-d78-*` checks only the walk's one step at the
+  COMMIT entry (the member's dependency off, none on), not whether a
+  candidate is kept. 4/3/720 (task-d78), 5/3/771 and 21/3/469
+  (task-d123), 5/3/822 and 14/3/11 (task-d71) each need a third command
+  behind the fast candidate. Three commands past ten steps is beyond a
+  local run; the Rust replay keeps them.
+- **Not represented (125).** The seed's history needs what the model
+  leaves out: payloads (44), the fast path and possible-fast rule (22, below),
   storage durability, the fence and the journal (26: a batch that failed or
   was fenced, a staged execution batch, a promise's durability, or a row in
   flight apart from its record; `Env`'s `"storage"` keeps executions durable
@@ -402,6 +433,17 @@ What the model does not reach is left to the Rust replay, as each entry's
   - 2/3/12 (task-d33): the code skipped the overlay where its table knew
     COMMIT and reported a stale durable PRE-ACCEPT row; the model keeps no
     row apart from its record and reports COMMIT throughout, fix on or off.
+  - The fast path's 22, each with what it needs: the rule as task-d33,
+    task-d34's fifth case and task-d71's `select_decided` fixed it, with no
+    switch back, so `fast` and `fast-deep` check only the fix (11);
+    task-d74's routing of acknowledgements to the leader only, with a
+    pre-acceptance or payload recorded under a ballot other than the one
+    the voter is promised and synchronized at, which the model's
+    `PreAccept` does not make (6); a member that recorded the leader's path
+    for commands it had not adopted (task-d34's F7, 2); a leader's crash
+    before its ACCEPT row (`fast` has no restarts); a Sync's acceptance of
+    a command refused while a promise was in flight; and a fix to the
+    simulator's own count (task-d119).
 
 ### The residual (TIP-0002 V0a)
 
@@ -558,8 +600,9 @@ its argument at every use). With `Env` without "fast", the runs reach the
 states they did (`deep` 4,259,286). The fast steps are kept out of
 `Scripted.tla`'s `Do` (in `Fast.tla`'s `FastNext`), as the bag's are; the
 model's new branches still cost Apalache about a fifth on the seed
-scripts. The calibration table's 28 fast-path seeds stay replay-only
-until the scope check re-reads each against this part.
+scripts. Of the calibration table's 28 fast-path seeds, one is
+represented, five are not reached and 22 are left to the Rust replay
+(see Calibration).
 
 ### A wipe and the peer store (task-d134 step 2, part 6)
 

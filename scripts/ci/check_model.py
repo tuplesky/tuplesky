@@ -89,13 +89,23 @@ def assignments(text: str) -> tuple[dict, list[str]]:
     return found, twice
 
 
+def cfg_sections(text: str):
+    """A TLC configuration's sections, as (keyword, body) in order, with
+    comments out: one reading for every check of a configuration."""
+    text = strip_comments(text)
+    return zip(re.findall(CFG_KEYWORDS, text), re.split(CFG_KEYWORDS, text)[1:])
+
+
 def cfg_settings(text: str) -> tuple[dict, list[str]]:
     """A TLC configuration's active constant assignments (comments out)."""
-    text = strip_comments(text)
-    sections = re.split(CFG_KEYWORDS, text)
-    heads = re.findall(CFG_KEYWORDS, text)
-    body = " ".join(part for head, part in zip(heads, sections[1:]) if head.startswith("CONSTANT"))
-    return assignments(body)
+    return assignments(" ".join(body for head, body in cfg_sections(text) if head.startswith("CONSTANT")))
+
+
+def cfg_invariants(text: str) -> list[str]:
+    """A TLC configuration's invariants, in the order TLC checks them
+    (comments out)."""
+    return [name for head, body in cfg_sections(text) if head.startswith("INVARIANT")
+            for name in re.findall(r"\w+", body)]
 
 
 def apalache_settings(module_text: str, cinit: str) -> tuple[dict, list[str]]:
@@ -159,7 +169,7 @@ def fix_is_off(case: str, settings: dict) -> bool:
     return case in settings.get("FixesOff", frozenset())
 
 
-CASES = {"d77", "d80", "d33", "d125"}
+CASES = {"d77", "d80", "d33", "d125", "d34", "d71", "d78", "d123"}
 ROLES = {"off", "on", "search", "related"}
 
 
@@ -180,8 +190,19 @@ def case_errors(checks: list[dict], read=lambda path: (SPEC / path).read_text(en
             continue
         if role == "off" and not check["expect"].startswith("violates:"):
             errors.append(f"check {name}: an off run must find a violation")
-        if role == "on" and check["expect"] != "holds":
-            errors.append(f"check {name}: an on run must hold")
+        # An on run holds, or runs its script to the end with every other
+        # invariant holding (`NotDone` violated last): the fast path's
+        # scripts, where `ENABLED` over the possible-fast rule is too slow
+        # for a never-stuck check.
+        if role == "on" and check["expect"] not in {"holds", "violates:NotDone"}:
+            errors.append(f"check {name}: an on run must hold or run to its end")
+        # TLC reports the first invariant a state breaks, so `NotDone` goes
+        # last, after the script's own: ahead of them it would hide one
+        # broken at the last step.
+        if role == "on" and check["expect"] == "violates:NotDone" and check["tool"] == "tlc":
+            invariants = cfg_invariants(read(check["config"]))
+            if len(invariants) < 2 or invariants[-1] != "NotDone" or invariants.count("NotDone") > 1:
+                errors.append(f"check {name}: NotDone must be its last invariant, after the script's own")
         if role in {"off", "on"} and not (check.get("variant") and check.get("seeds")):
             errors.append(f"check {name}: an {role} run needs its variant and seeds")
         found, problems = settings_of(check, read)
