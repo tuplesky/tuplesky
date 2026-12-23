@@ -1,0 +1,132 @@
+------------------------------ MODULE TraceCheck ------------------------------
+(***************************************************************************)
+(* A protocol_sim trace checked as a behaviour of the model (task-d135).  *)
+(*                                                                         *)
+(* `scripts/ci/sim_trace.py` turns a run's trace into `Trace`: what the   *)
+(* model sees of each voter after each transition that changed it, its    *)
+(* promise and synchronized ballot, its executed order and how much of it *)
+(* is durable, and its records below execution with their phase and       *)
+(* dependencies. The model must reach each line in turn. Between two      *)
+(* lines it may take a few steps that reach neither (`Steps[i].h`, two    *)
+(* more than the records and executions the line changes): steps the code *)
+(* takes in one transition (a leader's proposal is its acceptance too, a  *)
+(* Sync installs several entries), and steps no voter's view shows (a     *)
+(* fast learning). A voter the line leaves as it was stays as it was.     *)
+(*                                                                         *)
+(* `Unchecked` is violated once the last line is reached: the trace is a  *)
+(* behaviour. If TLC ends with no violation, it is not, and `Furthest`    *)
+(* has printed the last line reached.                                     *)
+(***************************************************************************)
+EXTENDS Recovery
+
+CONSTANTS
+    \* @type: Seq(Int -> {p: Int, y: Int, x: Seq(Int), d: Int, r: Set(<<Int, Int, Set(Int)>>)});
+    Trace,
+    \* @type: Seq({v: Set(Int), c: Set(Int), b: Set(Int), h: Int});
+    Steps,
+    \* @type: Int;
+    TraceK
+
+VARIABLES
+    \* @type: Int;
+    ti,
+    \* @type: Int;
+    hs
+
+\* A voter's view: records executed here are seen in the order only.
+ObsOf(v) ==
+    LET e == ExecSet(v) IN
+    [p |-> prom[v], y |-> sync[v], x |-> exec[v], d |-> dur[v],
+     r |-> {<<c, rec[v][c].ph, rec[v][c].deps>> :
+              c \in {d \in Cmds \ e : rec[v][d].ph # NONE}}]
+
+Obs == [v \in Voters |-> ObsOf(v)]
+
+TraceInit == Init /\ ti = 1 /\ hs = 0 /\ Obs = Trace[1]
+
+\* The steps that may lead from line i to the next: those of the voters
+\* the next line changes (`Steps[i].v`), on the commands it changes there
+\* (`.c`), at the ballots those voters are promised or synchronized at on
+\* either line (`.b`); and the steps of a campaign, and a fast learning, at
+\* those ballots. Any other step would change a voter the line leaves as
+\* it was. sim_trace.py computes `Steps` from the trace.
+Toward(i) ==
+    LET V1 == Steps[i].v
+        C1 == Steps[i].c
+        B1 == Steps[i].b
+    IN \/ \E c \in C1 : Propose(c)
+       \/ \E v \in V1, b \in B1, c \in C1 : \/ Accept(v, b, c)
+                                          \/ Commit(v, b, c)
+                                          \/ PreAccept(v, b, c)
+       \/ \E v \in V1, c \in C1 : Execute(v, c) \/ InstallEntry(v, c)
+       \/ \E v \in V1 : ExecDurable(v) \/ Restart(v)
+       \/ \E v \in V1, w \in Voters : CatchUpStep(v, w)
+       \/ \E v \in Voters, b \in B1 : Campaign(v, b)
+       \/ \E v \in V1, w \in Voters, b \in B1 : Promise(v, w, b)
+       \/ \E v \in Voters, b \in B1, Q \in SUBSET Voters : Select(v, b, Q)
+       \/ \E v \in V1, b \in B1 : LateReport(v, b) \/ Install(v, b)
+       \/ \E b \in B1, c \in C1 : FastCommit(b, c)
+
+\* A command's phase on a line: executed (4) once in the order, else its
+\* record's phase, NONE if it has none; and its record's dependencies.
+PhOn(o, c) ==
+    IF \E i \in DOMAIN o.x : o.x[i] = c THEN 4
+    ELSE IF \E t \in o.r : t[1] = c THEN (CHOOSE t \in o.r : t[1] = c)[2] ELSE NONE
+DepsOn(o, c) == IF \E t \in o.r : t[1] = c THEN (CHOOSE t \in o.r : t[1] = c)[3] ELSE {}
+
+Within(a, lo, hi) == (lo <= a /\ a <= hi) \/ (hi <= a /\ a <= lo)
+Prefix(s, t) == Len(s) <= Len(t) /\ SubSeq(t, 1, Len(s)) = s
+
+\* A view on the way from one line to the next: each ballot and count
+\* between the two, the order between them, each command the next line
+\* changes between its two records (any dependencies on the way, its
+\* phase between), and every other record as it was.
+OnTheWay(m, o, n, cs) ==
+    /\ Within(m.p, o.p, n.p) /\ Within(m.y, o.y, n.y) /\ Within(m.d, o.d, n.d)
+    /\ \/ Prefix(o.x, m.x) /\ Prefix(m.x, n.x)
+       \/ Prefix(n.x, m.x) /\ Prefix(m.x, o.x)
+    /\ \A c \in cs : /\ Within(PhOn(m, c), PhOn(o, c), PhOn(n, c))
+                     /\ PhOn(m, c) \in {PhOn(o, c), PhOn(n, c)} =>
+                           DepsOn(m, c) \in {DepsOn(o, c), DepsOn(n, c)}
+    /\ {t \in m.r : t[1] \notin cs} = {t \in o.r : t[1] \notin cs}
+
+TraceNext ==
+    /\ ti < Len(Trace)
+    /\ Toward(ti)
+    /\ IF Obs' = Trace[ti + 1]
+       THEN ti' = ti + 1 /\ hs' = 0
+       ELSE /\ hs < Steps[ti].h
+            /\ hs' = hs + 1
+            /\ ti' = ti
+            /\ \A v \in Voters :
+                  IF v \in Steps[ti].v
+                  THEN OnTheWay(ObsOf(v)', Trace[ti][v], Trace[ti + 1][v], Steps[ti].c)
+                  ELSE ObsOf(v)' = Trace[ti][v]
+
+TraceSpec == TraceInit /\ [][TraceNext]_<<vars, ti, hs>>
+
+Unchecked == ti < Len(Trace)
+
+\* Prints each line first reached, so a refused trace shows where.
+Furthest ==
+    IF ti > TLCGet(1) THEN TLCSet(1, ti) /\ PrintT(<<"reached", ti>>) ELSE TRUE
+
+\* Selection's reachability to a fixed point, for any number of commands:
+\* a known command is latest when no known command reaches it.
+TDeps(cand, entries, ed, c) == IF c \in entries THEN ed[c] ELSE row[cand][c]
+RECURSIVE TReach(_, _, _, _, _)
+TReach(cand, entries, ed, known, S) ==
+    LET T == S \cup UNION {TDeps(cand, entries, ed, d) : d \in S \cap known}
+    IN IF T = S THEN S ELSE TReach(cand, entries, ed, known, T)
+
+TraceLatestKnown(cand, entries, ed) ==
+    LET known == entries \cup ExecSet(cand)
+        reached == TReach(cand, entries, ed, known,
+                          UNION {TDeps(cand, entries, ed, u) : u \in known})
+        tops == known \ reached
+    IN IF known = {} THEN {0} ELSE IF tops = {} THEN {0} ELSE tops
+
+TraceKBound == TraceK
+
+ASSUME TLCSet(1, 1)
+================================================================================

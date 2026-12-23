@@ -35,10 +35,12 @@
 (*    "early", the leader's proposal sent before its batch is durable     *)
 (*    (Leader::sends_early_to, task-d98) and committed only once it is.   *)
 (*                                                                         *)
-(* What it leaves out: the fast path and the possible-fast rule, payloads *)
-(* and admission digests, the network as a bag of frames (a campaign      *)
-(* reads its reports atomically), the checkpoint frontiers C <= M <= J,   *)
-(* Section 5.4's axiom and the peer store. spec/tla/README.md lists them.  *)
+(* Env (below) adds the parts task-d134 step 2 and task-d135 brought in: *)
+(* storage, early proposals, the network as a bag of frames, the fast     *)
+(* path and the possible-fast rule, a wipe and the peer store, and reads.  *)
+(* What it leaves out: payloads and admission digests, records' own       *)
+(* durability (a report reads the record, not the durable row), and the   *)
+(* checkpoint frontiers C <= M <= J. spec/tla/README.md lists them.       *)
 (***************************************************************************)
 EXTENDS Integers, FiniteSets, Sequences, TLC
 
@@ -103,23 +105,30 @@ CONSTANTS
     \* the donor's order and rows when it served them, a crash since or not;
     \* "fast" (part 5), the fast path: followers pre-accept on their own
     \* key log, a fast quorum decides at PRE-ACCEPT, and recovery keeps
-    \* what one may have decided by the possible-fast rule.
+    \* what one may have decided by the possible-fast rule; "payload"
+    \* (task-d135, with "fast"), a payload reaching a follower at any time.
     \* @type: Set(Str);
     Env
 
-ASSUME K <= 4
+\* Selection's reachability walks K - 1 steps unrolled (`LatestKnown`), so
+\* a bounded run has at most four commands. A trace check (task-d135)
+\* raises the bound and walks to a fixed point instead (TraceCheck.tla).
+KBound == 4
+ASSUME K <= KBound
 ASSUME FixesOff \subseteq {"d77", "d80", "d33", "d98", "pf", "peers", "confirm", "index", "d34", "d71", "d78", "d123"}
-ASSUME Env \subseteq {"storage", "early", "bag", "fast", "wipe", "reads"}
+ASSUME Env \subseteq {"storage", "early", "bag", "fast", "wipe", "reads", "payload"}
+ASSUME "payload" \in Env => "fast" \in Env
 \* A wipe is modelled with the live network and without storage so far.
 ASSUME "wipe" \in Env => "storage" \notin Env /\ "bag" \notin Env /\ "fast" \notin Env
-\* The fast path is modelled without storage, catch-up or restarts so far.
-ASSUME "fast" \in Env => "storage" \notin Env /\ ~CatchUp /\ MaxRestarts = 0
+\* The fast path is modelled with storage but not its early proposals.
+ASSUME "fast" \in Env => "early" \notin Env
 ASSUME "early" \in Env => "storage" \in Env
 
 \* @type: Str => Bool;
 Fix(f) == f \notin FixesOff
 
 Storage == "storage" \in Env
+Payload == "payload" \in Env
 Early == "early" \in Env
 Bag == "bag" \in Env
 Fast == "fast" \in Env
@@ -276,6 +285,11 @@ VARIABLES
     fastd,
     \* @type: Int -> (Int -> Seq(Int));
     epath,
+    \* With storage, the path a caught-up record had before catch-up
+    \* replaced it, which a crash that loses the execution restores
+    \* (task-d135; `prior`'s companion).
+    \* @type: Int -> (Int -> Seq(Int));
+    priorPath,
     \* Env's "wipe" (part 6): each voter's store generation (a wipe makes
     \* a new store under the same identity); the peer store's rows, the
     \* store v recorded for w (-1: no row); and the stores a ballot's
@@ -300,7 +314,7 @@ VARIABLES
     rprop
 
 wipeVars == <<gen, peerRow, counted>>
-fastVars == <<rpath, plog, ktail, ppath, pseq, facks, fastd, epath>>
+fastVars == <<rpath, plog, ktail, ppath, pseq, facks, fastd, epath, priorPath>>
 envVars == <<dur, seen, deposed, sentEarly, ready, caught, prior, rep, fastVars, wipeVars, rd, rprop>>
 
 vars == <<rec, exec, row, prom, sync, copyKind, copyDeps, pending, propd, pdeps,
@@ -404,6 +418,7 @@ Init ==
     /\ facks = [b \in Ballots |-> [c \in Cmds |-> {}]]
     /\ fastd = [b \in Ballots |-> {}]
     /\ epath = [b \in Ballots |-> [c \in Cmds |-> <<>>]]
+    /\ priorPath = [v \in Voters |-> [c \in Cmds |-> <<>>]]
     /\ gen = [v \in Voters |-> 0]
     /\ peerRow = [v \in Voters |-> [w \in Voters |-> -1]]
     /\ counted = [b \in Ballots |-> [w \in Voters |-> -1]]
@@ -433,7 +448,7 @@ SendsEarlyTo(b, v) ==
 \* restarted from; a follower's copy waits for that batch, unless it was
 \* sent early.
 Reached(v, b, c) ==
-    \/ ~Storage
+    \/ ~Storage /\ (v # LeaderOf(b) \/ b \notin deposed)
     \/ v = LeaderOf(b) /\ b \notin deposed
     \/ /\ v # LeaderOf(b)
        /\ \/ LeaderOf(b) \in accepted[b][c]
@@ -453,7 +468,7 @@ MayCommit(b, c) ==
 \* with storage, not deposed by a restart (`refusal_of` in `reads.rs`).
 LeadsAt(l, b) ==
     /\ sync[l] = b /\ prom[l] = b
-    /\ Storage => b \notin deposed
+    /\ (Storage \/ Fast) => b \notin deposed
 
 \* The leader of a bound ballot it is synchronized at proposes a new
 \* command after the last one it ordered (one conflict key: a chain).
@@ -462,6 +477,10 @@ Propose(c) ==
         LET l == LeaderOf(b) IN
         /\ LeadsAt(l, b)
         /\ c \notin submitted
+        \* A command whose payload reached a follower first can be one a
+        \* selection re-proposed: a leader that holds it does not propose
+        \* it again (`CommandTable::initialize` refuses it).
+        /\ c \notin propd[b] /\ rec[l][c].ph = NONE /\ c \notin ExecSet(l)
         /\ submitted' = submitted \cup {c}
         /\ propd' = [propd EXCEPT ![b] = @ \cup {c}]
         /\ pdeps' = [pdeps EXCEPT ![b][c] = tail[b]]
@@ -479,11 +498,18 @@ Propose(c) ==
                 /\ ktail' = [ktail EXCEPT ![l] = {c}]
                 /\ ppath' = [ppath EXCEPT ![b][c] = h]
                 /\ pseq' = [pseq EXCEPT ![b][c] = Cardinality(propd[b]) + 1]
-           ELSE UNCHANGED <<rec, rpath, plog, ktail, ppath, pseq>>
+                \* An acknowledgement that came before the proposal was
+                \* held, and counts now if it is alike (`Leader::hold_vote`).
+                /\ facks' = [facks EXCEPT ![b][c] =
+                               {w \in facks[b][c] \ {l} :
+                                  /\ rec[w][c].ph = PRE /\ rec[w][c].bal = b
+                                  /\ (rec[w][c].deps = tail[b] \/ ~Fix("d34"))
+                                  /\ rpath[w][c] = h}]
+           ELSE UNCHANGED <<rec, rpath, plog, ktail, ppath, pseq, facks>>
         /\ UNCHANGED <<exec, row, prom, sync, copyKind, copyDeps, pending, pnothing,
                        accepted, bound, kind, edeps, reporters, cut, restarts,
                        commitLinkRefusals, incompatible,
-                       dur, seen, deposed, ready, caught, prior, rep, facks, fastd, epath, wipeVars, rd>>
+                       dur, seen, deposed, ready, caught, prior, rep, fastd, epath, priorPath, wipeVars, rd>>
 
 \* A voter synchronized at b adopts b's proposal of a new command or a
 \* re-proposal (the slow path's acknowledgement), under guard_accept:
@@ -514,7 +540,7 @@ Accept(v, b, c) ==
                    pnothing, bound, kind, edeps, reporters, cut, tail, submitted, restarts,
                    commitLinkRefusals, incompatible,
                    dur, seen, deposed, sentEarly, caught, prior, rep,
-                   ktail, ppath, pseq, facks, fastd, epath, wipeVars, rd, rprop>>
+                   ktail, ppath, pseq, facks, fastd, epath, priorPath, wipeVars, rd, rprop>>
 
 \* A voter that accepted b's proposal learns that it was decided. (One
 \* that holds it below ACCEPT learns the decision through catch-up here:
@@ -533,7 +559,7 @@ Commit(v, b, c) ==
                    pnothing, accepted, bound, kind, edeps, reporters, cut, tail, submitted,
                    restarts, commitLinkRefusals, incompatible,
                    dur, seen, deposed, sentEarly, ready, caught, prior, rep,
-                   rpath, plog, ktail, ppath, pseq, facks, fastd, epath, wipeVars, rd, rprop>>
+                   rpath, plog, ktail, ppath, pseq, facks, fastd, epath, priorPath, wipeVars, rd, rprop>>
 
 \* Env's "fast": a follower synchronized at b pre-accepts b's new command
 \* c when its payload arrives, on its own key log: depending on its key's
@@ -543,9 +569,16 @@ Commit(v, b, c) ==
 \* dependencies (`VoteSet::learned_by`).
 PreAccept(v, b, c) ==
     /\ Fast
-    /\ c \in propd[b] /\ kind[b][c] = K_NONE
+    \* With Env's "payload" (task-d135): every voter is sent the submission,
+    \* and a client presents it again, so its payload can reach a follower
+    \* before the leader proposes it, or long after, and while the follower
+    \* is promised past its Sync. It pre-accepts it then all the same; its
+    \* acknowledgement counts only for the ballot it is promised and
+    \* synchronized at. Without it, the payload follows the proposal.
+    /\ IF Payload THEN TRUE
+       ELSE c \in propd[b] /\ kind[b][c] = K_NONE /\ prom[v] = b
     /\ v # LeaderOf(b)
-    /\ sync[v] = b /\ prom[v] = b
+    /\ sync[v] = b
     /\ rec[v][c].ph = NONE /\ c \notin ExecSet(v)
     /\ LET d == ktail[v] \ {c}
            h == KeyHead(v) \o <<c>>
@@ -555,13 +588,18 @@ PreAccept(v, b, c) ==
           /\ ktail' = [ktail EXCEPT ![v] = {c}]
           \* ("d34" in FixesOff: an acknowledgement counts on its path alone,
           \* as before task-d34's part 2.)
-          /\ facks' = IF v \in FastSet(b) /\ (d = pdeps[b][c] \/ ~Fix("d34")) /\ h = ppath[b][c]
+          \* An acknowledgement sent before the proposal is held, and the
+          \* proposal counts it if it is alike (Propose).
+          /\ facks' = IF /\ prom[v] = b /\ v \in FastSet(b)
+                         /\ \/ c \notin propd[b]
+                            \/ /\ kind[b][c] = K_NONE
+                               /\ (d = pdeps[b][c] \/ ~Fix("d34")) /\ h = ppath[b][c]
                       THEN [facks EXCEPT ![b][c] = @ \cup {v}] ELSE facks
     /\ UNCHANGED <<exec, row, prom, sync, copyKind, copyDeps, pending, propd, pdeps,
                    pnothing, accepted, bound, kind, edeps, reporters, cut, tail, submitted,
                    restarts, commitLinkRefusals, incompatible,
                    dur, seen, deposed, sentEarly, ready, caught, prior, rep,
-                   ppath, pseq, fastd, epath, wipeVars, rd, rprop>>
+                   ppath, pseq, fastd, epath, priorPath, wipeVars, rd, rprop>>
 
 \* b's leader, still leading b, learns c decided fast: the fast set's
 \* acknowledgements alike with its proposal, its own counted, make the
@@ -570,14 +608,14 @@ FastCommit(b, c) ==
     /\ Fast
     /\ c \in propd[b] /\ kind[b][c] = K_NONE
     /\ c \notin fastd[b]
-    /\ prom[LeaderOf(b)] = b /\ sync[LeaderOf(b)] = b
+    /\ LeadsAt(LeaderOf(b), b)
     /\ Cardinality(facks[b][c]) + 1 >= Cardinality(FastSet(b))
     /\ fastd' = [fastd EXCEPT ![b] = @ \cup {c}]
     /\ UNCHANGED <<rec, exec, row, prom, sync, copyKind, copyDeps, pending, propd, pdeps,
                    pnothing, accepted, bound, kind, edeps, reporters, cut, tail, submitted,
                    restarts, commitLinkRefusals, incompatible,
                    dur, seen, deposed, sentEarly, ready, caught, prior, rep,
-                   rpath, plog, ktail, ppath, pseq, facks, epath, wipeVars, rd, rprop>>
+                   rpath, plog, ktail, ppath, pseq, facks, epath, priorPath, wipeVars, rd, rprop>>
 
 \* The released order: v's executed order once it is longer than any
 \* before it (a re-execution after a crash re-releases what was seen).
@@ -624,23 +662,44 @@ ExecDurable(v) ==
 PageOrder(w) == IF Storage THEN SubSeq(exec[w], 1, dur[w]) ELSE exec[w]
 PageRow(w, c) == row[w][c]
 
+\* With "fast", catch-up installs a page's commands at COMMIT, and the
+\* voter executes them after (`install_pulled`, then its materializer), as
+\* protocol_sim's traces show (task-d135): a page's next command is the
+\* first it has not installed. Without it, a command is installed and
+\* executed in one step, as the runs before task-d135 take it.
+CaughtHere(v, w, c) == rec[v][c].ph = COM /\ rec[v][c].deps = PageRow(w, c)
+
 CatchUpStep(v, w) ==
     /\ CatchUp
     /\ v # w
     /\ Len(exec[v]) < Len(PageOrder(w))
     /\ \A i \in DOMAIN exec[v] : exec[v][i] = PageOrder(w)[i]
-    /\ LET c == PageOrder(w)[Len(exec[v]) + 1] IN
+    /\ LET pg == PageOrder(w)
+           todo == {i \in (Len(exec[v]) + 1)..Len(pg) : ~(Fast /\ CaughtHere(v, w, pg[i]))}
+       IN todo # {} /\ \E j \in todo : (\A i \in todo : j <= i) /\
+       LET c == pg[j] IN
        /\ rec' = [rec EXCEPT ![v][c] = [ph |-> COM, deps |-> PageRow(w, c), bal |-> sync[v]]]
-       /\ exec' = [exec EXCEPT ![v] = Append(@, c)]
-       /\ row' = [row EXCEPT ![v][c] = PageRow(w, c)]
+       /\ IF Fast
+          THEN UNCHANGED <<exec, row, dur, seen>>
+          ELSE /\ exec' = [exec EXCEPT ![v] = Append(@, c)]
+               /\ row' = [row EXCEPT ![v][c] = PageRow(w, c)]
+               /\ dur' = IF Storage THEN dur ELSE [dur EXCEPT ![v] = Len(exec[v]) + 1]
+               /\ seen' = [seen EXCEPT ![v] = Seen(v, c)]
        /\ pending' = [pending EXCEPT ![v] = @ \ {c}]
-       /\ dur' = IF Storage THEN dur ELSE [dur EXCEPT ![v] = Len(exec[v]) + 1]
-       /\ seen' = [seen EXCEPT ![v] = Seen(v, c)]
        /\ caught' = IF Storage THEN [caught EXCEPT ![v] = @ \cup {c}] ELSE caught
        /\ prior' = IF Storage THEN [prior EXCEPT ![v][c] = rec[v][c]] ELSE prior
+       \* With "fast" the record takes the decided path, and a command new
+       \* here becomes its key's latest, outside the log's suffix
+       \* (`initialize_installed`, `PathLog::install`, `adopt`).
+       /\ IF Fast
+          THEN /\ rpath' = [rpath EXCEPT ![v][c] = rpath[w][c]]
+               /\ ktail' = IF rec[v][c].ph = NONE THEN [ktail EXCEPT ![v] = {c}] ELSE ktail
+               /\ priorPath' = IF Storage THEN [priorPath EXCEPT ![v][c] = rpath[v][c]] ELSE priorPath
+          ELSE UNCHANGED <<rpath, ktail, priorPath>>
     /\ UNCHANGED <<prom, sync, copyKind, copyDeps, propd, pdeps, pnothing, accepted,
                    bound, kind, edeps, reporters, cut, tail, submitted, restarts,
-                   commitLinkRefusals, incompatible, deposed, sentEarly, ready, rep, fastVars, wipeVars, rd, rprop>>
+                   commitLinkRefusals, incompatible, deposed, sentEarly, ready, rep,
+                   plog, ppath, pseq, facks, fastd, epath, wipeVars, rd, rprop>>
 
 \* A phase a report names as undecided, which a Sync that does not name the
 \* command releases (task-d24): one rule for the live rows, the rows a
@@ -670,6 +729,9 @@ RestartKeeping(v, k) ==
        \* A candidate holding its own report for its unbound ballot, which
        \* the crash takes back (Astra on #430, round 2).
        \/ Bag /\ prom[v] \notin bound /\ LeaderOf(prom[v]) = v /\ rep[prom[v]][v].has
+       \* With the fast path a restart rebuilds the key log from the records,
+       \* and a leader comes back as a follower.
+       \/ Fast
     /\ k >= dur[v] /\ k <= Len(exec[v])
     /\ ~Storage => k = Len(exec[v])
     /\ LET kept == SubSeq(exec[v], 1, k)
@@ -705,9 +767,28 @@ RestartKeeping(v, k) ==
           /\ cut' = IF prom[v] # sync[v]
                     THEN [cut EXCEPT ![v][prom[v]] = {c \in Cmds : IsUndecided(r3[c].ph)}]
                     ELSE cut
+          \* With "fast" the key index and log come back from the records
+          \* (`CommandTable::restore`): the key's last record is the highest
+          \* no other record depends on, and the log resumes at its path
+          \* with nothing pending and no position.
+          \* A caught-up record the crash takes back has its path back too.
+          /\ LET p1 == [c \in Cmds |-> IF /\ c \in lost /\ c \in caught[v]
+                                         /\ copyKind[v][c] # K_COM
+                                      THEN priorPath[v][c]
+                                      ELSE rpath[v][c]]
+             IN rpath' = [rpath EXCEPT ![v] = p1]
+          /\ IF Fast
+             THEN LET members == {c \in Cmds : r3[c].ph # NONE}
+                      lasts == members \ UNION {r3[c].deps : c \in members}
+                      top == CHOOSE m \in lasts : \A x \in lasts : x <= m
+                  IN /\ plog' = [plog EXCEPT ![v] =
+                                   [NoLog EXCEPT !.synced = IF lasts = {} THEN <<>> ELSE rpath'[v][top]]]
+                     /\ ktail' = [ktail EXCEPT ![v] = IF lasts = {} THEN {} ELSE {top}]
+             ELSE UNCHANGED <<plog, ktail>>
     /\ caught' = [caught EXCEPT ![v] = {}]
     /\ prior' = [prior EXCEPT ![v] = [c \in Cmds |-> NoRec]]
-    /\ deposed' = IF Storage THEN deposed \cup {b \in bound : LeaderOf(b) = v} ELSE deposed
+    /\ priorPath' = [priorPath EXCEPT ![v] = [c \in Cmds |-> <<>>]]
+    /\ deposed' = IF Storage \/ Fast THEN deposed \cup {b \in bound : LeaderOf(b) = v} ELSE deposed
     \* With the bag, a candidate restarting between its own promise and its
     \* selection restores no campaign (`Follower::restore` resumes only a
     \* bound decision) and promises that ballot no more: its own report is
@@ -720,7 +801,8 @@ RestartKeeping(v, k) ==
     /\ restarts' = restarts + 1
     /\ UNCHANGED <<prom, sync, copyKind, copyDeps, propd, pdeps,
                    pnothing, accepted, bound, kind, edeps, reporters, tail, submitted,
-                   commitLinkRefusals, incompatible, seen, sentEarly, ready, fastVars, wipeVars, rd, rprop>>
+                   commitLinkRefusals, incompatible, seen, sentEarly, ready,
+                   ppath, pseq, facks, fastd, epath, wipeVars, rd, rprop>>
 
 Restart(v) == \E k \in 0..K : RestartKeeping(v, k)
 
@@ -1262,7 +1344,7 @@ Select(cand, b, Q) ==
                    ELSE epath
     /\ UNCHANGED <<rec, exec, row, prom, sync, copyKind, copyDeps, pending, accepted, submitted,
                    restarts, dur, seen, deposed, sentEarly, ready, caught, prior,
-                   rpath, plog, ktail, ppath, pseq, facks, fastd, wipeVars, rd, rprop>>
+                   rpath, plog, ktail, ppath, pseq, facks, fastd, priorPath, wipeVars, rd, rprop>>
 
 \* With "fast", a campaign's selection runs the possible-fast rule, and
 \* its entries carry their paths.
@@ -1288,7 +1370,7 @@ CampaignFast(cand, b, Q) ==
                    ELSE epath
     /\ UNCHANGED <<rec, exec, row, sync, copyKind, copyDeps, pending, accepted, submitted,
                    restarts, dur, seen, deposed, sentEarly, ready, caught, prior,
-                   rpath, plog, ktail, ppath, pseq, facks, fastd, wipeVars, rd, rprop>>
+                   rpath, plog, ktail, ppath, pseq, facks, fastd, priorPath, wipeVars, rd, rprop>>
 
 Campaign(cand, b) == \E Q \in SUBSET Voters : CampaignFrom(cand, b, Q) \/ CampaignFast(cand, b, Q)
 
@@ -1355,16 +1437,29 @@ Install(v, b) ==
     \* (`Leader::from_recovered`): it re-proposes and anchors its order
     \* from its table as it stands then, which executions since the
     \* campaign moved (Astra on #423).
+    \* With "fast", what the candidate pre-accepted after its own report cut
+    \* (`arrived`) follows, chained in identity order and re-proposed
+    \* (`Follower::into_recovered`): no ballot decided it, and no selection
+    \* of this campaign names it (task-d33; task-d135's traces).
     /\ IF CodeTails /\ v = LeaderOf(b) /\ b \notin deposed
        THEN \E t0 \in LatestKnown(v, {c \in Cmds : IsEntry(kind[b][c])}, edeps[b]) :
               LET repr == {c \in Cmds : kind[b][c] \in {K_REPROP, K_NOTHING}}
                   anc == Anchors(v, kind[b], edeps[b], t0)
-              IN /\ propd' = [propd EXCEPT ![b] = @ \cup repr]
+                  arrived == IF Fast
+                             THEN {c \in Cmds : /\ rec[v][c].ph = PRE /\ c \notin cut[v][b]
+                                                /\ kind[b][c] = K_NONE}
+                             ELSE {}
+                  after == IF repr # {} THEN {Max(repr)} ELSE anc
+              IN /\ propd' = [propd EXCEPT ![b] = @ \cup repr \cup arrived]
                  /\ pdeps' = [pdeps EXCEPT ![b] =
                                 [c \in Cmds |-> IF c \in repr THEN ReproposalDeps(repr, anc, c)
+                                                ELSE IF c \in arrived
+                                                THEN ReproposalDeps(arrived, after, c)
                                                 ELSE pdeps[b][c]]]
-                 /\ tail' = [tail EXCEPT ![b] = IF repr # {} THEN {Max(repr)} ELSE anc]
-       ELSE UNCHANGED <<propd, pdeps, tail>>
+                 /\ kind' = [kind EXCEPT ![b] =
+                                [c \in Cmds |-> IF c \in arrived THEN K_REPROP ELSE kind[b][c]]]
+                 /\ tail' = [tail EXCEPT ![b] = IF arrived # {} THEN {Max(arrived)} ELSE after]
+       ELSE UNCHANGED <<propd, pdeps, tail, kind>>
     /\ LET merged == MergedIn(v, b)
            nk == [c \in Cmds |->
                     IF kind[b][c] \in {K_ACC, K_COM} THEN kind[b][c]
@@ -1443,10 +1538,10 @@ Install(v, b) ==
                            \/ (kind[b][c] = K_REPROP /\ IsUndecided(rec[v][c].ph) /\ ~CandHas(v, c))
                            \/ (kind[b][c] = K_NOTHING /\ ~CandHas(v, c))}]
                 ELSE rprop
-    /\ UNCHANGED <<exec, row, pnothing, accepted, bound, kind, edeps,
+    /\ UNCHANGED <<exec, row, pnothing, accepted, bound, edeps,
                    reporters, cut, submitted, restarts, commitLinkRefusals, incompatible,
                    dur, seen, deposed, sentEarly, caught, prior, rep,
-                   ppath, pseq, facks, fastd, epath, gen, counted, rd>>
+                   ppath, pseq, facks, fastd, epath, priorPath, gen, counted, rd>>
 
 \* A pending entry installs once its dependencies are at ACCEPT or
 \* executed here (task-d26). An ACCEPT entry's installation is this
@@ -1473,7 +1568,7 @@ InstallEntry(v, c) ==
                    bound, kind, edeps, reporters, cut, tail, submitted, restarts,
                    commitLinkRefusals, incompatible,
                    dur, seen, deposed, sentEarly, ready, caught, prior, rep,
-                   ppath, pseq, facks, fastd, epath, wipeVars, rd, rprop>>
+                   ppath, pseq, facks, fastd, epath, priorPath, wipeVars, rd, rprop>>
 
 \* Env's "wipe": v's storage is lost and v starts again empty under its
 \* own identity, from a new store, which Section 5.4 rules out. Its

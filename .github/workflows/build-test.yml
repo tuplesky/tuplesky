@@ -188,6 +188,10 @@ jobs:
         run: >-
           python3 scripts/ci/check_model.py --set ${{ inputs.full && 'all' || 'pr' }}
           --shard ${{ matrix.shard }}/${{ strategy.job-total }}
+      - name: Check the trace checker (task-d135)
+        if: matrix.shard == 1
+        working-directory: scripts/ci
+        run: python3 -m unittest -v test_sim_trace
 
   proofs:
     # task-d137: the Verus proofs (proofs/README.md). Everything the proofs

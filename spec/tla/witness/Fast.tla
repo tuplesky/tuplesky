@@ -233,4 +233,71 @@ FastBagKept ==
        [a |-> "Select", v |-> 1, w |-> 0, b |-> 1, c |-> 0, q |-> {1, 2}] >>
 DecidedFastBag == step = 5 => 1 \in fastd[0]
 
+(***************************************************************************)
+(* The fast path with a restart (task-d135). FastRecovered's decision,    *)
+(* then node 1 restarts: its key log comes back from its records, at the  *)
+(* path of command 1, the one no other record depends on, with nothing    *)
+(* pending (`CommandTable::restore`). Node 0 restarts too and is deposed  *)
+(* from b0, so it commits nothing more there.                             *)
+(***************************************************************************)
+\* @type: Seq({a: Str, v: Int, w: Int, b: Int, c: Int, q: Set(Int)});
+FastRestarted ==
+    << St("Propose", 0, 0, 1),
+       St("PreAccept", 1, 0, 1),
+       St("FastCommit", 0, 0, 1),
+       St("Crash", 1, 0, 0),
+       St("Crash", 0, 0, 0) >>
+ResumedAtEnd ==
+    Done => /\ ktail[1] = {1}
+            /\ plog[1].synced = rpath[1][1]
+            /\ plog[1].ap = {}
+            /\ 0 \in deposed
+
+(***************************************************************************)
+(* The fast path with catch-up (task-d135). FastRecovered's decision,     *)
+(* adopted, committed and executed at node 0; then node 2, which never    *)
+(* saw command 1, catches it up: it installs the decided path, and        *)
+(* command 1 becomes its key's latest outside the log                     *)
+(* (`initialize_installed`, `PathLog::install`); it executes it after.    *)
+(***************************************************************************)
+\* @type: Seq({a: Str, v: Int, w: Int, b: Int, c: Int, q: Set(Int)});
+FastCaughtUp ==
+    << St("Propose", 0, 0, 1),
+       St("PreAccept", 1, 0, 1),
+       St("FastCommit", 0, 0, 1),
+       St("Accept", 0, 0, 1),
+       St("Commit", 0, 0, 1),
+       St("Execute", 0, 0, 1),
+       [a |-> "CatchUp", v |-> 2, w |-> 0, b |-> 0, c |-> 0, q |-> {}],
+       St("Execute", 2, 0, 1) >>
+CaughtAtEnd ==
+    Done => /\ exec[2] = <<1>>
+            /\ rpath[2][1] = rpath[0][1]
+            /\ ktail[2] = {1}
+
+(***************************************************************************)
+(* With storage (task-d135): FastCaughtUp's catch-up at node 2, from node *)
+(* 0's durable execution, lost in a crash before it was durable at node   *)
+(* 2. The record goes back to what it was, nothing, with its path, and    *)
+(* the key log resumes empty.                                             *)
+(***************************************************************************)
+\* @type: Seq({a: Str, v: Int, w: Int, b: Int, c: Int, q: Set(Int)});
+FastCaughtLost ==
+    << St("Propose", 0, 0, 1),
+       St("PreAccept", 1, 0, 1),
+       St("FastCommit", 0, 0, 1),
+       St("Accept", 0, 0, 1),
+       St("Commit", 0, 0, 1),
+       St("Execute", 0, 0, 1),
+       St("Durable", 0, 0, 0),
+       [a |-> "CatchUp", v |-> 2, w |-> 0, b |-> 0, c |-> 0, q |-> {}],
+       St("Execute", 2, 0, 1),
+       St("Crash", 2, 0, 0) >>
+LostAtEnd ==
+    Done => /\ exec[2] = <<>>
+            /\ rec[2][1].ph = NONE
+            /\ rpath[2][1] = <<>>
+            /\ ktail[2] = {}
+            /\ plog[2].synced = <<>>
+
 ================================================================================
