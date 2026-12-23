@@ -148,7 +148,9 @@ tools only, so neither downloads the other's.
 `holds`, or `violates:<invariant>` for a witness, whose history must still
 be found. A pull request runs the `pr` set: Apalache's type check, the
 witnesses (TLC replays each script; Apalache checks seeds 19/3/507 and
-19/3/2564's shapes symbolically) and the short bound. The weekly full run
+19/3/2564's shapes symbolically) and the short bounds, split over three
+jobs (`model (TLA+) K/3`) the same way: one job of 75 minutes no longer
+held it once the fast path's bound joined it. The weekly full run
 (`full: true`) runs every set, the deeper bounds included, split over four
 jobs (`model (TLA+) K/4`, `check_model.py --shard K/4`): each takes the
 runs `shards()` gives it, balanced by each run's limit in `checks.toml`, and
