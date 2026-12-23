@@ -25,6 +25,8 @@ bounded checks beside them, with Kani, are in [kani.md](kani.md).
 | [`ballot/proof.rs`](../crates/coord-consensus/src/ballot/proof.rs) | What a replica promised, and what it may still admit. |
 | [`recovery/proof.rs`](../crates/coord-consensus/src/recovery/proof.rs) | What an order of a selection's entries is, and that only a cycle has none. |
 | [`recovery/selection.rs`](../crates/coord-consensus/src/recovery/selection.rs) | What a selection carries, and that a slow decision survives it. |
+| [`recovery/order/proof.rs`](../crates/coord-consensus/src/recovery/order/proof.rs) | What the order check asks of a possible fast decision. |
+| [`recovery/fast.rs`](../crates/coord-consensus/src/recovery/fast.rs) | That a fast decision survives a selection, and that no selection makes a cycle. |
 | `feature`, `replay`, `speculation`, `learner` and `catch_up`, each with a `proof.rs` | What each decides alone, without the command table. |
 
 ## What is proved of the identifiers
@@ -260,9 +262,9 @@ covered that the root covers the successor set, which is its caller's.
   no entry waits on itself, through however many others. Without one, some of
   the entries it returned are such a cycle.
 
-Not covered: that `select_counted` never selects a cycle, or that the order is the one its comment describes,
-pass after pass in identity order: no property needs that, and what is proved
-holds for any order of the entries.
+Not covered: that the order is the one its comment describes, pass after pass in
+identity order: no property needs that, and what is proved holds for any order
+of the entries.
 
 ## What is proved of a selection
 
@@ -316,12 +318,54 @@ again. Proving that every history meets the premise is task-d139's and
 task-d142's.
 
 Not covered: that `selection_gap` refuses the fourth case, and that the Sync
-installed is the selection. Nor is anything assumed of three steps, so that the
-theorem holds whatever they answer: which possible fast decisions are kept
-(`possible_fast_decisions`, the next part of V2c), whether two entries would
-follow one gap unordered, and what is counted. A nothing may still stand in the
-place of a fast decision, for all that is proved here. `supplied`, which the
-candidate also asks before a nothing, is not in the contract.
+installed is the selection. Nor is anything assumed of two steps, so that the
+theorem holds whatever they answer: whether two entries would follow one gap
+unordered, and what is counted. `supplied`, which the candidate also asks before
+a nothing, is not in the contract.
+
+## What is proved of the possible fast decisions
+
+- **None is missed** (`finds_votes`). Under C2, if every member of the source's
+  fast set that reports there holds one vote for a command alike, the command is
+  an entry, or a candidate with that vote's dependencies, or the new leader says
+  that it decided it. The fast set is the one of the configuration the selection
+  read: the one the new leader knows for that ballot and these voters, or else
+  the default. Under C1, which no voter runs, only what a candidate is is proved,
+  not that all are found.
+- **The order check does what `Board` says** (`left_by_order`, the contract of
+  `possible_fast_decisions`). `Board::passes` is the check of one candidate
+  against the entries and the candidates still kept. A pass drops those that
+  fail and follow no other that fails, or all that fail if each follows another.
+  Every set of candidates that no pass drops, whatever else is kept beside it
+  (`Board::never_drops`), is left.
+- **A selection makes no cycle** (`theorem_a_selection_has_no_cycle`, S4). If the
+  entries carried from the reports and from the new leader's executions have
+  none, neither has the decision, and `entry_order` returns an order.
+- **A fast decision survives** (`theorem_a_fast_decision_survives`, S2), with the
+  conclusions of the slow one. Besides, an entry that the selection takes from no
+  accepted or committed copy names the decision's facts.
+
+The last theorem assumes `FastDecision::recorded`, which is `H(reports)` as for a
+slow decision, except that voters at the source may still hold only their votes.
+At the source ballot it also assumes that the selection read the configuration
+that the decision was made under, that this is C2, and that a fast quorum voted.
+And it assumes `in_order`: that no pass of the order check drops the decision,
+with the other fast decisions it was made among. So the proof says that the
+check loses no decision by the way it goes about it, not that the order in which
+members vote always passes the check.
+
+Neither `in_order` nor the missing cycle among the carried entries is proved of
+every history: those are task-d139's and task-d142's. `tests/model.rs` asks both,
+and `recorded`, of task-d123's 16,192 selections, and of a second selection that
+follows each. It asks `in_order` of 14 more scenarios in which a fast decision
+was once lost or could have been, and compares `Board`, written again in Rust,
+with what the check kept in every selection of that file made by `select`. Over
+two keys `in_order` can fail
+(`known_gap_a_fast_decision_after_an_acceptance_another_key_re_based_is_reproposed`),
+which `CONSERVATIVE_KEY` rules out.
+
+Not covered: `unordered_after`, `decided_without_a_payload` and what the check
+counts.
 
 ## What is proved of the journal's frontiers
 

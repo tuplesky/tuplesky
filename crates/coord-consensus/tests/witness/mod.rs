@@ -28,6 +28,18 @@ pub enum Recorded {
 }
 
 impl SlowDecision {
+    /// The report has the command at ACCEPT or COMMIT, and `with_payload`
+    /// under the decision's own facts and with the payload.
+    pub fn held_in(&self, r: &RecoveryReport, with_payload: bool) -> bool {
+        r.entries.iter().any(|e| {
+            e.command == self.command
+                && e.phase >= Phase::Accept
+                && (!with_payload
+                    || e.admission == Some(self.facts)
+                        && (e.payload_present || self.facts == coord_consensus::NOTHING_ADMISSION))
+        })
+    }
+
     /// `SlowDecision::recorded`, the premise of
     /// `theorem_a_slow_decision_survives`, asked of real reports: `None` if
     /// they don't meet it.
@@ -35,6 +47,23 @@ impl SlowDecision {
         &self,
         who: &impl CandidateDecisions,
         reports: &[RecoveryReport],
+    ) -> Option<Recorded> {
+        let shown = reports.iter().all(|r| {
+            let later = self.ballot.compare_same_epoch(&r.committed_ballot)
+                == Some(core::cmp::Ordering::Less);
+            (!self.voted.contains(&r.replica) || self.held_in(r, true))
+                && (!later || self.held_in(r, false))
+        });
+        self.remembered(who, reports, shown)
+    }
+
+    /// Which way the reports remember the decision, where `shown` says
+    /// whether its voters' own do.
+    pub fn remembered(
+        &self,
+        who: &impl CandidateDecisions,
+        reports: &[RecoveryReport],
+        shown: bool,
     ) -> Option<Recorded> {
         let set = |deps: &[CommandId]| deps.iter().copied().collect::<BTreeSet<_>>();
         let holds = |deps: &[CommandId], admission: Option<Digest32>| {
@@ -76,20 +105,6 @@ impl SlowDecision {
         if !voters_synchronized || !copies_agree || executed && !who.decided(&self.command) {
             return None;
         }
-        let held = |r: &RecoveryReport, with_payload: bool| {
-            r.entries.iter().any(|e| {
-                e.command == self.command
-                    && e.phase >= Phase::Accept
-                    && (!with_payload
-                        || e.admission == Some(self.facts)
-                            && (e.payload_present
-                                || self.facts == coord_consensus::NOTHING_ADMISSION))
-            })
-        };
-        let shown = reports.iter().all(|r| {
-            (!self.voted.contains(&r.replica) || held(r, true))
-                && (r.committed_ballot == self.ballot || !from(r) || held(r, false))
-        });
         let left_out = copies()
             .any(|(_, e)| e.phase >= Phase::Commit && e.deps.contains(&self.command))
             && of_it().all(|(r, e)| {

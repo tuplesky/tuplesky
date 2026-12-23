@@ -10,6 +10,7 @@ use vstd::prelude::*;
 use vstd::std_specs::cmp::{OrdSpec, PartialOrdSpec};
 use vstd::std_specs::slice::sorted_by_le;
 
+use super::fast::*;
 use super::proof::*;
 use super::*;
 pub use crate::phase::proof::rank;
@@ -724,10 +725,11 @@ pub open spec fn votes_alike(e: ReportEntry, other: ReportEntry) -> bool {
     &&& other.admission == e.admission
 }
 
-/// `after` is `before` with some of `candidates`.
+/// `after` is `before` with those of `candidates` that are `kept`.
 pub open spec fn adopted(
     before: Entries,
-    candidates: Map<CommandId, (&ReportEntry, usize)>,
+    candidates: Map<CommandId, &ReportEntry>,
+    kept: Set<CommandId>,
     after: Entries,
 ) -> bool {
     &&& forall|c: CommandId| #[trigger]
@@ -735,7 +737,17 @@ pub open spec fn adopted(
             ==> after[c] == before[c])
     &&& forall|c: CommandId| #[trigger]
         after.contains_key(c) ==> before.contains_key(c) && after[c] == before[c]
-            || candidates.contains_key(c) && as_adopted(c, *candidates[c].0, after[c])
+            || candidates.contains_key(c) && kept.contains(c) && as_adopted(
+            c,
+            *candidates[c],
+            after[c],
+        )
+    &&& forall|c: CommandId| #[trigger]
+        kept.contains(c) && candidates.contains_key(c) ==> after.contains_key(c) && as_adopted(
+            c,
+            *candidates[c],
+            after[c],
+        )
 }
 
 /// The candidate knows of no decision or payload of `c`.
@@ -857,6 +869,23 @@ pub open spec fn taken<D: CandidateDecisions>(
         )
 }
 
+/// Before the possible fast decisions, each entry is a copy's or the
+/// candidate's execution.
+#[verifier::prophetic]
+pub open spec fn carries_no_votes<D: CandidateDecisions>(
+    who: &D,
+    read: Seq<Copy>,
+    source: Ballot,
+    carried: Entries,
+) -> bool {
+    forall|c: CommandId| #[trigger]
+        carried.contains_key(c) ==> from_copies(read, source, c, carried[c]) || from_execution(
+            who,
+            c,
+            carried[c],
+        )
+}
+
 /// `after` is `before` with nothings in the place of some entries.
 #[verifier::prophetic]
 pub open spec fn some_nothings<D: CandidateDecisions>(
@@ -932,7 +961,8 @@ pub proof fn lemma_taken<D: CandidateDecisions>(
     first: Entries,
     reproposed: Set<CommandId>,
     carried: Entries,
-    candidates: Map<CommandId, (&ReportEntry, usize)>,
+    candidates: Map<CommandId, &ReportEntry>,
+    kept: Set<CommandId>,
     after: Entries,
 )
     requires
@@ -949,9 +979,9 @@ pub proof fn lemma_taken<D: CandidateDecisions>(
                 source,
                 carried,
                 c,
-                *candidates[c].0,
+                *candidates[c],
             ),
-        adopted(carried, candidates, after),
+        adopted(carried, candidates, kept, after),
     ensures
         taken(who, copies(reports), source, after),
         may_repropose(
@@ -962,6 +992,7 @@ pub proof fn lemma_taken<D: CandidateDecisions>(
             Set::empty(),
         ),
         held_are_placed(copies(reports), after, reproposed.difference(after.dom())),
+        carries_no_votes(who, copies(reports), source, carried),
         forall|c: CommandId| #[trigger]
             after.contains_key(c) ==> after[c].command == c && (!supplied.contains(c)
                 ==> no_payload(copies(reports), after[c])),
@@ -973,6 +1004,17 @@ pub proof fn lemma_taken<D: CandidateDecisions>(
         && after[c] == first[c] by {
         assert(carried.contains_key(c));
         assert(!candidates.contains_key(c));
+    }
+    assert forall|c: CommandId| #[trigger] carried.contains_key(c) implies from_copies(
+        all,
+        source,
+        c,
+        carried[c],
+    ) || from_execution(who, c, carried[c]) by {
+        if first.contains_key(c) {
+            assert(from_copies(read, source, c, first[c]));
+            lemma_from_same_copies(read, all, source, c, first[c]);
+        }
     }
     assert forall|copy: Copy| #[trigger]
         all.contains(copy) && binds(copy, source) implies after.contains_key(copy.1.command)
@@ -988,7 +1030,7 @@ pub proof fn lemma_taken<D: CandidateDecisions>(
         } else if carried.contains_key(c) {
             assert(!candidates.contains_key(c));
         } else {
-            let e = *candidates[c].0;
+            let e = *candidates[c];
             assert(is_candidate(who, reports, source, carried, c, e));
             let r = choose|r: RecoveryReport| #[trigger]
                 reported(reports, (r, e)) && r.committed_ballot == source;
@@ -1100,15 +1142,22 @@ pub proof fn lemma_still_waited_on<D: CandidateDecisions>(
     }
 }
 
-/// The selection carries `taken`, with its nothings.
+/// The selection is what the reports and the candidate's executions give,
+/// `carried`, with the possible fast decisions `rule` keeps, `before`, with its
+/// nothings.
 #[verifier::prophetic]
 pub open spec fn selects<D: CandidateDecisions>(
     who: &D,
+    policy: Policy,
     reports: Seq<RecoveryReport>,
+    carried: Entries,
+    rule: FastRule<'_>,
     before: Entries,
     decision: SyncDecision,
 ) -> bool {
     &&& is_source(reports, decision.source_ballot)
+    &&& carries_no_votes(who, copies(reports), decision.source_ballot, carried)
+    &&& rule.adds(who, policy, reports, decision.source_ballot, carried, before)
     &&& taken(who, copies(reports), decision.source_ballot, before)
     &&& some_nothings(who, copies(reports), before, decision.entries@)
     &&& may_repropose(
@@ -1134,7 +1183,8 @@ pub open spec fn selected<D: CandidateDecisions>(
 ) -> bool {
     &&& policy.slow_quorum(reporters(reports))
     &&& decision.ballot == policy.ballot
-    &&& exists|before: Entries| selects(who, reports, before, decision)
+    &&& exists|carried: Entries, rule: FastRule<'_>, before: Entries|
+        selects(who, policy, reports, carried, rule, before, decision)
 }
 
 // ---- A slow decision ----
@@ -1311,7 +1361,8 @@ pub proof fn theorem_a_slow_decision_survives<D: CandidateDecisions>(
     let source = decision.source_ballot;
     let read = copies(reports);
     let c = slow.command;
-    let before = choose|before: Entries| selects(who, reports, before, decision);
+    let (carried, rule, before) = choose|carried: Entries, rule: FastRule<'_>, before: Entries|
+        selects(who, policy, reports, carried, rule, before, decision);
     let entries = decision.entries@;
     lemma_copies(reports);
     let voter = theorem_majorities_meet(policy.voters, slow.voted, reporters(reports));

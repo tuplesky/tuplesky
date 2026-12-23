@@ -3119,7 +3119,14 @@ The bounded harness also checks `is_durable` against the set of `JournalDurable`
 - **What the source paid.** `select_counted` was one function of 420 lines and is now steps of their own, with the same result and the same errors on 300,000 random selections. The proof assumes nothing of the counters, nor of the two order checks, which it reaches through a trait.
 - **Size.** 2,036 lines of proof for 745 lines of code, 2.7 to one, against 9.9 for the order.
 
-**Mutants (Dec 22).** Those that change the bodies of different functions share one copy of the crate, since Verus proves a function from its own body and the contracts of the rest. All 156 take about 2 minutes on 4 cores, where one at a time took about 12.
+**V2c, fast decisions and cycles (Dec 23).** The order check of the possible fast decisions is proved against a specification of it, `Board`, and two theorems rest on that.
+- **S4.** A selection has no cycle unless the entries it carries from the reports and the new leader's executions already have one.
+- **S2, for a fast decision.** One that its voters' reports still hold survives, if no pass of the order check would drop it. That premise, `in_order`, and the one of S4 are part of `H(reports)`, and task-d139 and task-d142 owe them for every history. They are checked in `tests/model.rs` on task-d123's bounded model and on the scenarios of the bugs found so far.
+- **Under C2 only.** That no possible fast decision is missed is proved for C2, the class every voter runs.
+- **What the source paid.** `possible_fast_decisions` was one function with closures and is a module of its own, `recovery/order.rs`. It selects the same on 1,300,000 random selections, a million of them made to have fast decisions, and takes 18% fewer steps in the worst case that the tests pin.
+- **Size.** 3,323 lines of proof for 617 lines of code, 5.4 to one: the walks and what each may stop at take most of it. V2c in all is 6,483 for 1,488, 4.4 to one.
+
+**Mutants (Dec 22).** Those that change the bodies of different functions share one copy of the crate, since Verus proves a function from its own body and the contracts of the rest. All 156 take about 2 minutes on 4 cores, where one at a time took about 12; with V2c's there are 224, in under 5.
 
 **Review boundary:** Ring 1's modules and their specs. No change to messages, rows or the source rule.
 

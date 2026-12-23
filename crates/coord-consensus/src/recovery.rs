@@ -41,6 +41,15 @@ use crate::phase::Phase;
 use crate::quorum::{BallotConfiguration, FastQuorumClass};
 use crate::vote::same_set;
 
+mod order;
+use order::possible_fast_decisions;
+#[cfg(verus_keep_ghost)]
+use order::proof::{board, is_read, records_of};
+
+#[cfg(verus_keep_ghost)]
+pub mod fast;
+#[cfg(verus_keep_ghost)]
+use fast::*;
 #[cfg(verus_keep_ghost)]
 pub mod proof;
 #[cfg(verus_keep_ghost)]
@@ -900,15 +909,15 @@ pub(crate) trait Checks {
     /// Nothings decided: entries, re-proposals and gaps.
     fn nothings(&self, entries: usize, reproposals: usize, gaps: usize);
 
-    /// [`possible_fast_decisions`].
-    fn possible_fast<D: CandidateDecisions>(
-        &self,
-        reports: &[RecoveryReport],
-        entries: &BTreeMap<CommandId, SyncEntry>,
-        from_below: &BTreeSet<CommandId>,
-        decided: &D,
-        fast: &FastCandidates<'_>,
-    ) -> BTreeSet<CommandId>;
+    /// A candidate the order check dropped: whether what it waits on reaches
+    /// a command no report holds, and one the candidate decided no more than
+    /// that ([`SelectionCounts::unreported_undecided`]).
+    fn dropped(&self, unreported: bool, undecided: bool);
+
+    /// One dropped on the path check alone, and whether its member's walk
+    /// read an own record under another path
+    /// ([`SelectionCounts::prefix_other_path`]).
+    fn dropped_on_its_path(&self, other: bool);
 
     /// [`unordered_after`].
     fn unordered(
@@ -948,15 +957,19 @@ impl Checks for SelectionCounts {
             .set(self.decided_nothing.get() + (entries + reproposals + gaps) as u64);
     }
 
-    fn possible_fast<D: CandidateDecisions>(
-        &self,
-        reports: &[RecoveryReport],
-        entries: &BTreeMap<CommandId, SyncEntry>,
-        from_below: &BTreeSet<CommandId>,
-        decided: &D,
-        fast: &FastCandidates<'_>,
-    ) -> BTreeSet<CommandId> {
-        possible_fast_decisions(reports, entries, from_below, decided, fast, self)
+    fn dropped(&self, unreported: bool, undecided: bool) {
+        let add = |cell: &Cell<u64>, yes: bool| cell.set(cell.get() + u64::from(yes));
+        add(&self.unreported, unreported);
+        add(&self.unreported_undecided, undecided);
+    }
+
+    fn dropped_on_its_path(&self, other: bool) {
+        let cell = if other {
+            &self.prefix_other_path
+        } else {
+            &self.prefix_same_path
+        };
+        cell.set(cell.get() + 1);
     }
 
     fn unordered(
@@ -1943,42 +1956,61 @@ pub(crate) fn select_counted(
     proof_decl! {
         let ghost carried = entries@;
     }
-    let source_config = match source_configuration(&source_ballot) {
-        Some(c)
-            if c.ballot() == source_ballot
-                && c.epoch() == config.epoch()
-                && c.voters() == config.voters() =>
-        {
-            Some(c)
-        }
-        _ => None,
-    };
-    if let Some(fast) = fast_candidates(
-        config,
-        source_ballot,
-        source_config,
-        reports,
-        &entries,
-        decided,
-        counts,
-    ) {
-        let kept = counts.possible_fast(reports, &entries, &from_below, decided, &fast);
-        adopt(&mut entries, &fast.candidates, &kept);
-        #[cfg(verus_keep_ghost)]
-        proof! {
-            lemma_taken(
-                decided, reports@, read, source_ballot, named@, reported_payload@, first, asked,
-                carried, fast.candidates@, entries@,
-            );
+    #[cfg(verus_keep_ghost)]
+    proof_decl! {
+        let ghost mut candidates: Map<CommandId, &ReportEntry> = Map::empty();
+        let ghost mut added: Set<CommandId> = Set::empty();
+    }
+    let known = source_configuration(&source_ballot);
+    if let Some(source_config) = of_source(config, source_ballot, known) {
+        let fast = fast_candidates(
+            source_ballot,
+            &source_config,
+            reports,
+            &entries,
+            decided,
+            counts,
+        );
+        if let Some(fast) = fast {
+            let kept = possible_fast_decisions(&entries, &from_below, decided, &fast, counts);
+            adopt(&mut entries, &fast.candidates, &kept);
+            #[cfg(verus_keep_ghost)]
+            proof! {
+                let undecided = choose|undecided: Set<CommandId>| {
+                    let board = #[trigger] board(carried, from_below@, fast, undecided);
+                    board.told_by(decided) && board.leaves(decided, kept@)
+                };
+                lemma_board_of(carried, from_below@, fast, undecided);
+                candidates = entries_found(fast.candidates@);
+                added = kept@;
+                let rule = FastRule::Checked {
+                    at: source_config@,
+                    board: board(carried, from_below@, fast, undecided),
+                    kept: kept@,
+                };
+                assert(rule.adds(decided, config@, reports@, source_ballot, carried, entries@));
+            }
+        } else {
+            #[cfg(verus_keep_ghost)]
+            proof! {
+                let rule = FastRule::NoReport { at: source_config@ };
+                assert(rule.adds(decided, config@, reports@, source_ballot, carried, entries@));
+            }
         }
     } else {
         #[cfg(verus_keep_ghost)]
         proof! {
-            lemma_taken(
-                decided, reports@, read, source_ballot, named@, reported_payload@, first, asked,
-                carried, Map::empty(), entries@,
-            );
+            let rule = FastRule::NoSource;
+            assert(rule.adds(decided, config@, reports@, source_ballot, carried, entries@));
         }
+    }
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        assert(some_rule_adds(decided, config@, reports@, source_ballot, carried, entries@));
+        lemma_taken(
+            decided, reports@, read, source_ballot, named@, reported_payload@, first, asked,
+            carried, candidates, added, entries@,
+        );
     }
     #[cfg(verus_keep_ghost)]
     proof_decl! {
@@ -2080,7 +2112,9 @@ pub(crate) fn select_counted(
     };
     #[cfg(verus_keep_ghost)]
     proof! {
-        assert(selects(decided, reports@, before, decision));
+        let rule = choose|rule: FastRule<'_>| #[trigger]
+            rule.adds(decided, config@, reports@, source_ballot, carried, before);
+        assert(selects(decided, config@, reports@, carried, rule, before, decision));
     }
     Ok(decision)
 }
@@ -2459,7 +2493,7 @@ fn unordered_after(
         }
     }
     // Each entry's last re-proposal, labelled from the last one down by
-    // walking the entries that wait on it, as the order check labels: an
+    // walking the entries that wait on it: an
     // entry labelled already waits on one at least as late, and so does
     // every entry that waits on it.
     let waited: BTreeSet<CommandId> = reproposed.iter().chain(gaps).copied().collect();
@@ -2685,19 +2719,38 @@ pub(crate) struct FastCandidates<'a> {
 }
 
 /// A report's records by command, the first it lists of each.
-#[cfg_attr(verus_keep_ghost, verus_spec(r => ensures btree_map_inv(&r)))]
+#[cfg_attr(verus_keep_ghost, verus_spec(r =>
+    ensures
+        btree_map_inv(&r),
+        records_read(report.entries@, r@),
+))]
 #[expect(clippy::map_entry, reason = "vstd has no contract for a map's `entry`")]
 fn first_records<'a>(
     report: &'a RecoveryReport,
     counts: &impl Checks,
 ) -> BTreeMap<CommandId, &'a ReportEntry> {
     let mut by_command: BTreeMap<CommandId, &'a ReportEntry> = BTreeMap::new();
-    #[cfg_attr(verus_keep_ghost, verus_spec(invariant btree_map_inv(&by_command)))]
+    #[cfg_attr(verus_keep_ghost, verus_spec(iter =>
+        invariant
+            iter.seq().unref() == report.entries@,
+            btree_map_inv(&by_command),
+            records_read(report.entries@.take(iter.index()), by_command@),
+    ))]
     for e in &report.entries {
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            assert(report.entries@.take(iter.index() + 1)
+                =~= report.entries@.take(iter.index()).push(*e));
+            lemma_push_contains(report.entries@.take(iter.index()), *e);
+        }
         counts.step();
         if !by_command.contains_key(&e.command) {
             by_command.insert(e.command, e);
         }
+    }
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        assert(report.entries@.take(report.entries@.len() as int) =~= report.entries@);
     }
     by_command
 }
@@ -2711,7 +2764,11 @@ fn first_records<'a>(
 /// and a reporting member that holds nothing may have been outside
 /// it. Two different pre-acceptances cannot both reach that count,
 /// since two fast quorums and a majority of reports intersect.
-#[cfg_attr(verus_keep_ghost, verus_spec(r => ensures reporting > 0 ==> r > 0))]
+#[cfg_attr(verus_keep_ghost, verus_spec(r =>
+    ensures
+        reporting > 0 ==> r > 0,
+        source_config@.class != FastQuorumClass::C1 ==> r == reporting,
+))]
 fn needed_alike(source_config: &BallotConfiguration, reports: usize, reporting: usize) -> usize {
     if source_config.class() != FastQuorumClass::C1 {
         return reporting;
@@ -2742,15 +2799,77 @@ fn alike(e: &ReportEntry, other: &ReportEntry) -> bool {
         && other.admission == e.admission
 }
 
+/// Whether the two hold the same voters.
+#[cfg_attr(verus_keep_ghost, verus_spec(r =>
+    requires
+        btree_set_inv(a),
+        btree_set_inv(b),
+    ensures
+        r ==> a@ == b@,
+))]
+fn same_voters(a: &BTreeSet<ReplicaId>, b: &BTreeSet<ReplicaId>) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    #[cfg_attr(verus_keep_ghost, verus_spec(iter =>
+        invariant
+            iter.seq().unref().to_set() == a@,
+            btree_set_inv(b),
+            forall|i: int| 0 <= i < iter.index() ==> b@.contains(*#[trigger] iter.seq()[i]),
+    ))]
+    for v in a.iter() {
+        if !b.contains(v) {
+            return false;
+        }
+    }
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        vstd::set_lib::lemma_subset_equality(a@, b@);
+    }
+    true
+}
+
+/// The source ballot's own configuration: `known`, where the candidate knows
+/// it (task-d31), else that of the default rule every production path builds.
+/// None if its leader is no voter.
+#[cfg_attr(verus_keep_ghost, verus_spec(r =>
+    ensures
+        match r {
+            Some(c) => is_of_source(config@, source_ballot, c@),
+            None => !config@.voters.contains(source_ballot.leader)
+                || source_ballot.epoch != config@.epoch,
+        },
+))]
+fn of_source(
+    config: &BallotConfiguration,
+    source_ballot: Ballot,
+    known: Option<BallotConfiguration>,
+) -> Option<BallotConfiguration> {
+    match known {
+        Some(c)
+            if c.ballot() == source_ballot
+                && c.epoch() == config.epoch()
+                && same_voters(c.voters(), config.voters()) =>
+        {
+            #[cfg(verus_keep_ghost)]
+            proof! {
+                c.lemma_valid();
+            }
+            Some(c)
+        }
+        _ => {
+            BallotConfiguration::c2_default(config.epoch(), source_ballot, config.voters().clone())
+                .ok()
+        }
+    }
+}
+
 /// The commands that may have been learned fast under the source ballot
 /// (module documentation), before the order checks
 /// ([`possible_fast_decisions`]). `entries` already holds the ACCEPT and
 /// COMMIT state of the source reports. `None` if no member of the source's
-/// fast set reported at that ballot.
-///
-/// The fast set is the one of `source_config`, the source ballot's own
-/// configuration, where the candidate knows it (task-d31), else of the
-/// default rule every production path builds.
+/// fast set reported at that ballot. `source_config` is the source ballot's
+/// own ([`of_source`]).
 ///
 /// Nor is a command the candidate decided itself one: it was decided with
 /// the dependencies the candidate committed it with, and a member behind can
@@ -2762,33 +2881,26 @@ fn alike(e: &ReportEntry, other: &ReportEntry) -> bool {
         btree_map_inv(entries),
     ensures
         r matches Some(fast) ==> {
-            &&& btree_map_inv(&fast.candidates)
+            &&& is_read(fast)
+            &&& reads_records(reports@, records_of(fast.by_report@))
+            &&& finds_votes(
+                decided, reports@, source_ballot, source_config@, entries@,
+                entries_found(fast.candidates@),
+            )
             &&& forall|c: CommandId| #[trigger] fast.candidates@.contains_key(c) ==> is_candidate(
                 decided, reports@, source_ballot, entries@, c, *fast.candidates@[c].0)
         },
+        r is None ==> forall|r: RecoveryReport| #[trigger] reports@.contains(r)
+            ==> !may_have_voted(source_config@, source_ballot, r),
 ))]
 fn fast_candidates<'a>(
-    config: &BallotConfiguration,
     source_ballot: Ballot,
-    source_config: Option<BallotConfiguration>,
+    source_config: &BallotConfiguration,
     reports: &'a [RecoveryReport],
     entries: &BTreeMap<CommandId, SyncEntry>,
     decided: &impl CandidateDecisions,
     counts: &impl Checks,
 ) -> Option<FastCandidates<'a>> {
-    let source_config = match source_config {
-        Some(source_config) => source_config,
-        None => {
-            match BallotConfiguration::c2_default(
-                config.epoch(),
-                source_ballot,
-                config.voters().clone(),
-            ) {
-                Ok(source_config) => source_config,
-                Err(_) => return None,
-            }
-        }
-    };
     let mut reporters: Vec<usize> = Vec::new();
     // The source leader's place among them.
     let mut leader_at: Option<usize> = None;
@@ -2797,8 +2909,7 @@ fn fast_candidates<'a>(
             iter.seq().len() == reports@.len(),
             forall|k: int| 0 <= k < reports@.len()
                 ==> #[trigger] iter.seq()[k] == (k as usize, &reports@[k]),
-            forall|j: int| 0 <= j < reporters@.len()
-                ==> reports_at(reports@, source_ballot, #[trigger] reporters@[j]),
+            placed(reports@, source_ballot, source_config@, iter.index(), reporters@),
     ))]
     for (i, r) in reports.iter().enumerate() {
         #[cfg(verus_keep_ghost)]
@@ -2820,14 +2931,15 @@ fn fast_candidates<'a>(
         invariant
             iter.seq().len() == reports@.len(),
             by_report@.len() == iter.index(),
-            forall|i: int| #![trigger by_report@[i]]
-                0 <= i < by_report@.len() ==> btree_map_inv(&by_report@[i]),
+            forall|i: int| #![trigger by_report@[i]] 0 <= i < by_report@.len()
+                ==> btree_map_inv(&by_report@[i])
+                    && records_read(reports@[i].entries@, by_report@[i]@),
     ))]
     for r in reports {
         by_report.push(first_records(r, counts));
     }
     let c1 = source_config.class() == FastQuorumClass::C1;
-    let needed = needed_alike(&source_config, reports.len(), reporters.len());
+    let needed = needed_alike(source_config, reports.len(), reporters.len());
     let mut candidates: BTreeMap<CommandId, (&'a ReportEntry, usize)> = BTreeMap::new();
     #[cfg_attr(verus_keep_ghost, verus_spec(iter =>
         invariant
@@ -2835,41 +2947,65 @@ fn fast_candidates<'a>(
             forall|k: int| 0 <= k < reporters@.len()
                 ==> #[trigger] iter.seq()[k] == (k as usize, &reporters@[k]),
             needed > 0,
+            source_config@.class == FastQuorumClass::C2 ==> needed == reporters@.len() && !c1,
             by_report@.len() == reports@.len(),
+            reads_records(reports@, records_of(by_report@)),
             btree_map_inv(entries),
             btree_map_inv(&candidates),
-            forall|j: int| 0 <= j < reporters@.len()
-                ==> reports_at(reports@, source_ballot, #[trigger] reporters@[j]),
+            placed(reports@, source_ballot, source_config@, reports@.len() as int, reporters@),
+            of_members(reports@, reporters@, candidates@),
             forall|i: int| #![trigger by_report@[i]]
                 0 <= i < by_report@.len() ==> btree_map_inv(&by_report@[i]),
             forall|c: CommandId| #[trigger] candidates@.contains_key(c) ==> is_candidate(
                 decided, reports@, source_ballot, entries@, c, *candidates@[c].0),
+            iter.index() > 0 ==> finds_votes(
+                decided, reports@, source_ballot, source_config@, entries@,
+                entries_found(candidates@),
+            ),
     ))]
     for (index, reporter) in reporters.iter().enumerate() {
         #[cfg(verus_keep_ghost)]
         proof! {
             assert(iter.seq()[iter.index()] == (index, reporter));
-            assert(reports_at(reports@, source_ballot, reporters@[iter.index()]));
+            assert(is_member(reports@, source_ballot, source_config@, reporters@[iter.index()]));
         }
         #[cfg_attr(verus_keep_ghost, verus_spec(iter =>
             invariant
                 iter.seq().unref() == reports@[*reporter as int].entries@,
-                reports_at(reports@, source_ballot, *reporter),
+                index < reporters@.len(),
+                *reporter == reporters@[index as int],
+                is_member(reports@, source_ballot, source_config@, *reporter),
                 needed > 0,
+                source_config@.class == FastQuorumClass::C2 ==> needed == reporters@.len() && !c1,
                 by_report@.len() == reports@.len(),
+                reads_records(reports@, records_of(by_report@)),
                 btree_map_inv(entries),
                 btree_map_inv(&candidates),
-                forall|j: int| 0 <= j < reporters@.len()
-                    ==> reports_at(reports@, source_ballot, #[trigger] reporters@[j]),
+                placed(reports@, source_ballot, source_config@, reports@.len() as int, reporters@),
+                of_members(reports@, reporters@, candidates@),
                 forall|i: int| #![trigger by_report@[i]]
                     0 <= i < by_report@.len() ==> btree_map_inv(&by_report@[i]),
                 forall|c: CommandId| #[trigger] candidates@.contains_key(c) ==> is_candidate(
                     decided, reports@, source_ballot, entries@, c, *candidates@[c].0),
+                index > 0 ==> finds_votes(
+                    decided, reports@, source_ballot, source_config@, entries@,
+                    entries_found(candidates@),
+                ),
+                index == 0 ==> finds_read(
+                    decided, reports@, source_ballot, source_config@, entries@,
+                    iter.seq().unref().take(iter.index()), entries_found(candidates@),
+                ),
         ))]
         for e in &reports[*reporter].entries {
             #[cfg(verus_keep_ghost)]
+            proof_decl! {
+                let ghost read = iter.seq().unref().take(iter.index());
+                let ghost before = candidates@;
+            }
+            #[cfg(verus_keep_ghost)]
             proof! {
                 assert(iter.seq().unref()[iter.index()] == *e);
+                assert(iter.seq().unref().take(iter.index() + 1) =~= read.push(*e));
                 assert(reported(reports@, (reports@[*reporter as int], *e)));
             }
             counts.step();
@@ -2878,6 +3014,15 @@ fn fast_candidates<'a>(
                 || candidates.contains_key(&e.command)
                 || decided.decided(&e.command)
             {
+                #[cfg(verus_keep_ghost)]
+                proof! {
+                    if index == 0 {
+                        lemma_found_next(
+                            decided, reports@, source_ballot, source_config@, entries@,
+                            reporters@, read, *e, before, candidates@,
+                        );
+                    }
+                }
                 continue;
             }
             let members = members_alike(&reporters, &by_report, e, counts);
@@ -2888,6 +3033,35 @@ fn fast_candidates<'a>(
             };
             if members.len() >= needed && leader_agrees && members[0] == index {
                 candidates.insert(e.command, (e, index));
+            }
+            #[cfg(verus_keep_ghost)]
+            proof! {
+                if index == 0 {
+                    assert forall|vote: FastVote| #[trigger]
+                        vote.cast(reports@, source_ballot, source_config@)
+                            && source_config@.class == FastQuorumClass::C2 && vote.is(*e)
+                            implies candidates@.contains_key(e.command) by {
+                        lemma_all_alike(
+                            reports@, source_ballot, source_config@, reporters@,
+                            records_of(by_report@), vote, *e,
+                        );
+                    }
+                    lemma_found_next(
+                        decided, reports@, source_ballot, source_config@, entries@,
+                        reporters@, read, *e, before, candidates@,
+                    );
+                }
+            }
+        }
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            if index == 0 {
+                let all = reports@[*reporter as int].entries@;
+                assert(all.take(all.len() as int) =~= all);
+                lemma_found_all(
+                    decided, reports@, source_ballot, source_config@, entries@, *reporter,
+                    entries_found(candidates@),
+                );
             }
         }
     }
@@ -2905,6 +3079,8 @@ fn fast_candidates<'a>(
         forall|i: int| 0 <= i < reporters@.len() ==> (#[trigger] reporters@[i]) < by_report@.len(),
         forall|i: int| #![trigger by_report@[i]]
             0 <= i < by_report@.len() ==> btree_map_inv(&by_report@[i]),
+    ensures
+        all_places(reporters@, records_of(by_report@), *e, reporters@.len() as int, r@),
 ))]
 fn members_alike(
     reporters: &[usize],
@@ -2913,6 +3089,10 @@ fn members_alike(
     counts: &impl Checks,
 ) -> Vec<usize> {
     let mut members: Vec<usize> = Vec::new();
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        assert(members@ =~= Seq::new(0, |j: int| j as usize));
+    }
     #[cfg_attr(verus_keep_ghost, verus_spec(iter =>
         invariant
             iter.seq().len() == reporters@.len(),
@@ -2922,11 +3102,14 @@ fn members_alike(
                 ==> (#[trigger] reporters@[i]) < by_report@.len(),
             forall|i: int| #![trigger by_report@[i]]
                 0 <= i < by_report@.len() ==> btree_map_inv(&by_report@[i]),
+            all_places(reporters@, records_of(by_report@), *e, iter.index(), members@),
     ))]
     for (at, reporter) in reporters.iter().enumerate() {
         #[cfg(verus_keep_ghost)]
         proof! {
+            assert(iter.seq()[iter.index()] == (at, reporter));
             assert(*reporter == reporters@[iter.index()]);
+            lemma_places_next(reporters@, records_of(by_report@), *e, iter.index(), members@);
         }
         counts.step();
         match by_report[*reporter].get(&e.command) {
@@ -2943,9 +3126,10 @@ fn members_alike(
     requires
         btree_map_inv(old(entries)),
         btree_map_inv(candidates),
+        btree_set_inv(kept),
     ensures
         btree_map_inv(final(entries)),
-        adopted(old(entries)@, candidates@, final(entries)@),
+        adopted(old(entries)@, entries_found(candidates@), kept@, final(entries)@),
 ))]
 fn adopt(
     entries: &mut BTreeMap<CommandId, SyncEntry>,
@@ -2966,12 +3150,31 @@ fn adopt(
             listing(candidates@, iter.seq()),
             btree_map_inv(entries),
             before == old(entries)@,
-            adopted(before, candidates@, entries@),
+            btree_set_inv(kept),
+            adopted(
+                before,
+                entries_found(candidates@),
+                kept@.intersect(names(iter.seq().take(iter.index())).to_set()),
+                entries@,
+            ),
+            iter.index() == iter.seq().len() ==> adopted(
+                before,
+                entries_found(candidates@),
+                kept@.intersect(candidates@.dom()),
+                entries@,
+            ),
     ))]
     for (c, (e, _)) in listed {
         #[cfg(verus_keep_ghost)]
         proof! {
             lemma_named_next(candidates@, iter.seq(), iter.index());
+            let read = names(iter.seq().take(iter.index())).to_set();
+            assert(kept@.intersect(read.insert(*c)) =~= if kept@.contains(*c) {
+                kept@.intersect(read).insert(*c)
+            } else {
+                kept@.intersect(read)
+            });
+            assert(*entries_found(candidates@)[*c] == **e);
         }
         if kept.contains(c) {
             entries.insert(
@@ -2988,776 +3191,12 @@ fn adopt(
             );
         }
     }
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        assert forall|c: CommandId| #[trigger] kept@.contains(c) && candidates@.contains_key(c)
+            implies kept@.intersect(candidates@.dom()).contains(c) by {}
+    }
 }
-
-/// The candidates of `fast` that may have been learned fast, whose path
-/// evidence is the source leader's.
-///
-/// One is adopted, with its member's order, when that
-/// order is consistent with everything the
-/// leader is known to have ordered: every adopted command conflicting
-/// with `c` precedes it in the member's dependency closure with the
-/// leader's path (a learned command the leader ordered after `c` would
-/// have carried `c` as an accepted dependency, so `c` would not be a
-/// candidate), and every unadopted command in that closure is itself a
-/// candidate. Anything else proves the member's path differs from the
-/// leader's, so no fast decision was possible and the command is
-/// re-proposed.
-///
-/// A command no ballot decided that `c`'s own dependencies reach is the
-/// exception (task-d33): the selection re-proposes it, after the recovered
-/// order, and `c` after it, so it may stand in `c`'s closure, and `c` is
-/// ordered after every adopted command that waits on no re-proposal. So is
-/// a command the member no longer holds, which it executed and retired.
-fn possible_fast_decisions<D: CandidateDecisions>(
-    reports: &[RecoveryReport],
-    entries: &BTreeMap<CommandId, SyncEntry>,
-    from_below: &BTreeSet<CommandId>,
-    decided: &D,
-    fast: &FastCandidates<'_>,
-    counts: &SelectionCounts,
-) -> BTreeSet<CommandId> {
-    let work = &counts.work;
-    let tick = || work.set(work.get().saturating_add(1));
-    let FastCandidates {
-        reporters: fast_reporters,
-        by_report,
-        candidates,
-    } = fast;
-    let mut candidates = candidates.clone();
-    let record = |m: usize, c: &CommandId| -> Option<&ReportEntry> {
-        tick();
-        by_report[m].get(c).copied()
-    };
-    #[cfg(not(debug_assertions))]
-    let _ = reports;
-    // A member's dependency closure of a command (over its own records),
-    // stopped at a command the selection holds decided (task-d78). The
-    // member's record of such a command can be its own pre-acceptance,
-    // which a leader synchronization since re-based its log past: the
-    // record keeps the dependencies it was pre-accepted with, while the
-    // decision ordered the command after others. What the record names
-    // behind it was never in the leader's order before `c`, so it says
-    // nothing of the member's path for `c`. Walked through, it reached a
-    // command no ballot decided and dropped a fast decision of `c`, which
-    // was re-proposed under other dependencies (protocol_sim row 4, three
-    // voters, seed 720, with half the acknowledgements to followers lost
-    // and catch-up on). `executed_closure` reads the same record the same
-    // way for the order check (task-d71).
-    //
-    // Through a command the selection holds at ACCEPT, the walk follows
-    // the acceptance's dependencies where the member's record of the
-    // command carries the acceptance's path (task-d123). The walk reads
-    // the member's records as evidence of the chain `c`'s path digests,
-    // not of their dependency sets: a path digests a key's synchronized
-    // digest chained with command identities, never dependencies, and a
-    // member can hold the leader's path for a command under dependencies
-    // of its own (task-d34). The acceptance is the leader's order, since a
-    // ballot proposes a command once (Section 4.8, condition 3). With the
-    // same path, the member's chain through the command is the leader's,
-    // and what its record adds names the key's latest command as the
-    // member then held it, kept on a command set aside or never appended.
-    // The leader orders such a command after this one or never (Section
-    // 4.7), and where before `c`, `c`'s own dependencies reach it through
-    // the selection (`awaited`). Walked through, the record reached a
-    // candidate the order check dropped, and dropped `c` after it, which
-    // a fast quorum had learned: `c` was re-proposed under other
-    // dependencies (protocol_sim row 5, three voters, seed 771, with every
-    // acknowledgement to followers lost; row 21, three voters, seed 469,
-    // with three in four lost, catch-up off; both found with task-d121's
-    // rule on, and both selections the same with it off). A record under
-    // another path is the member's own order there, and is still walked.
-    //
-    // This rests on one conflict key per domain, which every machine
-    // runs (`CONSERVATIVE_KEY`). Under a finer conflict predicate a
-    // record's path can differ on a key `c` does not share, and the check
-    // must be re-derived per key (`known_gap_` in `tests/model.rs`).
-    //
-    // A record a Sync demoted is walked like any other: the prefix check
-    // below passes the demoted command itself, and reads what its record
-    // names behind it. The selection can also hold that command at ACCEPT
-    // under the demoted path, where a plain acceptance kept the path of
-    // the demoted record it was taken over. The arm above then follows the
-    // acceptance's dependencies, not the record's, and that is the
-    // intended reading:
-    // - A demoted record is "a pre-acceptance of an earlier ballot, and no
-    //   order the source ballot's leader gave" (the prefix check's
-    //   comment below), which is why that check does not walk through it.
-    // - An acceptance's dependencies are an order a ballot's leader gave,
-    //   whatever path it kept, since a ballot proposes a command once
-    //   (Section 4.8, condition 3).
-    // - Read through the acceptance, the walk can only keep more. A wrong
-    //   keep is caught by the order and cycle checks the candidate still
-    //   passes; a wrong drop is not.
-    // Pinned by
-    // `an_acceptance_and_a_record_both_demoted_are_read_through_the_acceptance`.
-    let closure = |m: usize, c: &CommandId| -> BTreeSet<CommandId> {
-        let mut seen = BTreeSet::new();
-        let mut stack: Vec<CommandId> = record(m, c).map(|e| e.deps.clone()).unwrap_or_default();
-        while let Some(d) = stack.pop() {
-            tick();
-            if !seen.insert(d) {
-                continue;
-            }
-            let Some(e) = record(m, &d) else {
-                continue;
-            };
-            match entries.get(&d) {
-                Some(selected) if selected.phase == Phase::Commit => {}
-                Some(selected) if selected.path == e.path => {
-                    stack.extend(selected.deps.iter().copied());
-                }
-                _ => stack.extend(e.deps.iter().copied()),
-            }
-        }
-        seen
-    };
-    // Whether `closure` from `c` reads the member's own record of a
-    // command the selection holds at ACCEPT under another path: the
-    // record it still walks by the member's dependencies. Read only for a
-    // candidate dropped on the path check alone, for the counts.
-    let through_other_path = |m: usize, c: &CommandId| -> bool {
-        let mut seen = BTreeSet::new();
-        let mut stack: Vec<CommandId> = record(m, c).map(|e| e.deps.clone()).unwrap_or_default();
-        while let Some(d) = stack.pop() {
-            tick();
-            if !seen.insert(d) {
-                continue;
-            }
-            let Some(e) = record(m, &d) else {
-                continue;
-            };
-            match entries.get(&d) {
-                Some(selected) if selected.phase == Phase::Commit => {}
-                Some(selected) if selected.path == e.path => {
-                    stack.extend(selected.deps.iter().copied());
-                }
-                Some(_) => return true,
-                None => stack.extend(e.deps.iter().copied()),
-            }
-        }
-        false
-    };
-    // The same closure, followed through what the selection holds by the
-    // dependencies the selection gives it. It is what the member's order
-    // says the selection executes before a command. The member's record
-    // of a command the selection holds can be stale -- a pre-acceptance
-    // the command was since decided past, under other dependencies -- and
-    // the order it gives never executes (task-d33, protocol_sim row 10,
-    // five voters, seed 67): read through it, an adopted command passed as
-    // ordered before the candidate while the selection ordered both after
-    // the same command. The member's own closure stays the evidence of its
-    // path (`prefix_decided`).
-    //
-    // Past the selection's entries, a member's record is followed only
-    // where it is an order the selection executes: one at ACCEPT or
-    // above (a leader's), a candidate the selection keeps (alike at every
-    // member), or a command the selection re-proposes (chained after the
-    // recovered order). A pre-acceptance of a command the candidate
-    // decided is none of these: the decision is not the record, and what
-    // the walk reached through it alone the candidate need not follow, so
-    // the candidate's executed order over it says nothing (task-d71, #158
-    // review). The command itself stays in the closure.
-    let executed_closure = |m: usize,
-                            c: &CommandId,
-                            candidates: &BTreeMap<CommandId, (&ReportEntry, usize)>|
-     -> BTreeSet<CommandId> {
-        let mut seen = BTreeSet::new();
-        let mut stack: Vec<CommandId> = record(m, c).map(|e| e.deps.clone()).unwrap_or_default();
-        while let Some(d) = stack.pop() {
-            tick();
-            if !seen.insert(d) {
-                continue;
-            }
-            if let Some(e) = entries.get(&d) {
-                stack.extend(e.deps.iter().copied());
-            } else if let Some(e) = record(m, &d)
-                && (e.phase >= Phase::Accept || candidates.contains_key(&d) || !decided.decided(&d))
-            {
-                stack.extend(e.deps.iter().copied());
-            }
-        }
-        seen
-    };
-    let conflicts = |a: &[Vec<u8>], b: &[Vec<u8>]| a.iter().any(|k| b.contains(k));
-    // The commands each command is a dependency of, over the selected
-    // entries and every candidate. A pass reads it through the entries and
-    // the candidates it still keeps.
-    let mut dependents: BTreeMap<CommandId, Vec<CommandId>> = BTreeMap::new();
-    for (u, deps) in entries
-        .iter()
-        .map(|(u, e)| (u, &e.deps))
-        .chain(candidates.iter().map(|(u, (e, _))| (u, &e.deps)))
-    {
-        for d in deps {
-            tick();
-            dependents.entry(*d).or_default().push(*u);
-        }
-    }
-    // Whether a report holds `d` below COMMIT, the first record of it the
-    // report lists read, as `record` reads it.
-    let held_undecided: BTreeSet<CommandId> = by_report
-        .iter()
-        .flat_map(|by_command| by_command.values())
-        .filter(|e| e.phase < Phase::Commit)
-        .map(|e| e.command)
-        .collect();
-    #[cfg(debug_assertions)]
-    {
-        let mut scanned = BTreeSet::new();
-        for r in reports {
-            let mut seen = BTreeSet::new();
-            for e in &r.entries {
-                if seen.insert(e.command) && e.phase < Phase::Commit {
-                    scanned.insert(e.command);
-                }
-            }
-        }
-        debug_assert_eq!(held_undecided, scanned, "held below COMMIT, scanned");
-    }
-    // Whether the selection orders `x` after `c`: `c` is in `x`'s closure
-    // over the dependencies of the selected entries and of the candidates
-    // still kept. A kept candidate is selected with the dependencies it
-    // was reported with, and every pass judges each candidate against the
-    // candidates that pass keeps, so the order read through one is the
-    // order the selection ends with (#130 review). Read through the
-    // entries alone, a command adopted after a candidate that follows
-    // another was not seen to follow that other one.
-    //
-    // Walked from `x` for every adopted command and every candidate, it
-    // cost a walk of the selection per pair. `ordered_after` is the same
-    // set read from `c`'s side: every command whose closure reaches `c`,
-    // found once per candidate by walking `dependents` back from it
-    // (task-d108).
-    let ordered_after = |candidates: &BTreeMap<CommandId, (&ReportEntry, usize)>,
-                         c: &CommandId|
-     -> BTreeSet<CommandId> {
-        let mut seen = BTreeSet::new();
-        let mut stack = alloc::vec![*c];
-        while let Some(x) = stack.pop() {
-            tick();
-            for u in dependents.get(&x).into_iter().flatten() {
-                if (entries.contains_key(u) || candidates.contains_key(u)) && seen.insert(*u) {
-                    stack.push(*u);
-                }
-            }
-        }
-        seen
-    };
-    // Every command the closures of `from` reach, over the same
-    // dependencies: `after(x, a)` holds for some `x` in `from` exactly when
-    // `a` is in it.
-    let reached_from = |candidates: &BTreeMap<CommandId, (&ReportEntry, usize)>,
-                        from: &mut dyn Iterator<Item = CommandId>|
-     -> BTreeSet<CommandId> {
-        let deps_of = |d: &CommandId| -> Option<&Vec<CommandId>> {
-            entries
-                .get(d)
-                .map(|e| &e.deps)
-                .or_else(|| candidates.get(d).map(|(e, _)| &e.deps))
-        };
-        let mut seen = BTreeSet::new();
-        let mut stack: Vec<CommandId> = Vec::new();
-        for x in from {
-            stack.extend(deps_of(&x).into_iter().flatten().copied());
-        }
-        while let Some(d) = stack.pop() {
-            tick();
-            if seen.insert(d)
-                && let Some(deps) = deps_of(&d)
-            {
-                stack.extend(deps.iter().copied());
-            }
-        }
-        seen
-    };
-    // The walk `ordered_after` and `reached_from` stand for, kept to check
-    // them against in debug builds over a small selection.
-    #[cfg(debug_assertions)]
-    let after = |candidates: &BTreeMap<CommandId, (&ReportEntry, usize)>,
-                 x: &CommandId,
-                 c: &CommandId|
-     -> bool {
-        let deps_of = |d: &CommandId| -> Option<&Vec<CommandId>> {
-            entries
-                .get(d)
-                .map(|e| &e.deps)
-                .or_else(|| candidates.get(d).map(|(e, _)| &e.deps))
-        };
-        let mut seen = BTreeSet::new();
-        let mut stack: Vec<CommandId> = deps_of(x).cloned().unwrap_or_default();
-        while let Some(d) = stack.pop() {
-            if d == *c {
-                return true;
-            }
-            if seen.insert(d)
-                && let Some(deps) = deps_of(&d)
-            {
-                stack.extend(deps.iter().copied());
-            }
-        }
-        false
-    };
-    // The commands `deps` reach, followed through the selection and the
-    // candidates, that neither holds and a report holds undecided (or,
-    // with `member`, that member holds undecided), and the candidate did
-    // not decide itself: the ones the selection re-proposes and the new
-    // leader chains after the recovered order (task-d71).
-    //
-    // With `member`, a command it holds no record of counts too when
-    // another report holds it undecided (seed 147, row 10, three voters,
-    // no catch-up, loss 750000). The member's acceptance that names it is
-    // the leader's -- here the entry of a durable Sync whose installation
-    // waits for it, after the member refused its re-proposal while its
-    // promise was in flight -- so the member's never holding it says
-    // nothing of an execution there. The selection re-proposes it, and
-    // the candidate follows it as it follows any re-proposal. Left out,
-    // the member's closure stopped at it, the order check dropped the
-    // candidate a fast quorum had decided, and the candidate was
-    // re-proposed under other dependencies.
-    let undecided_reached = |deps: &[CommandId],
-                             candidates: &BTreeMap<CommandId, (&ReportEntry, usize)>,
-                             member: Option<usize>|
-     -> BTreeSet<CommandId> {
-        let mut seen = BTreeSet::new();
-        let mut found = BTreeSet::new();
-        let mut stack: Vec<CommandId> = deps.to_vec();
-        while let Some(d) = stack.pop() {
-            tick();
-            if !seen.insert(d) {
-                continue;
-            }
-            if let Some(e) = entries.get(&d) {
-                stack.extend(e.deps.iter().copied());
-            } else if let Some((e, _)) = candidates.get(&d) {
-                stack.extend(e.deps.iter().copied());
-            } else if !decided.decided(&d)
-                && match member {
-                    Some(m) => record(m, &d)
-                        .map_or_else(|| held_undecided.contains(&d), |r| r.phase < Phase::Commit),
-                    None => held_undecided.contains(&d),
-                }
-            {
-                found.insert(d);
-                if let Some(m) = member
-                    && let Some(r) = record(m, &d)
-                {
-                    stack.extend(r.deps.iter().copied());
-                }
-            }
-        }
-        found
-    };
-    // The last (in identity order) of the commands `undecided_reached`
-    // finds from each selected entry's and kept candidate's dependencies,
-    // with no member: all the order check reads of it. A walk per adopted
-    // command and candidate cost a walk of the selection per pair; here
-    // each command is labelled once a pass, from the last re-proposal
-    // down, by walking `dependents` back from it. A command labelled
-    // already reaches one at least as late, and so does every command
-    // that reaches it, so the walk stops there (task-d108).
-    let last_undecided =
-        |candidates: &BTreeMap<CommandId, (&ReportEntry, usize)>| -> BTreeMap<CommandId, CommandId> {
-            let present = |u: &CommandId| entries.contains_key(u) || candidates.contains_key(u);
-            let mut waiting: BTreeMap<CommandId, Vec<CommandId>> = BTreeMap::new();
-            for (u, deps) in entries
-                .iter()
-                .map(|(u, e)| (u, &e.deps))
-                .chain(candidates.iter().map(|(u, (e, _))| (u, &e.deps)))
-            {
-                for d in deps {
-                    tick();
-                    if !present(d) && held_undecided.contains(d) && !decided.decided(d) {
-                        waiting.entry(*d).or_default().push(*u);
-                    }
-                }
-            }
-            let mut last = BTreeMap::new();
-            for (undecided, waiters) in waiting.iter().rev() {
-                let mut stack = waiters.clone();
-                while let Some(u) = stack.pop() {
-                    tick();
-                    if last.contains_key(&u) {
-                        continue;
-                    }
-                    last.insert(u, *undecided);
-                    stack.extend(
-                        dependents
-                            .get(&u)
-                            .into_iter()
-                            .flatten()
-                            .filter(|w| present(w) && !last.contains_key(*w)),
-                    );
-                }
-            }
-            last
-        };
-    // Each pass judges every candidate against the same set, and drops
-    // first the failing ones that follow no other failing candidate. A
-    // candidate that follows one judged against a set still holding it
-    // is judged again once that one is gone: dropped, it is a command the
-    // selection re-proposes, and a candidate after it may then pass
-    // (task-d33). Dropped in the order the identities sort, the result
-    // depended on which of the two came first.
-    #[cfg(debug_assertions)]
-    let checked = entries.len().saturating_add(candidates.len()) <= CHECKED_SELECTION;
-    loop {
-        let keys: Vec<CommandId> = candidates.keys().copied().collect();
-        let mut failing: BTreeSet<CommandId> = BTreeSet::new();
-        // Failing on the path check alone, this pass (task-d123's counts).
-        let mut prefix_only: BTreeSet<CommandId> = BTreeSet::new();
-        // Labelled on the first candidate that waits on a re-proposal.
-        let mut lasts: Option<BTreeMap<CommandId, CommandId>> = None;
-        for c in keys {
-            let (entry, member) = candidates[&c];
-            let first = fast_reporters[member];
-            let prefix = closure(first, &c);
-            let ordered = executed_closure(first, &c, &candidates);
-            let after_c = ordered_after(&candidates, &c);
-            // What `forgotten_before` reads of the selection's order:
-            // every command the closure of a command in `ordered` reaches
-            // that the member no longer holds and the selection does.
-            // Found once per candidate, on the first adopted command that
-            // asks.
-            let mut before_forgotten: Option<BTreeSet<CommandId>> = None;
-            // Whether the member's order put `a` before `c`, whose closure
-            // over the member's records is `ordered`: `a` is in it, or is
-            // decided before a command in it that the member no longer
-            // holds. Such a command was executed there, after everything
-            // the selection orders before it, and retiring it cut the
-            // member's own closure short.
-            let mut forgotten_before = |a: &CommandId| -> bool {
-                if ordered.contains(a) {
-                    return true;
-                }
-                let reached = before_forgotten.get_or_insert_with(|| {
-                    reached_from(
-                        &candidates,
-                        &mut ordered
-                            .iter()
-                            .filter(|d| record(first, d).is_none() && entries.contains_key(*d))
-                            .copied(),
-                    )
-                });
-                // Checked below against the walk it replaces, but only
-                // ever on its false case (task-d108 review). The
-                // simulator builds no C1 configuration, and no test
-                // reaches a forgotten order that puts `a` before `c`
-                // past `ordered`: `executed_closure` already follows the
-                // selected entries through what the member retired, so
-                // the walk adds a command only on a path through a
-                // candidate the member does not hold.
-                #[cfg(debug_assertions)]
-                if checked {
-                    // Not counted: the walks the counted steps replace.
-                    let counted = work.get();
-                    let walked = ordered.iter().any(|d| {
-                        record(first, d).is_none()
-                            && entries.contains_key(d)
-                            && after(&candidates, d, a)
-                    });
-                    debug_assert_eq!(reached.contains(a), walked, "forgotten order of {a:?}");
-                    work.set(counted);
-                }
-                reached.contains(a)
-                    || ordered.iter().any(|d| {
-                        tick();
-                        decided.executed_before(a, d)
-                    })
-            };
-            // The commands no ballot decided that `c` follows, which this
-            // selection re-proposes: its own dependencies, followed
-            // through what the selection keeps, reach them. The
-            // re-proposals are chained after the recovered order and `c`
-            // after them (task-d34). Only the selection's dependencies
-            // count as a way in: an undecided command reached through the
-            // member's records alone orders nothing.
-            let awaited = undecided_reached(&entry.deps, &candidates, Some(first));
-            let awaits_reproposal = !awaited.is_empty();
-            if awaits_reproposal && lasts.is_none() {
-                lasts = Some(last_undecided(&candidates));
-            }
-            let lasts = if awaits_reproposal {
-                lasts.as_ref()
-            } else {
-                None
-            };
-            // What `c`'s own dependencies reach through what the
-            // selection keeps.
-            let selected_before = {
-                let mut seen = BTreeSet::new();
-                let mut stack: Vec<CommandId> = entry.deps.clone();
-                while let Some(d) = stack.pop() {
-                    tick();
-                    if !seen.insert(d) {
-                        continue;
-                    }
-                    if let Some(e) = entries.get(&d) {
-                        stack.extend(e.deps.iter().copied());
-                    } else if let Some((e, _)) = candidates.get(&d) {
-                        stack.extend(e.deps.iter().copied());
-                    }
-                }
-                seen
-            };
-            let ordered_after_adopted = entries.values().all(|adopted| {
-                tick();
-                // Ordered after `c` by the selection itself: nothing it
-                // says constrains the member's order before `c`.
-                #[cfg(debug_assertions)]
-                if checked {
-                    // Not counted: the walks the counted steps replace.
-                    let counted = work.get();
-                    debug_assert_eq!(
-                        after_c.contains(&adopted.command),
-                        after(&candidates, &adopted.command, &c),
-                        "order of {:?} after {c:?}",
-                        adopted.command,
-                    );
-                    work.set(counted);
-                }
-                if after_c.contains(&adopted.command) {
-                    return true;
-                }
-                // Before the re-proposals `c` follows, whatever the
-                // member's records of the undecided commands say: the
-                // command follows no re-proposal, so the chain goes on
-                // after it. Those records can be stale: the leader that
-                // decided `c` fast may have accepted such a command after
-                // this one, while the member kept its own pre-acceptance
-                // of it, and the member's closure then misses this command
-                // (task-d33, protocol_sim row 10, three voters, seed 31).
-                // An adopted command that waits on a re-proposal too is
-                // not ordered against `c` that way (row 2, seed 3).
-                if let Some(lasts) = lasts {
-                    let waits_last = lasts.get(&adopted.command);
-                    let own_last = lasts.get(&c);
-                    #[cfg(debug_assertions)]
-                    if checked {
-                        // Not counted: the walks the counted steps replace.
-                        let counted = work.get();
-                        debug_assert_eq!(
-                            waits_last,
-                            undecided_reached(&adopted.deps, &candidates, None).last(),
-                            "last re-proposal {:?} waits on",
-                            adopted.command,
-                        );
-                        debug_assert_eq!(
-                            own_last,
-                            undecided_reached(&entry.deps, &candidates, None).last(),
-                            "last re-proposal {c:?} waits on",
-                        );
-                        work.set(counted);
-                    }
-                    if waits_last.is_none() || selected_before.contains(&adopted.command) {
-                        return true;
-                    }
-                    // It waits on a re-proposal too. Neither command can
-                    // have executed anywhere, since each follows a command
-                    // no ballot decided, so the only order either will
-                    // execute in is the one this selection's re-proposals
-                    // give them, and the member's records of the undecided
-                    // commands, which the re-proposals replace, are no
-                    // evidence of it either way (task-d71). The new leader
-                    // re-proposes the undecided commands one after another
-                    // in identity order, and an entry right after the last
-                    // one it waits on (`Leader::from_recovered`), so two
-                    // entries whose last differs are chained by the
-                    // re-proposals between them, in whichever order: the
-                    // drop that order was read for re-proposed `c` under
-                    // other dependencies than a fast quorum may have
-                    // learned it with (protocol_sim row 5, three voters,
-                    // seed 822). Two entries waiting last on the same one
-                    // are re-proposed beside each other with their own
-                    // dependencies and no edge between them (row 2, seed
-                    // 3), so only a command with no conflict is exempt.
-                    if waits_last != own_last {
-                        return true;
-                    }
-                    let keys: Vec<Vec<u8>> = adopted.paths.iter().map(|(k, _)| k.clone()).collect();
-                    return !keys.is_empty() && !conflicts(&entry.keys, &keys);
-                }
-                match record(first, &adopted.command) {
-                    // Held by the member: before `c` in its order, or no
-                    // conflict. Its own path for it is no evidence either
-                    // way (task-d33): a leader synchronization re-bases
-                    // the member's log after it, while its record keeps
-                    // the path it was pre-accepted with, so a member
-                    // whose path for `c` is the leader's -- and whose
-                    // fast acknowledgement of `c` decided it -- can hold
-                    // an ancestor under another. Nor is a closure the
-                    // member cut short by retiring a command it executed:
-                    // what the selection orders before that command was
-                    // executed there before it, so before `c`.
-                    Some(a) => {
-                        !conflicts(&entry.keys, &a.keys) || forgotten_before(&adopted.command)
-                    }
-                    // A decision of an earlier ballot precedes everything
-                    // the source ballot ordered; the member may simply
-                    // have executed it and forgotten it.
-                    None if from_below.contains(&adopted.command) => true,
-                    // Absent from the member's records, but its order put
-                    // it before `c`: `c`'s own dependencies name it, or a
-                    // command they name that the member no longer holds
-                    // was decided after it. The member executed and
-                    // retired it, and an ancestor it held is no evidence
-                    // against the member's path (task-d34, #118 item 5).
-                    None if forgotten_before(&adopted.command) => true,
-                    // Accepted at the source ballot and before `c` there,
-                    // yet absent from the member's records and from what
-                    // its order put before `c`: the member's order never
-                    // placed it, so its path for `c` is not the leader's,
-                    // whatever it says (task-d30). Only a command with no
-                    // conflict keys at all is exempt.
-                    None => {
-                        let keys: Vec<Vec<u8>> =
-                            adopted.paths.iter().map(|(k, _)| k.clone()).collect();
-                        !keys.is_empty() && !conflicts(&entry.keys, &keys)
-                    }
-                }
-            });
-            // Nor is a dependency no ballot decided (task-d33). The
-            // leader proposes `c` with the dependencies it knows, decided
-            // or not, and a fast quorum decides `c` with them: a command
-            // the source leader re-proposed and a Sync demoted, or one
-            // only the leader accepted, can be named by a fast decision
-            // while it is still undecided. This selection re-proposes it
-            // and, when `c`'s dependencies reach it (`awaited`), orders
-            // `c` after it (task-d34). Requiring `c`'s whole closure to be
-            // decided dropped such a `c`, and re-proposed it under other
-            // dependencies than the ones it was learned with.
-            //
-            // Nor is one the member no longer holds (task-d33, row 12,
-            // three voters, seed 9). A member at the source ballot has
-            // released nothing -- only a later Sync releases -- and a
-            // pre-acceptance names only commands it held with a payload,
-            // so the member executed it and retired it past the window
-            // its report names. What it executed precedes `c`.
-            let prefix_decided = prefix.iter().all(|d| {
-                tick();
-                entries.contains_key(d)
-                    || candidates.contains_key(d)
-                    || awaited.contains(d)
-                    || record(first, d).is_none_or(|r| r.path == crate::graph::demoted_path())
-            });
-            // Nor one whose own dependencies, through what the selection
-            // keeps, come back to it: a command the selection orders after
-            // `c` is also before it, a cycle no decision holds, so `c` was
-            // not decided with these dependencies (row 10, three voters,
-            // seed 884, where a committed command depended on `c`).
-            let closes_cycle = after_c.contains(&c);
-            #[cfg(debug_assertions)]
-            if checked {
-                // Not counted: the walks the counted steps replace.
-                let counted = work.get();
-                debug_assert_eq!(
-                    closes_cycle,
-                    after(&candidates, &c, &c),
-                    "cycle through {c:?}"
-                );
-                work.set(counted);
-            }
-            if !ordered_after_adopted || !prefix_decided || closes_cycle {
-                failing.insert(c);
-                if ordered_after_adopted && !closes_cycle {
-                    prefix_only.insert(c);
-                }
-            }
-        }
-        if failing.is_empty() {
-            break;
-        }
-        let follows_failing = |c: &CommandId| -> bool {
-            let mut seen = BTreeSet::new();
-            let mut stack: Vec<CommandId> = candidates[c].0.deps.clone();
-            while let Some(d) = stack.pop() {
-                tick();
-                if d == *c || !seen.insert(d) {
-                    continue;
-                }
-                if failing.contains(&d) {
-                    return true;
-                }
-                if let Some(e) = entries.get(&d) {
-                    stack.extend(e.deps.iter().copied());
-                } else if let Some((e, _)) = candidates.get(&d) {
-                    stack.extend(e.deps.iter().copied());
-                }
-            }
-            false
-        };
-        let settled: Vec<CommandId> = failing
-            .iter()
-            .copied()
-            .filter(|c| !follows_failing(c))
-            .collect();
-        // Failing candidates that all follow one another: a cycle, with
-        // none settled first. They go together.
-        let dropped: Vec<CommandId> = if settled.is_empty() {
-            failing.into_iter().collect()
-        } else {
-            settled
-        };
-        for c in dropped {
-            // What the dropped candidate's dependencies reach that no
-            // report holds (task-d119). Read for the counts, not the
-            // selection, and counted as its work all the same, so the
-            // work bound covers everything a selection does.
-            let (e, member) = &candidates[&c];
-            let first = fast_reporters[*member];
-            let (mut unreported, mut undecided) = (false, false);
-            let mut seen = BTreeSet::new();
-            let mut stack: Vec<CommandId> = e.deps.clone();
-            while let Some(d) = stack.pop() {
-                tick();
-                if !seen.insert(d) {
-                    continue;
-                }
-                let reported = || by_report.iter().any(|b| b.contains_key(&d));
-                if let Some(x) = entries.get(&d) {
-                    stack.extend(x.deps.iter().copied());
-                } else if let Some((x, _)) = candidates.get(&d) {
-                    stack.extend(x.deps.iter().copied());
-                } else if decided.decided(&d) {
-                    unreported |= !reported();
-                } else if let Some(r) = by_report[first].get(&d) {
-                    // Not through a record a Sync demoted: a pre-acceptance
-                    // of an earlier ballot, and no order the source
-                    // ballot's leader gave. A fast decision at the source
-                    // counted the leader's record of `c`, and the leader
-                    // ordered `d` by its own re-proposal of it, so what the
-                    // demoted record names was never part of that decision.
-                    // The prefix check above passes the demoted command
-                    // itself, while `closure` still walks what its record
-                    // names behind it.
-                    if r.path != crate::graph::demoted_path() {
-                        stack.extend(r.deps.iter().copied());
-                    }
-                } else if !reported() {
-                    unreported = true;
-                    undecided = true;
-                }
-            }
-            let add = |cell: &Cell<u64>, yes: bool| cell.set(cell.get() + u64::from(yes));
-            add(&counts.unreported, unreported);
-            add(&counts.unreported_undecided, undecided);
-            if prefix_only.contains(&c) {
-                let other = through_other_path(first, &c);
-                add(&counts.prefix_other_path, other);
-                add(&counts.prefix_same_path, !other);
-            }
-            candidates.remove(&c);
-        }
-    }
-    candidates.into_keys().collect()
-}
-
-/// The largest selection, entries and candidates together, whose
-/// possible-fast checks are checked against the walks they replace in
-/// debug builds (task-d108). Over a larger one the walks are the cost the
-/// replacement removes.
-#[cfg(debug_assertions)]
-const CHECKED_SELECTION: usize = 512;
 
 #[cfg(test)]
 mod tests {
@@ -5131,8 +4570,8 @@ mod tests {
     /// The counting walk's steps are the selection's work (#309 review).
     /// In its worst shape the walk reads the whole chain once a dropped
     /// candidate, `accepted + 1` steps; the order check already reads it
-    /// about eleven times a candidate there (84,074 steps at 250 accepted
-    /// and 30 dropped without the walk, 91,604 with it). The steps grow
+    /// about nine times a candidate there (68,954 steps at 250 accepted
+    /// and 30 dropped without the walk, 76,484 with it). The steps grow
     /// linearly in the commands reported, under a bound of sixteen walks
     /// of the selection a candidate. (At 2,000 accepted the selection
     /// passes [`MAX_REPORT_ENTRIES`] and re-proposes none of them.)
@@ -5150,13 +4589,13 @@ mod tests {
                 "{steps} steps over {accepted} accepted, bound {bound}"
             );
             // The walk's own steps, pinned (#310 review): the order check
-            // takes 84,074 here, and each dropped candidate's walk reads
+            // takes 68,954 here, and each dropped candidate's walk reads
             // the chain once, `accepted + 1` steps. Left uncounted, the
             // bounds above still hold.
             if accepted == 250 {
                 assert_eq!(
                     steps,
-                    84_074 + DROPPED * (accepted + 1),
+                    68_954 + DROPPED * (accepted + 1),
                     "the counting walk's steps over {accepted} accepted"
                 );
             }

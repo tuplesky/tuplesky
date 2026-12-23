@@ -509,6 +509,9 @@ impl T {
 impl U {
     fn g() { e; }
 }
+impl<'a> V<'a> {
+    fn g() { j; }
+}
 macro_rules! counter {
     ($n:tt) => { impl $n { fn up() { h; i; } } };
 }
@@ -547,6 +550,11 @@ macro_rules! counter {
         self.assertEqual(
             self.batches(("1", "c;", ["f::U::g"]), ("2", "e;", ["f::U::g"]), ("3", "d", ["f::T::g"])), [["2", "3"], ["1"]]
         )
+
+    def test_a_method_of_a_type_with_a_lifetime_is_named_as_in_the_source(self):
+        self.assertEqual(cp.unlifetimed("f::V::<'a>::g"), "f::V::g")
+        self.assertEqual(cp.unlifetimed("<f::T as core::cmp::Ord>::cmp"), "<f::T as core::cmp::Ord>::cmp")
+        self.assertEqual(self.batches(("1", "j;", ["f::V::g"]), ("2", "a;", ["f::f"])), [["1", "2"]])
 
     def test_the_repositorys_mutants_apply(self):
         config = tomllib.loads((cp.ROOT / "proofs" / "proofs.toml").read_text(encoding="utf-8"))
