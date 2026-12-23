@@ -90,9 +90,9 @@ class ParseTests(unittest.TestCase):
         self.assertEqual(trace.obs[5], trace.obs[4])
         steps = st.steps(trace, 8)
         # Lines: the start, DECIDED's first four, the boot, the last.
-        self.assertTrue(steps[3].endswith("r |-> (0 :> 0 @@ 1 :> 0 @@ 2 :> 0)]"))
-        self.assertEqual(steps[4], "[v |-> {}, c |-> {}, b |-> {}, h |-> 3, r |-> (0 :> 0 @@ 1 :> 0 @@ 2 :> 1)]")
-        self.assertTrue(steps[5].endswith("r |-> (0 :> 0 @@ 1 :> 0 @@ 2 :> 1)]"))
+        self.assertTrue(steps[3].endswith("r |-> (0 :> 0 @@ 1 :> 0 @@ 2 :> 0), d |-> {}]"))
+        self.assertEqual(steps[4], "[v |-> {}, c |-> {}, b |-> {}, h |-> 3, r |-> (0 :> 0 @@ 1 :> 0 @@ 2 :> 1), d |-> {2}]")
+        self.assertTrue(steps[5].endswith("r |-> (0 :> 0 @@ 1 :> 0 @@ 2 :> 1), d |-> {}]"))
 
     def test_a_crash_is_spent_at_its_own_boot(self):
         # Astra on #441, round 2: node 2 pre-accepts while node 0 is down;
@@ -100,8 +100,8 @@ class ParseTests(unittest.TestCase):
         lines = [*DECIDED[:3], CRASH(0, 5), PRE2, ROLLBACK, BOOT(0, 6), DECIDED[-1]]
         trace = st.Trace(write(lines))
         steps = st.steps(trace, 8)
-        self.assertTrue(steps[3].endswith("r |-> (0 :> 0 @@ 1 :> 0 @@ 2 :> 0)]"))
-        self.assertTrue(steps[4].endswith("h |-> 4, r |-> (0 :> 1 @@ 1 :> 0 @@ 2 :> 0)]"))
+        self.assertTrue(steps[3].endswith("r |-> (0 :> 0 @@ 1 :> 0 @@ 2 :> 0), d |-> {}]"))
+        self.assertTrue(steps[4].endswith("h |-> 4, r |-> (0 :> 1 @@ 1 :> 0 @@ 2 :> 0), d |-> {0}]"))
 
     def test_a_boot_with_no_crash_is_not_checked(self):
         with self.assertRaises(st.Unsupported):
@@ -111,7 +111,7 @@ class ParseTests(unittest.TestCase):
         trace = st.Trace(write(DECIDED))
         steps = st.steps(trace, 8)
         self.assertEqual(len(steps), len(trace.obs) - 1)
-        none = "r |-> (0 :> 0 @@ 1 :> 0 @@ 2 :> 0)"
+        none = "r |-> (0 :> 0 @@ 1 :> 0 @@ 2 :> 0), d |-> {}"
         self.assertEqual(steps[0], f"[v |-> {{0}}, c |-> {{1}}, b |-> {{0}}, h |-> 3, {none}]")
         self.assertEqual(steps[3], f"[v |-> {{0}}, c |-> {{1}}, b |-> {{0}}, h |-> 4, {none}]")
 
@@ -168,6 +168,10 @@ class CheckTests(unittest.TestCase):
         # Without node 0's durable execution there is no page: the commit
         # held only in memory is lost.
         lines = [*DECIDED[:3], commit1, DECIDED[3], CRASH(1, 7), BOOT(1, 7), DECIDED[-1]]
+        self.assertEqual(st.check(write(lines), None, 8, 5), "refused")
+        # Astra on #441, round 6: node 1 down before node 0 executes A, its
+        # boot after node 0 made A durable: no page reached it while down.
+        lines = [*DECIDED[:3], commit1, CRASH(1, 3), *DECIDED[3:5], BOOT(1, 7), DECIDED[-1]]
         self.assertEqual(st.check(write(lines), None, 8, 5), "refused")
 
     def test_another_voters_crash_explains_no_rollback(self):

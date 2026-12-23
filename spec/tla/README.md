@@ -704,7 +704,9 @@ of its own, as it was, when the boot changed nothing the model sees
 spent, so hidden steps can come before an unchanged boot's restart,
 among them a catch-up install that leaves its voter's view as it was (a
 COMMIT it held already, written in the window's batch; Astra on #441,
-round 5). `--explain N` prints a behaviour reaching
+round 5). A voter down on a line, crashed before it and not booted yet,
+takes no step until its restart: no page or durable write reaches it
+while it is down (round 6). `--explain N` prints a behaviour reaching
 line N, and succeeds only when there is one. A
 full-length run is too large for TLC (60 commands and some 50 ballots
 check at about 40 states a second), so the checks take shortened runs

@@ -14,7 +14,9 @@
 (* fast learning). A voter the line leaves as it was stays as it was.     *)
 (* A voter restarts only where the run crashed it: `Steps[i].r` counts    *)
 (* each voter's crashes up to the next line, and every one is spent by    *)
-(* then (`rs`).                                                            *)
+(* then (`rs`). A voter down on a line, crashed before it and not booted  *)
+(* yet (`Steps[i].d`), takes no step until its restart (Astra on #441,   *)
+(* round 6).                                                               *)
 (*                                                                         *)
 (* The model's walks are unrolled for at most four commands (`KBound`),   *)
 (* so sim_trace.py takes traces of at most four commands.                 *)
@@ -28,7 +30,7 @@ EXTENDS Recovery
 CONSTANTS
     \* @type: Seq(Int -> {p: Int, y: Int, x: Seq(Int), d: Int, r: Set(<<Int, Int, Set(Int)>>)});
     Trace,
-    \* @type: Seq({v: Set(Int), c: Set(Int), b: Set(Int), h: Int, r: Int -> Int});
+    \* @type: Seq({v: Set(Int), c: Set(Int), b: Set(Int), h: Int, r: Int -> Int, d: Set(Int)});
     Steps
 
 VARIABLES
@@ -83,6 +85,13 @@ Toward(i) ==
              \/ \E v \in Voters, b \in B1, Q \in SUBSET Voters : Select(v, b, Q)
              \/ \E v \in V1, b \in B1 : LateReport(v, b) \/ Install(v, b)
              \/ \E b \in B1, c \in C1 : FastCommit(b, c)
+          \* A voter down until its restart changes nothing, and no page or
+          \* durable write reaches it.
+          /\ \A v \in Steps[i].d :
+                rs[v] < Steps[i].r[v] =>
+                   /\ rec'[v] = rec[v] /\ exec'[v] = exec[v] /\ dur'[v] = dur[v]
+                   /\ prom'[v] = prom[v] /\ sync'[v] = sync[v] /\ cwin'[v] = cwin[v]
+                   /\ \A b \in Ballots : rep'[b][v] = rep[b][v]
 
 \* A command's phase on a line: executed (4) once in the order, else its
 \* record's phase, NONE if it has none; and its record's dependencies.

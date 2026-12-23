@@ -72,6 +72,8 @@ class Trace:
         down = [0] * self.n
         last_line = None
         self.crashes = [tuple(crashed)]
+        # The voters down on each line: crashed before it, not booted yet.
+        self.down = [()]
         self.max_ballot = 0
         empty = {"p": 0, "y": 0, "x": (), "d": 0, "r": frozenset()}
         state = [dict(empty) for _ in range(self.n)]
@@ -99,11 +101,13 @@ class Trace:
                     # The boot changed what the model sees: its line is the
                     # restart's.
                     self.crashes[-1] = tuple(crashed)
+                    self.down[-1] = tuple(u for u in range(self.n) if down[u])
                 else:
                     # It changed nothing: a line of its own, as it was.
                     self.obs.append(self.obs[-1])
                     self.events.append(f'{line["s"]} {line["e"]}')
                     self.crashes.append(tuple(crashed))
+                    self.down.append(tuple(u for u in range(self.n) if down[u]))
                 last_line = None
                 continue
             for node, view in line["n"].items():
@@ -113,6 +117,7 @@ class Trace:
                 self.obs.append(frozen)
                 self.events.append(f'{line["s"]} {line["e"]}')
                 self.crashes.append(tuple(crashed))
+                self.down.append(tuple(u for u in range(self.n) if down[u]))
                 last_line = (line["s"], int(v)) if what.startswith("Boot") else None
         # A voter down at the end restarted in no line: nothing to spend.
         self.restarts = sum(self.crashes[-1])
@@ -196,7 +201,7 @@ def steps(trace: Trace, hidden: int) -> list[str]:
         out.append(
             f"[v |-> {tla_set(map(str, sorted(voters)))}, c |-> {tla_set(map(str, sorted(cmds)))}, "
             f"b |-> {tla_set(map(str, sorted(ballots)))}, h |-> {min(moved + 2, hidden) + restarts}, "
-            f"r |-> {tla_counts(trace.crashes[i + 1])}]"
+            f"r |-> {tla_counts(trace.crashes[i + 1])}, d |-> {tla_set(map(str, trace.down[i]))}]"
         )
     return out
 
