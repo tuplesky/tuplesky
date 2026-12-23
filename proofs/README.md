@@ -283,10 +283,10 @@ holds for any order of the entries.
   not decided as nothing. An entry for the command has the decision's
   dependencies, and never other facts. It names the decision's facts if a copy
   that the selection takes does, whether or not that copy has the payload: a
-  Sync can name the facts before the payload arrives. If no such copy names
-  any, neither does the entry. Without an entry, the candidate executed the command,
-  or a COMMIT entry waits on it and the selection may propose it again, which
-  is the case `Follower::selection_gap` refuses as behind.
+  Sync can name the facts before the payload arrives. Without an entry, the
+  candidate executed the command, or a COMMIT entry waits on it and the
+  selection may propose it again, which is the case `Follower::selection_gap`
+  refuses as behind.
 
 The theorem assumes what the replicas leave in the reports
 (`SlowDecision::recorded`, `H(reports)` for one slow decision; design Section
