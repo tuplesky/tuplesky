@@ -5,7 +5,8 @@
 # public function's preconditions, and `sha256` is the digest of a trusted
 # module or function, comments and layout aside, so that a stronger assumption
 # shows up here for review. Verus runs with `--no-cheating`, so an assumption can only be
-# inside an item marked `verus::trusted`, and those are listed too.
+# inside an item marked `verus::trusted`, and those are listed too. A name is
+# a path inside its file, so that two types' methods of one name are told apart.
 #
 # `kind` is how the source says it:
 #   trusted                      an item, or a whole module, in which Verus
@@ -86,10 +87,10 @@ kind = "differs"
 why = "a build with debug assertions runs `walk`, which `all_durable` serves, and compares `release` with it, and Verus proves that they agree instead; `new` fills in the ghost field"
 
 [trust.sha256]
-release = "6c227220a0f4bf96cc51b41132727832a493d4f93eb0bcb89e7be58d54e15494"
-walk = "c8749b3029b384ef1fcdfa48d004076f44db8416515328570e703b5d6f9de2c5"
-all_durable = "6de0b650dfdca530dcb995693ce92d183333f3e9444170bd17a7ce239ac78070"
-new = "9768e6de581ac8a0c56393f4679403ca23b01d3b28c9aeba815327eb5ec99d86"
+"Outbox::release" = "6c227220a0f4bf96cc51b41132727832a493d4f93eb0bcb89e7be58d54e15494"
+"Outbox::walk" = "c8749b3029b384ef1fcdfa48d004076f44db8416515328570e703b5d6f9de2c5"
+"Outbox::all_durable" = "6de0b650dfdca530dcb995693ce92d183333f3e9444170bd17a7ce239ac78070"
+"Durable::new" = "9768e6de581ac8a0c56393f4679403ca23b01d3b28c9aeba815327eb5ec99d86"
 
 [[trust]]
 file = "crates/coord-core/src/outbox/proof.rs"
@@ -100,7 +101,7 @@ why = "the outbox's own types, as they are declared"
 [[trust]]
 file = "crates/coord-core/src/outbox.rs"
 kind = "external"
-names = ["pending"]
+names = ["Outbox::pending"]
 why = "returns `impl Iterator`, which Verus does not support; it reads `held` and changes nothing"
 
 [[trust]]
@@ -109,13 +110,13 @@ kind = "precondition"
 why = "each asks for the outbox's invariant, which `new` establishes and every function keeps, and the fields are private; `publish` also asks that fewer than 2^64 - 1 sends were published in the boot"
 
 [trust.requires]
-publish = "old(self).inv(), old(self).next_order() < u64::MAX"
-observe = "old(self).inv()"
-is_durable = "self.inv()"
-is_failed = "self.inv()"
-release = "old(self).inv()"
-held_to = "self.inv()"
-take_dropped = "old(self).inv()"
+"Outbox::publish" = "old(self).inv(), old(self).next_order() < u64::MAX"
+"Outbox::observe" = "old(self).inv()"
+"Outbox::is_durable" = "self.inv()"
+"Outbox::is_failed" = "self.inv()"
+"Outbox::release" = "old(self).inv()"
+"Outbox::held_to" = "self.inv()"
+"Outbox::take_dropped" = "old(self).inv()"
 
 [[trust]]
 file = "crates/coord-consensus/src/quorum.rs"
@@ -133,10 +134,10 @@ kind = "precondition"
 why = "each asks that a set it is given is one the standard library made, whose keys are in order; no safe code can make another"
 
 [trust.requires]
-new = "btree_set_inv(&voters)"
-c1 = "btree_set_inv(&voters)"
-c2 = "btree_set_inv(&voters), btree_set_inv(&fast_set)"
-c2_default = "btree_set_inv(&voters)"
+"EpochVoters::new" = "btree_set_inv(&voters)"
+"BallotConfiguration::c1" = "btree_set_inv(&voters)"
+"BallotConfiguration::c2" = "btree_set_inv(&voters), btree_set_inv(&fast_set)"
+"BallotConfiguration::c2_default" = "btree_set_inv(&voters)"
 
 [[trust]]
 file = "crates/coord-consensus/src/quorum/proof.rs"
@@ -166,11 +167,11 @@ kind = "precondition"
 why = "each asks for the vote set's invariant, which `new` establishes and `add` keeps, and the fields are private to the module, which changes them nowhere else"
 
 [trust.requires]
-voted = "self.inv()"
-add = "old(self).inv()"
-adopted_by = "self.inv()"
-learned = "self.inv()"
-learned_by = "self.inv()"
+"VoteSet::voted" = "self.inv()"
+"VoteSet::add" = "old(self).inv()"
+"VoteSet::adopted_by" = "self.inv()"
+"VoteSet::learned" = "self.inv()"
+"VoteSet::learned_by" = "self.inv()"
 
 [[trust]]
 file = "crates/coord-consensus/src/vote/proof.rs"
@@ -228,17 +229,17 @@ Closure = "adcdd77025b116d7bbb1a64a2ef1e84a27fa987789b9053550d62b95fccb8a56"
 [[trust]]
 file = "crates/coord-consensus/src/graph.rs"
 kind = "precondition"
-why = "each asks for what every function that makes one of these ensures: the path log's invariant, and that a cursor's set is one the standard library made; `step` also asks that the dependencies of every command can be looked up, which a closure that does not panic can"
+why = "each asks for what every function that makes one of these ensures: the path log's invariant, and that a cursor's set is one the standard library made; serde's derive makes a log too, and does not check that its head is its suffix's, so a decoded log is one only if whoever decodes it checks (a restored command table makes its logs with `PathLog::resumed`); `step` also asks that the dependencies of every command can be looked up, which a closure that does not panic can"
 
 [trust.requires]
-head = "self.inv()"
-append = "old(self).inv()"
-install = "old(self).inv()"
-hold = "old(self).inv()"
-sync = "old(self).inv()"
-forget = "old(self).inv()"
-remove = "old(self).inv()"
-step = "self.collections(), forall|c: &CommandId| #[trigger] deps_of.requires((c,))"
+"PathLog::head" = "self.inv()"
+"PathLog::append" = "old(self).inv()"
+"PathLog::install" = "old(self).inv()"
+"PathLog::hold" = "old(self).inv()"
+"PathLog::sync" = "old(self).inv()"
+"PathLog::forget" = "old(self).inv()"
+"PathLog::remove" = "old(self).inv()"
+"ClosureCursor::step" = "self.collections(), forall|c: &CommandId| #[trigger] deps_of.requires((c,))"
 
 [[trust]]
 file = "crates/coord-consensus/src/ballot/proof.rs"
@@ -252,9 +253,9 @@ kind = "precondition"
 why = "the first two ask that the voters are a set the standard library made; the others ask for the invariant, which those two establish and every function that changes the state keeps, and the fields are private to the module"
 
 [trust.requires]
-recover = "btree_set_inv(&identity.voters)"
-recover_sealed = "btree_set_inv(&identity.voters)"
-refuses_behind = "old(self)@.inv()"
-on_storage = "old(self)@.inv()"
-mark_synced = "old(self)@.inv()"
-unmark_synced = "old(self)@.inv()"
+"BallotState::recover" = "btree_set_inv(&identity.voters)"
+"BallotState::recover_sealed" = "btree_set_inv(&identity.voters)"
+"BallotState::refuses_behind" = "old(self)@.inv()"
+"BallotState::on_storage" = "old(self)@.inv()"
+"BallotState::mark_synced" = "old(self)@.inv()"
+"BallotState::unmark_synced" = "old(self)@.inv()"

@@ -2,9 +2,11 @@
 //! Sections 4.1 to 4.3).
 //!
 //! No digest is without collisions, so nothing here assumes one is. A theorem
-//! that two equal digests are of the same path says that they are, or that
-//! two inputs which differ have one digest ([`collides`]), and then BLAKE3 is
-//! what failed.
+//! that two equal digests are of the same path says that they are, or that an
+//! input of the one and an input of the other differ and have one digest
+//! ([`collides`]), and then BLAKE3 is what failed. That some two inputs
+//! collide is true of any digest and would say nothing, so each theorem names
+//! the inputs it means.
 #![allow(missing_docs)]
 
 pub use coord_types::laws::{lemma_take_next, lemma_take_push};
@@ -45,23 +47,6 @@ pub open spec fn collides(a: Parts, b: Parts) -> bool {
     a != b && hash(HashDomain::DependencyPath, a) == hash(HashDomain::DependencyPath, b)
 }
 
-/// BLAKE3 has a collision among path digests.
-pub open spec fn collision() -> bool {
-    exists|a: Parts, b: Parts| #[trigger] collides(a, b)
-}
-
-/// Digests that are equal are of the same parts, or collide.
-pub proof fn lemma_same_parts(a: Parts, b: Parts)
-    requires
-        hash(HashDomain::DependencyPath, a) == hash(HashDomain::DependencyPath, b),
-    ensures
-        a == b || collision(),
-{
-    if a != b {
-        assert(collides(a, b));
-    }
-}
-
 pub open spec fn bytes_of(command: CommandId) -> Seq<u8> {
     command.0.0@
 }
@@ -93,6 +78,34 @@ pub open spec fn path(from: Digest32, commands: Seq<CommandId>) -> Digest32
     } else {
         link(path(from, commands.drop_last()), commands.last())
     }
+}
+
+/// Whether the digest of the path from `root` through `commands` digests
+/// `parts` on the way: the root's, or one of the links'.
+pub open spec fn digests(root: Root, commands: Seq<CommandId>, parts: Parts) -> bool
+    decreases commands.len(),
+{
+    if commands.len() == 0 {
+        parts == root.parts()
+    } else {
+        parts == link_parts(path(root.digest(), commands.drop_last()), commands.last()) || digests(
+            root,
+            commands.drop_last(),
+            parts,
+        )
+    }
+}
+
+/// Two paths' digests hold a collision: an input of the first and an input of
+/// the second differ and have one digest.
+pub open spec fn paths_collide(
+    a: Root,
+    after_a: Seq<CommandId>,
+    b: Root,
+    after_b: Seq<CommandId>,
+) -> bool {
+    exists|x: Parts, y: Parts| #[trigger]
+        collides(x, y) && digests(a, after_a, x) && digests(b, after_b, y)
 }
 
 /// Where a path may start.
@@ -132,9 +145,8 @@ pub proof fn lemma_same_root(a: Root, b: Root)
     requires
         a.digest() == b.digest(),
     ensures
-        a == b || collision(),
+        a == b || collides(a.parts(), b.parts()),
 {
-    lemma_same_parts(a.parts(), b.parts());
     if a.parts() == b.parts() {
         match (a, b) {
             (Root::Anchored(x), Root::Anchored(y)) => {
@@ -162,9 +174,8 @@ pub proof fn lemma_link_is_no_root(root: Root, previous: Digest32, command: Comm
     requires
         root.digest() == link(previous, command),
     ensures
-        collision(),
+        collides(root.parts(), link_parts(previous, command)),
 {
-    lemma_same_parts(root.parts(), link_parts(previous, command));
     assert(link_parts(previous, command)[0].len() == 32);
     if root.parts() == link_parts(previous, command) {
         assert(root.parts()[0].len() == 32);
@@ -172,7 +183,8 @@ pub proof fn lemma_link_is_no_root(root: Root, previous: Digest32, command: Comm
 }
 
 /// Equal path digests are of the same commands in the same order after the
-/// same root: the evidence a fast acknowledgement carries.
+/// same root: the evidence a fast acknowledgement carries. Otherwise two
+/// inputs collide, one of each path.
 pub proof fn theorem_path_is_evidence(
     a: Root,
     after_a: Seq<CommandId>,
@@ -182,7 +194,7 @@ pub proof fn theorem_path_is_evidence(
     requires
         path(a.digest(), after_a) == path(b.digest(), after_b),
     ensures
-        (a == b && after_a == after_b) || collision(),
+        (a == b && after_a == after_b) || paths_collide(a, after_a, b, after_b),
     decreases after_a.len(),
 {
     if after_a.len() == 0 && after_b.len() == 0 {
@@ -192,10 +204,13 @@ pub proof fn theorem_path_is_evidence(
         lemma_link_is_no_root(a, path(b.digest(), after_b.drop_last()), after_b.last());
     } else if after_b.len() == 0 {
         lemma_link_is_no_root(b, path(a.digest(), after_a.drop_last()), after_a.last());
+        assert(collides(
+            link_parts(path(a.digest(), after_a.drop_last()), after_a.last()),
+            b.parts(),
+        ));
     } else {
         let x = path(a.digest(), after_a.drop_last());
         let y = path(b.digest(), after_b.drop_last());
-        lemma_same_parts(link_parts(x, after_a.last()), link_parts(y, after_b.last()));
         if link_parts(x, after_a.last()) == link_parts(y, after_b.last()) {
             assert(link_parts(x, after_a.last())[0] == x.0@);
             assert(link_parts(y, after_b.last())[0] == y.0@);
@@ -208,6 +223,17 @@ pub proof fn theorem_path_is_evidence(
                 assert(after_a =~= after_a.drop_last().push(after_a.last()));
                 assert(after_b =~= after_b.drop_last().push(after_b.last()));
             }
+            if paths_collide(a, after_a.drop_last(), b, after_b.drop_last()) {
+                let (p, q) = choose|p: Parts, q: Parts| #[trigger]
+                    collides(p, q) && digests(a, after_a.drop_last(), p) && digests(
+                        b,
+                        after_b.drop_last(),
+                        q,
+                    );
+                assert(digests(a, after_a, p) && digests(b, after_b, q));
+            }
+        } else {
+            assert(collides(link_parts(x, after_a.last()), link_parts(y, after_b.last())));
         }
     }
 }
@@ -242,7 +268,7 @@ pub proof fn theorem_equal_heads_are_equal_orders(
         b.head() == path(root_b.digest(), order_b),
         a.head() == b.head(),
     ensures
-        (root_a == root_b && order_a == order_b) || collision(),
+        (root_a == root_b && order_a == order_b) || paths_collide(root_a, order_a, root_b, order_b),
 {
     theorem_path_is_evidence(root_a, order_a, root_b, order_b);
 }
@@ -678,20 +704,29 @@ pub open spec fn combines(paths: KeyPaths, digest: Digest32) -> bool {
         )
 }
 
-/// Equal combined digests are of the same keys, each with the same path.
+/// What two combined digests digest differs and has one digest.
+pub open spec fn lists_collide(a: KeyPaths, b: KeyPaths) -> bool {
+    exists|x: KeyPaths, y: KeyPaths| #[trigger]
+        listed_by_key(a, x) && #[trigger] listed_by_key(b, y) && collides(
+            combined_parts(x),
+            combined_parts(y),
+        )
+}
+
+/// Equal combined digests are of the same keys, each with the same path, or
+/// what they digest collides.
 pub proof fn theorem_combined_path_is_evidence(a: KeyPaths, b: KeyPaths, digest: Digest32)
     requires
         combines(a, digest),
         combines(b, digest),
     ensures
         (forall|key: Seq<u8>, path: Digest32| #[trigger]
-            has_path(a, key, path) <==> has_path(b, key, path)) || collision(),
+            has_path(a, key, path) <==> has_path(b, key, path)) || lists_collide(a, b),
 {
     let x = choose|x: KeyPaths| #[trigger]
         listed_by_key(a, x) && digest == hash(HashDomain::DependencyPath, combined_parts(x));
     let y = choose|y: KeyPaths| #[trigger]
         listed_by_key(b, y) && digest == hash(HashDomain::DependencyPath, combined_parts(y));
-    lemma_same_parts(combined_parts(x), combined_parts(y));
     if combined_parts(x) == combined_parts(y) {
         assert forall|key: Seq<u8>, path: Digest32| #[trigger]
             has_path(a, key, path) <==> has_path(b, key, path) by {

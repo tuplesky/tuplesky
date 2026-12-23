@@ -258,9 +258,9 @@ fn f() {
             ("fn f() -> bool { cfg! { verus_keep_ghost } }\nfn g() {}\n", ["f"]),
             ("fn f() -> bool { core::cfg ! (verus_keep_ghost) }\nfn g() {}\n", ["f"]),
             (f"fn g() {{}}\nmod m {{ {inner} pub fn f() {{}} }}\n", ["m"]),
-            (f"mod m {{\n    fn g() {{}}\n    fn f(a: [u8; 4]) {{\n        {inner}\n        a;\n    }}\n}}\n", ["f"]),
+            (f"mod m {{\n    fn g() {{}}\n    fn f(a: [u8; 4]) {{\n        {inner}\n        a;\n    }}\n}}\n", ["m::f"]),
             (f"fn f() {{\n    g();\n    {{ {inner} }}\n}}\n", ["f"]),
-            (f"#[inline]\nimpl A for B {{\n    {inner}\n}}\n", ["impl A for B"]),
+            (f"#[inline]\nimpl A for B {{\n    {inner}\n}}\n", ["<B as A>"]),
             (f"//! A module.\n{inner}\nfn f() {{}}\n", ["module"]),
             ("#![cfg_attr(not(verus_keep_ghost), allow(dead_code))]\nfn f() {}\n", ["module"]),
             ("fn g() {}\nwhen!(verus_keep_ghost, fn f() {});\n", ["module"]),
@@ -311,23 +311,45 @@ class TrustTests(unittest.TestCase):
 
     def test_a_second_assumption_of_one_name_fails(self):
         source = "verus! {\npub axiom fn one();\nmod m { pub axiom fn one(); }\n}\n"
-        self.assertEqual(self.errors(source, self.ENTRY), ["crates/c/src/lib.rs: axiom `one` is not in proofs/trust.toml"])
+        self.assertEqual(self.errors(source, self.ENTRY), ["crates/c/src/lib.rs: axiom `m::one` is not in proofs/trust.toml"])
 
     def test_methods_of_one_name_have_an_entry_each(self):
-        source = "".join(
-            f"impl {name} {{\n#[cfg_attr(v, verus_spec(requires {asks}))]\npub fn of(&self) {{}}\n}}\n"
-            for name, asks in (("A", "a()"), ("B", "b()"))
+        def source(of_a: str, of_b: str) -> str:
+            return "".join(
+                f"impl {name} {{\n#[cfg_attr(v, verus_spec(requires {asks}))]\npub fn of(&self) {{}}\n}}\n"
+                for name, asks in (("A", of_a), ("B", of_b))
+            )
+
+        a, b, c = (
+            f'[[trust]]\nfile = "crates/c/src/lib.rs"\nkind = "precondition"\nwhy = "w"\n[trust.requires]\n"{name}" = "{asks}"\n'
+            for name, asks in (("A::of", "a()"), ("B::of", "b()"), ("B::of", "c()"))
         )
-        entries = [
-            f'[[trust]]\nfile = "crates/c/src/lib.rs"\nkind = "precondition"\nwhy = "w"\n[trust.requires]\nof = "{asks}"\n'
-            for asks in ("a()", "b()", "c()")
-        ]
-        self.assertEqual(self.errors(source, entries[1] + entries[0]), [])
+        self.assertEqual(self.errors(source("a()", "b()"), a + b), [])
+        self.assertEqual(self.errors(source("a()", "b()"), b + a), [])
         self.assertEqual(
-            self.errors(source, entries[0]), ["crates/c/src/lib.rs: precondition `of` is not in proofs/trust.toml"]
+            self.errors(source("a()", "b()"), a), ["crates/c/src/lib.rs: precondition `B::of` is not in proofs/trust.toml"]
         )
-        (error,) = self.errors(source, entries[0] + entries[2])
+        (error,) = self.errors(source("a()", "b()"), a + c)
         self.assertIn("list it as\n  b()\nin place of\n  c()", error)
+        # Astra on #433: the two methods' callers now owe something else.
+        errors = self.errors(source("b()", "a()"), a + b)
+        self.assertEqual(len(errors), 2, errors)
+        for name, error in zip("AB", errors):
+            self.assertIn(f"precondition `{name}::of` is not what proofs/trust.toml says it is", error)
+
+    def test_a_name_is_a_path(self):
+        code = """
+fn free() { f0; }
+mod m {
+    impl<T: Fn(u8) -> u8, const N: usize> Holder<T> where T: Copy { fn get() { f1; } }
+    impl<'a> From<&'a A> for b::B { fn from() { fn inner() { f2; } } }
+}
+verus! { impl C { proof fn p() { if x { f3; } } } }
+f4;
+"""
+        paths = ["free", "m::Holder<T>::get", "m::<b::B as From<&'a A>>::from::inner", "C::p", "module"]
+        for i, path in enumerate(paths):
+            self.assertEqual(cp.path_of(code, code.index(f"f{i}")), path)
 
     def test_an_entry_the_sources_do_not_have_fails(self):
         self.assertEqual(self.errors("verus! {\n}\n", self.ENTRY), ["trust.toml: crates/c/src/lib.rs has no axiom `one`"])
@@ -370,7 +392,7 @@ class TrustTests(unittest.TestCase):
                 "crates/coord-core/src/outbox.rs", f"        requires self.inv(),\n{ensures}", source
             )
             self.assertEqual(len(errors), 1, errors)
-            self.assertIn("precondition `is_durable` is not what proofs/trust.toml says it is", errors[0])
+            self.assertIn("precondition `Outbox::is_durable` is not what proofs/trust.toml says it is", errors[0])
             self.assertIn("self.failures().dom().is_empty()", errors[0])
 
     def test_a_bound_on_a_sends_requires_is_compared(self):
@@ -403,7 +425,7 @@ class TrustTests(unittest.TestCase):
             "crates/coord-core/src/outbox.rs", old, f"        #[cfg(not(verus_keep_ghost))]\n        self.stale_completions = 0;\n{old}"
         )
         self.assertEqual(len(errors), 1, errors)
-        self.assertIn("differs `release` is not what proofs/trust.toml says it is", errors[0])
+        self.assertIn("differs `Outbox::release` is not what proofs/trust.toml says it is", errors[0])
 
 
 class MutantTests(unittest.TestCase):
@@ -421,6 +443,12 @@ fn f() { a; b }
 impl T {
     fn g() { c; d }
 }
+impl U {
+    fn g() { e; }
+}
+macro_rules! counter {
+    ($n:tt) => { impl $n { fn up() { h; i; } } };
+}
 """
 
     def batches(self, *mutants: tuple[str, str, list[str]]) -> list[list[str]]:
@@ -434,18 +462,28 @@ impl T {
 
     def test_mutants_of_other_functions_share_a_copy(self):
         self.assertEqual(
-            self.batches(("1", "a;", ["m::f"]), ("2", "b", ["m::f"]), ("3", "c;", ["m::T::g"]), ("4", "d", ["m::T::g"])),
+            self.batches(("1", "a;", ["f::f"]), ("2", "b", ["f::f"]), ("3", "c;", ["f::T::g"]), ("4", "d", ["f::T::g"])),
             [["1", "3"], ["2", "4"]],
         )
 
     def test_a_mutant_that_may_change_another_functions_verdict_goes_alone(self):
         for alone in (
-            ("1", "ensures one", ["m::f"]),
-            ("1", "a;", ["m::T::g"]),
-            ("1", "a;", ["m::f", "m::T::g"]),
-            ("1", "b }\nimpl T {", ["m::f"]),
+            ("1", "ensures one", ["f::f"]),
+            ("1", "a;", ["f::T::g"]),
+            ("1", "a;", ["f::f", "f::T::g"]),
+            ("1", "b }\nimpl T {", ["f::f"]),
         ):
-            self.assertEqual(self.batches(alone, ("2", "c;", ["m::T::g"])), [["2"], ["1"]], alone)
+            self.assertEqual(self.batches(alone, ("2", "c;", ["f::T::g"])), [["2"], ["1"]], alone)
+
+    def test_two_mutants_of_a_macros_body_do_not_share_a_copy(self):
+        """Astra on #433: one body, and each named another function made from
+        it, so the first one's failure passed for the second's."""
+        self.assertEqual(self.batches(("1", "h;", ["f::A::up"]), ("2", "i;", ["f::B::up"])), [["1"], ["2"]])
+
+    def test_a_mutant_of_another_types_method_goes_alone(self):
+        self.assertEqual(
+            self.batches(("1", "c;", ["f::U::g"]), ("2", "e;", ["f::U::g"]), ("3", "d", ["f::T::g"])), [["2", "3"], ["1"]]
+        )
 
     def test_the_repositorys_mutants_apply(self):
         config = tomllib.loads((cp.ROOT / "proofs" / "proofs.toml").read_text(encoding="utf-8"))

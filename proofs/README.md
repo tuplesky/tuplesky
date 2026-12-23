@@ -124,9 +124,10 @@ prove; and the counts that explain a slow decision (`missed_fast`,
 
 - **A path digest is evidence.** Two equal digests are of the same commands,
   in the same order, after the same start (`theorem_path_is_evidence`), or
-  BLAKE3 has a collision, and the theorem says which two inputs. No path is the
-  path of a demoted record, and a log anchored after a recovered order's tails
-  starts at a digest of those tails and nothing else. `combined_path` is
+  an input of one path's digest and an input of the other's differ and have
+  one BLAKE3 digest (`paths_collide`). No path is the path of a demoted
+  record, and a log anchored after a recovered order's tails starts at a digest
+  of those tails and nothing else. `combined_path` is
   evidence of each key's path in the same way, and does not depend on the order
   of a list that names each key once.
 - **The path log** is a specification, `Log`, and every function does what it

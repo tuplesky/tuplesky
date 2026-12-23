@@ -159,11 +159,6 @@ def digest(text: str) -> str:
     return hashlib.sha256(normalized(text).encode("utf-8")).hexdigest()
 
 
-def enclosing_fn(code: str, at: int) -> str:
-    names = re.findall(r"\bfn\s+(\w+)", code[:at])
-    return names[-1] if names else "?"
-
-
 # What takes an item out of what Verus checks, in whichever of Verus's
 # attributes says it: `verifier::name`, `verifier(name)`,
 # `verus_verify(name)` or `verus::trusted`.
@@ -266,6 +261,37 @@ def enclosing_item(code: str, at: int) -> tuple[str, int, int]:
     return "module", 0, len(code)
 
 
+def owner_name(item: str) -> str:
+    """How a path names an item that holds others: an ``impl`` by its type,
+    or as ``<Type as Trait>``."""
+    if not item.startswith("impl "):
+        return item
+    header = item.removeprefix("impl ")
+    if header.startswith("<"):
+        depth = 0
+        for end, char in enumerate(header):
+            depth += (char == "<") - (char == ">" and header[end - 1] != "-")
+            if depth == 0:
+                break
+        header = header[end + 1:]
+    header = re.split(r"\bwhere\b", header)[0].strip()
+    trait, of, owner = header.partition(" for ")
+    return f"<{owner.strip()} as {trait.strip()}>" if of else header
+
+
+def path_of(code: str, at: int, name: str | None = None) -> str:
+    """``name`` after the modules, types and functions ``at`` is inside, or
+    those alone, or ``module`` outside them all. Two methods of one name are
+    not each other's: neither's contract may pass for the other's."""
+    path = [] if name is None else [name]
+    while True:
+        item, start, end = enclosing_item(code, at)
+        if (item, start, end) == ("module", 0, len(code)):
+            return "::".join(path) or "module"
+        path.insert(0, owner_name(item))
+        at = start
+
+
 def attributes_end(code: str, end: int) -> int:
     """Where the attributes that start at ``end``, if any do, end."""
     while attribute := re.compile(r"\s*#\s*(\[)").match(code, end):
@@ -302,16 +328,19 @@ def differences(code: str, written: str) -> dict[str, str]:
             if inside == "verus_keep_ghost" and GHOST_ITEM.match(normalized(code[end:stop])):
                 continue
         if kind is None or match.group(1):
-            name, start, stop = enclosing_item(code, match.start())
+            _, start, stop = enclosing_item(code, match.start())
+            name = path_of(code, match.start())
             found[name] = found.get(name, "") + written[start:stop]
             continue
         fn = [f for f in re.finditer(r"\bfn\s+(\w+)", code[: match.start()])]
         body = balanced(code, code.index("{", fn[-1].end())) if fn else 0
-        name = fn[-1].group(1) if match.start() < body else item_after(code, end)
+        inside_fn = match.start() < body
+        name = path_of(code, fn[-1].start() if inside_fn else match.start(), fn[-1].group(1) if inside_fn else item_after(code, end))
         found[name] = found.get(name, "") + written[match.start():stop]
     for flag in FLAG.finditer(code):
         if not any(start <= flag.start() < end for start, end in read):
-            name, start, stop = enclosing_item(code, flag.start())
+            _, start, stop = enclosing_item(code, flag.start())
+            name = path_of(code, flag.start())
             found[name] = found.get(name, "") + written[start:stop]
     return {name: digest(text) for name, text in found.items()}
 
@@ -348,7 +377,7 @@ def trusted_in(text: str) -> list[tuple[str, str, str]]:
         if re.search(r"#\s*!\s*$", code[:start]):
             found.append((kind, "module", digest(written)))
         else:
-            name = item_after(code, end)
+            name = path_of(code, start - 1, item_after(code, end))
             if kind == "external_type_specification":
                 # What the struct specifies, not the struct's own name.
                 name = re.compile(r"\(\s*(?:pub\s+)?([^)]*?)\s*\)\s*;").search(code, end).group(1)
@@ -360,12 +389,12 @@ def trusted_in(text: str) -> list[tuple[str, str, str]]:
         end = balanced(code, match.start(1))
         found.append(("assume_specification", normalized(code[match.end(1):end - 1]), ""))
     for match in re.finditer(r"\baxiom\s+fn\s+(\w+)", code):
-        found.append(("axiom", match.group(1), ""))
+        found.append(("axiom", path_of(code, match.start(), match.group(1)), ""))
     for match in re.finditer(r"\buninterp\s+spec\s+fn\s+(\w+)", code):
-        found.append(("uninterp", match.group(1), ""))
+        found.append(("uninterp", path_of(code, match.start(), match.group(1)), ""))
     # Not a method or a function of the same name.
     for match in re.finditer(r"(?<!\.)(?<!\bfn )\b(assume|admit)\s*\(", code):
-        found.append((match.group(1), enclosing_fn(code, match.start()), ""))
+        found.append((match.group(1), path_of(code, match.start()), ""))
     found += [("differs", name, content) for name, content in differences(code, written).items()]
     # A public function's precondition is its unchecked callers' to keep,
     # whether an attribute states it or, inside `verus! { }`, the signature.
@@ -377,12 +406,12 @@ def trusted_in(text: str) -> list[tuple[str, str, str]]:
         while attribute := re.compile(r"\s*#\s*\[").match(code, end):
             end = balanced(code, attribute.end() - 1)
         if re.match(r"\s*pub\s+(?:const\s+)?fn\b", code[end:]):
-            precondition(item_after(code, end), match.end(1), balanced(code, match.start(1)) - 1)
+            precondition(path_of(code, start - 1, item_after(code, end)), match.end(1), balanced(code, match.start(1)) - 1)
     for region in re.finditer(r"^verus!\s*(\{)", code, re.M):
         for match in re.compile(r"\bpub\s+(?:(?:const|exec|unsafe)\s+)*fn\s+(\w+)").finditer(
             code, region.start(), balanced(code, region.start(1))
         ):
-            precondition(match.group(1), match.end(), signature_end(code, match.end()))
+            precondition(path_of(code, match.start(), match.group(1)), match.end(), signature_end(code, match.end()))
     return found
 
 
@@ -394,8 +423,8 @@ def sources(root: Path) -> list[Path]:
 def trust_errors(root: Path) -> list[str]:
     """Where the sources and proofs/trust.toml differ. An entry gives a
     name's preconditions in ``requires``, its digest in ``sha256``, or the
-    bare name in ``names`` when there is nothing more to repeat. Methods of
-    one name in a file, of different types, have an entry each."""
+    bare name in ``names`` when there is nothing more to repeat. A name is a
+    path inside its file (:func:`path_of`)."""
     manifest = tomllib.loads((root / "proofs" / "trust.toml").read_text(encoding="utf-8"))
     errors, stated = [], {}
     for entry in manifest.get("trust", []):
@@ -623,33 +652,44 @@ def mutate(text: str, mutants: list[dict]) -> str:
     return text
 
 
-def own_function(text: str, mutant: dict) -> str | None:
-    """The function whose body the mutant changes, if it is the one that must
-    fail and nothing outside its body changes."""
+def own_body(text: str, mutant: dict) -> tuple[str, int] | None:
+    """The function body the mutant changes, by its file and where the
+    function starts, if that function is what must fail and nothing outside
+    its body changes. A macro's body is of as many functions as the macro
+    makes, so it is no one function's."""
+    code = code_only(text)
     start, end = edited(text, mutant)
-    name, _, stop = enclosing_item(code_only(text), start)
-    if len(mutant["fails"]) == 1 and mutant["fails"][0].split("::")[-1] == name and end < stop:
-        return mutant["fails"][0]
+    for macro in re.finditer(r"\bmacro_rules\s*!\s*\w+\s*([(\[{])", code):
+        if macro.start() <= start < balanced(code, macro.start(1)):
+            return None
+    module = "::".join(part for part in Path(mutant["file"]).with_suffix("").parts if part != "lib")
+    _, begins, ends = enclosing_item(code, start)
+    if mutant["fails"] == [f"{module}::{path_of(code, start)}".removeprefix("::")] and end < ends:
+        return mutant["file"], begins
     return None
 
 
 def batches(crate: Crate, mutants: list[dict]) -> list[list[dict]]:
     """The crate's mutants, in as few groups as may each go in one copy of it.
     Verus proves a function from its own body and the contracts of the rest,
-    so where each of a group changes the body of another function, and that
-    function is what must fail, each has the verdict it would have alone. A
+    so where each of a group changes another body, and the function with that
+    body is what must fail, each has the verdict it would have alone. A
     mutant that changes anything else goes by itself."""
     alone, together = [], []
     for mutant in mutants:
-        function = own_function((crate.dir / "src" / mutant["file"]).read_text(encoding="utf-8"), mutant)
-        if function is None:
+        body = own_body((crate.dir / "src" / mutant["file"]).read_text(encoding="utf-8"), mutant)
+        if body is None:
             alone.append([mutant])
             continue
-        group = next((g for g in together if function not in g), None)
+        # Two bodies may have one path, as in two `impl`s of a type, and then
+        # what fails does not say which of them did.
+        taken = {body, mutant["fails"][0]}
+        group = next((g for g in together if not taken & g["taken"]), None)
         if group is None:
-            together.append(group := {})
-        group[function] = mutant
-    return [list(group.values()) for group in together] + alone
+            together.append(group := {"taken": set(), "mutants": []})
+        group["taken"] |= taken
+        group["mutants"].append(mutant)
+    return [group["mutants"] for group in together] + alone
 
 
 def batch_errors(crate: Crate, mutants: list[dict]) -> list[str]:
