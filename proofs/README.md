@@ -24,6 +24,7 @@ bounded checks beside them, with Kani, are in [kani.md](kani.md).
 | [`graph/proof.rs`](../crates/coord-consensus/src/graph/proof.rs) | What a path digest is evidence of, the path log, and closures; [`trusted.rs`](../crates/coord-consensus/src/trusted.rs) is what they assume of the hash. |
 | [`ballot/proof.rs`](../crates/coord-consensus/src/ballot/proof.rs) | What a replica promised, and what it may still admit. |
 | [`recovery/proof.rs`](../crates/coord-consensus/src/recovery/proof.rs) | What an order of a selection's entries is, and that only a cycle has none. |
+| [`recovery/selection.rs`](../crates/coord-consensus/src/recovery/selection.rs) | What a selection carries, and that a slow decision survives it. |
 | `feature`, `replay`, `speculation`, `learner` and `catch_up`, each with a `proof.rs` | What each decides alone, without the command table. |
 
 ## What is proved of the identifiers
@@ -259,10 +260,57 @@ covered that the root covers the successor set, which is its caller's.
   no entry waits on itself, through however many others. Without one, some of
   the entries it returned are such a cycle.
 
-Not covered: that `select_counted` never selects a cycle, nor anything else of
-the selection. Nor is it covered that the order is the one its comment describes,
+Not covered: that `select_counted` never selects a cycle, or that the order is the one its comment describes,
 pass after pass in identity order: no property needs that, and what is proved
 holds for any order of the entries.
+
+## What is proved of a selection
+
+- **What it carries** (`selected`, the contract of `select_counted`, under every
+  `SelectionRules` and with `fire` on or off). The reports are of a majority of
+  the voters. The source is the highest ballot one of them is synchronized to.
+  Each acceptance there, and each commit anywhere, is an entry with the
+  dependencies and facts of the copy, at COMMIT if one copy is. An entry with no
+  such copy is the candidate's own execution, or a pre-acceptance at the source
+  with its payload.
+- **What it proposes again** is no entry, and nothing the candidate says it
+  executed.
+- **What it decides as nothing** is an entry below COMMIT, or a command that no
+  COMMIT entry waits on. No report holds a payload under the entry's facts, and
+  the candidate says that it knows of no decision, execution or payload.
+- **A slow decision survives** (`theorem_a_slow_decision_survives`, S2). It is
+  not decided as nothing. An entry for the command has the decision's
+  dependencies and facts. Without an entry, the candidate executed the command,
+  or a COMMIT entry waits on it and the selection may propose it again, which
+  is the case `Follower::selection_gap` refuses as behind.
+
+The theorem assumes what the replicas leave in the reports
+(`SlowDecision::recorded`, `H(reports)` for one slow decision; design Section
+4.9). A majority of the same voters decided it. Each of them that reports is
+synchronized to the decision's ballot or a later one. Whoever holds the command
+at COMMIT, or at ACCEPT from that ballot on, holds this decision of it, and so
+does a candidate that executed it, which then never denies having decided it.
+And one of these holds:
+
+1. the candidate executed the command;
+2. a report has it at COMMIT;
+3. its voters among the reporters hold it accepted with its payload, and
+   so does, payload aside, every reporter synchronized to a later ballot;
+4. a report has a commit that waits on it, and no report at the source has it
+   accepted or as a possible fast vote.
+
+`tests/model.rs` asks the same of its scenarios, in Rust, so that each of the
+four is met by a real history: task-d123's 16,192 selections and the two on
+commands executed and forgotten. Proving that every history meets them is
+task-d139's and task-d142's.
+
+Not covered: that `selection_gap` refuses the fourth case, and that the Sync
+installed is the selection. Nor is anything assumed of three steps, so that the
+theorem holds whatever they answer: which possible fast decisions are kept
+(`possible_fast_decisions`, the next part of V2c), whether two entries would
+follow one gap unordered, and what is counted. A nothing may still stand in the
+place of a fast decision, for all that is proved here. `supplied`, which the
+candidate also asks before a nothing, is not in the contract.
 
 ## What is proved of the journal's frontiers
 
@@ -308,7 +356,7 @@ An assumption goes in a `trusted.rs` or, when it is about one function, on that
 function: Verus runs with
 `--no-cheating`, which refuses `assume`, `external_body` and the like outside an
 item marked `verus::trusted`. It also needs an entry in `trust.toml`, with its reason.
-Changing the trusted code, or a public function's `requires`, fails the
+Changing the trusted code, or the `requires` of a function that is not private, fails the
 check until `trust.toml` says the same; the failure prints what to put
 there.
 

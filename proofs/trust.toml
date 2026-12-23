@@ -2,7 +2,7 @@
 # not check (task-d137). `scripts/ci/check_proofs.py trust` compares this list
 # with the sources both ways: an entry of either without the other fails the
 # proof job. So does a change to one already listed: `requires` repeats a
-# public function's preconditions, and `sha256` is the digest of a trusted
+# non-private function's preconditions, and `sha256` is the digest of a trusted
 # module or function, comments and layout aside, so that a stronger assumption
 # shows up here for review. Verus runs with `--no-cheating`, so an assumption can only be
 # inside an item marked `verus::trusted`, and those are listed too. A name is
@@ -21,8 +21,8 @@
 #   differs                      code that Verus and a build do not both read,
 #                                other than ghost code and the derives of
 #                                `Debug` and serde
-#   precondition                 what a public function asks of its callers,
-#                                which Verus does not check yet
+#   precondition                 what a function that is not private asks of its
+#                                callers, which Verus does not check yet
 
 [[trust]]
 file = "crates/coord-types/src/laws/trusted.rs"
@@ -347,6 +347,16 @@ why = "each asks that the set of commands learned fast is one the standard libra
 "Learner::learned_fast" = "self.inv()"
 
 [[trust]]
+file = "crates/coord-consensus/src/catch_up.rs"
+kind = "precondition"
+why = "that the executions waited for are in collections the standard library made; `at` makes them, and each method keeps them"
+
+[trust.requires]
+"SinceBoot::at" = "btree_set_inv(&expected)"
+"SinceBoot::note" = "is_whole(*old(self))"
+"SinceBoot::waiting" = "is_whole(*self)"
+
+[[trust]]
 file = "crates/coord-consensus/src/catch_up/proof.rs"
 kind = "external_type_specification"
 names = ["OwnExecution", "SinceBoot"]
@@ -432,10 +442,18 @@ why = "that a decision's entries are a map the standard library made"
 entry_order = "btree_map_inv(&decision.entries)"
 
 [[trust]]
+file = "crates/coord-consensus/src/recovery.rs"
+kind = "precondition"
+why = "that the two closures it is given take every command and every ballot, as each does that has no precondition of its own"
+
+[trust.requires]
+select_counted = "forall|c: &CommandId, f: Option<Digest32>| #[trigger] supplied.requires((c, f)), forall|b: &Ballot| #[trigger] source_configuration.requires((b,))"
+
+[[trust]]
 file = "crates/coord-consensus/src/recovery/proof.rs"
 kind = "external_type_specification"
-names = ["SyncEntry", "CountedStore", "SyncDecision"]
-why = "a Sync's decision and what it holds, as they are declared"
+names = ["SyncEntry", "CountedStore", "SyncDecision", "ReportEntry", "RecoveryReport", "RecoveryError", "SelectionRules", "Selectable", "FastCandidates<'a>", "CommandRecord", "ExecutedFacts"]
+why = "a recovery report, a Sync's decision and what is held between them, as they are declared"
 
 [[trust]]
 file = "crates/coord-journal-api/src/frontier/proof.rs"

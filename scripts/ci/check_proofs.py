@@ -421,7 +421,8 @@ def trusted_in(text: str) -> list[tuple[str, str, str]]:
     for match in re.finditer(r"(?<!\.)(?<!\bfn )\b(assume|admit)\s*\(", code):
         found.append((match.group(1), path_of(code, match.start()), ""))
     found += [("differs", name, content) for name, content in differences(code, written).items()]
-    # A public function's precondition is its unchecked callers' to keep,
+    # The precondition of a function that is not private is its unchecked
+    # callers' to keep,
     # whether an attribute states it or, inside `verus! { }`, the signature.
     for match in re.finditer(r"\bverus_spec\s*(\()", code):
         start = attribute_start(code, match.start())
@@ -430,7 +431,7 @@ def trusted_in(text: str) -> list[tuple[str, str, str]]:
         end = balanced(code, start)
         while attribute := re.compile(r"\s*#\s*\[").match(code, end):
             end = balanced(code, attribute.end() - 1)
-        if re.match(r"\s*pub\s+(?:const\s+)?fn\b", code[end:]):
+        if re.match(r"\s*pub(?:\([^)]*\))?\s+(?:const\s+)?fn\b", code[end:]):
             precondition(path_of(code, start - 1, item_after(code, end)), match.end(1), balanced(code, match.start(1)) - 1)
     for region in re.finditer(r"^verus!\s*(\{)", code, re.M):
         for match in re.compile(r"\bpub\s+(?:(?:const|exec|unsafe)\s+)*fn\s+(\w+)").finditer(

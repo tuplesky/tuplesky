@@ -38,13 +38,17 @@ use vstd::prelude::*;
 
 use crate::commands::{CommandRecord, NOTHING_ADMISSION, is_nothing};
 use crate::phase::Phase;
-use crate::quorum::BallotConfiguration;
+use crate::quorum::{BallotConfiguration, FastQuorumClass};
 use crate::vote::same_set;
 
 #[cfg(verus_keep_ghost)]
 pub mod proof;
 #[cfg(verus_keep_ghost)]
 use proof::*;
+#[cfg(verus_keep_ghost)]
+pub mod selection;
+#[cfg(verus_keep_ghost)]
+use selection::*;
 
 #[cfg(verus_keep_ghost)]
 verus! {
@@ -292,6 +296,7 @@ pub const fn max_report_entries(capacity: usize) -> usize {
 /// five disjoint reports of [`max_report_entries`] at this capacity give a
 /// Sync that fits its row (`coord_daemon`'s
 /// `the_largest_table_gives_a_sync_that_fits_a_row_and_a_frame`).
+#[cfg_attr(verus_keep_ghost, verus_verify)]
 pub const MAX_TABLE_CAPACITY: usize = 1000;
 
 /// The most entries a campaign takes a report with (task-d20).
@@ -303,7 +308,9 @@ pub const MAX_TABLE_CAPACITY: usize = 1000;
 /// voter that holds more -- far behind, with a large selection still to
 /// install -- reports it all; its report is set aside rather than
 /// selected over.
-pub const MAX_REPORT_ENTRIES: usize = max_report_entries(MAX_TABLE_CAPACITY);
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+pub const MAX_REPORT_ENTRIES: usize = 2 * MAX_TABLE_CAPACITY;
+const _: () = assert!(MAX_REPORT_ENTRIES == max_report_entries(MAX_TABLE_CAPACITY));
 
 /// The order a new leader re-proposes a selection's entries in: each
 /// command after every dependency that is itself an entry (task-d21).
@@ -689,6 +696,7 @@ pub fn select_from(
 
 /// What a candidate knows of its own decisions, beside the reports
 /// (task-d71).
+#[cfg_attr(verus_keep_ghost, verus_verify)]
 pub trait CandidateDecisions {
     /// Whether the candidate committed or executed `command`, retired and
     /// forgotten included.
@@ -805,11 +813,15 @@ pub struct SelectionRules {
     pub decide_nothing: bool,
 }
 
+#[cfg_attr(verus_keep_ghost, verus_verify)]
 impl SelectionRules {
     /// Whether task-d121's rule is on: `decide_nothing`, with the
     /// `leave_out_unheld` it rests on. The one reading of it the
     /// selection, the campaign and the follower share (#335 review).
     #[must_use]
+    #[cfg_attr(verus_keep_ghost, verus_spec(r =>
+        ensures r == (self.decide_nothing && self.leave_out_unheld),
+    ))]
     pub const fn ruled(self) -> bool {
         self.decide_nothing && self.leave_out_unheld
     }
@@ -871,13 +883,129 @@ pub(crate) struct SelectionCounts {
     pub(crate) prefix_same_path: Cell<u64>,
 }
 
+/// What a selection does beside selecting, and the two order checks its
+/// proof does not read yet: what is proved of a selection holds whatever
+/// these answer.
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+pub(crate) trait Checks {
+    /// One more step.
+    fn step(&self);
+
+    /// How often [`SelectionCounts::unreported_undecided`] counted.
+    fn undecided(&self) -> u64;
+
+    /// The rule was kept off a nothing it would have decided.
+    fn kept(&self);
+
+    /// Nothings decided: entries, re-proposals and gaps.
+    fn nothings(&self, entries: usize, reproposals: usize, gaps: usize);
+
+    /// [`possible_fast_decisions`].
+    fn possible_fast<D: CandidateDecisions>(
+        &self,
+        reports: &[RecoveryReport],
+        entries: &BTreeMap<CommandId, SyncEntry>,
+        from_below: &BTreeSet<CommandId>,
+        decided: &D,
+        fast: &FastCandidates<'_>,
+    ) -> BTreeSet<CommandId>;
+
+    /// [`unordered_after`].
+    fn unordered(
+        &self,
+        entries: &BTreeMap<CommandId, SyncEntry>,
+        reproposed: &BTreeSet<CommandId>,
+        gaps: &[CommandId],
+    ) -> bool;
+
+    /// [`decided_without_a_payload`].
+    fn no_payload_lost<S, D>(
+        &self,
+        entries: &BTreeMap<CommandId, SyncEntry>,
+        reported_payload: &BTreeSet<CommandId>,
+        supplied: &S,
+        decided: &D,
+    ) where
+        S: Fn(&CommandId, Option<Digest32>) -> bool,
+        D: CandidateDecisions;
+}
+
+impl Checks for SelectionCounts {
+    fn step(&self) {
+        self.work.set(self.work.get().saturating_add(1));
+    }
+
+    fn undecided(&self) -> u64 {
+        self.unreported_undecided.get()
+    }
+
+    fn kept(&self) {
+        self.kept_by_drop.set(self.kept_by_drop.get() + 1);
+    }
+
+    fn nothings(&self, entries: usize, reproposals: usize, gaps: usize) {
+        self.decided_nothing
+            .set(self.decided_nothing.get() + (entries + reproposals + gaps) as u64);
+    }
+
+    fn possible_fast<D: CandidateDecisions>(
+        &self,
+        reports: &[RecoveryReport],
+        entries: &BTreeMap<CommandId, SyncEntry>,
+        from_below: &BTreeSet<CommandId>,
+        decided: &D,
+        fast: &FastCandidates<'_>,
+    ) -> BTreeSet<CommandId> {
+        possible_fast_decisions(reports, entries, from_below, decided, fast, self)
+    }
+
+    fn unordered(
+        &self,
+        entries: &BTreeMap<CommandId, SyncEntry>,
+        reproposed: &BTreeSet<CommandId>,
+        gaps: &[CommandId],
+    ) -> bool {
+        unordered_after(entries, reproposed, gaps, self)
+    }
+
+    fn no_payload_lost<S, D>(
+        &self,
+        entries: &BTreeMap<CommandId, SyncEntry>,
+        reported_payload: &BTreeSet<CommandId>,
+        supplied: &S,
+        decided: &D,
+    ) where
+        S: Fn(&CommandId, Option<Digest32>) -> bool,
+        D: CandidateDecisions,
+    {
+        #[cfg(debug_assertions)]
+        decided_without_a_payload(entries, reported_payload, supplied, decided);
+        #[cfg(not(debug_assertions))]
+        let _ = (entries, reported_payload, supplied, decided);
+    }
+}
+
 /// The highest synchronized ballot of `reports`, the selection's source;
 /// `None` without a report. Refuses reports of more than one epoch, whose
 /// ballots have no order: [`select_counted`] has refused them already, by
 /// the configuration's.
+#[cfg_attr(verus_keep_ghost, verus_spec(r =>
+    ensures
+        r matches Ok(Some(source)) ==> is_source(reports@, source),
+))]
 fn source_ballot(reports: &[RecoveryReport]) -> Result<Option<Ballot>, RecoveryError> {
     let mut source: Option<Ballot> = None;
+    #[cfg_attr(verus_keep_ghost, verus_spec(iter =>
+        invariant
+            iter.seq().unref() == reports@,
+            source matches Some(source) ==> is_source(reports@.take(iter.index()), source),
+            source is None ==> iter.index() == 0,
+    ))]
     for r in reports {
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            lemma_source_next(reports@, iter.index(), source);
+        }
         source = match source {
             None => Some(r.committed_ballot),
             Some(highest) => match r.committed_ballot.compare_same_epoch(&highest) {
@@ -887,35 +1015,44 @@ fn source_ballot(reports: &[RecoveryReport]) -> Result<Option<Ballot>, RecoveryE
             },
         };
     }
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        assert(reports@.take(reports@.len() as int) =~= reports@);
+    }
     Ok(source)
 }
 
-/// [`select_ruled`], adding to `counts` (task-d108, task-d119), and
-/// deciding a nothing only with `fire` (task-d121): the campaign sets it
-/// once task-d120's wait has passed, and it counts only where `rules`
-/// turns the rule on.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "the selection's inputs, when it may decide, and what it counts"
-)]
-pub(crate) fn select_counted(
+/// Refuses reports that are not one each of some voters, for the ballot of
+/// `config` and at synchronized ballots of its epoch.
+#[cfg_attr(verus_keep_ghost, verus_spec(r =>
+    ensures
+        r is Ok ==> {
+            &&& reporters(reports@).subset_of(config@.voters)
+            &&& reporters(reports@).len() == reports@.len()
+            &&& forall|report: RecoveryReport| #[trigger] reports@.contains(report)
+                ==> report.committed_ballot.epoch == config@.epoch
+        },
+))]
+fn check_reports(
     config: &BallotConfiguration,
     reports: &[RecoveryReport],
-    supplied: impl Fn(&CommandId, Option<Digest32>) -> bool,
-    source_configuration: impl Fn(&Ballot) -> Option<BallotConfiguration>,
-    decided: &impl CandidateDecisions,
-    rules: SelectionRules,
-    fire: bool,
-    counts: &SelectionCounts,
-) -> Result<SyncDecision, RecoveryError> {
-    // Behind the feature: the move and narrowing of the
-    // `HalfInitialized` check, and a payload row at any phase supplying a
-    // command. Deciding a nothing needs `fire` as well.
-    let ruled = rules.ruled();
-    let fire = fire && ruled;
-    let undecided_before = counts.unreported_undecided.get();
-    let mut seen = BTreeSet::new();
+) -> Result<(), RecoveryError> {
+    let mut seen: BTreeSet<ReplicaId> = BTreeSet::new();
+    #[cfg_attr(verus_keep_ghost, verus_spec(iter =>
+        invariant
+            iter.seq().unref() == reports@,
+            btree_set_inv(&seen),
+            seen@ == reporters(reports@.take(iter.index())),
+            seen@.len() == iter.index(),
+            seen@.subset_of(config@.voters),
+            forall|i: int| 0 <= i < iter.index()
+                ==> (#[trigger] reports@[i]).committed_ballot.epoch == config@.epoch,
+    ))]
     for r in reports {
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            lemma_reporters_next(reports@, iter.index());
+        }
         if !config.is_voter(&r.replica) {
             return Err(RecoveryError::NotAVoter { replica: r.replica });
         }
@@ -929,156 +1066,388 @@ pub(crate) fn select_counted(
             return Err(RecoveryError::EpochMismatch { replica: r.replica });
         }
     }
-    // A command accepted at the cut whose payload no reporter holds is a
-    // dead end: the selection would order state nobody can execute. The
-    // check is per command across the whole set rather than per report,
-    // because a replica that holds a durable selection while its payload
-    // transfer is still in flight reports the selection honestly, and
-    // another reporter usually has the payload. Failing the campaign on
-    // that one report would stop recovery exactly when it is needed;
-    // omitting the entry would lose the selected command.
-    let mut accepted_somewhere: BTreeSet<CommandId> = BTreeSet::new();
-    let mut with_payload: BTreeSet<CommandId> = BTreeSet::new();
-    // The facts the selection will name for a command come from the
-    // copies it selects from: an acceptance at the source ballot, or a
-    // commit at any. An acceptance below the source is re-proposed and
-    // names nothing (task-d14).
-    let source = source_ballot(reports)?;
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        assert(reports@.take(reports@.len() as int) =~= reports@);
+    }
+    Ok(())
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(replica => ensures replica == r.replica))]
+fn reporter(r: &&RecoveryReport) -> ReplicaId {
+    r.replica
+}
+
+/// The reports in the order of their reporters, so that which pair of
+/// copies an error names doesn't depend on the order they arrived in. What
+/// is selected does not depend on it anyway: merging is by phase class with
+/// an agreement check, not by last writer.
+#[cfg_attr(verus_keep_ghost, verus_spec(r =>
+    ensures
+        r@.len() == reports@.len(),
+        forall|copy: Copy| #[trigger] copies(r@.unref()).contains(copy)
+            <==> copies(reports@).contains(copy),
+))]
+fn by_replica(reports: &[RecoveryReport]) -> Vec<&RecoveryReport> {
+    let mut sorted: Vec<&RecoveryReport> = Vec::with_capacity(reports.len());
+    #[cfg_attr(verus_keep_ghost, verus_spec(iter =>
+        invariant
+            iter.seq().unref() == reports@,
+            sorted@ == iter.seq().take(iter.index()),
+    ))]
+    for r in reports {
+        sorted.push(r);
+    }
+    #[cfg(verus_keep_ghost)]
+    proof_decl! {
+        let ghost unsorted = sorted@;
+    }
+    sorted.sort_by_key(reporter);
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        assert(unsorted.unref() =~= reports@);
+        lemma_same_copies(reports@, unsorted, sorted@);
+    }
+    sorted
+}
+
+/// Whether a selection takes the command from the copy `e`, of a report at
+/// the source ballot if `at_source`: only the reports at the highest
+/// synchronized ballot supply state (prototype `handleNewLeaderAckNs`: `U`,
+/// `maxCbal`), except their commits. A commit is a quorum's acceptance of
+/// one dependency set, final whatever ballot it was reached in; the source
+/// rule chooses among acceptances and never discards a decision (task-d12).
+/// A report below the source ballot supplies its entries at COMMIT,
+/// executed-as-committed ones included; the rest of it is re-proposed.
+#[cfg_attr(verus_keep_ghost, verus_spec(r => ensures r == takes(*e, at_source)))]
+fn eligible(e: &ReportEntry, at_source: bool) -> bool {
+    e.phase >= Phase::Commit || (at_source && e.phase >= Phase::Accept)
+}
+
+/// Whether `admission` is the marker of a nothing (task-d121).
+#[cfg_attr(verus_keep_ghost, verus_spec(r => ensures r == (admission == Some(NOTHING_ADMISSION))))]
+fn names_nothing(admission: Option<Digest32>) -> bool {
+    match admission {
+        Some(admission) => is_nothing(&admission),
+        None => false,
+    }
+}
+
+/// The commands some report holds at ACCEPT or above, and the facts the
+/// selection will name for a command. Those come from the copies it selects
+/// from: an acceptance at the source ballot, or a commit at any. An
+/// acceptance below the source is re-proposed and names nothing (task-d14).
+///
+/// Two eligible copies under different facts are two decisions, whichever
+/// of them has a payload: stopped here, before the payload check could set
+/// one of the reports aside as half-initialized and leave the other to be
+/// bound.
+#[cfg_attr(verus_keep_ghost, verus_spec(r =>
+    ensures
+        r matches Ok((accepted, named)) ==> {
+            &&& btree_set_inv(&accepted)
+            &&& accepted@.len() > 0 ==> reports@.len() > 0
+            &&& btree_map_inv(&named)
+            &&& names_facts(copies(reports@.unref()), source, named@)
+        },
+))]
+fn accepted_and_named(
+    reports: &[&RecoveryReport],
+    source: Option<Ballot>,
+) -> Result<(BTreeSet<CommandId>, BTreeMap<CommandId, Digest32>), RecoveryError> {
+    let mut accepted: BTreeSet<CommandId> = BTreeSet::new();
     let mut named: BTreeMap<CommandId, Digest32> = BTreeMap::new();
-    let mut by_replica: Vec<&RecoveryReport> = reports.iter().collect();
-    by_replica.sort_by_key(|r| r.replica);
-    for r in &by_replica {
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        lemma_read_none(reports@.unref(), 0);
+        if reports@.unref().len() == 0 {
+            assert(reports@.unref().take(0) =~= reports@.unref());
+        }
+    }
+    #[cfg_attr(verus_keep_ghost, verus_spec(iter =>
+        invariant
+            iter.seq().unref() == reports@,
+            btree_set_inv(&accepted),
+            reports@.len() == 0 ==> accepted@ == Set::<CommandId>::empty(),
+            btree_map_inv(&named),
+            names_facts(copies(reports@.unref().take(iter.index())), source, named@),
+            iter.index() == iter.seq().len() ==> names_facts(copies(reports@.unref()), source, named@),
+    ))]
+    for r in reports {
+        let at_source = Some(r.committed_ballot) == source;
+        #[cfg(verus_keep_ghost)]
+        proof_decl! {
+            let ghost at = iter.index();
+        }
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            lemma_read_none(reports@.unref(), at);
+            lemma_read_report(reports@.unref(), at);
+        }
+        #[cfg_attr(verus_keep_ghost, verus_spec(iter =>
+            invariant
+                0 <= at < reports@.unref().len(),
+                reports@.unref()[at] == *r,
+                iter.seq().unref() == r.entries@,
+                btree_set_inv(&accepted),
+                btree_map_inv(&named),
+                at_source == (Some(r.committed_ballot) == source),
+                names_facts(read_to(reports@.unref(), at, iter.index()), source, named@),
+                iter.index() == iter.seq().len() ==> names_facts(read_to(reports@.unref(), at, r.entries@.len() as int), source, named@),
+        ))]
         for e in &r.entries {
+            #[cfg(verus_keep_ghost)]
+            proof! {
+                lemma_read_one(reports@.unref(), at, iter.index());
+                lemma_names_next(read_to(reports@.unref(), at, iter.index()), (**r, *e), source, named@);
+            }
             if e.phase >= Phase::Accept {
-                accepted_somewhere.insert(e.command);
-                let eligible = e.phase >= Phase::Commit || Some(r.committed_ballot) == source;
-                if eligible && let Some(d) = e.admission {
-                    // Two eligible copies under different facts are two
-                    // decisions, whichever of them has a payload: stopped
-                    // here, before the payload check could set one of the
-                    // reports aside as half-initialized and leave the
-                    // other to be bound.
-                    match named.get(&e.command) {
-                        Some(first) if *first != d => {
-                            return Err(RecoveryError::IncompatibleAdmission {
-                                command: e.command,
-                                first: *first,
-                                second: d,
-                            });
-                        }
-                        Some(_) => {}
-                        None => {
-                            named.insert(e.command, d);
-                        }
+                accepted.insert(e.command);
+            }
+            if !eligible(e, at_source) {
+                continue;
+            }
+            let Some(d) = e.admission else {
+                continue;
+            };
+            match named.get(&e.command) {
+                Some(first) => {
+                    if *first != d {
+                        return Err(RecoveryError::IncompatibleAdmission {
+                            command: e.command,
+                            first: *first,
+                            second: d,
+                        });
                     }
+                }
+                None => {
+                    named.insert(e.command, d);
                 }
             }
         }
     }
-    // A payload supplies the command only under the facts the reporters
-    // name for it: one under other facts is another presentation, and
-    // fetching it would not let the candidate bind (task-d14). A nothing
-    // supplies itself: it has no payload to fetch (task-d121).
-    //
-    // Under task-d121's rule a payload row at any phase supplies the
-    // command too: the campaign fetches it, and the selection carries the
-    // command with it. Otherwise a payload held only at a pre-acceptance
-    // failed the selection as `HalfInitialized` while the rule's first
-    // condition kept it off (protocol_sim row 21, five voters, seed 518).
-    // `reported_payload` is what the rule's first condition reads: a
-    // reporter's payload row under the facts named, at any phase.
-    let mut reported_payload: BTreeSet<CommandId> = BTreeSet::new();
-    for r in &by_replica {
+    Ok((accepted, named))
+}
+
+/// The commands a reporter holds the payload row of, and those the reports
+/// supply: under the facts `named` for them, if any.
+///
+/// A payload supplies the command only under the facts the reporters
+/// name for it: one under other facts is another presentation, and
+/// fetching it would not let the candidate bind (task-d14). A nothing
+/// supplies itself: it has no payload to fetch (task-d121).
+///
+/// Under task-d121's rule, `ruled`, a payload row at any phase supplies the
+/// command too: the campaign fetches it, and the selection carries the
+/// command with it. Otherwise a payload held only at a pre-acceptance
+/// failed the selection as `HalfInitialized` while the rule's first
+/// condition kept it off (protocol_sim row 21, five voters, seed 518).
+/// The first set is what the rule's first condition reads: a
+/// reporter's payload row under the facts named, at any phase.
+#[cfg_attr(verus_keep_ghost, verus_spec(r =>
+    requires
+        btree_map_inv(named),
+    ensures
+        btree_set_inv(&r.0),
+        btree_set_inv(&r.1),
+        all_supplied(copies(reports@.unref()), named@, r.0@),
+))]
+fn payloads(
+    reports: &[&RecoveryReport],
+    named: &BTreeMap<CommandId, Digest32>,
+    ruled: bool,
+) -> (BTreeSet<CommandId>, BTreeSet<CommandId>) {
+    let mut reported: BTreeSet<CommandId> = BTreeSet::new();
+    let mut supplied: BTreeSet<CommandId> = BTreeSet::new();
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        lemma_read_none(reports@.unref(), 0);
+        if reports@.unref().len() == 0 {
+            assert(reports@.unref().take(0) =~= reports@.unref());
+        }
+    }
+    #[cfg_attr(verus_keep_ghost, verus_spec(iter =>
+        invariant
+            iter.seq().unref() == reports@,
+            btree_map_inv(named),
+            btree_set_inv(&reported),
+            btree_set_inv(&supplied),
+            all_supplied(copies(reports@.unref().take(iter.index())), named@, reported@),
+            iter.index() == iter.seq().len() ==> all_supplied(copies(reports@.unref()), named@, reported@),
+    ))]
+    for r in reports {
+        #[cfg(verus_keep_ghost)]
+        proof_decl! {
+            let ghost at = iter.index();
+        }
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            lemma_read_none(reports@.unref(), at);
+            lemma_read_report(reports@.unref(), at);
+        }
+        #[cfg_attr(verus_keep_ghost, verus_spec(iter =>
+            invariant
+                0 <= at < reports@.unref().len(),
+                reports@.unref()[at] == *r,
+                iter.seq().unref() == r.entries@,
+                btree_map_inv(named),
+                btree_set_inv(&reported),
+                btree_set_inv(&supplied),
+                all_supplied(read_to(reports@.unref(), at, iter.index()), named@, reported@),
+                iter.index() == iter.seq().len() ==> all_supplied(read_to(reports@.unref(), at, r.entries@.len() as int), named@, reported@),
+        ))]
         for e in &r.entries {
-            if named
-                .get(&e.command)
-                .is_some_and(|d| e.admission != Some(*d))
-            {
+            #[cfg(verus_keep_ghost)]
+            proof! {
+                lemma_read_one(reports@.unref(), at, iter.index());
+            }
+            let other_facts = match named.get(&e.command) {
+                Some(d) => e.admission != Some(*d),
+                None => false,
+            };
+            if other_facts {
                 continue;
             }
             if e.payload_present {
-                reported_payload.insert(e.command);
+                reported.insert(e.command);
                 if ruled || e.phase >= Phase::Accept {
-                    with_payload.insert(e.command);
+                    supplied.insert(e.command);
                 }
-            } else if e.phase >= Phase::Accept && e.admission.as_ref().is_some_and(is_nothing) {
-                with_payload.insert(e.command);
+            } else if e.phase >= Phase::Accept && names_nothing(e.admission) {
+                supplied.insert(e.command);
             }
         }
     }
-    for c in &accepted_somewhere {
-        if !with_payload.contains(c) && supplied(c, named.get(c).copied()) {
-            with_payload.insert(*c);
-        }
-    }
-    // The reporter that holds the acceptance without its payload, not
-    // merely the first that names the command: a campaign sets that
-    // report aside and selects again. Named by a reporter that held the
-    // command's payload at a pre-acceptance, the campaign set aside the
-    // reports that could supply it, one by one, and never selected; a
-    // leader that crashed between its Sync row and its payload rows held
-    // the acceptance (protocol_sim row 21, five voters, seed 518).
-    let half_initialized = |command: &CommandId| {
-        let replica = reports
-            .iter()
-            .find(|r| {
-                r.entries.iter().any(|e| {
-                    e.command == *command && e.phase >= Phase::Accept && !e.payload_present
-                })
-            })
-            .or_else(|| {
-                reports
-                    .iter()
-                    .find(|r| r.entries.iter().any(|e| e.command == *command))
-            })
-            .map_or(reports[0].replica, |r| r.replica);
-        RecoveryError::HalfInitialized {
-            replica,
-            command: *command,
-        }
-    };
-    // Under task-d121's rule the check moves after the possible-fast rule
-    // and the rule, and fails only on what the selection carries (below).
-    if !ruled && let Some(command) = accepted_somewhere.difference(&with_payload).next() {
-        return Err(half_initialized(command));
-    }
-    if reports.len() < config.slow_size() {
-        return Err(RecoveryError::InsufficientReports {
-            have: reports.len(),
-            need: config.slow_size(),
-        });
-    }
-    // Source rule: only the reports at the highest synchronized ballot
-    // supply state (prototype `handleNewLeaderAckNs`: `U`, `maxCbal`) --
-    // except their commits. A commit is a quorum's acceptance of one
-    // dependency set, final whatever ballot it was reached in; the source
-    // rule chooses among acceptances and never discards a decision
-    // (task-d12). A report below the source ballot supplies its entries at
-    // COMMIT, executed-as-committed ones included; the rest of it is
-    // re-proposed.
-    //
-    // At least one report is a slow quorum's least, so there is a source.
-    let Some(source_ballot) = source else {
-        return Err(RecoveryError::InsufficientReports {
-            have: reports.len(),
-            need: config.slow_size(),
-        });
-    };
-    let mut entries: BTreeMap<CommandId, SyncEntry> = BTreeMap::new();
-    let mut reproposed = BTreeSet::new();
-    // Deterministic order: by reporter identity, then by command; the
-    // result does not depend on it because merging is by phase class with
-    // an agreement check, not by last writer.
-    let mut sorted: Vec<&RecoveryReport> = reports.iter().collect();
-    sorted.sort_by_key(|r| r.replica);
-    // Entries whose path evidence so far is a below-source report's: an
-    // at-source copy's replaces it, since sequence numbers and paths are a
-    // ballot's own and only the source ballot's are the leader's order.
-    let mut from_below: BTreeSet<CommandId> = BTreeSet::new();
-    for r in sorted {
-        let at_source = r.committed_ballot == source_ballot;
+    (reported, supplied)
+}
+
+/// The failure of a selection over `command`, accepted at the cut, whose
+/// payload no reporter holds: the selection would order state nobody can
+/// execute. The check is per command across the whole set rather than per
+/// report, because a replica that holds a durable selection while its
+/// payload transfer is still in flight reports the selection honestly, and
+/// another reporter usually has the payload. Failing the campaign on
+/// that one report would stop recovery exactly when it is needed;
+/// omitting the entry would lose the selected command.
+///
+/// It names the reporter that holds the acceptance without its payload, not
+/// merely the first that names the command: a campaign sets that
+/// report aside and selects again. Named by a reporter that held the
+/// command's payload at a pre-acceptance, the campaign set aside the
+/// reports that could supply it, one by one, and never selected; a
+/// leader that crashed between its Sync row and its payload rows held
+/// the acceptance (protocol_sim row 21, five voters, seed 518).
+#[cfg_attr(verus_keep_ghost, verus_spec(requires reports@.len() > 0))]
+fn half_initialized(reports: &[RecoveryReport], command: &CommandId) -> RecoveryError {
+    let mut named: Option<ReplicaId> = None;
+    for r in reports {
         for e in &r.entries {
-            if e.phase < Phase::Accept || (!at_source && e.phase < Phase::Commit) {
+            if e.command != *command {
+                continue;
+            }
+            if e.phase >= Phase::Accept && !e.payload_present {
+                return RecoveryError::HalfInitialized {
+                    replica: r.replica,
+                    command: *command,
+                };
+            }
+            if named.is_none() {
+                named = Some(r.replica);
+            }
+        }
+    }
+    RecoveryError::HalfInitialized {
+        replica: named.unwrap_or(reports[0].replica),
+        command: *command,
+    }
+}
+
+/// What the reports give a selection to carry, before what the candidate
+/// executed and the possible fast decisions.
+struct Selectable {
+    /// The commands of the eligible copies.
+    entries: BTreeMap<CommandId, SyncEntry>,
+    /// The commands of the other copies.
+    reproposed: BTreeSet<CommandId>,
+    /// Entries whose path evidence is a below-source report's: an
+    /// at-source copy's replaces it, since sequence numbers and paths are a
+    /// ballot's own and only the source ballot's are the leader's order.
+    from_below: BTreeSet<CommandId>,
+}
+
+/// The source rule ([`eligible`]).
+#[cfg_attr(verus_keep_ghost, verus_spec(r =>
+    ensures
+        r matches Ok(taken) ==> {
+            &&& btree_map_inv(&taken.entries)
+            &&& btree_set_inv(&taken.reproposed)
+            &&& btree_set_inv(&taken.from_below)
+            &&& sourced(copies(reports@.unref()), source_ballot, taken.entries@, taken.reproposed@)
+        },
+))]
+fn selectable(
+    reports: &[&RecoveryReport],
+    source_ballot: Ballot,
+) -> Result<Selectable, RecoveryError> {
+    let mut entries: BTreeMap<CommandId, SyncEntry> = BTreeMap::new();
+    let mut reproposed: BTreeSet<CommandId> = BTreeSet::new();
+    let mut from_below: BTreeSet<CommandId> = BTreeSet::new();
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        lemma_read_none(reports@.unref(), 0);
+        if reports@.unref().len() == 0 {
+            assert(reports@.unref().take(0) =~= reports@.unref());
+        }
+    }
+    #[cfg_attr(verus_keep_ghost, verus_spec(iter =>
+        invariant
+            iter.seq().unref() == reports@,
+            btree_map_inv(&entries),
+            btree_set_inv(&reproposed),
+            btree_set_inv(&from_below),
+            sourced(copies(reports@.unref().take(iter.index())), source_ballot, entries@, reproposed@),
+            iter.index() == iter.seq().len() ==> sourced(copies(reports@.unref()), source_ballot, entries@, reproposed@),
+    ))]
+    for r in reports {
+        let at_source = r.committed_ballot == source_ballot;
+        #[cfg(verus_keep_ghost)]
+        proof_decl! {
+            let ghost at = iter.index();
+        }
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            lemma_read_none(reports@.unref(), at);
+            lemma_read_report(reports@.unref(), at);
+        }
+        #[cfg_attr(verus_keep_ghost, verus_spec(iter =>
+            invariant
+                0 <= at < reports@.unref().len(),
+                reports@.unref()[at] == *r,
+                iter.seq().unref() == r.entries@,
+                btree_map_inv(&entries),
+                btree_set_inv(&reproposed),
+                btree_set_inv(&from_below),
+                at_source == (r.committed_ballot == source_ballot),
+                sourced(read_to(reports@.unref(), at, iter.index()), source_ballot, entries@, reproposed@),
+                iter.index() == iter.seq().len() ==> sourced(read_to(reports@.unref(), at, r.entries@.len() as int), source_ballot, entries@, reproposed@),
+        ))]
+        for e in &r.entries {
+            #[cfg(verus_keep_ghost)]
+            proof! {
+                lemma_read_one(reports@.unref(), at, iter.index());
+                lemma_sourced_next(
+                    read_to(reports@.unref(), at, iter.index()),
+                    (**r, *e),
+                    source_ballot,
+                    entries@,
+                    reproposed@,
+                );
+            }
+            #[cfg(verus_keep_ghost)]
+            proof_decl! {
+                let ghost before = entries@;
+            }
+            if !eligible(e, at_source) {
                 reproposed.insert(e.command);
                 continue;
             }
@@ -1087,94 +1456,132 @@ pub(crate) fn select_counted(
             } else {
                 Phase::Accept
             };
-            match entries.get_mut(&e.command) {
-                None => {
-                    if !at_source {
-                        from_below.insert(e.command);
-                    }
-                    entries.insert(
-                        e.command,
-                        SyncEntry {
-                            command: e.command,
-                            phase,
-                            deps: e.deps.clone(),
-                            path: e.path,
-                            paths: e.paths.clone(),
-                            seqnum: e.seqnum,
-                            admission: e.admission,
-                        },
-                    );
+            let Some(existing) = entries.get_mut(&e.command) else {
+                if !at_source {
+                    from_below.insert(e.command);
                 }
-                Some(existing) => {
-                    if !same_set(&existing.deps, &e.deps) {
-                        return Err(RecoveryError::IncompatibleAccepted {
+                entries.insert(
+                    e.command,
+                    SyncEntry {
+                        command: e.command,
+                        phase,
+                        deps: e.deps.clone(),
+                        path: e.path,
+                        paths: e.paths.clone(),
+                        seqnum: e.seqnum,
+                        admission: e.admission,
+                    },
+                );
+                #[cfg(verus_keep_ghost)]
+                proof! {
+                    assert(entries@ == before.insert(e.command, entries@[e.command]));
+                    assert(merged(source_ballot, before, (**r, *e), entries@[e.command]));
+                }
+                continue;
+            };
+            if !same_set(&existing.deps, &e.deps) {
+                return Err(RecoveryError::IncompatibleAccepted {
+                    command: e.command,
+                    first: existing.deps.clone(),
+                    second: e.deps.clone(),
+                });
+            }
+            match (existing.admission, e.admission) {
+                (Some(first), Some(second)) => {
+                    if first != second {
+                        return Err(RecoveryError::IncompatibleAdmission {
                             command: e.command,
-                            first: existing.deps.clone(),
-                            second: e.deps.clone(),
+                            first,
+                            second,
                         });
                     }
-                    match (existing.admission, e.admission) {
-                        (Some(first), Some(second)) if first != second => {
-                            return Err(RecoveryError::IncompatibleAdmission {
-                                command: e.command,
-                                first,
-                                second,
-                            });
-                        }
-                        (None, Some(named)) => existing.admission = Some(named),
-                        _ => {}
-                    }
-                    if phase > existing.phase {
-                        existing.phase = phase;
-                    }
-                    // The reporters of one source ballot adopted one
-                    // leader order, so their per-key digests agree; take
-                    // the most recently synchronized copy, which is a
-                    // maximum and therefore independent of report order.
-                    // An at-source copy outranks a below-source one.
-                    let existing_below = from_below.contains(&e.command);
-                    let replaces = match (at_source, existing_below) {
-                        (true, true) => true,
-                        (false, false) => false,
-                        _ => e.seqnum > existing.seqnum,
-                    };
-                    if at_source {
-                        from_below.remove(&e.command);
-                    }
-                    if replaces {
-                        existing.seqnum = e.seqnum;
-                        existing.paths = e.paths.clone();
-                    }
                 }
+                (None, Some(named)) => existing.admission = Some(named),
+                _ => {}
+            }
+            if phase > existing.phase {
+                existing.phase = phase;
+            }
+            // The reporters of one source ballot adopted one
+            // leader order, so their per-key digests agree; take
+            // the most recently synchronized copy, which is a
+            // maximum and therefore independent of report order.
+            // An at-source copy outranks a below-source one.
+            let existing_below = from_below.contains(&e.command);
+            let replaces = match (at_source, existing_below) {
+                (true, true) => true,
+                (false, false) => false,
+                _ => e.seqnum > existing.seqnum,
+            };
+            if at_source {
+                from_below.remove(&e.command);
+            }
+            if replaces {
+                existing.seqnum = e.seqnum;
+                existing.paths = e.paths.clone();
+            }
+            #[cfg(verus_keep_ghost)]
+            proof! {
+                assert(entries@ =~= before.insert(e.command, entries@[e.command]));
+                assert(merged(source_ballot, before, (**r, *e), entries@[e.command]));
             }
         }
     }
-    // Never re-propose what the candidate executed (task-d77). A report
-    // leaves out what its replica executed and forgot, so a voter behind
-    // can be the only reporter of a command the candidate executed long
-    // ago, at PRE-ACCEPT or at an ACCEPT below the source; re-proposed,
-    // the command was decided again, under the dependencies that voter
-    // holds or the new leader gives it, and executed there in another
-    // order than the candidate executed it in (protocol_sim row 9, three
-    // voters, seeds 362, 550, 633 and 863, with peer acknowledgements
-    // lost). The candidate's execution is its commit, under the facts it
-    // executed with, so the Sync carries it at COMMIT under them, and
-    // every later selection keeps it by the commit exception above. It is
-    // a decision of an earlier ballot, as a below-source report's is, to
-    // the possible-fast rule: the rule skips what the candidate decided,
-    // and execution is one order at every voter, so what the candidate
-    // executed precedes every command that rule keeps, at a fast-set
-    // member that executed it and forgot it too (#169 review).
-    let mut unread = Vec::new();
-    // A nothing the selection carries, against the candidate's own
-    // executions (task-d121): one it executed under facts is a second
-    // decision of one command, and the selection stops; one whose row it
-    // has not read yet waits for the read, so no nothing is carried past
-    // an execution the candidate hasn't read. Its execution of the
-    // nothing itself passes, and so does one it keeps no row of, which
-    // can't tell: the check is on the premises, not part of the argument.
-    for (command, entry) in &entries {
-        if !entry.admission.as_ref().is_some_and(is_nothing) {
+    Ok(Selectable {
+        entries,
+        reproposed,
+        from_below,
+    })
+}
+
+/// Adds to `entries` each command of `reproposed` that the candidate
+/// executed: never re-propose what the candidate executed (task-d77).
+///
+/// A report leaves out what its replica executed and forgot, so a voter behind
+/// can be the only reporter of a command the candidate executed long
+/// ago, at PRE-ACCEPT or at an ACCEPT below the source; re-proposed,
+/// the command was decided again, under the dependencies that voter
+/// holds or the new leader gives it, and executed there in another
+/// order than the candidate executed it in (protocol_sim row 9, three
+/// voters, seeds 362, 550, 633 and 863, with peer acknowledgements
+/// lost). The candidate's execution is its commit, under the facts it
+/// executed with, so the Sync carries it at COMMIT under them, and
+/// every later selection keeps it by the commit exception above. It is
+/// a decision of an earlier ballot, as a below-source report's is, to
+/// the possible-fast rule: the rule skips what the candidate decided,
+/// and execution is one order at every voter, so what the candidate
+/// executed precedes every command that rule keeps, at a fast-set
+/// member that executed it and forgot it too (#169 review).
+///
+/// A nothing the selection carries is held against the candidate's own
+/// executions (task-d121): one it executed under facts is a second
+/// decision of one command, and the selection stops; one whose row it
+/// has not read yet waits for the read, so no nothing is carried past
+/// an execution the candidate hasn't read. Its execution of the
+/// nothing itself passes, and so does one it keeps no row of, which
+/// can't tell: the check is on the premises, not part of the argument.
+#[cfg_attr(verus_keep_ghost, verus_spec(r =>
+    requires
+        btree_map_inv(old(entries)),
+        btree_set_inv(reproposed),
+        btree_set_inv(old(from_below)),
+    ensures
+        r is Ok ==> {
+            &&& btree_map_inv(final(entries))
+            &&& btree_set_inv(final(from_below))
+            &&& executions_carried(decided, old(entries)@, reproposed@, final(entries)@)
+            &&& the_rest_not_executed(decided, reproposed@, final(entries)@, Seq::empty())
+        },
+))]
+fn carry_executed(
+    entries: &mut BTreeMap<CommandId, SyncEntry>,
+    reproposed: &BTreeSet<CommandId>,
+    from_below: &mut BTreeSet<CommandId>,
+    decided: &impl CandidateDecisions,
+) -> Result<(), RecoveryError> {
+    let mut unread: Vec<CommandId> = Vec::new();
+    for (command, entry) in entries.iter() {
+        if !names_nothing(entry.admission) {
             continue;
         }
         match decided.executed(command) {
@@ -1191,7 +1598,26 @@ pub(crate) fn select_counted(
             }
         }
     }
-    for command in &reproposed {
+    #[cfg(verus_keep_ghost)]
+    proof_decl! {
+        let ghost before = entries@;
+    }
+    #[cfg_attr(verus_keep_ghost, verus_spec(iter =>
+        invariant
+            before == old(entries)@,
+            iter.seq().unref().to_set() == reproposed@,
+            btree_map_inv(entries),
+            btree_set_inv(from_below),
+            executions_carried(decided, before, iter.seq().unref().take(iter.index()).to_set(), entries@),
+            the_rest_not_executed(decided, iter.seq().unref().take(iter.index()).to_set(), entries@, unread@),
+            iter.index() == iter.seq().len()
+                ==> iter.seq().unref().take(iter.index()).to_set() == reproposed@,
+    ))]
+    for command in reproposed.iter() {
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            lemma_take_next(iter.seq().unref(), iter.index());
+        }
         if entries.contains_key(command) {
             continue;
         }
@@ -1203,6 +1629,7 @@ pub(crate) fn select_counted(
             }
             ExecutedFacts::With(record) => {
                 from_below.insert(*command);
+                let seqnum = record.synced_seq.unwrap_or(0);
                 entries.insert(
                     *command,
                     SyncEntry {
@@ -1211,7 +1638,7 @@ pub(crate) fn select_counted(
                         deps: record.deps,
                         path: record.path,
                         paths: record.paths,
-                        seqnum: record.synced_seq.unwrap_or(0),
+                        seqnum,
                         admission: record.payload,
                     },
                 );
@@ -1221,22 +1648,304 @@ pub(crate) fn select_counted(
     if !unread.is_empty() {
         return Err(RecoveryError::ExecutedRowsUnread { commands: unread });
     }
-    let source_config = source_configuration(&source_ballot).filter(|c| {
-        c.ballot() == source_ballot && c.epoch() == config.epoch() && c.voters() == config.voters()
-    });
-    possible_fast_decisions(
+    Ok(())
+}
+
+/// The commands of `from` that are no entry.
+#[cfg_attr(verus_keep_ghost, verus_spec(r =>
+    requires
+        btree_set_inv(from),
+        btree_map_inv(entries),
+    ensures
+        btree_set_inv(&r),
+        r@ == from@.difference(entries@.dom()),
+))]
+fn no_entries(
+    from: &BTreeSet<CommandId>,
+    entries: &BTreeMap<CommandId, SyncEntry>,
+) -> BTreeSet<CommandId> {
+    let mut left = BTreeSet::new();
+    #[cfg_attr(verus_keep_ghost, verus_spec(iter =>
+        invariant
+            iter.seq().unref().to_set() == from@,
+            btree_map_inv(entries),
+            btree_set_inv(&left),
+            left@ == iter.seq().unref().take(iter.index()).to_set().difference(entries@.dom()),
+            iter.index() == iter.seq().len()
+                ==> iter.seq().unref().take(iter.index()).to_set() == from@,
+    ))]
+    for c in from.iter() {
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            lemma_take_next(iter.seq().unref(), iter.index());
+        }
+        if !entries.contains_key(c) {
+            left.insert(*c);
+        }
+    }
+    left
+}
+
+/// The commands of both sets.
+#[cfg_attr(verus_keep_ghost, verus_spec(r =>
+    requires
+        btree_set_inv(a),
+        btree_set_inv(b),
+    ensures
+        btree_set_inv(&r),
+        r@ == a@.intersect(b@),
+))]
+fn both(a: &BTreeSet<CommandId>, b: &BTreeSet<CommandId>) -> BTreeSet<CommandId> {
+    let mut of_both = BTreeSet::new();
+    #[cfg_attr(verus_keep_ghost, verus_spec(iter =>
+        invariant
+            iter.seq().unref().to_set() == a@,
+            btree_set_inv(b),
+            btree_set_inv(&of_both),
+            of_both@ == iter.seq().unref().take(iter.index()).to_set().intersect(b@),
+            iter.index() == iter.seq().len()
+                ==> iter.seq().unref().take(iter.index()).to_set() == a@,
+    ))]
+    for c in a.iter() {
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            lemma_take_next(iter.seq().unref(), iter.index());
+        }
+        if b.contains(c) {
+            of_both.insert(*c);
+        }
+    }
+    of_both
+}
+
+/// Every command an entry depends on, or with `committed`, an entry at
+/// COMMIT.
+#[cfg_attr(verus_keep_ghost, verus_spec(r =>
+    requires
+        btree_map_inv(entries),
+    ensures
+        btree_set_inv(&r),
+        forall|d: CommandId| #[trigger] r@.contains(d) <==> some_waits_on(entries@, committed, d),
+))]
+fn waited_on(entries: &BTreeMap<CommandId, SyncEntry>, committed: bool) -> BTreeSet<CommandId> {
+    let mut waited_on = BTreeSet::new();
+    let listed = entries.iter();
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        lemma_listing(entries@, listed.remaining());
+    }
+    #[cfg_attr(verus_keep_ghost, verus_spec(iter =>
+        invariant
+            listing(entries@, iter.seq()),
+            btree_set_inv(&waited_on),
+            waits(entries@, committed, names(iter.seq().take(iter.index())).to_set(), waited_on@),
+            iter.index() == iter.seq().len()
+                ==> waits(entries@, committed, entries@.dom(), waited_on@),
+    ))]
+    for (_, e) in listed {
+        #[cfg(verus_keep_ghost)]
+        proof_decl! {
+            let ghost c = *iter.seq()[iter.index()].0;
+            let ghost read = names(iter.seq().take(iter.index())).to_set();
+            let ghost before = waited_on@;
+        }
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            lemma_named_next(entries@, iter.seq(), iter.index());
+        }
+        if committed && e.phase < Phase::Commit {
+            #[cfg(verus_keep_ghost)]
+            proof! {
+                lemma_waits_not(entries@, read, c, before);
+            }
+            continue;
+        }
+        #[cfg_attr(verus_keep_ghost, verus_spec(iter =>
+            invariant
+                iter.seq().unref() == e.deps@,
+                btree_set_inv(&waited_on),
+                waited_on@ == before.union(e.deps@.take(iter.index()).to_set()),
+        ))]
+        for d in &e.deps {
+            #[cfg(verus_keep_ghost)]
+            proof! {
+                lemma_take_next(e.deps@, iter.index());
+                assert(before.union(e.deps@.take(iter.index() + 1).to_set())
+                    =~= before.union(e.deps@.take(iter.index()).to_set()).insert(*d));
+            }
+            waited_on.insert(*d);
+        }
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            assert(e.deps@.take(e.deps@.len() as int) =~= e.deps@);
+            lemma_waits_next(entries@, committed, read, c, before, waited_on@);
+        }
+    }
+    waited_on
+}
+
+/// The commands some reporter holds a payload row of, under any facts.
+#[cfg_attr(verus_keep_ghost, verus_spec(r =>
+    ensures
+        btree_set_inv(&r),
+))]
+fn held_anywhere(reports: &[RecoveryReport]) -> BTreeSet<CommandId> {
+    let mut held = BTreeSet::new();
+    #[cfg_attr(verus_keep_ghost, verus_spec(invariant btree_set_inv(&held)))]
+    for r in reports {
+        #[cfg_attr(verus_keep_ghost, verus_spec(invariant btree_set_inv(&held)))]
+        for e in &r.entries {
+            if e.payload_present {
+                held.insert(e.command);
+            }
+        }
+    }
+    held
+}
+
+/// [`select_ruled`], adding to `counts` (task-d108, task-d119), and
+/// deciding a nothing only with `fire` (task-d121): the campaign sets it
+/// once task-d120's wait has passed, and it counts only where `rules`
+/// turns the rule on.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the selection's inputs, when it may decide, and what it counts"
+)]
+#[cfg_attr(verus_keep_ghost, verus_spec(r =>
+    requires
+        forall|c: &CommandId, f: Option<Digest32>| #[trigger] supplied.requires((c, f)),
+        forall|b: &Ballot| #[trigger] source_configuration.requires((b,)),
+    ensures
+        r matches Ok(decision) ==> selected(decided, config@, reports@, decision),
+))]
+pub(crate) fn select_counted(
+    config: &BallotConfiguration,
+    reports: &[RecoveryReport],
+    supplied: impl Fn(&CommandId, Option<Digest32>) -> bool,
+    source_configuration: impl Fn(&Ballot) -> Option<BallotConfiguration>,
+    decided: &impl CandidateDecisions,
+    rules: SelectionRules,
+    fire: bool,
+    counts: &impl Checks,
+) -> Result<SyncDecision, RecoveryError> {
+    // Behind the feature: the move and narrowing of the
+    // `HalfInitialized` check, and a payload row at any phase supplying a
+    // command. Deciding a nothing needs `fire` as well.
+    let ruled = rules.ruled();
+    let fire = fire && ruled;
+    let undecided_before = counts.undecided();
+    check_reports(config, reports)?;
+    let source = source_ballot(reports)?;
+    let sorted = by_replica(reports);
+    let (accepted, named) = accepted_and_named(&sorted, source)?;
+    let (reported_payload, mut with_payload) = payloads(&sorted, &named, ruled);
+    #[cfg_attr(verus_keep_ghost, verus_spec(iter =>
+        invariant
+            btree_set_inv(&with_payload),
+            btree_map_inv(&named),
+            forall|c: &CommandId, f: Option<Digest32>| #[trigger] supplied.requires((c, f)),
+    ))]
+    for c in accepted.iter() {
+        if !with_payload.contains(c) && supplied(c, named.get(c).copied()) {
+            with_payload.insert(*c);
+        }
+    }
+    // Under task-d121's rule the check moves after the possible-fast rule
+    // and the rule, and fails only on what the selection carries (below).
+    if !ruled {
+        #[cfg_attr(verus_keep_ghost, verus_spec(iter =>
+            invariant
+                btree_set_inv(&with_payload),
+                iter.seq().unref().to_set() == accepted@,
+                iter.seq().no_duplicates(),
+                accepted@.len() > 0 ==> reports@.len() > 0,
+        ))]
+        for command in accepted.iter() {
+            #[cfg(verus_keep_ghost)]
+            proof! {
+                assert(iter.seq().unref()[iter.index()] == *command);
+                assert(accepted@.contains(*command));
+            }
+            if !with_payload.contains(command) {
+                return Err(half_initialized(reports, command));
+            }
+        }
+    }
+    if reports.len() < config.slow_size() {
+        return Err(RecoveryError::InsufficientReports {
+            have: reports.len(),
+            need: config.slow_size(),
+        });
+    }
+    // At least one report is a slow quorum's least, so there is a source.
+    let Some(source_ballot) = source else {
+        return Err(RecoveryError::InsufficientReports {
+            have: reports.len(),
+            need: config.slow_size(),
+        });
+    };
+    let Selectable {
+        mut entries,
+        reproposed,
+        mut from_below,
+    } = selectable(&sorted, source_ballot)?;
+    #[cfg(verus_keep_ghost)]
+    proof_decl! {
+        let ghost read = copies(sorted@.unref());
+        let ghost first = entries@;
+        let ghost asked = reproposed@;
+    }
+    carry_executed(&mut entries, &reproposed, &mut from_below, decided)?;
+    #[cfg(verus_keep_ghost)]
+    proof_decl! {
+        let ghost carried = entries@;
+    }
+    let source_config = match source_configuration(&source_ballot) {
+        Some(c)
+            if c.ballot() == source_ballot
+                && c.epoch() == config.epoch()
+                && c.voters() == config.voters() =>
+        {
+            Some(c)
+        }
+        _ => None,
+    };
+    if let Some(fast) = fast_candidates(
         config,
         source_ballot,
         source_config,
         reports,
-        &mut entries,
-        &from_below,
+        &entries,
         decided,
         counts,
-    );
-    for c in entries.keys() {
-        reproposed.remove(c);
+    ) {
+        let kept = counts.possible_fast(reports, &entries, &from_below, decided, &fast);
+        adopt(&mut entries, &fast.candidates, &kept);
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            lemma_taken(
+                decided, reports@, read, source_ballot, named@, reported_payload@, first, asked,
+                carried, fast.candidates@, entries@,
+            );
+        }
+    } else {
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            lemma_taken(
+                decided, reports@, read, source_ballot, named@, reported_payload@, first, asked,
+                carried, Map::empty(), entries@,
+            );
+        }
     }
+    #[cfg(verus_keep_ghost)]
+    proof_decl! {
+        let ghost before = entries@;
+    }
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        lemma_no_nothings(decided, copies(reports@), before);
+    }
+    let mut reproposed = no_entries(&reproposed, &entries);
     // Nor, under `rules.leave_out_unheld`, a command no reporter holds a
     // payload row for, the candidate's own report among them, and no
     // selected entry waits on (task-d90, point 4). Every vote rests on a payload row durable at the voter, so a
@@ -1252,42 +1961,18 @@ pub(crate) fn select_counted(
     // payload row (row 21, three voters, seed 4). One an entry was
     // decided after is still re-proposed, for the entry to execute after
     // it (task-d33).
-    let waited_on: BTreeSet<CommandId> = entries
-        .values()
-        .flat_map(|e| e.deps.iter().copied())
-        .collect();
     if rules.leave_out_unheld {
-        let held: BTreeSet<CommandId> = reports
-            .iter()
-            .flat_map(|r| r.entries.iter())
-            .filter(|e| e.payload_present)
-            .map(|e| e.command)
-            .collect();
-        // Checked against the scan it replaces, for each re-proposal
-        // (task-d108 review), where that scan is small enough to run.
-        #[cfg(debug_assertions)]
-        if reproposed
-            .len()
-            .saturating_mul(reports.iter().map(|r| r.entries.len()).sum())
-            <= 1 << 20
-        {
-            for c in &reproposed {
-                debug_assert_eq!(
-                    held.contains(c),
-                    reports.iter().any(|r| r
-                        .entries
-                        .iter()
-                        .any(|e| e.command == *c && e.payload_present)),
-                    "held with a payload: {c:?}"
-                );
-            }
+        let mut needed = held_anywhere(reports);
+        let waited_on = waited_on(&entries, false);
+        #[cfg_attr(verus_keep_ghost, verus_spec(invariant btree_set_inv(&needed)))]
+        for d in waited_on.iter() {
+            needed.insert(*d);
         }
-        reproposed.retain(|c| waited_on.contains(c) || held.contains(c));
+        reproposed = both(&reproposed, &needed);
     }
     let mut nothing: BTreeSet<CommandId> = BTreeSet::new();
     if fire {
-        #[cfg(debug_assertions)]
-        decided_without_a_payload(&entries, &reported_payload, &supplied, decided);
+        counts.no_payload_lost(&entries, &reported_payload, &supplied, decided);
         decide_nothing(
             &mut entries,
             &mut reproposed,
@@ -1296,35 +1981,48 @@ pub(crate) fn select_counted(
             &reported_payload,
             &supplied,
             decided,
-            counts.unreported_undecided.get() > undecided_before,
+            counts.undecided() > undecided_before,
             counts,
         )?;
     }
     let reproposed = within_bound(&entries, reproposed, MAX_REPORT_ENTRIES);
-    nothing.retain(|c| reproposed.contains(c));
+    let nothing = both(&nothing, &reproposed);
     if ruled {
         // What the selection carries without a payload anywhere: an entry
         // under facts, or a re-proposal not decided as nothing. An
         // acceptance the selection re-proposes and leaves out is no
         // reason to wait.
-        if let Some(command) = accepted_somewhere.difference(&with_payload).find(|c| {
-            entries
-                .get(c)
-                .map_or(reproposed.contains(c) && !nothing.contains(c), |e| {
-                    !e.admission.as_ref().is_some_and(is_nothing)
-                })
-        }) {
-            return Err(half_initialized(command));
+        #[cfg_attr(verus_keep_ghost, verus_spec(iter =>
+            invariant
+                btree_set_inv(&with_payload),
+                btree_set_inv(&reproposed),
+                btree_set_inv(&nothing),
+                btree_map_inv(&entries),
+                reports@.len() > 0,
+        ))]
+        for command in accepted.iter() {
+            let carried = match entries.get(command) {
+                Some(e) => !names_nothing(e.admission),
+                None => reproposed.contains(command) && !nothing.contains(command),
+            };
+            if carried && !with_payload.contains(command) {
+                return Err(half_initialized(reports, command));
+            }
         }
     }
-    Ok(SyncDecision {
+    let decision = SyncDecision {
         ballot: config.ballot(),
         source_ballot,
         entries,
         reproposed,
-        counted: Default::default(),
+        counted: BTreeMap::new(),
         nothing,
-    })
+    };
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        assert(selects(decided, reports@, before, decision));
+    }
+    Ok(decision)
 }
 
 /// task-d121's rule (design Section 4.9): decide as nothing each command
@@ -1356,6 +2054,27 @@ pub(crate) fn select_counted(
     clippy::too_many_arguments,
     reason = "the selection's state the rule rewrites, and what it reads"
 )]
+#[cfg_attr(verus_keep_ghost, verus_spec(r =>
+    requires
+        btree_map_inv(old(entries)),
+        btree_set_inv(old(reproposed)),
+        btree_set_inv(old(nothing)),
+        btree_set_inv(reported_payload),
+        old(nothing)@ == Set::<CommandId>::empty(),
+        forall|c: &CommandId, f: Option<Digest32>| #[trigger] supplied.requires((c, f)),
+        forall|c: CommandId| #[trigger] old(entries)@.contains_key(c) ==> old(entries)@[c].command == c,
+        forall|c: CommandId| #[trigger] old(entries)@.contains_key(c) && !reported_payload@.contains(c)
+            ==> no_payload(copies(reports@), old(entries)@[c]),
+        may_repropose(decided, old(entries)@, old(reproposed)@, Set::empty()),
+    ensures
+        btree_map_inv(final(entries)),
+        btree_set_inv(final(reproposed)),
+        btree_set_inv(final(nothing)),
+        r is Ok ==> {
+            &&& some_nothings(decided, copies(reports@), old(entries)@, final(entries)@)
+            &&& may_repropose(decided, final(entries)@, final(reproposed)@, final(nothing)@)
+        },
+))]
 fn decide_nothing(
     entries: &mut BTreeMap<CommandId, SyncEntry>,
     reproposed: &mut BTreeSet<CommandId>,
@@ -1365,81 +2084,121 @@ fn decide_nothing(
     supplied: &impl Fn(&CommandId, Option<Digest32>) -> bool,
     decided: &impl CandidateDecisions,
     dropped: bool,
-    counts: &SelectionCounts,
+    counts: &impl Checks,
 ) -> Result<(), RecoveryError> {
     // Re-proposals and dependencies have no copy to name facts from, so a
     // payload row under any facts holds them.
-    let held_anywhere: BTreeSet<CommandId> = reports
-        .iter()
-        .flat_map(|r| r.entries.iter())
-        .filter(|e| e.payload_present)
-        .map(|e| e.command)
-        .collect();
-    let mut unread = Vec::new();
-    let mut free = |command: &CommandId, facts: Option<Digest32>| {
-        if decided.decided(command)
-            || decided.holds_payload(command, facts)
-            || supplied(command, facts)
+    let held_anywhere = held_anywhere(reports);
+    #[cfg(verus_keep_ghost)]
+    proof_decl! {
+        let ghost read = copies(reports@);
+        let ghost before = entries@;
+        let ghost asked = reproposed@;
+    }
+    let mut unread: Vec<CommandId> = Vec::new();
+    let mut as_entries: Vec<CommandId> = Vec::new();
+    let listed = entries.iter();
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        lemma_listing(entries@, listed.remaining());
+    }
+    #[cfg_attr(verus_keep_ghost, verus_spec(iter =>
+        invariant
+            before == entries@,
+            read == copies(reports@),
+            listing(entries@, iter.seq()),
+            btree_set_inv(reported_payload),
+            forall|c: &CommandId, f: Option<Digest32>| #[trigger] supplied.requires((c, f)),
+            forall|c: CommandId| #[trigger] before.contains_key(c) ==> before[c].command == c,
+            forall|c: CommandId| #[trigger] before.contains_key(c) && !reported_payload@.contains(c)
+                ==> no_payload(read, before[c]),
+            forall|c: CommandId| #[trigger] as_entries@.contains(c) ==> before.contains_key(c)
+                && may_be_nothing(decided, read, before[c], as_nothing(before[c])),
+    ))]
+    for (c, e) in listed {
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            lemma_named_next(entries@, iter.seq(), iter.index());
+        }
+        if e.phase < Phase::Commit
+            && !names_nothing(e.admission)
+            && !reported_payload.contains(c)
+            && free(c, e.admission, supplied, decided, &mut unread)
         {
-            return false;
-        }
-        match decided.executed(command) {
-            ExecutedFacts::No => true,
-            ExecutedFacts::Unread => {
-                unread.push(*command);
-                false
+            #[cfg(verus_keep_ghost)]
+            proof! {
+                lemma_push_contains(as_entries@, *c);
             }
-            ExecutedFacts::With(_) | ExecutedFacts::WithoutRow => false,
+            as_entries.push(*c);
         }
-    };
-    let as_entries: Vec<CommandId> = entries
-        .values()
-        .filter(|e| {
-            e.phase < Phase::Commit
-                && !e.admission.as_ref().is_some_and(is_nothing)
-                && !reported_payload.contains(&e.command)
-        })
-        .map(|e| (e.command, e.admission))
-        .collect::<Vec<_>>()
-        .into_iter()
-        .filter(|(c, facts)| free(c, *facts))
-        .map(|(c, _)| c)
-        .collect();
-    let waited_on: BTreeSet<CommandId> = entries
-        .values()
-        .flat_map(|e| e.deps.iter().copied())
-        .collect();
+    }
+    let waited_on_at_all = waited_on(entries, false);
     // A dependency of an entry at COMMIT was decided with it: it is never
     // decided as nothing, and a selection that can't carry it is refused
     // as `Behind` (`Follower::selection_gap`, task-d125).
-    let committed_deps: BTreeSet<CommandId> = entries
-        .values()
-        .filter(|e| e.phase >= Phase::Commit)
-        .flat_map(|e| e.deps.iter().copied())
-        .collect();
-    let as_reproposals: Vec<CommandId> = reproposed
-        .iter()
-        .filter(|c| {
-            waited_on.contains(c) && !held_anywhere.contains(c) && !committed_deps.contains(c)
-        })
-        .copied()
-        .collect::<Vec<_>>()
-        .into_iter()
-        .filter(|c| free(c, None))
-        .collect();
-    let gaps: Vec<CommandId> = waited_on
-        .iter()
-        .filter(|d| {
-            !entries.contains_key(d) && !reproposed.contains(d) && !committed_deps.contains(d)
-        })
-        .copied()
-        .collect::<Vec<_>>()
-        .into_iter()
-        .filter(|d| free(d, None))
-        .collect();
+    let committed_deps = waited_on(entries, true);
+    let mut as_reproposals: Vec<CommandId> = Vec::new();
+    #[cfg_attr(verus_keep_ghost, verus_spec(iter =>
+        invariant
+            before == entries@,
+            asked == reproposed@,
+            iter.seq().unref().to_set() == reproposed@,
+            btree_set_inv(&waited_on_at_all),
+            btree_set_inv(&held_anywhere),
+            btree_set_inv(&committed_deps),
+            forall|d: CommandId| #[trigger] committed_deps@.contains(d) <==> some_waits_on(before, true, d),
+            forall|c: &CommandId, f: Option<Digest32>| #[trigger] supplied.requires((c, f)),
+            forall|c: CommandId| #[trigger] as_reproposals@.contains(c) ==> asked.contains(c)
+                && denies(decided, c) && !some_waits_on(before, true, c),
+    ))]
+    for c in reproposed.iter() {
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            assert(iter.seq().unref()[iter.index()] == *c);
+            assert(reproposed@.contains(*c));
+            lemma_push_contains(as_reproposals@, *c);
+        }
+        if waited_on_at_all.contains(c)
+            && !held_anywhere.contains(c)
+            && !committed_deps.contains(c)
+            && free(c, None, supplied, decided, &mut unread)
+        {
+            as_reproposals.push(*c);
+        }
+    }
+    let mut gaps: Vec<CommandId> = Vec::new();
+    #[cfg_attr(verus_keep_ghost, verus_spec(iter =>
+        invariant
+            before == entries@,
+            asked == reproposed@,
+            btree_map_inv(entries),
+            btree_set_inv(reproposed),
+            btree_set_inv(&committed_deps),
+            forall|d: CommandId| #[trigger] committed_deps@.contains(d) <==> some_waits_on(before, true, d),
+            forall|c: &CommandId, f: Option<Digest32>| #[trigger] supplied.requires((c, f)),
+            forall|c: CommandId| #[trigger] gaps@.contains(c) ==> !before.contains_key(c)
+                && unknown_to(decided, c, None) && !some_waits_on(before, true, c),
+    ))]
+    for d in waited_on_at_all.iter() {
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            lemma_push_contains(gaps@, *d);
+        }
+        if !entries.contains_key(d)
+            && !reproposed.contains(d)
+            && !committed_deps.contains(d)
+            && free(d, None, supplied, decided, &mut unread)
+        {
+            gaps.push(*d);
+        }
+    }
     let found = !as_entries.is_empty() || !as_reproposals.is_empty() || !gaps.is_empty();
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        lemma_no_nothings(decided, read, before);
+    }
     if found && dropped {
-        counts.kept_by_drop.set(counts.kept_by_drop.get() + 1);
+        counts.kept();
         return Ok(());
     }
     if !unread.is_empty() {
@@ -1454,26 +2213,112 @@ fn decide_nothing(
     // drops the candidate of such a pair; with it unreported, that drop
     // is behind a command no report holds, which condition 5 keeps the
     // rule off for. So the rule is kept off here too, as for a drop.
-    if found && unordered_after(entries, reproposed, &gaps, &counts.work) {
-        counts.kept_by_drop.set(counts.kept_by_drop.get() + 1);
+    if found && counts.unordered(entries, reproposed, &gaps) {
+        counts.kept();
         return Ok(());
     }
-    let mut decided_nothing = 0u64;
-    for c in as_entries {
-        if let Some(e) = entries.get_mut(&c) {
+    #[cfg_attr(verus_keep_ghost, verus_spec(iter =>
+        invariant
+            btree_map_inv(entries),
+            iter.seq().unref() == as_entries@,
+            some_nothings(decided, read, before, entries@),
+            forall|c: CommandId| #[trigger] as_entries@.contains(c) ==> before.contains_key(c)
+                && may_be_nothing(decided, read, before[c], as_nothing(before[c])),
+    ))]
+    for c in &as_entries {
+        #[cfg(verus_keep_ghost)]
+        proof_decl! {
+            let ghost now = entries@;
+        }
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            assert(as_entries@.contains(*c));
+        }
+        if let Some(e) = entries.get_mut(c) {
             e.admission = Some(NOTHING_ADMISSION);
-            decided_nothing += 1;
+        }
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            assert(before.contains_key(*c));
+            assert(now.contains_key(*c));
+            assert(entries@ =~= now.insert(*c, as_nothing(before[*c])));
+            assert(entries@.dom() =~= before.dom());
+            assert forall|x: CommandId| #[trigger] entries@.contains_key(x)
+                implies may_be_nothing(decided, read, before[x], entries@[x]) by {
+                assert(now.contains_key(x));
+            }
         }
     }
-    for c in as_reproposals.into_iter().chain(gaps) {
-        reproposed.insert(c);
-        nothing.insert(c);
-        decided_nothing += 1;
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        lemma_still_waited_on(decided, read, before, entries@);
     }
-    counts
-        .decided_nothing
-        .set(counts.decided_nothing.get() + decided_nothing);
+    #[cfg_attr(verus_keep_ghost, verus_spec(iter =>
+        invariant
+            iter.seq().unref() == as_reproposals@,
+            btree_set_inv(nothing),
+            forall|c: CommandId| #[trigger] as_reproposals@.contains(c) ==> asked.contains(c)
+                && denies(decided, c) && !some_waits_on(before, true, c),
+            forall|c: CommandId| #[trigger] nothing@.contains(c) ==> asked.contains(c)
+                && denies(decided, c) && !some_waits_on(before, true, c),
+    ))]
+    for c in &as_reproposals {
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            assert(as_reproposals@.contains(*c));
+        }
+        nothing.insert(*c);
+    }
+    #[cfg_attr(verus_keep_ghost, verus_spec(iter =>
+        invariant
+            iter.seq().unref() == gaps@,
+            btree_set_inv(nothing),
+            btree_set_inv(reproposed),
+            may_repropose(decided, before, asked, Set::empty()),
+            forall|c: CommandId| #[trigger] gaps@.contains(c) ==> !before.contains_key(c)
+                && unknown_to(decided, c, None) && !some_waits_on(before, true, c),
+            may_repropose(decided, before, reproposed@, nothing@),
+    ))]
+    for c in &gaps {
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            assert(gaps@.contains(*c));
+        }
+        reproposed.insert(*c);
+        nothing.insert(*c);
+    }
+    counts.nothings(as_entries.len(), as_reproposals.len(), gaps.len());
     Ok(())
+}
+
+/// Condition 3 of [`decide_nothing`]: the candidate neither decided
+/// `command` nor can supply it under `facts`. One it executed whose row it
+/// hasn't read goes in `unread`.
+#[cfg_attr(verus_keep_ghost, verus_spec(r =>
+    requires
+        forall|c: &CommandId, f: Option<Digest32>| #[trigger] supplied.requires((c, f)),
+    ensures
+        r ==> unknown_to(decided, *command, facts),
+))]
+fn free(
+    command: &CommandId,
+    facts: Option<Digest32>,
+    supplied: &impl Fn(&CommandId, Option<Digest32>) -> bool,
+    decided: &impl CandidateDecisions,
+    unread: &mut Vec<CommandId>,
+) -> bool {
+    if decided.decided(command) || decided.holds_payload(command, facts) || supplied(command, facts)
+    {
+        return false;
+    }
+    match decided.executed(command) {
+        ExecutedFacts::No => true,
+        ExecutedFacts::Unread => {
+            unread.push(*command);
+            false
+        }
+        ExecutedFacts::With(_) | ExecutedFacts::WithoutRow => false,
+    }
 }
 
 /// The tripwire before the rule (task-d121): a decision under facts with
@@ -1519,11 +2364,12 @@ fn unordered_after(
     entries: &BTreeMap<CommandId, SyncEntry>,
     reproposed: &BTreeSet<CommandId>,
     gaps: &[CommandId],
-    work: &Cell<u64>,
+    counts: &SelectionCounts,
 ) -> bool {
     if gaps.is_empty() {
         return false;
     }
+    let work = &counts.work;
     let tick = || work.set(work.get().saturating_add(1));
     // The entries by position, and the dependencies among them.
     let ids: Vec<CommandId> = entries.keys().copied().collect();
@@ -1708,6 +2554,16 @@ fn components(deps: &[Vec<usize>], tick: &impl Fn()) -> Vec<usize> {
 /// Kept entries are never cut, since one may be decided, so a selection
 /// whose kept entries alone pass `limit` carries them all; the notes
 /// argue they stay within twice the table.
+#[cfg_attr(verus_keep_ghost, verus_spec(r =>
+    requires
+        btree_map_inv(entries),
+        btree_set_inv(&reproposed),
+    ensures
+        btree_set_inv(&r),
+        r@.subset_of(reproposed@),
+        forall|c: CommandId| #[trigger]
+            reproposed@.contains(c) && some_waits_on(entries@, false, c) ==> r@.contains(c),
+))]
 fn within_bound(
     entries: &BTreeMap<CommandId, SyncEntry>,
     reproposed: BTreeSet<CommandId>,
@@ -1716,30 +2572,362 @@ fn within_bound(
     if entries.len().saturating_add(reproposed.len()) <= limit {
         return reproposed;
     }
-    let followed: BTreeSet<CommandId> = entries
-        .values()
-        .flat_map(|e| e.deps.iter())
-        .filter(|d| reproposed.contains(d))
-        .copied()
-        .collect();
-    let room = limit.saturating_sub(entries.len().saturating_add(followed.len()));
-    let rest: Vec<CommandId> = reproposed
-        .iter()
-        .filter(|c| !followed.contains(c))
-        .take(room)
-        .copied()
-        .collect();
-    followed.into_iter().chain(rest).collect()
+    let waited_on = waited_on(entries, false);
+    let mut kept = both(&reproposed, &waited_on);
+    let mut room = limit.saturating_sub(entries.len().saturating_add(kept.len()));
+    #[cfg_attr(verus_keep_ghost, verus_spec(iter =>
+        invariant
+            iter.seq().unref().to_set() == reproposed@,
+            btree_set_inv(&kept),
+            kept@.subset_of(reproposed@),
+            forall|c: CommandId| #[trigger]
+                reproposed@.contains(c) && some_waits_on(entries@, false, c) ==> kept@.contains(c),
+    ))]
+    for c in reproposed.iter() {
+        if room == 0 {
+            break;
+        }
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            assert(iter.seq().unref()[iter.index()] == *c);
+            assert(reproposed@.contains(*c));
+        }
+        if kept.insert(*c) {
+            room -= 1;
+        }
+    }
+    kept
 }
 
-/// Adopt the commands that may have been learned fast under the source
-/// ballot (module documentation). `entries` already holds the ACCEPT and
-/// COMMIT state of the source reports, whose path evidence is the source
-/// leader's.
+/// What the reports hold of the fast path at the source ballot.
+pub(crate) struct FastCandidates<'a> {
+    /// The reports of the source ballot's fast set at that ballot, by
+    /// index.
+    pub(crate) reporters: Vec<usize>,
+    /// Each report's records by command, the first a report lists of each
+    /// winning, as a scan for it would find (task-d108). Every check
+    /// asks a member's record of a command; scanned for, one selection over
+    /// three reports of 2,000 commits took over a second.
+    pub(crate) by_report: Vec<BTreeMap<CommandId, &'a ReportEntry>>,
+    /// The commands pre-accepted alike (the same path, dependencies and
+    /// admission) by enough of `reporters`, and not already adopted; each
+    /// with the first of those members, whose records the order checks
+    /// read. Under C2 that member is the first reporting member of the fast
+    /// set.
+    pub(crate) candidates: BTreeMap<CommandId, (&'a ReportEntry, usize)>,
+}
+
+/// A report's records by command, the first it lists of each.
+#[cfg_attr(verus_keep_ghost, verus_spec(r => ensures btree_map_inv(&r)))]
+#[expect(clippy::map_entry, reason = "vstd has no contract for a map's `entry`")]
+fn first_records<'a>(
+    report: &'a RecoveryReport,
+    counts: &impl Checks,
+) -> BTreeMap<CommandId, &'a ReportEntry> {
+    let mut by_command: BTreeMap<CommandId, &'a ReportEntry> = BTreeMap::new();
+    #[cfg_attr(verus_keep_ghost, verus_spec(invariant btree_map_inv(&by_command)))]
+    for e in &report.entries {
+        counts.step();
+        if !by_command.contains_key(&e.command) {
+            by_command.insert(e.command, e);
+        }
+    }
+    by_command
+}
+
+/// How many reporting members must hold a pre-acceptance alike for a
+/// fast quorum to have decided it. C2 has one fast set, and every
+/// reporting member of it is in it: all of them, `reporting`. C1 decides
+/// with any `fast_size` voters that include the leader (task-d31, Codex
+/// review on #127): the voters that did not report may all have been in it,
+/// so the reporting members that agree need only make up the rest,
+/// and a reporting member that holds nothing may have been outside
+/// it. Two different pre-acceptances cannot both reach that count,
+/// since two fast quorums and a majority of reports intersect.
+#[cfg_attr(verus_keep_ghost, verus_spec(r => ensures reporting > 0 ==> r > 0))]
+fn needed_alike(source_config: &BallotConfiguration, reports: usize, reporting: usize) -> usize {
+    if source_config.class() != FastQuorumClass::C1 {
+        return reporting;
+    }
+    let unreported = source_config.voter_count().saturating_sub(reports);
+    let needed = source_config.fast_size().saturating_sub(unreported);
+    if needed == 0 { 1 } else { needed }
+}
+
+/// Whether `e` can be the pre-acceptance a fast quorum decided: it has its
+/// payload, and a path of this ballot. A record a Sync demoted was
+/// pre-accepted in an earlier ballot: no evidence of a fast decision in
+/// this one (task-d11).
+#[cfg_attr(verus_keep_ghost, verus_spec(r => ensures r == votes_fast(*e)))]
+fn fast_evidence(e: &ReportEntry) -> bool {
+    e.phase == Phase::PreAccept && e.payload_present && e.path != crate::graph::demoted_path()
+}
+
+/// Whether two members' pre-acceptances count together. A fast decision
+/// counted one digest (task-d14): members holding the command under
+/// different facts never decided it together.
+#[cfg_attr(verus_keep_ghost, verus_spec(r => ensures r == votes_alike(*e, *other)))]
+fn alike(e: &ReportEntry, other: &ReportEntry) -> bool {
+    other.phase == Phase::PreAccept
+        && other.path == e.path
+        && same_set(&other.deps, &e.deps)
+        && other.payload_present
+        && other.admission == e.admission
+}
+
+/// The commands that may have been learned fast under the source ballot
+/// (module documentation), before the order checks
+/// ([`possible_fast_decisions`]). `entries` already holds the ACCEPT and
+/// COMMIT state of the source reports. `None` if no member of the source's
+/// fast set reported at that ballot.
 ///
-/// A command `c` is a candidate when every reporting member of the source
-/// fast set pre-accepted it with the same path. It is adopted, with that
-/// order, when the members' order is consistent with everything the
+/// The fast set is the one of `source_config`, the source ballot's own
+/// configuration, where the candidate knows it (task-d31), else of the
+/// default rule every production path builds.
+///
+/// Nor is a command the candidate decided itself one: it was decided with
+/// the dependencies the candidate committed it with, and a member behind can
+/// still hold a pre-acceptance of it under others (protocol_sim row 10,
+/// three voters, seed 884, without catch-up). The candidate holds one it has
+/// not retired in its own report, so this is one it executed and forgot.
+#[cfg_attr(verus_keep_ghost, verus_spec(r =>
+    requires
+        btree_map_inv(entries),
+    ensures
+        r matches Some(fast) ==> {
+            &&& btree_map_inv(&fast.candidates)
+            &&& forall|c: CommandId| #[trigger] fast.candidates@.contains_key(c) ==> is_candidate(
+                decided, reports@, source_ballot, entries@, c, *fast.candidates@[c].0)
+        },
+))]
+fn fast_candidates<'a>(
+    config: &BallotConfiguration,
+    source_ballot: Ballot,
+    source_config: Option<BallotConfiguration>,
+    reports: &'a [RecoveryReport],
+    entries: &BTreeMap<CommandId, SyncEntry>,
+    decided: &impl CandidateDecisions,
+    counts: &impl Checks,
+) -> Option<FastCandidates<'a>> {
+    let source_config = match source_config {
+        Some(source_config) => source_config,
+        None => {
+            match BallotConfiguration::c2_default(
+                config.epoch(),
+                source_ballot,
+                config.voters().clone(),
+            ) {
+                Ok(source_config) => source_config,
+                Err(_) => return None,
+            }
+        }
+    };
+    let mut reporters: Vec<usize> = Vec::new();
+    // The source leader's place among them.
+    let mut leader_at: Option<usize> = None;
+    #[cfg_attr(verus_keep_ghost, verus_spec(iter =>
+        invariant
+            iter.seq().len() == reports@.len(),
+            forall|k: int| 0 <= k < reports@.len()
+                ==> #[trigger] iter.seq()[k] == (k as usize, &reports@[k]),
+            forall|j: int| 0 <= j < reporters@.len()
+                ==> reports_at(reports@, source_ballot, #[trigger] reporters@[j]),
+    ))]
+    for (i, r) in reports.iter().enumerate() {
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            assert(iter.seq()[iter.index()] == (i, r));
+        }
+        if r.committed_ballot == source_ballot && source_config.fast_set().contains(&r.replica) {
+            if r.replica == source_ballot.leader {
+                leader_at = Some(reporters.len());
+            }
+            reporters.push(i);
+        }
+    }
+    if reporters.is_empty() {
+        return None;
+    }
+    let mut by_report: Vec<BTreeMap<CommandId, &'a ReportEntry>> = Vec::new();
+    #[cfg_attr(verus_keep_ghost, verus_spec(iter =>
+        invariant
+            iter.seq().len() == reports@.len(),
+            by_report@.len() == iter.index(),
+            forall|i: int| #![trigger by_report@[i]]
+                0 <= i < by_report@.len() ==> btree_map_inv(&by_report@[i]),
+    ))]
+    for r in reports {
+        by_report.push(first_records(r, counts));
+    }
+    let c1 = source_config.class() == FastQuorumClass::C1;
+    let needed = needed_alike(&source_config, reports.len(), reporters.len());
+    let mut candidates: BTreeMap<CommandId, (&'a ReportEntry, usize)> = BTreeMap::new();
+    #[cfg_attr(verus_keep_ghost, verus_spec(iter =>
+        invariant
+            iter.seq().len() == reporters@.len(),
+            forall|k: int| 0 <= k < reporters@.len()
+                ==> #[trigger] iter.seq()[k] == (k as usize, &reporters@[k]),
+            needed > 0,
+            by_report@.len() == reports@.len(),
+            btree_map_inv(entries),
+            btree_map_inv(&candidates),
+            forall|j: int| 0 <= j < reporters@.len()
+                ==> reports_at(reports@, source_ballot, #[trigger] reporters@[j]),
+            forall|i: int| #![trigger by_report@[i]]
+                0 <= i < by_report@.len() ==> btree_map_inv(&by_report@[i]),
+            forall|c: CommandId| #[trigger] candidates@.contains_key(c) ==> is_candidate(
+                decided, reports@, source_ballot, entries@, c, *candidates@[c].0),
+    ))]
+    for (index, reporter) in reporters.iter().enumerate() {
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            assert(iter.seq()[iter.index()] == (index, reporter));
+            assert(reports_at(reports@, source_ballot, reporters@[iter.index()]));
+        }
+        #[cfg_attr(verus_keep_ghost, verus_spec(iter =>
+            invariant
+                iter.seq().unref() == reports@[*reporter as int].entries@,
+                reports_at(reports@, source_ballot, *reporter),
+                needed > 0,
+                by_report@.len() == reports@.len(),
+                btree_map_inv(entries),
+                btree_map_inv(&candidates),
+                forall|j: int| 0 <= j < reporters@.len()
+                    ==> reports_at(reports@, source_ballot, #[trigger] reporters@[j]),
+                forall|i: int| #![trigger by_report@[i]]
+                    0 <= i < by_report@.len() ==> btree_map_inv(&by_report@[i]),
+                forall|c: CommandId| #[trigger] candidates@.contains_key(c) ==> is_candidate(
+                    decided, reports@, source_ballot, entries@, c, *candidates@[c].0),
+        ))]
+        for e in &reports[*reporter].entries {
+            #[cfg(verus_keep_ghost)]
+            proof! {
+                assert(iter.seq().unref()[iter.index()] == *e);
+                assert(reported(reports@, (reports@[*reporter as int], *e)));
+            }
+            counts.step();
+            if !fast_evidence(e)
+                || entries.contains_key(&e.command)
+                || candidates.contains_key(&e.command)
+                || decided.decided(&e.command)
+            {
+                continue;
+            }
+            let members = members_alike(&reporters, &by_report, e, counts);
+            // The source leader is in every fast quorum.
+            let leader_agrees = match leader_at {
+                Some(at) => !c1 || members.contains(&at),
+                None => true,
+            };
+            if members.len() >= needed && leader_agrees && members[0] == index {
+                candidates.insert(e.command, (e, index));
+            }
+        }
+    }
+    Some(FastCandidates {
+        reporters,
+        by_report,
+        candidates,
+    })
+}
+
+/// The places in `reporters` of the members whose record of `e`'s command
+/// is a pre-acceptance [`alike`].
+#[cfg_attr(verus_keep_ghost, verus_spec(r =>
+    requires
+        forall|i: int| 0 <= i < reporters@.len() ==> (#[trigger] reporters@[i]) < by_report@.len(),
+        forall|i: int| #![trigger by_report@[i]]
+            0 <= i < by_report@.len() ==> btree_map_inv(&by_report@[i]),
+))]
+fn members_alike(
+    reporters: &[usize],
+    by_report: &[BTreeMap<CommandId, &ReportEntry>],
+    e: &ReportEntry,
+    counts: &impl Checks,
+) -> Vec<usize> {
+    let mut members: Vec<usize> = Vec::new();
+    #[cfg_attr(verus_keep_ghost, verus_spec(iter =>
+        invariant
+            iter.seq().len() == reporters@.len(),
+            forall|k: int| 0 <= k < reporters@.len()
+                ==> #[trigger] iter.seq()[k] == (k as usize, &reporters@[k]),
+            forall|i: int| 0 <= i < reporters@.len()
+                ==> (#[trigger] reporters@[i]) < by_report@.len(),
+            forall|i: int| #![trigger by_report@[i]]
+                0 <= i < by_report@.len() ==> btree_map_inv(&by_report@[i]),
+    ))]
+    for (at, reporter) in reporters.iter().enumerate() {
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            assert(*reporter == reporters@[iter.index()]);
+        }
+        counts.step();
+        match by_report[*reporter].get(&e.command) {
+            Some(other) if alike(e, other) => members.push(at),
+            _ => {}
+        }
+    }
+    members
+}
+
+/// Adds each candidate of `kept` to `entries`, with its member's
+/// dependencies.
+#[cfg_attr(verus_keep_ghost, verus_spec(
+    requires
+        btree_map_inv(old(entries)),
+        btree_map_inv(candidates),
+    ensures
+        btree_map_inv(final(entries)),
+        adopted(old(entries)@, candidates@, final(entries)@),
+))]
+fn adopt(
+    entries: &mut BTreeMap<CommandId, SyncEntry>,
+    candidates: &BTreeMap<CommandId, (&ReportEntry, usize)>,
+    kept: &BTreeSet<CommandId>,
+) {
+    #[cfg(verus_keep_ghost)]
+    proof_decl! {
+        let ghost before = entries@;
+    }
+    let listed = candidates.iter();
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        lemma_listing(candidates@, listed.remaining());
+    }
+    #[cfg_attr(verus_keep_ghost, verus_spec(iter =>
+        invariant
+            listing(candidates@, iter.seq()),
+            btree_map_inv(entries),
+            before == old(entries)@,
+            adopted(before, candidates@, entries@),
+    ))]
+    for (c, (e, _)) in listed {
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            lemma_named_next(candidates@, iter.seq(), iter.index());
+        }
+        if kept.contains(c) {
+            entries.insert(
+                *c,
+                SyncEntry {
+                    command: *c,
+                    phase: Phase::Accept,
+                    deps: e.deps.clone(),
+                    path: e.path,
+                    paths: e.paths.clone(),
+                    seqnum: e.seqnum,
+                    admission: e.admission,
+                },
+            );
+        }
+    }
+}
+
+/// The candidates of `fast` that may have been learned fast, whose path
+/// evidence is the source leader's.
+///
+/// One is adopted, with its member's order, when that
+/// order is consistent with everything the
 /// leader is known to have ordered: every adopted command conflicting
 /// with `c` precedes it in the member's dependency closure with the
 /// leader's path (a learned command the leader ordered after `c` would
@@ -1754,158 +2942,28 @@ fn within_bound(
 /// order, and `c` after it, so it may stand in `c`'s closure, and `c` is
 /// ordered after every adopted command that waits on no re-proposal. So is
 /// a command the member no longer holds, which it executed and retired.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "the selection's inputs, and the steps it counts"
-)]
-fn possible_fast_decisions(
-    config: &BallotConfiguration,
-    source_ballot: Ballot,
-    source_config: Option<BallotConfiguration>,
+fn possible_fast_decisions<D: CandidateDecisions>(
     reports: &[RecoveryReport],
-    entries: &mut BTreeMap<CommandId, SyncEntry>,
+    entries: &BTreeMap<CommandId, SyncEntry>,
     from_below: &BTreeSet<CommandId>,
-    decided: &impl CandidateDecisions,
+    decided: &D,
+    fast: &FastCandidates<'_>,
     counts: &SelectionCounts,
-) {
+) -> BTreeSet<CommandId> {
     let work = &counts.work;
     let tick = || work.set(work.get().saturating_add(1));
-    // The fast set of the source ballot: its own configuration where the
-    // candidate knows it (task-d31), else the default rule every
-    // production path builds.
-    let Some(source_config) = source_config.or_else(|| {
-        BallotConfiguration::c2_default(config.epoch(), source_ballot, config.voters().clone()).ok()
-    }) else {
-        return;
-    };
-    let fast_reporters: Vec<usize> = reports
-        .iter()
-        .enumerate()
-        .filter(|(_, r)| {
-            r.committed_ballot == source_ballot && source_config.fast_set().contains(&r.replica)
-        })
-        .map(|(i, _)| i)
-        .collect();
-    if fast_reporters.is_empty() {
-        return;
-    }
-    // Each report's records by command, the first a report lists of each
-    // winning, as a scan for it would find (task-d108). Every check below
-    // asks a member's record of a command; scanned for, one selection over
-    // three reports of 2,000 commits took over a second.
-    let by_report: Vec<BTreeMap<CommandId, &ReportEntry>> = reports
-        .iter()
-        .map(|r| {
-            let mut by_command = BTreeMap::new();
-            for e in &r.entries {
-                tick();
-                by_command.entry(e.command).or_insert(e);
-            }
-            by_command
-        })
-        .collect();
-    // Checked against a scan of each report that does not go through the
-    // index: every command once, at the first record the report lists of
-    // it (task-d108 review).
-    #[cfg(debug_assertions)]
-    for (r, by_command) in reports.iter().zip(&by_report) {
-        let mut seen = BTreeSet::new();
-        for e in &r.entries {
-            if seen.insert(e.command) {
-                debug_assert!(
-                    by_command
-                        .get(&e.command)
-                        .is_some_and(|indexed| core::ptr::eq(*indexed, e)),
-                    "the index holds a record of {:?} other than the first listed",
-                    e.command
-                );
-            }
-        }
-        debug_assert_eq!(
-            seen.len(),
-            by_command.len(),
-            "the index holds no other command"
-        );
-    }
+    let FastCandidates {
+        reporters: fast_reporters,
+        by_report,
+        candidates,
+    } = fast;
+    let mut candidates = candidates.clone();
     let record = |m: usize, c: &CommandId| -> Option<&ReportEntry> {
         tick();
         by_report[m].get(c).copied()
     };
-    // How many reporting members must hold a pre-acceptance alike for a
-    // fast quorum to have decided it. C2 has one fast set, and every
-    // reporting member of it is in it: all of them. C1 decides with any
-    // `fast_size` voters that include the leader (task-d31, Codex review
-    // on #127): the voters that did not report may all have been in it,
-    // so the reporting members that agree need only make up the rest,
-    // and a reporting member that holds nothing may have been outside
-    // it. Two different pre-acceptances cannot both reach that count,
-    // since two fast quorums and a majority of reports intersect.
-    let c1 = source_config.class() == crate::quorum::FastQuorumClass::C1;
-    let needed = if c1 {
-        let unreported = source_config.voters().len().saturating_sub(reports.len());
-        source_config.fast_size().saturating_sub(unreported).max(1)
-    } else {
-        fast_reporters.len()
-    };
-    let source_leader = fast_reporters
-        .iter()
-        .position(|&r| reports[r].replica == source_ballot.leader);
-    // Candidates: pre-accepted alike (the same path, dependencies and
-    // admission) by enough reporting fast-set members, and not already
-    // adopted; each with the first of those members, whose records the
-    // order checks below read. Under C2 that member is the first
-    // reporting member of the fast set, as before.
-    let mut candidates: BTreeMap<CommandId, (ReportEntry, usize)> = BTreeMap::new();
-    for (index, &reporter) in fast_reporters.iter().enumerate() {
-        for e in &reports[reporter].entries {
-            tick();
-            // A record a Sync demoted was pre-accepted in an earlier
-            // ballot: no evidence of a fast decision in this one
-            // (task-d11).
-            //
-            // Nor is a command the candidate decided itself: it was
-            // decided with the dependencies the candidate committed it
-            // with, and a member behind can still hold a pre-acceptance of
-            // it under others (protocol_sim row 10, three voters, seed
-            // 884, without catch-up). The candidate holds one it has not
-            // retired in its own report, so this is one it executed and
-            // forgot.
-            if e.phase != Phase::PreAccept
-                || !e.payload_present
-                || e.path == crate::graph::demoted_path()
-                || entries.contains_key(&e.command)
-                || candidates.contains_key(&e.command)
-                || decided.decided(&e.command)
-            {
-                continue;
-            }
-            // A fast decision counted one digest (task-d14): members
-            // holding the command under different facts never decided it
-            // together.
-            let alike: Vec<usize> = fast_reporters
-                .iter()
-                .enumerate()
-                .filter(|&(_, &r)| {
-                    record(r, &e.command).is_some_and(|o| {
-                        o.phase == Phase::PreAccept
-                            && o.path == e.path
-                            && same_set(&o.deps, &e.deps)
-                            && o.payload_present
-                            && o.admission == e.admission
-                    })
-                })
-                .map(|(i, _)| i)
-                .collect();
-            // The source leader is in every fast quorum.
-            let leader_agrees = !c1 || source_leader.is_none_or(|l| alike.contains(&l));
-            if alike.len() >= needed && leader_agrees && alike.first() == Some(&index) {
-                candidates.insert(e.command, (e.clone(), index));
-            }
-        }
-    }
-    if candidates.is_empty() {
-        return;
-    }
+    #[cfg(not(debug_assertions))]
+    let _ = reports;
     // A member's dependency closure of a command (over its own records),
     // stopped at a command the selection holds decided (task-d78). The
     // member's record of such a command can be its own pre-acceptance,
@@ -2035,7 +3093,7 @@ fn possible_fast_decisions(
     // review). The command itself stays in the closure.
     let executed_closure = |m: usize,
                             c: &CommandId,
-                            candidates: &BTreeMap<CommandId, (ReportEntry, usize)>|
+                            candidates: &BTreeMap<CommandId, (&ReportEntry, usize)>|
      -> BTreeSet<CommandId> {
         let mut seen = BTreeSet::new();
         let mut stack: Vec<CommandId> = record(m, c).map(|e| e.deps.clone()).unwrap_or_default();
@@ -2104,7 +3162,7 @@ fn possible_fast_decisions(
     // set read from `c`'s side: every command whose closure reaches `c`,
     // found once per candidate by walking `dependents` back from it
     // (task-d108).
-    let ordered_after = |candidates: &BTreeMap<CommandId, (ReportEntry, usize)>,
+    let ordered_after = |candidates: &BTreeMap<CommandId, (&ReportEntry, usize)>,
                          c: &CommandId|
      -> BTreeSet<CommandId> {
         let mut seen = BTreeSet::new();
@@ -2122,7 +3180,7 @@ fn possible_fast_decisions(
     // Every command the closures of `from` reach, over the same
     // dependencies: `after(x, a)` holds for some `x` in `from` exactly when
     // `a` is in it.
-    let reached_from = |candidates: &BTreeMap<CommandId, (ReportEntry, usize)>,
+    let reached_from = |candidates: &BTreeMap<CommandId, (&ReportEntry, usize)>,
                         from: &mut dyn Iterator<Item = CommandId>|
      -> BTreeSet<CommandId> {
         let deps_of = |d: &CommandId| -> Option<&Vec<CommandId>> {
@@ -2149,7 +3207,7 @@ fn possible_fast_decisions(
     // The walk `ordered_after` and `reached_from` stand for, kept to check
     // them against in debug builds over a small selection.
     #[cfg(debug_assertions)]
-    let after = |candidates: &BTreeMap<CommandId, (ReportEntry, usize)>,
+    let after = |candidates: &BTreeMap<CommandId, (&ReportEntry, usize)>,
                  x: &CommandId,
                  c: &CommandId|
      -> bool {
@@ -2191,7 +3249,7 @@ fn possible_fast_decisions(
     // candidate a fast quorum had decided, and the candidate was
     // re-proposed under other dependencies.
     let undecided_reached = |deps: &[CommandId],
-                             candidates: &BTreeMap<CommandId, (ReportEntry, usize)>,
+                             candidates: &BTreeMap<CommandId, (&ReportEntry, usize)>,
                              member: Option<usize>|
      -> BTreeSet<CommandId> {
         let mut seen = BTreeSet::new();
@@ -2232,7 +3290,7 @@ fn possible_fast_decisions(
     // already reaches one at least as late, and so does every command
     // that reaches it, so the walk stops there (task-d108).
     let last_undecided =
-        |candidates: &BTreeMap<CommandId, (ReportEntry, usize)>| -> BTreeMap<CommandId, CommandId> {
+        |candidates: &BTreeMap<CommandId, (&ReportEntry, usize)>| -> BTreeMap<CommandId, CommandId> {
             let present = |u: &CommandId| entries.contains_key(u) || candidates.contains_key(u);
             let mut waiting: BTreeMap<CommandId, Vec<CommandId>> = BTreeMap::new();
             for (u, deps) in entries
@@ -2284,7 +3342,7 @@ fn possible_fast_decisions(
         // Labelled on the first candidate that waits on a re-proposal.
         let mut lasts: Option<BTreeMap<CommandId, CommandId>> = None;
         for c in keys {
-            let (entry, member) = candidates[&c].clone();
+            let (entry, member) = candidates[&c];
             let first = fast_reporters[member];
             let prefix = closure(first, &c);
             let ordered = executed_closure(first, &c, &candidates);
@@ -2624,20 +3682,7 @@ fn possible_fast_decisions(
             candidates.remove(&c);
         }
     }
-    for (c, (e, _)) in candidates {
-        entries.insert(
-            c,
-            SyncEntry {
-                command: c,
-                phase: Phase::Accept,
-                deps: e.deps,
-                path: e.path,
-                paths: e.paths,
-                seqnum: e.seqnum,
-                admission: e.admission,
-            },
-        );
-    }
+    candidates.into_keys().collect()
 }
 
 /// The largest selection, entries and candidates together, whose

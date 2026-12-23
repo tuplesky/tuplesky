@@ -68,7 +68,7 @@ fn helper() {}
             ]),
         )
 
-    def test_only_a_public_functions_precondition_is_its_callers(self):
+    def test_a_precondition_is_its_callers_unless_private(self):
         spec = "#[cfg_attr(verus_keep_ghost, verus_spec(r => {} self.inv(), ensures true))]\n#[must_use]\n{} fn {}(&self) {{}}\n"
         text = "".join(
             spec.replace("{}", clause, 1).replace("{}", vis, 1).replace("{}", name, 1)
@@ -79,7 +79,9 @@ fn helper() {}
                 ("requires", "pub(super)", "inside"),
             )
         )
-        self.assertEqual(cp.trusted_in(text), [("precondition", "asks", "self.inv()")])
+        self.assertEqual(
+            cp.trusted_in(text), [("precondition", "asks", "self.inv()"), ("precondition", "inside", "self.inv()")]
+        )
 
     def test_a_precondition_is_read_whole_from_an_attribute_or_a_signature(self):
         attribute = (
@@ -126,8 +128,8 @@ fn helper() {}
         self.assertEqual(stated("#[verus::trusted]\npub struct S { a: u64 }\nfn f() {}\n"), [""])
 
     def test_what_no_proof_reads_is_not_covered(self):
-        """Astra on #439: `recovery.rs` counted the types that only the rest
-        of a selection reads as covered."""
+        """Astra on #439: `recovery.rs` counted types that no contract
+        names as covered."""
         path = "crates/coord-consensus/src/recovery.rs"
         text = (cp.ROOT / path).read_text(encoding="utf-8")
         with (cp.ROOT / "proofs/proofs.toml").open("rb") as manifest:
@@ -135,11 +137,9 @@ fn helper() {}
         unproved = next(entry["unproved"] for entry in measured if entry["file"] == path)
         covered = cp.lines_of(text, unproved)
         for item in (
-            "pub struct ReportEntry {\n",
-            "pub struct RecoveryReport {\n",
             "pub enum RecoveryError {\n",
-            "pub enum ExecutedFacts {\n",
-            "pub trait CandidateDecisions {\n",
+            "pub(crate) struct SelectionCounts {\n",
+            "pub(crate) trait Checks {\n",
         ):
             self.assertEqual(text.count(item), 1, item)
             self.assertEqual(cp.lines_of(text.replace(item, item + "    more,\n"), unproved)[0], covered[0], item)

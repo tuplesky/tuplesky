@@ -32,6 +32,8 @@ use coord_types::CommandId;
 use coord_types::identity::Digest32;
 use coord_types::ids::Ballot;
 use serde::{Deserialize, Serialize};
+#[cfg(verus_keep_ghost)]
+use vstd::prelude::*;
 
 use crate::digest::{self, DigestMap, DigestSet};
 use crate::graph::{ClosureCursor, ClosureProgress, PathLog, Position, combined_path};
@@ -48,12 +50,14 @@ use crate::phase::{GuardViolation, Phase, guard_accept, guard_commit, guard_exec
 /// one command refuses a nothing beside facts. What it never has is a
 /// payload: no payload row is written, fetched or asked for under it,
 /// and its execution has no effect.
+#[cfg_attr(verus_keep_ghost, verus_verify)]
 pub const NOTHING_ADMISSION: Digest32 = Digest32([
     0xaa, 0xfe, 0x4d, 0xac, 0xfc, 0xc0, 0xc0, 0xff, 0x3b, 0x90, 0xa0, 0x30, 0xc5, 0xec, 0xda, 0x80,
     0x6f, 0xd4, 0x13, 0xfc, 0x57, 0x82, 0x08, 0xce, 0x7a, 0xba, 0xfa, 0xa8, 0xba, 0x30, 0x6c, 0x84,
 ]);
 
 /// Whether `admission` is the nothing value ([`NOTHING_ADMISSION`]).
+#[cfg_attr(verus_keep_ghost, verus_spec(r => ensures r == (*admission == NOTHING_ADMISSION)))]
 pub fn is_nothing(admission: &Digest32) -> bool {
     *admission == NOTHING_ADMISSION
 }
@@ -98,14 +102,26 @@ impl CommandRecord {
     pub fn is_nothing(&self) -> bool {
         self.payload.as_ref().is_some_and(is_nothing)
     }
+}
 
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+impl CommandRecord {
     /// The attested facts this record holds the command under: its
     /// admission, unless that is none or the nothing value, which no
     /// payload goes with.
+    #[cfg_attr(verus_keep_ghost, verus_spec(r =>
+        ensures
+            r == if self.payload == Some(NOTHING_ADMISSION) { None } else { self.payload },
+    ))]
     pub fn facts(&self) -> Option<Digest32> {
-        self.payload.filter(|p| !is_nothing(p))
+        match self.payload {
+            Some(p) if !is_nothing(&p) => Some(p),
+            _ => None,
+        }
     }
+}
 
+impl CommandRecord {
     /// This record, demoted by a Sync that does not carry it
     /// ([`CommandTable::demote`]): PRE-ACCEPT, with no path evidence.
     pub(crate) fn demote(&mut self) {

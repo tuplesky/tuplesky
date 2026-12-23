@@ -2070,6 +2070,112 @@ fn a_candidate_after_a_command_the_candidate_decided_is_not_ordered_by_its_repro
     );
 }
 
+/// A decision of the slow path, as `SlowDecision` of
+/// `recovery/selection.rs` says it to Verus.
+struct SlowDecision {
+    command: CommandId,
+    deps: Vec<CommandId>,
+    facts: Digest32,
+    ballot: Ballot,
+    voted: BTreeSet<ReplicaId>,
+}
+
+/// Which way the reports remember a slow decision.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Recorded {
+    Executed,
+    Committed,
+    Shown,
+    LeftOut,
+}
+
+impl SlowDecision {
+    /// `SlowDecision::recorded`, the premise of
+    /// `theorem_a_slow_decision_survives`, asked of real reports: `None` if
+    /// they don't meet it.
+    fn recorded(
+        &self,
+        who: &impl coord_consensus::CandidateDecisions,
+        reports: &[RecoveryReport],
+    ) -> Option<Recorded> {
+        let set = |deps: &[CommandId]| deps.iter().copied().collect::<BTreeSet<_>>();
+        let holds = |deps: &[CommandId], admission: Option<Digest32>| {
+            set(deps) == set(&self.deps) && admission.is_none_or(|a| a == self.facts)
+        };
+        let source = reports
+            .iter()
+            .map(|r| r.committed_ballot)
+            .max_by(|a, b| a.compare_same_epoch(b).expect("one epoch"))?;
+        let from = |r: &RecoveryReport| {
+            self.ballot == r.committed_ballot
+                || self.ballot.compare_same_epoch(&r.committed_ballot)
+                    == Some(core::cmp::Ordering::Less)
+        };
+        let copies = || {
+            reports
+                .iter()
+                .flat_map(|r| r.entries.iter().map(move |e| (r, e)))
+        };
+        let of_it = || copies().filter(|(_, e)| e.command == self.command);
+        let voters_synchronized = reports
+            .iter()
+            .all(|r| !self.voted.contains(&r.replica) || from(r));
+        let copies_agree = of_it().all(|(r, e)| {
+            e.phase < Phase::Accept
+                || (e.phase < Phase::Commit && !from(r))
+                || holds(&e.deps, e.admission)
+        });
+        let executed = match who.executed(&self.command) {
+            ExecutedFacts::No => false,
+            ExecutedFacts::With(row) => {
+                if set(&row.deps) != set(&self.deps) || row.payload != Some(self.facts) {
+                    return None;
+                }
+                true
+            }
+            ExecutedFacts::Unread | ExecutedFacts::WithoutRow => true,
+        };
+        if !voters_synchronized || !copies_agree || executed && !who.decided(&self.command) {
+            return None;
+        }
+        let held = |r: &RecoveryReport, with_payload: bool| {
+            r.entries.iter().any(|e| {
+                e.command == self.command
+                    && e.phase >= Phase::Accept
+                    && (!with_payload
+                        || e.admission == Some(self.facts)
+                            && (e.payload_present
+                                || self.facts == coord_consensus::NOTHING_ADMISSION))
+            })
+        };
+        let shown = reports.iter().all(|r| {
+            (!self.voted.contains(&r.replica) || held(r, true))
+                && (r.committed_ballot == self.ballot || !from(r) || held(r, false))
+        });
+        let left_out = copies()
+            .any(|(_, e)| e.phase >= Phase::Commit && e.deps.contains(&self.command))
+            && of_it().all(|(r, e)| {
+                r.committed_ballot != source
+                    || e.phase >= Phase::Commit
+                    || e.phase < Phase::Accept
+                        && !(e.phase == Phase::PreAccept
+                            && e.payload_present
+                            && e.path != coord_consensus::graph::demoted_path())
+            });
+        if executed {
+            Some(Recorded::Executed)
+        } else if of_it().any(|(_, e)| e.phase >= Phase::Commit) {
+            Some(Recorded::Committed)
+        } else if shown {
+            Some(Recorded::Shown)
+        } else if left_out {
+            Some(Recorded::LeftOut)
+        } else {
+            None
+        }
+    }
+}
+
 /// The candidate's own decisions, with the order it executed them in.
 struct Executed(Vec<CommandId>);
 
@@ -2144,7 +2250,21 @@ fn a_command_the_candidate_executed_and_forgot_is_carried_at_commit_not_re_propo
                 &ExecutedAs(BTreeMap::from([(x, x_facts)])),
             )
         };
-        let decision = select_knowing(ExecutedFacts::With(executed_row(x, &[a]))).unwrap();
+        // x was decided at ballot 0 by the candidate and the voter lost, and
+        // the row is what the proof of the slow path asks of a candidate.
+        let row = ExecutedFacts::With(executed_row(x, &[a]));
+        let decided = SlowDecision {
+            command: x,
+            deps: vec![a],
+            facts: Digest32([7; 32]),
+            ballot: ballot(1, 0),
+            voted: BTreeSet::from([r(0), r(2)]),
+        };
+        assert_eq!(
+            decided.recorded(&ExecutedAs(BTreeMap::from([(x, row.clone())])), &reports),
+            Some(Recorded::Executed)
+        );
+        let decision = select_knowing(row).unwrap();
         let carried = decision.entries.get(&x).expect("carried");
         assert_eq!(carried.phase, Phase::Commit);
         assert_eq!(carried.deps, vec![a]);
@@ -2962,6 +3082,24 @@ fn a_commit_entrys_dependency_held_only_below_the_source_is_never_decided_again(
         report_for(1, ballot(2, 2), 0, vec![below]),
         report_for(2, ballot(2, 2), 1, vec![entry(y4, Phase::Commit, &[y3])]),
     ];
+    // y3 was decided under y2 by the candidate and the voter lost, which
+    // executed it and forgot it, and y4 after it.
+    for (command, deps, number, recorded) in [
+        (y3, vec![y2], 0, Recorded::LeftOut),
+        (y4, vec![y3], 1, Recorded::Committed),
+    ] {
+        let decided = SlowDecision {
+            command,
+            deps,
+            facts: Digest32([7; 32]),
+            ballot: ballot(number, 0),
+            voted: BTreeSet::from([r(0), r(2)]),
+        };
+        assert_eq!(
+            decided.recorded(&ExecutedAs(BTreeMap::new()), &reports),
+            Some(recorded)
+        );
+    }
     let rules = [
         coord_consensus::SelectionRules::default(),
         coord_consensus::SelectionRules {
@@ -3089,6 +3227,7 @@ fn task_d123_every_decision_a_bounded_member_log_allows_is_kept() {
     let set = |deps: &[CommandId]| deps.iter().copied().collect::<BTreeSet<_>>();
     let (mut checked, mut refused, mut fast_only, mut through_acceptance) =
         (0u64, 0u64, 0u64, 0u64);
+    let mut witnessed = 0u64;
     for order in arrangements(&[0usize, 1, 2]) {
         // r0's proposals: (seqnum, dependencies, paths, path).
         let mut leader = CommandTable::new();
@@ -3194,6 +3333,28 @@ fn task_d123_every_decision_a_bounded_member_log_allows_is_kept() {
                         decision.reproposed
                     );
                     if slow {
+                        // r0 adopted its own proposal, and with it whichever
+                        // of the two holds the command at ACCEPT.
+                        let mut voted = BTreeSet::from([r(0)]);
+                        if member.phase_of(&cmds[i]) == Some(Phase::Accept) {
+                            voted.insert(r(1));
+                        }
+                        if pos < adopted_at_r2 {
+                            voted.insert(r(2));
+                        }
+                        let decided = SlowDecision {
+                            command: cmds[i],
+                            deps: deps.clone(),
+                            facts: payload,
+                            ballot: b0,
+                            voted,
+                        };
+                        assert_eq!(
+                            decided.recorded(&Executed(Vec::new()), &reports),
+                            Some(Recorded::Shown),
+                            "decided {i}: order {order:?}, r1 {schedule:?}, r2 {adopted_at_r2}"
+                        );
+                        witnessed += 1;
                         continue;
                     }
                     fast_only += 1;
@@ -3222,5 +3383,6 @@ fn task_d123_every_decision_a_bounded_member_log_allows_is_kept() {
          through an acceptance past the member's record {through_acceptance}"
     );
     assert!(checked > 10_000, "{checked}");
+    assert!(witnessed > 10_000, "{witnessed}");
     assert!(through_acceptance > 0);
 }
