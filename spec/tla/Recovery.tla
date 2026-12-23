@@ -683,9 +683,11 @@ PageRow(w, c) == row[w][c]
 \* With "fast", catch-up installs a page's commands at COMMIT, and the
 \* voter executes them after (`install_pulled`, then its materializer), as
 \* protocol_sim's traces show (task-d135): a page's next command is the
-\* first it has not installed. Without it, a command is installed and
-\* executed in one step, as the runs before task-d135 take it.
-CaughtHere(v, w, c) == rec[v][c].ph = COM /\ rec[v][c].deps = PageRow(w, c)
+\* first it has not installed (`caught`), whatever record it holds there:
+\* a COMMIT held only in memory is written in the window's batch too
+\* (`install_pulled`; Astra on #441, round 4). Without it, a command is
+\* installed and executed in one step, as the runs before task-d135 take
+\* it.
 
 CatchUpStep(v, w) ==
     /\ CatchUp
@@ -693,7 +695,7 @@ CatchUpStep(v, w) ==
     /\ Len(exec[v]) < Len(PageOrder(w))
     /\ \A i \in DOMAIN exec[v] : exec[v][i] = PageOrder(w)[i]
     /\ LET pg == PageOrder(w)
-           todo == {i \in (Len(exec[v]) + 1)..Len(pg) : ~(Fast /\ CaughtHere(v, w, pg[i]))}
+           todo == {i \in (Len(exec[v]) + 1)..Len(pg) : ~(Fast /\ pg[i] \in caught[v])}
        IN todo # {} /\ \E j \in todo : (\A i \in todo : j <= i) /\
        LET c == pg[j] IN
        /\ rec' = [rec EXCEPT ![v][c] = [ph |-> COM, deps |-> PageRow(w, c), bal |-> sync[v]]]
@@ -705,7 +707,10 @@ CatchUpStep(v, w) ==
                /\ seen' = [seen EXCEPT ![v] = Seen(v, c)]
        /\ pending' = [pending EXCEPT ![v] = @ \ {c}]
        /\ caught' = IF Storage \/ Fast THEN [caught EXCEPT ![v] = @ \cup {c}] ELSE caught
-       /\ prior' = IF Storage THEN [prior EXCEPT ![v][c] = rec[v][c]] ELSE prior
+       \* A row a restart reloaded stays durable however often it is
+       \* pulled again (Astra on #441, round 4).
+       /\ prior' = IF Storage THEN [prior EXCEPT ![v][c] = IF @ = Restored THEN @ ELSE rec[v][c]]
+                  ELSE prior
        \* With "fast" the record takes the decided path, and a command new
        \* here becomes its key's latest, outside the log's suffix
        \* (`initialize_installed`, `PathLog::install`, `adopt`).

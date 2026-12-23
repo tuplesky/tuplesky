@@ -424,6 +424,14 @@ config = "witness/caught-twice.cfg"
 expect = "holds"
 
 [[check]]
+name = "caught-repulled"
+set = "pr"
+tool = "tlc"
+module = "Storage"
+config = "witness/caught-repulled.cfg"
+expect = "holds"
+
+[[check]]
 name = "behind-late"
 set = "pr"
 tool = "tlc"
@@ -980,6 +988,14 @@ set = "pr"
 tool = "tlc"
 module = "Fast"
 config = "witness/fast-window-split.cfg"
+expect = "violates:NotDone"
+
+[[check]]
+name = "fast-window-live"
+set = "pr"
+tool = "tlc"
+module = "Fast"
+config = "witness/fast-window-live.cfg"
 expect = "violates:NotDone"
 
 [[check]]

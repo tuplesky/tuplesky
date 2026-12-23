@@ -206,6 +206,17 @@ CaughtTwice ==
 \* row back leaves the script stuck, before its end), so "holds": the run
 \* reaches its end with `NotDone` too.
 RowStaysAtEnd == Done => rec[2][1].ph = COM /\ exec[2] = <<>>
+\* The same with the row pulled again in place of the second execution
+\* (Astra on #441, round 4): it stays durable.
+\* @type: Seq({a: Str, v: Int, w: Int, b: Int, c: Int, q: Set(Int)});
+CaughtRepulled ==
+    SubSeq(CaughtTwice, 1, 8)
+    \o << [a |-> "CatchUp", v |-> 2, w |-> 0, b |-> 0, c |-> 0, q |-> {}],
+          St("Crash", 2, 0, 0) >>
+\* A first crash that takes the row back lets the pull run again and the
+\* second crash take it back too: the row is gone or at COMMIT, never
+\* demoted.
+RowNotDemotedAtEnd == Done => rec[2][1].ph \in {NONE, COM} /\ exec[2] = <<>>
 (***************************************************************************)
 (* Astra on #425: the crash in `Behind` moved to just after node 0        *)
 (* installs b1's Sync. Its acceptance of 1 at b0 matches the entry's      *)

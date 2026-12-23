@@ -376,4 +376,26 @@ FastWindowSplit == SubSeq(FastWindowShared, 1, 15) \o << St("Window", 2, 0, 0) >
 SecondWaits == step = 17 => /\ ~ENABLED CatchUpStep(2, 0)
                              /\ ENABLED Execute(2, 1)
 
+(***************************************************************************)
+(* A COMMIT held in memory is written in the window too (Astra on #441,   *)
+(* round 4). As `FastWindowShared`, but node 2 pre-accepts, accepts and  *)
+(* commits command 1 itself first, and leaves it unexecuted. Catch-up     *)
+(* pulls 1 and 2 in one window, whose batch lands, and node 2 crashes     *)
+(* before running either: both rows come back at COMMIT.                  *)
+(***************************************************************************)
+\* @type: Seq({a: Str, v: Int, w: Int, b: Int, c: Int, q: Set(Int)});
+FastWindowLive ==
+    SubSeq(FastWindowShared, 1, 2)
+    \o << St("PreAccept", 2, 0, 1) >>
+    \o SubSeq(FastWindowShared, 3, 4)
+    \o << St("Accept", 2, 0, 1) >>
+    \o SubSeq(FastWindowShared, 5, 5)
+    \o << St("Commit", 2, 0, 1) >>
+    \o SubSeq(FastWindowShared, 6, 17)
+    \o << St("Crash", 2, 0, 0) >>
+LiveKeptAtEnd ==
+    Done => /\ exec[2] = <<>>
+            /\ rec[2][1].ph = COM
+            /\ rec[2][2].ph = COM
+
 ================================================================================
