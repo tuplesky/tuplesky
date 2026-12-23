@@ -1712,6 +1712,31 @@ old = """
 new = ""
 fails = ["handoff::resume"]
 
+[[mutant]]
+name = "handoff-installs-again-at-quorum"
+what = "a coordinator goes on installing after a majority of the successor has installed"
+crate = "coord-consensus"
+file = "handoff.rs"
+old = "            Ok(_) => Ok(Stage::Activating),\n"
+new = "            Ok(_) => Ok(Stage::Installing),\n"
+fails = ["handoff::resume"]
+
+[[mutant]]
+name = "handoff-activation-overlooked"
+what = "a coordinator computes a stage again though an activation is on record"
+crate = "coord-consensus"
+file = "handoff.rs"
+old = """
+            return Err(HandoffError::WrongTransition);
+        }
+        return Ok(Stage::Served);
+"""
+new = """
+            return Err(HandoffError::WrongTransition);
+        }
+"""
+fails = ["handoff::resume"]
+
 # The journal's frontiers and stream heads.
 
 [[mutant]]

@@ -229,7 +229,9 @@ it wrote, and that a recovery has a majority's answers before it calls
 - **Activation** takes a majority of the exact successor the certificate names,
   each with that root installed.
 - **Where to resume.** Each stage that `resume` returns is justified by the
-  records it read, as `justified` says. It returns `Stable` or `Preparing` only
+  records it read, as `justified` says, and no other stage is
+  (`theorem_one_stage`): it is `Activating` once a majority of the successor has
+  installed, and `Installing` before. It returns `Stable` or `Preparing` only
   with no fence in them. That no majority had cancelled at `Preparing`, or
   sealed at `Sealing`, holds where every stance about the transition is an old
   voter's: `seal` and `cancel` refuse the records if one is not. `cancel` also
@@ -237,10 +239,15 @@ it wrote, and that a recovery has a majority's answers before it calls
   sealed and cancelled.
 
 The theorems are of the rows a voter wrote with `record` and
-`report_terminal`, one after another. Not covered: that a row is durable before
-its stance is sent, and that the row read back is the one written, which are
-`coord-checkpoint`'s; and that the root covers the successor set, which is its
-caller's.
+`report_terminal`, one after another, so they hold across a restart only if
+`StanceLedger::recovered` is given all of the last one: the stance held, every
+transition refused before, and the terminal report. Not covered, and owed by an
+old voter's persistence and recovery: that each row is durable before its stance
+or report is sent, and is read back whole. Nothing in the workspace does this
+yet. `SealRecordV1` has the seal's transition and ballot, and not the refusals
+or the report; `coord-checkpoint` keeps the certificate, the installs and the
+activation, and a certificate does not tell what one voter reported. Nor is it
+covered that the root covers the successor set, which is its caller's.
 
 ## What is proved of the journal's frontiers
 

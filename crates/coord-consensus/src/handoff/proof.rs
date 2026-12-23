@@ -504,6 +504,44 @@ pub open spec fn installed(
         )
 }
 
+/// A majority of the successor installed `terminal_root`.
+pub open spec fn majority_installed(
+    successor: Set<ReplicaId>,
+    installs: Seq<InstallRecord>,
+    transition: Transition,
+    terminal_root: Digest32,
+) -> bool {
+    exists|installers: Set<ReplicaId>|
+        is_majority(successor, installers) && #[trigger] installed(
+            installs,
+            transition,
+            terminal_root,
+            installers,
+        )
+}
+
+/// The records name one set of installers.
+pub proof fn lemma_one_set_installed(
+    successor: Set<ReplicaId>,
+    installs: Seq<InstallRecord>,
+    transition: Transition,
+    terminal_root: Digest32,
+    installers: Set<ReplicaId>,
+)
+    requires
+        installed(installs, transition, terminal_root, installers),
+    ensures
+        majority_installed(successor, installs, transition, terminal_root) == is_majority(
+            successor,
+            installers,
+        ),
+{
+    assert forall|other: Set<ReplicaId>| #[trigger]
+        installed(installs, transition, terminal_root, other) implies other == installers by {
+        assert(other =~= installers);
+    }
+}
+
 pub proof fn lemma_installed_next(
     installs: Seq<InstallRecord>,
     read: int,
@@ -604,9 +642,11 @@ pub proof fn lemma_about(
     }
 }
 
-/// What the records must show for a coordinator to resume at `stage`. A stance
-/// of a replica that does not vote leaves nothing certified, so with one among
-/// them a coordinator may resume earlier than it could, and never later.
+/// What the records must show for a coordinator to resume at `stage`. No two
+/// stages are justified by the same records (`theorem_one_stage`) if every
+/// stance about the transition is an old voter's. `seal` and `cancel` refuse
+/// the records if one is not, and then a coordinator may be told `Sealing`
+/// though a majority sealed, or `Preparing` though a majority cancelled.
 pub open spec fn justified(
     stage: Stage,
     old: Set<ReplicaId>,
@@ -620,27 +660,65 @@ pub open spec fn justified(
     let theirs = theirs(stances, transition, old);
     let no_fence = forall|i: int|
         0 <= i < stances.len() ==> (#[trigger] stances[i]).stance != Stance::Sealed;
+    let undecided = evidence.terminal is None && evidence.activation is None;
     match stage {
-        Stage::Stable => no_fence && (cancelled || !evidence.authorized),
-        Stage::Preparing => no_fence && evidence.authorized && (theirs ==> !cancelled),
-        Stage::Sealing => fenced_by(stances, transition) && (theirs ==> !sealed),
-        Stage::TerminalRecovery => sealed && evidence.terminal is None,
-        Stage::Installing => evidence.terminal matches Some(certificate) && certificate@.transition
-            == transition && certificate@.successor == successor,
-        Stage::Activating => {
-            &&& evidence.terminal matches Some(certificate)
-            &&& certificate@.transition == transition
-            &&& certificate@.successor == successor
-            &&& exists|installers: Set<ReplicaId>|
-                is_majority(successor, installers) && #[trigger] installed(
-                    evidence.installs@,
-                    transition,
-                    certificate@.terminal_root,
-                    installers,
-                )
-        },
+        Stage::Stable => undecided && no_fence && (cancelled || !evidence.authorized),
+        Stage::Preparing => undecided && no_fence && evidence.authorized && (theirs ==> !cancelled),
+        Stage::Sealing => undecided && fenced_by(stances, transition) && (theirs ==> !sealed),
+        Stage::TerminalRecovery => undecided && sealed,
+        Stage::Installing => owed(successor, transition, evidence, false),
+        Stage::Activating => owed(successor, transition, evidence, true),
         Stage::Served => evidence.activation matches Some(activation) && activation@.transition
             == transition,
+    }
+}
+
+/// The terminal state is selected and not activated, and a majority of the
+/// successor `has_it` installed or does not.
+pub open spec fn owed(
+    successor: Set<ReplicaId>,
+    transition: Transition,
+    evidence: Evidence<'_>,
+    has_it: bool,
+) -> bool {
+    &&& evidence.activation is None
+    &&& evidence.terminal matches Some(certificate)
+    &&& certificate@.transition == transition
+    &&& certificate@.successor == successor
+    &&& has_it == majority_installed(
+        successor,
+        evidence.installs@,
+        transition,
+        certificate@.terminal_root,
+    )
+}
+
+/// A coordinator that reads the same records again resumes where it did.
+pub proof fn theorem_one_stage(
+    a: Stage,
+    b: Stage,
+    old: Set<ReplicaId>,
+    successor: Set<ReplicaId>,
+    transition: Transition,
+    evidence: Evidence<'_>,
+)
+    requires
+        theirs(evidence.stances@, transition, old),
+        justified(a, old, successor, transition, evidence),
+        justified(b, old, successor, transition, evidence),
+    ensures
+        a == b,
+{
+    let stances = evidence.stances@;
+    if certifies(old, stances, transition, Stance::Sealed) {
+        let signers = choose|signers: Set<ReplicaId>|
+            is_majority(old, signers) && #[trigger] took(
+                stances,
+                transition,
+                Stance::Sealed,
+                signers,
+            );
+        lemma_sealed_is_fenced(old, stances, transition, signers);
     }
 }
 

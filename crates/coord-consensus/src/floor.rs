@@ -617,24 +617,30 @@ impl Discovered {
     ensures r == ready@.intersect(voters@).len(),
 ))]
 fn ready_voters(ready: &BTreeSet<ReplicaId>, voters: &EpochVoters) -> usize {
-    let mut voting = BTreeSet::new();
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        lemma_none_votes(voters@);
+    }
+    let mut voting = 0;
     #[cfg_attr(verus_keep_ghost, verus_spec(iter =>
         invariant
             iter.seq().unref().to_set() == ready@,
-            btree_set_inv(&voting),
-            voting@ == iter.seq().unref().take(iter.index()).to_set().intersect(voters@),
-            iter.index() == iter.seq().len() ==> voting@ =~= ready@.intersect(voters@),
+            iter.seq().unref().no_duplicates(),
+            voting <= iter.index(),
+            iter.seq().len() == ready.len(),
+            voting == voters_in(iter.seq().unref(), iter.index(), voters@),
+            iter.index() == iter.seq().len() ==> voting == ready@.intersect(voters@).len(),
     ))]
     for voter in ready.iter() {
         #[cfg(verus_keep_ghost)]
         proof! {
-            lemma_take_next(iter.seq().unref(), iter.index());
+            lemma_one_more_votes(iter.seq().unref(), iter.index(), voters@);
         }
         if voters.is_voter(voter) {
-            voting.insert(*voter);
+            voting += 1;
         }
     }
-    voting.len()
+    voting
 }
 
 /// The floor a recovery discovers from the readiness a majority

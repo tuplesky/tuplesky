@@ -438,4 +438,51 @@ pub proof fn theorem_discovery_reaches_every_floor(
     }
 }
 
+/// How many of the first `read` of `ready` vote.
+pub open spec fn voters_in(ready: Seq<ReplicaId>, read: int, voters: Set<ReplicaId>) -> nat {
+    ready.take(read).to_set().intersect(voters).len()
+}
+
+pub proof fn lemma_none_votes(voters: Set<ReplicaId>)
+    ensures
+        forall|ready: Seq<ReplicaId>| #[trigger] voters_in(ready, 0, voters) == 0,
+        forall|ready: Seq<ReplicaId>|
+            ready.len() == 0 ==> #[trigger] ready.to_set().intersect(voters).len() == 0,
+{
+    assert forall|ready: Seq<ReplicaId>| #[trigger] voters_in(ready, 0, voters) == 0 by {
+        assert(ready.take(0).to_set().intersect(voters) =~= Set::empty());
+    }
+    assert forall|ready: Seq<ReplicaId>|
+        ready.len() == 0 implies #[trigger] ready.to_set().intersect(voters).len() == 0 by {
+        assert(ready.to_set().intersect(voters) =~= Set::empty());
+    }
+}
+
+/// One more read of `ready` is one more that votes, if it is a voter.
+pub proof fn lemma_one_more_votes(ready: Seq<ReplicaId>, read: int, voters: Set<ReplicaId>)
+    requires
+        0 <= read < ready.len(),
+        ready.no_duplicates(),
+    ensures
+        voters_in(ready, read + 1, voters) == voters_in(ready, read, voters) + if voters.contains(
+            ready[read],
+        ) {
+            1int
+        } else {
+            0
+        },
+        read + 1 == ready.len() ==> ready.take(read + 1) == ready,
+{
+    let next = ready[read];
+    let before = ready.take(read).to_set().intersect(voters);
+    let after = ready.take(read + 1).to_set().intersect(voters);
+    lemma_take_next(ready, read);
+    assert(!ready.take(read).contains(next));
+    if voters.contains(next) {
+        assert(after =~= before.insert(next));
+    } else {
+        assert(after =~= before);
+    }
+}
+
 } // verus!

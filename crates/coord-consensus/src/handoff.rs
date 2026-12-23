@@ -1157,7 +1157,13 @@ impl ActivationCertificate {
         Err(HandoffError::WrongSuccessor) => successor@ != certificate@.successor,
         Err(HandoffError::NoQuorum { have, need }) => have < need
             && need == majority_of(successor@)
-            && successor@ == certificate@.successor,
+            && successor@ == certificate@.successor
+            && !majority_installed(
+                successor@,
+                installs@,
+                certificate@.transition,
+                certificate@.terminal_root,
+            ),
         Err(why) => !(why is SealedAndCancelled),
     },
 ))]
@@ -1213,6 +1219,13 @@ pub fn activate(
     #[cfg(verus_keep_ghost)]
     proof! {
         assert(installs@.take(installs.len() as int) =~= installs@);
+        lemma_one_set_installed(
+            successor@,
+            installs@,
+            certificate@.transition,
+            certificate@.terminal_root,
+            installers@,
+        );
     }
     let need = successor.majority();
     if installers.len() < need {
