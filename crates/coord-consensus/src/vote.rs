@@ -38,7 +38,6 @@
 //!   decision is then `slow_size` durable ACCEPT copies at its ballot,
 //!   every majority of reports holds one, and selection keeps ACCEPT at
 //!   the source ballot.
-
 use alloc::collections::{BTreeMap, BTreeSet, VecDeque};
 use alloc::vec::Vec;
 
@@ -46,9 +45,22 @@ use coord_types::CommandId;
 use coord_types::identity::Digest32;
 use coord_types::ids::{Ballot, ReplicaId};
 use serde::{Deserialize, Serialize};
+#[cfg(verus_keep_ghost)]
+use vstd::prelude::*;
 
 use crate::quorum::BallotConfiguration;
 
+#[cfg(verus_keep_ghost)]
+pub mod proof;
+#[cfg(verus_keep_ghost)]
+use proof::*;
+
+#[cfg(verus_keep_ghost)]
+verus! {
+
+broadcast use laws;
+
+} // verus!
 /// A fast acknowledgement (`MFastAck`): the sender's local dependencies and
 /// its dependency-path digest for the command's keys. The leader's fast
 /// acknowledgement is the leader proposal and carries the sequence number.
@@ -109,8 +121,10 @@ pub enum Vote {
     Slow(SlowAck),
 }
 
+#[cfg_attr(verus_keep_ghost, verus_verify)]
 impl Vote {
     /// Sender.
+    #[cfg_attr(verus_keep_ghost, verus_spec(r => ensures r == sender(*self)))]
     pub const fn replica(&self) -> ReplicaId {
         match self {
             Vote::Fast(f) => f.replica,
@@ -119,6 +133,7 @@ impl Vote {
     }
 
     /// Ballot.
+    #[cfg_attr(verus_keep_ghost, verus_spec(r => ensures r == ballot_of(*self)))]
     pub const fn ballot(&self) -> Ballot {
         match self {
             Vote::Fast(f) => f.ballot,
@@ -127,6 +142,7 @@ impl Vote {
     }
 
     /// Command.
+    #[cfg_attr(verus_keep_ghost, verus_spec(r => ensures r == command_of(*self)))]
     pub const fn command(&self) -> CommandId {
         match self {
             Vote::Fast(f) => f.command,
@@ -135,6 +151,7 @@ impl Vote {
     }
 
     /// Admission the sender accepted the command under.
+    #[cfg_attr(verus_keep_ghost, verus_spec(r => ensures r == admission_of(*self)))]
     pub const fn admission(&self) -> Digest32 {
         match self {
             Vote::Fast(f) => f.admission,
@@ -206,6 +223,7 @@ impl Learned {
 }
 
 /// One ballot's acknowledgements for one command.
+#[cfg_attr(verus_keep_ghost, verus_verify)]
 #[derive(Clone, Debug)]
 pub struct VoteSet {
     config: BallotConfiguration,
@@ -216,9 +234,15 @@ pub struct VoteSet {
     admission: Option<Digest32>,
 }
 
+#[cfg_attr(verus_keep_ghost, verus_verify)]
 impl VoteSet {
     /// An empty vote set for `command` under `config`.
+    #[cfg_attr(verus_keep_ghost, verus_spec(r => ensures r@ == empty(config@, command) && r.inv()))]
     pub const fn new(config: BallotConfiguration, command: CommandId) -> Self {
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            config.lemma_valid();
+        }
         VoteSet {
             config,
             command,
@@ -231,20 +255,49 @@ impl VoteSet {
 
     /// The admission every counted vote accepted this command under,
     /// once anything has been counted.
+    #[cfg_attr(verus_keep_ghost, verus_spec(r => ensures r == self@.admission))]
     pub const fn admission(&self) -> Option<Digest32> {
         self.admission
     }
 
     /// The leader proposal, once received.
+    #[cfg_attr(verus_keep_ghost, verus_spec(r =>
+        ensures
+            (r is Some) == (self@.proposal is Some),
+            r is Some ==> *r->0 == self@.proposal->0,
+    ))]
     pub const fn proposal(&self) -> Option<&FastAck> {
         self.leader.as_ref()
     }
 
     /// Voters whose acknowledgement was counted (leader included).
+    #[cfg_attr(verus_keep_ghost, verus_spec(r =>
+        requires
+            self.inv(),
+        ensures
+            forall|v: ReplicaId| #[trigger] r@.contains(v)
+                <==> self@.acked.contains_key(v) || self@.adopted.contains(v)
+                || (self@.proposal is Some && v == self@.policy.ballot.leader),
+    ))]
     pub fn voted(&self) -> BTreeSet<ReplicaId> {
-        let mut out: BTreeSet<ReplicaId> = self.fast.keys().copied().collect();
-        out.extend(self.slow.iter().copied());
-        out.extend(self.leader.as_ref().map(|l| l.replica));
+        let mut out = self.slow.clone();
+        #[cfg_attr(verus_keep_ghost, verus_spec(iter =>
+            invariant
+                btree_set_inv(&out),
+                iter.seq().unref().to_set() == self.fast@.dom(),
+                out@ == self.slow@.union(iter.seq().unref().take(iter.index()).to_set()),
+                iter.index() == iter.seq().len() ==> out@ == self.slow@.union(self.fast@.dom()),
+        ))]
+        for replica in self.fast.keys() {
+            #[cfg(verus_keep_ghost)]
+            proof! {
+                lemma_take_next(iter.seq().unref(), iter.index());
+            }
+            out.insert(*replica);
+        }
+        if let Some(leader) = &self.leader {
+            out.insert(leader.replica);
+        }
         out
     }
 
@@ -252,17 +305,53 @@ impl VoteSet {
     /// one fast acknowledgement and one adoption acknowledgement (the
     /// prototype keeps them in separate sets); a second of the same kind
     /// is a duplicate.
+    #[cfg_attr(verus_keep_ghost, verus_spec(r =>
+        requires
+            old(self).inv(),
+        ensures
+            final(self).inv(),
+            final(self)@ == after(old(self)@, vote),
+            match r {
+                Ok(()) => refusal(old(self)@, vote) is None,
+                Err(error) => refusal(old(self)@, vote) == Some(error),
+            },
+    ))]
     pub fn add(&mut self, vote: Vote) -> Result<(), VoteError> {
-        let admission = vote.admission();
+        if let Some(refused) = self.refuses(&vote) {
+            return Err(refused);
+        }
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            lemma_counted_valid(self@, vote);
+        }
+        self.admission = Some(vote.admission());
+        match vote {
+            Vote::Fast(ack) => {
+                if ack.replica == self.config.leader() {
+                    self.leader = Some(ack);
+                } else {
+                    self.fast.insert(ack.replica, ack);
+                }
+            }
+            Vote::Slow(ack) => {
+                self.slow.insert(ack.replica);
+            }
+        }
+        Ok(())
+    }
+
+    /// Why `vote` cannot be counted, if it cannot.
+    #[cfg_attr(verus_keep_ghost, verus_spec(r => requires self.inv(), ensures r == refusal(self@, *vote)))]
+    fn refuses(&self, vote: &Vote) -> Option<VoteError> {
         if vote.command() != self.command {
-            return Err(VoteError::WrongCommand);
+            return Some(VoteError::WrongCommand);
         }
         if vote.ballot() != self.config.ballot() {
-            return Err(VoteError::WrongBallot);
+            return Some(VoteError::WrongBallot);
         }
         let replica = vote.replica();
         if !self.config.is_voter(&replica) {
-            return Err(VoteError::NotAVoter);
+            return Some(VoteError::NotAVoter);
         }
         // One command is one set of attested facts. A vote for the same
         // identity under other facts is not a second opinion about this
@@ -270,45 +359,40 @@ impl VoteSet {
         // would let a quorum form for a command no quorum agreed on.
         match self.admission {
             Some(counted) if counted != vote.admission() => {
-                return Err(VoteError::AdmissionConflict { counted });
+                return Some(VoteError::AdmissionConflict { counted });
             }
             _ => {}
         }
-        let is_leader = replica == self.config.leader();
         match vote {
+            Vote::Fast(ack) if replica == self.config.leader() => {
+                if ack.seqnum.is_none() {
+                    return Some(VoteError::MissingSequence);
+                }
+                if self.leader.is_some() {
+                    return Some(VoteError::Duplicate);
+                }
+            }
             Vote::Fast(ack) => {
-                if is_leader {
-                    if ack.seqnum.is_none() {
-                        return Err(VoteError::MissingSequence);
-                    }
-                    if self.leader.is_some() {
-                        return Err(VoteError::Duplicate);
-                    }
-                    self.leader = Some(ack);
-                } else {
-                    if ack.seqnum.is_some() {
-                        return Err(VoteError::ForgedProposal);
-                    }
-                    if !self.config.fast_eligible(&replica) {
-                        return Err(VoteError::NotInFastSet);
-                    }
-                    if self.fast.contains_key(&replica) {
-                        return Err(VoteError::Duplicate);
-                    }
-                    self.fast.insert(replica, ack);
+                if ack.seqnum.is_some() {
+                    return Some(VoteError::ForgedProposal);
+                }
+                if !self.config.fast_eligible(&replica) {
+                    return Some(VoteError::NotInFastSet);
+                }
+                if self.fast.contains_key(&replica) {
+                    return Some(VoteError::Duplicate);
                 }
             }
             // The leader's own adoption counts like anyone's: it says the
             // leader's acceptance row is durable, which its proposal does
             // not (task-d19).
             Vote::Slow(_) => {
-                if !self.slow.insert(replica) {
-                    return Err(VoteError::Duplicate);
+                if self.slow.contains(&replica) {
+                    return Some(VoteError::Duplicate);
                 }
             }
         }
-        self.admission = Some(admission);
-        Ok(())
+        None
     }
 
     /// The conservative slow predicate only (task-24 learner): the leader
@@ -322,18 +406,28 @@ impl VoteSet {
     /// member's PRE-ACCEPT nor the leader's proposal row is. The leader
     /// counts once its own adoption, published when its acceptance row is
     /// durable, has arrived.
+    #[cfg_attr(verus_keep_ghost, verus_spec(r =>
+        ensures
+            (r is Some) == self@.learned_slow(),
+            r is Some ==> r->0 is Slow && deps_of(r->0)@ == self@.proposal->0.deps@,
+    ))]
     pub fn learned_slow(&self) -> Option<Learned> {
         let leader = self.leader.as_ref()?;
-        self.learned_slow_by().map(|_| Learned::Slow {
+        self.learned_slow_by()?;
+        Some(Learned::Slow {
             deps: leader.deps.clone(),
         })
     }
 
     /// [`VoteSet::learned_slow`]'s path, without cloning the
     /// dependencies.
+    #[cfg_attr(verus_keep_ghost, verus_spec(r => ensures r == (if self@.learned_slow() { Some(LearnedBy::Slow) } else { None })))]
     pub fn learned_slow_by(&self) -> Option<LearnedBy> {
         self.leader.as_ref()?;
-        (self.slow.len() >= self.config.slow_size()).then_some(LearnedBy::Slow)
+        if self.slow.len() < self.config.slow_size() {
+            return None;
+        }
+        Some(LearnedBy::Slow)
     }
 
     /// Whether `replica` has acknowledged the leader's proposal of this
@@ -344,15 +438,28 @@ impl VoteSet {
     /// it when the payload arrives, with no sequence number, before and
     /// independently of any proposal, so it is no evidence that the
     /// proposal ever reached that follower (task-d07).
+    #[cfg_attr(verus_keep_ghost, verus_spec(r =>
+        requires self.inv(),
+        ensures r == self@.adopted.contains(*replica),
+    ))]
     pub fn adopted_by(&self, replica: &ReplicaId) -> bool {
         self.slow.contains(replica)
     }
 
     /// The learning predicate over the counted votes. Fast learning is
     /// preferred when both hold; both need the leader proposal.
+    #[cfg_attr(verus_keep_ghost, verus_spec(r =>
+        requires
+            self.inv(),
+        ensures
+            (r is Some) == (self@.learned() is Some),
+            r is Some ==> (r->0 is Fast) == self@.learned_fast(),
+            r is Some ==> deps_of(r->0)@ == self@.proposal->0.deps@,
+    ))]
     pub fn learned(&self) -> Option<Learned> {
+        let by = self.learned_by()?;
         let deps = self.leader.as_ref()?.deps.clone();
-        self.learned_by().map(|by| match by {
+        Some(match by {
             LearnedBy::Fast => Learned::Fast { deps },
             LearnedBy::Slow => Learned::Slow { deps },
         })
@@ -360,19 +467,41 @@ impl VoteSet {
 
     /// [`VoteSet::learned`]'s path, without cloning the dependencies:
     /// what the learner asks of every command at ACCEPT on each pass.
+    #[cfg_attr(verus_keep_ghost, verus_spec(r =>
+        requires self.inv(),
+        ensures r == self@.learned(),
+    ))]
     pub fn learned_by(&self) -> Option<LearnedBy> {
         let leader = self.leader.as_ref()?;
-        let agreeing_paths = self
-            .fast
-            .values()
-            .filter(|a| a.path == leader.path && same_set(&a.deps, &leader.deps))
-            .count();
-        if agreeing_paths + 1 >= self.config.fast_size() {
+        let mut agreeing = 0;
+        #[cfg_attr(verus_keep_ghost, verus_spec(iter =>
+            invariant
+                self@.proposal == Some(*leader),
+                iter.seq().len() == self.fast.len(),
+                counts(self@, iter.seq(), iter.index(), agreeing as int),
+        ))]
+        for (_replica, ack) in self.fast.iter() {
+            #[cfg(verus_keep_ghost)]
+            proof! {
+                lemma_counts_next(self@, iter.seq(), iter.index(), agreeing as int);
+            }
+            if ack.path == leader.path && same_set(&ack.deps, &leader.deps) {
+                agreeing += 1;
+            }
+        }
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            lemma_fast_size(self@.policy);
+        }
+        // The leader's proposal is the acknowledgement that is left.
+        if agreeing >= self.config.fast_size() - 1 {
             return Some(LearnedBy::Fast);
         }
         self.learned_slow_by()
     }
+}
 
+impl VoteSet {
     /// Why the fast predicate fails over the votes counted so far
     /// (task-d62), or `None` with no leader proposal to compare with.
     ///
@@ -518,14 +647,84 @@ impl MissedLog {
 /// allocates nothing; only long ones in another order are built into sets
 /// (task-d60, step 4: the learner compares every fast acknowledgement's
 /// dependencies with the leader's on each pass).
+#[cfg_attr(verus_keep_ghost, verus_spec(r => ensures r == (a@.to_set() == b@.to_set())))]
 pub fn same_set(a: &[CommandId], b: &[CommandId]) -> bool {
     if a == b {
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            assert(a@ =~= b@);
+        }
         return true;
     }
-    if a.len() <= 16 && b.len() <= 16 {
-        return a.iter().all(|x| b.contains(x)) && b.iter().all(|y| a.contains(y));
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        assert(a@.to_set() == b@.to_set() <==> a@.to_set().subset_of(b@.to_set())
+            && b@.to_set().subset_of(a@.to_set())) by {
+            if a@.to_set().subset_of(b@.to_set()) && b@.to_set().subset_of(a@.to_set()) {
+                assert(a@.to_set() =~= b@.to_set());
+            }
+        }
     }
-    let a: BTreeSet<&CommandId> = a.iter().collect();
-    let b: BTreeSet<&CommandId> = b.iter().collect();
-    a == b
+    within(a, b) && within(b, a)
+}
+
+/// Whether every command of `a` is in `b`.
+#[cfg_attr(verus_keep_ghost, verus_spec(r => ensures r == a@.to_set().subset_of(b@.to_set())))]
+fn within(a: &[CommandId], b: &[CommandId]) -> bool {
+    if b.len() <= 16 {
+        #[cfg_attr(verus_keep_ghost, verus_spec(iter =>
+            invariant
+                iter.seq().unref() == a@,
+                forall|i: int| 0 <= i < iter.index() ==> b@.contains(#[trigger] a@[i]),
+        ))]
+        for x in a {
+            #[cfg(verus_keep_ghost)]
+            proof! {
+                assert(a@[iter.index()] == *x);
+                assert(a@.to_set().contains(*x));
+            }
+            if !b.contains(x) {
+                return false;
+            }
+        }
+        return true;
+    }
+    let mut known: BTreeSet<&CommandId> = BTreeSet::new();
+    #[cfg_attr(verus_keep_ghost, verus_spec(iter =>
+        invariant
+            iter.seq().unref() == b@,
+            btree_set_inv(&known),
+            forall|y: &CommandId| #[trigger] known@.contains(y)
+                <==> b@.take(iter.index()).to_set().contains(*y),
+    ))]
+    for y in b {
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            lemma_take_next(b@, iter.index());
+            assert(b@[iter.index()] == *y);
+        }
+        known.insert(y);
+    }
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        assert(b@.take(b@.len() as int) =~= b@);
+    }
+    #[cfg_attr(verus_keep_ghost, verus_spec(iter =>
+        invariant
+            iter.seq().unref() == a@,
+            btree_set_inv(&known),
+            forall|y: &CommandId| #[trigger] known@.contains(y) <==> b@.contains(*y),
+            forall|i: int| 0 <= i < iter.index() ==> b@.contains(#[trigger] a@[i]),
+    ))]
+    for x in a {
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            assert(a@[iter.index()] == *x);
+            assert(a@.to_set().contains(*x));
+        }
+        if !known.contains(&x) {
+            return false;
+        }
+    }
+    true
 }

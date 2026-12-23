@@ -70,6 +70,42 @@ pub proof fn lemma_ordered_by<T: Ord, K: Ord>(key: spec_fn(T) -> K)
     }
 }
 
+/// One more read of a sequence.
+pub proof fn lemma_take_push<T>(all: Seq<T>, read: int)
+    requires
+        0 <= read < all.len(),
+    ensures
+        all.take(read + 1) == all.take(read).push(all[read]),
+        read + 1 == all.len() ==> all.take(read + 1) == all,
+{
+    assert(all.take(read + 1) =~= all.take(read).push(all[read]));
+    if read + 1 == all.len() {
+        assert(all.take(read + 1) =~= all);
+    }
+}
+
+/// One more read of a sequence, as the set of what is read.
+pub proof fn lemma_take_next<T>(all: Seq<T>, read: int)
+    requires
+        0 <= read < all.len(),
+    ensures
+        all.take(read + 1).to_set() == all.take(read).to_set().insert(all[read]),
+        read + 1 == all.len() ==> all.take(read + 1) == all,
+{
+    let now = all.take(read);
+    assert(all.take(read + 1) =~= now.push(all[read]));
+    assert(now.push(all[read]).to_set() =~= now.to_set().insert(all[read])) by {
+        assert(now.push(all[read])[read] == all[read]);
+        assert forall|x: T| now.contains(x) implies #[trigger] now.push(all[read]).contains(x) by {
+            let i = choose|i: int| 0 <= i < now.len() && now[i] == x;
+            assert(now.push(all[read])[i] == x);
+        }
+    }
+    if read + 1 == all.len() {
+        assert(all.take(read + 1) =~= all);
+    }
+}
+
 } // verus!
 /// serde's traits without their derive, whose code Verus would try to prove.
 #[doc(hidden)]
@@ -92,6 +128,35 @@ macro_rules! verus_serde {
                 unimplemented!()
             }
         }
+    };
+}
+
+/// `Debug` without its derive, for a type with a ghost field, which has none.
+#[doc(hidden)]
+#[macro_export]
+macro_rules! verus_debug {
+    ($type:ty) => {
+        impl core::fmt::Debug for $type {
+            fn fmt(&self, _: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+                unimplemented!()
+            }
+        }
+    };
+}
+
+/// `==` without its derive, for a type with a field whose `==` Verus has no
+/// contract of: no proved code can compare two.
+#[doc(hidden)]
+#[macro_export]
+macro_rules! verus_partial_eq {
+    ($type:ty) => {
+        impl PartialEq for $type {
+            fn eq(&self, _: &Self) -> bool {
+                unimplemented!()
+            }
+        }
+
+        impl Eq for $type {}
     };
 }
 

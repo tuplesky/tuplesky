@@ -3072,6 +3072,25 @@ The bounded harness also checks `is_durable` against the set of `JournalDurable`
 - **Size.** 542 lines of proof for 323 lines of code, 1.7 to 1: these are checks and wrappers, not protocol state. The decoders and formatters beside them, 214 lines, have no proof and are not counted. The two crates take 483 checks, 18 seconds on 4 cores.
 - **Two changes to the code, neither to what it does.** `Ballot::compare_same_epoch` matches where it passed a closure, and `EstablishedResult`'s `clone` is written out, since a derive cannot show that the copy keeps the invariant.
 
+**V2b, quorums, phases and votes (Dec 22).** The first three modules of `coord-consensus`.
+- **Quorums.** That every ballot configuration keeps the quorum rules is a type invariant. Two majorities share a voter and two fast quorums share a majority, for any number of voters; the tests check three and five.
+- **Votes.** Whatever the run of votes, a fast decision has a whole fast quorum behind it that agrees with the leader's path and dependencies, and a slow one a majority that adopted its order, one of which any majority recovery reads. Two rules that were each a bug once are mutants the proof rejects: the leader counted with no adoption (task-d19), and a path compared without its dependencies (task-d34).
+- **Size.** 1,173 lines of proof for 517 lines of code, 2.3 to 1. The counts that explain a slow decision, 66 lines, are left out: they decide nothing.
+- **What the source paid.** Iterator chains became loops, `add` decides whether to refuse before it changes anything, and the C1 fast size is written so that it cannot overflow. No answer changes.
+
+**V2b, the graph (Dec 22).**
+- **Digests.** The plan said "collision resistance as an axiom". An axiom that BLAKE3 has no collisions is false, and a proof could derive anything from it, so each theorem ends in "or here is a collision".
+- **The path log.** Each function is proved equal to a specification of the log, so task-d67's and task-d68's rules are stated once and every caller can rest on them.
+- **Closures.** The traversal finds exactly the reachable commands, in steps of any budget.
+- **Size.** 1,400 lines of proof for 290 lines of code, 4.8 to 1. The traversal takes a third of it.
+- **What the source paid.** `anchored_path` sorts with a `BTreeSet`, the iterator chains are loops, and `step` takes an `Fn`, which every caller passes. No digest changes.
+
+**V2b, ballots (Dec 22).**
+- **A rule that rested on the journal's order.** A new ballot was compared with the last promise in flight, which is the highest one only if rows complete in the order they were queued. With 6 in flight and 7 already durable, a ballot between them passed, and its row would have lowered the durable promise. Today's journal reports rows in order, so no daemon could reach it. The ballot is now compared with the highest promise, and a test has the case.
+- **Size.** 683 lines of proof for 449 lines of code, 1.5 to 1.
+
+**Mutants (Dec 22).** Those that change the bodies of different functions share one copy of the crate, since Verus proves a function from its own body and the contracts of the rest. The 82 take a little over a minute on 4 cores, a quarter of what they took one at a time.
+
 **Review boundary:** Ring 1's modules and their specs. No change to messages, rows or the source rule.
 
 <a id="task-d139"></a>

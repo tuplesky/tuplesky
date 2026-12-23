@@ -115,6 +115,7 @@
 #![forbid(unsafe_code)]
 #![no_std]
 #![warn(missing_docs)]
+#![cfg_attr(verus_keep_ghost, feature(proc_macro_hygiene))]
 extern crate alloc;
 
 pub mod ballot;
@@ -141,6 +142,8 @@ pub mod role;
 pub mod rows;
 pub mod speculation;
 pub mod summary;
+#[cfg(verus_keep_ghost)]
+pub mod trusted;
 pub mod vote;
 
 pub use ballot::{

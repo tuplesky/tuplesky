@@ -220,8 +220,12 @@ impl CommandId {
     pub fn from_canonical(retry_key: &RetryKey, canonical: &[u8]) -> Self {
         CommandId(HashDomain::CommandId.digest(&[&retry_key.canonical_bytes(), canonical]))
     }
+}
 
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+impl CommandId {
     /// Borrow the raw digest bytes.
+    #[cfg_attr(verus_keep_ghost, verus_spec(r => ensures *r == self.0.0))]
     pub const fn as_bytes(&self) -> &[u8; 32] {
         &self.0.0
     }

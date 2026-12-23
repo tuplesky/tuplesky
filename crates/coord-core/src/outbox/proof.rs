@@ -7,6 +7,8 @@ pub use vstd::std_specs::iter::IteratorSpec;
 
 use super::*;
 
+coord_types::verus_debug!(Outbox);
+
 verus! {
 
 pub broadcast group laws {
