@@ -23,6 +23,7 @@ bounded checks beside them, with Kani, are in [kani.md](kani.md).
 | [`vote/proof.rs`](../crates/coord-consensus/src/vote/proof.rs) | What a vote set counts, and what it may learn from it. |
 | [`graph/proof.rs`](../crates/coord-consensus/src/graph/proof.rs) | What a path digest is evidence of, the path log, and closures; [`trusted.rs`](../crates/coord-consensus/src/trusted.rs) is what they assume of the hash. |
 | [`ballot/proof.rs`](../crates/coord-consensus/src/ballot/proof.rs) | What a replica promised, and what it may still admit. |
+| `feature`, `replay`, `speculation`, `learner` and `catch_up`, each with a `proof.rs` | What each decides alone, without the command table. |
 
 ## What is proved of the identifiers
 
@@ -159,6 +160,41 @@ the theorem asks of the table; and `remaining`, a count.
 Not covered: the encoded rows and frames, which are the codec's. The proved
 functions take them as closures, and `seal`, `on_new_leader`, `refusal` and
 `promise_again` pass the real ones.
+
+## What is proved of features, replay, speculation, learning and catch-up
+
+- **Features.** A ledger holds only what a voter of its epoch reported for that
+  epoch, and a report that withdraws support is refused. A feature activates
+  only with every voter's support, and that support lasts
+  (`theorem_active_is_supported`). A binary is admitted exactly when it
+  supports all that is active.
+- **Replay.** What a replica publishes again is all that may be repeated of what
+  it kept, in order, and nothing else: the same bytes, held to the same
+  requirements, of the ballot it is in, and from a batch that is durable and did
+  not fail. A refusal means that nothing kept may be repeated, and says why the
+  first was not. Not covered: which commands `EvidenceStore` keeps, and the
+  count of repairs with its refusal, `TooMany`.
+- **Speculation.** A request is for the first proposal with no outcome, at the
+  position it takes once those before it execute. A release walks the proposals
+  it is given and stops at the first that its caller does not call committed; it
+  releases nothing twice, in one walk or over several. Each result says that it
+  is speculative, and a walk marks just what it returns, so one that fails marks
+  nothing. What was released stays, whatever is recorded for the command after,
+  for `reconcile` to compare, which refuses another position or digest.
+  A result therefore leaves only with its whole prefix committed
+  (`theorem_released_with_its_prefix`), as long as the leader keeps its side:
+  the proposals are its unexecuted ones in order, from an iterator that keeps
+  the iterator laws, and it calls committed only what is. Not covered: that
+  side, and that the prefix an outcome was computed on is the one it executes
+  after. Both are Ring 2's.
+- **Learning.** A forced slow path never takes the fast predicate. Results are
+  sealed at one position after another, and each says which path learned it.
+  The scan of the command table is Ring 2's.
+- **Catch-up.** `SinceBoot` keeps what a replica executed since it booted only
+  if it was restored, and says that something is still to be compared as long as
+  it holds anything. Not covered: that a donor confirmed what it lets go. The
+  follower decides that, and gives up the comparison when a page has no row it
+  can use. Its pages are Ring 2's.
 
 ## How the source is written
 

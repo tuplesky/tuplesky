@@ -2635,8 +2635,9 @@ impl Leader {
             .map(|(_, c)| *c);
         let released = gate.release(&mut self.speculation, walk);
         // Every unexecuted proposal before the last one taken was
-        // released; the last one too, if the walk went past it.
-        if let Some((seqnum, c)) = last.get() {
+        // released; the last one too, if the walk went past it. A walk that
+        // failed released none, so the next one starts where it did.
+        if let (Ok(_), Some((seqnum, c))) = (&released, last.get()) {
             self.release_from = if self.speculation.released(&c) {
                 seqnum.saturating_add(1)
             } else {
@@ -4954,6 +4955,36 @@ mod tests {
         again.seqnum = first + 1;
         leader.put_proposal(again);
         assert_eq!(leader.release_from, first + 1);
+    }
+
+    /// #435 review: a walk that failed released nothing, so the next one
+    /// starts where it did.
+    #[test]
+    fn a_failed_release_is_walked_again() {
+        let mut leader = booted();
+        let [a, b] = [1, 2].map(|n| {
+            let (frame, c) = request(n);
+            let _ = leader.propose(&frame, None);
+            c
+        });
+        let outcome =
+            |command: CommandId, position: u64, prefix: Vec<CommandId>| TentativeOutcome {
+                command,
+                position: ExecutionPosition::new(position).unwrap(),
+                revision: None,
+                result_digest: Digest32([3; 32]),
+                response: vec![3],
+                prefix,
+            };
+        assert!(leader.speculated(outcome(a, 1, Vec::new())).is_empty());
+        assert!(leader.speculated(outcome(b, 2, vec![b])).is_empty());
+        for c in [a, b] {
+            leader.table.commit(c).unwrap();
+        }
+        let from = leader.release_from;
+        assert!(leader.release_ready().is_empty());
+        assert_eq!(leader.release_from, from);
+        assert_eq!(leader.speculated(outcome(b, 2, vec![a])).len(), 2);
     }
 
     /// task-d110 at the leader: the leader's `forget_history` asks the

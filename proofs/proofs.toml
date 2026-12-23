@@ -34,6 +34,17 @@ measured = [
     { file = "crates/coord-consensus/src/ballot.rs" },
     { file = "crates/coord-consensus/src/ballot/proof.rs" },
     { file = "crates/coord-consensus/src/handoff/proof.rs" },
+    { file = "crates/coord-types/src/formats/proof.rs" },
+    { file = "crates/coord-consensus/src/feature.rs" },
+    { file = "crates/coord-consensus/src/feature/proof.rs" },
+    { file = "crates/coord-consensus/src/replay.rs", unproved = ["EvidenceStore"] },
+    { file = "crates/coord-consensus/src/replay/proof.rs" },
+    { file = "crates/coord-consensus/src/speculation.rs", unproved = ["ReleaseGate"] },
+    { file = "crates/coord-consensus/src/speculation/proof.rs" },
+    { file = "crates/coord-consensus/src/learner.rs" },
+    { file = "crates/coord-consensus/src/learner/proof.rs" },
+    { file = "crates/coord-consensus/src/catch_up.rs", unproved = ["CatchUp"] },
+    { file = "crates/coord-consensus/src/catch_up/proof.rs" },
 ]
 
 # Durability: the floors answer as the set of completed barriers does.
@@ -916,3 +927,401 @@ file = "ballot.rs"
 old = "            if self.is_fenced() {\n"
 new = "            if false {\n"
 fails = ["ballot::BallotState::on_storage"]
+
+# Features: what is active was reported by every voter of the epoch.
+
+[[mutant]]
+name = "feature-report-of-another-epoch"
+what = "a report of another epoch counts towards activation in this one"
+crate = "coord-consensus"
+file = "feature.rs"
+old = "        if report.epoch != self.epoch {\n"
+new = "        if false {\n"
+fails = ["feature::SupportLedger::record"]
+
+[[mutant]]
+name = "feature-report-of-a-learner"
+what = "a report of a replica that is no voter of the epoch is recorded"
+crate = "coord-consensus"
+file = "feature.rs"
+old = """
+        if !self.voters.is_voter(&report.voter) {
+            return Err(SupportError::NotAVoter);
+        }
+"""
+new = ""
+fails = ["feature::SupportLedger::record"]
+
+[[mutant]]
+name = "feature-support-withdrawn"
+what = "a voter reports less than it did, and what it withdrew may be active"
+crate = "coord-consensus"
+file = "feature.rs"
+old = "                return Err(SupportError::Withdrawn { feature: *feature });\n"
+new = ""
+fails = ["feature::SupportLedger::record"]
+
+[[mutant]]
+name = "feature-unreported-voter-supports"
+what = "a voter that has reported nothing counts as supporting everything"
+crate = "coord-consensus"
+file = "feature.rs"
+old = "                None => false,\n"
+new = "                None => true,\n"
+fails = ["feature::SupportLedger::missing"]
+
+[[mutant]]
+name = "feature-active-without-all"
+what = "a feature activates with voters missing"
+crate = "coord-consensus"
+file = "feature.rs"
+old = "        if !missing.is_empty() {\n"
+new = "        if false {\n"
+fails = ["feature::ActiveFeatures::activate"]
+
+[[mutant]]
+name = "feature-active-in-another-epoch"
+what = "an activation for one epoch is judged by the reports of another"
+crate = "coord-consensus"
+file = "feature.rs"
+old = "        if ledger.epoch() != epoch {\n"
+new = "        if false {\n"
+fails = ["feature::ActiveFeatures::activate"]
+
+[[mutant]]
+name = "feature-admits-the-unsupported"
+what = "a binary that lacks an active feature is admitted"
+crate = "coord-consensus"
+file = "feature.rs"
+old = """
+        if missing.is_empty() {
+            Ok(())
+"""
+new = """
+        if true {
+            Ok(())
+"""
+fails = ["feature::ActiveFeatures::admits"]
+
+# Replay: what is published again was published, in this ballot, and is durable.
+
+[[mutant]]
+name = "replay-of-another-ballot"
+what = "evidence of a ballot the replica has left is published again"
+crate = "coord-consensus"
+file = "replay.rs"
+old = """
+        let why = if e.ballot != ballot {
+            ReplayRefusal::BallotMoved
+        } else if outbox"""
+new = "        let why = if outbox"
+fails = ["replay::again"]
+
+[[mutant]]
+name = "replay-of-a-failed-batch"
+what = "evidence whose batch failed is published again"
+crate = "coord-consensus"
+file = "replay.rs"
+old = """
+        } else if outbox.is_failed(&e.barrier) {
+            ReplayRefusal::BatchFailed
+"""
+new = ""
+fails = ["replay::again"]
+
+[[mutant]]
+name = "replay-before-durable"
+what = "evidence is published again before its batch is durable"
+crate = "coord-consensus"
+file = "replay.rs"
+old = """
+        } else if !outbox.is_durable(&e.barrier) {
+            ReplayRefusal::NotYetDurable
+"""
+new = ""
+fails = ["replay::again"]
+
+[[mutant]]
+name = "replay-without-its-requirements"
+what = "what is published again waits for nothing"
+crate = "coord-consensus"
+file = "replay.rs"
+old = "                requires: e.requires.clone(),\n"
+new = "                requires: Vec::new(),\n"
+fails = ["replay::again"]
+
+[[mutant]]
+name = "replay-of-the-first-only"
+what = "the second publication that may be repeated is left out"
+crate = "coord-consensus"
+file = "replay.rs"
+old = """
+            sends.push(send);
+            continue;
+"""
+new = """
+            sends.push(send);
+            break;
+"""
+fails = ["replay::again"]
+
+[[mutant]]
+name = "replay-refusal-of-another"
+what = "a refusal says why the last publication is not repeated, not the first"
+crate = "coord-consensus"
+file = "replay.rs"
+old = """
+        if refused.is_none() {
+            refused = Some(why);
+        }
+"""
+new = "        refused = Some(why);\n"
+fails = ["replay::again"]
+
+[[mutant]]
+name = "replay-keeps-the-old-ones"
+what = "the newest publication is dropped when a third is kept"
+crate = "coord-consensus"
+file = "replay.rs"
+old = "        kept.remove(0);\n"
+new = "        kept.pop();\n"
+fails = ["replay::keep"]
+
+# Speculation: a tentative result is released only behind a committed prefix.
+
+[[mutant]]
+name = "speculation-past-a-gap"
+what = "a request skips a proposal whose outcome was declined"
+crate = "coord-consensus"
+file = "speculation.rs"
+old = """
+            if self.declined.contains(c) || prefix.len() >= self.bound {
+                return None;
+            }
+"""
+new = """
+            if self.declined.contains(c) {
+                continue;
+            }
+            if prefix.len() >= self.bound {
+                return None;
+            }
+"""
+fails = ["speculation::Speculation::next_request"]
+
+[[mutant]]
+name = "speculation-past-its-bound"
+what = "a request is made with the bound reached"
+crate = "coord-consensus"
+file = "speculation.rs"
+old = "self.declined.contains(c) || prefix.len() >= self.bound {"
+new = "self.declined.contains(c) {"
+fails = ["speculation::Speculation::next_request"]
+
+[[mutant]]
+name = "speculation-at-the-frontier"
+what = "a request takes the position of the last executed command"
+crate = "coord-consensus"
+file = "speculation.rs"
+old = "                .checked_add(prefix.len() as u64 + 1)?;\n"
+new = "                .checked_add(prefix.len() as u64)?;\n"
+fails = ["speculation::Speculation::next_request"]
+
+[[mutant]]
+name = "speculation-released-uncommitted"
+what = "a tentative result is released though its command is not committed"
+crate = "coord-consensus"
+file = "speculation.rs"
+old = """
+        if !committed(&c) {
+            return Ok(out);
+        }
+"""
+new = ""
+fails = ["speculation::release"]
+
+[[mutant]]
+name = "speculation-released-past-a-gap"
+what = "the walk goes on past a proposal that is not committed"
+crate = "coord-consensus"
+file = "speculation.rs"
+old = """
+        if !committed(&c) {
+            return Ok(out);
+        }
+"""
+new = """
+        if !committed(&c) {
+            continue;
+        }
+"""
+fails = ["speculation::release"]
+
+[[mutant]]
+name = "speculation-failure-keeps-marks"
+what = "a walk that fails leaves the results it drops marked as released"
+crate = "coord-consensus"
+file = "speculation.rs"
+old = "                unmark(speculation, &out);\n"
+new = ""
+fails = ["speculation::release"]
+
+[[mutant]]
+name = "speculation-released-as-final"
+what = "the gate calls a tentative result a final one"
+crate = "coord-consensus"
+file = "speculation.rs"
+old = "ReleasedResult::from_gate(established, response, true)"
+new = "ReleasedResult::from_gate(established, response, false)"
+fails = ["speculation::release"]
+
+[[mutant]]
+name = "speculation-released-twice"
+what = "a result released before is released again"
+crate = "coord-consensus"
+file = "speculation.rs"
+old = """
+        if speculation.released.contains(&c) {
+            continue;
+        }
+"""
+new = ""
+fails = ["speculation::release"]
+
+[[mutant]]
+name = "speculation-released-twice-at-once"
+what = "one walk releases a result two times"
+crate = "coord-consensus"
+file = "speculation.rs"
+old = "        out.push(result);\n"
+new = """
+        out.push(result);
+        let t = speculation.outcomes.get(&c).unwrap();
+        let again = EstablishedResult::establish(EstablishmentEvidence {
+            command: c,
+            epoch: ballot.0,
+            ballot: ballot.1,
+            position: t.position,
+            closed_predecessors: t.prefix.clone(),
+            result_digest: t.result_digest,
+            revision: t.revision,
+            fast_path: fast(&c),
+        })?;
+        out.push(ReleasedResult::from_gate(again, t.response.clone(), true));
+"""
+fails = ["speculation::release"]
+
+[[mutant]]
+name = "speculation-released-outcome-replaced"
+what = "an outcome recorded after the release takes the place of the released one"
+crate = "coord-consensus"
+file = "speculation.rs"
+old = """
+        if self.released.contains(&outcome.command) {
+            return;
+        }
+"""
+new = ""
+fails = ["speculation::Speculation::record"]
+
+[[mutant]]
+name = "speculation-release-unmarked"
+what = "a release is not kept, so its result is never compared with what executes"
+crate = "coord-consensus"
+file = "speculation.rs"
+old = "        speculation.released.insert(c);\n"
+new = ""
+fails = ["speculation::release"]
+
+[[mutant]]
+name = "speculation-digest-not-compared"
+what = "a released result is compared by its position alone"
+crate = "coord-consensus"
+file = "speculation.rs"
+old = "(t.position != position || t.result_digest != result_digest)"
+new = "(t.position != position)"
+fails = ["speculation::Speculation::reconcile"]
+
+[[mutant]]
+name = "speculation-mark-left"
+what = "a command that is forgotten stays marked as released"
+crate = "coord-consensus"
+file = "speculation.rs"
+old = "        self.released.remove(command);\n"
+new = ""
+fails = ["speculation::Speculation::forget"]
+
+# Learner and catch-up.
+
+[[mutant]]
+name = "learner-slow-only-is-full"
+what = "a forced slow path takes the fast predicate"
+crate = "coord-consensus"
+file = "learner.rs"
+old = "        LearningMode::SlowOnly => votes.learned_slow_by(),\n"
+new = "        LearningMode::SlowOnly => votes.learned_by(),\n"
+fails = ["learner::learned_in_mode"]
+
+[[mutant]]
+name = "learner-executes-anywhere"
+what = "an outcome at a position that is not the next one is taken"
+crate = "coord-consensus"
+file = "learner.rs"
+old = """
+        if got != expected {
+            return Err(LearnError::PositionMismatch { expected, got });
+        }
+"""
+new = ""
+fails = ["learner::Learner::next_position"]
+
+[[mutant]]
+name = "learner-stands-still"
+what = "the execution frontier does not move, and two results seal at one position"
+crate = "coord-consensus"
+file = "learner.rs"
+old = "        self.executed_through = position;\n"
+new = ""
+fails = ["learner::Learner::execute"]
+
+[[mutant]]
+name = "learner-says-slow"
+what = "a result the fast predicate learned is sealed as slow"
+crate = "coord-consensus"
+file = "learner.rs"
+old = """
+            fast_path,
+        })
+"""
+new = """
+            fast_path: !fast_path,
+        })
+"""
+fails = ["learner::Learner::execute"]
+
+[[mutant]]
+name = "catch-up-unexpected-kept"
+what = "an execution that no donor was asked about is kept for one"
+crate = "coord-consensus"
+file = "catch_up.rs"
+old = "self.from.is_some() && self.expected.remove(&command)"
+new = "self.from.is_some()"
+fails = ["catch_up::SinceBoot::note"]
+
+[[mutant]]
+name = "catch-up-forgets-the-restored"
+what = "a boot that restored commits compares nothing"
+crate = "coord-consensus"
+file = "catch_up.rs"
+old = "            from: if expected.is_empty() {\n"
+new = "            from: if true {\n"
+fails = ["catch_up::SinceBoot::at"]
+
+[[mutant]]
+name = "catch-up-done-too-soon"
+what = "executions that no donor has confirmed are not waited for"
+crate = "coord-consensus"
+file = "catch_up.rs"
+old = "        !self.expected.is_empty() || !self.outcomes.is_empty()\n"
+new = "        !self.expected.is_empty()\n"
+fails = ["catch_up::SinceBoot::waiting"]
