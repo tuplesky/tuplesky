@@ -89,23 +89,23 @@ def assignments(text: str) -> tuple[dict, list[str]]:
     return found, twice
 
 
+def cfg_sections(text: str):
+    """A TLC configuration's sections, as (keyword, body) in order, with
+    comments out: one reading for every check of a configuration."""
+    text = strip_comments(text)
+    return zip(re.findall(CFG_KEYWORDS, text), re.split(CFG_KEYWORDS, text)[1:])
+
+
 def cfg_settings(text: str) -> tuple[dict, list[str]]:
     """A TLC configuration's active constant assignments (comments out)."""
-    text = strip_comments(text)
-    sections = re.split(CFG_KEYWORDS, text)
-    heads = re.findall(CFG_KEYWORDS, text)
-    body = " ".join(part for head, part in zip(heads, sections[1:]) if head.startswith("CONSTANT"))
-    return assignments(body)
+    return assignments(" ".join(body for head, body in cfg_sections(text) if head.startswith("CONSTANT")))
 
 
 def cfg_invariants(text: str) -> list[str]:
     """A TLC configuration's invariants, in the order TLC checks them
     (comments out)."""
-    text = strip_comments(text)
-    sections = re.split(CFG_KEYWORDS, text)
-    heads = re.findall(CFG_KEYWORDS, text)
-    return [name for head, part in zip(heads, sections[1:]) if head.startswith("INVARIANT")
-            for name in re.findall(r"\w+", part)]
+    return [name for head, body in cfg_sections(text) if head.startswith("INVARIANT")
+            for name in re.findall(r"\w+", body)]
 
 
 def apalache_settings(module_text: str, cinit: str) -> tuple[dict, list[str]]:

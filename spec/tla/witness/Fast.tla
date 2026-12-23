@@ -172,7 +172,7 @@ Px720 ==
      ed |-> [d \in 1..3 |-> IF d = 2 THEN {3} ELSE {}],
      ep |-> [d \in 1..3 |-> IF d = 2 THEN <<6>> ELSE <<>>],
      fb |-> {}, hu |-> {1},
-     mph |-> [d \in 1..3 |-> IF d = 1 THEN PRE ELSE IF d = 2 THEN ACC ELSE NONE],
+     mph |-> [d \in 1..3 |-> IF d \in {1, 2} THEN PRE ELSE NONE],
      md |-> [d \in 1..3 |-> IF d = 2 THEN {1} ELSE {}],
      mp |-> [d \in 1..3 |-> IF d = 2 THEN <<6>> ELSE <<>>],
      ch |-> {}, x |-> <<>>]

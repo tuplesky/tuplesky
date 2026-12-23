@@ -406,9 +406,11 @@ What the model does not reach is left to the Rust replay, as each entry's
   the same 742,643 states as with it on: at two commands the rule never
   meets a command it would read differently (Astra's round 1 on #438
   narrowed the first two switches to what the old rules lacked). The
-  rule alone, on each seed's report shape at four commands, drops the
-  candidate with the switch off and keeps it on (`d71-cases-*`,
-  `mexp-d78-*`). 4/3/720 (task-d78), 5/3/771 and 21/3/469
+  rule alone, on 5/3/822's and 14/3/11's report shapes at four commands,
+  drops the candidate with `"d71"` off and keeps it on (`d71-cases-*`).
+  For 4/3/720, `mexp-d78-*` checks only the walk's one step at the
+  COMMIT entry (the member's dependency off, none on), not whether a
+  candidate is kept. 4/3/720 (task-d78), 5/3/771 and 21/3/469
   (task-d123), 5/3/822 and 14/3/11 (task-d71) each need a third command
   behind the fast candidate. Three commands past ten steps is beyond a
   local run; the Rust replay keeps them.
