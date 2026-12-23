@@ -2553,6 +2553,41 @@ new = ""
 fails = ["commands::CommandTable::execute"]
 
 [[mutant]]
+name = "table-commit-always-refused"
+what = "a command is refused at COMMIT with all of its dependencies there"
+crate = "coord-consensus"
+file = "commands.rs"
+old = "        self.guard(&record.deps, Phase::Commit)?;\n"
+new = """
+        if true {
+            return Err(GuardViolation::DependencyUnknown { dep: command });
+        }
+"""
+fails = ["commands::CommandTable::commit"]
+
+[[mutant]]
+name = "table-execute-always-refused"
+what = "a command is refused execution with all of its dependencies executed"
+crate = "coord-consensus"
+file = "commands.rs"
+old = "        self.guard(&record.deps, Phase::Executed)?;\n"
+new = """
+        if true {
+            return Err(GuardViolation::DependencyUnknown { dep: command });
+        }
+"""
+fails = ["commands::CommandTable::execute"]
+
+[[mutant]]
+name = "table-restored-without-a-place"
+what = "a command restored as executed has no place in the order, so it is forgotten whatever is durable"
+crate = "coord-consensus"
+file = "commands.rs"
+old = "        self.note_execution(*command);\n"
+new = ""
+fails = ["commands::CommandTable::restore_executed"]
+
+[[mutant]]
 name = "table-guard-as-accept"
 what = "the guard of an execution asks no more than that of a commit"
 crate = "coord-consensus"

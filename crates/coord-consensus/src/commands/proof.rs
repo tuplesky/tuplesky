@@ -207,6 +207,11 @@ impl Table {
         &&& self.durable_executions() <= order.len()
     }
 
+    /// Every command that executed has a place in the order.
+    pub open spec fn places_executions(self) -> bool {
+        forall|c: CommandId| #[trigger] self.executed(c) ==> self.order.contains_key(c)
+    }
+
     /// The commands executed after `c`, and durably so.
     pub open spec fn durably_after(self, c: CommandId) -> Set<CommandId> {
         self.order.dom().filter(
@@ -696,11 +701,17 @@ pub open spec fn expecting(before: Table, after: Table, c: CommandId) -> bool {
 }
 
 /// `c` has a record, after as many retirements as make room for one, and what
-/// it executed is not hidden by it. A record that is new was not one too many.
-pub open spec fn making_room_for(before: Table, after: Table, c: CommandId) -> bool {
+/// it executed is not hidden by it. A record that is new was not one too many
+/// for `room`.
+pub open spec fn making_room_for(
+    before: Table,
+    after: Table,
+    c: CommandId,
+    room: RelayRoom,
+) -> bool {
     exists|kept: Table| #[trigger]
         retiring(before, kept) && !kept.history.contains(c) && (before.records.contains_key(c)
-            || !kept.is_full()) && expecting(kept, after, c)
+            || !is_refused(kept, room)) && expecting(kept, after, c)
 }
 
 /// Some executed commands were retired. They are history, every phase a guard
@@ -977,7 +988,7 @@ pub open spec fn committing(
     c: CommandId,
     result: Result<(), GuardViolation>,
 ) -> bool {
-    &&& result is Ok ==> before.initialized(c) && (before.has_reached(c, Phase::Commit)
+    &&& result is Ok <==> before.initialized(c) && (before.has_reached(c, Phase::Commit)
         || before.all_reached(before.records[c].deps@, Phase::Commit))
     &&& after == if result is Ok && !before.has_reached(c, Phase::Commit) {
         before.with(c, CommandRecord { phase: Phase::Commit, ..before.records[c] })
@@ -993,7 +1004,7 @@ pub open spec fn executing(
     c: CommandId,
     result: Result<(), GuardViolation>,
 ) -> bool {
-    &&& result is Ok ==> before.initialized(c) && (before.executed(c) || before.all_reached(
+    &&& result is Ok <==> before.initialized(c) && (before.executed(c) || before.all_reached(
         before.records[c].deps@,
         Phase::Executed,
     ))
@@ -3097,7 +3108,7 @@ pub(in crate::commands) proof fn lemma_retires(
 #[allow(inconsistent_fields)]
 pub enum Step {
     /// A placeholder, after as many retirements as make room for it.
-    Expect { c: CommandId },
+    Expect { c: CommandId, room: RelayRoom },
     ForgetPlaceholder { c: CommandId, done: bool },
     Initialize {
         c: CommandId,
@@ -3136,10 +3147,11 @@ pub enum Step {
     Note { durable: Option<u64>, nothings: Set<CommandId> },
 }
 
-/// `after` is what `step` makes of `before`: the contract of each operation.
+/// `after` is what `step` makes of `before`: the contract of each operation,
+/// which ensures this of a step of its own, so that no operation is left out.
 pub open spec fn steps(before: Table, step: Step, after: Table) -> bool {
     match step {
-        Step::Expect { c } => making_room_for(before, after, c),
+        Step::Expect { c, room } => making_room_for(before, after, c, room),
         Step::ForgetPlaceholder { c, done } => forgetting(before, after, c, done),
         Step::Initialize { c, payload, keys, room, logged, result } => !before.history.contains(c)
             && initializing(before, after, c, payload, keys, room, logged, result),
@@ -3187,12 +3199,61 @@ pub open spec fn is_run(run: Seq<Table>, taken: Seq<Step>) -> bool {
 }
 
 /// What is decided stays decided, by the same dependencies until it is
-/// history, and what executed stays executed.
+/// history, and what executed stays executed, with a place in the order if all
+/// that executed before had one.
 pub open spec fn keeps(before: Table, after: Table) -> bool {
     &&& forall|c: CommandId| #[trigger] before.executed(c) ==> after.executed(c)
+    &&& before.places_executions() ==> after.places_executions()
     &&& forall|c: CommandId| #[trigger]
         before.committed(c) ==> after.executed(c) || after.committed(c) && after.records[c].deps@
             == before.records[c].deps@
+}
+
+proof fn lemma_step_places(before: Table, step: Step, after: Table, x: CommandId)
+    requires
+        before.is_sound(),
+        after.is_sound(),
+        before.places_executions(),
+        steps(before, step, after),
+        after.executed(x),
+    ensures
+        after.order.contains_key(x),
+{
+    if before.executed(x) {
+        assert(before.order.contains_key(x));
+    }
+    match step {
+        Step::Expect { c, .. } => {
+            let kept = choose|kept: Table| #[trigger]
+                retiring(before, kept) && !kept.history.contains(c) && expecting(kept, after, c);
+            assert(kept.phase_of(x) == before.phase_of(x));
+        },
+        Step::Initialize { c, payload, keys, logged, result, .. } => {
+            match result {
+                Ok(made) => {
+                    let kept = choose|kept: Table| #[trigger]
+                        retiring(before, kept) && followed_all(
+                            kept,
+                            after,
+                            c,
+                            payload,
+                            keys,
+                            logged,
+                            made,
+                        );
+                    assert(kept.phase_of(x) == before.phase_of(x));
+                },
+                Err(InitError::Backpressure) => {
+                    assert(after.phase_of(x) == before.phase_of(x));
+                },
+                Err(_) => {},
+            }
+        },
+        Step::Retire => {
+            assert(after.phase_of(x) == before.phase_of(x));
+        },
+        _ => {},
+    }
 }
 
 pub proof fn lemma_step_keeps(before: Table, step: Step, after: Table)
@@ -3203,8 +3264,15 @@ pub proof fn lemma_step_keeps(before: Table, step: Step, after: Table)
     ensures
         keeps(before, after),
 {
+    if before.places_executions() {
+        assert forall|x: CommandId| #[trigger] after.executed(x) implies after.order.contains_key(
+            x,
+        ) by {
+            lemma_step_places(before, step, after, x);
+        }
+    }
     match step {
-        Step::Expect { c } => {
+        Step::Expect { c, .. } => {
             let kept = choose|kept: Table| #[trigger]
                 retiring(before, kept) && !kept.history.contains(c) && expecting(kept, after, c);
             lemma_retiring_keeps(before, kept);
@@ -3248,6 +3316,13 @@ proof fn lemma_retiring_keeps(before: Table, after: Table)
 {
     assert forall|c: CommandId| #[trigger] before.executed(c) implies after.executed(c) by {
         assert(after.phase_of(c) == before.phase_of(c));
+    }
+    assert forall|c: CommandId|
+        before.places_executions() && #[trigger] after.executed(c) implies after.order.contains_key(
+        c,
+    ) by {
+        assert(after.phase_of(c) == before.phase_of(c));
+        assert(before.executed(c));
     }
     assert forall|c: CommandId| #[trigger] before.committed(c) implies after.committed(c)
         && after.records[c].deps@ == before.records[c].deps@ by {
@@ -3323,7 +3398,7 @@ pub proof fn lemma_step_keeps_tails(before: Table, step: Step, after: Table, key
             after.tails(key).contains(c) <==> before.tails(key).contains(c),
 {
     match step {
-        Step::Expect { c } => {
+        Step::Expect { c, .. } => {
             let kept = choose|kept: Table| #[trigger]
                 retiring(before, kept) && !kept.history.contains(c) && expecting(kept, after, c);
             assert(kept.tails(key) == before.tails(key));
@@ -3471,6 +3546,13 @@ proof fn lemma_tail_stays(run: Seq<Table>, taken: Seq<Step>, i: int, j: int, key
 /// at least a table's capacity of others executed after it, durably too. So a
 /// voter that forgot it is that far past any candidate that did not execute
 /// it, whatever a crash takes back.
+///
+/// The command must have a place in the order. All that a table executes has
+/// one, and [`theorem_decided_stays_decided`] says that it stays so. But the
+/// executed rows a table is restored from have none until `restore_executed`
+/// is called for each, as `Follower::restore_execution` does for the
+/// identities it reads; without that, such a row is forgotten once it leaves
+/// the window, whatever is durable by then.
 pub proof fn theorem_forgotten_is_durably_past(table: Table, c: CommandId)
     requires
         table.is_ordered(),

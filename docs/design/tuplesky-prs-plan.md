@@ -3171,12 +3171,12 @@ Another 1,266 lines in the same files, 19%, are not proved and don't need to be:
 
 **The command table (Dec 23).** Every operation that changes `CommandTable`, and every read that its guards rest on, has a contract ([`proofs/README.md`](../../proofs/README.md) lists the reads that don't).
 - **`CONSERVATIVE_KEY`'s chain** survives `reclaim`: the next command on a key depends on the last one, retired or not (#99).
-- **S8, the table's part.** A bounded table reports a command as forgotten only once it executed durably, with a capacity of others durable after it. That the machines tell the table the truth about what is durable is the leader's and the follower's.
+- **S8, the table's part.** A bounded table reports a command as forgotten only once it executed durably, with a capacity of others durable after it. That holds of every command that has a place in the order of the executions, which a restored one gets from `restore_executed`. That every restart calls it for each executed row, and that the machines tell the table the truth about what is durable, is the leader's and the follower's.
 - **What the invariant replaces.** The unexecuted count, the commands at ACCEPT and the ready set each had a debug assertion that walks the table. They are now proved exact, and the assertions stay.
 - **Two slips, both behind a row at ACCEPT or COMMIT without its payload,** which no daemon writes. Restored as executed, such a placeholder stayed and hid the execution, so what depends on it was refused at commit. And when its payload came, it started again at PRE-ACCEPT but stayed among the learner's candidates. Both are fixed, with tests that fail on the old code.
 - **What a mutant found.** The contract of an initialization said when it may be refused and not when it must be, so a full table that admitted everything still verified. It now says both.
 - **What the source paid.** The maps are behind `index.rs`, which is taken on trust; iterator chains and `entry` calls became loops and lookups; the five ways to initialize share one function that takes the room as an argument. Old and new answer alike over eight million random operations, with all that the table says compared along the way. At 100,000 commands the operations take the same time within the noise, and a restore up to a third longer (30 ms).
-- **Size.** 5,115 lines of proof for 1,295 lines of code, 3.9 to one. 142 more lines of the file have no proof.
+- **Size.** 5,242 lines of proof for 1,297 lines of code, 4.0 to one. 147 more lines of the file have no proof.
 
 **Review boundary:** Ring 2. No change to messages, rows or what the machines emit.
 

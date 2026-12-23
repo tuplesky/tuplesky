@@ -374,7 +374,10 @@ counts.
 `Table` is what a `CommandTable` says: the records, the commands that executed
 and were retired, what the next command on each key depends on, each key's path
 log, and the order in which commands executed. Each operation's contract says
-which table it leaves, the refusals included, and nothing else of it changes.
+which table it leaves, the refusals included, and nothing else of it changes. A
+run is any sequence of them: each operation's contract also ensures that it takes
+one step of a run (`steps`), so that none is left out, recovery into a full table
+included.
 
 - **What is kept beside the records agrees with them.** This is the table's
   invariant, which every operation keeps. The unexecuted count, the commands at
@@ -388,7 +391,8 @@ which table it leaves, the refusals included, and nothing else of it changes.
 - **What is decided stays decided** (`theorem_decided_stays_decided`). Over any
   run of operations, a command that executed stays executed, also once it is
   retired. A committed one stays committed with the same dependencies, or has
-  executed.
+  executed. If every executed command has a place in the order of the executions,
+  that stays so too.
 - **The chain of a key survives retirement**
   (`theorem_next_on_a_key_depends_on_the_last`). Of two commands initialized on
   one key, the second depends on the first, if no other was initialized on it in
@@ -398,8 +402,12 @@ which table it leaves, the refusals included, and nothing else of it changes.
   command depends on.
 - **S8, the table's part** (`theorem_forgotten_is_durably_past`). A command that
   a bounded table reports as forgotten executed durably, and at least as many
-  others as the table has room for executed durably after it. What counts as
-  durable is what `executions_durable_except` was told.
+  others as the table has room for executed durably after it, if the command has a
+  place in the order of the executions. Every command that executes here has one.
+  An executed row that a table is restored from has none until `restore_executed`
+  is called for it: before that, it is forgotten as soon as enough others retired,
+  durable or not. What counts as durable is what `executions_durable_except` was
+  told.
 - **Room.** New work is refused only when nothing left in the table has executed
   and the table is full to the room that the work may take. A new record is made
   only if it is not.
@@ -410,8 +418,10 @@ Verus does not check yet, owe it three things, listed in `trust.toml`. A command
 that is history is not started again, a command's keys are distinct, and the table
 has fewer than 2^32 records. The leader and the follower ask `phase_of` or
 `retired` before they start a command, and every command names one key,
-`CONSERVATIVE_KEY`. The rows given to `restore` must also hold no executed command
-without a payload.
+`CONSERVATIVE_KEY`. Whoever restores a table owes two more, which no contract can
+ask: its rows hold no executed command without a payload, and
+`restore_executed` is called for every executed one before any is retired, as
+`Follower::restore_execution` does for each executed identity it reads.
 
 Not covered:
 

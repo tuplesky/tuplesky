@@ -34,6 +34,7 @@ use serde::{Deserialize, Serialize};
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
 
+use crate::digest::DigestSet;
 use crate::graph::{ClosureCursor, ClosureProgress, PathLog, Position, combined_path};
 use crate::index::{CommandMap, CommandSet, KeyMap, same_key};
 use crate::phase::{GuardViolation, Phase, guard_accept, guard_commit, guard_execute};
@@ -1582,8 +1583,13 @@ impl CommandTable {
         ensures
             final(self).inv(),
             expecting(old(self)@, final(self)@, command),
+            steps(old(self)@, Step::Expect { c: command, room: RelayRoom::Unbounded }, final(self)@),
     ))]
     pub fn expect_beyond_capacity(&mut self, command: CommandId) {
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            lemma_nothing_retired(self@);
+        }
         self.raise(command);
         self.add_placeholder(command);
     }
@@ -1640,7 +1646,7 @@ impl CommandTable {
             r == (old(self)@.records.contains_key(*command)
                 && rank(old(self)@.records[*command].phase) < rank(Phase::Commit)),
             !r ==> final(self)@ == old(self)@,
-            r ==> released(old(self)@, final(self)@, *command),
+            r ==> steps(old(self)@, Step::Release { c: *command }, final(self)@),
     ))]
     pub fn release(&mut self, command: &CommandId) -> bool {
         match self.records.get(command) {
@@ -1757,7 +1763,7 @@ impl CommandTable {
             old(self).inv(),
         ensures
             final(self).inv(),
-            retiring(old(self)@, final(self)@),
+            steps(old(self)@, Step::Retire, final(self)@),
             none_executed(final(self)@.records),
             final(self)@.records.len() + r == old(self)@.records.len(),
     ))]
@@ -1963,7 +1969,7 @@ impl CommandTable {
             old(self).inv(),
         ensures
             final(self).inv(),
-            forgetting(old(self)@, final(self)@, *command, r),
+            steps(old(self)@, Step::ForgetPlaceholder { c: *command, done: r }, final(self)@),
     ))]
     pub fn forget_placeholder(&mut self, command: &CommandId) -> bool {
         match self.records.get(command) {
@@ -1990,10 +1996,14 @@ impl CommandTable {
         ensures
             final(self).inv(),
             match r {
-                Ok(()) => making_room_for(old(self)@, final(self)@, command),
+                Ok(()) => steps(
+                    old(self)@,
+                    Step::Expect { c: command, room: RelayRoom::Admission },
+                    final(self)@,
+                ),
                 Err(error) => error == InitError::Backpressure
                     && !old(self)@.records.contains_key(command)
-                    && retiring(old(self)@, final(self)@) && final(self)@.is_full()
+                    && steps(old(self)@, Step::Retire, final(self)@) && final(self)@.is_full()
                     && none_executed(final(self)@.records),
             },
     ))]
@@ -2025,7 +2035,11 @@ impl CommandTable {
             distinct(keys@),
         ensures
             final(self).inv(),
-            initializing(old(self)@, final(self)@, command, payload, keys@, RelayRoom::Admission, true, r),
+            steps(
+                old(self)@,
+                Step::Initialize { c: command, payload, keys: keys@, room: RelayRoom::Admission, logged: true, result: r },
+                final(self)@,
+            ),
     ))]
     pub fn initialize(
         &mut self,
@@ -2049,7 +2063,11 @@ impl CommandTable {
             distinct(keys@),
         ensures
             final(self).inv(),
-            initializing(old(self)@, final(self)@, command, payload, keys@, RelayRoom::Unbounded, true, r),
+            steps(
+                old(self)@,
+                Step::Initialize { c: command, payload, keys: keys@, room: RelayRoom::Unbounded, logged: true, result: r },
+                final(self)@,
+            ),
     ))]
     pub fn initialize_beyond_capacity(
         &mut self,
@@ -2080,7 +2098,11 @@ impl CommandTable {
             distinct(keys@),
         ensures
             final(self).inv(),
-            initializing(old(self)@, final(self)@, command, payload, keys@, RelayRoom::Reserve, true, r),
+            steps(
+                old(self)@,
+                Step::Initialize { c: command, payload, keys: keys@, room: RelayRoom::Reserve, logged: true, result: r },
+                final(self)@,
+            ),
     ))]
     pub fn initialize_in_reserve(
         &mut self,
@@ -2103,7 +2125,11 @@ impl CommandTable {
             distinct(keys@),
         ensures
             final(self).inv(),
-            initializing(old(self)@, final(self)@, command, payload, keys@, RelayRoom::Unbounded, false, r),
+            steps(
+                old(self)@,
+                Step::Initialize { c: command, payload, keys: keys@, room: RelayRoom::Unbounded, logged: false, result: r },
+                final(self)@,
+            ),
     ))]
     pub fn initialize_installed(
         &mut self,
@@ -2130,7 +2156,11 @@ impl CommandTable {
             distinct(keys@),
         ensures
             final(self).inv(),
-            initializing(old(self)@, final(self)@, command, payload, keys@, room, false, r),
+            steps(
+                old(self)@,
+                Step::Initialize { c: command, payload, keys: keys@, room, logged: false, result: r },
+                final(self)@,
+            ),
     ))]
     pub fn initialize_relayed(
         &mut self,
@@ -2327,7 +2357,7 @@ impl CommandTable {
             old(self).inv(),
         ensures
             final(self).inv(),
-            rebinding(old(self)@, final(self)@, *command, payload, r),
+            steps(old(self)@, Step::Rebind { c: *command, payload, done: r }, final(self)@),
     ))]
     pub fn rebind(&mut self, command: &CommandId, payload: Digest32) -> bool {
         match self.records.get_mut(command) {
@@ -2368,7 +2398,7 @@ impl CommandTable {
             old(self).inv(),
         ensures
             final(self).inv(),
-            demoting(old(self)@, final(self)@, *command, r),
+            steps(old(self)@, Step::Demote { c: *command, done: r }, final(self)@),
     ))]
     pub fn demote(&mut self, command: &CommandId) -> bool {
         match self.records.get_mut(command) {
@@ -2461,7 +2491,11 @@ impl CommandTable {
             old(self).inv(),
         ensures
             final(self).inv(),
-            ordering(old(self)@, final(self)@, command, seqnum, numbered_in, paths@),
+            steps(
+                old(self)@,
+                Step::RecordLeaderPath { c: command, seq: seqnum, numbered_in, paths: paths@ },
+                final(self)@,
+            ),
     ))]
     pub fn record_leader_path(
         &mut self,
@@ -2555,7 +2589,11 @@ impl CommandTable {
             old(self).inv(),
         ensures
             final(self).inv(),
-            synchronizing(old(self)@, final(self)@, command, Position { ballot, seq: seqnum }),
+            steps(
+                old(self)@,
+                Step::SynchronizeOwn { c: command, at: Position { ballot, seq: seqnum } },
+                final(self)@,
+            ),
     ))]
     pub fn synchronize_own(&mut self, command: CommandId, ballot: Ballot, seqnum: u64) {
         let Some(record) = self.records.get(&command) else {
@@ -2686,7 +2724,7 @@ impl CommandTable {
             old(self).inv(),
         ensures
             final(self).inv(),
-            accepting(old(self)@, final(self)@, command, deps@, r),
+            steps(old(self)@, Step::Accept { c: command, deps: deps@, result: r }, final(self)@),
     ))]
     pub fn accept(
         &mut self,
@@ -3012,7 +3050,7 @@ impl CommandTable {
                     .filter(|(_, r)| r.phase == Phase::Accept)
                     .map(|(c, _)| c)
                     .collect();
-                let actual: BTreeSet<&CommandId> = self.accepted.iter().collect();
+                let actual: BTreeSet<&CommandId> = self.accepted.as_set().iter().collect();
                 expected == actual
             },
             "the learner's set is not exactly the records at ACCEPT"
@@ -3057,7 +3095,7 @@ impl CommandTable {
             old(self).inv(),
         ensures
             final(self).inv(),
-            anchoring(old(self)@, final(self)@, key@, seq![command]),
+            steps(old(self)@, Step::Anchor { key: key@, tails: seq![command] }, final(self)@),
     ))]
     pub fn anchor(&mut self, key: &[u8], command: CommandId) {
         #[cfg(verus_keep_ghost)]
@@ -3075,7 +3113,7 @@ impl CommandTable {
             old(self).inv(),
         ensures
             final(self).inv(),
-            anchoring(old(self)@, final(self)@, key@, tails@),
+            steps(old(self)@, Step::Anchor { key: key@, tails: tails@ }, final(self)@),
     ))]
     pub fn anchor_all(&mut self, key: &[u8], tails: &[CommandId]) {
         let state = key_state(&mut self.keys, key);
@@ -3096,9 +3134,16 @@ impl CommandTable {
             old(self).inv(),
         ensures
             final(self).inv(),
-            adopting(
-                old(self)@, final(self)@, command, deps@,
-                match paths { Some(paths) => Some(paths@), None => None }, path, r,
+            steps(
+                old(self)@,
+                Step::Adopt {
+                    c: command,
+                    deps: deps@,
+                    paths: match paths { Some(paths) => Some(paths@), None => None },
+                    path,
+                    result: r,
+                },
+                final(self)@,
             ),
     ))]
     pub fn adopt(
@@ -3150,7 +3195,7 @@ impl CommandTable {
             old(self).inv(),
         ensures
             final(self).inv(),
-            committing(old(self)@, final(self)@, command, r),
+            steps(old(self)@, Step::Commit { c: command, result: r }, final(self)@),
     ))]
     pub fn commit(&mut self, command: CommandId) -> Result<(), GuardViolation> {
         let record = self.initialized(&command)?;
@@ -3196,7 +3241,7 @@ impl CommandTable {
             final(self).inv(),
             r ==> old(self)@.records.contains_key(command)
                 && old(self)@.records[command].phase == Phase::Accept
-                && committing(old(self)@, final(self)@, command, Ok(())),
+                && steps(old(self)@, Step::Commit { c: command, result: Ok(()) }, final(self)@),
             !r ==> final(self)@ == old(self)@,
     ))]
     pub fn commit_accepted(&mut self, command: CommandId) -> bool {
@@ -3216,7 +3261,7 @@ impl CommandTable {
             old(self).inv(),
         ensures
             final(self).inv(),
-            executing(old(self)@, final(self)@, command, r),
+            steps(old(self)@, Step::Execute { c: command, result: r }, final(self)@),
     ))]
     pub fn execute(&mut self, command: CommandId) -> Result<(), GuardViolation> {
         let record = self.initialized(&command)?;
@@ -3282,6 +3327,11 @@ impl CommandTable {
                 durable: Some(old(self)@.durable_executions() as u64),
                 ..old(self)@
             }),
+            steps(
+                old(self)@,
+                Step::Note { durable: final(self)@.durable, nothings: final(self)@.nothings },
+                final(self)@,
+            ),
     ))]
     pub fn track_execution_durability(&mut self) {
         if self.durable_executions.is_none() {
@@ -3300,6 +3350,11 @@ impl CommandTable {
                 durable: old(self)@.durable_but(undurable),
                 ..old(self)@
             }),
+            steps(
+                old(self)@,
+                Step::Note { durable: final(self)@.durable, nothings: final(self)@.nothings },
+                final(self)@,
+            ),
     ))]
     pub fn executions_durable_except(&mut self, undurable: u64) {
         let noted = self.execution_order.len() as u64;
@@ -3312,10 +3367,12 @@ impl CommandTable {
         #[cfg(not(verus_keep_ghost))]
         debug_assert!(
             self.executed_over_failed
+                .as_set()
                 .iter()
                 .all(|c| !self.execution_durable(c)),
             "an execution went durable over a row whose batch failed (task-d124): {:?}",
             self.executed_over_failed
+                .as_set()
                 .iter()
                 .filter(|c| self.execution_durable(c))
                 .collect::<Vec<_>>()
@@ -3526,7 +3583,7 @@ impl CommandTable {
             old(self).inv(),
         ensures
             final(self).inv(),
-            restoring(old(self)@, final(self)@, *command),
+            steps(old(self)@, Step::RestoreExecuted { c: *command }, final(self)@),
     ))]
     pub fn restore_executed(&mut self, command: &CommandId) {
         self.last_executed = Some(*command);
@@ -3616,6 +3673,8 @@ impl CommandTable {
         ensures
             final(self).inv(),
             retired_one(old(self)@, final(self)@, *command, r),
+            r is Ok ==> steps(old(self)@, Step::Retire, final(self)@),
+            r is Err ==> final(self)@ == old(self)@,
     ))]
     pub fn retire(&mut self, command: &CommandId) -> Result<(), RetireError> {
         match self.records.get(command) {
@@ -3943,23 +4002,29 @@ impl CommandTable {
             } else {
                 old(self)@
             },
+            steps(
+                old(self)@,
+                Step::Note { durable: final(self)@.durable, nothings: final(self)@.nothings },
+                final(self)@,
+            ),
     ))]
     pub fn restore_retired_nothing(&mut self, command: &CommandId) {
         if self.retired(command) {
             self.nothing_retired.insert(*command);
         }
     }
+}
 
+impl CommandTable {
     /// Commands this replica executed and retired, and still remembers
     /// having executed.
-    #[cfg_attr(verus_keep_ghost, verus_spec(r =>
-        requires self.inv(),
-        ensures r@ == self@.tombstones.to_set(),
-    ))]
-    pub fn tombstones(&self) -> &CommandSet {
-        &self.executed
+    pub fn tombstones(&self) -> &DigestSet<CommandId> {
+        self.executed.as_set()
     }
+}
 
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+impl CommandTable {
     /// Whether this replica executed `command` and retired its record,
     /// forgotten or still inside the window (task-d33). A command it
     /// retired is history here whatever else it holds: a submission of it
@@ -4424,6 +4489,57 @@ pub(crate) mod tests {
         assert_eq!(table.in_accept(), Vec::new());
         table.accept(a, Vec::new()).unwrap();
         assert_eq!(table.in_accept(), vec![a]);
+    }
+
+    /// #443 review: an executed row has no place in the order of the
+    /// executions until its identity is restored as executed, as
+    /// `Follower::restore_execution` does. Only with one does the window
+    /// wait for what is durable.
+    #[test]
+    fn a_restored_execution_is_kept_until_later_ones_are_durable_once_replayed() {
+        let (a, b, c) = (id(1), id(2), id(3));
+        let run = |table: &mut CommandTable, c: CommandId| {
+            table.initialize(c, Digest32([7; 32]), Vec::new()).unwrap();
+            table.accept(c, Vec::new()).unwrap();
+            table.commit(c).unwrap();
+            table.execute(c).unwrap();
+            table.retire(&c).unwrap();
+        };
+        for replayed in [true, false] {
+            let mut table =
+                CommandTable::restore(Some(1), [(a, record(Phase::Executed, Vec::new(), true))]);
+            if replayed {
+                table.restore_executed(&a);
+            }
+            table.track_execution_durability();
+            table.retire(&a).unwrap();
+            assert!(!table.forgotten(&a), "the last one retired");
+            // `b` takes the window of one, and is not durable yet.
+            run(&mut table, b);
+            table.executions_durable_except(1);
+            assert_eq!(table.forgotten(&a), !replayed);
+            table.executions_durable_except(0);
+            assert!(table.forgotten(&a));
+            run(&mut table, c);
+            assert!(!table.forgotten(&b), "`c` is not durable yet");
+        }
+    }
+
+    /// #443 review: the tombstones are the public set type, which a caller
+    /// may name and iterate.
+    #[test]
+    fn the_tombstones_are_a_set_a_caller_can_name() {
+        let mut table = CommandTable::new();
+        table.restore_executed(&id(1));
+        let none: &DigestSet<CommandId> = table.tombstones();
+        assert!(none.is_empty(), "history without a tombstone");
+        let mut table =
+            CommandTable::restore(None, [(id(1), record(Phase::Executed, Vec::new(), true))]);
+        table.retire(&id(1)).unwrap();
+        for c in table.tombstones() {
+            assert_eq!(*c, id(1));
+        }
+        assert_eq!(table.tombstones().len(), 1);
     }
 
     /// The oldest unexecuted record is the first in its owner's order,

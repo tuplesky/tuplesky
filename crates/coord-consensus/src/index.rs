@@ -177,14 +177,6 @@ impl CommandSet {
         self.0.remove(command)
     }
 
-    /// How many commands are in the set.
-    #[cfg_attr(verus_keep_ghost, verifier::external_body, verus_spec(r =>
-        ensures r == self@.len(),
-    ))]
-    pub fn len(&self) -> usize {
-        self.0.len()
-    }
-
     /// Whether the set is empty.
     #[cfg_attr(verus_keep_ghost, verifier::external_body, verus_spec(r =>
         ensures r == (self@.len() == 0),
@@ -205,9 +197,9 @@ impl CommandSet {
 }
 
 impl CommandSet {
-    /// The commands in the set, in no order that means anything.
-    pub fn iter(&self) -> impl Iterator<Item = &CommandId> {
-        self.0.iter()
+    /// The set itself, which no proof reads.
+    pub fn as_set(&self) -> &DigestSet<CommandId> {
+        &self.0
     }
 }
 
