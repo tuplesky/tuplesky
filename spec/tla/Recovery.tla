@@ -292,11 +292,16 @@ VARIABLES
     \* executed when it arrived (the writes a caller can have been answered
     \* by then), and the executed order it was answered with.
     \* @type: {st: Int, b: Int, l: Int, idx: Set(Int), done: Set(Int), ans: Seq(Int)};
-    rd
+    rd,
+    \* With "reads", what each ballot's leader proposed: its activation's
+    \* re-proposals (every Sync entry but a COMMIT it executed) and its own
+    \* proposals since (`Leader::read_index`'s instances; Astra on #436).
+    \* @type: Int -> Set(Int);
+    rprop
 
 wipeVars == <<gen, peerRow, counted>>
 fastVars == <<rpath, plog, ktail, ppath, pseq, facks, fastd, epath>>
-envVars == <<dur, seen, deposed, sentEarly, ready, caught, prior, rep, fastVars, wipeVars, rd>>
+envVars == <<dur, seen, deposed, sentEarly, ready, caught, prior, rep, fastVars, wipeVars, rd, rprop>>
 
 vars == <<rec, exec, row, prom, sync, copyKind, copyDeps, pending, propd, pdeps,
           pnothing, accepted, bound, kind, edeps, reporters, cut, tail, submitted,
@@ -403,6 +408,7 @@ Init ==
     /\ peerRow = [v \in Voters |-> [w \in Voters |-> -1]]
     /\ counted = [b \in Ballots |-> [w \in Voters |-> -1]]
     /\ rd = NoRead
+    /\ rprop = [b \in Ballots |-> {}]
 
 (***************************************************************************)
 (* Normal operation at the leader's bound ballot.                         *)
@@ -443,18 +449,24 @@ MayCommit(b, c) ==
     ELSE /\ Decided(c, b)
          /\ Storage => LeaderOf(b) \in accepted[b][c]
 
+\* l still leads b as far as it knows: synchronized and promised at b and,
+\* with storage, not deposed by a restart (`refusal_of` in `reads.rs`).
+LeadsAt(l, b) ==
+    /\ sync[l] = b /\ prom[l] = b
+    /\ Storage => b \notin deposed
+
 \* The leader of a bound ballot it is synchronized at proposes a new
 \* command after the last one it ordered (one conflict key: a chain).
 Propose(c) ==
     \E b \in bound :
         LET l == LeaderOf(b) IN
-        /\ sync[l] = b /\ prom[l] = b
-        /\ Storage => b \notin deposed
+        /\ LeadsAt(l, b)
         /\ c \notin submitted
         /\ submitted' = submitted \cup {c}
         /\ propd' = [propd EXCEPT ![b] = @ \cup {c}]
         /\ pdeps' = [pdeps EXCEPT ![b][c] = tail[b]]
         /\ tail' = [tail EXCEPT ![b] = {c}]
+        /\ rprop' = IF Reads THEN [rprop EXCEPT ![b] = @ \cup {c}] ELSE rprop
         /\ sentEarly' = IF Early /\ EarlyReady(b)
                         THEN [sentEarly EXCEPT ![b] = @ \cup {c}] ELSE sentEarly
         \* With "fast" the leader initializes c on its key log: its record
@@ -502,7 +514,7 @@ Accept(v, b, c) ==
                    pnothing, bound, kind, edeps, reporters, cut, tail, submitted, restarts,
                    commitLinkRefusals, incompatible,
                    dur, seen, deposed, sentEarly, caught, prior, rep,
-                   ktail, ppath, pseq, facks, fastd, epath, wipeVars, rd>>
+                   ktail, ppath, pseq, facks, fastd, epath, wipeVars, rd, rprop>>
 
 \* A voter that accepted b's proposal learns that it was decided. (One
 \* that holds it below ACCEPT learns the decision through catch-up here:
@@ -521,7 +533,7 @@ Commit(v, b, c) ==
                    pnothing, accepted, bound, kind, edeps, reporters, cut, tail, submitted,
                    restarts, commitLinkRefusals, incompatible,
                    dur, seen, deposed, sentEarly, ready, caught, prior, rep,
-                   rpath, plog, ktail, ppath, pseq, facks, fastd, epath, wipeVars, rd>>
+                   rpath, plog, ktail, ppath, pseq, facks, fastd, epath, wipeVars, rd, rprop>>
 
 \* Env's "fast": a follower synchronized at b pre-accepts b's new command
 \* c when its payload arrives, on its own key log: depending on its key's
@@ -547,7 +559,7 @@ PreAccept(v, b, c) ==
                    pnothing, accepted, bound, kind, edeps, reporters, cut, tail, submitted,
                    restarts, commitLinkRefusals, incompatible,
                    dur, seen, deposed, sentEarly, ready, caught, prior, rep,
-                   ppath, pseq, fastd, epath, wipeVars, rd>>
+                   ppath, pseq, fastd, epath, wipeVars, rd, rprop>>
 
 \* b's leader, still leading b, learns c decided fast: the fast set's
 \* acknowledgements alike with its proposal, its own counted, make the
@@ -563,7 +575,7 @@ FastCommit(b, c) ==
                    pnothing, accepted, bound, kind, edeps, reporters, cut, tail, submitted,
                    restarts, commitLinkRefusals, incompatible,
                    dur, seen, deposed, sentEarly, ready, caught, prior, rep,
-                   rpath, plog, ktail, ppath, pseq, facks, epath, wipeVars, rd>>
+                   rpath, plog, ktail, ppath, pseq, facks, epath, wipeVars, rd, rprop>>
 
 \* The released order: v's executed order once it is longer than any
 \* before it (a re-execution after a crash re-releases what was seen).
@@ -582,7 +594,7 @@ Execute(v, c) ==
     /\ UNCHANGED <<rec, prom, sync, copyKind, copyDeps, pending, propd, pdeps, pnothing,
                    accepted, bound, kind, edeps, reporters, cut, tail, submitted, restarts,
                    commitLinkRefusals, incompatible, deposed, sentEarly, ready, caught, prior,
-                   rep, fastVars, wipeVars, rd>>
+                   rep, fastVars, wipeVars, rd, rprop>>
 
 \* Storage: the journal batch carrying v's next execution group becomes
 \* durable (D moves on; a live `Indeterminate` that `reconcile` finds
@@ -597,7 +609,7 @@ ExecDurable(v) ==
     /\ UNCHANGED <<rec, exec, row, prom, sync, copyKind, copyDeps, pending, propd, pdeps,
                    pnothing, accepted, bound, kind, edeps, reporters, cut, tail, submitted,
                    restarts, commitLinkRefusals, incompatible, seen, deposed, sentEarly, ready,
-                   rep, fastVars, wipeVars, rd>>
+                   rep, fastVars, wipeVars, rd, rprop>>
 
 \* Catch-up (task-d08): the next command of a peer's executed order,
 \* executed under the peer's row. A voter whose order is not a prefix of
@@ -626,7 +638,7 @@ CatchUpStep(v, w) ==
        /\ prior' = IF Storage THEN [prior EXCEPT ![v][c] = rec[v][c]] ELSE prior
     /\ UNCHANGED <<prom, sync, copyKind, copyDeps, propd, pdeps, pnothing, accepted,
                    bound, kind, edeps, reporters, cut, tail, submitted, restarts,
-                   commitLinkRefusals, incompatible, deposed, sentEarly, ready, rep, fastVars, wipeVars, rd>>
+                   commitLinkRefusals, incompatible, deposed, sentEarly, ready, rep, fastVars, wipeVars, rd, rprop>>
 
 \* A phase a report names as undecided, which a Sync that does not name the
 \* command releases (task-d24): one rule for the live rows, the rows a
@@ -706,7 +718,7 @@ RestartKeeping(v, k) ==
     /\ restarts' = restarts + 1
     /\ UNCHANGED <<prom, sync, copyKind, copyDeps, propd, pdeps,
                    pnothing, accepted, bound, kind, edeps, reporters, tail, submitted,
-                   commitLinkRefusals, incompatible, seen, sentEarly, ready, fastVars, wipeVars, rd>>
+                   commitLinkRefusals, incompatible, seen, sentEarly, ready, fastVars, wipeVars, rd, rprop>>
 
 Restart(v) == \E k \in 0..K : RestartKeeping(v, k)
 
@@ -1191,7 +1203,7 @@ CampaignFrom(cand, b, Q) ==
     /\ counted' = IF PeerStore THEN [counted EXCEPT ![b] = [w \in Voters |-> IF w \in Q THEN gen[w] ELSE -1]]
                   ELSE counted
     /\ UNCHANGED <<rec, exec, row, sync, copyKind, copyDeps, pending, accepted, submitted,
-                   restarts, dur, seen, deposed, sentEarly, ready, caught, prior, fastVars, gen, rd>>
+                   restarts, dur, seen, deposed, sentEarly, ready, caught, prior, fastVars, gen, rd, rprop>>
 
 \* Env's "bag": v promises b to its candidate and sends its report, the
 \* rows it holds now and the cut a Sync of b may release (task-d24). A
@@ -1214,7 +1226,7 @@ Promise(v, cand, b) ==
     /\ UNCHANGED <<rec, exec, row, sync, copyKind, copyDeps, pending, propd, pdeps,
                    pnothing, accepted, bound, kind, edeps, reporters, tail, submitted,
                    restarts, commitLinkRefusals, incompatible,
-                   dur, seen, deposed, sentEarly, ready, caught, prior, fastVars, wipeVars, rd>>
+                   dur, seen, deposed, sentEarly, ready, caught, prior, fastVars, wipeVars, rd, rprop>>
 
 \* The candidate selects from the reports of a majority it holds, its own
 \* among them, while its own promise of b stands. Each report is the
@@ -1230,7 +1242,7 @@ Select(cand, b, Q) ==
     /\ \A v \in Q : rep[b][v].has
     /\ Bind(cand, b, Q, b, {})
     /\ UNCHANGED <<rec, exec, row, prom, sync, copyKind, copyDeps, pending, accepted, submitted,
-                   restarts, dur, seen, deposed, sentEarly, ready, caught, prior, fastVars, wipeVars, rd>>
+                   restarts, dur, seen, deposed, sentEarly, ready, caught, prior, fastVars, wipeVars, rd, rprop>>
 
 \* With "fast", a campaign's selection runs the possible-fast rule, and
 \* its entries carry their paths.
@@ -1255,7 +1267,7 @@ CampaignFast(cand, b, Q) ==
                    ELSE epath
     /\ UNCHANGED <<rec, exec, row, sync, copyKind, copyDeps, pending, accepted, submitted,
                    restarts, dur, seen, deposed, sentEarly, ready, caught, prior,
-                   rpath, plog, ktail, ppath, pseq, facks, fastd, wipeVars, rd>>
+                   rpath, plog, ktail, ppath, pseq, facks, fastd, wipeVars, rd, rprop>>
 
 Campaign(cand, b) == \E Q \in SUBSET Voters : CampaignFrom(cand, b, Q) \/ CampaignFast(cand, b, Q)
 
@@ -1280,7 +1292,7 @@ LateReport(v, b) ==
                    pnothing, accepted, bound, kind, edeps, reporters, tail, submitted,
                    restarts, commitLinkRefusals, incompatible,
                    dur, seen, deposed, sentEarly, ready, caught, prior, rep,
-                   fastVars, gen, counted, rd>>
+                   fastVars, gen, counted, rd, rprop>>
 
 (***************************************************************************)
 (* Installing a Sync.                                                      *)
@@ -1397,6 +1409,12 @@ Install(v, b) ==
                    /\ \E c \in Cmds : \/ kind[b][c] = K_ACC
                                      \/ (kind[b][c] = K_COM /\ c \notin ExecSet(v))
                 THEN ready \cup {b} ELSE ready
+    \* What the activation re-proposes starts b's proposals for the read
+    \* index; an entry executed later stays in it.
+    /\ rprop' = IF Reads /\ v = LeaderOf(b)
+                THEN [rprop EXCEPT ![b] = {c \in Cmds : \/ kind[b][c] = K_ACC
+                                                    \/ (kind[b][c] = K_COM /\ c \notin ExecSet(v))}]
+                ELSE rprop
     /\ UNCHANGED <<exec, row, pnothing, accepted, bound, kind, edeps,
                    reporters, cut, submitted, restarts, commitLinkRefusals, incompatible,
                    dur, seen, deposed, sentEarly, caught, prior, rep,
@@ -1427,7 +1445,7 @@ InstallEntry(v, c) ==
                    bound, kind, edeps, reporters, cut, tail, submitted, restarts,
                    commitLinkRefusals, incompatible,
                    dur, seen, deposed, sentEarly, ready, caught, prior, rep,
-                   ppath, pseq, facks, fastd, epath, wipeVars, rd>>
+                   ppath, pseq, facks, fastd, epath, wipeVars, rd, rprop>>
 
 \* Env's "wipe": v's storage is lost and v starts again empty under its
 \* own identity, from a new store, which Section 5.4 rules out. Its
@@ -1455,7 +1473,7 @@ WipeVoter(v) ==
     /\ UNCHANGED <<propd, pdeps, pnothing, accepted, bound, kind, edeps, reporters,
                    submitted, restarts, commitLinkRefusals, incompatible,
                    seen, deposed, sentEarly, ready, caught, prior, rep,
-                   fastVars, counted, rd>>
+                   fastVars, counted, rd, rprop>>
 
 (***************************************************************************)
 (* Env's "reads" (part 7): the leader read barrier (task-d50, design      *)
@@ -1463,15 +1481,16 @@ WipeVoter(v) ==
 (***************************************************************************)
 
 \* A current read arrives at b's leader, leading b and having proposed in
-\* it (`Leader::read_index`: none before its first proposal). Its index
-\* is everything b proposed so far, the activation's re-proposals of its
-\* Sync's entries among them: what earlier ballots decided is ordered
-\* ahead of them (task-d06).
+\* it (`Leader::read_index`: none before its first proposal, and an
+\* activation that re-proposed nothing proposed nothing). Its index is
+\* everything the leader proposed in b so far, the activation's
+\* re-proposals of its Sync's entries among them: what earlier ballots
+\* decided is ordered ahead of them (task-d06).
 ReadArrive(l, b) ==
     /\ Reads
     /\ rd.st = 0
-    /\ l = LeaderOf(b) /\ sync[l] = b /\ prom[l] = b
-    /\ LET idx == propd[b] \cup {c \in Cmds : kind[b][c] \in {K_ACC, K_COM}}
+    /\ l = LeaderOf(b) /\ LeadsAt(l, b)
+    /\ LET idx == rprop[b]
        IN /\ idx # {}
           /\ rd' = [st |-> 1, b |-> b, l |-> l, idx |-> idx,
                     done |-> UNION {ExecSet(v) : v \in Voters}, ans |-> <<>>]
@@ -1479,7 +1498,7 @@ ReadArrive(l, b) ==
                    pnothing, accepted, bound, kind, edeps, reporters, cut, tail, submitted,
                    restarts, commitLinkRefusals, incompatible,
                    dur, seen, deposed, sentEarly, ready, caught, prior, rep,
-                   fastVars, wipeVars>>
+                   fastVars, wipeVars, rprop>>
 
 \* A confirmation round started after the read arrived: a majority, the
 \* leader among them, still promised to its ballot ("confirm" in
@@ -1489,14 +1508,16 @@ ReadConfirm(Q) ==
     /\ rd.st = 1
     /\ IF Fix("confirm")
        THEN /\ rd.l \in Q /\ Cardinality(Q) = Maj
-            /\ \A v \in Q : prom[v] = rd.b
+            \* The voter answers for the ballot it promised and synchronized
+            \* at (`voter.rs`; activation sets it after the Sync).
+            /\ \A v \in Q : prom[v] = rd.b /\ sync[v] = rd.b
        ELSE Q = {}
     /\ rd' = [rd EXCEPT !.st = 2]
     /\ UNCHANGED <<rec, exec, row, prom, sync, copyKind, copyDeps, pending, propd, pdeps,
                    pnothing, accepted, bound, kind, edeps, reporters, cut, tail, submitted,
                    restarts, commitLinkRefusals, incompatible,
                    dur, seen, deposed, sentEarly, ready, caught, prior, rep,
-                   fastVars, wipeVars>>
+                   fastVars, wipeVars, rprop>>
 
 \* Confirmed, and everything below its index executed at the leader
 \* (`executed_below`; "index" in FixesOff: no wait), the read is answered
@@ -1504,13 +1525,15 @@ ReadConfirm(Q) ==
 ReadAnswer ==
     /\ Reads
     /\ rd.st = 2
+    \* `take_due` refuses a read whose leader lost its ballot meanwhile.
+    /\ LeadsAt(rd.l, rd.b)
     /\ IF Fix("index") THEN rd.idx \subseteq ExecSet(rd.l) ELSE TRUE
     /\ rd' = [rd EXCEPT !.st = 3, !.ans = exec[rd.l]]
     /\ UNCHANGED <<rec, exec, row, prom, sync, copyKind, copyDeps, pending, propd, pdeps,
                    pnothing, accepted, bound, kind, edeps, reporters, cut, tail, submitted,
                    restarts, commitLinkRefusals, incompatible,
                    dur, seen, deposed, sentEarly, ready, caught, prior, rep,
-                   fastVars, wipeVars>>
+                   fastVars, wipeVars, rprop>>
 
 Next ==
     \/ \E c \in Cmds : Propose(c)

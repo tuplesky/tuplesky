@@ -64,4 +64,42 @@ NotConfirmed == Done => ~\E Q \in SUBSET Voters : ENABLED ReadConfirm(Q)
 \* with both commands (`current-read`).
 CurrentRead == Deposed \o << St("ReadArrive", 1, 1, 0), Confirm({1, 2}), St("ReadAnswer", 0, 0, 0) >>
 Answered == Done => rd.st = 3 /\ rd.ans = <<1, 2>>
+
+(***************************************************************************)
+(* Astra's round 1 on #436.                                                *)
+(***************************************************************************)
+\* b1's activation re-proposes nothing (node 1 executed command 1), so no
+\* read arrives until node 1 proposes command 2 (`read-index`).
+\* @type: Seq({a: Str, v: Int, w: Int, b: Int, c: Int, q: Set(Int)});
+FreshIndex == SubSeq(Deposed, 1, 12)
+IndexAfterProposal == /\ step = 11 => ~ENABLED ReadArrive(1, 1)
+                      /\ Done => ENABLED ReadArrive(1, 1)
+
+\* A voter promised to b1 but not yet synchronized there does not confirm
+\* b1's read; it does once it installs b1's Sync (`confirm-synced`).
+\* @type: Seq({a: Str, v: Int, w: Int, b: Int, c: Int, q: Set(Int)});
+ConfirmSynced ==
+    << Camp(1, 1, {1, 2}),
+       St("Install", 1, 1, 0),
+       St("Propose", 0, 1, 1),
+       St("ReadArrive", 1, 1, 0),
+       St("Install", 2, 1, 0) >>
+SyncedConfirms == /\ step = 5 => ~ENABLED ReadConfirm({1, 2})
+                  /\ Done => ENABLED ReadConfirm({1, 2})
+
+\* b0's read is confirmed, then node 0 promises b1 while it waits for its
+\* index: once the index executes the read is not answered
+\* (`answer-deposed`).
+\* @type: Seq({a: Str, v: Int, w: Int, b: Int, c: Int, q: Set(Int)});
+AnswerDeposed ==
+    << St("Propose", 0, 0, 1),
+       St("Accept", 0, 0, 1),
+       St("Accept", 1, 0, 1),
+       St("Commit", 0, 0, 1),
+       St("ReadArrive", 0, 0, 0),
+       Confirm({0, 1}),
+       Camp(1, 1, {0, 1}),
+       St("Execute", 0, 0, 1) >>
+NotAnswered == Done => /\ 1 \in ExecSet(0) /\ rd.st = 2 /\ ~ENABLED ReadAnswer
+
 ================================================================================

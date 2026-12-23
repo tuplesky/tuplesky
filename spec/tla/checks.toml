@@ -978,6 +978,30 @@ config = "witness/current-read.cfg"
 expect = "holds"
 
 [[check]]
+name = "read-index"
+set = "pr"
+tool = "tlc"
+module = "Reads"
+config = "witness/read-index.cfg"
+expect = "holds"
+
+[[check]]
+name = "confirm-synced"
+set = "pr"
+tool = "tlc"
+module = "Reads"
+config = "witness/confirm-synced.cfg"
+expect = "holds"
+
+[[check]]
+name = "answer-deposed"
+set = "pr"
+tool = "tlc"
+module = "Reads"
+config = "witness/answer-deposed.cfg"
+expect = "holds"
+
+[[check]]
 name = "reads"
 set = "pr"
 tool = "tlc"
