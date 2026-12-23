@@ -116,3 +116,145 @@ is_failed = "self.inv()"
 release = "old(self).inv()"
 held_to = "self.inv()"
 take_dropped = "old(self).inv()"
+
+[[trust]]
+file = "crates/coord-consensus/src/quorum.rs"
+kind = "differs"
+why = "vstd has no contract for the `==` of a `BTreeSet`, so Verus reads a stand-in for the derived `==` that no proof can use; `shared_set` and its attribute are part of serde's derive"
+
+[trust.sha256]
+EpochVoters = "4af04cda9d3c1df013c410f1191012a186018eaf085f2d40b23130384cdf1165"
+BallotConfiguration = "4af04cda9d3c1df013c410f1191012a186018eaf085f2d40b23130384cdf1165"
+shared_set = "f3af7c5e331e1a3259430e8ce0538a99bd6dc4a89ff6ecb50719ee8589f16dff"
+
+[[trust]]
+file = "crates/coord-consensus/src/quorum.rs"
+kind = "precondition"
+why = "each asks that a set it is given is one the standard library made, whose keys are in order; no safe code can make another"
+
+[trust.requires]
+new = "btree_set_inv(&voters)"
+c1 = "btree_set_inv(&voters)"
+c2 = "btree_set_inv(&voters), btree_set_inv(&fast_set)"
+c2_default = "btree_set_inv(&voters)"
+
+[[trust]]
+file = "crates/coord-consensus/src/quorum/proof.rs"
+kind = "external_type_specification"
+names = ["ConfigurationError"]
+why = "why a configuration is refused, as it is declared"
+
+[[trust]]
+file = "crates/coord-consensus/src/phase.rs"
+kind = "precondition"
+why = "each asks that the phase of every dependency can be looked up, which a closure that does not panic can"
+
+[trust.requires]
+guard_accept = "readable(deps@, phase_of)"
+guard_commit = "readable(deps@, phase_of)"
+guard_execute = "readable(deps@, phase_of)"
+
+[[trust]]
+file = "crates/coord-consensus/src/phase/proof.rs"
+kind = "external_type_specification"
+names = ["GuardViolation"]
+why = "why a guard does not hold, as it is declared"
+
+[[trust]]
+file = "crates/coord-consensus/src/vote.rs"
+kind = "precondition"
+why = "each asks for the vote set's invariant, which `new` establishes and `add` keeps, and the fields are private to the module, which changes them nowhere else"
+
+[trust.requires]
+voted = "self.inv()"
+add = "old(self).inv()"
+adopted_by = "self.inv()"
+learned = "self.inv()"
+learned_by = "self.inv()"
+
+[[trust]]
+file = "crates/coord-consensus/src/vote/proof.rs"
+kind = "external_type_specification"
+names = ["FastAck", "SlowAck", "Vote", "VoteError", "LearnedBy", "Learned"]
+why = "the votes, and what is learned, as they are declared"
+
+[[trust]]
+file = "crates/coord-consensus/src/trusted.rs"
+kind = "trusted"
+sha256 = { module = "3b9fa270abf1934694e3c6c2baff88eb71a2b62a13924a1a601c716d9b8ab2c7" }
+why = "what the proofs assume of a digest and of a sort; nothing in it says that a digest has no collisions"
+
+[[trust]]
+file = "crates/coord-consensus/src/trusted.rs"
+kind = "external_type_specification"
+names = ["HashDomain"]
+why = "the digest domains, as they are declared"
+
+[[trust]]
+file = "crates/coord-consensus/src/trusted.rs"
+kind = "assume_specification"
+names = ["HashDomain::digest"]
+why = "a digest is a function of its domain and its parts; the parts go to BLAKE3 each after its length, so parts that differ are inputs that differ, and a proof that needs more has a collision as its other case"
+
+[[trust]]
+file = "crates/coord-consensus/src/trusted.rs"
+kind = "uninterp"
+names = ["hash", "in_key_order"]
+why = "the digest, and the order a sort by key gives, which the proofs do not define"
+
+[[trust]]
+file = "crates/coord-consensus/src/graph.rs"
+kind = "trusted"
+sha256 = { by_key = "1e49c3398aa88a8932b0c9e82e7dc9ff8ea5cb65bc4f9ce94b6cd95dccb70a5e" }
+why = "a sort by key: it holds what it was given, and when no key is there twice its order depends on nothing else; vstd has no contract for the order of a byte string, or for a sort by a closure"
+
+[[trust]]
+file = "crates/coord-consensus/src/graph.rs"
+kind = "external_body"
+names = ["by_key"]
+why = "its body is the standard library's sort"
+
+[[trust]]
+file = "crates/coord-consensus/src/graph.rs"
+kind = "differs"
+why = "vstd has no contract for the `==` of an ordered set or map, so Verus reads no `==` for the types that hold one, and the attribute on `set_aside` is part of serde's derive"
+
+[trust.sha256]
+PathLog = "b26310271f778376afa11947c591e097448f98aa69f64b3e30de739ebd7ce571"
+ClosureCursor = "adcdd77025b116d7bbb1a64a2ef1e84a27fa987789b9053550d62b95fccb8a56"
+ClosureProgress = "adcdd77025b116d7bbb1a64a2ef1e84a27fa987789b9053550d62b95fccb8a56"
+Closure = "adcdd77025b116d7bbb1a64a2ef1e84a27fa987789b9053550d62b95fccb8a56"
+
+[[trust]]
+file = "crates/coord-consensus/src/graph.rs"
+kind = "precondition"
+why = "each asks for what every function that makes one of these ensures: the path log's invariant, and that a cursor's set is one the standard library made; `step` also asks that the dependencies of every command can be looked up, which a closure that does not panic can"
+
+[trust.requires]
+head = "self.inv()"
+append = "old(self).inv()"
+install = "old(self).inv()"
+hold = "old(self).inv()"
+sync = "old(self).inv()"
+forget = "old(self).inv()"
+remove = "old(self).inv()"
+step = "self.collections(), forall|c: &CommandId| #[trigger] deps_of.requires((c,))"
+
+[[trust]]
+file = "crates/coord-consensus/src/ballot/proof.rs"
+kind = "external_type_specification"
+names = ["ConfigurationIdentity", "PromiseRejection", "SealRejection", "SyncRejection", "PromiseInFlight", "PromiseEffects", "PromiseOutcome", "SealEffects", "PromiseRecordV1", "SealRecordV1"]
+why = "the promise and seal records, their effects and why each is refused, as they are declared"
+
+[[trust]]
+file = "crates/coord-consensus/src/ballot.rs"
+kind = "precondition"
+why = "the first two ask that the voters are a set the standard library made; the others ask for the invariant, which those two establish and every function that changes the state keeps, and the fields are private to the module"
+
+[trust.requires]
+recover = "btree_set_inv(&identity.voters)"
+recover_sealed = "btree_set_inv(&identity.voters)"
+refuses_behind = "old(self)@.inv()"
+on_storage = "old(self)@.inv()"
+mark_synced = "old(self)@.inv()"
+unmark_synced = "old(self)@.inv()"

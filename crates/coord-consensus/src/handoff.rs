@@ -70,6 +70,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::quorum::EpochVoters;
 
+#[cfg(verus_keep_ghost)]
+pub mod proof;
+
 /// One membership transition's identity.
 ///
 /// `subject` binds the domain, both epochs and the exact successor
@@ -79,7 +82,9 @@ use crate::quorum::EpochVoters;
 /// differing in any of those are different transitions, and a stale
 /// attempt is therefore a different subject rather than an older
 /// version of this one.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[cfg_attr(verus_keep_ghost, vstd::prelude::verus_verify)]
+#[cfg_attr(not(verus_keep_ghost), derive(Serialize, Deserialize))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Transition {
     /// The configuration being left.
     pub from: ConfigurationEpoch,

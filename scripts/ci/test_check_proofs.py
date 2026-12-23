@@ -313,6 +313,22 @@ class TrustTests(unittest.TestCase):
         source = "verus! {\npub axiom fn one();\nmod m { pub axiom fn one(); }\n}\n"
         self.assertEqual(self.errors(source, self.ENTRY), ["crates/c/src/lib.rs: axiom `one` is not in proofs/trust.toml"])
 
+    def test_methods_of_one_name_have_an_entry_each(self):
+        source = "".join(
+            f"impl {name} {{\n#[cfg_attr(v, verus_spec(requires {asks}))]\npub fn of(&self) {{}}\n}}\n"
+            for name, asks in (("A", "a()"), ("B", "b()"))
+        )
+        entries = [
+            f'[[trust]]\nfile = "crates/c/src/lib.rs"\nkind = "precondition"\nwhy = "w"\n[trust.requires]\nof = "{asks}"\n'
+            for asks in ("a()", "b()", "c()")
+        ]
+        self.assertEqual(self.errors(source, entries[1] + entries[0]), [])
+        self.assertEqual(
+            self.errors(source, entries[0]), ["crates/c/src/lib.rs: precondition `of` is not in proofs/trust.toml"]
+        )
+        (error,) = self.errors(source, entries[0] + entries[2])
+        self.assertIn("list it as\n  b()\nin place of\n  c()", error)
+
     def test_an_entry_the_sources_do_not_have_fails(self):
         self.assertEqual(self.errors("verus! {\n}\n", self.ENTRY), ["trust.toml: crates/c/src/lib.rs has no axiom `one`"])
 
@@ -332,7 +348,8 @@ class TrustTests(unittest.TestCase):
             root = Path(tmp)
             (root / "proofs").mkdir()
             shutil.copy(cp.ROOT / "proofs" / "trust.toml", root / "proofs")
-            for crate in ("coord-types", "coord-core"):
+            listed = tomllib.loads((root / "proofs" / "trust.toml").read_text(encoding="utf-8"))["trust"]
+            for crate in {Path(entry["file"]).parts[1] for entry in listed}:
                 shutil.copytree(cp.ROOT / "crates" / crate / "src", root / "crates" / crate / "src")
             path = root / file
             text = path.read_text(encoding="utf-8")
@@ -392,10 +409,43 @@ class TrustTests(unittest.TestCase):
 class MutantTests(unittest.TestCase):
     def test_a_mutants_text_must_occur_once(self):
         mutant = {"name": "m", "file": "f.rs", "old": "a", "new": "b"}
-        self.assertEqual(cp.mutate("xax", mutant), "xbx")
+        self.assertEqual(cp.mutate("xax", [mutant]), "xbx")
+        self.assertEqual(cp.mutate("xay", [mutant, {**mutant, "old": "x", "new": "a"}]), "aby")
         for text in ("x", "aa"):
             with self.assertRaisesRegex(ValueError, "not once"):
-                cp.mutate(text, mutant)
+                cp.mutate(text, [mutant])
+
+    SOURCE = """
+#[spec(ensures one)]
+fn f() { a; b }
+impl T {
+    fn g() { c; d }
+}
+"""
+
+    def batches(self, *mutants: tuple[str, str, list[str]]) -> list[list[str]]:
+        with tempfile.TemporaryDirectory() as tmp:
+            crate = object.__new__(cp.Crate)
+            crate.dir = Path(tmp)
+            (crate.dir / "src").mkdir()
+            (crate.dir / "src" / "f.rs").write_text(self.SOURCE, encoding="utf-8")
+            entries = [{"name": n, "file": "f.rs", "old": old, "new": "", "fails": fails} for n, old, fails in mutants]
+            return [[m["name"] for m in batch] for batch in cp.batches(crate, entries)]
+
+    def test_mutants_of_other_functions_share_a_copy(self):
+        self.assertEqual(
+            self.batches(("1", "a;", ["m::f"]), ("2", "b", ["m::f"]), ("3", "c;", ["m::T::g"]), ("4", "d", ["m::T::g"])),
+            [["1", "3"], ["2", "4"]],
+        )
+
+    def test_a_mutant_that_may_change_another_functions_verdict_goes_alone(self):
+        for alone in (
+            ("1", "ensures one", ["m::f"]),
+            ("1", "a;", ["m::T::g"]),
+            ("1", "a;", ["m::f", "m::T::g"]),
+            ("1", "b }\nimpl T {", ["m::f"]),
+        ):
+            self.assertEqual(self.batches(alone, ("2", "c;", ["m::T::g"])), [["2"], ["1"]], alone)
 
     def test_the_repositorys_mutants_apply(self):
         config = tomllib.loads((cp.ROOT / "proofs" / "proofs.toml").read_text(encoding="utf-8"))
@@ -406,26 +456,40 @@ class MutantTests(unittest.TestCase):
             self.assertTrue(mutant["fails"], mutant["name"])
             source = cp.ROOT / "crates" / mutant["crate"] / "src" / mutant["file"]
             text = source.read_text(encoding="utf-8")
-            self.assertNotEqual(cp.mutate(text, mutant), text)
+            self.assertNotEqual(cp.mutate(text, [mutant]), text)
 
     def result(self, **changes) -> dict:
         return {"read": True, "failed": [], "log": "", "wall_s": 0.0, **changes}
 
-    def verdict(self, result: dict) -> str | None:
-        """`mutant_error` for a crate whose verdict is ``result``."""
+    def verdict(self, *results: dict, mutants: int = 1) -> list[str]:
+        """`batch_errors` for a crate whose verdicts are ``results`` in turn,
+        with a mutant for each of the functions f0, f1 and on."""
         with tempfile.TemporaryDirectory() as tmp:
             crate = object.__new__(cp.Crate)
-            crate.dir = Path(tmp)
+            crate.name, crate.dir, left = "c", Path(tmp), list(results)
             (crate.dir / "src").mkdir()
-            (crate.dir / "src" / "f.rs").write_text("a", encoding="utf-8")
-            crate.verify = lambda src, extra, cheating: result
-            return cp.mutant_error(crate, {"name": "m", "file": "f.rs", "old": "a", "new": "b", "fails": ["f"]})
+            (crate.dir / "src" / "f.rs").write_text("0 1", encoding="utf-8")
+            crate.verify = lambda src, extra, cheating: left.pop(0)
+            errors = cp.batch_errors(
+                crate, [{"name": f"m{i}", "file": "f.rs", "old": f"{i}", "new": "b", "fails": [f"f{i}"]} for i in range(mutants)]
+            )
+            self.assertEqual(left, [])
+            return errors
 
     def test_a_mutant_that_verifies_or_that_verus_cannot_read_is_not_caught(self):
-        self.assertIn("still verifies", self.verdict(self.result()))
-        self.assertIn("still verifies", self.verdict(self.result(failed=["g"])))
-        self.assertIn("could not read it", self.verdict(self.result(read=False, failed=["f"])))
-        self.assertIsNone(self.verdict(self.result(failed=["f", "g"])))
+        self.assertIn("still verifies", self.verdict(self.result())[0])
+        self.assertIn("still verifies", self.verdict(self.result(failed=["g"]))[0])
+        self.assertIn("could not read it", self.verdict(self.result(read=False, failed=["f0"]))[0])
+        self.assertEqual(self.verdict(self.result(failed=["f0", "g"])), [])
+
+    def test_each_mutant_of_a_batch_is_judged(self):
+        self.assertEqual(self.verdict(self.result(failed=["f0", "f1"]), mutants=2), [])
+        (error,) = self.verdict(self.result(failed=["f0"]), mutants=2)
+        self.assertIn("m1 is not caught", error)
+
+    def test_a_batch_that_verus_cannot_read_is_taken_apart(self):
+        (error,) = self.verdict(self.result(read=False), self.result(failed=["f0"]), self.result(read=False), mutants=2)
+        self.assertIn("m1: Verus could not read it", error)
 
     def test_a_source_that_does_not_compile_is_not_read(self):
         verdict = {"encountered-error": False, "encountered-vir-error": False, "verified": 3, "errors": 0}
