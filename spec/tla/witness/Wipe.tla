@@ -87,6 +87,16 @@ WipedLeaderEnd == Done => /\ ~ENABLED CampaignFrom(1, 1, {1, 2})
                           /\ ~ENABLED LateReport(1, 1)
                           /\ accepted[1][1] = {0, 1} /\ 1 \in propd[1]
 
+\* The genesis leader wiped comes back to b0 with an empty table: its next
+\* proposal depends on nothing (Astra on #434).
+\* @type: Seq({a: Str, v: Int, w: Int, b: Int, c: Int, q: Set(Int)});
+GenesisWipe ==
+    << St("Propose", 0, 0, 1),
+       St("Accept", 0, 0, 1),
+       St("Wipe", 0, 0, 0),
+       St("Propose", 0, 0, 2) >>
+GenesisWipeEnd == Done => /\ pdeps[0][2] = {} /\ accepted[0][1] = {0}
+
 \* First contact: node 2 never heard of node 0 before the wipe, so it has
 \* no row to refuse by, and b2 loses command 1 with the peer store on.
 \* @type: Seq({a: Str, v: Int, w: Int, b: Int, c: Int, q: Set(Int)});

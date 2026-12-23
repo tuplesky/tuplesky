@@ -1437,7 +1437,10 @@ WipeVoter(v) ==
     /\ gen' = [gen EXCEPT ![v] = @ + 1]
     /\ peerRow' = [peerRow EXCEPT ![v] = [w \in Voters |-> -1]]
     /\ dur' = [dur EXCEPT ![v] = 0]
-    /\ UNCHANGED <<propd, pdeps, pnothing, accepted, bound, kind, edeps, reporters, tail,
+    \* The genesis leader comes back to b0 with a new, empty table (no key
+    \* tail); b0's proposals and votes so far stay (Astra on #434).
+    /\ tail' = IF LeaderOf(0) = v THEN [tail EXCEPT ![0] = {}] ELSE tail
+    /\ UNCHANGED <<propd, pdeps, pnothing, accepted, bound, kind, edeps, reporters,
                    submitted, restarts, commitLinkRefusals, incompatible,
                    seen, deposed, sentEarly, ready, caught, prior, rep,
                    fastVars, counted>>

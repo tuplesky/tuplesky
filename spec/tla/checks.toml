@@ -904,6 +904,14 @@ config = "witness/wiped-leader.cfg"
 expect = "holds"
 
 [[check]]
+name = "genesis-wipe"
+set = "pr"
+tool = "tlc"
+module = "Wipe"
+config = "witness/genesis-wipe.cfg"
+expect = "holds"
+
+[[check]]
 name = "wipe-reporter-off"
 set = "pr"
 tool = "tlc"
