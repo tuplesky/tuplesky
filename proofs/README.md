@@ -531,11 +531,13 @@ contract says what of.
   and its last entry doesn't take it for installed. If a promise is not
   synchronized yet, the cut that its Sync is owed is every undecided record.
 - **The executions.** Every executed identity is marked, in that order, before any
-  is retired. Then each is history, and every other command is as it was, and so is
-  what the next command on each key depends on (#99). What the table forgets is
-  swept, and what it doesn't is queued in that order, so what is kept stays bounded
-  from the first execution on. That asks that every row at EXECUTED has an executed
-  identity.
+  is retired. Then each is history, the last of them is the last command executed,
+  and one decided as nothing still reads so. Every other command is as it was, and so
+  is what the next command on each key depends on (#99). What was adopted keeps its
+  sequence number and whether it is durable, and an executed command whose record was
+  read is adopted as durable. What the table forgets is swept, and what it doesn't is
+  queued in that order, so what is kept stays bounded from the first execution on.
+  That asks that every row at EXECUTED has an executed identity.
 - **S8 across a restart** (`theorem_restart_forgets_only_past`). A restart forgets a
   command only if at least a capacity of others executed after it. The theorem has
   three premises: the table was made of the rows and nothing else, each command is
@@ -551,6 +553,9 @@ Not covered:
 - **How `Follower` puts these together**: `recover_with_syncs`, `resume_sync` and the
   three `restore_` functions call them, once each and in this order, and set the
   learner to the last executed position.
+- **Which retired commands a table keeps longest**: its last retired ones and its
+  tombstones are each `retire`'s to say, one command at a time. They only delay when
+  a command is forgotten.
 - **The promise, the seal and the ballots**: `ballot/proof.rs` has what
   `BallotState::recover_sealed` makes of them.
 
