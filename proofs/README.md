@@ -542,8 +542,9 @@ contract says what of.
   three premises: the table was made of the rows and nothing else, each command is
   among the executed identities once, and every row at EXECUTED is of one of them.
 - **The payloads read last.** Those of forgotten commands, and of commands that the
-  table doesn't know, are left out. The keys of the others are bound again as above.
-  A decided nothing doesn't read as lacking its payload.
+  table doesn't know, are left out. The keys of the others, and of the payloads they
+  replace, are bound again as above. Every other key stays as it was, so reading no
+  rows changes nothing (`lemma_no_rows_change_nothing`). A decided nothing doesn't read as lacking its payload.
 
 Not covered:
 
