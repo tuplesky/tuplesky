@@ -546,6 +546,38 @@ Propose(c) ==
                        commitLinkRefusals, incompatible,
                        dur, seen, deposed, ready, caught, prior, rep, fastd, epath, priorPath, cwin, due, wipeVars, rd>>
 
+\* An entry of v's Sync over a commit it holds in memory, not executed
+\* there (`rowDue`): installing leaves the record as it is, and the
+\* entry's row is written once it is ready (`Follower::advance_sync`
+\* persists the committed record; Astra on #445, rounds 5 and 6). A
+\* restart finds each such row written or not, unless a write that had
+\* to follow it was durable (`WriteQueued`).
+RowReady(v) ==
+    {c \in rowDue[v] : /\ rec[v][c].ph = COM
+                      /\ \A d \in copyDeps[v][c] : rec[v][d].ph >= ACC \/ d \in ExecSet(v)}
+
+\* `comRow` and `rowDue` tell restart outcomes apart, and nothing else
+\* reads them: a bound with no restart leaves them empty (Astra on #445,
+\* round 7).
+RowGhosts == MaxRestarts > 0
+
+\* A report waits for every batch queued before its cut to be durable
+\* (`report_cut`'s barrier; `deliver_due_report`), so once a report of the
+\* voters in S is counted, or sent, each Sync row they had queued, one
+\* ready to write, is written: no later crash takes it back (Astra on
+\* #445, round 7). So does a late report, and an acceptance, whose row
+\* the model takes as durable when it is made (round 8). Other records
+\* the model keeps from the step that makes them (a pre-acceptance, an
+\* entry's install) leave the row's outcome open: more crash outcomes
+\* than the code has, none fewer.
+WriteQueued(S) ==
+    /\ comRow' = IF RowGhosts
+                 THEN [w \in Voters |-> IF w \in S THEN comRow[w] \cup RowReady(w) ELSE comRow[w]]
+                 ELSE comRow
+    /\ rowDue' = IF RowGhosts
+                 THEN [w \in Voters |-> IF w \in S THEN rowDue[w] \ RowReady(w) ELSE rowDue[w]]
+                 ELSE rowDue
+
 \* A voter synchronized at b adopts b's proposal of a new command or a
 \* re-proposal (the slow path's acknowledgement), under guard_accept:
 \* every dependency at ACCEPT or above, or executed. A Sync's entries are
@@ -575,7 +607,12 @@ Accept(v, b, c) ==
                    pnothing, bound, kind, edeps, reporters, cut, tail, submitted, restarts,
                    commitLinkRefusals, incompatible,
                    dur, seen, deposed, sentEarly, caught, prior, rep,
-                   ktail, ppath, pseq, facks, fastd, epath, priorPath, cwin, due, wipeVars, rd, rprop>>
+                   ktail, ppath, pseq, facks, fastd, epath, priorPath, cwin, due,
+                   gen, peerRow, counted, rd, rprop>>
+    \* The acceptance's row is durable at once here, and the journal is
+    \* FIFO: every Sync row v had queued before it is written too (Astra on
+    \* #445, round 8).
+    /\ WriteQueued({v})
 
 \* A voter that accepted b's proposal learns that it was decided. (One
 \* that holds it below ACCEPT learns the decision through catch-up here:
@@ -790,34 +827,6 @@ IsUndecided(ph) == ph \in {PRE, ACC}
 \* following.
 LostCommit(v, c) == rec[v][c].ph = COM /\ c \notin ExecSet(v) /\ copyKind[v][c] # K_COM
 LeadsOrRuns(v) == \E b \in bound \ deposed : LeaderOf(b) = v /\ prom[v] = b
-
-\* An entry of v's Sync over a commit it holds in memory, not executed
-\* there (`rowDue`): installing leaves the record as it is, and the
-\* entry's row is written once it is ready (`Follower::advance_sync`
-\* persists the committed record; Astra on #445, rounds 5 and 6). A
-\* restart finds each such row written or not; the write shows in no
-\* other way.
-RowReady(v) ==
-    {c \in rowDue[v] : /\ rec[v][c].ph = COM
-                      /\ \A d \in copyDeps[v][c] : rec[v][d].ph >= ACC \/ d \in ExecSet(v)}
-
-\* `comRow` and `rowDue` tell restart outcomes apart, and nothing else
-\* reads them: a bound with no restart leaves them empty (Astra on #445,
-\* round 7).
-RowGhosts == MaxRestarts > 0
-
-\* A report waits for every batch queued before its cut to be durable
-\* (`report_cut`'s barrier; `deliver_due_report`), so once a report of the
-\* voters in S is counted, or sent, each Sync row they had queued, one
-\* ready to write, is written: no later crash takes it back (Astra on
-\* #445, round 7).
-WriteQueued(S) ==
-    /\ comRow' = IF RowGhosts
-                 THEN [w \in Voters |-> IF w \in S THEN comRow[w] \cup RowReady(w) ELSE comRow[w]]
-                 ELSE comRow
-    /\ rowDue' = IF RowGhosts
-                 THEN [w \in Voters |-> IF w \in S THEN rowDue[w] \ RowReady(w) ELSE rowDue[w]]
-                 ELSE rowDue
 
 \* A restart that keeps the first k executions.
 RestartKeeping(v, k) ==
@@ -1601,11 +1610,14 @@ LateReport(v, b) ==
     /\ prom' = [prom EXCEPT ![v] = b]
     /\ cut' = [cut EXCEPT ![v][b] = Undecided(v)]
     /\ peerRow' = IF PeerStore THEN Record(peerRow, LeaderOf(b), {v}) ELSE peerRow
+    \* Sent once the batches before its cut are durable, even where the
+    \* leader already has its majority (round 8).
+    /\ WriteQueued({v})
     /\ UNCHANGED <<rec, exec, row, sync, copyKind, copyDeps, pending, propd, pdeps,
                    pnothing, accepted, bound, kind, edeps, reporters, tail, submitted,
                    restarts, commitLinkRefusals, incompatible,
                    dur, seen, deposed, sentEarly, ready, caught, prior, rep,
-                   fastVars, gen, counted, comRow, rowDue, rd, rprop>>
+                   fastVars, gen, counted, rd, rprop>>
 
 (***************************************************************************)
 (* Installing a Sync.                                                      *)

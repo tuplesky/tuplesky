@@ -308,7 +308,7 @@ for the bounds; Apalache 0.63.0). CI's runner has 4 cores too.
 | `reads`: `Env` {reads}, task-d125 on, 2 commands, ballots 0-2, 11 steps | pr | holds (`Safety` with `ReadsSeeAnswered`, `Progress`) | 1.18M | 148 s |
 | `find-index`: `deep`'s bound with `Env` {reads} and the read barrier's wait for its index off (`FixesOff` {"index"}) | pr | violates `Safety` (a leader answers before executing a command a follower executed, found unaided in 9 steps) | 0.04M when found | 7 s |
 | Read scripts: a read at a deposed leader, with the confirmation round (`stale-read-on`, never confirmed) and without it (`stale-read-off`), and at the current leader (`current-read`); Astra's round 1 on #436: no index before the leader proposes (`read-index`), a confirming voter synchronized (`confirm-synced`), no answer after the ballot is lost (`answer-deposed`); round 2: a re-proposal's index (`read-reproposed`) | pr | holds; violates `Safety`; holds otherwise | 6 to 20 | 1 s each |
-| Storage scripts: the early send at three voters (`early-three`) and five with the leader's crash after the third adoption (`early-five`), the hold off and on (`hold-off`, `hold-on`), an execution lost ahead of its durability (`behind`), a crash losing a caught-up execution under a Sync row's commit (`caught-crash`), and a reloaded caught-up row crashed again (`caught-twice`) or pulled again first (`caught-repulled`), a crash after installing a Sync (`behind-late`, `commit-late`, and the ACCEPT entry's row over the in-memory commit written first, `commit-late-written`), a takeover's re-proposal (`takeover-early`, `takeover-executed`) and a crash before its COMMIT entry runs, the entry's row written or not (`takeover-crash-written`, `takeover-crash-unwritten`), a COMMIT record a restart keeps not queued for a later ACCEPT entry (`kept-not-queued`, five voters) | pr | holds; violates `ExecutedDecidedAtEnd` / holds; `commit-late` runs to its end; each `takeover-crash` outcome is reached; holds otherwise | 10 to 16 | 1 s each |
+| Storage scripts: the early send at three voters (`early-three`) and five with the leader's crash after the third adoption (`early-five`), the hold off and on (`hold-off`, `hold-on`), an execution lost ahead of its durability (`behind`), a crash losing a caught-up execution under a Sync row's commit (`caught-crash`), and a reloaded caught-up row crashed again (`caught-twice`) or pulled again first (`caught-repulled`), a crash after installing a Sync (`behind-late`, `commit-late`, and the ACCEPT entry's row over the in-memory commit written first, `commit-late-written`), a takeover's re-proposal (`takeover-early`, `takeover-executed`) and a crash before its COMMIT entry runs, the entry's row written or not (`takeover-crash-written`, `takeover-crash-unwritten`) or written because a late report or an acceptance followed it (`takeover-reported`, `takeover-accepted`), a COMMIT record a restart keeps not queued for a later ACCEPT entry (`kept-not-queued`, five voters) | pr | holds; violates `ExecutedDecidedAtEnd` / holds; `commit-late` runs to its end; each `takeover-crash` outcome is reached, and the written one after a later report or acceptance; holds otherwise | 10 to 16 | 1 s each |
 | `find-d77`: `deep` with task-d77's carry off | pr | violates `NoReproposalOfDecided` (task-d77's shape, found unaided) | 0.91M when found | 21 s |
 | Calibration scripts: task-d77 (`d77-off`, `-on`), task-d80 pending (`d80-off`, `-on`, `-off-check`) and held (`d80-held-off`, `-on`, and with storage, a later Sync and a crash, `-row`), task-d33 (`d33-off`, `-on`) | pr | violates `NoReproposalOfDecided` / holds; violates `NoReproposalOfDecided` / holds / holds, refused; holds / holds / holds; violates `NoIncompatible` / holds | 14 to 27 | 1 to 2 s each |
 | `short`: task-d125 on, ballots 0-3, 12 steps | weekly | holds | 5.21M | 415 s |
@@ -536,7 +536,9 @@ not written, re-installing and executing the entry (`NotDone`, Astra on
 #445). `takeover-crash-written` and `takeover-crash-unwritten` crash
 node 0 after it installs b1's COMMIT entry over its own commit held in
 memory, unexecuted, and reach both outcomes of the entry's row (Astra on
-#445, round 7). `takeover-early` has b1's new leader re-propose a COMMIT entry it
+#445, round 7); `takeover-reported` and `takeover-accepted` crash it
+after a late report for b2, or an acceptance of command 2, followed the
+row, and the row is written (round 8). `takeover-early` has b1's new leader re-propose a COMMIT entry it
 has not executed: that batch makes the leadership ready, and the next
 command reaches node 0 before the leader accepts it; `takeover-executed`
 re-proposes nothing, since the leader executed the COMMIT, and the next
@@ -714,8 +716,9 @@ later Syncs too (a ghost `comRow` names such records, since neither the
 latest Sync nor the ballot's selection need name the command: task-d80's
 merge carries it), and the row a Sync entry writes over a commit held in
 memory, which a restart finds written or not (`rowDue`, `RowReady`)
-unless a report counted or sent since waited for it (`WriteQueued`;
-`sync-commit-reported`), and queues a Sync COMMIT entry again whose
+unless a report counted or sent since waited for it, or an acceptance
+went behind it in the journal (`WriteQueued`; `sync-commit-reported`,
+`takeover-reported`, `takeover-accepted`), and queues a Sync COMMIT entry again whose
 record came back below COMMIT (Astra on #445). Both ghosts stay empty in
 a bound with no restart (`RowGhosts`). RE-MEASURING: counts from the full
 CI run on this head.

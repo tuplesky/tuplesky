@@ -308,6 +308,27 @@ TakeoverEither == Done => TakeoverWritten \/ TakeoverUnwritten
 NotTakeoverWritten == ~(Done /\ TakeoverWritten)
 NotTakeoverUnwritten == ~(Done /\ TakeoverUnwritten)
 
+\* The b1 row is ready before node 0's next durable write (Astra on #445,
+\* round 8): a late report for b2, which waits for it
+\* (`TakeoverReported`), or its acceptance of command 2 at b1, behind it
+\* in the FIFO journal (`TakeoverAccepted`). A crash then, losing the
+\* execution or not, brings 1 back at COMMIT, not pending.
+\* @type: Seq({a: Str, v: Int, w: Int, b: Int, c: Int, q: Set(Int)});
+TakeoverReported ==
+    SubSeq(TakeoverCrash, 1, Len(TakeoverCrash) - 1)
+    \o << St("InstallEntry", 1, 0, 1),
+          Camp(2, 2, {1, 2}), St("Install", 2, 2, 0),
+          St("Report", 0, 2, 0), St("Install", 0, 2, 0),
+          St("Execute", 0, 0, 1), St("Crash", 0, 0, 0) >>
+\* @type: Seq({a: Str, v: Int, w: Int, b: Int, c: Int, q: Set(Int)});
+TakeoverAccepted ==
+    SubSeq(TakeoverCrash, 1, Len(TakeoverCrash) - 1)
+    \o << St("InstallEntry", 1, 0, 1),
+          St("Propose", 1, 1, 2), St("Accept", 1, 1, 2),
+          St("Accept", 0, 1, 2), St("Execute", 0, 0, 1),
+          St("Crash", 0, 0, 0) >>
+TakeoverRowKept == Done => rec[0][1].ph = COM /\ 1 \notin pending[0]
+
 TakeoverEarly ==
     Done => /\ kind[1][1] = K_COM /\ 1 \in ready
             /\ 0 \in accepted[1][2] /\ 1 \notin accepted[1][2]

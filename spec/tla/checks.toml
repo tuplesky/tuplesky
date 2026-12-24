@@ -484,6 +484,22 @@ config = "witness/takeover-crash-unwritten.cfg"
 expect = "violates:NotTakeoverUnwritten"
 
 [[check]]
+name = "takeover-reported"
+set = "pr"
+tool = "tlc"
+module = "Storage"
+config = "witness/takeover-reported.cfg"
+expect = "violates:NotTakeoverWritten"
+
+[[check]]
+name = "takeover-accepted"
+set = "pr"
+tool = "tlc"
+module = "Storage"
+config = "witness/takeover-accepted.cfg"
+expect = "violates:NotTakeoverWritten"
+
+[[check]]
 name = "takeover-early"
 set = "pr"
 tool = "tlc"
