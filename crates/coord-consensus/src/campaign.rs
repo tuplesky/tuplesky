@@ -10,7 +10,7 @@
 
 use alloc::collections::BTreeSet;
 use alloc::vec::Vec;
-use core::cell::RefCell;
+use core::cell::{Cell, RefCell};
 
 use coord_core::effect::{BarrierId, PeerId};
 use coord_types::CommandId;
@@ -297,6 +297,10 @@ impl Campaign {
     #[must_use]
     pub fn bounded(mut self, report_limit: usize) -> Self {
         self.answers.bound_entries(report_limit);
+        // What came under another bound is dropped: read again what comes.
+        self.assembled_from = None;
+        self.answered_from = None;
+        self.answered_reports = None;
         self
     }
 
@@ -607,7 +611,9 @@ impl Campaign {
         if self.choice.decision.is_some() {
             return Ok(self.choice.decision.as_ref());
         }
-        if could_be_complete < self.answers.config.slow_size() {
+        // Nor before the candidate's own report is in, once its promise is
+        // durable: no selection is made without it.
+        if self.answers.own.is_none() || could_be_complete < self.answers.config.slow_size() {
             return Ok(None);
         }
         // A campaign is asked again on every page, promise and payload
@@ -628,7 +634,12 @@ impl Campaign {
         };
         self.answered_from = Some(could_be_complete);
         let source = |b: &Ballot| self.sources.iter().find(|c| c.ballot() == *b).cloned();
-        let made: RefCell<Vec<SelectionCounts>> = RefCell::new(Vec::new());
+        // What every selection tried counted, and the last one's counts: of
+        // the one made, if one is.
+        let undecided = Cell::new(0);
+        let prefix_drops = Cell::new((0, 0));
+        let kept_by_drop = Cell::new(0);
+        let last = RefCell::new(SelectionCounts::default());
         let (picked, passed, answered) = self.answers.select(
             reports,
             Terms {
@@ -640,26 +651,31 @@ impl Campaign {
             &source,
             &decided,
             SelectionCounts::default,
-            |counts| made.borrow_mut().push(counts),
+            |counts: SelectionCounts| {
+                undecided.set(undecided.get() + counts.unreported_undecided.get());
+                let (other, same) = prefix_drops.get();
+                prefix_drops.set((
+                    other + counts.prefix_other_path.get(),
+                    same + counts.prefix_same_path.get(),
+                ));
+                kept_by_drop.set(kept_by_drop.get() + counts.kept_by_drop.get());
+                last.replace(counts);
+            },
         );
         self.answered = answered;
         if passed {
             self.choice.passed();
         }
-        let made = made.into_inner();
-        for counts in &made {
-            self.unreported_undecided += counts.unreported_undecided.get();
-            self.prefix_drops.0 += counts.prefix_other_path.get();
-            self.prefix_drops.1 += counts.prefix_same_path.get();
-            self.kept_by_drop += counts.kept_by_drop.get();
-        }
+        self.unreported_undecided += undecided.get();
+        self.prefix_drops.0 += prefix_drops.get().0;
+        self.prefix_drops.1 += prefix_drops.get().1;
+        self.kept_by_drop += kept_by_drop.get();
         match picked {
             Picked::Selected(decision, _) => {
-                if let Some(counts) = made.last() {
-                    self.selected_past_unreported = counts.unreported.get() > 0;
-                    self.selected_past_undecided = counts.unreported_undecided.get() > 0;
-                    self.decided_nothing = counts.decided_nothing.get();
-                }
+                let counts = last.into_inner();
+                self.selected_past_unreported = counts.unreported.get() > 0;
+                self.selected_past_undecided = counts.unreported_undecided.get() > 0;
+                self.decided_nothing = counts.decided_nothing.get();
                 self.rows_wanted.clear();
                 self.choice.select(decision);
                 Ok(self.choice.decision.as_ref())

@@ -101,6 +101,7 @@ impl Answers {
             r.own is None,
             r.assembler.transfers() == Map::<ReplicaId, Transfer>::empty(),
             r.assembler.beyond() == Map::<ReplicaId, u32>::empty(),
+            r.assembler.beyond_from() == Map::<ReplicaId, StoreInstanceId>::empty(),
     ))]
     pub(super) const fn new(config: BallotConfiguration) -> Self {
         #[cfg(verus_keep_ghost)]
@@ -119,14 +120,19 @@ impl Answers {
         }
     }
 
-    /// Hold no report larger than `limit` entries, and a page more.
+    /// Hold no report larger than `limit` entries, and a page more. The
+    /// pages that came under another bound are dropped.
     #[cfg_attr(verus_keep_ghost, verus_spec(
         ensures
-            old(self).inv() && old(self).assembler.transfers().is_empty() ==> final(self).inv(),
+            old(self).inv() ==> final(self).inv(),
             same_promises(*old(self), *final(self)),
-            final(self).assembler.transfers() == old(self).assembler.transfers(),
-            final(self).assembler.beyond() == old(self).assembler.beyond(),
             final(self).assembler.most_pages() == admitted_pages(limit as int),
+            if final(self).assembler.most_pages() == old(self).assembler.most_pages() {
+                final(self).assembler == old(self).assembler
+            } else {
+                &&& final(self).assembler.transfers() == Map::<ReplicaId, Transfer>::empty()
+                &&& final(self).assembler.beyond() == Map::<ReplicaId, u32>::empty()
+            },
     ))]
     pub(super) fn bound_entries(&mut self, limit: usize) {
         self.assembler.bound_entries(limit);
@@ -134,7 +140,8 @@ impl Answers {
 
     /// A voter promised from the store `store`. A second promise of the
     /// same voter from another store changes nothing: the first one's
-    /// store is the one its report must come from (task-d121).
+    /// store is the one its report must come from (task-d121). What came
+    /// from another before the promise is dropped, to be asked for again.
     #[cfg_attr(verus_keep_ghost, verus_spec(
         requires
             old(self).inv(),
@@ -154,6 +161,7 @@ impl Answers {
         }
         self.promised.insert(replica);
         self.stores.insert(replica, store);
+        self.assembler.keep_from(&replica, &store);
     }
 
     /// A voter promised as `peer`: [`Answers::promise`], keeping the
@@ -235,6 +243,11 @@ impl Answers {
                 old(self).assembler.beyond().insert(page.replica, page.total)
             } else {
                 old(self).assembler.beyond()
+            },
+            final(self).assembler.beyond_from() == if r == Err::<(), _>(PageError::PastBound) {
+                old(self).assembler.beyond_from().insert(page.replica, page.store)
+            } else {
+                old(self).assembler.beyond_from()
             },
     ))]
     pub(super) fn page<V: Fn(&ReportPage) -> bool>(
@@ -389,23 +402,6 @@ impl Answers {
         asks
     }
 
-    /// Whether a report of `replica` counts: it promised, from the store
-    /// its pages came from. Only a voter that promised has a store here.
-    /// The page check refuses a page that differs once the promise is in,
-    /// and this one a report whose pages came first (task-d121).
-    #[cfg_attr(verus_keep_ghost, verus_spec(r =>
-        requires
-            self.inv(),
-        ensures
-            r == self.counts(*replica),
-    ))]
-    fn is_counted(&self, replica: &ReplicaId) -> bool {
-        match (self.stores.get(replica), self.assembler.store_of(replica)) {
-            (Some(promised), Some(sent)) => *promised == sent,
-            _ => false,
-        }
-    }
-
     /// The promised voters whose report is complete or past the page
     /// bound, the candidate's own included: those that could have
     /// answered, before the reports are read.
@@ -416,7 +412,7 @@ impl Answers {
             r == at_most(self.could_answer()),
     ))]
     pub(super) fn could_be_complete(&self) -> usize {
-        let held = self.assembler.all_pages_held();
+        let held = self.assembler.held_whole();
         let past = self.assembler.past_bound();
         #[cfg(verus_keep_ghost)]
         proof! {
@@ -508,10 +504,12 @@ impl Answers {
             #[cfg(verus_keep_ghost)]
             proof! {
                 assert(all[iter.index()] == report);
+                assert(self.assembler.assembled_as(digest, all[iter.index()], true));
                 lemma_filter_next(
                     all, iter.index(), |r: RecoveryReport| self.counts(r.replica));
             }
-            if self.is_counted(&report.replica) {
+            // Its pages came from the store it promised from.
+            if self.stores.contains_key(&report.replica) {
                 out.push(report);
             }
         }

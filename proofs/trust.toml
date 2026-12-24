@@ -664,11 +664,12 @@ why = "beside the invariant, that the question can be asked of any command, whic
 [[trust]]
 file = "crates/coord-consensus/src/summary/pages.rs"
 kind = "precondition"
-why = "each asks for the assembler's invariant, which `new` establishes and the two functions that change it keep, and the fields are private to the module"
+why = "each asks for the assembler's invariant, which `new` establishes and the three functions that change it keep, and the fields are private to the module"
 
 [trust.requires]
 "ReportAssembler::missing" = "self.inv()"
-"ReportAssembler::all_pages_held" = "self.inv()"
+"ReportAssembler::keep_from" = "old(self).inv()"
+"ReportAssembler::held_whole" = "self.inv()"
 "ReportAssembler::store_of" = "self.inv()"
 
 [[trust]]
@@ -715,10 +716,10 @@ why = "beside it: that the closures take any argument, as each does that has no 
 [[trust]]
 file = "crates/coord-consensus/src/campaign/picking.rs"
 kind = "precondition"
-why = "that the closures take any argument, and that every voter's answer is a majority's; `Answers::select`, its one caller, is proved to give both"
+why = "that the closures take any argument, and that every voter's answer is a majority's, the candidate's among them; `Answers::select`, its one caller, is proved to give all three"
 
 [trust.requires]
-pick = "forall|c: &CommandId, f: Option<Digest32>| #[trigger] supplied.requires((c, f)), forall|b: &Ballot| #[trigger] source.requires((b,)), fresh.requires(()), forall|c: C| #[trigger] done.requires((c,)), everyone ==> reports@.len() + past@.len() >= majority_of(config@.voters)"
+pick = "forall|c: &CommandId, f: Option<Digest32>| #[trigger] supplied.requires((c, f)), forall|b: &Ballot| #[trigger] source.requires((b,)), fresh.requires(()), forall|c: C| #[trigger] done.requires((c,)), everyone ==> reports@.len() + past@.len() >= majority_of(config@.voters), everyone ==> reported(reports@, config@.ballot.leader)"
 
 [[trust]]
 file = "crates/coord-consensus/src/campaign/choice.rs"

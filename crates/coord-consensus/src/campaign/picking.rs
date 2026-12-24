@@ -186,7 +186,8 @@ fn restore(reports: &mut Vec<RecoveryReport>, aside: &mut Vec<(usize, RecoveryRe
 /// Select from `reports`, which are a majority's or more, or say why not.
 /// `everyone` says that every voter answered: no other report can come. `past`
 /// names the voters whose report announced more pages than
-/// `most_pages`.
+/// `most_pages`. Nothing is selected before the candidate's own report is one
+/// of them.
 ///
 /// A report that shows an acceptance whose payload none of them holds is set
 /// aside while a majority remains without it, and never the candidate's
@@ -211,6 +212,7 @@ fn restore(reports: &mut Vec<RecoveryReport>, aside: &mut Vec<(usize, RecoveryRe
         fresh.requires(()),
         forall|c: C| #[trigger] done.requires((c,)),
         everyone ==> reports@.len() + past@.len() >= majority_of(config@.voters),
+        everyone ==> reported(reports@, config@.ballot.leader),
     ensures
         r.1 == (terms.waited_out || r.1 && everyone && is_ruled(terms.rules)),
         picks(decided, config@, terms, everyone, reports@, r.0, r.1),
@@ -238,6 +240,9 @@ where
 {
     let leader = config.leader();
     let need = config.slow_size();
+    if place_of(&reports, leader).is_none() {
+        return (Picked::NotYet, terms.waited_out);
+    }
     if let Some(error) = oversize(&reports, terms.limit, Some(leader)) {
         return (Picked::Refused(error), terms.waited_out);
     }
@@ -285,6 +290,7 @@ where
             all == given.filter(fits(terms.limit)),
             !own_oversize(given, leader, terms.limit),
             all.len() >= need,
+            reported(given, leader),
             held@.len() >= need,
             waited_out == (terms.waited_out || waited_out && everyone && ruled),
             were_at(held@, aside@),
@@ -312,12 +318,12 @@ where
                 proof! {
                     lemma_kept(held@, aside@, leader);
                     lemma_filter_of(given, fits(terms.limit));
-                    assert forall|r: RecoveryReport| #[trigger] given.contains(r)
-                        && r.replica == leader implies held@.contains(r) by {
-                        let i = choose|i: int| 0 <= i < given.len() && given[i] == r;
-                        assert(given[i].replica == leader);
-                        assert(all.contains(r));
-                    }
+                    let i = choose|i: int| 0 <= i < given.len()
+                        && (#[trigger] given[i]).replica == leader;
+                    assert(all.contains(given[i]));
+                    assert(held@.contains(given[i]));
+                    let j = choose|j: int| 0 <= j < held@.len() && held@[j] == given[i];
+                    assert(held@[j].replica == leader);
                 }
                 return (Picked::Selected(decision, held), waited_out);
             }

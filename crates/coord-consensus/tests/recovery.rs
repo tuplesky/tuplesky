@@ -295,6 +295,45 @@ fn reports_come_from_durable_state_at_the_cut_not_in_memory_phases() {
     assert_eq!(entries[0].phase, Phase::Accept);
 }
 
+/// What an assembler says of the pages it holds, and that a bound set after
+/// some arrived drops them, to be asked for again (#448 review).
+#[test]
+fn a_bound_set_late_drops_the_pages_that_came_before_it() {
+    let store = coord_types::ids::StoreInstanceId(r(1).0);
+    let mut f = follower(1);
+    for i in 1..=3u8 {
+        let (e, _) = admitted(u64::from(i), i);
+        let eff = f.step(e);
+        f.step(durable_of(&eff).remove(0));
+    }
+    let report = f.report(ballot(1, 2));
+    let pages = paginate(&report, store, 1);
+    assert_eq!(pages.len(), 3);
+    let mut asm = ReportAssembler::new(ballot(1, 2));
+    asm.accept(pages[0].clone()).unwrap();
+    assert_eq!(asm.all_pages_held().count(), 0);
+    asm.accept(pages[1].clone()).unwrap();
+    asm.accept(pages[2].clone()).unwrap();
+    assert_eq!(asm.all_pages_held().copied().collect::<Vec<_>>(), [r(1)]);
+    // The bound there was already: nothing changes.
+    asm.bound_entries(usize::MAX);
+    assert_eq!(asm.complete(), vec![report.clone()]);
+    // Two pages at most: the report is past it, as its pages say again.
+    asm.bound_entries(1);
+    assert_eq!(asm.max_pages(), 2);
+    assert_eq!(asm.pages_held(), 0);
+    assert_eq!(asm.missing(&r(1)), None);
+    assert_eq!(asm.accept(pages[0].clone()), Err(PageError::PastBound));
+    assert_eq!(asm.past_bound().get(&r(1)), Some(&3));
+    // And within the next one, it is no longer.
+    asm.bound_entries(2 * coord_consensus::MAX_PAGE_ENTRIES);
+    assert!(asm.past_bound().is_empty());
+    for page in pages {
+        asm.accept(page).unwrap();
+    }
+    assert_eq!(asm.complete(), vec![report]);
+}
+
 #[test]
 fn pages_assemble_only_when_complete_and_verified() {
     let mut f = follower(1);

@@ -3204,7 +3204,8 @@ Another 1,266 lines in the same files, 19%, are not proved and don't need to be:
 - **Nothing is decided as nothing too early.** Only once the wait has passed or every voter answered, and only over every report within the limit.
 - **Reports.** The pages of a report join to the report that was cut, and a report counts only from the store its voter promised from.
 - **Three small changes.** A page is taken only from the voter whose report it is, as a promise is. A page that names the candidate itself is refused. And reports set aside are put back where they were, so they are no longer copied.
-- **Size.** 3,047 lines of proof for 850 lines of code, 3.6 to one.
+- **Two fixes, from the review.** A candidate could select from the other voters' reports before its own promise was durable: now it waits for its own report. And what a voter sent from another store than the one it then promises from is dropped and asked for again. A report past the bound counted from any store, and pages from another store kept the right ones out. Neither is known to happen in a daemon: a voter asks the others only once its own promise is durable, and refuses a peer that speaks from another store than its first.
+- **Size.** 3,147 lines of proof for 874 lines of code, 3.6 to one.
 
 **The change of leader (Dec 24).** What a new leader proposes of the selection it won with is planned in `leader/takeover.rs`, and what a follower makes of its Sync is in `follower/install.rs`, each step a function with a contract over the table.
 - **The new leader** proposes everything that is left to decide, each command once and after what it depends on, all of it in one order that also follows what it committed or executed last.
