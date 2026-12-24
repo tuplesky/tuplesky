@@ -3163,7 +3163,7 @@ Another 1,266 lines in the same files, 19%, are not proved and don't need to be:
 **Prerequisites:** task-d45, task-d128, task-d138.  
 **Design:** None.
 
-**Implement:** From TIP-0002 V3a (#382). Ring 2 is `commands.rs`, `leader.rs` and `follower.rs`: 10,342 lines at 04260e0. `commands.rs` goes first (decided at task-d138's re-plan gate); the leader and the follower wait for what it measures, the owner's word, and task-d115's step-4 decision or a choice not to wait for it. If the batching rule's step 5 goes ahead, the frames' flagged suffix gets its own refinement proof, with Section 11.7's mixed-version takeover tests.
+**Implement:** From TIP-0002 V3a (#382). Ring 2 is `commands.rs`, `leader.rs` and `follower.rs`: 10,342 lines at 04260e0. `commands.rs` goes first (decided at task-d138's re-plan gate); then the parts of the leader and the follower that a frame decision keeps: forgetting, restart, catch-up and campaigns, each its own PR (the owner's choice, Dec 23). The rest of both waits for what those measure, the owner's word, and task-d115's step-4 decision or a choice not to wait for it. If the batching rule's step 5 goes ahead, the frames' flagged suffix gets its own refinement proof, with Section 11.7's mixed-version takeover tests.
 - **On slabs.** The tables proved are task-d128's `CommandSlab` and `LedgerSlab`.
 - **What it proves.** `CommandTable` keeps `CONSERVATIVE_KEY`'s chains across `reclaim`. The leader and the follower establish the facts about a replica that `H(reports)` needs. S8: a command is forgotten only once its execution group is durable (`position <= D`). S8 is stated against task-d27's trim of history and of the execution ordinals (task-d131 is folded into it), as it stands when this starts.
 - **The panic sites.** Ring 2's 88 `.unwrap()` and `.expect(` calls, and `follower.rs`'s two `unreachable!(`, are proved unreachable or rewritten.
@@ -3179,6 +3179,12 @@ Another 1,266 lines in the same files, 19%, are not proved and don't need to be:
 - **What a mutant found.** The contract of an initialization said when it may be refused and not when it must be, so a full table that admitted everything still verified. It now says both.
 - **What the source paid.** The maps are behind `index.rs`, which is taken on trust; iterator chains and `entry` calls became loops and lookups; the five ways to initialize share one function that takes the room as an argument. Old and new answer alike over eight million random operations, with all that the table says compared along the way. At 100,000 commands the operations take the same time within the noise, and a restore up to a third longer (30 ms).
 - **Size.** 5,242 lines of proof for 1,297 lines of code, 4.0 to one. 147 more lines of the file have no proof.
+
+**Forgetting (Dec 23).** What each machine keeps of a command beside the table is one struct, `History`, proved with the ledger of durable records that it holds. The machines themselves stay unproved.
+- **S8, the machines' part.** Forgetting drops the history of a command that the table has forgotten and of no other, one at a time in the order they executed or in a sweep. What is kept of forgotten commands is bounded: each is in the queue or owed to a sweep.
+- **The ledger.** Completions of batches arrive in any order, and a command's durable record is what the batch latest in the journal made of it. That needs that the command isn't forgotten in between, since forgetting drops the sequence it was written at.
+- **Why a struct of its own.** A proof over a machine's 100 fields takes over 20 times as long as one over the dozen that forgetting changes, and `--no-cheating` allows no opaque stand-in for a type of the crate's own. Restart, catch-up and campaigns follow the same way.
+- **Size.** 3,644 lines of proof for 1,054 lines of code, 3.5 to one. 484 more lines of the files have no proof, most of them the pages of a report.
 
 **Review boundary:** Ring 2. No change to messages, rows or what the machines emit.
 

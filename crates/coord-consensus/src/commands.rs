@@ -39,17 +39,6 @@ use crate::graph::{ClosureCursor, ClosureProgress, PathLog, Position, combined_p
 use crate::index::{CommandMap, CommandSet, KeyMap, same_key};
 use crate::phase::{GuardViolation, Phase, guard_accept, guard_commit, guard_execute};
 
-/// A closure with its contract, which only Verus reads: a `verus_spec`
-/// attribute on an expression, which stable Rust does not take.
-#[cfg(not(verus_keep_ghost))]
-macro_rules! specified {
-    (($($spec:tt)*) $($closure:tt)*) => { $($closure)* };
-}
-#[cfg(verus_keep_ghost)]
-macro_rules! specified {
-    (($($spec:tt)*) $($closure:tt)*) => { #[verus_spec($($spec)*)] $($closure)* };
-}
-
 #[cfg(verus_keep_ghost)]
 pub mod proof;
 #[cfg(verus_keep_ghost)]
@@ -670,6 +659,25 @@ fn copied(key: &[u8]) -> Vec<u8> {
     copy
 }
 
+/// A copy of `keys`.
+#[cfg_attr(verus_keep_ghost, verus_spec(r => ensures same_keys(keys@, r@)))]
+pub(crate) fn copied_keys(keys: &[Vec<u8>]) -> Vec<Vec<u8>> {
+    let mut copy = Vec::with_capacity(keys.len());
+    #[cfg_attr(verus_keep_ghost, verus_spec(iter =>
+        invariant
+            iter.seq().unref() == keys@,
+            same_keys(keys@.take(iter.index()), copy@),
+    ))]
+    for key in keys {
+        copy.push(copied(key));
+    }
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        assert(keys@.take(keys@.len() as int) =~= keys@);
+    }
+    copy
+}
+
 /// A copy of `deps`.
 #[cfg_attr(verus_keep_ghost, verus_spec(r => ensures r@ == deps@))]
 fn copied_deps(deps: &[CommandId]) -> Vec<CommandId> {
@@ -684,7 +692,7 @@ fn copied_deps(deps: &[CommandId]) -> Vec<CommandId> {
 
 /// A copy of `paths`.
 #[cfg_attr(verus_keep_ghost, verus_spec(r => ensures same_paths(paths@, r@)))]
-fn copied_paths(paths: &[(Vec<u8>, Digest32)]) -> Vec<(Vec<u8>, Digest32)> {
+pub(crate) fn copied_paths(paths: &[(Vec<u8>, Digest32)]) -> Vec<(Vec<u8>, Digest32)> {
     let mut copy = Vec::with_capacity(paths.len());
     #[cfg_attr(verus_keep_ghost, verus_spec(iter =>
         invariant

@@ -163,7 +163,9 @@ impl HashDomain {
 }
 
 /// The stable retry key of one client invocation.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[cfg_attr(not(verus_keep_ghost), derive(Serialize, Deserialize))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct RetryKey {
     /// Cluster/restore identity.
     pub cluster_id: ClusterId,
@@ -176,6 +178,9 @@ pub struct RetryKey {
     /// Per-instance request sequence.
     pub request_sequence: RequestSequence,
 }
+
+#[cfg(verus_keep_ghost)]
+crate::verus_serde!(RetryKey);
 
 impl RetryKey {
     /// Fixed 72-byte canonical encoding: four 16-byte IDs then the big-endian

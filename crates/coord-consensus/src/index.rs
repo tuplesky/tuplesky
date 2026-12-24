@@ -1,4 +1,4 @@
-//! What the command table looks things up in (task-d139): a map and a set
+//! What the replica machines look things up in (task-d139): a map and a set
 //! by a command's identity, and a map by a conflict key.
 //!
 //! Each is one collection of [`digest`](crate::digest) or of the standard
@@ -7,14 +7,17 @@
 //! contracts here are assumed, and they say only that a map is a map.
 #![cfg_attr(verus_keep_ghost, verus::trusted)]
 
-use alloc::collections::BTreeMap;
 use alloc::collections::btree_map;
+use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::vec::Vec;
 use core::fmt;
+use core::ops::Deref;
 
 use coord_types::CommandId;
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
+#[cfg(verus_keep_ghost)]
+use vstd::std_specs::btree::{btree_map_inv, btree_set_inv};
 #[cfg(verus_keep_ghost)]
 use vstd::std_specs::iter::IteratorSpec;
 
@@ -63,7 +66,58 @@ impl<V> View for KeyMap<V> {
     uninterp spec fn view(&self) -> Map<Seq<u8>, V>;
 }
 
+/// `after` is what `keep` keeps of the map `before`.
+#[verifier::prophetic]
+pub open spec fn sieved<K, V, F: Fn(&K, &V) -> bool>(
+    before: Map<K, V>,
+    after: Map<K, V>,
+    keep: F,
+) -> bool {
+    &&& forall|k: K| #[trigger]
+        after.contains_key(k) ==> before.contains_key(k) && after[k] == before[k] && keep.ensures(
+            (&k, &before[k]),
+            true,
+        )
+    &&& forall|k: K| #[trigger]
+        before.contains_key(k) ==> after.contains_key(k) || keep.ensures((&k, &before[k]), false)
+}
+
+/// `after` is what `keep` keeps of the set `before`.
+#[verifier::prophetic]
+pub open spec fn sieved_set<T, F: Fn(&T) -> bool>(before: Set<T>, after: Set<T>, keep: F) -> bool {
+    &&& forall|t: T| #[trigger]
+        after.contains(t) ==> before.contains(t) && keep.ensures((&t,), true)
+    &&& forall|t: T| #[trigger]
+        before.contains(t) ==> after.contains(t) || keep.ensures((&t,), false)
+}
+
 } // verus!
+/// Keep the entries of `map` that `keep` keeps, in one walk of it.
+#[cfg_attr(verus_keep_ghost, verifier::external_body, verus_spec(
+    requires
+        btree_map_inv(old(map)),
+        forall|k: K| #[trigger] old(map)@.contains_key(k) ==> keep.requires((&k, &old(map)@[k])),
+    ensures
+        btree_map_inv(final(map)),
+        sieved(old(map)@, final(map)@, keep),
+))]
+pub fn keep_in_map<K: Ord, V, F: Fn(&K, &V) -> bool>(map: &mut BTreeMap<K, V>, keep: F) {
+    map.retain(|k, v| keep(k, v));
+}
+
+/// Keep the members of `set` that `keep` keeps, in one walk of it.
+#[cfg_attr(verus_keep_ghost, verifier::external_body, verus_spec(
+    requires
+        btree_set_inv(old(set)),
+        forall|t: T| #[trigger] old(set)@.contains(t) ==> keep.requires((&t,)),
+    ensures
+        btree_set_inv(final(set)),
+        sieved_set(old(set)@, final(set)@, keep),
+))]
+pub fn keep_in_set<T: Ord, F: Fn(&T) -> bool>(set: &mut BTreeSet<T>, keep: F) {
+    set.retain(keep);
+}
+
 /// Whether two conflict keys are the same.
 #[cfg_attr(verus_keep_ghost, verifier::external_body, verus_spec(r => ensures r == (a@ == b@)))]
 pub fn same_key(a: &[u8], b: &[u8]) -> bool {
@@ -130,12 +184,51 @@ impl<V> CommandMap<V> {
         self.0.remove(command)
     }
 
+    /// The commands with a value, each once, in no order that means
+    /// anything.
+    #[cfg_attr(verus_keep_ghost, verifier::external_body, verus_spec(r =>
+        ensures
+            r@.to_set() == self@.dom(),
+            r@.no_duplicates(),
+    ))]
+    pub fn commands(&self) -> Vec<CommandId> {
+        self.0.keys().copied().collect()
+    }
+
+    /// Drop every value.
+    #[cfg_attr(verus_keep_ghost, verifier::external_body, verus_spec(
+        ensures final(self)@ == Map::<CommandId, V>::empty(),
+    ))]
+    pub fn clear(&mut self) {
+        self.0.clear();
+    }
+
+    /// Keep the values that `keep` keeps, in one walk of the map.
+    #[cfg_attr(verus_keep_ghost, verifier::external_body, verus_spec(
+        requires
+            forall|c: CommandId| #[trigger] old(self)@.contains_key(c)
+                ==> keep.requires((&c, &old(self)@[c])),
+        ensures sieved(old(self)@, final(self)@, keep),
+    ))]
+    pub fn keep<F: Fn(&CommandId, &V) -> bool>(&mut self, keep: F) {
+        self.0.retain(|c, v| keep(c, v));
+    }
+
     /// How many commands have a value.
     #[cfg_attr(verus_keep_ghost, verifier::external_body, verus_spec(r =>
         ensures r == self@.len(),
     ))]
     pub fn len(&self) -> usize {
         self.0.len()
+    }
+}
+
+/// The map itself, to read, for the code that no proof covers yet.
+impl<V> Deref for CommandMap<V> {
+    type Target = DigestMap<CommandId, V>;
+
+    fn deref(&self) -> &DigestMap<CommandId, V> {
+        &self.0
     }
 }
 

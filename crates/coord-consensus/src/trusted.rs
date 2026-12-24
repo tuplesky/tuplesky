@@ -1,12 +1,14 @@
 //! What the proofs assume of a digest (task-d138): that it is a function of
 //! its domain and its parts, and nothing more. That it has no collisions
 //! would be false, so a theorem that needs a digest to tell its inputs apart
-//! has a collision as its other case.
+//! has a collision as its other case. And that there are such things as the
+//! facts a verifier attested, which no proof reads.
 #![allow(missing_docs)]
 #![verus::trusted]
 
 use alloc::vec::Vec;
 
+use coord_core::capability::AdmissionFacts;
 use coord_types::identity::{Digest32, HashDomain};
 use vstd::multiset::Multiset;
 use vstd::prelude::*;
@@ -15,6 +17,10 @@ verus! {
 
 #[verifier::external_type_specification]
 pub struct ExHashDomain(HashDomain);
+
+#[verifier::external_type_specification]
+#[verifier::external_body]
+pub struct ExAdmissionFacts(AdmissionFacts);
 
 /// The digest of `parts` under `domain`: BLAKE3 of the parts, each after its
 /// length, with the domain's key.

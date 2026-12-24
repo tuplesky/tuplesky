@@ -621,6 +621,12 @@ pub open spec fn distinct(keys: Seq<Vec<u8>>) -> bool {
         0 <= i < j < keys.len() ==> (#[trigger] keys[i])@ != (#[trigger] keys[j])@
 }
 
+/// `copy` is `keys`, byte for byte.
+pub open spec fn same_keys(keys: Seq<Vec<u8>>, copy: Seq<Vec<u8>>) -> bool {
+    &&& copy.len() == keys.len()
+    &&& forall|i: int| 0 <= i < keys.len() ==> (#[trigger] copy[i])@ == keys[i]@
+}
+
 /// The same keys with the same digests.
 pub open spec fn same_paths(
     paths: Seq<(Vec<u8>, Digest32)>,
@@ -3209,6 +3215,42 @@ pub open spec fn keeps(before: Table, after: Table) -> bool {
             == before.records[c].deps@
 }
 
+/// The table that `Expect` expects its command in: `before`, with what was
+/// retired to make room.
+proof fn lemma_expected_after(before: Table, step: Step, after: Table) -> (kept: Table)
+    requires
+        step is Expect,
+        steps(before, step, after),
+    ensures
+        retiring(before, kept),
+        !kept.history.contains(step->Expect_c),
+        expecting(kept, after, step->Expect_c),
+{
+    let c = step->Expect_c;
+    choose|kept: Table| #[trigger]
+        retiring(before, kept) && !kept.history.contains(c) && expecting(kept, after, c)
+}
+
+/// The table that `Initialize` initializes its command in: `before`, with what
+/// was retired to make room.
+proof fn lemma_initialized_after(before: Table, step: Step, after: Table) -> (kept: Table)
+    requires
+        step matches Step::Initialize { result, .. } && result is Ok,
+        steps(before, step, after),
+    ensures
+        retiring(before, kept),
+        step matches Step::Initialize { c, payload, keys, logged, result: Ok(made), .. }
+            && followed_all(kept, after, c, payload, keys, logged, made),
+{
+    match step {
+        Step::Initialize { c, payload, keys, logged, result: Ok(made), .. } => {
+            choose|kept: Table| #[trigger]
+                retiring(before, kept) && followed_all(kept, after, c, payload, keys, logged, made)
+        },
+        _ => before,
+    }
+}
+
 proof fn lemma_step_places(before: Table, step: Step, after: Table, x: CommandId)
     requires
         before.is_sound(),
@@ -3224,23 +3266,13 @@ proof fn lemma_step_places(before: Table, step: Step, after: Table, x: CommandId
     }
     match step {
         Step::Expect { c, .. } => {
-            let kept = choose|kept: Table| #[trigger]
-                retiring(before, kept) && !kept.history.contains(c) && expecting(kept, after, c);
+            let kept = lemma_expected_after(before, step, after);
             assert(kept.phase_of(x) == before.phase_of(x));
         },
         Step::Initialize { c, payload, keys, logged, result, .. } => {
             match result {
                 Ok(made) => {
-                    let kept = choose|kept: Table| #[trigger]
-                        retiring(before, kept) && followed_all(
-                            kept,
-                            after,
-                            c,
-                            payload,
-                            keys,
-                            logged,
-                            made,
-                        );
+                    let kept = lemma_initialized_after(before, step, after);
                     assert(kept.phase_of(x) == before.phase_of(x));
                 },
                 Err(InitError::Backpressure) => {
@@ -3273,8 +3305,7 @@ pub proof fn lemma_step_keeps(before: Table, step: Step, after: Table)
     }
     match step {
         Step::Expect { c, .. } => {
-            let kept = choose|kept: Table| #[trigger]
-                retiring(before, kept) && !kept.history.contains(c) && expecting(kept, after, c);
+            let kept = lemma_expected_after(before, step, after);
             lemma_retiring_keeps(before, kept);
             assert(!kept.records.contains_key(c) ==> before.phase_of(c) is None) by {
                 assert(kept.phase_of(c) == before.phase_of(c));
@@ -3283,16 +3314,7 @@ pub proof fn lemma_step_keeps(before: Table, step: Step, after: Table)
         Step::Initialize { c, payload, keys, room, logged, result } => {
             match result {
                 Ok(made) => {
-                    let kept = choose|kept: Table| #[trigger]
-                        retiring(before, kept) && followed_all(
-                            kept,
-                            after,
-                            c,
-                            payload,
-                            keys,
-                            logged,
-                            made,
-                        );
+                    let kept = lemma_initialized_after(before, step, after);
                     lemma_retiring_keeps(before, kept);
                 },
                 Err(InitError::Backpressure) => {
@@ -3399,23 +3421,13 @@ pub proof fn lemma_step_keeps_tails(before: Table, step: Step, after: Table, key
 {
     match step {
         Step::Expect { c, .. } => {
-            let kept = choose|kept: Table| #[trigger]
-                retiring(before, kept) && !kept.history.contains(c) && expecting(kept, after, c);
+            let kept = lemma_expected_after(before, step, after);
             assert(kept.tails(key) == before.tails(key));
         },
         Step::Initialize { c, payload, keys, room, logged, result } => {
             match result {
                 Ok(made) => {
-                    let kept = choose|kept: Table| #[trigger]
-                        retiring(before, kept) && followed_all(
-                            kept,
-                            after,
-                            c,
-                            payload,
-                            keys,
-                            logged,
-                            made,
-                        );
+                    let kept = lemma_initialized_after(before, step, after);
                     assert(kept.tails(key) == before.tails(key));
                     assert(after.keys.contains_key(key) <==> kept.keys.contains_key(key));
                 },
