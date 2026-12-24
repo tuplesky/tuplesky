@@ -48,7 +48,6 @@ pub struct ExCatchUpDivergence(CatchUpDivergence);
 pub(crate) struct ExPulledEntry(PulledEntry);
 
 #[verifier::external_type_specification]
-#[verifier::external_body]
 pub struct ExCatchUpPaths(CatchUpPaths);
 
 #[verifier::external_type_specification]
