@@ -579,12 +579,15 @@ hand, and each of its functions has a contract.
 - **How much of it** (`take_page`). As many of its commands as are at the next
   positions and fit a page. Those that this replica executed before are not queued.
 - **What a restart ran is compared.** Each execution kept since the boot, of a
-  position the page speaks of, is the donor's command with the donor's revision and
-  result, or the replica stops and names both. The comparison goes on from where the
-  page stopped, while something waits.
-- **What is asked next** (`go_on`). The chain is closed only by a page that reaches the
-  furthest any donor said it executed while the chain was open. Only a page that
-  answers the last ask leads to another ask.
+  position that the part of the page it takes speaks of, is the donor's command with
+  the donor's revision and result, or the replica stops and names both. The comparison
+  goes on from where the page stopped, while something waits.
+- **What is asked next** (`go_on`). A page that starts below the replica's frontier,
+  with nothing left to compare after a boot, is stale. If it doesn't answer the last
+  ask either, it neither leads to another ask nor changes the chain. Any other page
+  that something was taken of updates the chain, and it closes the chain only if it
+  reaches the furthest that any donor said it executed, over the pages that updated
+  the chain while it was open.
 - **What joins a window** (`judge`). Exactly the command at the next position that was
   answered at the ballot in force, has a decided record, hasn't executed here, isn't
   committed here under other facts, depends only on what executed or is in the window,
@@ -604,9 +607,9 @@ hand, and each of its functions has a contract.
 - **Stopping.** A replica that found a difference has nothing in hand, asks for
   nothing and compares nothing more. One whose window ended early drops what waits
   and the ask it owed, and keeps what is still to be compared.
-- **The window's batch.** The window is durable only once the batch that wrote it is,
-  or the one that wrote it again after a failure, and only payloads that exist are
-  served.
+- **The window's batch.** Every command of a window joins under the same batch, before
+  it is durable. The window is durable only once that batch is, or the one that wrote it
+  again after a failure, and only payloads that exist are served.
 
 Not covered:
 
@@ -616,6 +619,9 @@ Not covered:
   checks at each page that what is in hand starts right after the frontier.
 - **That an entry is whole**: `pulled_entry_is_whole` hashes the payload and compares
   it with the identity. The length of an entry is what `encoded_len` says.
+- **What a batch holds**: that the window's first batch, and the one that writes it
+  again, have the rows of every command in it. `Follower::pulled_rows` makes them for
+  both.
 - **The donor's side**, which reads its rows and cuts the page.
 - **The counters** of the paths that asks and pages took.
 

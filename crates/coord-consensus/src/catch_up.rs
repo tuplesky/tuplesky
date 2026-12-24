@@ -738,7 +738,7 @@ impl CatchUp {
             match r {
                 PageTaken::Diverged(found) => {
                     &&& old(self).abandons(*final(self))
-                    &&& differs(old(self).since_boot, page@, executed, found)
+                    &&& differs_in_front(old(self).since_boot, after, page@, executed, found)
                 },
                 PageTaken::Commands(taken) => {
                     &&& old(self).page_read(*final(self), after, page@, executed, taken as int)
@@ -775,9 +775,8 @@ impl CatchUp {
         if let Some(found) = self.compare_page(after, &page, executed) {
             #[cfg(verus_keep_ghost)]
             proof! {
-                lemma_differs_from_the_start(
-                    old(self).since_boot, all, cut.len as int, executed, found,
-                );
+                assert(cuts(after, all, cut));
+                assert(differs_in_front(old(self).since_boot, after, all, executed, found));
             }
             self.abandon();
             return PageTaken::Diverged(found);
@@ -1169,8 +1168,11 @@ impl CatchUp {
     }
 
     /// `pulled`, off the queue, joins the window that `batch` makes durable.
+    /// One batch writes a whole window, so every command of it joins under the
+    /// same one, before it is durable. Only [`CatchUp::write_again`] changes it.
     #[cfg_attr(verus_keep_ghost, verus_spec(
         requires
+            old(self).running@.len() > 0 ==> old(self).batch == Some(batch) && !old(self).durable,
             old(self).inv_with(pulled),
             page_fits(old(self).running@.push(pulled)),
         ensures
@@ -1300,7 +1302,7 @@ impl CatchUp {
         }
     }
 
-    /// The window's rows are written again, in `batch`.
+    /// The rows of every command in the window are written again, in `batch`.
     #[cfg_attr(verus_keep_ghost, verus_spec(
         requires old(self).inv(),
         ensures
