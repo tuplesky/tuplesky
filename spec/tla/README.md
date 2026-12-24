@@ -769,6 +769,27 @@ so a trace shows a follower's synchronized ballot only from then
 (`synced_selection`). Each refusal so far was a gap in the model, closed
 above.
 
+Step 3 (rows 18, 22 and 23). With `"fast"` and storage, an acceptance is
+durable only with its batch: the voter holds it in memory until then, its
+acknowledgement does not count (`accepted`), and a crash takes it back to
+the record before (`unack`, `AcceptDurable`). That covers the leader's
+own proposal, which it holds from its pre-acceptance on, and a follower's
+acceptance (row 22's crash of every voter, in task-d89's window). An
+execution a crash keeps was written after the acceptance, so the
+acceptance under it is durable. Early send now runs with the fast path
+(rows 18 and 23), and a client presents a command again whose proposal
+every voter lost. The checker keeps the search small in two ways. Only a
+voter that crashes within `SIM_TRACE_PENDING_STEPS` simulator steps (20)
+of a line may hold an acceptance in memory on the way to it (`Pends`,
+`TracePends`): any other's batch is durable long before. And TLC tells
+states apart by `TraceView`, which drops a ballot's saved reports,
+acknowledgements and fast decisions once no voter is at it, and each
+voter's cuts but at its promise: no step reads them then, and without
+this the dead campaigns' copies doubled row 22's states with each line.
+A behaviour found is still one of the model; a view that merged too much
+could only refuse a trace that should pass. With these, all 18 rows'
+seed-1 traces validate, in 3 s to 4 min each.
+
 ### A wipe and the peer store (task-d134 step 2, part 6)
 
 Design Section 5.4 says a voter that lost its storage does not restart

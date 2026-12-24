@@ -30,7 +30,7 @@ EXTENDS Recovery
 CONSTANTS
     \* @type: Seq(Int -> {p: Int, y: Int, x: Seq(Int), d: Int, r: Set(<<Int, Int, Set(Int)>>)});
     Trace,
-    \* @type: Seq({v: Set(Int), c: Set(Int), b: Set(Int), h: Int, r: Int -> Int, d: Set(Int), s: Int -> Int});
+    \* @type: Seq({v: Set(Int), c: Set(Int), b: Set(Int), h: Int, r: Int -> Int, d: Set(Int), s: Int -> Int, k: Set(Int)});
     Steps
 
 VARIABLES
@@ -41,6 +41,11 @@ VARIABLES
     \* Each voter's restarts so far.
     \* @type: Int -> Int;
     rs
+
+\* Only a voter that crashes soon after the line (`Steps[i].k`, within
+\* sim_trace.py's PENDING_STEPS) holds an acceptance in memory on the way
+\* to it; any other's are durable at once.
+TracePends(v) == ti < Len(Trace) /\ v \in Steps[ti].k
 
 \* A voter's view: records executed here are seen in the order only.
 ObsOf(v) ==
@@ -75,6 +80,8 @@ Toward(i) ==
              \* An entry installed over a record alike shows in no view.
              \/ \E v \in Voters, c \in Cmds : InstallEntry(v, c)
              \/ \E v \in V1 : ExecDurable(v)
+             \* An acceptance's durability shows in no view.
+             \/ \E v \in Voters, b \in B1, c \in Cmds : AcceptDurable(v, b, c)
              \* A window batch's durability shows in no view.
              \/ \E v \in Voters : WindowDurable(v)
              \* A catch-up install can leave the view as it was (a COMMIT the
@@ -137,6 +144,31 @@ TraceNext ==
                   IF v \in Steps[ti].v
                   THEN OnTheWay(ObsOf(v)', Trace[ti][v], Trace[ti + 1][v], Steps[ti].c)
                   ELSE ObsOf(v)' = Trace[ti][v]
+
+\* What a check tells states apart by (its VIEW): the saved reports of a
+\* ballot only while a voter is at it unbound, the only time a step reads
+\* them (`Select`, `Report`, `RestartKeeping`). States that differ in a
+\* dead campaign's reports alone are one, which keeps the search from
+\* doubling with every old campaign. A behaviour found is still one of
+\* the model: TLC walks the state it kept.
+\* A ballot's acknowledgements and fast decisions likewise only while a
+\* voter is promised or synchronized at it, or holds an acceptance of it
+\* not durable yet (`Commit`, `Accept`'s `Reached`, `AcceptDurable`,
+\* `FastCommit`), and a voter's cut only at its promise (`Install`).
+LiveB == {b \in Ballots : \E v \in Voters : \/ prom[v] = b \/ sync[v] = b
+                                          \/ \E c \in Cmds : unack[v][c].on /\ unack[v][c].b = b}
+LiveAcc == [b \in LiveB |-> accepted[b]]
+LiveFastd == [b \in LiveB |-> fastd[b]]
+LiveCut == [v \in Voters |-> cut[v][prom[v]]]
+LiveRep == [b \in {x \in Ballots : x \notin bound /\ \E v \in Voters : prom[v] = x} |-> rep[b]]
+TraceView ==
+    <<rec, exec, row, prom, sync, copyKind, copyDeps, pending, propd, pdeps,
+      pnothing, LiveAcc, bound, kind, edeps, reporters, LiveCut, tail, submitted,
+      restarts, commitLinkRefusals, incompatible,
+      <<dur, seen, deposed, sentEarly, ready, caught, prior, LiveRep,
+        <<rpath, plog, ktail, ppath, pseq, facks, LiveFastd, epath, priorPath, cwin, due, unack>>,
+        wipeVars, rd, rprop>>,
+      ti, hs, rs>>
 
 TraceSpec == TraceInit /\ [][TraceNext]_<<vars, ti, hs, rs>>
 
