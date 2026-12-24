@@ -12,7 +12,7 @@ use crate::ballot::proof::Promises;
 pub use crate::ballot::proof::higher;
 pub use crate::commands::proof::{is_placeholder, lemma_listed_push, same_paths};
 use crate::graph::proof::Root;
-pub use crate::nothing::proof::{Attested, Step, distinct, replaces_facts, steps, takes_nothing};
+pub use crate::nothing::proof::{Attested, Step, replaces_facts, steps, takes_nothing};
 use crate::phase::GuardViolation;
 pub use crate::recovery::proof::{has_order, is_order, is_stuck, theorem_an_order_unless_a_cycle};
 use crate::vote::VoteSet;
@@ -183,7 +183,10 @@ pub(in crate::follower) open spec fn carries(
         )
 }
 
-/// Nothing decided here is left out, and what is carried is what was decided.
+/// No command decided here is left out. What the selection leaves out is
+/// carried as it was decided. What it names stays as it names it, even at ACCEPT
+/// where a pending entry is at COMMIT: `theorem_carries_every_decision` says what
+/// that asks of the selection.
 pub(in crate::follower) proof fn theorem_carries_every_commit(
     given: Entries,
     pending: Entries,
@@ -235,6 +238,62 @@ pub(in crate::follower) proof fn theorem_carries_every_commit(
         assert(between.contains_key(c) || carried.held@.contains(c));
         assert(between.contains_key(c) ==> given.contains_key(c) || carried.pending@.contains(c));
     }
+}
+
+/// `entry` has the dependencies `deps`, and names no other facts than
+/// `admission`.
+pub open spec fn has_decision(
+    entry: SyncEntry,
+    deps: Seq<CommandId>,
+    admission: Option<Digest32>,
+) -> bool {
+    &&& entry.deps@ == deps
+    &&& entry.admission is Some ==> entry.admission == admission
+}
+
+/// What the selection `given` names of what is committed here, as a pending
+/// entry or as a record, it gives the dependencies and the facts that it was
+/// committed with. And a pending COMMIT entry is as its record is, if that is
+/// committed.
+pub open spec fn keeps_decisions(given: Entries, pending: Entries, table: Table) -> bool {
+    &&& forall|c: CommandId| #[trigger]
+        given.contains_key(c) && pending.contains_key(c) && pending[c].phase == Phase::Commit
+            ==> has_decision(given[c], pending[c].deps@, pending[c].admission)
+    &&& forall|c: CommandId| #[trigger]
+        given.contains_key(c) && table.committed(c) ==> has_decision(
+            given[c],
+            table.records[c].deps@,
+            table.records[c].payload,
+        )
+    &&& forall|c: CommandId| #[trigger]
+        pending.contains_key(c) && pending[c].phase == Phase::Commit && table.committed(c)
+            ==> has_decision(pending[c], table.records[c].deps@, table.records[c].payload)
+}
+
+/// If the selection keeps the decisions made here, so does the Sync that this
+/// replica writes, of each of them. That a selection does is the system proof's.
+pub(in crate::follower) proof fn theorem_carries_every_decision(
+    given: Entries,
+    pending: Entries,
+    table: Table,
+    carried: Carried,
+    now: Entries,
+)
+    requires
+        carries(given, pending, table, carried, now),
+        keeps_decisions(given, pending, table),
+    ensures
+        forall|c: CommandId| #[trigger]
+            pending.contains_key(c) && pending[c].phase == Phase::Commit ==> now.contains_key(c)
+                && has_decision(now[c], pending[c].deps@, pending[c].admission),
+        forall|c: CommandId| #[trigger]
+            table.committed(c) ==> now.contains_key(c) && has_decision(
+                now[c],
+                table.records[c].deps@,
+                table.records[c].payload,
+            ),
+{
+    theorem_carries_every_commit(given, pending, table, carried, now);
 }
 
 pub open spec fn durably_committed(ledger: Ledger, c: CommandId) -> bool {
@@ -929,11 +988,11 @@ pub open spec fn installs_undecided(
     after: Table,
     c: CommandId,
     entry: SyncEntry,
-    keys: Seq<Vec<u8>>,
+    key: Seq<u8>,
 ) -> bool {
     exists|valued: Table, ordered: Table, adopted: Table|
         {
-            &&& #[trigger] values(before, valued, c, entry, keys)
+            &&& #[trigger] values(before, valued, c, entry, key)
             &&& #[trigger] orders_at(valued, ordered, c, entry)
             &&& #[trigger] adopts_order(ordered, adopted, c, entry)
             &&& commits_entry(adopted, after, c, entry)
@@ -945,10 +1004,10 @@ pub open spec fn values(
     after: Table,
     c: CommandId,
     entry: SyncEntry,
-    keys: Seq<Vec<u8>>,
+    key: Seq<u8>,
 ) -> bool {
     if is_nothing_in(entry) {
-        takes_nothing(before, after, c, keys)
+        takes_nothing(before, after, c, key)
     } else {
         after == before
     }
@@ -1015,7 +1074,7 @@ pub(in crate::follower) open spec fn installs(
     after: Table,
     c: CommandId,
     entry: SyncEntry,
-    keys: Seq<Vec<u8>>,
+    key: Seq<u8>,
     result: Installed,
 ) -> bool {
     let decided = before.has_reached(c, Phase::Commit);
@@ -1030,7 +1089,7 @@ pub(in crate::follower) open spec fn installs(
         &&& if decided {
             orders_at(before, after, c, entry)
         } else {
-            &&& installs_undecided(before, after, c, entry, keys)
+            &&& installs_undecided(before, after, c, entry, key)
             &&& is_installed(before, after, c, entry)
             &&& forall|d: CommandId| d != c ==> #[trigger] after.phase_of(d) == before.phase_of(d)
         }
@@ -1042,14 +1101,14 @@ pub proof fn lemma_valued(
     valued: Table,
     c: CommandId,
     entry: SyncEntry,
-    keys: Seq<Vec<u8>>,
+    key: Seq<u8>,
 )
     requires
         before.is_sound(),
         !before.has_reached(c, Phase::Commit),
         is_installable(before, c, entry),
         is_nothing_in(entry) || held_otherwise(before, c, entry) is None,
-        values(before, valued, c, entry, keys),
+        values(before, valued, c, entry, key),
     ensures
         valued.records.contains_key(c),
         valued.records[c].payload is Some,
@@ -1068,7 +1127,7 @@ pub proof fn lemma_is_installed(
     after: Table,
     c: CommandId,
     entry: SyncEntry,
-    keys: Seq<Vec<u8>>,
+    key: Seq<u8>,
     replaced: bool,
 )
     requires
@@ -1076,7 +1135,7 @@ pub proof fn lemma_is_installed(
         !before.has_reached(c, Phase::Commit),
         is_installable(before, c, entry),
         is_nothing_in(entry) || held_otherwise(before, c, entry) is None,
-        values(before, valued, c, entry, keys),
+        values(before, valued, c, entry, key),
         orders_at(valued, ordered, c, entry),
         exists|result: Result<(), GuardViolation>| #[trigger]
             steps(
@@ -1092,11 +1151,11 @@ pub proof fn lemma_is_installed(
             ),
         commits_entry(adopted, after, c, entry),
     ensures
-        installs_undecided(before, after, c, entry, keys),
+        installs_undecided(before, after, c, entry, key),
         is_installed(before, after, c, entry),
         forall|d: CommandId| d != c ==> #[trigger] after.phase_of(d) == before.phase_of(d),
 {
-    lemma_valued(before, valued, c, entry, keys);
+    lemma_valued(before, valued, c, entry, key);
     let result = choose|result: Result<(), GuardViolation>| #[trigger]
         steps(
             ordered,
@@ -1146,18 +1205,24 @@ pub open spec fn installing(entries: Entries, pending: Entries, table: Table) ->
         }
 }
 
-/// What an entry depends on is an entry, or this replica has it accepted; and
-/// what a COMMIT entry depends on is a COMMIT entry, or this replica has it
-/// committed.
-pub open spec fn is_closed(entries: Entries, table: Table) -> bool {
+/// What an entry depends on is an entry, or this replica has it accepted.
+pub open spec fn lacks_nothing(entries: Entries, table: Table) -> bool {
     forall|c: CommandId, d: CommandId|
         #![trigger entries[c].deps@.contains(d)]
-        entries.contains_key(c) && entries[c].deps@.contains(d) ==> {
-            &&& entries.contains_key(d) || table.has_reached(d, Phase::Accept)
-            &&& entries[c].phase == Phase::Commit ==> {
-                ||| entries.contains_key(d) && entries[d].phase == Phase::Commit
-                ||| table.has_reached(d, Phase::Commit)
-            }
+        entries.contains_key(c) && entries[c].deps@.contains(d) ==> entries.contains_key(d)
+            || table.has_reached(d, Phase::Accept)
+}
+
+/// And what a COMMIT entry depends on is a COMMIT entry, or this replica has
+/// it committed.
+pub open spec fn is_closed(entries: Entries, table: Table) -> bool {
+    &&& lacks_nothing(entries, table)
+    &&& forall|c: CommandId, d: CommandId|
+        #![trigger entries[c].deps@.contains(d)]
+        entries.contains_key(c) && entries[c].deps@.contains(d) && entries[c].phase == Phase::Commit
+            ==> {
+            ||| entries.contains_key(d) && entries[d].phase == Phase::Commit
+            ||| table.has_reached(d, Phase::Commit)
         }
 }
 
@@ -1171,7 +1236,7 @@ pub(in crate::follower) proof fn theorem_a_commit_is_installed_as_one(
     after: Table,
     c: CommandId,
     awaited: Awaited,
-    keys: Seq<Vec<u8>>,
+    key: Seq<u8>,
     result: Installed,
 )
     requires
@@ -1180,7 +1245,7 @@ pub(in crate::follower) proof fn theorem_a_commit_is_installed_as_one(
         is_closed(entries, before),
         pending.contains_key(c),
         waits(pending, before, c, pending[c], awaited, None),
-        installs(before, after, c, pending[c], keys, result),
+        installs(before, after, c, pending[c], key, result),
         !(result is Contradicts),
     ensures
         installing(entries, pending.remove(c), after),
@@ -1233,7 +1298,7 @@ pub(in crate::follower) proof fn theorem_installing_goes_on(
 ) -> (c: CommandId)
     requires
         installing(entries, pending, table),
-        is_closed(entries, table),
+        lacks_nothing(entries, table),
         is_order(entries, order),
         pending.dom() != Set::<CommandId>::empty(),
     ensures

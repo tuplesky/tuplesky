@@ -1034,7 +1034,7 @@ impl Leader {
             &mut self.table,
             &mut self.history,
             &proposal,
-            alloc::vec![CONSERVATIVE_KEY.to_vec()],
+            CONSERVATIVE_KEY,
             &PayloadRecordV1::admission_digest,
         );
         debug_assert!(
@@ -4396,6 +4396,49 @@ mod tests {
                 _ => None,
             })
             .collect()
+    }
+
+    /// #449 review: a command held here under facts A is not proposed as a
+    /// selection that names facts B has it, decided here or not, and its
+    /// record stays. Selected under A it is taken: the control.
+    #[test]
+    fn a_command_held_under_other_facts_than_the_selection_names_is_not_taken() {
+        let (held, named) = (Digest32([7; 32]), Digest32([8; 32]));
+        for phase in [Phase::PreAccept, Phase::Accept, Phase::Commit] {
+            let mut leader = booted();
+            let (_, c) = request(9);
+            let table = &mut leader.table;
+            table
+                .initialize(c, held, vec![CONSERVATIVE_KEY.to_vec()])
+                .unwrap();
+            if phase >= Phase::Accept {
+                table.accept(c, vec![]).unwrap();
+            }
+            if phase >= Phase::Commit {
+                table.commit(c).unwrap();
+            }
+            let before = leader.table.record(&c).unwrap().clone();
+            assert_eq!(before.phase, phase);
+            let take = |leader: &mut Leader, digest| {
+                takeover::take_order(
+                    &mut leader.table,
+                    &mut leader.history,
+                    &Reproposal {
+                        command: c,
+                        deps: vec![],
+                        value: takeover::Selected::Facts(digest),
+                    },
+                    CONSERVATIVE_KEY,
+                    &PayloadRecordV1::admission_digest,
+                )
+            };
+            assert_eq!(take(&mut leader, named), Takes::Contradicts, "{phase:?}");
+            assert_eq!(leader.table.record(&c), Some(&before), "{phase:?}");
+            assert_eq!(take(&mut leader, held), Takes::Yes, "{phase:?}");
+            let after = leader.table.record(&c).unwrap();
+            assert_eq!(after.payload, Some(held));
+            assert_eq!(after.phase, phase.max(Phase::Accept));
+        }
     }
 
     #[test]

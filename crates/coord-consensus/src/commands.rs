@@ -653,7 +653,7 @@ fn add_all(commands: &[CommandId], out: &mut Vec<CommandId>) {
 
 /// A copy of `key`.
 #[cfg_attr(verus_keep_ghost, verus_spec(r => ensures r@ == key@))]
-fn copied(key: &[u8]) -> Vec<u8> {
+pub(crate) fn copied(key: &[u8]) -> Vec<u8> {
     let mut copy = Vec::with_capacity(key.len());
     copy.extend_from_slice(key);
     copy

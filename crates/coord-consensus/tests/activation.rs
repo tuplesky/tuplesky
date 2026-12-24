@@ -12588,6 +12588,71 @@ fn a_committed_entry_waits_for_the_commit_of_an_entry_it_depends_on() {
     );
 }
 
+/// #449 review: a commit held only as a pending entry, which the next Sync
+/// has at ACCEPT, stays as that Sync has it. The voter reports it accepted
+/// under the same facts and dependencies, and installs it so once its payload
+/// comes: the selection keeps the decision, and the new leader commits it
+/// again. One that the next Sync leaves out is carried at COMMIT: the control.
+#[test]
+fn a_pending_commit_that_the_next_sync_has_accepted_is_accepted_again() {
+    for named in [true, false] {
+        let mut cluster = Cluster::new(3);
+        let d = cluster.admit_at(1, 1, &[1]);
+        let payloads: BTreeMap<_, _> = payload_rows(&cluster.nodes[1].storage)
+            .into_iter()
+            .collect();
+        let facts = payloads[&d].admission_digest();
+        install_sync(
+            &mut cluster,
+            ballot(1, 2),
+            vec![sync_entry(
+                d,
+                Phase::Accept,
+                coord_consensus::NOTHING_ADMISSION,
+            )],
+        );
+        // Decided under its facts, and pending: its payload is gone here.
+        install_sync(
+            &mut cluster,
+            ballot(2, 2),
+            vec![sync_entry(d, Phase::Commit, facts)],
+        );
+        let phase = |cluster: &Cluster| cluster.nodes[1].follower().table().phase_of(&d);
+        assert!(
+            phase(&cluster) < Some(Phase::Commit),
+            "its payload is missing"
+        );
+        let next = if named {
+            vec![sync_entry(d, Phase::Accept, facts)]
+        } else {
+            vec![]
+        };
+        install_sync(&mut cluster, ballot(3, 2), next);
+        let expected = if named { Phase::Accept } else { Phase::Commit };
+        let report = cluster.nodes[1].follower().report(ballot(4, 2));
+        let [entry] = &report.entries[..] else {
+            panic!("one entry: {report:?}");
+        };
+        assert_eq!(
+            (entry.command, entry.phase, entry.admission, &entry.deps[..]),
+            (d, expected, Some(facts), &[][..])
+        );
+        let effects = cluster.nodes[1].step(peer_event(
+            r(2),
+            ProtocolMessage::PayloadResponse {
+                command: d,
+                payload: payloads[&d].clone(),
+            },
+        ));
+        cluster.handle(1, effects);
+        if named {
+            assert_eq!(phase(&cluster), Some(expected));
+        } else {
+            assert!(phase(&cluster) >= Some(expected));
+        }
+    }
+}
+
 /// A proposal of `d` under `admission` from the leader of `b`, with no
 /// order.
 fn propose(cluster: &mut Cluster, b: Ballot, d: CommandId, admission: Digest32) {

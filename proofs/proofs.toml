@@ -2512,6 +2512,19 @@ new = """
 fails = ["leader::takeover::plan"]
 
 [[mutant]]
+name = "proposed-under-the-facts-held"
+what = "a command held under other facts than the selection names is proposed under those"
+crate = "coord-consensus"
+file = "leader/takeover.rs"
+old = """
+                if held != digest {
+                    return Takes::Contradicts;
+                }
+"""
+new = "                let _ = held;\n"
+fails = ["leader::takeover::take_order"]
+
+[[mutant]]
 name = "reproposed-under-other-facts"
 what = "a command is proposed under facts other than those selected"
 crate = "coord-consensus"

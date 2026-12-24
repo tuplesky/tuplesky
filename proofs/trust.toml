@@ -750,10 +750,10 @@ why = "beside it: that a selection waits only before it is bound, and `campaign.
 [[trust]]
 file = "crates/coord-consensus/src/nothing.rs"
 kind = "precondition"
-why = "the table's invariant, that the ordered collections are ones the standard library made, and that the table holds fewer records than a u32 counts, which its capacity bounds; the keys named are one, `CONSERVATIVE_KEY`"
+why = "the table's invariant, that the ordered collections are ones the standard library made, and that the table holds fewer records than a u32 counts, which its capacity bounds"
 
 [trust.requires]
-take_nothing = "old(table).inv(), old(table)@.has_room(), distinct(keys@), btree_map_inv(old(payloads)), btree_map_inv(old(bindings)), btree_set_inv(old(served_payloads))"
+take_nothing = "old(table).inv(), old(table)@.has_room(), btree_map_inv(old(payloads)), btree_map_inv(old(bindings)), btree_set_inv(old(served_payloads))"
 
 [[trust]]
 file = "crates/coord-consensus/src/leader/takeover.rs"
@@ -762,12 +762,12 @@ why = "beside the invariants: that the order is the one `entry_order` gave, whic
 
 [trust.requires]
 plan = "selection_inv(*decision), btree_set_inv(arrived), table.inv(), is_order(decision.entries@, order@), (Taking { decision: *decision, table: table@, key: key@, arrived: arrived@, }).apart()"
-take_order = "old(table).inv(), old(table)@.has_room(), distinct(keys@), old(history).inv(), forall|payload: PayloadRecordV1| #[trigger] admission_of.requires((&payload,))"
+take_order = "old(table).inv(), old(table)@.has_room(), old(history).inv(), forall|payload: PayloadRecordV1| #[trigger] admission_of.requires((&payload,))"
 
 [[trust]]
 file = "crates/coord-consensus/src/follower/install.rs"
 kind = "precondition"
-why = "the invariants of the table, the ledger and the history, that the ordered collections are ones the standard library made, and that the table holds fewer records than a u32 counts, which its capacity and the bound of a Sync give; beside them, the commands held are those that `carry_commits` returned, each once and committed here, those released are what `released` returned, and the keys a nothing names are one"
+why = "the invariants of the table, the ledger and the history, that the ordered collections are ones the standard library made, and that the table holds fewer records than a u32 counts, which its capacity and the bound of a Sync give; beside them, the commands held are those that `carry_commits` returned, each once and committed here, and those released are what `released` returned"
 
 [trust.requires]
 standing = "btree_map_inv(&decision.entries)"
@@ -781,7 +781,7 @@ demoted = "btree_map_inv(&decision.entries), table.inv()"
 take_back = "old(table).inv(), old(history).inv(), released@.no_duplicates()"
 replace_pending = "old(table).inv(), btree_map_inv(old(pending)), btree_map_inv(&decision.entries), btree_map_inv(held), old(table)@.records.len() + decision.entries@.len() <= u32::MAX"
 blocker = "btree_map_inv(pending), table.inv()"
-install = "old(table).inv(), old(table)@.has_room(), distinct(keys@), old(history).inv()"
+install = "old(table).inv(), old(table)@.has_room(), old(history).inv()"
 
 [[trust]]
 file = "crates/coord-consensus/src/follower/install.rs"

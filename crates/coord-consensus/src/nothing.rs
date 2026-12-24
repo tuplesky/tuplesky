@@ -7,7 +7,7 @@ use coord_types::{CommandId, RetryKey};
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
 
-use crate::commands::{CommandTable, NOTHING_ADMISSION};
+use crate::commands::{CommandTable, NOTHING_ADMISSION, copied};
 use crate::forgetting::unbind;
 use crate::phase::Phase;
 use crate::rows::PayloadRecordV1;
@@ -27,8 +27,14 @@ broadcast use {
 };
 
 } // verus!
+/// `key` and no other.
+#[cfg_attr(verus_keep_ghost, verus_spec(r => ensures is_alone(r@, key@)))]
+fn alone(key: &[u8]) -> Vec<Vec<u8>> {
+    alloc::vec![copied(key)]
+}
+
 /// Hold `command` as nothing, for a selection or a proposal that carries it
-/// so: a record this replica doesn't hold yet is made, naming `keys`, and
+/// so: a record this replica doesn't hold yet is made, naming `key`, and
 /// one below COMMIT under facts is replaced, its payload dropped as a
 /// release drops it. The payload row on disk goes with every batch that
 /// writes the nothing's row ([`crate::rows::nothing_purge`]).
@@ -43,7 +49,6 @@ broadcast use {
     requires
         old(table).inv(),
         old(table)@.has_room(),
-        distinct(keys@),
         btree_map_inv(old(payloads)),
         btree_map_inv(old(bindings)),
         btree_set_inv(old(served_payloads)),
@@ -53,7 +58,7 @@ broadcast use {
         btree_map_inv(final(bindings)),
         btree_set_inv(final(served_payloads)),
         r == replaces_facts(old(table)@, command),
-        takes_nothing(old(table)@, final(table)@, command, keys@),
+        takes_nothing(old(table)@, final(table)@, command, key@),
         (Attested {
             payloads: final(payloads)@,
             bindings: final(bindings)@,
@@ -70,10 +75,11 @@ pub(crate) fn take_nothing(
     bindings: &mut BTreeMap<RetryKey, CommandId>,
     served_payloads: &mut BTreeSet<CommandId>,
     command: CommandId,
-    keys: Vec<Vec<u8>>,
+    key: &[u8],
 ) -> bool {
     match table.phase_of(&command) {
         None => {
+            let keys = alone(key);
             #[cfg(verus_keep_ghost)]
             proof_decl! {
                 let ghost named = keys@;

@@ -1430,7 +1430,7 @@ pub(super) enum Installed {
     },
 }
 
-/// Install the selection's `entry` of `command`. `keys` are those a nothing
+/// Install the selection's `entry` of `command`. `key` is the one a nothing
 /// names.
 ///
 /// Installing the selection means installing its whole evidence, not only the
@@ -1452,7 +1452,6 @@ pub(super) enum Installed {
     requires
         old(table).inv(),
         old(table)@.has_room(),
-        distinct(keys@),
         old(history).inv(),
     ensures
         final(table).inv(),
@@ -1466,18 +1465,18 @@ pub(super) enum Installed {
         final(history).attested() == old(history).attested().without(
             command, r == (Installed::Yes { replaced: true }),
         ),
-        installs(old(table)@, final(table)@, command, *entry, keys@, r),
+        installs(old(table)@, final(table)@, command, *entry, key@, r),
 ))]
 pub(super) fn install(
     table: &mut CommandTable,
     history: &mut History,
     command: CommandId,
     entry: &SyncEntry,
-    keys: Vec<Vec<u8>>,
+    key: &[u8],
 ) -> Installed {
     #[cfg(verus_keep_ghost)]
     proof_decl! {
-        let ghost named = keys@;
+        let ghost named = key@;
     }
     let nothing = is_nothing_entry(entry);
     if !nothing && table.phase_of(&command).is_none() || !table.accepts(&command, &entry.deps) {
@@ -1502,7 +1501,7 @@ pub(super) fn install(
             &mut history.bindings,
             &mut history.served_payloads,
             command,
-            keys,
+            key,
         );
     #[cfg(verus_keep_ghost)]
     proof_decl! {

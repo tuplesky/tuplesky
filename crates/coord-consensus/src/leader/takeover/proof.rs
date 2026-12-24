@@ -13,7 +13,7 @@ pub use crate::forgetting::proof::{lemma_take_one, machine_laws};
 pub use crate::graph::proof::{
     Graph, follows, is_walk, lemma_reach_first, lemma_reach_on, reachable,
 };
-pub use crate::nothing::proof::{Attested, Step, distinct, replaces_facts, steps, takes_nothing};
+pub use crate::nothing::proof::{Attested, Step, replaces_facts, steps, takes_nothing};
 pub use crate::phase::proof::rank;
 pub use crate::recovery::order::proof::{ascending, later_than, lemma_ascending, lemma_later};
 pub use crate::recovery::proof::{Entries, btree_map_inv, btree_set_inv, is_order, needs};
@@ -138,17 +138,22 @@ impl Taking {
         forall|c: CommandId| #[trigger] self.held_back(c) ==> self.afresh(c)
     }
 
-    /// Of any two entries that are not executed here, one comes after the
-    /// other.
+    /// Of the entries `a` and `b`, one comes after the other.
+    pub open spec fn are_ordered(self, a: CommandId, b: CommandId) -> bool {
+        ||| reachable(graph(self.entries()), self.entries()[a].deps@, b)
+        ||| reachable(graph(self.entries()), self.entries()[b].deps@, a)
+    }
+
+    /// Of any two entries that are not executed here, and whose last
+    /// re-proposed command is the same or that follow none, one comes after
+    /// the other. Nothing is asked of two that follow different ones: those
+    /// may name nothing in common, and the new leader's chain orders them.
     pub open spec fn in_one_order(self) -> bool {
-        forall|a: CommandId, b: CommandId|
-            #![trigger self.entries().contains_key(a), self.entries().contains_key(b)]
-            self.entries().contains_key(a) && self.entries().contains_key(b) && a != b
-                && !self.table.executed(a) && !self.table.executed(b) ==> reachable(
-                graph(self.entries()),
-                self.entries()[a].deps@,
-                b,
-            ) || reachable(graph(self.entries()), self.entries()[b].deps@, a)
+        forall|after: Map<CommandId, CommandId>, a: CommandId, b: CommandId|
+            #![trigger follow_alike(after, a, b), self.is_after(self.entries().dom(), after)]
+            self.is_after(self.entries().dom(), after) && follow_alike(after, a, b)
+                && self.entries().contains_key(a) && self.entries().contains_key(b) && a != b
+                && !self.table.executed(a) && !self.table.executed(b) ==> self.are_ordered(a, b)
     }
 
     // ---- What an entry waits for ----
@@ -216,6 +221,16 @@ impl Taking {
         ||| exists|i: int| #[trigger]
             is_tail(self.table, commands(entries), i) && entries[i].command == c
     }
+}
+
+/// `a` and `b` follow the same re-proposed command last, or none.
+pub open spec fn follow_alike(
+    after: Map<CommandId, CommandId>,
+    a: CommandId,
+    b: CommandId,
+) -> bool {
+    &&& after.contains_key(a) == after.contains_key(b)
+    &&& after.contains_key(a) ==> after[a] == after[b]
 }
 
 /// `i` is the last of `listed` that is not executed.
@@ -344,6 +359,45 @@ pub(in crate::leader) open spec fn follow_fresh(on: Taking, chain: Seq<Reproposa
         )
 }
 
+/// `chain[k]` is proposed afresh, and is the last such before `j`.
+pub(in crate::leader) open spec fn is_last_fresh(
+    on: Taking,
+    chain: Seq<Reproposal>,
+    k: int,
+    j: int,
+) -> bool {
+    &&& 0 <= k < j
+    &&& on.is_fresh(chain[k])
+    &&& forall|m: int| k < m < j ==> !on.is_fresh(#[trigger] chain[m])
+}
+
+/// Each entry of `chain` is proposed after the re-proposed command that it
+/// follows last, with no other proposed afresh in between.
+pub(in crate::leader) open spec fn follow_their_last(
+    on: Taking,
+    after: Map<CommandId, CommandId>,
+    chain: Seq<Reproposal>,
+) -> bool {
+    forall|j: int|
+        0 <= j < chain.len() && !on.is_fresh(#[trigger] chain[j]) ==> after.contains_key(
+            chain[j].command,
+        ) && exists|k: int| #[trigger]
+            is_last_fresh(on, chain, k, j) && chain[k].command == after[chain[j].command]
+}
+
+/// `after` holds the last re-proposed command that each entry follows, and
+/// `made` proposes the entries by it.
+pub(in crate::leader) open spec fn groups(
+    on: Taking,
+    after: Map<CommandId, CommandId>,
+    made: TakeOver,
+) -> bool {
+    &&& on.is_after(on.entries().dom(), after)
+    &&& forall|i: int|
+        0 <= i < made.entries@.len() ==> !after.contains_key((#[trigger] made.entries@[i]).command)
+    &&& on.knows_all() ==> follow_their_last(on, after, made.chain@)
+}
+
 impl TakeOver {
     pub(in crate::leader) open spec fn made(self) -> Seq<Reproposal> {
         self.entries@ + self.chain@
@@ -366,6 +420,7 @@ impl TakeOver {
             )
         &&& are_after(on, self.entries@, self.chain@, self.tails@, self.chain@.len() as int)
         &&& on.knows_all() ==> follow_fresh(on, self.chain@)
+        &&& exists|after: Map<CommandId, CommandId>| #[trigger] groups(on, after, self)
         &&& on.whole() ==> {
             &&& forall|i: int|
                 0 <= i < self.made().len() ==> proposed_before(
@@ -1133,7 +1188,7 @@ pub(in crate::leader) open spec fn is_chain(
             i,
         )
     &&& are_after(on, read.at_once@, chain, last, chain.len() as int)
-    &&& on.knows_all() ==> follow_fresh(on, chain)
+    &&& on.knows_all() ==> follow_fresh(on, chain) && follow_their_last(on, after, chain)
     &&& on.whole() ==> {
         &&& forall|i: int|
             0 <= i < chain.len() ==> proposed_before(on, made, (#[trigger] chain[i]).deps@, at + i)
@@ -1473,6 +1528,7 @@ pub(in crate::leader) proof fn lemma_chain_fresh(
                 lemma_reach_more(less, over, chain[j].deps@, chain[i].command);
             }
         }
+        lemma_their_last_kept(on, after, chain, more);
     }
     if on.whole() {
         lemma_chain_fresh_whole(on, after, read, order, chain, last, fresh, settled, made);
@@ -1869,6 +1925,7 @@ pub(in crate::leader) proof fn lemma_chain_ready(
             on.held_back(x) && !later_than(x, l) && on.afresh(x) ==> fresh.contains(x),
         read.waiting@.contains_key(l),
         on.held_back(l) && on.afresh(l) ==> last == seq![l],
+        on.held_back(l) && on.afresh(l) ==> chain.len() > 0 && chain.last().command == l,
         adds(on, chain, read.waiting@[l]@, more),
         are_tails(on.entries(), last, read.waiting@[l]@, tails),
     ensures
@@ -1918,9 +1975,87 @@ pub(in crate::leader) proof fn lemma_chain_ready(
     }
     if on.knows_all() {
         lemma_ready_follow_fresh(on, after, read, order, chain, last, l, more);
+        lemma_ready_follow_their_last(on, after, read, chain, l, more);
     }
     if on.whole() {
         lemma_ready_whole(on, after, read, order, chain, last, fresh, settled, l, more, tails);
+    }
+}
+
+/// What is proposed later changes nothing of what an entry follows last.
+proof fn lemma_their_last_kept(
+    on: Taking,
+    after: Map<CommandId, CommandId>,
+    chain: Seq<Reproposal>,
+    more: Seq<Reproposal>,
+)
+    requires
+        follow_their_last(on, after, chain),
+        chain.len() <= more.len(),
+        chain == more.take(chain.len() as int),
+    ensures
+        forall|j: int|
+            0 <= j < chain.len() && !on.is_fresh(#[trigger] more[j]) ==> after.contains_key(
+                more[j].command,
+            ) && exists|k: int| #[trigger]
+                is_last_fresh(on, more, k, j) && more[k].command == after[more[j].command],
+{
+    assert forall|j: int| 0 <= j < chain.len() implies #[trigger] more[j] == chain[j] by {
+        assert(more.take(chain.len() as int)[j] == more[j]);
+    }
+    assert forall|j: int|
+        0 <= j < chain.len() && !on.is_fresh(#[trigger] more[j]) implies after.contains_key(
+        more[j].command,
+    ) && exists|k: int| #[trigger]
+        is_last_fresh(on, more, k, j) && more[k].command == after[more[j].command] by {
+        assert(!on.is_fresh(chain[j]));
+        let k = choose|k: int| #[trigger]
+            is_last_fresh(on, chain, k, j) && chain[k].command == after[chain[j].command];
+        assert(is_last_fresh(on, more, k, j));
+    }
+}
+
+/// The entries that waited for `l` are proposed after it, and nothing afresh
+/// in between.
+proof fn lemma_ready_follow_their_last(
+    on: Taking,
+    after: Map<CommandId, CommandId>,
+    read: Read,
+    chain: Seq<Reproposal>,
+    l: CommandId,
+    more: Seq<Reproposal>,
+)
+    requires
+        on.knows_all(),
+        follow_their_last(on, after, chain),
+        forall|c: CommandId| #[trigger] after.contains_key(c) ==> on.held_back(after[c]),
+        on.held_back(l) && on.afresh(l) ==> chain.len() > 0 && chain.last().command == l,
+        forall|c: CommandId| #[trigger]
+            read.waiting@[l]@.contains(c) ==> after.contains_key(c) && after[c] == l,
+        chain.len() <= more.len(),
+        chain == more.take(chain.len() as int),
+        forall|i: int|
+            chain.len() <= i < more.len() ==> read.waiting@[l]@.contains(
+                (#[trigger] more[i]).command,
+            ) && !on.is_fresh(more[i]),
+    ensures
+        follow_their_last(on, after, more),
+{
+    let n = chain.len() as int;
+    lemma_their_last_kept(on, after, chain, more);
+    assert forall|j: int|
+        0 <= j < more.len() && !on.is_fresh(#[trigger] more[j]) implies after.contains_key(
+        more[j].command,
+    ) && exists|k: int| #[trigger]
+        is_last_fresh(on, more, k, j) && more[k].command == after[more[j].command] by {
+        if j >= n {
+            let e = more[j].command;
+            assert(read.waiting@[l]@.contains(e));
+            assert(after.contains_key(e) && after[e] == l);
+            assert(on.held_back(after[e]));
+            assert(more[n - 1] == more.take(n)[n - 1]);
+            assert(is_last_fresh(on, more, n - 1, j));
+        }
     }
 }
 
@@ -2308,6 +2443,14 @@ pub(in crate::leader) proof fn lemma_takes(
         assert(commands(at_once).contains(at_once[i].command));
         assert(on.entries().dom().contains(at_once[i].command));
     }
+    assert(groups(on, after, made)) by {
+        assert forall|i: int| 0 <= i < at_once.len() implies !after.contains_key(
+            (#[trigger] at_once[i]).command,
+        ) by {
+            assert(commands(at_once)[i] == at_once[i].command);
+            assert(commands(at_once).contains(at_once[i].command));
+        }
+    }
     if on.whole() {
         assert forall|i: int| 0 <= i < all.len() implies proposed_before(
             on,
@@ -2467,12 +2610,13 @@ proof fn lemma_walks_unexecuted(on: Taking, walk: Seq<CommandId>, k: int)
     }
 }
 
-/// Of two entries proposed, the later comes after the earlier.
+/// Of two entries proposed that are ordered, the later comes after the
+/// earlier.
 proof fn lemma_entries_in_one_order(on: Taking, made: TakeOver, i: int, j: int)
     requires
         made.takes(on),
         on.whole(),
-        on.in_one_order(),
+        on.are_ordered(made.made()[i].command, made.made()[j].command),
         0 <= i < j < made.made().len(),
         on.entries().contains_key(made.made()[i].command),
         on.entries().contains_key(made.made()[j].command),
@@ -2557,6 +2701,13 @@ proof fn lemma_after_the_entries(
     if t != i {
         assert(made.made()[i] == made.entries@[i] && made.made()[t] == made.entries@[t]);
         assert(!on.is_fresh(made.entries@[i]) && !on.is_fresh(made.entries@[t]));
+        assert(made.entries@[i].command != tail) by {
+            lemma_contains_both(made.entries@, made.chain@);
+            assert(commands(made.made())[i] == c && commands(made.made())[t] == tail);
+        }
+        let after = choose|after: Map<CommandId, CommandId>| #[trigger] groups(on, after, made);
+        assert(follow_alike(after, c, tail));
+        assert(on.are_ordered(c, tail));
         lemma_entries_in_one_order(on, made, i, t);
         let further = on.entries()[tail].deps@;
         assert(extends(graph(on.entries()), over));
@@ -2572,10 +2723,118 @@ proof fn lemma_after_the_entries(
     }
 }
 
+/// Of two entries that follow different re-proposed commands last, the later
+/// comes after the one that it follows, which comes after the earlier.
+proof fn lemma_after_through_the_chain(
+    on: Taking,
+    made: TakeOver,
+    after: Map<CommandId, CommandId>,
+    i: int,
+    j: int,
+)
+    requires
+        made.takes(on),
+        groups(on, after, made),
+        on.whole(),
+        on.knows_all(),
+        on.in_one_order(),
+        0 <= i < j < made.made().len(),
+        on.entries().contains_key(made.made()[i].command),
+        on.entries().contains_key(made.made()[j].command),
+        !on.table.executed(made.made()[i].command),
+        !follow_alike(after, made.made()[i].command, made.made()[j].command),
+    ensures
+        reachable(
+            order_of(on.entries(), made.chain@),
+            made.made()[j].deps@,
+            made.made()[i].command,
+        ),
+{
+    let (all, chain) = (made.made(), made.chain@);
+    let at = made.entries@.len() as int;
+    let over = order_of(on.entries(), chain);
+    let (a, b) = (all[i].command, all[j].command);
+    if j < at {
+        assert(all[i] == made.entries@[i] && all[j] == made.entries@[j]);
+        assert(false);
+    }
+    assert(all[j] == chain[j - at]);
+    let k = choose|k: int| #[trigger]
+        is_last_fresh(on, chain, k, j - at) && chain[k].command == after[chain[j - at].command];
+    let r = chain[k].command;
+    let further = chain[k].deps@;
+    assert(are_after(on, made.entries@, chain, further, k));
+    if i < at {
+        assert(all[i] == made.entries@[i]);
+        lemma_after_the_entries(on, made, further, k, i);
+    } else {
+        assert(all[i] == chain[i - at]);
+        let h = choose|h: int| #[trigger]
+            is_last_fresh(on, chain, h, i - at) && chain[h].command == after[chain[i - at].command];
+        if i - at > k {
+            // Both follow the last proposed afresh before the earlier.
+            assert(h != k);
+            assert(h < k ==> on.is_fresh(chain[k]));
+            assert(false);
+        }
+        assert(i - at != k);
+    }
+    assert(reachable(over, further, a));
+    assert(over(r) == Some(further)) by {
+        lemma_no_duplicates_after(made.entries@, chain);
+        assert(commands(chain)[k] == r);
+        assert(commands(chain).contains(r));
+    }
+    assert(reachable(over, all[j].deps@, r));
+    assert forall|x: CommandId| #[trigger] further.contains(x) implies reachable(
+        over,
+        all[j].deps@,
+        x,
+    ) by {
+        lemma_reach_on(over, all[j].deps@, r, x);
+    }
+    lemma_reach_past(over, further, all[j].deps@, a);
+}
+
+/// Two entries that name nothing in common, each after a command that the
+/// selection proposes again, are in the order that the theorem below asks for:
+/// `tests/activation.rs` leads with them.
+proof fn example_two_that_follow_different_reproposals(
+    on: Taking,
+    d: CommandId,
+    e: CommandId,
+    x: CommandId,
+    y: CommandId,
+)
+    requires
+        on.entries().dom() == Set::empty().insert(x).insert(y),
+        on.entries()[x].deps@ == seq![d],
+        on.entries()[y].deps@ == seq![e],
+        on.held_back(d),
+        on.held_back(e),
+        d != e,
+    ensures
+        on.in_one_order(),
+{
+    assert forall|after: Map<CommandId, CommandId>, a: CommandId, b: CommandId|
+        #![trigger follow_alike(after, a, b), on.is_after(on.entries().dom(), after)]
+        on.is_after(on.entries().dom(), after) && follow_alike(after, a, b)
+            && on.entries().contains_key(a) && on.entries().contains_key(b) && a != b
+            && !on.table.executed(a) && !on.table.executed(b) implies on.are_ordered(a, b) by {
+        assert(on.entries().dom().contains(x) && on.entries().dom().contains(y));
+        assert(seq![d][0] == d && seq![e][0] == e);
+        assert(on.brings(after, d) == Some(d) && on.brings(after, e) == Some(e));
+        assert(on.entries()[x].deps@.contains(d) && on.entries()[y].deps@.contains(e));
+        assert(after[x] == d && after[y] == e);
+        assert(false);
+    }
+}
+
 /// Of any two commands that a new leader proposes and has not executed, the
 /// one proposed later comes after the other, and what it admits next comes
-/// after both. For that, the entries it won with are in one order and have no
-/// gap, and it can propose every command that is to be proposed again.
+/// after both. For that, the entries it won with have no gap, those of them
+/// that follow the same re-proposed command last are in one order, and it can
+/// propose every command that is to be proposed again.
 pub(in crate::leader) proof fn theorem_proposes_in_one_order(on: Taking, made: TakeOver)
     requires
         made.takes(on),
@@ -2631,8 +2890,16 @@ pub(in crate::leader) proof fn theorem_proposes_in_one_order(on: Taking, made: T
         } else if on.is_fresh(all[i]) {
             assert(i >= at);
         } else {
-            lemma_entries_in_one_order(on, made, i, j);
-            lemma_reach_more(graph(on.entries()), over, all[j].deps@, all[i].command);
+            let after = choose|after: Map<CommandId, CommandId>| #[trigger] groups(on, after, made);
+            let (a, b) = (all[i].command, all[j].command);
+            assert(commands(all)[i] == a && commands(all)[j] == b);
+            if follow_alike(after, a, b) {
+                assert(on.are_ordered(a, b));
+                lemma_entries_in_one_order(on, made, i, j);
+                lemma_reach_more(graph(on.entries()), over, all[j].deps@, a);
+            } else {
+                lemma_after_through_the_chain(on, made, after, i, j);
+            }
         }
     }
     assert forall|i: int|
@@ -2693,10 +2960,10 @@ pub(in crate::leader) open spec fn takes_value(
     before: Table,
     after: Table,
     made: Reproposal,
-    keys: Seq<Vec<u8>>,
+    key: Seq<u8>,
 ) -> bool {
     if made.value is Nothing {
-        takes_nothing(before, after, made.command, keys)
+        takes_nothing(before, after, made.command, key)
     } else if replaces_nothing(before, made) {
         steps(
             before,
@@ -2709,39 +2976,32 @@ pub(in crate::leader) open spec fn takes_value(
 }
 
 /// The record holds the value and the order that are proposed, if it is short
-/// of COMMIT, and else is as it was. Where nothing is proposed, nothing
-/// changes.
+/// of COMMIT, and else is as it was, and holds the value already. Where nothing
+/// is proposed, nothing changes.
 pub(in crate::leader) open spec fn takes(
     before: Holding,
     after: Holding,
     made: Reproposal,
-    keys: Seq<Vec<u8>>,
+    key: Seq<u8>,
     answer: Takes,
 ) -> bool {
     let c = made.command;
     let decided = before.table.has_reached(c, Phase::Commit);
     if answer is Yes {
         &&& after.table.initialized(c)
-        &&& decided ==> after == before && (made.value is Nothing
-            ==> before.table.records[c].payload == Some(NOTHING_ADMISSION))
+        &&& made.value is Nothing ==> after.table.records[c].payload == Some(NOTHING_ADMISSION)
+        &&& made.value is Facts ==> after.table.records[c].payload == facts_of(made.value)
+        &&& made.value is Held ==> after.table.records[c].payload == before.table.records[c].payload
+        &&& decided ==> after == before
         &&& !decided ==> {
             &&& exists|valued: Table| #[trigger]
-                takes_value(before.table, valued, made, keys) && steps(
+                takes_value(before.table, valued, made, key) && steps(
                     valued,
                     Step::Accept { c, deps: made.deps@, result: Ok(()) },
                     after.table,
                 )
             &&& after.table.records[c].phase == Phase::Accept
             &&& after.table.records[c].deps@ == made.deps@
-            &&& after.table.records[c].payload == match made.value {
-                Selected::Nothing => Some(NOTHING_ADMISSION),
-                Selected::Facts(digest) => if replaces_nothing(before.table, made) {
-                    Some(digest)
-                } else {
-                    before.table.records[c].payload
-                },
-                Selected::Held => before.table.records[c].payload,
-            }
             &&& after.attested == before.attested.without(
                 c,
                 made.value is Nothing && replaces_facts(before.table, c),

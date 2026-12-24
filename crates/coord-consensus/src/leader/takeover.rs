@@ -1,5 +1,7 @@
 //! What a new leader proposes of the selection it won with, and in which
 //! order (design Section 4.9; task-d12, task-d33, task-d34, task-d121).
+#![expect(clippy::collapsible_if, reason = "Verus reads no let chain")]
+
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::vec::Vec;
 
@@ -818,8 +820,8 @@ pub(super) enum Takes {
     /// There is no record to propose from, or it waits for a dependency.
     No,
     /// The selection gives the command another value than it was decided
-    /// with here, or facts this leader has no payload of. The campaign binds
-    /// no such selection.
+    /// with here, other facts than it is held under, or facts this leader has
+    /// no payload of. The campaign binds no such selection.
     Contradicts,
 }
 
@@ -833,7 +835,7 @@ pub(super) enum Takes {
 /// about a different order. Committed and executed records keep theirs.
 ///
 /// - **Nothing.** A record this leader doesn't hold is made, as a nothing
-///   on `keys`: a `Behind`-shape dependency, or an entry or re-proposal whose
+///   on `key`: a `Behind`-shape dependency, or an entry or re-proposal whose
 ///   payload it never held. One it holds below COMMIT under facts is
 ///   replaced, its payload dropped as a release drops it, and the proposal's
 ///   batch deletes the payload row (`nothing_purge`). Proposed under its old
@@ -858,7 +860,6 @@ pub(super) enum Takes {
     requires
         old(table).inv(),
         old(table)@.has_room(),
-        distinct(keys@),
         old(history).inv(),
         forall|payload: PayloadRecordV1| #[trigger] admission_of.requires((&payload,)),
     ensures
@@ -868,7 +869,7 @@ pub(super) enum Takes {
             Holding { table: old(table)@, attested: old(history).attested() },
             Holding { table: final(table)@, attested: final(history).attested() },
             *made,
-            keys@,
+            key@,
             r,
         ),
         *final(history) == (History {
@@ -885,12 +886,12 @@ pub(super) fn take_order<F: Fn(&PayloadRecordV1) -> Digest32>(
     table: &mut CommandTable,
     history: &mut History,
     made: &Reproposal,
-    keys: Vec<Vec<u8>>,
+    key: &[u8],
     admission_of: &F,
 ) -> Takes {
     #[cfg(verus_keep_ghost)]
     proof_decl! {
-        let ghost named = keys@;
+        let ghost named = key@;
     }
     let command = made.command;
     let undecided = undecided_here(table, &command);
@@ -920,7 +921,7 @@ pub(super) fn take_order<F: Fn(&PayloadRecordV1) -> Digest32>(
                     &mut history.bindings,
                     &mut history.served_payloads,
                     command,
-                    keys,
+                    key,
                 );
             }
         }
@@ -937,6 +938,10 @@ pub(super) fn take_order<F: Fn(&PayloadRecordV1) -> Digest32>(
                     return Takes::No;
                 }
                 let _done = table.rebind(&command, digest);
+            } else if let Some(held) = held {
+                if held != digest {
+                    return Takes::Contradicts;
+                }
             }
         }
     }

@@ -2866,7 +2866,7 @@ impl Follower {
             &mut self.history.bindings,
             &mut self.history.served_payloads,
             command,
-            alloc::vec![crate::leader::CONSERVATIVE_KEY.to_vec()],
+            crate::leader::CONSERVATIVE_KEY,
         );
         if replaced {
             self.payload_unwritten.remove(&command);
@@ -3111,7 +3111,7 @@ impl Follower {
                     &mut self.history,
                     command,
                     &entry,
-                    alloc::vec![crate::leader::CONSERVATIVE_KEY.to_vec()],
+                    crate::leader::CONSERVATIVE_KEY,
                 );
                 let held = match installed {
                     Installed::Skipped => continue,

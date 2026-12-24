@@ -699,21 +699,29 @@ The new leader:
   next proposal depends on all of them, and on what was committed or executed here
   last. The theorem has these premises: the selection has no gap; what the table holds
   as last is decided; every command to be proposed again is here or is given as
-  nothing; and the entries are in one order among themselves. `plan` itself asks that
-  a command both selected and to be proposed again is decided here.
+  nothing; and those entries that follow the same re-proposed command last, or none, are
+  in one order among themselves. Entries that follow different ones may name nothing in
+  common, as the selector allows, and the new leader's chain orders them
+  (`example_two_that_follow_different_reproposals`). `plan` itself asks that a command
+  both selected and to be proposed again is decided here.
 - **The value** (`take_order`). A record takes the selected value only together with its
-  order. A decision under other facts is never proposed over.
+  order. What is proposed is always the selected value: a record held under other facts,
+  decided or not, is not proposed from.
 
 A follower:
 
 - **What becomes of a Sync that arrives** (`standing`). It is new only if it is of the
   ballot promised, from its leader, and has an order, if its marker isn't durable or
   being written, and if no later promise is.
-- **Nothing decided here is lost** (`theorem_carries_every_commit`). What the replica
-  holds committed, as a record or as a pending entry, is in the Sync that it writes,
-  with what it was decided under. What is left out to make the Sync fit its row is
-  durable at COMMIT, over dependencies that the marker can't take away
-  (`theorem_left_out_is_durable`).
+- **No command decided here is left out** (`theorem_carries_every_commit`). What the
+  replica holds committed, as a record or as a pending entry, and the selection leaves
+  out, is in the Sync that it writes, with what it was decided under. What the selection
+  names stays as it names it. So the decision itself is kept
+  (`theorem_carries_every_decision`) if the selection gives such a command the
+  dependencies and the facts that it was committed with. A pending COMMIT entry that the
+  selection has at ACCEPT is accepted here again, until the new leader's proposal
+  decides it. What is left out to make the Sync fit its row is durable at COMMIT, over
+  dependencies that the marker can't take away (`theorem_left_out_is_durable`).
 - **What the marker takes back** (`theorem_only_the_selection_is_accepted`). After it, the
   only acceptances left are those that the selection has under the same dependencies,
   and no other record keeps a path. Of what this replica reported and hasn't decided, only
@@ -733,14 +741,19 @@ A follower:
   committed here.
 - **Installing goes on** (`theorem_installing_goes_on`). While entries are pending, one of
   them waits for nothing but its own payload or facts. Its premises are that the entries
-  have an order, and that a dependency that is no entry is accepted here.
+  have an order, and that a dependency that is no entry is accepted here. It asks
+  nothing of a COMMIT entry's dependencies, as the theorem before it does.
 - **Who is examined again** (`Waiters`). An entry that has to wait is kept under the
   command it waits for, and comes back when the table notes a change of that command.
 
 Not covered:
 
-- **That a selection meets the premises.** What `selection_gap` refuses, and that an
-  acyclic selection of real reports is in one order, are the system proof's (task-d142).
+- **That a selection meets the premises.** These are the system proof's (task-d142):
+  what `selection_gap` refuses; that the entries of an acyclic selection of real reports
+  that follow the same re-proposed command last are in one order; that a COMMIT entry's
+  dependencies are at COMMIT; and that a selection gives what a replica holds committed
+  the dependencies and facts of that decision. `admission_conflict` compares
+  the facts of records committed here, and not the dependencies.
 - **How `Leader` and `Follower` put these together**: that the leader makes each
   proposal of the plan in its order; that the follower persists the Sync, the demotions
   and the releases in one batch, calls `take_back` once that is durable, and votes in
