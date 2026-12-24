@@ -647,8 +647,8 @@ Accept(v, b, c) ==
                    gen, peerRow, counted, rd, rprop>>
     \* The acceptance's row is durable at once here, and the journal is
     \* FIFO: every Sync row v had queued before it is written too (Astra on
-    \* #445, round 8).
-    /\ WriteQueued({v})
+    \* #445, round 8). With its own batch, once that is (`AcceptDurable`).
+    /\ IF OwnBatch(v, b, c) THEN UNCHANGED <<comRow, rowDue>> ELSE WriteQueued({v})
 
 \* A voter that accepted b's proposal learns that it was decided. (One
 \* that holds it below ACCEPT learns the decision through catch-up here:
@@ -767,11 +767,15 @@ AcceptDurable(v, b, c) ==
     /\ unack' = [unack EXCEPT ![v][c] = NoUnack]
     \* A proposal batch of the leadership durable (`early_ready`).
     /\ ready' = IF Early /\ v = LeaderOf(b) THEN ready \cup {b} ELSE ready
+    \* The Sync rows queued before it are written (FIFO; a row made ready
+    \* since the acceptance is taken as written too: the model keeps no
+    \* mark of when a row was queued).
+    /\ WriteQueued({v})
     /\ UNCHANGED <<rec, exec, row, prom, sync, copyKind, copyDeps, pending, propd, pdeps,
                    pnothing, bound, kind, edeps, reporters, cut, tail, submitted,
                    restarts, commitLinkRefusals, incompatible,
                    dur, seen, deposed, sentEarly, caught, prior, rep, rpath, plog, ktail, ppath,
-                   pseq, facks, fastd, epath, priorPath, cwin, due, wipeVars, rd, rprop>>
+                   pseq, facks, fastd, epath, priorPath, cwin, due, gen, peerRow, counted, rd, rprop>>
 
 ExecDurable(v) ==
     /\ Storage
