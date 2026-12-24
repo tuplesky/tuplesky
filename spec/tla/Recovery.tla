@@ -318,7 +318,7 @@ VARIABLES
     counted,
     \* The commands whose COMMIT record v wrote as a row installing its
     \* Sync copy's COMMIT entry (`Follower` writes the row as it installs;
-    \* Astra on #445), or over the commit it held in memory (`SyncRow`): a
+    \* Astra on #445), or over the commit it held in memory (`RowReady`): a
     \* restart keeps such a record whatever Syncs came since, where it
     \* demotes a commit held only in memory.
     \* @type: Int -> Set(Int);
@@ -785,6 +785,16 @@ IsUndecided(ph) == ph \in {PRE, ACC}
 LostCommit(v, c) == rec[v][c].ph = COM /\ c \notin ExecSet(v) /\ copyKind[v][c] # K_COM
 LeadsOrRuns(v) == \E b \in bound \ deposed : LeaderOf(b) = v /\ prom[v] = b
 
+\* A Sync COMMIT entry over a commit v holds in memory: installing leaves
+\* the record as it is, and the entry's row is written once it is ready
+\* (`Follower::advance_sync` writes the committed record's row; Astra on
+\* #445, round 5), for a command not executed here. A restart finds each
+\* such row written or not; the write shows in no other way.
+RowReady(v) ==
+    {c \in Cmds : /\ copyKind[v][c] = K_COM /\ rec[v][c].ph = COM
+                 /\ c \notin comRow[v] /\ c \notin pending[v] /\ c \notin ExecSet(v)
+                 /\ \A d \in copyDeps[v][c] : rec[v][d].ph >= ACC \/ d \in ExecSet(v)}
+
 \* A restart that keeps the first k executions.
 RestartKeeping(v, k) ==
     /\ restarts < MaxRestarts
@@ -803,6 +813,7 @@ RestartKeeping(v, k) ==
        \* A lost window under the Sync row's commit keeps that commit.
        \E back \in IF Fast THEN {{c \in (IF cwin[v].open THEN cwin[v].cmds ELSE {}) : copyKind[v][c] # K_COM}}
                    ELSE SUBSET {c \in lost0 \cap caught[v] : copyKind[v][c] # K_COM /\ prior[v][c] # Restored} :
+       \E wrote \in SUBSET RowReady(v) :
        LET kept == SubSeq(exec[v], 1, k)
            lost == lost0
            \* A record comes back as its row: the Sync row's commit
@@ -818,7 +829,7 @@ RestartKeeping(v, k) ==
            keptSet == {kept[i] : i \in DOMAIN kept}
            \* The COMMIT record installing a Sync copy's COMMIT entry wrote
            \* stays, through later Syncs too (`comRow`; Astra on #445).
-           synced(c) == c \in comRow[v] /\ r1[c].ph = COM
+           synced(c) == c \in comRow[v] \cup wrote /\ r1[c].ph = COM
            r3 == [c \in Cmds |->
                     IF /\ r1[c].ph = COM
                        /\ (c \in lost \/ c \notin ExecSet(v))
@@ -827,6 +838,7 @@ RestartKeeping(v, k) ==
                     THEN [r1[c] EXCEPT !.ph = ACC]
                     ELSE r1[c]]
        IN /\ rec' = [rec EXCEPT ![v] = r3]
+          /\ comRow' = [comRow EXCEPT ![v] = @ \cup wrote]
           /\ exec' = [exec EXCEPT ![v] = kept]
           /\ row' = [row EXCEPT ![v] = [c \in Cmds |-> IF c \in lost THEN {} ELSE row[v][c]]]
           /\ dur' = [dur EXCEPT ![v] = k]
@@ -893,7 +905,7 @@ RestartKeeping(v, k) ==
     /\ UNCHANGED <<prom, sync, copyKind, copyDeps, propd, pdeps,
                    pnothing, accepted, bound, kind, edeps, reporters, tail, submitted,
                    commitLinkRefusals, incompatible, seen, sentEarly, ready,
-                   ppath, pseq, facks, fastd, epath, wipeVars, rd, rprop>>
+                   ppath, pseq, facks, fastd, epath, gen, peerRow, counted, rd, rprop>>
 
 Restart(v) == \E k \in 0..K : RestartKeeping(v, k)
 
@@ -1744,25 +1756,6 @@ InstallEntry(v, c) ==
                    ppath, pseq, facks, fastd, epath, priorPath, cwin, due, gen, peerRow, counted,
                    rd, rprop>>
 
-\* A Sync COMMIT entry over a commit v holds in memory: the record stays as
-\* it is, and its row is written once the entry is ready
-\* (`Follower::advance_sync` writes the committed record's row; Astra on
-\* #445, round 5), so a restart after it keeps the commit. Taken only with
-\* a restart still to come, where it makes a difference.
-SyncRow(v, c) ==
-    /\ restarts < MaxRestarts
-    /\ copyKind[v][c] = K_COM
-    /\ rec[v][c].ph = COM
-    /\ c \notin comRow[v]
-    /\ c \notin pending[v]
-    /\ \A d \in copyDeps[v][c] : rec[v][d].ph >= ACC \/ d \in ExecSet(v)
-    /\ comRow' = [comRow EXCEPT ![v] = @ \cup {c}]
-    /\ UNCHANGED <<rec, exec, row, prom, sync, copyKind, copyDeps, pending, propd, pdeps,
-                   pnothing, accepted, bound, kind, edeps, reporters, cut, tail, submitted,
-                   restarts, commitLinkRefusals, incompatible,
-                   dur, seen, deposed, sentEarly, ready, caught, prior, rep,
-                   fastVars, gen, peerRow, counted, rd, rprop>>
-
 \* Env's "wipe": v's storage is lost and v starts again empty under its
 \* own identity, from a new store, which Section 5.4 rules out. Its
 \* promise, rows, executions (and so their durable prefix) and its peer
@@ -1874,7 +1867,6 @@ Next ==
     \/ \E Q \in SUBSET Voters : ReadConfirm(Q)
     \/ ReadAnswer
     \/ \E v \in Voters, c \in Cmds : InstallEntry(v, c)
-    \/ \E v \in Voters, c \in Cmds : SyncRow(v, c)
 
 Spec == Init /\ [][Next]_vars
 

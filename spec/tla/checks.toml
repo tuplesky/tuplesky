@@ -1024,7 +1024,7 @@ set = "pr"
 tool = "tlc"
 module = "Fast"
 config = "witness/sync-commit-written.cfg"
-expect = "violates:NotDone"
+expect = "violates:NotWritten"
 
 [[check]]
 name = "sync-commit-unwritten"
@@ -1032,7 +1032,7 @@ set = "pr"
 tool = "tlc"
 module = "Fast"
 config = "witness/sync-commit-unwritten.cfg"
-expect = "violates:NotDone"
+expect = "violates:NotUnwritten"
 
 [[check]]
 name = "waiting-anchor"

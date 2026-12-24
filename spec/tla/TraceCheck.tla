@@ -74,7 +74,6 @@ Toward(i) ==
              \/ \E v \in V1, c \in C1 : Execute(v, c)
              \* An entry installed over a record alike shows in no view.
              \/ \E v \in Voters, c \in Cmds : InstallEntry(v, c)
-             \/ \E v \in Voters, c \in Cmds : SyncRow(v, c)
              \/ \E v \in V1 : ExecDurable(v)
              \* A window batch's durability shows in no view.
              \/ \E v \in Voters : WindowDurable(v)
