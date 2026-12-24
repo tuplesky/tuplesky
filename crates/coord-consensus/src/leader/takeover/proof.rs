@@ -13,6 +13,7 @@ pub use crate::forgetting::proof::{lemma_take_one, machine_laws};
 pub use crate::graph::proof::{
     Graph, follows, is_walk, lemma_reach_first, lemma_reach_on, reachable,
 };
+pub use crate::nothing::proof::{Attested, Step, distinct, replaces_facts, steps, takes_nothing};
 pub use crate::phase::proof::rank;
 pub use crate::recovery::order::proof::{ascending, later_than, lemma_ascending, lemma_later};
 pub use crate::recovery::proof::{Entries, btree_map_inv, btree_set_inv, is_order, needs};
@@ -2600,6 +2601,114 @@ pub(in crate::leader) proof fn theorem_proposes_in_one_order(on: Taking, made: T
     ) by {
         assert(on.comes_first(made.entries@, c));
     }
+}
+
+// ---- Taking the value and the order ----
+impl History {
+    pub(in crate::leader) open spec fn attested(self) -> Attested {
+        Attested {
+            payloads: self.payloads@,
+            bindings: self.bindings@,
+            served: self.served_payloads@,
+        }
+    }
+}
+
+/// What a leader holds of the commands it proposes.
+pub ghost struct Holding {
+    pub table: Table,
+    pub attested: Attested,
+}
+
+pub(in crate::leader) open spec fn facts_of(value: Selected) -> Option<Digest32> {
+    match value {
+        Selected::Facts(digest) => Some(digest),
+        _ => None,
+    }
+}
+
+/// The selection names facts for a command that is held as nothing.
+pub(in crate::leader) open spec fn replaces_nothing(table: Table, made: Reproposal) -> bool {
+    let c = made.command;
+    made.value is Facts && !table.has_reached(c, Phase::Commit) && table.records.contains_key(c)
+        && table.records[c].payload == Some(NOTHING_ADMISSION)
+}
+
+/// The value of the record is the one that the selection gives.
+pub(in crate::leader) open spec fn takes_value(
+    before: Table,
+    after: Table,
+    made: Reproposal,
+    keys: Seq<Vec<u8>>,
+) -> bool {
+    if made.value is Nothing {
+        takes_nothing(before, after, made.command, keys)
+    } else if replaces_nothing(before, made) {
+        steps(
+            before,
+            Step::Rebind { c: made.command, payload: facts_of(made.value)->0, done: true },
+            after,
+        )
+    } else {
+        after == before
+    }
+}
+
+/// The record holds the value and the order that are proposed, if it is short
+/// of COMMIT, and else is as it was. Where nothing is proposed, nothing
+/// changes.
+pub(in crate::leader) open spec fn takes(
+    before: Holding,
+    after: Holding,
+    made: Reproposal,
+    keys: Seq<Vec<u8>>,
+    answer: Takes,
+) -> bool {
+    let c = made.command;
+    let decided = before.table.has_reached(c, Phase::Commit);
+    if answer is Yes {
+        &&& after.table.initialized(c)
+        &&& decided ==> after == before && (made.value is Nothing
+            ==> before.table.records[c].payload == Some(NOTHING_ADMISSION))
+        &&& !decided ==> {
+            &&& exists|valued: Table| #[trigger]
+                takes_value(before.table, valued, made, keys) && steps(
+                    valued,
+                    Step::Accept { c, deps: made.deps@, result: Ok(()) },
+                    after.table,
+                )
+            &&& after.table.records[c].phase == Phase::Accept
+            &&& after.table.records[c].deps@ == made.deps@
+            &&& after.table.records[c].payload == match made.value {
+                Selected::Nothing => Some(NOTHING_ADMISSION),
+                Selected::Facts(digest) => if replaces_nothing(before.table, made) {
+                    Some(digest)
+                } else {
+                    before.table.records[c].payload
+                },
+                Selected::Held => before.table.records[c].payload,
+            }
+            &&& after.attested == before.attested.without(
+                c,
+                made.value is Nothing && replaces_facts(before.table, c),
+            )
+        }
+    } else {
+        after == before
+    }
+}
+
+/// The payload held for the command is of the facts that the selection names.
+#[verifier::prophetic]
+pub(in crate::leader) open spec fn has_payload<F: Fn(&PayloadRecordV1) -> Digest32>(
+    payloads: Map<CommandId, PayloadRecordV1>,
+    made: Reproposal,
+    admission_of: F,
+) -> bool {
+    payloads.contains_key(made.command) && admission_of.ensures(
+        (&payloads[made.command],),
+        facts_of(made.value)->0,
+    )
 }
 
 } // verus!

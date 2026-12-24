@@ -8,11 +8,14 @@ use coord_types::identity::Digest32;
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
 
+use super::history::History;
 #[cfg(verus_keep_ghost)]
 use crate::commands::NOTHING_ADMISSION;
 use crate::commands::{CommandTable, add_to, copied_deps, is_nothing};
+use crate::nothing::take_nothing;
 use crate::phase::Phase;
 use crate::recovery::{SyncDecision, SyncEntry};
+use crate::rows::PayloadRecordV1;
 
 #[cfg(verus_keep_ghost)]
 pub mod proof;
@@ -804,4 +807,160 @@ pub(super) fn plan(
         lemma_takes(to, after, read, made);
     }
     made
+}
+
+/// Whether a re-proposal can be made of the record it is made from.
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Takes {
+    /// The record holds what is proposed.
+    Yes,
+    /// There is no record to propose from, or it waits for a dependency.
+    No,
+    /// The selection gives the command another value than it was decided
+    /// with here, or facts this leader has no payload of. The campaign binds
+    /// no such selection.
+    Contradicts,
+}
+
+/// Make the record of a command hold the value and the order it is proposed
+/// under (task-d121, C4), or leave everything as it is.
+///
+/// Re-proposal installs the order this ballot chose. A command that is only
+/// accepted locally, from a lower synchronized ballot, must take the new
+/// dependencies: the proposal carries them, so leaving the table and the
+/// durable row on the old ones would make this leader learn from evidence
+/// about a different order. Committed and executed records keep theirs.
+///
+/// - **Nothing.** A record this leader doesn't hold is made, as a nothing
+///   on `keys`: a `Behind`-shape dependency, or an entry or re-proposal whose
+///   payload it never held. One it holds below COMMIT under facts is
+///   replaced, its payload dropped as a release drops it, and the proposal's
+///   batch deletes the payload row (`nothing_purge`). Proposed under its old
+///   digest, it would wait for a payload no voter can supply.
+/// - **Facts over a nothing.** A nothing this leader holds below COMMIT,
+///   where the selection names facts, is replaced by them, from the payload
+///   the campaign fetched. The proposal's batch writes the payload row after
+///   the dependency row.
+///
+/// The replacement is made only where the acceptance then takes
+/// ([`CommandTable::accepts`], #327 review A3), so a replaced record is
+/// never in memory without the row the proposal's batch writes. A record at
+/// COMMIT or executed is a decision and stays: the candidate doesn't bind a
+/// selection that contradicts one (`selection_gap`), so a disagreement here
+/// is not proposed.
+///
+/// One executed here and already retired leaves no record to propose from,
+/// and nothing to decide. The selection says the command is committed (the
+/// candidate marks what it executed), so every voter installing it commits
+/// it without a vote.
+#[cfg_attr(verus_keep_ghost, verus_spec(r =>
+    requires
+        old(table).inv(),
+        old(table)@.has_room(),
+        distinct(keys@),
+        old(history).inv(),
+        forall|payload: PayloadRecordV1| #[trigger] admission_of.requires((&payload,)),
+    ensures
+        final(table).inv(),
+        final(history).inv(),
+        takes(
+            Holding { table: old(table)@, attested: old(history).attested() },
+            Holding { table: final(table)@, attested: final(history).attested() },
+            *made,
+            keys@,
+            r,
+        ),
+        *final(history) == (History {
+            payloads: final(history).payloads,
+            bindings: final(history).bindings,
+            served_payloads: final(history).served_payloads,
+            ..*old(history)
+        }),
+        r is Yes && replaces_nothing(old(table)@, *made) ==> has_payload(
+            old(history).payloads@, *made, *admission_of,
+        ),
+))]
+pub(super) fn take_order<F: Fn(&PayloadRecordV1) -> Digest32>(
+    table: &mut CommandTable,
+    history: &mut History,
+    made: &Reproposal,
+    keys: Vec<Vec<u8>>,
+    admission_of: &F,
+) -> Takes {
+    #[cfg(verus_keep_ghost)]
+    proof_decl! {
+        let ghost named = keys@;
+    }
+    let command = made.command;
+    let undecided = undecided_here(table, &command);
+    let held = match table.record(&command) {
+        Some(record) => record.payload,
+        None => None,
+    };
+    let held_as_nothing = match &held {
+        Some(held) => is_nothing(held),
+        None => false,
+    };
+    match made.value {
+        Selected::Held => {}
+        Selected::Nothing => {
+            if !undecided {
+                let retired = held.is_none() && executed_here(table, &command);
+                if !held_as_nothing && !retired {
+                    return Takes::Contradicts;
+                }
+            } else if !held_as_nothing {
+                if !table.accepts(&command, &made.deps) {
+                    return Takes::No;
+                }
+                take_nothing(
+                    table,
+                    &mut history.payloads,
+                    &mut history.bindings,
+                    &mut history.served_payloads,
+                    command,
+                    keys,
+                );
+            }
+        }
+        Selected::Facts(digest) => {
+            if undecided && held_as_nothing {
+                let fetched = match history.payloads.get(&command) {
+                    Some(payload) => admission_of(payload) == digest,
+                    None => false,
+                };
+                if !fetched {
+                    return Takes::Contradicts;
+                }
+                if !table.accepts(&command, &made.deps) {
+                    return Takes::No;
+                }
+                let _done = table.rebind(&command, digest);
+            }
+        }
+    }
+    #[cfg(verus_keep_ghost)]
+    proof_decl! {
+        let ghost valued = table@;
+    }
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        assert(undecided ==> takes_value(old(table)@, valued, *made, named));
+    }
+    if table.phase_of(&command).is_none() || table.record(&command).is_none() {
+        return Takes::No;
+    }
+    if undecided && table.accept(command, copied_deps(&made.deps)).is_err() {
+        return Takes::No;
+    }
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        assert(undecided ==> takes_value(old(table)@, valued, *made, named) && steps(
+            valued,
+            Step::Accept { c: command, deps: made.deps@, result: Ok(()) },
+            table@,
+        ));
+    }
+    Takes::Yes
 }

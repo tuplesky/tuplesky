@@ -34,7 +34,7 @@ use coord_types::{CommandId, RetryKey};
 use serde::{Deserialize, Serialize};
 
 use crate::ballot::{BallotState, ConfigurationIdentity, PromiseRejection, ReplicaRole};
-use crate::commands::{CommandRecord, CommandTable, InitError, NOTHING_ADMISSION, is_nothing};
+use crate::commands::{CommandRecord, CommandTable, InitError, is_nothing};
 use crate::digest::{self, DigestMap};
 use crate::forgetting;
 use crate::learner::{AppliedOutcome, LearnError, Learner, LearningMode};
@@ -57,7 +57,7 @@ use crate::vote::{FastAck, MissedFast, MissedLog, SlowAck, Vote, VoteError, Vote
 mod history;
 mod takeover;
 use history::History;
-use takeover::{Reproposal, Selected};
+use takeover::{Reproposal, Takes};
 
 /// The single conservative conflict key: every command in a domain
 /// conflicts with every other (design Section 3, reference contract).
@@ -1027,38 +1027,24 @@ impl Leader {
     /// With `publish` false the proposal is recorded and made durable but
     /// not sent: [`Leader::resend_unvoted`] sends it, paced (task-d07).
     fn repropose(&mut self, proposal: Reproposal, publish: bool) -> Vec<Effect> {
-        let Reproposal {
-            command,
-            deps,
-            value,
-        } = proposal;
         let Some(boot) = self.boot else {
             return Vec::new();
         };
-        if !self.take_selected(command, &deps, value) {
+        let taken = takeover::take_order(
+            &mut self.table,
+            &mut self.history,
+            &proposal,
+            alloc::vec![CONSERVATIVE_KEY.to_vec()],
+            &PayloadRecordV1::admission_digest,
+        );
+        debug_assert!(
+            taken != Takes::Contradicts,
+            "a value selected over a decision, or with no payload: {proposal:?}"
+        );
+        if taken != Takes::Yes {
             return Vec::new();
         }
-        if self.table.phase_of(&command).is_none() {
-            return Vec::new();
-        }
-        if self.table.record(&command).is_none() {
-            // Executed here and already retired: there is no record to
-            // propose from, and nothing to decide. The selection says the
-            // command is committed (the candidate marks what it executed),
-            // so every voter installing it commits it without a vote.
-            return Vec::new();
-        }
-        // Re-proposal installs the order this ballot chose. A command that
-        // is only accepted locally, from a lower synchronized ballot, must
-        // take the new dependencies: the proposal carries them, so leaving
-        // the table and the durable row on the old ones would make this
-        // leader learn from evidence about a different order. Committed and
-        // executed records keep theirs.
-        if self.table.phase_of(&command) < Some(Phase::Commit)
-            && self.table.accept(command, deps.clone()).is_err()
-        {
-            return Vec::new();
-        }
+        let Reproposal { command, deps, .. } = proposal;
         let ballot = self.config.quorum.ballot();
         let epoch = self.config.identity.epoch;
         let seqnum = self.seqnum;
@@ -1165,86 +1151,6 @@ impl Leader {
             base: None,
             updates,
         })]
-    }
-
-    /// Make this leader's record of `command` hold the value the selection
-    /// gives it, before it is proposed under `deps` (task-d121, C4).
-    /// Returns whether to go on and propose it.
-    ///
-    /// - **Nothing.** A record this leader doesn't hold is made, as a
-    ///   nothing on the conservative key: a `Behind`-shape dependency, or
-    ///   an entry or re-proposal whose payload it never held. One it
-    ///   holds below COMMIT under facts is replaced, its payload dropped
-    ///   as a release drops it, and the proposal's batch deletes the
-    ///   payload row (`nothing_purge`). Proposed under its old digest, it
-    ///   would wait for a payload no voter can supply.
-    /// - **Facts over a nothing.** A nothing this leader holds below
-    ///   COMMIT, where the selection names facts, is replaced by them,
-    ///   from the payload the campaign fetched. The proposal's batch
-    ///   writes the payload row after the dependency row.
-    ///
-    /// The replacement is made only where the acceptance then takes
-    /// ([`CommandTable::accepts`], #327 review A3), so a replaced record
-    /// is never in memory without the row the proposal's batch writes.
-    /// A record at COMMIT or executed is a decision and stays: the
-    /// candidate doesn't bind a selection that contradicts one
-    /// (`selection_gap`), so a disagreement here is not proposed.
-    fn take_selected(&mut self, command: CommandId, deps: &[CommandId], value: Selected) -> bool {
-        let phase = self.table.phase_of(&command);
-        let held = self.table.record(&command).and_then(|r| r.payload);
-        match value {
-            Selected::Held => true,
-            Selected::Nothing => {
-                if phase >= Some(Phase::Commit) {
-                    let agrees = phase == Some(Phase::Executed) && held.is_none()
-                        || held.as_ref().is_some_and(is_nothing);
-                    debug_assert!(agrees, "a nothing selected over a decision: {command:?}");
-                    return agrees;
-                }
-                if held.as_ref().is_some_and(is_nothing) {
-                    return true;
-                }
-                if !self.table.accepts(&command, deps) {
-                    return false;
-                }
-                if phase.is_none() {
-                    let keys = alloc::vec![CONSERVATIVE_KEY.to_vec()];
-                    // Recovery work, bounded by the Sync that carries it,
-                    // as a selected entry's payload is.
-                    return self
-                        .table
-                        .initialize_beyond_capacity(command, NOTHING_ADMISSION, keys)
-                        .is_ok();
-                }
-                if !self.table.rebind(&command, NOTHING_ADMISSION) {
-                    return false;
-                }
-                if let Some(payload) = self.history.payloads.remove(&command)
-                    && self.history.bindings.get(&payload.retry_key) == Some(&command)
-                {
-                    self.history.bindings.remove(&payload.retry_key);
-                }
-                self.history.served_payloads.remove(&command);
-                true
-            }
-            Selected::Facts(digest) => {
-                if phase >= Some(Phase::Commit) || !held.as_ref().is_some_and(is_nothing) {
-                    return true;
-                }
-                // The campaign bound the selection with this payload in
-                // hand (`selection_missing`).
-                let fetched = self
-                    .history
-                    .payloads
-                    .get(&command)
-                    .is_some_and(|p| p.admission_digest() == digest);
-                debug_assert!(
-                    fetched,
-                    "facts selected over a nothing with no payload: {command:?}"
-                );
-                fetched && self.table.accepts(&command, deps) && self.table.rebind(&command, digest)
-            }
-        }
     }
 
     /// Send each voter, again, the proposals of this ballot it has not

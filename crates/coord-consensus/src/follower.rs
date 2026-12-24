@@ -43,9 +43,7 @@ use crate::catch_up::{
     CatchUp, CatchUpDivergence, CatchUpPaths, Checked, Judged, OwnExecution, PageRefusal,
     PageTaken, PulledEntry, SinceBoot, Unfit, install_decided,
 };
-use crate::commands::{
-    CommandRecord, CommandTable, InitError, NOTHING_ADMISSION, RelayRoom, is_nothing,
-};
+use crate::commands::{CommandRecord, CommandTable, InitError, RelayRoom, is_nothing};
 use crate::forgetting;
 use crate::learner::{AppliedOutcome, LearnError, Learner, LearningMode};
 use crate::messages::{
@@ -3008,39 +3006,19 @@ impl Follower {
     }
 
     /// Hold `command` as nothing (task-d121), for a Sync entry or a
-    /// proposal that carries it so: a record it doesn't hold yet is made,
-    /// and one below COMMIT under facts is replaced, its payload dropped
-    /// as a release drops it. The payload row on disk goes with every
-    /// batch that writes the nothing's row ([`crate::rows::nothing_purge`]).
-    ///
-    /// A record at COMMIT or executed is left as it is: under facts, the
-    /// nothing is a second decision, which the caller's admission check
-    /// stops on.
+    /// proposal that carries it so ([`crate::nothing::take_nothing`]).
     fn take_nothing(&mut self, command: CommandId) {
-        match self.table.phase_of(&command) {
-            None => {
-                let keys = alloc::vec![crate::leader::CONSERVATIVE_KEY.to_vec()];
-                // Recovery work, bounded by the Sync or the proposal that
-                // carries it, as a selected entry's payload is.
-                let _ = self
-                    .table
-                    .initialize_beyond_capacity(command, NOTHING_ADMISSION, keys);
-            }
-            Some(phase)
-                if phase < Phase::Commit
-                    && self.table.record(&command).is_some_and(|r| !r.is_nothing()) =>
-            {
-                self.table.rebind(&command, NOTHING_ADMISSION);
-                if let Some(payload) = self.history.payloads.remove(&command)
-                    && self.history.bindings.get(&payload.retry_key) == Some(&command)
-                {
-                    self.history.bindings.remove(&payload.retry_key);
-                }
-                self.history.served_payloads.remove(&command);
-                self.payload_unwritten.remove(&command);
-                self.note_lacking(command);
-            }
-            Some(_) => {}
+        let replaced = crate::nothing::take_nothing(
+            &mut self.table,
+            &mut self.history.payloads,
+            &mut self.history.bindings,
+            &mut self.history.served_payloads,
+            command,
+            alloc::vec![crate::leader::CONSERVATIVE_KEY.to_vec()],
+        );
+        if replaced {
+            self.payload_unwritten.remove(&command);
+            self.note_lacking(command);
         }
     }
 
