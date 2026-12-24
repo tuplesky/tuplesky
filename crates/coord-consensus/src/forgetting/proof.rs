@@ -156,6 +156,28 @@ pub open spec fn queue_left(queue: Seq<CommandId>, table: Table, limit: usize, b
     last_of(queue.skip(front_forgotten(queue, table, limit as nat) as int), bound as nat)
 }
 
+/// What is let go of `queue`, from the front of what isn't taken, so that the
+/// rest is within `bound`.
+pub open spec fn queue_let_go(
+    queue: Seq<CommandId>,
+    table: Table,
+    limit: usize,
+    bound: usize,
+) -> Seq<CommandId> {
+    let left = queue.skip(front_forgotten(queue, table, limit as nat) as int);
+    if left.len() > bound {
+        left.take(left.len() - bound)
+    } else {
+        Seq::empty()
+    }
+}
+
+/// `after` is what `owed` leaves owed to a sweep: all of it, or, where a sweep
+/// has run, those the table has not forgotten.
+pub open spec fn stays_owed(owed: Seq<CommandId>, table: Table, after: Seq<CommandId>) -> bool {
+    after == owed || after == owed.filter(|c: CommandId| !table.is_forgotten(c))
+}
+
 pub proof fn lemma_front_forgotten(queue: Seq<CommandId>, table: Table, limit: nat, count: nat)
     requires
         count <= limit,
@@ -177,7 +199,7 @@ pub proof fn lemma_front_forgotten(queue: Seq<CommandId>, table: Table, limit: n
     }
 }
 
-/// What `taken` leaves of the queue.
+/// What `taken` leaves of the queue, and what it adds to what is owed.
 pub proof fn lemma_queue_left(
     before: Ledger,
     table: Table,
@@ -190,6 +212,7 @@ pub proof fn lemma_queue_left(
         taken(before, table, gone, after, limit, bound),
     ensures
         after.queue == queue_left(before.queue, table, limit, bound),
+        after.owed == before.owed + queue_let_go(before.queue, table, limit, bound),
 {
     let queue = before.queue;
     let left = queue.skip(gone.len() as int);
@@ -201,6 +224,7 @@ pub proof fn lemma_queue_left(
     }
     lemma_front_forgotten(queue, table, limit as nat, gone.len());
     assert(left.skip(0) =~= left);
+    assert(left.take(0) =~= Seq::empty());
 }
 
 /// Once those forgotten are swept, the last one owed isn't forgotten.
