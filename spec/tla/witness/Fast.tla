@@ -17,6 +17,9 @@ FastNext ==
        CASE s.a = "PreAccept" -> PreAccept(s.v, s.b, s.c)
          [] s.a = "FastCommit" -> FastCommit(s.b, s.c)
          [] s.a = "CampaignFast" -> CampaignFast(s.v, s.b, s.q)
+         [] s.a = "Promise" -> Promise(s.v, s.w, s.b)
+         [] s.a = "Select" -> Select(s.v, s.b, s.q)
+         [] s.a = "Window" -> WindowDurable(s.v)
          [] OTHER -> Do(s)
     /\ step' = step + 1
 
@@ -210,5 +213,185 @@ D71Cases ==
     /\ Failing(Px822, {4}) = IF Fix("d71") THEN {} ELSE {4}
     /\ Failing(Px11(<<1, 2>>), {4}) = IF Fix("d71") THEN {} ELSE {4}
     /\ Failing(Px11(<<2, 1>>), {4}) = {4}
+
+
+(***************************************************************************)
+(* The fast path over the bag (task-d135 step 1). FastRecovered's fast    *)
+(* decision, recovered from reports as sent: node 1 promises b1 and       *)
+(* reports its pre-acceptance before node 0 learns the decision, node 2   *)
+(* promises after it, and node 1 selects from both reports. The rule     *)
+(* adopts command 1 at ACCEPT, as from live reports.                     *)
+(***************************************************************************)
+\* @type: (Int, Int, Int) => {a: Str, v: Int, w: Int, b: Int, c: Int, q: Set(Int)};
+Pr(v, w, b) == [a |-> "Promise", v |-> v, w |-> w, b |-> b, c |-> 0, q |-> {}]
+\* @type: Seq({a: Str, v: Int, w: Int, b: Int, c: Int, q: Set(Int)});
+FastBagKept ==
+    << St("Propose", 0, 0, 1),
+       St("PreAccept", 1, 0, 1),
+       Pr(1, 1, 1),
+       St("FastCommit", 0, 0, 1),
+       Pr(2, 1, 1),
+       [a |-> "Select", v |-> 1, w |-> 0, b |-> 1, c |-> 0, q |-> {1, 2}] >>
+DecidedFastBag == step = 5 => 1 \in fastd[0]
+
+(***************************************************************************)
+(* The fast path with a restart (task-d135). FastRecovered's decision,    *)
+(* then node 1 restarts: its key log comes back from its records, at the  *)
+(* path of command 1, the one no other record depends on, with nothing    *)
+(* pending (`CommandTable::restore`). Node 0 restarts too and is deposed  *)
+(* from b0, so it commits nothing more there.                             *)
+(***************************************************************************)
+\* @type: Seq({a: Str, v: Int, w: Int, b: Int, c: Int, q: Set(Int)});
+FastRestarted ==
+    << St("Propose", 0, 0, 1),
+       St("PreAccept", 1, 0, 1),
+       St("FastCommit", 0, 0, 1),
+       St("Crash", 1, 0, 0),
+       St("Crash", 0, 0, 0) >>
+ResumedAtEnd ==
+    Done => /\ ktail[1] = {1}
+            /\ plog[1].synced = rpath[1][1]
+            /\ plog[1].ap = {}
+            /\ 0 \in deposed
+
+(***************************************************************************)
+(* The fast path with catch-up (task-d135). FastRecovered's decision,     *)
+(* adopted, committed and executed at node 0; then node 2, which never    *)
+(* saw command 1, catches it up: it installs the decided path, and        *)
+(* command 1 becomes its key's latest outside the log                     *)
+(* (`initialize_installed`, `PathLog::install`); it executes it after.    *)
+(***************************************************************************)
+\* @type: Seq({a: Str, v: Int, w: Int, b: Int, c: Int, q: Set(Int)});
+FastCaughtUp ==
+    << St("Propose", 0, 0, 1),
+       St("PreAccept", 1, 0, 1),
+       St("FastCommit", 0, 0, 1),
+       St("Accept", 0, 0, 1),
+       St("Commit", 0, 0, 1),
+       St("Execute", 0, 0, 1),
+       [a |-> "CatchUp", v |-> 2, w |-> 0, b |-> 0, c |-> 0, q |-> {}],
+       St("Execute", 2, 0, 1) >>
+CaughtAtEnd ==
+    Done => /\ exec[2] = <<1>>
+            /\ rpath[2][1] = rpath[0][1]
+            /\ ktail[2] = {1}
+
+(***************************************************************************)
+(* With storage (task-d135): FastCaughtUp's catch-up at node 2, from node *)
+(* 0's durable execution, and a crash at node 2 before the window batch   *)
+(* is durable, which it executes nothing before. The record goes back to  *)
+(* what it was, nothing, with its path, and the key log resumes empty.    *)
+(***************************************************************************)
+\* @type: Seq({a: Str, v: Int, w: Int, b: Int, c: Int, q: Set(Int)});
+FastCaughtLost ==
+    << St("Propose", 0, 0, 1),
+       St("PreAccept", 1, 0, 1),
+       St("FastCommit", 0, 0, 1),
+       St("Accept", 0, 0, 1),
+       St("Commit", 0, 0, 1),
+       St("Execute", 0, 0, 1),
+       St("Durable", 0, 0, 0),
+       [a |-> "CatchUp", v |-> 2, w |-> 0, b |-> 0, c |-> 0, q |-> {}],
+       St("Crash", 2, 0, 0) >>
+LostAtEnd ==
+    Done => /\ exec[2] = <<>>
+            /\ rec[2][1].ph = NONE
+            /\ rpath[2][1] = <<>>
+            /\ ktail[2] = {}
+            /\ plog[2].synced = <<>>
+\* Execute waits for the window batch (`next_executable`).
+CaughtWaits == step = 9 => ~ENABLED Execute(2, 1)
+
+(***************************************************************************)
+(* The other crash point (Astra on #441): the window batch is durable and *)
+(* node 2 executes command 1, then crashes before the execution is. The   *)
+(* catch-up row comes back at COMMIT, with the decided path, and only the *)
+(* execution is lost. Node 2 executes it again and crashes again: the row *)
+(* is still durable and unexecuted, and comes back at COMMIT once more    *)
+(* (Astra on #441, round 2).                                              *)
+(***************************************************************************)
+\* @type: Seq({a: Str, v: Int, w: Int, b: Int, c: Int, q: Set(Int)});
+FastCaughtKept ==
+    << St("Propose", 0, 0, 1),
+       St("PreAccept", 1, 0, 1),
+       St("FastCommit", 0, 0, 1),
+       St("Accept", 0, 0, 1),
+       St("Commit", 0, 0, 1),
+       St("Execute", 0, 0, 1),
+       St("Durable", 0, 0, 0),
+       [a |-> "CatchUp", v |-> 2, w |-> 0, b |-> 0, c |-> 0, q |-> {}],
+       St("Window", 2, 0, 1),
+       St("Execute", 2, 0, 1),
+       St("Crash", 2, 0, 0),
+       St("Execute", 2, 0, 1),
+       St("Crash", 2, 0, 0) >>
+RowKeptAtEnd ==
+    Done => /\ exec[2] = <<>>
+            /\ rec[2][1].ph = COM
+            /\ rec[2][1].deps = rec[0][1].deps
+            /\ rpath[2][1] = rpath[0][1]
+            /\ ktail[2] = {1}
+
+(***************************************************************************)
+(* A window of two commands shares one batch (Astra on #441, round 2).    *)
+(* Node 0 decides and executes commands 1 and 2, durably; node 2 catches  *)
+(* both up in one window, whose batch becomes durable at once. Node 2     *)
+(* executes 1 alone and crashes: both rows come back at COMMIT. A result  *)
+(* with 1 kept and 2 lost, the batch split, is out of the model.          *)
+(***************************************************************************)
+\* @type: Seq({a: Str, v: Int, w: Int, b: Int, c: Int, q: Set(Int)});
+FastWindowShared ==
+    << St("Propose", 0, 0, 1),
+       St("PreAccept", 1, 0, 1),
+       St("FastCommit", 0, 0, 1),
+       St("Accept", 0, 0, 1),
+       St("Commit", 0, 0, 1),
+       St("Execute", 0, 0, 1),
+       St("Propose", 0, 0, 2),
+       St("PreAccept", 1, 0, 2),
+       St("FastCommit", 0, 0, 2),
+       St("Accept", 0, 0, 2),
+       St("Commit", 0, 0, 2),
+       St("Execute", 0, 0, 2),
+       St("Durable", 0, 0, 0),
+       St("Durable", 0, 0, 0),
+       [a |-> "CatchUp", v |-> 2, w |-> 0, b |-> 0, c |-> 0, q |-> {}],
+       [a |-> "CatchUp", v |-> 2, w |-> 0, b |-> 0, c |-> 0, q |-> {}],
+       St("Window", 2, 0, 0),
+       St("Execute", 2, 0, 1),
+       St("Crash", 2, 0, 0) >>
+\* One step makes both rows durable: no second batch is left after it.
+OneBatch == step = 18 => ~cwin[2].open
+BothKeptAtEnd ==
+    Done => /\ exec[2] = <<>>
+            /\ rec[2][1].ph = COM
+            /\ rec[2][2].ph = COM
+            /\ rec[2][2].deps = rec[0][2].deps
+
+\* Its negative (Astra on #441, round 3): the window's batch durable after
+\* the first install, a second window waits until command 1 has run, so
+\* no batch holds 2 alone while 1 is unexecuted.
+\* @type: Seq({a: Str, v: Int, w: Int, b: Int, c: Int, q: Set(Int)});
+FastWindowSplit == SubSeq(FastWindowShared, 1, 15) \o << St("Window", 2, 0, 0) >>
+SecondWaits == step = 17 => /\ ~ENABLED CatchUpStep(2, 0)
+                             /\ ENABLED Execute(2, 1)
+
+(***************************************************************************)
+(* A COMMIT held in memory is written in the window too (Astra on #441,   *)
+(* round 4). As `FastWindowShared`, but node 2 pre-accepts, accepts and  *)
+(* commits command 1 itself first, and leaves it unexecuted. Catch-up     *)
+(* pulls 1 and 2 in one window, whose batch lands, and node 2 crashes     *)
+(* before running either: both rows come back at COMMIT (`BothKeptAtEnd`).*)
+(***************************************************************************)
+\* @type: Seq({a: Str, v: Int, w: Int, b: Int, c: Int, q: Set(Int)});
+FastWindowLive ==
+    SubSeq(FastWindowShared, 1, 2)
+    \o << St("PreAccept", 2, 0, 1) >>
+    \o SubSeq(FastWindowShared, 3, 4)
+    \o << St("Accept", 2, 0, 1) >>
+    \o SubSeq(FastWindowShared, 5, 5)
+    \o << St("Commit", 2, 0, 1) >>
+    \o SubSeq(FastWindowShared, 6, 17)
+    \o << St("Crash", 2, 0, 0) >>
 
 ================================================================================

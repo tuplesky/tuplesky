@@ -3008,6 +3008,8 @@ The per-seed figure, as summed test time (nextest's elapsed durations, not CPU t
 
 **Acceptance:** Every row's traces validate in CI on a sample of seeds. With a guard removed from a machine, the checker refuses a trace.
 
+**Step 1, the model and the checker (Dec 23).** No row fit task-d134's model as it was: every row runs the fast path with crashes, the simulator's promises are a voter's own (the bag), its followers catch up, and a crash loses what was not durable, while the model's fast path ran without the bag, restarts, catch-up or storage. The model now takes all four as the code does, and what the first traces showed it lacked: a payload reaching a follower before its proposal or while it is promised past its Sync, catch-up installing a command before executing it, and a new leader re-proposing what arrived after its own report (`spec/tla/README.md`). `protocol_sim.rs` writes what the model sees of each transition (`PROTOCOL_SIM_MODEL_TRACE`), and `scripts/ci/sim_trace.py` has TLC replay a trace on `TraceCheck.tla`. Full-length runs are too large for TLC, so the checks take shortened ones (`PROTOCOL_SIM_SCALE`). The next gap is that a report reads a voter's durable rows, not its records. The route (Dec 23): model what the traces need, row by row, and list the rows that stay uncovered.
+
 **Review boundary:** The simulator's trace output and the checker. No change to the machines.
 
 <a id="task-d136"></a>
