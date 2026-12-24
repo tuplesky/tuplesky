@@ -162,7 +162,7 @@ BehindEnd == Done => exec[0] = <<1>> /\ dur[0] = 1 /\ seen[0] = <<1>>
 (* from node 0 by catch-up (a page carries what node 0 made durable),    *)
 (* holding no record of it, then installs b1,                             *)
 (* whose Sync carries x at COMMIT. It crashes keeping none of its         *)
-(* executions: the Sync row's commit stands, so its campaign for b2 reads *)
+(* executions: the Sync row's commit stands in its report, so b2 reads   *)
 (* x at COMMIT and does not re-propose it. (Going back to the record      *)
 (* catch-up replaced, nothing, re-proposed x, decided at b0.)              *)
 (***************************************************************************)
@@ -180,7 +180,9 @@ CaughtCrash ==
        St("Crash", 2, 0, 0),
        Camp(2, 2, {1, 2}) >>
 
-CaughtKept == Done => rec[2][1].ph = COM /\ exec[2] = <<>> /\ kind[2][1] = K_COM
+\* b2's selection takes x at COMMIT, whatever node 2's record comes back
+\* as (its row, under the Sync row's commit; task-d135's traces).
+CaughtKept == Done => exec[2] = <<>> /\ kind[2][1] = K_COM
 
 (***************************************************************************)
 (* Two crashes after catch-up, without the fast path (Astra on #441, round *)

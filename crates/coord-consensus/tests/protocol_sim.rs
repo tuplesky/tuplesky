@@ -1583,6 +1583,16 @@ impl Sim {
             Role::Leader(l) => (l.ballots(), l.table()),
             Role::Follower(f) => (f.ballots(), f.table()),
         };
+        // A follower applies a Sync (its releases, demotions and entries)
+        // once the Sync's row is durable, and the model installs it in one
+        // step: until then the view keeps the ballot it was synchronized
+        // at (`null` here, filled in by `ModelTrace::write`).
+        let synced = match node.role.as_ref()? {
+            Role::Follower(f) if ballots.synced().number > 0 && f.synced_selection().is_none() => {
+                serde_json::Value::Null
+            }
+            _ => serde_json::json!(wire_ballot(&ballots.synced())),
+        };
         let records: Vec<serde_json::Value> = table
             .records()
             .filter(|(_, r)| r.phase < coord_consensus::Phase::Executed)
@@ -1597,7 +1607,7 @@ impl Sim {
             .collect();
         Some(serde_json::json!({
             "p": wire_ballot(&ballots.promised()),
-            "y": wire_ballot(&ballots.synced()),
+            "y": synced,
             "x": node.executed.iter().map(model_id).collect::<Vec<_>>(),
             "d": node.durable_executed,
             "r": records,
@@ -5191,7 +5201,14 @@ impl ModelTrace {
 
     fn write(&mut self, step: u32, label: &str, views: Vec<Option<serde_json::Value>>) {
         let mut changed = serde_json::Map::new();
-        for (i, view) in views.into_iter().enumerate() {
+        for (i, mut view) in views.into_iter().enumerate() {
+            if let Some(v) = view.as_mut()
+                && v["y"].is_null()
+            {
+                v["y"] = self.last[i]
+                    .as_ref()
+                    .map_or_else(|| serde_json::json!([0, 0]), |l| l["y"].clone());
+            }
             if view.is_some() && view != self.last[i] {
                 changed.insert(i.to_string(), view.clone().unwrap());
                 self.last[i] = view;

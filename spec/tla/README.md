@@ -285,7 +285,7 @@ for the bounds; Apalache 0.63.0). CI's runner has 4 cores too.
 | `deep`: task-d125 on, rule off, ballots 0-2, 14 steps | pr | holds (`Safety`, `Progress`) | 4.26M | 316 s |
 | `deep-rule`: as `deep`, rule on | weekly (pr until #424: it reaches exactly `deep`'s states, and the PR set outgrew its 45 min) | holds | 4.26M | 296 s |
 | `deep-tails`: as `deep`, with the code's anchors (`CodeTails`) | pr | holds | 4.51M | 346 s |
-| `storage`: `Env` {storage, early}, task-d125 on, a crash, ballots 0-2, 12 steps | pr | holds | 3.53M | 313 s |
+| `storage`: `Env` {storage, early}, task-d125 on, a crash, ballots 0-2, 12 steps | pr | holds | 3.54M | 313 s |
 | `find-hold`: `storage` with task-d98's commit hold off | pr | violates `ExecutedDecided` (found unaided) | 0.01M when found | 2 s |
 | `bag`: `Env` {bag}, task-d125 on, ballots 0-2, 14 steps (a campaign takes a step for each promise and one to select) | pr | holds | 2.20M | 171 s |
 | Bag scripts: a selection reading a report older than its reporter (`stale-report`) or as sent where its reporter's live record differs (`saved-report`), a promise whose report it never reads (`lost-report`), a candidate's crash before its selection (`crashed-candidate`), a page its donor never served because a crash took the undurable execution (`stale-page`) and one it served after a durable execution and a crash (`durable-page`) | pr | holds | 4 to 10 | 1 to 2 s each |
@@ -677,6 +677,31 @@ and what the first traces showed it lacked.
   re-proposes, after the selection's re-proposals and chained in identity
   order, what it pre-accepted after its own report and no entry or
   re-proposal names (`Follower::into_recovered`'s `arrived`).
+- **A report as it is sent** (with `"payload"`). A voter sends the
+  report it owes once every batch written before its promise is durable
+  (`deliver_due_report`), and the report is its durable ledger then: a
+  payload that reached it after the promise is named if its rows are
+  durable by then. `Promise` owes the report (`due`) and `Report` sends
+  it, naming any part of what was pre-accepted since. Such a record has
+  no acknowledgement (its voter promised past its Sync), so a report that
+  leaves it out hides no decision. Until the report goes, a Sync releases
+  nothing at the voter (`report_cut` is empty).
+- **Entries that wait on re-proposals** (with `CodeTails`). An entry
+  whose selected dependencies reach, through other entries, a command the
+  selection re-proposes is proposed right after the last such command,
+  and the re-proposal chain goes on after the tails of what that placed
+  (`Leader::from_recovered`'s `awaits` and `ready_tails`; task-d33,
+  task-d34). Before, the model chained every re-proposal after the one
+  before it.
+- **A leader after its restart.** It comes back a follower at its ballot
+  (`deposed`), and a payload that reaches it there is pre-accepted as at
+  any follower.
+
+With these (task-d135 step 2), `storage` reaches 3,537,294 states
+(3,529,292 before): a restart restores a record as its durable row,
+COMMIT included, and an entry installed over a record alike is a step.
+`deep`, `deep-tails`, `bag` and the fast bounds reach the states they
+did. The weekly runs with storage were re-measured on the full CI run.
 
 It is a part of its own because it multiplies the fast path's
 interleavings: `fast` with it passed its 20 minutes, so `fast-payload`
@@ -714,7 +739,11 @@ check at about 40 states a second), so the checks take shortened runs
 dependencies are unrolled for four commands (`KBound`), so the checker
 takes a trace of at most four, and only one that ends with its counters
 line: a file cut short is not a run (`--prefix` checks one anyway, to
-debug). Each refusal so far was a gap in the model, closed above.
+debug). A follower applies a Sync (its releases, demotions and entries)
+once the Sync's row is durable, where the model installs it in one step,
+so a trace shows a follower's synchronized ballot only from then
+(`synced_selection`). Each refusal so far was a gap in the model, closed
+above.
 
 ### A wipe and the peer store (task-d134 step 2, part 6)
 
