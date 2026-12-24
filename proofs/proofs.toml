@@ -1746,6 +1746,24 @@ new = "    let deps: Vec<CommandId> = Vec::new();"
 fails = ["catch_up::install_decided"]
 
 [[mutant]]
+name = "install-names-no-key"
+what = "the next command on a key doesn't depend on one that catch-up installed"
+crate = "coord-consensus"
+file = "catch_up.rs"
+old = "            let _made = table.initialize_installed(command, digest, keys);"
+new = "            let _made = table.initialize_installed(command, digest, Vec::new());"
+fails = ["catch_up::install_decided"]
+
+[[mutant]]
+name = "stop-closes-the-chain"
+what = "a window that ends early closes the chain, short of what a donor executed"
+crate = "coord-consensus"
+file = "catch_up.rs"
+old = "        self.continue_from = None;\n        match self.since_boot.from {"
+new = "        self.continue_from = None;\n        self.chain_open = false;\n        match self.since_boot.from {"
+fails = ["catch_up::CatchUp::stop_page"]
+
+[[mutant]]
 name = "install-not-committed"
 what = "a pulled command is accepted and not committed"
 crate = "coord-consensus"
