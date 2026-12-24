@@ -106,7 +106,7 @@ pub(super) struct TakeOver {
     requires table.inv(),
     ensures r == !table@.has_reached(*command, Phase::Commit),
 ))]
-fn undecided_here(table: &CommandTable, command: &CommandId) -> bool {
+pub(super) fn undecided_here(table: &CommandTable, command: &CommandId) -> bool {
     match table.phase_of(command) {
         Some(phase) => phase < Phase::Commit,
         None => true,
@@ -118,7 +118,7 @@ fn undecided_here(table: &CommandTable, command: &CommandId) -> bool {
     requires table.inv(),
     ensures r == table@.executed(*command),
 ))]
-fn executed_here(table: &CommandTable, command: &CommandId) -> bool {
+pub(super) fn executed_here(table: &CommandTable, command: &CommandId) -> bool {
     match table.phase_of(command) {
         Some(phase) => phase == Phase::Executed,
         None => false,
@@ -130,7 +130,7 @@ fn executed_here(table: &CommandTable, command: &CommandId) -> bool {
     requires table.inv(),
     ensures r == (table@.phase_of(*command) == Some(Phase::PreAccept)),
 ))]
-fn preaccepted_here(table: &CommandTable, command: &CommandId) -> bool {
+pub(super) fn preaccepted_here(table: &CommandTable, command: &CommandId) -> bool {
     match table.phase_of(command) {
         Some(phase) => phase == Phase::PreAccept,
         None => false,

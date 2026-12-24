@@ -1,7 +1,8 @@
 //! What left the replica is what a command's execution is compared with.
 
-use coord_consensus::{ReleaseGate, Speculation, TentativeOutcome};
+use coord_consensus::{Speculation, TentativeOutcome, release_prefix};
 use coord_core::EstablishError;
+use coord_core::capability::ReleasedResult;
 use coord_types::CommandId;
 use coord_types::identity::Digest32;
 use coord_types::ids::{Ballot, ConfigurationEpoch, ExecutionPosition, ReplicaId};
@@ -17,6 +18,20 @@ fn outcome(command: CommandId, result: u8) -> TentativeOutcome {
     }
 }
 
+fn release(
+    speculation: &mut Speculation,
+    ballot: Ballot,
+    proposals: &[CommandId],
+) -> Result<Vec<ReleasedResult>, EstablishError> {
+    release_prefix(
+        speculation,
+        (ballot.epoch, ballot),
+        proposals.iter().copied(),
+        |_| true,
+        |_| false,
+    )
+}
+
 /// #435 review: an outcome recorded after the release took the released
 /// one's place, so a result that differed from it reconciled.
 #[test]
@@ -27,17 +42,12 @@ fn a_released_outcome_is_not_replaced() {
     speculation.record(outcome(c, 1));
     // Not released yet: the newer outcome is the one kept.
     speculation.record(outcome(c, 2));
-    let gate = ReleaseGate {
+    let ballot = Ballot {
         epoch,
-        ballot: Ballot {
-            epoch,
-            number: 1,
-            leader: ReplicaId([1; 16]),
-        },
-        committed: &|_| true,
-        fast: &|_| false,
+        number: 1,
+        leader: ReplicaId([1; 16]),
     };
-    let released = gate.release(&mut speculation, [c, c]).unwrap();
+    let released = release(&mut speculation, ballot, &[c, c]).unwrap();
     assert_eq!(released.len(), 1);
     assert_eq!(released[0].response(), [2]);
 
@@ -61,19 +71,17 @@ fn a_released_outcome_is_not_replaced() {
 fn a_failed_release_marks_nothing() {
     let epoch = ConfigurationEpoch::new(1).unwrap();
     let [first, a, b] = [1, 2, 3].map(|n| CommandId(Digest32([n; 32])));
-    let gate = ReleaseGate {
+    let ballot = Ballot {
         epoch,
-        ballot: Ballot {
-            epoch,
-            number: 1,
-            leader: ReplicaId([1; 16]),
-        },
-        committed: &|_| true,
-        fast: &|_| false,
+        number: 1,
+        leader: ReplicaId([1; 16]),
     };
     let mut speculation = Speculation::new();
     speculation.record(outcome(first, 1));
-    assert_eq!(gate.release(&mut speculation, [first]).unwrap().len(), 1);
+    assert_eq!(
+        release(&mut speculation, ballot, &[first]).unwrap().len(),
+        1
+    );
 
     speculation.record(outcome(a, 2));
     speculation.record(TentativeOutcome {
@@ -81,7 +89,7 @@ fn a_failed_release_marks_nothing() {
         ..outcome(b, 3)
     });
     assert_eq!(
-        gate.release(&mut speculation, [first, a, b]),
+        release(&mut speculation, ballot, &[first, a, b]),
         Err(EstablishError::InconsistentClosure)
     );
     assert_eq!(
@@ -91,7 +99,7 @@ fn a_failed_release_marks_nothing() {
     );
 
     speculation.record(outcome(b, 3));
-    let released = gate.release(&mut speculation, [first, a, b]).unwrap();
+    let released = release(&mut speculation, ballot, &[first, a, b]).unwrap();
     let commands: Vec<_> = released.iter().map(|r| r.established().command()).collect();
     assert_eq!(commands, [a, b]);
     assert!(released.iter().all(|r| r.speculative()));

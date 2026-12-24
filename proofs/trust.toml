@@ -318,13 +318,13 @@ why = "a tentative outcome, the request for one, and a mismatch, as they are dec
 [[trust]]
 file = "crates/coord-consensus/src/speculation.rs"
 kind = "exec_allows_no_decreases_clause"
-names = ["release"]
+names = ["release_prefix"]
 why = "the walk ends when its caller's iterator does, which no contract says of every iterator; what is released is proved whether it ends or not"
 
 [[trust]]
 file = "crates/coord-consensus/src/speculation.rs"
 kind = "precondition"
-why = "each asks for the invariant, which `new` establishes and every function that changes the state keeps, and the fields are private to the module"
+why = "each asks for the invariant, which `new` establishes and every function that changes the state keeps, and the fields are private to the module; `release_prefix` asks also that its iterator keeps the iterator laws and that its closures answer for every command, which its one caller, `leader/release.rs`, is proved to give, but for the learner's answer"
 
 [trust.requires]
 "Speculation::set_bound" = "old(self).inv()"
@@ -336,6 +336,7 @@ why = "each asks for the invariant, which `new` establishes and every function t
 "Speculation::decline" = "old(self).inv()"
 "Speculation::forget" = "old(self).inv()"
 "Speculation::reconcile" = "old(self).inv()"
+release_prefix = "old(speculation).inv(), proposals.obeys_prophetic_iter_laws(), forall|c: &CommandId| #[trigger] committed.requires((c,)), forall|c: &CommandId| #[trigger] fast.requires((c,))"
 
 [[trust]]
 file = "crates/coord-consensus/src/learner/proof.rs"
@@ -581,7 +582,7 @@ why = "what an initialization is asked for and answers, and why it or a retireme
 [[trust]]
 file = "crates/coord-consensus/src/index.rs"
 kind = "trusted"
-sha256 = { module = "cbca3232434e07182ce032bd0314eb54787160babe9e1a25906bce84a9891a10" }
+sha256 = { module = "6ab2d1b27cbc5befcad68fc1858da3af356e3b5778eb49387789ddd75956d5a9" }
 why = "a map and a set by a command's identity, a map by a conflict key, and `retain` of the standard library's map and set: each is one collection of hashbrown or the standard library and each function one call of it, and what is assumed is that a map is a map, and that `retain` asks once about each key"
 
 [[trust]]
@@ -593,7 +594,7 @@ why = "what each holds, which the contracts of its functions define"
 [[trust]]
 file = "crates/coord-consensus/src/index.rs"
 kind = "external_body"
-names = ["CommandMap", "CommandSet", "KeyMap", "keep_in_map", "keep_in_set", "same_key", "CommandMap<V>::new", "CommandMap<V>::get", "CommandMap<V>::get_mut", "CommandMap<V>::contains_key", "CommandMap<V>::insert", "CommandMap<V>::remove", "CommandMap<V>::commands", "CommandMap<V>::clear", "CommandMap<V>::keep", "CommandMap<V>::len", "CommandSet::new", "CommandSet::contains", "CommandSet::insert", "CommandSet::remove", "CommandSet::is_empty", "CommandSet::to_vec", "KeyMap<V>::new", "KeyMap<V>::get", "KeyMap<V>::get_mut", "KeyMap<V>::insert", "KeyMap<V>::into_entries", "KeyMap<V>::values", "<CommandMap<V> as Clone>::clone", "<CommandSet as Clone>::clone", "<KeyMap<V> as Clone>::clone"]
+names = ["CommandMap", "CommandSet", "KeyMap", "keep_in_map", "keep_in_set", "first_from", "same_key", "CommandMap<V>::new", "CommandMap<V>::get", "CommandMap<V>::get_mut", "CommandMap<V>::contains_key", "CommandMap<V>::insert", "CommandMap<V>::remove", "CommandMap<V>::commands", "CommandMap<V>::clear", "CommandMap<V>::keep", "CommandMap<V>::len", "CommandSet::new", "CommandSet::contains", "CommandSet::insert", "CommandSet::remove", "CommandSet::is_empty", "CommandSet::to_vec", "KeyMap<V>::new", "KeyMap<V>::get", "KeyMap<V>::get_mut", "KeyMap<V>::insert", "KeyMap<V>::into_entries", "KeyMap<V>::values", "<CommandMap<V> as Clone>::clone", "<CommandSet as Clone>::clone", "<KeyMap<V> as Clone>::clone"]
 why = "their fields are hashbrown's and the standard library's collections, and their bodies are calls of those; vstd has no contract for the first, nor for the order or the `==` of byte strings"
 
 [[trust]]
@@ -610,6 +611,7 @@ why = "that the map or the set is one the standard library made, and that the qu
 [trust.requires]
 keep_in_map = "btree_map_inv(old(map)), forall|k: K| #[trigger] old(map)@.contains_key(k) ==> keep.requires((&k, &old(map)@[k]))"
 keep_in_set = "btree_set_inv(old(set)), forall|t: T| #[trigger] old(set)@.contains(t) ==> keep.requires((&t,))"
+first_from = "btree_set_inv(index)"
 "CommandMap<V>::keep" = "forall|c: CommandId| #[trigger] old(self)@.contains_key(c) ==> keep.requires((&c, &old(self)@[c]))"
 
 [[trust]]
@@ -763,6 +765,9 @@ why = "beside the invariants: that the order is the one `entry_order` gave, whic
 [trust.requires]
 plan = "selection_inv(*decision), btree_set_inv(arrived), table.inv(), is_order(decision.entries@, order@), (Taking { decision: *decision, table: table@, key: key@, arrived: arrived@, }).apart()"
 take_order = "old(table).inv(), old(table)@.has_room(), old(history).inv(), forall|payload: PayloadRecordV1| #[trigger] admission_of.requires((&payload,))"
+undecided_here = "table.inv()"
+executed_here = "table.inv()"
+preaccepted_here = "table.inv()"
 
 [[trust]]
 file = "crates/coord-consensus/src/follower/install.rs"
@@ -865,7 +870,48 @@ awaits_named_facts = "table.inv(), btree_map_inv(named_facts)"
 "History::note_lacking" = "old(self).inv(), waiting.inv()"
 
 [[trust]]
-file = "crates/coord-consensus/src/leader/history/proof.rs"
+file = "crates/coord-consensus/src/leader/proposals.rs"
+kind = "differs"
+why = "a debug build checks what the proofs take for granted of a new proposal, and that the table says that a command marked as executed is; it changes nothing"
+
+[trust.sha256]
+"Proposals::put" = "17258b2ac69a1834248cf7a5d6a156668d474649c20658f1dd4b43eb195c5489"
+"Proposals::executed" = "513efcf17f8402be37e79b8d5ea3b00570e41da5ccb8d5f036f57ebf3c3204c3"
+
+[[trust]]
+file = "crates/coord-consensus/src/leader/proposals.rs"
+kind = "precondition"
+why = "the invariants of the proposals and of the table, and what the leader gives: a new proposal has the number that `next` gave, and is neither durable nor executed; its command has none yet; each batch has a barrier of its own, from `BarrierAllocator`; a leader proposes less than 2^64 times in its ballot; a rejected batch is presented no more than MAX_PROPOSAL_ATTEMPTS times; and a command is marked as executed once the table says so. A debug build checks all of these but the last bound and the count of proposals"
+
+[trust.requires]
+"Proposals::at_barrier" = "self.inv()"
+"Proposals::put" = "old(self).inv(), old(self)@.takes(proposal)"
+"Proposals::written" = "old(self).inv()"
+"Proposals::executed" = "old(self).inv(), table@.executed(command)"
+"Proposals::retried" = "old(self).inv(), !old(self)@.writes(barrier), old(self)@.held.contains_key(command) ==> old(self)@.held[command].attempts < u32::MAX"
+"Proposals::sent" = "old(self).inv()"
+"Proposals::none_held_back" = "self.inv()"
+"Proposals::is_held_back" = "self.inv()"
+"Proposals::sent_to_all" = "old(self).inv()"
+"Proposals::frontier" = "self.inv(), table.inv()"
+"Proposals::executed_below" = "self.inv(), table.inv()"
+"Proposals::next_unexecuted" = "self.inv(), table.inv()"
+"Proposals::unexecuted" = "self.inv(), table.inv()"
+"Proposals::unaccepted" = "self.inv(), table.inv()"
+"Proposals::unwritten" = "self.inv()"
+"Proposals::forget" = "old(self).inv()"
+"Proposals::sweep" = "old(self).inv(), table.inv()"
+
+[[trust]]
+file = "crates/coord-consensus/src/leader/release.rs"
+kind = "precondition"
+why = "the invariants, that the learner can be asked about every command, and that the walks before stopped where this one starts, which the walk itself leaves so and `theorem_the_next_walk_may_start_there` keeps; before each walk a debug build checks that whatever it passes over was released"
+
+[trust.requires]
+release_ready = "proposals.inv(), table.inv(), old(speculation).inv(), forall|c: &CommandId| #[trigger] fast.requires((c,)), starts_at(proposals@, table@, old(speculation)@, *old(from))"
+
+[[trust]]
+file = "crates/coord-consensus/src/leader/proposals/proof.rs"
 kind = "external_type_specification"
 names = ["Proposal"]
 why = "a proposal, as it is declared"

@@ -197,9 +197,9 @@ functions take them as closures, and `seal`, `on_new_leader`, `refusal` and
   only with its whole prefix committed (`theorem_released_with_its_prefix`), as
   long as the leader keeps its side: the proposals are its unexecuted ones in
   order, from an iterator that keeps the iterator laws, and it calls committed
-  only what is. Not covered: that side, that the leader begins its next walk
-  past released proposals alone (`release_from`), and that the prefix an outcome
-  was computed on is the one it executes after. All three are Ring 2's.
+  only what is. That side is proved below, with the leader's proposals. Not
+  covered: that the prefix an outcome was computed on is the one it executes
+  after, which is Ring 2's.
 - **Learning.** A forced slow path never takes the fast predicate. Results are
   sealed at one position after another, and each says which path learned it.
   The scan of the command table is Ring 2's.
@@ -766,6 +766,62 @@ Not covered:
 - **What a retired command was executed under**, which `Follower::retired_facts` reads,
   and `retired_otherwise` compares.
 - **The rows' sizes**: when a Sync fits its row, and how COMMIT rows are put in batches.
+
+## What is proved of a leader's proposals
+
+What a leader proposed in its ballot, and the indexes over it, are in one struct,
+`Proposals` (`leader/proposals.rs`). Every operation's contract says what becomes of
+each proposal, of the next number, and of what is held back.
+
+- **One number, one proposal** (`theorem_one_number_is_one_proposal`). Two proposals of a
+  ballot under one number, at any two times, are of the same command, after the same
+  dependencies and by the same facts. A rejected batch that is presented again changes
+  nothing of that. Numbers go up by one from 0, and none is skipped
+  (`theorem_no_number_is_skipped`).
+- **The commit frontier** (`frontier`) is as far as every proposal kept is durable and its
+  command committed or executed, and no less far. What the leader ever proposed below it is
+  committed or executed here, whether or not the proposal is still kept
+  (`theorem_the_frontier_is_decided`), and the frontier never goes back
+  (`theorem_the_frontier_never_goes_back`).
+- **Only a forgotten command's proposal is dropped.** Every other one stays, with its
+  number.
+- **A read waits for what came before it.** One that waits until every proposal below
+  the next number of its arrival has executed sees every command proposed by then
+  (`theorem_a_read_waits_for_what_came_before`).
+- **What each list has.** The unexecuted proposals and those that wait at PRE-ACCEPT are
+  all of them, in the leader's order, and the batches awaited are those of all
+  proposals that aren't durable.
+
+These theorems are over a run from the start of the ballot, in which each step is one
+operation on the proposals or one on the command table.
+
+**The release of results** (`leader/release.rs`) keeps the leader's side of the
+speculation above:
+
+- **The walk is over every unexecuted proposal** from where the last one stopped, in the
+  leader's order.
+- **What is released follows only decided proposals** (`follows_decided`): its own and
+  every proposal before it that is kept is committed or executed here.
+- **The next walk may start where this one stopped.** Every proposal passed over has
+  executed or has had its result released (`starts_at`). That stays so whatever the
+  leader does with its proposals and its table in between
+  (`theorem_the_next_walk_may_start_there`), if a mark goes only once its command has
+  executed. The walk stops at the first proposal that has neither, so nothing that can be
+  released is passed over.
+
+Not covered:
+
+- **What `leader.rs` gives.** That a proposal has the number that `next` gave, a command
+  with none yet and a batch with a barrier of its own, which a debug build checks; that
+  the batch reported as durable is the one its proposal waits on; that a leader
+  proposes fewer than 2^64 times; and that it lets a mark go only when it executes
+  the command (`reconcile`). A debug build checks before each walk that whatever it
+  passes over was released.
+- **What is sent.** That the frames, the rows and the answers to a follower that asks are
+  made of the proposal kept.
+- **When a proposal is sent again**: the pace of `resend_unvoted` and `top_up`, and the
+  walks under them (`iter`, `to_resend`, `durable_below`, `held_back_past`), which have no
+  contract.
 
 ## What is proved of the journal's frontiers
 

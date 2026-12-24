@@ -2,18 +2,17 @@
 //! when it drops it (design Section 4.5, S8).
 use alloc::collections::{BTreeMap, BTreeSet};
 
-use coord_core::effect::BarrierId;
 use coord_types::{CommandId, RetryKey};
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
 
-use super::Proposal;
+use super::proposals::Proposals;
 use crate::commands::CommandTable;
 #[cfg(debug_assertions)]
 use crate::forgetting::{FORGET_CHECK_EVERY, stray, unfound};
 use crate::forgetting::{
-    FORGET_PER_EXECUTION, HISTORY_SWEEP, forget_shared, keep_among, keep_barriers, keep_naming,
-    keep_recorded, keep_unforgotten_indexed, sweep_due, sweep_shared, take_forgotten, unbind,
+    FORGET_PER_EXECUTION, HISTORY_SWEEP, forget_shared, keep_among, keep_recorded, sweep_due,
+    sweep_shared, take_forgotten,
 };
 use crate::index::CommandMap;
 use crate::rows::PayloadRecordV1;
@@ -46,26 +45,7 @@ pub(super) struct History {
     /// lacks it would ask for ever (task-d05).
     pub(super) served_payloads: BTreeSet<CommandId>,
     pub(super) votes: CommandMap<VoteSet>,
-    pub(super) proposals: CommandMap<Proposal>,
-    /// The proposals not yet both durable and executed, by sequence
-    /// number (task-d46): what the per-vote and per-event passes read,
-    /// instead of every proposal, which `proposals` keeps until the
-    /// history sweep. Kept exact by `Leader::put_proposal`,
-    /// `Leader::settle` and the sweep.
-    pub(super) unsettled: BTreeSet<(u64, CommandId)>,
-    /// Each proposal's current batch (task-d46): what a storage event is
-    /// matched with, instead of a pass over every proposal.
-    pub(super) by_barrier: BTreeMap<BarrierId, CommandId>,
-    /// The durable proposals by sequence number (task-d59), entered as
-    /// each becomes durable and left as it is replaced or swept: what
-    /// `Leader::resend_unvoted` walks past each voter's highest
-    /// adoption, instead of sorting every proposal `proposals` keeps
-    /// until the history sweep.
-    pub(super) durable: BTreeSet<(u64, CommandId)>,
-    /// Re-proposals held back from a new leader's first batch
-    /// (`REPROPOSE_BATCH`), by sequence number, until every voter has had
-    /// its first send of them. Empty but after a takeover.
-    pub(super) held_back: BTreeSet<(u64, CommandId)>,
+    pub(super) proposals: Proposals,
     /// The commands whose collector answers on the release alone
     /// (task-d100, step A), marked by the voter before each submission
     /// of one is stepped: no reply and no copy of this leader's own
@@ -101,6 +81,7 @@ impl History {
         ensures
             final(self).inv(),
             old(self)@.forgets_after(table@, executed, final(self)@),
+            old(self).proposals@.drops(table@, final(self).proposals@),
             !sweep_waits(final(self).ledger@, table@, history_bound(capacity)),
             final(self).ledger@.queue == queue_left(
                 old(self).ledger@.queue.push(executed),
@@ -155,6 +136,7 @@ impl History {
             proof! {
                 lemma_none_owed(table@, asked.ledger@.owed);
                 asked@.lemma_swept(table@, self@);
+                old(self).proposals@.lemma_sweep_drops(table@, asked.proposals@);
                 counted@.lemma_forgets_on(table@, asked@, self@);
             }
         }
@@ -173,6 +155,7 @@ impl History {
         ensures
             final(self).inv(),
             old(self)@.only_forgets(table@, final(self)@),
+            old(self).proposals@.drops(table@, final(self).proposals@),
             final(self).ledger@.queue == queue_left(
                 old(self).ledger@.queue,
                 table@,
@@ -190,6 +173,8 @@ impl History {
         let gone = take_forgotten(&mut self.ledger, table, FORGET_PER_EXECUTION, threshold);
         #[cfg(verus_keep_ghost)]
         proof! {
+            old(self).proposals.lemma_numbered();
+            old(self).proposals@.lemma_drops_none(table@);
             old(self)@.lemma_taken(table@, self@, gone@, FORGET_PER_EXECUTION, threshold);
             lemma_queue_left(
                 old(self).ledger@, table@, gone@, self.ledger@, FORGET_PER_EXECUTION, threshold,
@@ -206,6 +191,8 @@ impl History {
                 self.inv(),
                 table.inv(),
                 old(self)@.forgetting(table@, self@, gone@, iter.index()),
+                old(self).proposals@.drops(table@, self.proposals@),
+                forall|i: int| 0 <= i < gone@.len() ==> table@.is_forgotten(#[trigger] gone@[i]),
                 self.ledger@.queue == queue,
                 self.ledger@.owed == owed,
         ))]
@@ -218,6 +205,8 @@ impl History {
             #[cfg(verus_keep_ghost)]
             proof! {
                 old(self)@.lemma_forget_next(table@, before@, gone@, iter.index());
+                old(self).proposals@.lemma_forget_drops(
+                    table@, before.proposals@, gone@[iter.index()]);
             }
         }
         #[cfg(verus_keep_ghost)]
@@ -244,13 +233,9 @@ impl History {
             &mut self.bindings,
             table,
         );
-        keep_unforgotten_indexed(&mut self.proposals, table);
+        self.proposals.sweep(table);
         keep_recorded(&mut self.answer_on_release, table);
         keep_among(&mut self.relayed, &self.answer_on_release);
-        keep_naming(&mut self.unsettled, &self.proposals);
-        keep_naming(&mut self.durable, &self.proposals);
-        keep_naming(&mut self.held_back, &self.proposals);
-        keep_barriers(&mut self.by_barrier, &self.proposals);
     }
 
     /// Drop what this leader keeps about `command`, which the table has
@@ -272,12 +257,7 @@ impl History {
             &mut self.bindings,
             command,
         );
-        if let Some(proposal) = self.proposals.remove(&command) {
-            self.unsettled.remove(&(proposal.seqnum, command));
-            self.durable.remove(&(proposal.seqnum, command));
-            self.held_back.remove(&(proposal.seqnum, command));
-            unbind(&mut self.by_barrier, proposal.barrier, command);
-        }
+        self.proposals.forget(command);
         self.answer_on_release.remove(&command);
         self.relayed.remove(&command);
     }
@@ -292,11 +272,7 @@ impl History {
             payloads: BTreeMap::new(),
             served_payloads: BTreeSet::new(),
             votes: CommandMap::new(),
-            proposals: CommandMap::new(),
-            unsettled: BTreeSet::new(),
-            by_barrier: BTreeMap::new(),
-            durable: BTreeSet::new(),
-            held_back: BTreeSet::new(),
+            proposals: Proposals::new(),
             answer_on_release: BTreeSet::new(),
             relayed: BTreeSet::new(),
         }
@@ -311,7 +287,7 @@ impl History {
             &self.payloads,
             &self.served_payloads,
             &self.votes,
-            &self.proposals,
+            self.proposals.by_command(),
             &self.bindings,
             table,
         );
@@ -323,12 +299,6 @@ impl History {
         debug_assert!(
             unfound.is_none(),
             "a binding names a command that names another key: {unfound:?}"
-        );
-        debug_assert!(
-            self.held_back
-                .iter()
-                .all(|(_, c)| self.proposals.contains_key(c)),
-            "a held-back re-proposal outlived its proposal"
         );
     }
 }
