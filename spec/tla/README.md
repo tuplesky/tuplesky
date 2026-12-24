@@ -790,6 +790,38 @@ A behaviour found is still one of the model; a view that merged too much
 could only refuse a trace that should pass. With these, all 18 rows'
 seed-1 traces validate, in 3 s to 4 min each.
 
+The trace job (step 4, `scripts/ci/check_traces.py`, the `traces (TLA+)`
+jobs) runs this for every row of `traces.toml`: one seed each on a pull
+request, three on the weekly and manual full runs. The seeds are ones on
+which the row's faults fire at four commands, and the job checks the
+run's counters for them (`fired`) and that it healed, beside the trace
+being a behaviour of the model. It then takes each guard `traces.toml`
+lists out of a machine, and the checker must refuse that trace: with the
+leader's slow quorum cut to its own acknowledgement
+(`slow-quorum-of-one`), row 22's seed-1 trace is refused at the leader's
+first commit.
+
+Not covered yet. Beyond seed 1, 65 traces of the rows' other seeds were
+tried (each with its faults fired, up to 8 to 10 min each), and 47
+validate; the table's weekly seeds are among those. The other 18, by
+where they stop:
+
+- At a voter's restart (10): rows 19 (seeds 2, 3, 7), 22 (13, 15, 21) and
+  23 (2, 4, 5, 6). The restart loses what the voter held in memory in a
+  way the model does not take back: a pre-acceptance not yet durable
+  (row 23 seed 2), or an acceptance held longer than the checker's
+  20-step window (row 19 seed 2: a wider window, or the trace's own
+  journal events as the only places an acceptance becomes durable, made
+  the search too large).
+- At a journal batch made durable (5): rows 9 (seed 4), 14 (3), 21 (3),
+  23 (3) and 24 (6), among them Syncs applied in a shape the model's
+  one-step install does not take.
+- No outcome within 8 min (3): rows 9 (seed 3), 10 (2) and 21 (2).
+
+The two looked at closely (row 19 seed 2, row 23 seed 2) are gaps in
+the model or the checker; the others are not diagnosed yet, so any of
+them could still be a fault in the code.
+
 ### A wipe and the peer store (task-d134 step 2, part 6)
 
 Design Section 5.4 says a voter that lost its storage does not restart

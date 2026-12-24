@@ -1,0 +1,72 @@
+"""Tests for check_traces.py (task-d135): the counters it reads, the table it
+takes and how it splits the work. The traces themselves are checked by the
+trace job."""
+from __future__ import annotations
+
+import tomllib
+import unittest
+
+import check_traces as ct
+
+ROW = {"row": 22, "steps": 120, "pr": [1], "weekly": [1, 7], "fired": ["gate_crashes"]}
+MUTANT = {"name": "m", "what": "w", "file": "f.rs", "old": "a", "new": "b", "row": 22, "steps": 120, "seed": 1}
+
+
+class CounterTests(unittest.TestCase):
+    def test_the_stats_counters_are_read(self):
+        end = {"crashes": 4, "healed": True, "stats": "Stats { executed: 12, gate_crashes: 1, probe_rounds: None, gone_on_nothing: false }"}
+        found = ct.counters(end)
+        self.assertEqual(found["crashes"], 4)
+        self.assertEqual(found["gate_crashes"], 1)
+        self.assertEqual(found["executed"], 12)
+        self.assertNotIn("probe_rounds", found)
+
+    def test_the_end_line_wins_over_the_stats(self):
+        self.assertEqual(ct.counters({"crashes": 4, "stats": "Stats { crashes: 9 }"})["crashes"], 4)
+
+
+class TableTests(unittest.TestCase):
+    def test_the_repository_table_is_sound(self):
+        self.assertEqual(ct.table_errors(tomllib.loads(ct.TABLE.read_text(encoding="utf-8"))), [])
+
+    def test_a_sound_table(self):
+        self.assertEqual(ct.table_errors({"row": [ROW], "mutant": [MUTANT]}), [])
+
+    def test_a_row_twice(self):
+        self.assertIn("row 22 is listed twice", ct.table_errors({"row": [ROW, ROW]}))
+
+    def test_a_pr_seed_must_run_weekly_too(self):
+        errors = ct.table_errors({"row": [{**ROW, "pr": [3]}]})
+        self.assertIn("row 22: every pr seed must be a weekly seed too", errors)
+
+    def test_a_row_must_name_its_counters(self):
+        self.assertIn("row 22: fired must name the counters that show its faults", ct.table_errors({"row": [{**ROW, "fired": []}]}))
+
+    def test_a_mutant_must_change_something(self):
+        self.assertIn("mutant m: old and new are the same", ct.table_errors({"row": [], "mutant": [{**MUTANT, "new": "a"}]}))
+
+    def test_a_mutant_needs_its_row(self):
+        broken = dict(MUTANT)
+        del broken["row"]
+        self.assertIn("mutant m: no row", ct.table_errors({"row": [], "mutant": [broken]}))
+
+
+class ShardTests(unittest.TestCase):
+    def test_the_shards_cover_every_trace_once(self):
+        table = {"row": [ROW, {**ROW, "row": 23, "weekly": [1, 4, 5]}]}
+        every = ct.units(table, "weekly", None)
+        self.assertEqual(len(every), 5)
+        parts = [ct.shard_of(every, f"{k}/3") for k in (1, 2, 3)]
+        self.assertEqual(sorted((r["row"], s) for p in parts for r, s in p), sorted((r["row"], s) for r, s in every))
+
+    def test_only_keeps_the_rows_named(self):
+        table = {"row": [ROW, {**ROW, "row": 23}]}
+        self.assertEqual([r["row"] for r, _ in ct.units(table, "pr", [23])], [23])
+
+    def test_a_shard_out_of_range(self):
+        with self.assertRaises(ValueError):
+            ct.shard_of([1, 2], "3/2")
+
+
+if __name__ == "__main__":
+    unittest.main()

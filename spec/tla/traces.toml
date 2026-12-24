@@ -1,0 +1,180 @@
+# What the trace job checks (task-d135, scripts/ci/check_traces.py).
+#
+# Each `row` is one of protocol_sim's rows, run with four commands for its
+# `steps` (PROTOCOL_SIM_SCALE=4,steps) on each seed of the set: `pr` on a pull
+# request, `weekly` on the weekly and manual full runs. Its trace must be a
+# behaviour of the model (sim_trace.py), its run must heal, and each counter
+# in `fired` must be above zero, so the row's faults happened in the run the
+# model accepted. The seeds are ones on which they do: at four commands some
+# faults are rare (row 10's held messages show only as campaigns, and row
+# 20's payload crash never fires, by the row's design). They are also ones
+# whose traces validate: spec/tla/README.md lists the seeds tried that do
+# not, and why, as what the model does not cover yet.
+#
+# Each `mutant` takes a guard out of a machine: `old`, which must occur once
+# in `file`, becomes `new` while protocol_sim runs the mutant's row and seed,
+# and the checker must refuse that trace.
+
+[[row]]
+row = 1
+what = "bursts past the table, the leader crashed"
+steps = 400
+pr = [1]
+weekly = [1, 2, 3]
+fired = ["leader_crashes"]
+
+[[row]]
+row = 2
+what = "admissions that reach a random few, lost messages, the leader crashed"
+steps = 400
+pr = [2]
+weekly = [2, 6, 7]
+fired = ["leader_crashes"]
+
+[[row]]
+row = 3
+what = "one key, admissions that miss most voters"
+steps = 400
+pr = [1]
+weekly = [1, 2, 3]
+fired = ["crashes"]
+
+[[row]]
+row = 4
+what = "acknowledgements before the payload, admissions presented again"
+steps = 400
+pr = [1]
+weekly = [1, 2, 3]
+fired = ["crashes"]
+
+[[row]]
+row = 5
+what = "the collector crashes mid-dissemination, the client presents again"
+steps = 400
+pr = [1]
+weekly = [1, 2, 3]
+fired = ["crashes"]
+
+[[row]]
+row = 9
+what = "frequent campaigns, a candidate crashed while it campaigns"
+steps = 400
+pr = [1]
+weekly = [1, 2, 5]
+fired = ["crashes", "campaigns"]
+
+[[row]]
+row = 10
+what = "old-ballot messages held back, frequent campaigns"
+steps = 180
+pr = [1]
+weekly = [1, 3, 4]
+fired = ["crashes", "campaigns"]
+
+[[row]]
+row = 12
+what = "most evidence to the front end lost"
+steps = 400
+pr = [1]
+weekly = [1, 2, 3]
+fired = ["crashes"]
+
+[[row]]
+row = 14
+what = "evidence to the front end lost, retries, some with a new payload"
+steps = 400
+pr = [1]
+weekly = [1, 2, 4]
+fired = ["crashes"]
+
+[[row]]
+row = 16
+what = "row 9 with every acknowledgement to a follower lost"
+steps = 250
+pr = [1]
+weekly = [1, 2, 3]
+fired = ["crashes", "campaigns"]
+
+[[row]]
+row = 17
+what = "row 9 with half the acknowledgements to a follower lost"
+steps = 180
+pr = [1]
+weekly = [1, 2, 3]
+fired = ["crashes", "campaigns"]
+
+[[row]]
+row = 18
+what = "early proposals, a leader crashed or deposed before its batch is durable"
+steps = 250
+pr = [1]
+weekly = [1, 11, 12]
+fired = ["early_sends", "window_deposes"]
+
+[[row]]
+row = 19
+what = "late execution groups, every voter crashed at once"
+steps = 400
+pr = [1]
+weekly = [1, 6, 8]
+fired = ["total_crashes", "executions_lost"]
+
+[[row]]
+row = 20
+what = "admissions that miss most voters, a follower crashed writing a payload row"
+steps = 250
+pr = [1]
+weekly = [1, 2, 3]
+fired = ["crashes", "campaigns"]
+
+[[row]]
+row = 21
+what = "row 20 with failed batches"
+steps = 400
+pr = [1]
+weekly = [1, 4, 8]
+fired = ["payload_failures", "queue_failures"]
+
+[[row]]
+row = 22
+what = "the leader crashed inside task-d89's window"
+steps = 120
+pr = [1]
+weekly = [1, 7, 25]
+fired = ["gate_crashes"]
+
+[[row]]
+row = 23
+what = "row 18's early proposals with row 19's late execution and total crashes"
+steps = 250
+pr = [1]
+weekly = [1, 7, 10]
+fired = ["total_crashes", "window_crashes", "early_sends"]
+
+[[row]]
+row = 24
+what = "donors crashed while they serve a voter behind"
+steps = 400
+pr = [2]
+weekly = [2, 7, 8]
+fired = ["donor_crashes"]
+
+[[mutant]]
+name = "slow-quorum-of-one"
+what = "the leader learns a slow decision from one acknowledgement, its own"
+file = "crates/coord-consensus/src/vote.rs"
+old = """
+        if self.slow.len() < self.config.slow_size() {
+            return None;
+        }
+        Some(LearnedBy::Slow)
+"""
+new = """
+        if self.slow.is_empty() {
+            return None;
+        }
+        Some(LearnedBy::Slow)
+"""
+row = 22
+steps = 120
+seed = 1
