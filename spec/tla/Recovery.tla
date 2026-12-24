@@ -318,8 +318,9 @@ VARIABLES
     counted,
     \* The commands whose COMMIT record v wrote as a row installing its
     \* Sync copy's COMMIT entry (`Follower` writes the row as it installs;
-    \* Astra on #445): a restart keeps such a record whatever Syncs came
-    \* since, where it demotes a commit held only in memory.
+    \* Astra on #445), or over the commit it held in memory (`SyncRow`): a
+    \* restart keeps such a record whatever Syncs came since, where it
+    \* demotes a commit held only in memory.
     \* @type: Int -> Set(Int);
     comRow,
     \* Env's "reads" (part 7): one current read at the leader read barrier
@@ -1743,6 +1744,25 @@ InstallEntry(v, c) ==
                    ppath, pseq, facks, fastd, epath, priorPath, cwin, due, gen, peerRow, counted,
                    rd, rprop>>
 
+\* A Sync COMMIT entry over a commit v holds in memory: the record stays as
+\* it is, and its row is written once the entry is ready
+\* (`Follower::advance_sync` writes the committed record's row; Astra on
+\* #445, round 5), so a restart after it keeps the commit. Taken only with
+\* a restart still to come, where it makes a difference.
+SyncRow(v, c) ==
+    /\ restarts < MaxRestarts
+    /\ copyKind[v][c] = K_COM
+    /\ rec[v][c].ph = COM
+    /\ c \notin comRow[v]
+    /\ c \notin pending[v]
+    /\ \A d \in copyDeps[v][c] : rec[v][d].ph >= ACC \/ d \in ExecSet(v)
+    /\ comRow' = [comRow EXCEPT ![v] = @ \cup {c}]
+    /\ UNCHANGED <<rec, exec, row, prom, sync, copyKind, copyDeps, pending, propd, pdeps,
+                   pnothing, accepted, bound, kind, edeps, reporters, cut, tail, submitted,
+                   restarts, commitLinkRefusals, incompatible,
+                   dur, seen, deposed, sentEarly, ready, caught, prior, rep,
+                   fastVars, gen, peerRow, counted, rd, rprop>>
+
 \* Env's "wipe": v's storage is lost and v starts again empty under its
 \* own identity, from a new store, which Section 5.4 rules out. Its
 \* promise, rows, executions (and so their durable prefix) and its peer
@@ -1854,6 +1874,7 @@ Next ==
     \/ \E Q \in SUBSET Voters : ReadConfirm(Q)
     \/ ReadAnswer
     \/ \E v \in Voters, c \in Cmds : InstallEntry(v, c)
+    \/ \E v \in Voters, c \in Cmds : SyncRow(v, c)
 
 Spec == Init /\ [][Next]_vars
 

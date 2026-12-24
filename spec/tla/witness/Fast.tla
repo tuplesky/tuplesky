@@ -20,6 +20,7 @@ FastNext ==
          [] s.a = "Promise" -> Promise(s.v, s.w, s.b)
          [] s.a = "Select" -> Select(s.v, s.b, s.q)
          [] s.a = "Window" -> WindowDurable(s.v)
+         [] s.a = "SyncRow" -> SyncRow(s.v, s.c)
          [] OTHER -> Do(s)
     /\ step' = step + 1
 
@@ -455,6 +456,31 @@ SyncCommitRequeuedEnd ==
     Done => /\ kind[1][1] = K_COM
             /\ exec[2] = <<>> /\ rec[2][1].ph # COM
             /\ 1 \in pending[2] /\ RepPh(2, 1) = COM
+
+(***************************************************************************)
+(* A Sync COMMIT entry over a commit node 2 holds in memory, unexecuted   *)
+(* (Astra on #445, round 5): installing b1 keeps the record, and the      *)
+(* entry's row is written once it is ready (`SyncRow`). A crash after the *)
+(* write brings the record back at COMMIT, not pending; a crash before it *)
+(* brings it back below COMMIT and pending again.                          *)
+(***************************************************************************)
+\* @type: Seq({a: Str, v: Int, w: Int, b: Int, c: Int, q: Set(Int)});
+SyncCommitInMemory ==
+    SubSeq(SyncCommitRequeued, 1, 8)
+    \o << St("Execute", 1, 0, 1),
+          Camp(1, 1, {1, 2}),
+          St("Install", 2, 1, 0) >>
+\* @type: Seq({a: Str, v: Int, w: Int, b: Int, c: Int, q: Set(Int)});
+SyncCommitWritten ==
+    SyncCommitInMemory \o << St("SyncRow", 2, 0, 1), St("Crash", 2, 0, 0) >>
+SyncCommitWrittenEnd ==
+    Done => /\ exec[2] = <<>> /\ rec[2][1].ph = COM /\ 1 \notin pending[2]
+\* @type: Seq({a: Str, v: Int, w: Int, b: Int, c: Int, q: Set(Int)});
+SyncCommitUnwritten ==
+    SyncCommitInMemory \o << St("Crash", 2, 0, 0) >>
+SyncCommitUnwrittenEnd ==
+    Done => /\ exec[2] = <<>> /\ rec[2][1].ph = ACC /\ 1 \in pending[2]
+            /\ RepPh(2, 1) = COM
 
 (***************************************************************************)
 (* The first re-proposal's anchor (Astra on #445), on the selections      *)

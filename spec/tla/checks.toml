@@ -1019,6 +1019,22 @@ config = "witness/sync-commit-requeued.cfg"
 expect = "violates:NotDone"
 
 [[check]]
+name = "sync-commit-written"
+set = "pr"
+tool = "tlc"
+module = "Fast"
+config = "witness/sync-commit-written.cfg"
+expect = "violates:NotDone"
+
+[[check]]
+name = "sync-commit-unwritten"
+set = "pr"
+tool = "tlc"
+module = "Fast"
+config = "witness/sync-commit-unwritten.cfg"
+expect = "violates:NotDone"
+
+[[check]]
 name = "waiting-anchor"
 set = "pr"
 tool = "tlc"
