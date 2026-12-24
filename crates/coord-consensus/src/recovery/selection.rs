@@ -1187,6 +1187,20 @@ pub open spec fn selected<D: CandidateDecisions>(
         selects(who, policy, reports, carried, rule, before, decision)
 }
 
+/// The selection decides no command as nothing: every nothing that it carries
+/// is one that a copy already named.
+#[verifier::prophetic]
+pub open spec fn decides_no_nothing<D: CandidateDecisions>(
+    who: &D,
+    policy: Policy,
+    reports: Seq<RecoveryReport>,
+    decision: SyncDecision,
+) -> bool {
+    &&& decision.nothing@ == Set::<CommandId>::empty()
+    &&& exists|carried: Entries, rule: FastRule<'_>| #[trigger]
+        selects(who, policy, reports, carried, rule, decision.entries@, decision)
+}
+
 // ---- A slow decision ----
 /// A decision that a majority's adoptions made: `voted` hold `command` at
 /// ACCEPT at `ballot`, each on a durable payload row.

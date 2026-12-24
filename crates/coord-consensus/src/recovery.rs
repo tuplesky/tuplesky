@@ -1872,7 +1872,11 @@ fn held_anywhere(reports: &[RecoveryReport]) -> BTreeSet<CommandId> {
         forall|c: &CommandId, f: Option<Digest32>| #[trigger] supplied.requires((c, f)),
         forall|b: &Ballot| #[trigger] source_configuration.requires((b,)),
     ensures
-        r matches Ok(decision) ==> selected(decided, config@, reports@, decision),
+        r matches Ok(decision) ==> {
+            &&& selected(decided, config@, reports@, decision)
+            &&& !(fire && rules.decide_nothing && rules.leave_out_unheld) ==> decides_no_nothing(
+                decided, config@, reports@, decision)
+        },
 ))]
 pub(crate) fn select_counted(
     config: &BallotConfiguration,
@@ -2115,6 +2119,10 @@ pub(crate) fn select_counted(
         let rule = choose|rule: FastRule<'_>| #[trigger]
             rule.adds(decided, config@, reports@, source_ballot, carried, before);
         assert(selects(decided, config@, reports@, carried, rule, before, decision));
+        if !fire {
+            assert(decision.nothing@ =~= Set::empty());
+            assert(decision.entries@ == before);
+        }
     }
     Ok(decision)
 }
