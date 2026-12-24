@@ -467,7 +467,7 @@ pub struct RecoveryReport {
 """
 
 [[mutant.edit]]
-file = "crates/coord-consensus/src/summary.rs"
+file = "crates/coord-consensus/src/summary/pages.rs"
 old = """
 pub struct ReportPage {
 """
@@ -606,7 +606,7 @@ fails = [
 ]
 
 [[mutant.edit]]
-file = "crates/coord-consensus/src/summary.rs"
+file = "crates/coord-consensus/src/summary/pages.rs"
 old = """
         &report.entries,
     ))"""
@@ -615,7 +615,7 @@ new = """
     ))"""
 
 [[mutant.edit]]
-file = "crates/coord-consensus/src/summary.rs"
+file = "crates/coord-consensus/src/summary/pages.rs"
 old = """
 total, snapshot, entries,
     ))"""
@@ -624,7 +624,7 @@ total, snapshot, &Refused,
     ))"""
 
 [[mutant.edit]]
-file = "crates/coord-consensus/src/summary.rs"
+file = "crates/coord-consensus/src/summary/pages.rs"
 old = """
 /// One page of a report transfer.
 """

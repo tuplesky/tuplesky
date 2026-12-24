@@ -34,6 +34,8 @@ bounded checks beside them, with Kani, are in [kani.md](kani.md).
 | [`forgetting/proof.rs`](../crates/coord-consensus/src/forgetting/proof.rs) | What a machine may drop of a command's history, and when. The leader's and the follower's own parts are in [`leader/history/proof.rs`](../crates/coord-consensus/src/leader/history/proof.rs) and [`follower/history/proof.rs`](../crates/coord-consensus/src/follower/history/proof.rs). |
 | [`follower/restart/proof.rs`](../crates/coord-consensus/src/follower/restart/proof.rs) | What a follower rebuilds from its rows is what they say. |
 | [`catch_up/proof.rs`](../crates/coord-consensus/src/catch_up/proof.rs) | What is pulled from a donor is bounded, compared, and runs in the donor's order. |
+| [`summary/pages/proof.rs`](../crates/coord-consensus/src/summary/pages/proof.rs) | A recovery report cut into pages and put together again is the report that was cut. |
+| [`campaign/proof.rs`](../crates/coord-consensus/src/campaign/proof.rs) | Which reports a candidate counts, when it may decide a command as nothing, and that it decides once. |
 
 ## What is proved of the identifiers
 
@@ -512,7 +514,6 @@ Not covered:
   The debug check `check_forgetting` samples the first two at run time, every 64
   executions: it walks what is kept, and each binding, for one that breaks them.
 - **The walks of a ledger** `records` and `in_flight`.
-- **The pages of a report** (`paginate`, `ReportAssembler`) and their digests.
 
 ## What is proved of a restart
 
@@ -623,6 +624,61 @@ Not covered:
   both.
 - **The donor's side**, which reads its rows and cuts the page.
 - **The counters** of the paths that asks and pages took.
+
+## What is proved of a campaign
+
+A candidate asks the voters for promises and reports, selects from a majority of
+them, binds the selection durably and publishes it. What it holds is in two structs,
+`Answers` and `Choice`, and `pick` selects between them.
+
+- **A report comes as it was cut** (`theorem_the_report_cut_is_the_one_assembled`).
+  Pages are held only if they are of one report from one store, within the bound, and
+  what their digest says. If the pages held are those a voter cut its report into, the
+  report put together has the same entries, in the same order. It counts only if its
+  digest is the one that its pages name, and one with a page missing is never put
+  together.
+- **Whose reports count** (`Answers::reports`). Each is of another voter, which
+  promised, and comes from the store that promise came from; the first store a voter
+  promises from is the one that stays, and what came from another before the promise is
+  dropped. The candidate's own is always among them, once it has one. A report that is
+  whole and counts is left out only if its digest is wrong. A voter whose report is past
+  the bound has answered only if the store that it promised from said so.
+- **Who is asked again.** Every voter that hasn't promised, and every one that has and
+  whose report is neither whole nor past the bound: for the pages missing, or for the
+  first ones if none came. No other voter is.
+- **What is selected from** (`pick`). A majority's reports, none past the limit, the
+  candidate's own among them, and nothing before that one is in. So what is proved of a
+  selection above holds of it, and its Sync names the stores that its reports came from.
+- **When a command may be decided as nothing** (task-d121). Only under the rule, only
+  once the wait for the other voters has passed or every voter has answered, and only
+  over every report within the limit, none set aside. Every voter has answered
+  exactly when as many answers are in as there are voters.
+- **A campaign doesn't stall on an answer it has.** Once every voter has answered it
+  selects, fails, or waits only for rows that the candidate reads itself: of one command
+  at least, each of which it says that it executed and hasn't read the row of. That those
+  reads are outstanding, and end, is the runtime's and is assumed here. It doesn't give
+  up over a payload that nobody holds while a voter may still answer.
+- **One decision per ballot** (`theorem_one_decision`,
+  `theorem_published_after_it_is_durable`). From when a decision is submitted for
+  binding, it is what the candidate holds for good. It is durable only once the barrier
+  it was submitted under is, and it is published only after that.
+- **Marking what was executed** (`commit_executed`). An entry goes to COMMIT exactly if
+  the candidate executed its command, under the same dependencies if it still has
+  them. Nothing else of the entry changes, and nothing at all once the decision is
+  submitted.
+
+Not covered:
+
+- **How `Campaign` and `Follower` put these together**: that `Campaign` hands the
+  reports it read to the selection, and tries again when one more could be whole; that
+  the follower binds a selection only once it holds every payload, submits the row
+  under the barrier it names, and publishes what it bound.
+- **One decision across a restart.** `Choice::resumed` starts from what was bound. That
+  the row read is the one written, and that a replica doesn't start another campaign
+  for a ballot it promised itself, is not said here.
+- **The cached reports.** A selection may use the reports that the count of answers
+  read. They are of voters that promised, which is all that the contract asks.
+- **The digests**, and the counters of what a selection dropped.
 
 ## What is proved of the journal's frontiers
 

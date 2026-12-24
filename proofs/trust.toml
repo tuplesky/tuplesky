@@ -661,6 +661,92 @@ why = "beside the invariant, that the question can be asked of any command, whic
 "DurableLedger::take_forgotten" = "old(self).inv(), forall|c: CommandId| #[trigger] forgotten.requires((&c,))"
 
 [[trust]]
+file = "crates/coord-consensus/src/summary/pages.rs"
+kind = "precondition"
+why = "each asks for the assembler's invariant, which `new` establishes and the three functions that change it keep, and the fields are private to the module"
+
+[trust.requires]
+"ReportAssembler::missing" = "self.inv()"
+"ReportAssembler::keep_from" = "old(self).inv()"
+"ReportAssembler::held_whole" = "self.inv()"
+"ReportAssembler::store_of" = "self.inv()"
+
+[[trust]]
+file = "crates/coord-consensus/src/summary/pages.rs"
+kind = "precondition"
+why = "beside it, that the two closures take any page and any report, as `verifies` and `report_digest` do; and that the entries copied are ones there are"
+
+[trust.requires]
+copy_entries = "from <= to <= entries@.len()"
+"ReportAssembler::take" = "old(self).inv(), verifies.requires((&page,))"
+"ReportAssembler::assembled" = "self.inv(), forall|report: &RecoveryReport, store: &StoreInstanceId| #[trigger] digest.requires((report, store))"
+
+[[trust]]
+file = "crates/coord-consensus/src/summary/pages/proof.rs"
+kind = "external_type_specification"
+names = ["ReportPage", "PageError"]
+why = "a report page and why one is refused, as they are declared"
+
+[[trust]]
+file = "crates/coord-consensus/src/campaign/answers.rs"
+kind = "precondition"
+why = "each asks for the invariant of the answers, which `new` establishes and every function that changes them keeps; `campaign.rs` reads the fields and sets none"
+
+[trust.requires]
+"Answers::promise" = "old(self).inv()"
+"Answers::promise_from" = "old(self).inv()"
+"Answers::own_store" = "old(self).inv()"
+"Answers::missing_pages" = "self.inv()"
+"Answers::unpromised" = "self.inv()"
+"Answers::could_be_complete" = "self.inv()"
+"Answers::past_bound" = "self.inv()"
+
+[[trust]]
+file = "crates/coord-consensus/src/campaign/answers.rs"
+kind = "precondition"
+why = "beside it: that the closures take any argument, as each does that has no precondition of its own; that a candidate's own report is its own, which `Follower::deliver_due_report` makes and a debug assertion checks; and that the reports selected from were read from these answers, which only grow"
+
+[trust.requires]
+"Answers::own_report" = "old(self).inv(), report.replica == old(self).config@.ballot.leader"
+"Answers::page" = "old(self).inv(), verifies.requires((&page,))"
+"Answers::reports" = "self.inv(), forall|report: &RecoveryReport, store: &StoreInstanceId| #[trigger] digest.requires((report, store))"
+"Answers::select" = "self.inv(), self.may_have_read(reports@), forall|c: &CommandId, f: Option<Digest32>| #[trigger] supplied.requires((c, f)), forall|b: &Ballot| #[trigger] source.requires((b,)), fresh.requires(()), forall|c: C| #[trigger] done.requires((c,))"
+
+[[trust]]
+file = "crates/coord-consensus/src/campaign/picking.rs"
+kind = "precondition"
+why = "that the closures take any argument, and that every voter's answer is a majority's, the candidate's among them; `Answers::select`, its one caller, is proved to give all three"
+
+[trust.requires]
+pick = "forall|c: &CommandId, f: Option<Digest32>| #[trigger] supplied.requires((c, f)), forall|b: &Ballot| #[trigger] source.requires((b,)), fresh.requires(()), forall|c: C| #[trigger] done.requires((c,)), everyone ==> reports@.len() + past@.len() >= majority_of(config@.voters), everyone ==> reported(reports@, config@.ballot.leader)"
+
+[[trust]]
+file = "crates/coord-consensus/src/campaign/choice.rs"
+kind = "precondition"
+why = "each asks for the invariant of a choice, which `new` and `resumed` establish and every function that changes one keeps; `campaign.rs` sets no field that it speaks of"
+
+[trust.requires]
+"Choice::select" = "old(self).inv()"
+"Choice::supply_moved" = "old(self).inv()"
+"Choice::passed" = "old(self).inv()"
+"Choice::wait_for_reports" = "old(self).inv()"
+"Choice::wait_for_payload_holders" = "old(self).inv()"
+"Choice::end_report_wait" = "old(self).inv()"
+"Choice::pass_report_wait" = "old(self).inv()"
+"Choice::bind" = "old(self).inv()"
+"Choice::on_durable" = "old(self).inv()"
+"Choice::publish" = "old(self).inv()"
+
+[[trust]]
+file = "crates/coord-consensus/src/campaign/choice.rs"
+kind = "precondition"
+why = "beside it: that a selection waits only before it is bound, and `campaign.rs` selects only where there is no decision; and that the closure takes any command and the decision's map is one the standard library made"
+
+[trust.requires]
+"Choice::waits_on" = "old(self).inv(), !old(self).is_settled()"
+"Choice::commit_executed" = "old(self).inv(), forall|c: &CommandId| #[trigger] executed.requires((c,)), old(self).decision is Some ==> btree_map_inv(&old(self).decision->0.entries)"
+
+[[trust]]
 file = "crates/coord-consensus/src/forgetting.rs"
 kind = "precondition"
 why = "each asks for the invariants of the ledger and the table, and that the ordered collections it is given are ones the standard library made; no safe code can make another. The module is private to the crate, and the leader and the follower call it with their own fields"

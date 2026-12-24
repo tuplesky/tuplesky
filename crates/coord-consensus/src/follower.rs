@@ -8382,6 +8382,10 @@ impl Follower {
                 self.answer_report_pages(from.replica, ballot, &pages)
             }
             ProtocolMessage::ReportPage(page) => {
+                // A voter's report is its own to send, as its promise is.
+                if page.replica != from.replica {
+                    return Vec::new();
+                }
                 if let Some(c) = self.campaign.as_mut()
                     && let Err(e) = c.page(page)
                 {

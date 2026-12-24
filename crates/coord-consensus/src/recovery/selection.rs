@@ -632,6 +632,21 @@ pub open spec fn says<D: CandidateDecisions>(who: &D, c: CommandId, executed: Ex
         call_ensures(D::executed, (who, &c), facts) && told(facts) == executed
 }
 
+/// An `error` that waits for rows names one command at least, each of which
+/// the candidate says that it executed and has not read the row of.
+#[verifier::prophetic]
+pub open spec fn names_rows<D: CandidateDecisions>(who: &D, error: RecoveryError) -> bool {
+    error matches RecoveryError::ExecutedRowsUnread { commands } ==> {
+        &&& commands@.len() > 0
+        &&& all_unread(who, commands@)
+    }
+}
+
+#[verifier::prophetic]
+pub open spec fn all_unread<D: CandidateDecisions>(who: &D, commands: Seq<CommandId>) -> bool {
+    forall|i: int| 0 <= i < commands.len() ==> says(who, #[trigger] commands[i], Executed::Unread)
+}
+
 /// The candidate may say that it did not decide `c`.
 #[verifier::prophetic]
 pub open spec fn denies<D: CandidateDecisions>(who: &D, c: CommandId) -> bool {
@@ -1185,6 +1200,20 @@ pub open spec fn selected<D: CandidateDecisions>(
     &&& decision.ballot == policy.ballot
     &&& exists|carried: Entries, rule: FastRule<'_>, before: Entries|
         selects(who, policy, reports, carried, rule, before, decision)
+}
+
+/// The selection decides no command as nothing: every nothing that it carries
+/// is one that a copy already named.
+#[verifier::prophetic]
+pub open spec fn decides_no_nothing<D: CandidateDecisions>(
+    who: &D,
+    policy: Policy,
+    reports: Seq<RecoveryReport>,
+    decision: SyncDecision,
+) -> bool {
+    &&& decision.nothing@ == Set::<CommandId>::empty()
+    &&& exists|carried: Entries, rule: FastRule<'_>| #[trigger]
+        selects(who, policy, reports, carried, rule, decision.entries@, decision)
 }
 
 // ---- A slow decision ----

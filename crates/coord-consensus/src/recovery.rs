@@ -848,8 +848,8 @@ pub fn select_ruled(
     select_counted(
         config,
         reports,
-        supplied,
-        source_configuration,
+        &supplied,
+        &source_configuration,
         decided,
         rules,
         rules.decide_nothing,
@@ -1005,6 +1005,7 @@ impl Checks for SelectionCounts {
 #[cfg_attr(verus_keep_ghost, verus_spec(r =>
     ensures
         r matches Ok(Some(source)) ==> is_source(reports@, source),
+        r matches Err(error) ==> !(error is ExecutedRowsUnread),
 ))]
 fn source_ballot(reports: &[RecoveryReport]) -> Result<Option<Ballot>, RecoveryError> {
     let mut source: Option<Ballot> = None;
@@ -1045,6 +1046,7 @@ fn source_ballot(reports: &[RecoveryReport]) -> Result<Option<Ballot>, RecoveryE
             &&& forall|report: RecoveryReport| #[trigger] reports@.contains(report)
                 ==> report.committed_ballot.epoch == config@.epoch
         },
+        r matches Err(error) ==> !(error is ExecutedRowsUnread),
 ))]
 fn check_reports(
     config: &BallotConfiguration,
@@ -1163,6 +1165,7 @@ fn names_nothing(admission: Option<Digest32>) -> bool {
             &&& btree_map_inv(&named)
             &&& names_facts(copies(reports@.unref()), source, named@)
         },
+        r matches Err(error) ==> !(error is ExecutedRowsUnread),
 ))]
 fn accepted_and_named(
     reports: &[&RecoveryReport],
@@ -1350,7 +1353,12 @@ fn payloads(
 /// reports that could supply it, one by one, and never selected; a
 /// leader that crashed between its Sync row and its payload rows held
 /// the acceptance (protocol_sim row 21, five voters, seed 518).
-#[cfg_attr(verus_keep_ghost, verus_spec(requires reports@.len() > 0))]
+#[cfg_attr(verus_keep_ghost, verus_spec(r =>
+    requires
+        reports@.len() > 0,
+    ensures
+        r is HalfInitialized,
+))]
 fn half_initialized(reports: &[RecoveryReport], command: &CommandId) -> RecoveryError {
     let mut named: Option<ReplicaId> = None;
     for r in reports {
@@ -1397,6 +1405,7 @@ struct Selectable {
             &&& btree_set_inv(&taken.from_below)
             &&& sourced(copies(reports@.unref()), source_ballot, taken.entries@, taken.reproposed@)
         },
+        r matches Err(error) ==> !(error is ExecutedRowsUnread),
 ))]
 fn selectable(
     reports: &[&RecoveryReport],
@@ -1585,6 +1594,7 @@ fn selectable(
             &&& executions_carried(decided, old(entries)@, reproposed@, final(entries)@)
             &&& the_rest_not_executed(decided, reproposed@, final(entries)@, Seq::empty())
         },
+        r matches Err(error) ==> names_rows(decided, error),
 ))]
 fn carry_executed(
     entries: &mut BTreeMap<CommandId, SyncEntry>,
@@ -1593,6 +1603,7 @@ fn carry_executed(
     decided: &impl CandidateDecisions,
 ) -> Result<(), RecoveryError> {
     let mut unread: Vec<CommandId> = Vec::new();
+    #[cfg_attr(verus_keep_ghost, verus_spec(invariant all_unread(decided, unread@)))]
     for (command, entry) in entries.iter() {
         if !names_nothing(entry.admission) {
             continue;
@@ -1623,6 +1634,7 @@ fn carry_executed(
             btree_set_inv(from_below),
             executions_carried(decided, before, iter.seq().unref().take(iter.index()).to_set(), entries@),
             the_rest_not_executed(decided, iter.seq().unref().take(iter.index()).to_set(), entries@, unread@),
+            all_unread(decided, unread@),
             iter.index() == iter.seq().len()
                 ==> iter.seq().unref().take(iter.index()).to_set() == reproposed@,
     ))]
@@ -1872,13 +1884,18 @@ fn held_anywhere(reports: &[RecoveryReport]) -> BTreeSet<CommandId> {
         forall|c: &CommandId, f: Option<Digest32>| #[trigger] supplied.requires((c, f)),
         forall|b: &Ballot| #[trigger] source_configuration.requires((b,)),
     ensures
-        r matches Ok(decision) ==> selected(decided, config@, reports@, decision),
+        r matches Ok(decision) ==> {
+            &&& selected(decided, config@, reports@, decision)
+            &&& !(fire && rules.decide_nothing && rules.leave_out_unheld) ==> decides_no_nothing(
+                decided, config@, reports@, decision)
+        },
+        r matches Err(error) ==> names_rows(decided, error),
 ))]
 pub(crate) fn select_counted(
     config: &BallotConfiguration,
     reports: &[RecoveryReport],
-    supplied: impl Fn(&CommandId, Option<Digest32>) -> bool,
-    source_configuration: impl Fn(&Ballot) -> Option<BallotConfiguration>,
+    supplied: &impl Fn(&CommandId, Option<Digest32>) -> bool,
+    source_configuration: &impl Fn(&Ballot) -> Option<BallotConfiguration>,
     decided: &impl CandidateDecisions,
     rules: SelectionRules,
     fire: bool,
@@ -2064,14 +2081,14 @@ pub(crate) fn select_counted(
     }
     let mut nothing: BTreeSet<CommandId> = BTreeSet::new();
     if fire {
-        counts.no_payload_lost(&entries, &reported_payload, &supplied, decided);
+        counts.no_payload_lost(&entries, &reported_payload, supplied, decided);
         decide_nothing(
             &mut entries,
             &mut reproposed,
             &mut nothing,
             reports,
             &reported_payload,
-            &supplied,
+            supplied,
             decided,
             counts.undecided() > undecided_before,
             counts,
@@ -2115,6 +2132,10 @@ pub(crate) fn select_counted(
         let rule = choose|rule: FastRule<'_>| #[trigger]
             rule.adds(decided, config@, reports@, source_ballot, carried, before);
         assert(selects(decided, config@, reports@, carried, rule, before, decision));
+        if !fire {
+            assert(decision.nothing@ =~= Set::empty());
+            assert(decision.entries@ == before);
+        }
     }
     Ok(decision)
 }
@@ -2170,6 +2191,7 @@ pub(crate) fn select_counted(
             &&& may_repropose(
                 decided, copies(reports@), final(entries)@, final(reproposed)@, final(nothing)@)
         },
+        r matches Err(error) ==> names_rows(decided, error),
 ))]
 fn decide_nothing(
     entries: &mut BTreeMap<CommandId, SyncEntry>,
@@ -2205,6 +2227,7 @@ fn decide_nothing(
             listing(entries@, iter.seq()),
             btree_set_inv(reported_payload),
             forall|c: &CommandId, f: Option<Digest32>| #[trigger] supplied.requires((c, f)),
+            all_unread(decided, unread@),
             forall|c: CommandId| #[trigger] before.contains_key(c) ==> before[c].command == c,
             forall|c: CommandId| #[trigger] before.contains_key(c) && !reported_payload@.contains(c)
                 ==> no_payload(read, before[c]),
@@ -2246,6 +2269,7 @@ fn decide_nothing(
             btree_set_inv(&committed_deps),
             forall|d: CommandId| #[trigger] committed_deps@.contains(d) <==> some_waits_on(before, true, d),
             forall|c: &CommandId, f: Option<Digest32>| #[trigger] supplied.requires((c, f)),
+            all_unread(decided, unread@),
             forall|c: CommandId| #[trigger] as_reproposals@.contains(c) ==> asked.contains(c)
                 && may_be_no_entry(decided, read, before, c),
     ))]
@@ -2275,6 +2299,7 @@ fn decide_nothing(
             btree_set_inv(&committed_deps),
             forall|d: CommandId| #[trigger] committed_deps@.contains(d) <==> some_waits_on(before, true, d),
             forall|c: &CommandId, f: Option<Digest32>| #[trigger] supplied.requires((c, f)),
+            all_unread(decided, unread@),
             forall|c: CommandId| #[trigger] gaps@.contains(c) ==> !before.contains_key(c)
                 && may_be_no_entry(decided, read, before, c),
     ))]
@@ -2400,6 +2425,7 @@ fn decide_nothing(
         forall|c: &CommandId, f: Option<Digest32>| #[trigger] supplied.requires((c, f)),
     ensures
         r ==> unknown_to(decided, *command, facts),
+        all_unread(decided, old(unread)@) ==> all_unread(decided, final(unread)@),
 ))]
 fn free(
     command: &CommandId,
@@ -3328,8 +3354,8 @@ mod tests {
             let decision = select_counted(
                 &config,
                 &reports,
-                |_, _| false,
-                |_| None,
+                &|_, _| false,
+                &|_| None,
                 &|_: &CommandId| false,
                 rules,
                 true,
@@ -3426,8 +3452,8 @@ mod tests {
         let decision = select_counted(
             &config,
             reports,
-            |_, _| false,
-            |_| None,
+            &|_, _| false,
+            &|_| None,
             &|_: &CommandId| false,
             SelectionRules::default(),
             false,
@@ -3491,8 +3517,8 @@ mod tests {
             select_counted(
                 &config,
                 reports,
-                |_, _| false,
-                |_| None,
+                &|_, _| false,
+                &|_| None,
                 &|_: &CommandId| false,
                 SelectionRules::default(),
                 false,
@@ -3578,8 +3604,8 @@ mod tests {
         select_counted(
             &config,
             &[report(member, of_member), report(other, of_other)],
-            |_, _| false,
-            |_| None,
+            &|_, _| false,
+            &|_| None,
             decided,
             rules,
             rules.decide_nothing,
@@ -3792,8 +3818,8 @@ mod tests {
         select_counted(
             &config,
             &[report(member, of_member), report(other, of_other)],
-            |_, _| false,
-            |_| None,
+            &|_, _| false,
+            &|_| None,
             &|_: &CommandId| false,
             rules,
             rules.decide_nothing,
@@ -3897,8 +3923,8 @@ mod tests {
         select_counted(
             &config,
             &[report(1), report(2)],
-            |_, _| false,
-            |_| None,
+            &|_, _| false,
+            &|_| None,
             &|_: &CommandId| false,
             SelectionRules {
                 leave_out_unheld: true,
@@ -4037,8 +4063,8 @@ mod tests {
         select_counted(
             &config,
             &[report(member, of_member), report(other, of_other)],
-            |_, _| false,
-            |_| None,
+            &|_, _| false,
+            &|_| None,
             &HoldsPayloads(alloc::vec![id(d)]),
             SelectionRules {
                 leave_out_unheld: true,
@@ -4122,8 +4148,8 @@ mod tests {
         let selected = select_counted(
             &config,
             &[report(0), report(1)],
-            |_, _| false,
-            |_| None,
+            &|_, _| false,
+            &|_| None,
             &|_: &CommandId| false,
             SelectionRules::default(),
             false,
@@ -4302,8 +4328,8 @@ mod tests {
         let decision = select_counted(
             &config,
             &[report(member, of_member), report(other, held)],
-            |_, _| false,
-            |_| None,
+            &|_, _| false,
+            &|_| None,
             &|_: &CommandId| false,
             SelectionRules::default(),
             false,
@@ -4387,8 +4413,8 @@ mod tests {
         select_counted(
             &config,
             &[report(member, of_member), report(other, of_other)],
-            |command, _| supply && *command == id(d2),
-            |_| None,
+            &|command: &CommandId, _| supply && *command == id(d2),
+            &|_| None,
             &ExecutedInOrder(executed),
             rules,
             rules.decide_nothing,
@@ -4530,8 +4556,8 @@ mod tests {
         let decision = select_counted(
             &config,
             &[report(member, of_member), report(other, of_other)],
-            |_, _| false,
-            |_| None,
+            &|_, _| false,
+            &|_| None,
             &|_: &CommandId| false,
             SelectionRules::default(),
             false,

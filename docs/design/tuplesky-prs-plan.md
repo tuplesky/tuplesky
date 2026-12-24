@@ -3199,6 +3199,14 @@ Another 1,266 lines in the same files, 19%, are not proved and don't need to be:
 - **One fix, from the review.** A pulled command that was decided as nothing, and was new here, joined its keys' path logs, so the next command pre-accepted here could see another path than the leader's until the nothing was retired. It is installed as any other pulled command is now.
 - **Size.** 1,744 lines of proof for 473 lines of code, 3.7 to one.
 
+**Campaigns (Dec 24).** What the voters answered is in `Answers`, what the candidate decided is in `Choice`, and `pick` selects between them.
+- **One decision per ballot.** Once a decision is submitted for binding it never changes, and it is published only after its binding is durable.
+- **Nothing is decided as nothing too early.** Only once the wait has passed or every voter answered, and only over every report within the limit.
+- **Reports.** The pages of a report join to the report that was cut, and a report counts only from the store its voter promised from.
+- **Three small changes.** A page is taken only from the voter whose report it is, as a promise is. A page that names the candidate itself is refused. And reports set aside are put back where they were, so they are no longer copied.
+- **Two fixes, from the review.** A candidate could select from the other voters' reports before its own promise was durable: now it waits for its own report. And what a voter sent from another store than the one it then promises from is dropped and asked for again. A report past the bound counted from any store, and pages from another store kept the right ones out. Neither is known to happen in a daemon: a voter asks the others only once its own promise is durable, and refuses a peer that speaks from another store than its first.
+- **Size.** 3,147 lines of proof for 874 lines of code, 3.6 to one.
+
 **Review boundary:** Ring 2. No change to messages, rows or what the machines emit.
 
 <a id="task-d140"></a>
