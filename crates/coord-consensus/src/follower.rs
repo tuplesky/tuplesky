@@ -4889,12 +4889,7 @@ impl Follower {
                 .record(&command)
                 .expect("committed until executed")
                 .clone();
-            // The row before the payload, as the installation writes them.
-            updates.push(self.dependency_row(&command, &record));
-            updates.extend(nothing_purge(&command, &record));
-            if let Some(payload) = &running.entry.payload {
-                updates.push(payload_write(&self.table, &command, payload).expect("bounded"));
-            }
+            self.pulled_rows(running, &record, &mut updates);
             staged.push((command, record));
         }
         for (command, record) in staged {
@@ -4914,6 +4909,25 @@ impl Follower {
             base: None,
             updates,
         })]
+    }
+
+    /// The rows that make `pulled` durable, committed here as `record`.
+    ///
+    /// The dependency row before the payload: a store refuses a payload row
+    /// put while the command's latest row is a nothing (task-d121), and facts
+    /// pulled over a nothing held here replace it in the same batch.
+    fn pulled_rows(
+        &self,
+        pulled: &PulledEntry,
+        record: &CommandRecord,
+        updates: &mut Vec<StoreUpdate>,
+    ) {
+        let command = pulled.entry.command;
+        updates.push(self.dependency_row(&command, record));
+        updates.extend(nothing_purge(&command, record));
+        if let Some(payload) = &pulled.entry.payload {
+            updates.push(payload_write(&self.table, &command, payload).expect("bounded"));
+        }
     }
 
     /// Install one pulled command into the window `batch` is writing,
@@ -4947,8 +4961,13 @@ impl Follower {
         if is_nothing(&digest) {
             // Decided as nothing: it replaces what is held below COMMIT
             // under facts, payload and all, as a Sync's entry does, and
-            // its batch deletes the payload row (task-d121).
-            self.take_nothing(command);
+            // its batch deletes the payload row (task-d121). A command new
+            // here is left to `install_decided`: made here, it would join
+            // its keys' path logs, as none this replica pre-accepted may
+            // (task-d67).
+            if held.is_some() {
+                self.take_nothing(command);
+            }
         } else if held.is_some_and(|held| held != digest) {
             self.history.served_payloads.remove(&command);
         }
@@ -4976,14 +4995,7 @@ impl Follower {
             .get_or_insert_with(|| (self.alloc.as_mut().expect("booted").allocate(), Vec::new()));
         let barrier = *barrier;
         let record = self.table.record(&command).expect("installed").clone();
-        // The row before the payload: a store refuses a payload row put
-        // while the command's latest row is a nothing (task-d121), and
-        // facts pulled over a nothing held here replace it in this batch.
-        updates.push(self.dependency_row(&command, &record));
-        updates.extend(nothing_purge(&command, &record));
-        if let Some(payload) = &pulled.entry.payload {
-            updates.push(payload_write(&self.table, &command, payload).expect("bounded"));
-        }
+        self.pulled_rows(&pulled, &record, updates);
         self.history.ledger.stage(barrier, command, record);
         self.catch_up.join(pulled, barrier);
         true

@@ -320,36 +320,17 @@ pub(crate) open spec fn differs(
         }
 }
 
-/// The first command that differs in the start of a page is the first in it.
-pub(crate) proof fn lemma_differs_from_the_start(
+/// `found` is what `differs` says of the front of a page after `after` that a
+/// replica takes. What the page has past that is not compared.
+pub(crate) open spec fn differs_in_front(
     since: SinceBoot,
+    after: ExecutionPosition,
     page: Seq<PulledEntry>,
-    len: int,
     executed: ExecutionPosition,
     found: CatchUpDivergence,
-)
-    requires
-        0 <= len <= page.len(),
-        differs(since, page.take(len), executed, found),
-    ensures
-        differs(since, page, executed, found),
-{
-    let start = page.take(len);
-    let i = choose|i: int|
-        0 <= i < start.len() && {
-            let pulled = #[trigger] start[i];
-            &&& pulled.entry.position@ <= executed@
-            &&& since.outcomes@.contains_key(pulled.entry.position)
-            &&& !agrees(since.outcomes@[pulled.entry.position], pulled)
-            &&& agrees_to(since, start.take(i), executed)
-            &&& found == (CatchUpDivergence {
-                command: pulled.entry.command,
-                donor: executed_as(pulled),
-                own: Some(since.outcomes@[pulled.entry.position].1),
-            })
-        };
-    assert(page[i] == start[i]);
-    assert(start.take(i) =~= page.take(i));
+) -> bool {
+    exists|cut: Cut| #[trigger]
+        cuts(after, page, cut) && differs(since, page.take(cut.len as int), executed, found)
 }
 
 /// Every execution kept here that `page` speaks of is as it says, and waits
