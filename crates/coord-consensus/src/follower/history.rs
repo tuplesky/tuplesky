@@ -326,6 +326,16 @@ impl History {
                 FORGET_PER_EXECUTION,
                 history_bound(capacity),
             ),
+            stays_owed(
+                old(self).ledger@.owed + queue_let_go(
+                    old(self).ledger@.queue.push(executed),
+                    waiting.table@,
+                    FORGET_PER_EXECUTION,
+                    history_bound(capacity),
+                ),
+                waiting.table@,
+                final(self).ledger@.owed,
+            ),
     ))]
     pub(super) fn forget(&mut self, executed: CommandId, waiting: &Waiting, capacity: usize) {
         let threshold = capacity.saturating_mul(HISTORY_SWEEP);
@@ -388,6 +398,12 @@ impl History {
                 FORGET_PER_EXECUTION,
                 threshold,
             ),
+            final(self).ledger@.owed == old(self).ledger@.owed + queue_let_go(
+                old(self).ledger@.queue,
+                waiting.table@,
+                FORGET_PER_EXECUTION,
+                threshold,
+            ),
     ))]
     fn forget_in_order(&mut self, waiting: &Waiting, threshold: usize) {
         let gone = take_forgotten(
@@ -406,6 +422,7 @@ impl History {
         #[cfg(verus_keep_ghost)]
         proof_decl! {
             let ghost queue = self.ledger@.queue;
+            let ghost owed = self.ledger@.owed;
         }
         #[cfg_attr(verus_keep_ghost, verus_spec(iter =>
             invariant
@@ -414,6 +431,7 @@ impl History {
                 waiting.inv(),
                 old(self)@.forgetting(waiting.table@, self@, gone@, iter.index()),
                 self.ledger@.queue == queue,
+                self.ledger@.owed == owed,
         ))]
         for c in gone {
             #[cfg(verus_keep_ghost)]
