@@ -12186,6 +12186,47 @@ fn a_report_whose_pages_came_before_a_promise_from_another_store_is_not_counted(
     assert!(same.try_select(usize::MAX, |_, _| false).unwrap().is_some());
 }
 
+/// The candidate's own report comes in no page: one that names it would
+/// count it twice (task-d139).
+#[test]
+fn a_page_that_names_the_candidate_is_refused() {
+    let (mut c, report) = store_campaign();
+    for page in coord_consensus::paginate(&report(0), STORE_A, 64) {
+        assert_eq!(c.page(page), Err(PageError::Inconsistent));
+    }
+    assert_eq!(c.pages_held(), 0);
+    assert_eq!(c.reports().len(), 1);
+}
+
+/// A report page is its voter's own to send, as a promise is (task-d139).
+#[test]
+fn a_page_that_another_voter_sends_is_not_taken() {
+    let b = ballot(1, 1);
+    for (sender, taken) in [(2, 0), (0, 1)] {
+        let mut f = Follower::new(FollowerConfig {
+            identity: identity(1),
+            quorum: quorum(ballot(0, 0)),
+            genesis: ballot(0, 0),
+            frontend: FRONTEND,
+            capacity: 16,
+        });
+        f.step(boot_event(1));
+        for e in durable_events(&f.campaign(b)) {
+            f.step(e);
+        }
+        let report = RecoveryReport {
+            replica: r(0),
+            ballot: b,
+            committed_ballot: ballot(0, 0),
+            entries: Vec::new(),
+        };
+        for page in coord_consensus::paginate(&report, STORE_A, 64) {
+            f.step(peer_event(r(sender), ProtocolMessage::ReportPage(page)));
+        }
+        assert_eq!(f.report_pages_held(), taken, "sent by {sender}");
+    }
+}
+
 /// A Sync entry for `d` at `phase` under `admission`, with no order.
 fn sync_entry(d: CommandId, phase: Phase, admission: Digest32) -> coord_consensus::SyncEntry {
     coord_consensus::SyncEntry {
