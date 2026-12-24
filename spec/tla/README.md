@@ -157,9 +157,10 @@ its history fails too.
   key's tails take a released command's dependencies still known in its
   place (`CommandTable::release`); a demoted record keeps the demoted
   path, and the leader's activation anchors its key at its order's tails
-  (`anchor_all`). `"fast"` runs without storage, the bag, catch-up or
-  restarts (the model's `ASSUME`), which keeps the rule's selection to the
-  live reports.
+  (`anchor_all`). With the bag, the rule reads the reports as sent, as
+  any selection does; a restart rebuilds the key log from the records,
+  and catch-up installs the decided path (task-d135, below). `"fast"`
+  runs without storage's early proposals (the model's `ASSUME`).
 - With `"wipe"` (task-d134 step 2, part 6), one voter may lose its storage
   and start again empty under its own identity, from a new store
   (`WipeVoter`), which design Section 5.4 rules out; and the peer store
@@ -289,7 +290,10 @@ for the bounds; Apalache 0.63.0). CI's runner has 4 cores too.
 | `bag`: `Env` {bag}, task-d125 on, ballots 0-2, 14 steps (a campaign takes a step for each promise and one to select) | pr | holds | 2.20M | 171 s |
 | Bag scripts: a selection reading a report older than its reporter (`stale-report`) or as sent where its reporter's live record differs (`saved-report`), a promise whose report it never reads (`lost-report`), a candidate's crash before its selection (`crashed-candidate`), a page its donor never served because a crash took the undurable execution (`stale-page`) and one it served after a durable execution and a crash (`durable-page`) | pr | holds | 4 to 10 | 1 to 2 s each |
 | `fast`: `Env` {fast}, task-d125 on, 2 commands, ballots 0-2, 11 steps | pr | holds (`Safety`, `Progress`) | 0.74M | 196 s |
-| `find-pf`: `fast`'s bound with the possible-fast rule off (`FixesOff` {"pf"}) | pr | violates `Safety` (a fast decision re-proposed, found unaided) | 733 when found | 2 s |
+| `fast-bag`: `Env` {fast, bag}, task-d125 on, 2 commands, ballots 0-2, 12 steps | pr | holds | 0.78M | 175 s |
+| `fast-catchup`: as `fast`, with catch-up | pr | holds | 0.83M | 242 s |
+| Fast-path scripts for task-d135: a fast decision recovered from reports as sent (`fast-bag-kept`), a follower's and the leader's restart after it (`fast-restarted`), a voter that never saw it catching it up (`fast-caught-up`), and that catch-up crashed before its window batch was durable (`fast-caught-lost`) or after, with its execution lost twice (`fast-caught-kept`), and a window of two commands durable as one batch (`fast-window-shared`), with no second window before the first has run (`fast-window-split`), and with a COMMIT held in memory (`fast-window-live`) | pr | run to their end | 6 to 22 | 1 s each |
+| `find-pf`: `fast`'s bound with the possible-fast rule off (`FixesOff` {"pf"}) | pr | violates `Safety` (a fast decision re-proposed, found unaided) | 599 when found | 1 s |
 | Fast-path scripts: a fast decision kept (`fast-kept`) and lost without the rule (`fast-lost`), two pre-acceptances out of order adopted in the member's order (`fast-reordered`); Astra's round 1 on #432: a kept pre-acceptance demoted (`pre-demoted`), an empty takeover (`empty-takeover`), a fast decision committed only where adopted (`fast-commit-adopted`), a duplicate synchronization (`duplicate-sync`) | pr | violates `Safety` for `fast-lost`; the others run to their end | 5 to 10 | 1 s each |
 | `find-d71`: `fast`'s bound with task-d71's two exceptions to the order check off (`FixesOff` {"d71"}) | weekly | holds | 742,643 | 192 s |
 | `find-d78`: `fast`'s bound with task-d78's stop at a COMMIT entry off (`FixesOff` {"d78"}) | weekly | holds | 742,643 | 206 s |
@@ -302,7 +306,7 @@ for the bounds; Apalache 0.63.0). CI's runner has 4 cores too.
 | `reads`: `Env` {reads}, task-d125 on, 2 commands, ballots 0-2, 11 steps | pr | holds (`Safety` with `ReadsSeeAnswered`, `Progress`) | 1.18M | 148 s |
 | `find-index`: `deep`'s bound with `Env` {reads} and the read barrier's wait for its index off (`FixesOff` {"index"}) | pr | violates `Safety` (a leader answers before executing a command a follower executed, found unaided in 9 steps) | 0.04M when found | 7 s |
 | Read scripts: a read at a deposed leader, with the confirmation round (`stale-read-on`, never confirmed) and without it (`stale-read-off`), and at the current leader (`current-read`); Astra's round 1 on #436: no index before the leader proposes (`read-index`), a confirming voter synchronized (`confirm-synced`), no answer after the ballot is lost (`answer-deposed`); round 2: a re-proposal's index (`read-reproposed`) | pr | holds; violates `Safety`; holds otherwise | 6 to 20 | 1 s each |
-| Storage scripts: the early send at three voters (`early-three`) and five with the leader's crash after the third adoption (`early-five`), the hold off and on (`hold-off`, `hold-on`), an execution lost ahead of its durability (`behind`), a crash losing a caught-up execution under a Sync row's commit (`caught-crash`), a crash after installing a Sync (`behind-late`, `commit-late`), a takeover's re-proposal (`takeover-early`, `takeover-executed`) | pr | holds; violates `ExecutedDecidedAtEnd` / holds; holds otherwise | 10 to 16 | 1 s each |
+| Storage scripts: the early send at three voters (`early-three`) and five with the leader's crash after the third adoption (`early-five`), the hold off and on (`hold-off`, `hold-on`), an execution lost ahead of its durability (`behind`), a crash losing a caught-up execution under a Sync row's commit (`caught-crash`), and a reloaded caught-up row crashed again (`caught-twice`) or pulled again first (`caught-repulled`), a crash after installing a Sync (`behind-late`, `commit-late`), a takeover's re-proposal (`takeover-early`, `takeover-executed`) | pr | holds; violates `ExecutedDecidedAtEnd` / holds; holds otherwise | 10 to 16 | 1 s each |
 | `find-d77`: `deep` with task-d77's carry off | pr | violates `NoReproposalOfDecided` (task-d77's shape, found unaided) | 0.91M when found | 21 s |
 | Calibration scripts: task-d77 (`d77-off`, `-on`), task-d80 pending (`d80-off`, `-on`, `-off-check`) and held (`d80-held-off`, `-on`), task-d33 (`d33-off`, `-on`) | pr | violates `NoReproposalOfDecided` / holds; violates `NoReproposalOfDecided` / holds / holds, refused; violates `XStillCommitted` / holds; violates `NoIncompatible` / holds | 14 to 27 | 1 to 2 s each |
 | `short`: task-d125 on, ballots 0-3, 12 steps | weekly | holds | 5.21M | 415 s |
@@ -321,6 +325,9 @@ for the bounds; Apalache 0.63.0). CI's runner has 4 cores too.
 | `storage-five`: `Env` {storage, early} at five voters (every follower gets early copies), ballots 0-1, a crash, 11 steps | weekly | holds | 3.87M | 1,408 s on CI (weekly run, Dec 21) |
 | `bag-storage`: `Env` {storage, bag}, with catch-up, a crash, ballots 0-2, 14 steps | weekly | holds | 7.59M (13.62M before a page carried only the donor's durable prefix, #430) | 736 s locally |
 | `fast-deep`: as `fast`, 12 steps | weekly | holds | 1.73M | 437 s |
+| `fast-restarts`: as `fast`, with a restart | weekly | holds | 2.64M | 793 s |
+| `fast-storage`: `Env` {fast, storage}, with catch-up and a crash | weekly | holds | 2.01M | 637 s |
+| `fast-payload`: `Env` {fast, payload} | weekly | holds | measuring | |
 | `reads-deep`: as `reads`, 13 steps | weekly | holds | 6.72M | 789 s |
 
 The runs with task-d121's rule on reach exactly the states the runs with it
@@ -603,6 +610,111 @@ model's new branches still cost Apalache about a fifth on the seed
 scripts. Of the calibration table's 28 fast-path seeds, one is
 represented, five are not reached and 22 are left to the Rust replay
 (see Calibration).
+
+### The fast path as the simulator runs it (task-d135)
+
+Every row of `protocol_sim.rs` runs the fast path with crashes, its
+promises are a voter's own, its followers catch up, and a crash loses
+what was not durable. task-d135 checks its traces against the model, so
+`"fast"` takes the bag, restarts, catch-up and storage as the code does,
+and what the first traces showed it lacked.
+- **The bag.** The selection's operators take their source as any
+  selection does: the live records (`CampaignFast`, `Progress`) or the
+  reports as sent (`Select`, which runs the rule over `rep[b]`, with each
+  report carrying the reporter's paths). `fast-bag-kept` is `fast-kept`
+  with one promise at a time.
+- **Restarts.** `CommandTable::restore` rebuilds a key's index from the
+  records: its latest is the highest command no other record depends on,
+  and its log resumes at that command's path, with nothing pending and no
+  position. A leader that restarts comes back as a follower, deposed from
+  its ballots, so it learns nothing more there (`LeadsAt`). In
+  `fast-restarted` node 1 restarts after a fast decision and its log
+  resumes at command 1's path; node 0 then restarts and is deposed.
+- **Catch-up.** A command caught up takes the decided path (`adopt`), and
+  one new here becomes its key's latest outside the log's suffix
+  (`initialize_installed`, `PathLog::install`). With `"fast"` a page's
+  commands install at COMMIT and execute after (`install_pulled`, then
+  the materializer), as the traces show. In `fast-caught-up` node 2, which
+  never saw command 1, catches it up from node 0 and executes it.
+- **Storage.** A caught-up record is a row at COMMIT once its window
+  batch is durable, and the voter executes it only then (`install_pulled`,
+  `next_executable`; `cwin`, `WindowDurable`). A window's commands share
+  one batch (`install_catch_up`), durable all at once, and the next
+  window starts only once every command of the last one has run (Astra on
+  #441, rounds 2 and 3). A crash before that takes the records back to
+  what catch-up replaced, with their paths (`priorPath`, `prior`'s
+  companion); a crash after it keeps the rows and loses only an execution
+  not yet durable, and so does every crash after it until the execution
+  is durable. A page's next command is the first catch-up has not
+  installed, whatever record the voter holds: a COMMIT it held only in
+  memory is written in the window's batch too. Without `"fast"` too, a row
+  one restart reloaded is durable (`Restored`), however often it is
+  pulled again: a later crash does not take it back (Astra on #441,
+  round 4). Without `"fast"` catch-up installs and
+  executes in one step, so a lost execution of a caught-up command comes
+  back either way (Astra on #441). In `fast-caught-lost` node 2 crashes
+  before its window batch is durable: no record, no path, an empty key
+  log. In `fast-caught-kept` the batch is durable and node 2 executes
+  command 1 before it crashes, twice: the row comes back at COMMIT under
+  the decided path, unexecuted, both times. In `fast-window-shared` node 2
+  catches up commands 1 and 2 in one window and crashes after executing
+  only 1: both rows come back. In `fast-window-split` the batch lands
+  after command 1 alone, and command 2 waits until 1 has run. In
+  `fast-window-live` node 2 committed command 1 itself before the window
+  pulled it with 2: both rows come back. Storage's early proposals stay out of
+  `"fast"`.
+- **A payload's timing** (`Env`'s `"payload"`). Every voter is sent the
+  submission, and a client presents it again, so a follower synchronized
+  at b pre-accepts a command whenever its payload arrives: before the leader proposes it,
+  long after, or while promised past its Sync. Its acknowledgement counts
+  only for the ballot it is promised and synchronized at; one sent before
+  the proposal is held, and the proposal counts it if it is alike
+  (`Leader::hold_vote`). A leader proposes no command it holds a record
+  of, as a selection may have re-proposed one whose payload reached a
+  follower first (`CommandTable::initialize` refuses it).
+- **What arrived during a campaign** (with `"payload"`, which lets a
+  candidate pre-accept after its report). The candidate's activation
+  re-proposes, after the selection's re-proposals and chained in identity
+  order, what it pre-accepted after its own report and no entry or
+  re-proposal names (`Follower::into_recovered`'s `arrived`).
+
+It is a part of its own because it multiplies the fast path's
+interleavings: `fast` with it passed its 20 minutes, so `fast-payload`
+runs it weekly, and every trace check takes it. `fast`, `bag`, `restarts`,
+`storage` and `deep` reach the states they did (742,643, 2,197,456,
+9,408,724, 3,529,292 and 4,259,286): the other changes act only with
+`"fast"`'s restarts, catch-up or storage.
+
+### Checking a simulator trace (task-d135)
+
+With `PROTOCOL_SIM_MODEL_TRACE` naming a file, `protocol_sim.rs` writes
+what the model sees of each voter after each transition that changed it:
+its promise and synchronized ballot, its executed order and how much of
+it is durable, and its records below execution with their phase and
+dependencies; then the run's fault and heal counters.
+`scripts/ci/sim_trace.py check TRACE` numbers the commands in identity
+order (the order the code chains re-proposals in), maps a ballot to
+`number * N + leader`, and has TLC replay the trace on `TraceCheck.tla`:
+the model must reach each line in turn, with a few steps between two
+lines that stay on the way from one to the next. A voter restarts only
+where the run crashed it: the restart writes a boot line after the
+crash, and the crash is spent there, on the boot's own line, or on a line
+of its own, as it was, when the boot changed nothing the model sees
+(Astra on #441, round 2). A line is reached only once its crashes are
+spent, so hidden steps can come before an unchanged boot's restart,
+among them a catch-up install that leaves its voter's view as it was (a
+COMMIT it held already, written in the window's batch; Astra on #441,
+round 5). A voter down on a line, crashed before it and not booted yet,
+takes no step until its restart, however many lines later: no page or
+durable write reaches it while it is down (rounds 6 and 7). `--explain N` prints a behaviour reaching
+line N, and succeeds only when there is one. A
+full-length run is too large for TLC (60 commands and some 50 ballots
+check at about 40 states a second), so the checks take shortened runs
+(`PROTOCOL_SIM_SCALE=commands,steps`). The model's walks over
+dependencies are unrolled for four commands (`KBound`), so the checker
+takes a trace of at most four, and only one that ends with its counters
+line: a file cut short is not a run (`--prefix` checks one anyway, to
+debug). Each refusal so far was a gap in the model, closed above.
 
 ### A wipe and the peer store (task-d134 step 2, part 6)
 
