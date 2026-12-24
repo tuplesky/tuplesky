@@ -3227,7 +3227,8 @@ Another 1,266 lines in the same files, 19%, are not proved and don't need to be:
 - **No held proposal is overlooked**, if the table notes each change that one waits for. A proposal is held only where it can be adopted later.
 - **One fix.** An adoption counted as durable once any batch with an adoption of the same command was. A batch of the ballot before could still be in flight when the command was adopted again, and the frontier then committed it here before its own row was on disk. The leader had committed it, so nothing was decided wrongly. Only the adoption's own batch counts now.
 - **A seed moved.** The pinned seed 2135 of task-d121 no longer reaches its moment with that fix. Seed 5156 reaches it with and without, and the two tests use it now.
-- **Size.** 1,464 lines of proof for 320 lines of code, 4.6 to one. 25 more lines of the file have no proof.
+- **A second fix, from the review.** A voter that decided a command stops when its leader proposes the opposite: nothing instead of facts, or facts instead of nothing. Once the command had executed and the table had retired it, a duplicate proposal was answered like the first one as long as the adoption was still kept. It stops now, and a test has the case.
+- **Size.** 1,530 lines of proof for 317 lines of code, 4.8 to one. 25 more lines of the file have no proof.
 
 **Review boundary:** Ring 2. No change to messages or rows, nor to what the machines emit beyond the fixes above.
 

@@ -6607,6 +6607,11 @@ impl Follower {
         }
         let mut arrival = self.arrival_of(&proposal);
         if arrival == Arrival::Adopted {
+            // What was read of a retired command has said that this is no
+            // second decision of it.
+            if self.campaign.is_none() {
+                self.executed_rows.remove(&command);
+            }
             // Duplicate proposal: converges without change -- except that
             // the leader sends a proposal again only when it has no vote
             // from this replica for it (task-d07). An acknowledgement that

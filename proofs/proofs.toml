@@ -5398,8 +5398,8 @@ name = "adoption-sweep-keeps-the-index"
 what = "a sweep leaves forgotten commands offered to the frontier"
 crate = "coord-consensus"
 file = "follower/adoption.rs"
-old = "kept.contains_key(&named.1) }),"
-new = "kept.contains_key(&named.1) || named.0 == 0 }),"
+old = "        keep_naming(&mut self.ready, &self.by_command);\n"
+new = ""
 fails = ["follower::adoption::Adoptions::sweep"]
 
 [[mutant]]
@@ -5567,6 +5567,15 @@ crate = "coord-consensus"
 file = "follower/adoption.rs"
 old = "            && (nothing || is_nothing(&accepted))\n"
 new = "            && nothing\n"
+fails = ["follower::adoption::arrive"]
+
+[[mutant]]
+name = "arrival-replays-a-retired-contradiction"
+what = "a duplicate proposal of nothing is answered as adopted, where the command was executed under facts and retired (Astra on #451)"
+crate = "coord-consensus"
+file = "follower/adoption.rs"
+old = "                if held != proposal.admission && (nothing || is_nothing(&held)) =>\n            {\n                Arrival::Contradicts(held)"
+new = "                if !known && held != proposal.admission && (nothing || is_nothing(&held)) =>\n            {\n                Arrival::Contradicts(held)"
 fails = ["follower::adoption::arrive"]
 
 [[mutant]]

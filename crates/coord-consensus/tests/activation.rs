@@ -13915,6 +13915,52 @@ fn a_duplicate_nothing_proposal_of_an_adopted_commit_stops() {
     assert_eq!(cluster.nodes[1].follower().halted(), Some(d));
 }
 
+/// The same once the command executed and the full table retired it, while
+/// its adoption and payload are still kept: the duplicate is no less a second
+/// decision (Astra on #451).
+#[test]
+fn a_duplicate_nothing_proposal_of_a_retired_adoption_stops() {
+    let mut cluster = Cluster::new(17);
+    let mut submitted = Vec::new();
+    for n in 0..48u8 {
+        submitted.push(cluster.admit(u64::from(n) + 1, n));
+        cluster.settle();
+    }
+    let follower = cluster.nodes[1].follower();
+    let d = submitted
+        .iter()
+        .copied()
+        .find(|c| {
+            follower.table().record(c).is_none()
+                && follower.table().phase_of(c) == Some(Phase::Executed)
+                && follower.payload(c).is_some()
+        })
+        .expect("a retired command whose payload is kept");
+    let facts = facts_of(&cluster.nodes[1], &d).expect("its payload");
+    // The leader's own proposal again is answered as it was.
+    propose(&mut cluster, ballot(0, 0), d, facts);
+    assert_eq!(cluster.nodes[1].follower_mut().take_rejections(), vec![]);
+    assert_eq!(cluster.nodes[1].follower().halted(), None);
+    propose(
+        &mut cluster,
+        ballot(0, 0),
+        d,
+        coord_consensus::NOTHING_ADMISSION,
+    );
+    let rejections = cluster.nodes[1].follower_mut().take_rejections();
+    assert!(
+        rejections.iter().any(|r| matches!(
+            r,
+            FollowerRejection::IncompatibleAdmission { command, held, selected }
+                if *command == d
+                    && *held == facts
+                    && *selected == coord_consensus::NOTHING_ADMISSION
+        )),
+        "{rejections:?}"
+    );
+    assert_eq!(cluster.nodes[1].follower().halted(), Some(d));
+}
+
 /// task-d121, C2: facts proposed over a nothing held below COMMIT, with
 /// their payload relayed in the proposal, rebind on that copy, as on a
 /// `PayloadResponse`, and nothing is left missing (Astra on #327).

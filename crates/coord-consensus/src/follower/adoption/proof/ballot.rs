@@ -4,8 +4,9 @@
 use coord_types::identity::Digest32;
 
 use super::*;
-use crate::commands::InitError;
+use crate::catch_up::proof::installs;
 use crate::commands::proof::{expecting, followed_all, retiring};
+use crate::commands::{CommandRecord, InitError};
 use crate::leader::Proposal;
 use crate::leader::proposals::proof::{Led, Move, Proposed, is_reign, lemma_reign};
 
@@ -125,12 +126,14 @@ pub ghost enum Turn {
     Commits { through: u64 },
     Forgets { c: CommandId },
     Sweeps,
+    /// Catch-up installs `c`, as a peer executed it.
+    Installs { c: CommandId, digest: Digest32, decided: CommandRecord, keys: Seq<Vec<u8>> },
     /// Anything else that the table does.
     Steps(Step),
 }
 
 /// The proposal `p` comes from where proposals may come from.
-pub open spec fn turns(
+pub(crate) open spec fn turns(
     before: Following,
     by: Turn,
     after: Following,
@@ -163,6 +166,10 @@ pub open spec fn turns(
             adopted: before.adopted.sweep(before.table),
             ..before
         }),
+        Turn::Installs { c, digest, decided, keys } => {
+            &&& after == (Following { table: after.table, ..before })
+            &&& installs(before.table, after.table, c, digest, decided, keys)
+        },
         Turn::Steps(step) => {
             &&& after == (Following { table: after.table, ..before })
             &&& steps(before.table, step, after.table)
@@ -195,7 +202,7 @@ impl Following {
     }
 }
 
-pub open spec fn turned_at(
+pub(crate) open spec fn turned_at(
     run: Seq<Following>,
     by: Seq<Turn>,
     i: int,
@@ -206,7 +213,7 @@ pub open spec fn turned_at(
 
 /// The states of a follower from the start of a ballot, where it has adopted
 /// nothing or what a restart restored, which has no number.
-pub open spec fn is_following(
+pub(crate) open spec fn is_following(
     run: Seq<Following>,
     by: Seq<Turn>,
     comes: spec_fn(FastAck) -> bool,
@@ -271,6 +278,31 @@ proof fn lemma_turn(before: Following, by: Turn, after: Following, comes: spec_f
                 after.taken[c].admission,
             ) by {
                 lemma_commits_all(before.table, after.table, gone, c);
+            }
+        },
+        Turn::Installs { c: installed, .. } => {
+            assert forall|c: CommandId| #[trigger]
+                after.adopted.held.contains_key(c)
+                    && after.adopted.held[c].seqnum is Some implies is_taken_as(
+                after.table,
+                c,
+                after.taken[c].deps@,
+                after.taken[c].admission,
+            ) by {
+                if c != installed {
+                    assert(after.table.phase_of(c) == before.table.phase_of(c));
+                }
+            }
+            assert(after.adopted.offers(after.table)) by {
+                assert forall|c: CommandId| #[trigger]
+                    after.adopted.held.contains_key(c) && !after.table.has_reached(
+                        c,
+                        Phase::Commit,
+                    ) implies !before.table.has_reached(c, Phase::Commit) by {
+                    if c != installed {
+                        assert(after.table.phase_of(c) == before.table.phase_of(c));
+                    }
+                }
             }
         },
         Turn::Steps(step) => {
@@ -405,7 +437,7 @@ proof fn lemma_covered(reign: Seq<Led>, moves: Seq<Move>, j: int, through: u64, 
 /// What a follower commits up to the frontier `through` that its leader gave
 /// at `j`, the leader had committed. It is committed here after the
 /// dependencies and by the facts that the leader proposed.
-pub proof fn theorem_the_frontier_commits_what_the_leader_did(
+pub(crate) proof fn theorem_the_frontier_commits_what_the_leader_did(
     reign: Seq<Led>,
     moves: Seq<Move>,
     j: int,

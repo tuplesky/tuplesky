@@ -317,18 +317,21 @@ pub open spec fn arrival(
         p.admission,
     ) {
         Arrival::Contradicts(held->0)
-    } else if adopted.held.contains_key(c) {
-        Arrival::Adopted
     } else if is_retired_in(table, c) {
+        let known = adopted.held.contains_key(c);
         match retired {
             RetiredFacts::Unread => Arrival::Unread,
-            RetiredFacts::Under(facts) => if contradict(facts, p.admission) {
-                Arrival::Contradicts(facts)
+            RetiredFacts::Under(facts) if contradict(facts, p.admission) => Arrival::Contradicts(
+                facts,
+            ),
+            _ => if known {
+                Arrival::Adopted
             } else {
                 Arrival::Decided
             },
-            RetiredFacts::WithoutRow => Arrival::Decided,
         }
+    } else if adopted.held.contains_key(c) {
+        Arrival::Adopted
     } else if !table.initialized(c) || held == Some(p.admission) || p.admission
         == NOTHING_ADMISSION {
         Arrival::Held { replaces: None }
@@ -360,6 +363,46 @@ pub proof fn theorem_what_is_held_can_be_adopted(
         table.has_reached(p.command, Phase::Commit) ==> table.records[p.command].payload == Some(
             p.admission,
         ),
+{
+}
+
+/// What the command of a proposal was decided under here, as far as it is
+/// known: by its record, or by what was read of it once it was retired.
+pub open spec fn decided_under(table: Table, c: CommandId, retired: RetiredFacts) -> Option<
+    Digest32,
+> {
+    if table.initialized(c) && table.has_reached(c, Phase::Commit) {
+        table.records[c].payload
+    } else {
+        match retired {
+            RetiredFacts::Under(facts) if is_retired_in(table, c) => Some(facts),
+            _ => None,
+        }
+    }
+}
+
+/// A nothing against facts, either way round, stops the replica whenever the
+/// command is decided here, whether or not it is adopted, and retired or not.
+/// Where what a retired command was decided under is still to be read, the
+/// proposal waits for that.
+pub proof fn theorem_a_second_decision_stops(
+    table: Table,
+    adopted: Adopted,
+    p: FastAck,
+    named: bool,
+    retired: RetiredFacts,
+)
+    requires
+        table.is_sound(),
+    ensures
+        ({
+            let met = arrival(table, adopted, p, named, retired);
+            let held = decided_under(table, p.command, retired);
+            &&& held is Some && contradict(held->0, p.admission) ==> met == Arrival::Contradicts(
+                held->0,
+            )
+            &&& is_retired_in(table, p.command) && retired is Unread ==> met is Unread
+        }),
 {
 }
 

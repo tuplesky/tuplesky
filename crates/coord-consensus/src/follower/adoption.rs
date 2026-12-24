@@ -18,8 +18,8 @@ use super::install::{RetiredFacts, Waiters, add_all, has_reached};
 #[cfg(verus_keep_ghost)]
 use crate::commands::NOTHING_ADMISSION;
 use crate::commands::{CommandTable, copied_deps, is_nothing};
-use crate::forgetting::keep_unforgotten_indexed;
-use crate::index::{CommandMap, keep_in_set};
+use crate::forgetting::{keep_naming, keep_unforgotten_indexed};
+use crate::index::CommandMap;
 use crate::nothing::take_nothing;
 use crate::phase::Phase;
 use crate::rows::PayloadRecordV1;
@@ -243,12 +243,7 @@ impl Adoptions {
     ))]
     pub(super) fn sweep(&mut self, table: &CommandTable) {
         keep_unforgotten_indexed(&mut self.by_command, table);
-        let kept = &self.by_command;
-        keep_in_set(
-            &mut self.ready,
-            specified!((r: bool => ensures r == kept@.contains_key(named.1))
-                |named: &(u64, CommandId)| -> bool { kept.contains_key(&named.1) }),
-        );
+        keep_naming(&mut self.ready, &self.by_command);
         #[cfg(verus_keep_ghost)]
         proof! {
             assert(self@.held =~= old(self)@.sweep(table@).held);
@@ -509,7 +504,8 @@ pub enum Arrival {
 /// facts either way round is a second decision of one command, and it is seen
 /// before anything is acknowledged again, a duplicate of an adoption included:
 /// replayed, the acknowledgement reported the old facts and the replica went
-/// on executing them (Astra on #327).
+/// on executing them (Astra on #327). That stays so once the command is
+/// retired, for its adoption is kept longer than its record (Astra on #451).
 #[cfg_attr(verus_keep_ghost, verus_spec(r =>
     requires
         table.inv(),
@@ -537,9 +533,7 @@ pub(super) fn arrive(
             return Arrival::Contradicts(accepted);
         }
     }
-    if adopted.contains(&command) {
-        return Arrival::Adopted;
-    }
+    let known = adopted.contains(&command);
     if is_retired(table, &command) {
         return match retired {
             RetiredFacts::Unread => Arrival::Unread,
@@ -548,8 +542,12 @@ pub(super) fn arrive(
             {
                 Arrival::Contradicts(held)
             }
+            _ if known => Arrival::Adopted,
             RetiredFacts::Under(_) | RetiredFacts::WithoutRow => Arrival::Decided,
         };
+    }
+    if known {
+        return Arrival::Adopted;
     }
     match accepted {
         Some(accepted) if accepted != proposal.admission && !nothing => {

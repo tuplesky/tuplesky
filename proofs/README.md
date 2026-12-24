@@ -835,9 +835,12 @@ in `follower/adoption.rs`.
   other facts, or acknowledged it under others and the Sync doesn't name the proposal's, the
   proposal is refused (`theorem_other_facts_are_refused`), unless the command is adopted: a
   proposal of that is answered as the adoption was. If one of the two facts is a nothing and
-  the command is decided, the replica stops, adopted or not.
-- **When it is adopted** (`may_adopt`). The payload is here, under the proposal's facts, and
-  every dependency is accepted here. A nothing needs only the dependencies.
+  the command is decided, the replica stops, adopted or not, and retired or not
+  (`theorem_a_second_decision_stops`). Where what a retired command was executed under is
+  still to be read, the proposal waits for that.
+- **When its adoption is tried** (`may_adopt`). A payload of the command is here, the record
+  isn't below COMMIT under other facts, and every dependency is accepted here. A nothing
+  needs only the dependencies.
 - **No proposal is overlooked** (`ready`). Every held proposal that can be adopted now is
   returned, and each other one waits under a command that it needs. The premise is that
   each one is among those to look at, or waits under what it needs or under something that
@@ -860,8 +863,9 @@ in `follower/adoption.rs`.
 The theorem is over a run of the follower's adoptions and command table, and a run of the
 leader's proposals and table. Its premises are these. Every proposal adopted is one that the
 leader made, with the same number, dependencies and facts, and the frontier is the
-leader's. No other step of the follower takes an adopted command that isn't decided back
-from ACCEPT, to other facts or to other dependencies (`unsettles`).
+leader's. Catch-up installs a command as a whole, in one turn that leaves it committed. No
+other step of the follower takes an adopted command that isn't decided back from ACCEPT, to
+other facts or to other dependencies (`unsettles`).
 
 Not covered:
 
@@ -872,6 +876,9 @@ Not covered:
 - **What the table notes** (`take_moved`): that every change that a held proposal waits for
   is among the commands it returns. A debug build checks after each pass that no held
   proposal could be adopted.
+- **That the payload held is of the record's facts.** An adoption is tried where a payload
+  of the command is held and taken by the record's facts, which are the proposal's. That the
+  two are of the same facts is what `Follower` keeps when it takes a payload.
 - **What an acknowledgement rests on**: the rows in the adoption's batch, and that the
   acknowledgement and the vote wait for it.
 - **That the leader committed after the dependencies it proposed.** The theorem says that it
