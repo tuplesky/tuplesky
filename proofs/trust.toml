@@ -391,12 +391,6 @@ install_decided = "old(table).inv(), old(table)@.has_room(), !old(table)@.execut
 
 [[trust]]
 file = "crates/coord-consensus/src/catch_up/proof.rs"
-kind = "external_body"
-names = ["ExCatchUpPaths"]
-why = "the counters of the paths a page took, which no proof reads"
-
-[[trust]]
-file = "crates/coord-consensus/src/catch_up/proof.rs"
 kind = "external_type_specification"
 names = ["OwnExecution", "SinceBoot", "CatchUpEntry", "DonorExecution", "CatchUpDivergence", "PulledEntry", "CatchUpPaths", "CatchUp", "PageRefusal", "PagePlace", "Cut", "PageTaken", "Checked", "Unfit", "Judged"]
 why = "what is pulled from a donor, what waits for one to confirm it, and what becomes of either, as they are declared"
