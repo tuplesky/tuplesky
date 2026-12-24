@@ -3211,9 +3211,9 @@ Another 1,266 lines in the same files, 19%, are not proved and don't need to be:
 - **A committed entry could stay accepted.** A COMMIT entry was installed as soon as its dependencies were accepted, and committed only if they were committed too. If one of them had its own COMMIT entry still waiting for a payload, nothing committed the first one later: a leader doesn't propose what it executed. It stayed until catch-up brought its decision. It now waits for that entry, and a test has the case.
 - **A released command could take another's retry key along.** If two commands came under one retry key, dropping the one that was presented first unbound the key from the other. It now stays bound.
 - **The plan takes one pass over the entries**, where it took one for each command proposed again: 4 ms instead of 240 ms for a selection of 1,600 entries. On 200,000 random selections it is the plan that it was.
-- **Size.** 5,156 lines of proof for 906 lines of code, 5.7 to one.
+- **Size.** 5,273 lines of proof for 907 lines of code, 5.8 to one.
 
-**Review boundary:** Ring 2. No change to messages, rows or what the machines emit.
+**Review boundary:** Ring 2. No change to messages or rows, nor to what the machines emit beyond the fixes above.
 
 <a id="task-d140"></a>
 ### task-d140: Verify the runtime, the collector and the storage boundary in Verus

@@ -676,8 +676,8 @@ limit.
   bind a ballot that can't win, and ask voters for payloads it no
   longer needs. The simulator binds such a ballot with the rule on
   (seeds 20/5/755 and 20/3/704, held by the payload wait) and with it
-  off (19/3/2427, held by its own durable write; 19/5/928 and
-  23/5/558, not traced). That is wasted work and traffic, not a safety
+  off (19/5/928, held by the payload wait, and 23/5/558, held by its
+  own durable write). That is wasted work and traffic, not a safety
   issue: the later leader goes on serving. Ending the wait on a later
   ballot is planned for beta.
 

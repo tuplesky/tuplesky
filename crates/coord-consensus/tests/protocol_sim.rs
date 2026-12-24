@@ -2211,7 +2211,7 @@ impl Sim {
                 // held past a later ballot that a quorum durably promised
                 // and that decided the command, by its payload wait
                 // (seeds 20/5/755 and 20/3/704, rule on) or by its own
-                // durable write (19/3/2427, traced rule off). It can't
+                // durable write (23/5/558, traced rule off). It can't
                 // have what it proposes accepted by a quorum, and is
                 // counted instead (`Stats::superseded_binds`).
                 let executed: BTreeSet<CommandId> = node.executed.iter().copied().collect();
@@ -7449,6 +7449,11 @@ fn seeds_755_and_704_bind_a_superseded_selection_under_the_rule() {
 /// same superseded bind, under either fence. Each fails the oracle at
 /// selection time on the carry before this check, and passes every other
 /// oracle with it.
+///
+/// In 928 the payload wait holds the bind of b2/0 past b3/1's decision. In
+/// 558 node 3's own durable write does: its last payload comes at step 1151,
+/// and its Sync of b17/3 reaches node 2 at step 1161. b18/0 has decided `1083`
+/// by step 1162, and the selection is durable at step 1168 (traced).
 #[test]
 fn seeds_928_and_558_bind_a_superseded_selection_without_the_rule() {
     let runs = [
@@ -7469,33 +7474,6 @@ fn seeds_928_and_558_bind_a_superseded_selection_without_the_rule() {
                 "seed {seed}, {fence:?}: {stats:?}"
             );
         }
-    }
-}
-
-/// Seed 19/3/2427 (half the acknowledgements to a follower lost, catch-up
-/// off, fence off; the 6,000-seed sweep of row 19 on #312): node 0 binds
-/// b14/0 from reports that predate b17/2's decision of a command it
-/// re-proposes. Its payload wait ends at step 1417, and its Sync reaches
-/// node 1 at step 1440, but its own write of the selection is durable only at
-/// step 1599, after b17/2 has decided the command (node 2 executes it at
-/// step 1591): the durable write, not the payload wait, holds the bind
-/// (traced with the rule off). Without this check the oracle fails it at selection time
-/// ("node 0 bound b14/0 re-proposing 8ffb, decided after [34c5,3a38]
-/// (executed by node 2 at 15)"), with the rule off and on. With it, the
-/// bind is counted as superseded and the run passes every other oracle
-/// and heals.
-#[test]
-fn seed_2427_binds_a_superseded_selection_with_the_rule_off_or_on() {
-    for rule in [false, true] {
-        let knobs = Knobs {
-            decide_nothing: Some(rule),
-            peer_ack_loss: 500_000,
-            fence: Fence::Off,
-            ..Knobs::row(19)
-        };
-        let stats = run_knobs(3, knobs, 2427, Some(false)).unwrap();
-        assert!(stats.superseded_binds > 0, "rule {rule}: {stats:?}");
-        assert!(stats.healed, "rule {rule}: {stats:?}");
     }
 }
 
