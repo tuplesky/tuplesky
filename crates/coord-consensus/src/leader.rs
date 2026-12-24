@@ -1930,7 +1930,7 @@ impl Leader {
     /// passes over them as it would have from the start.
     #[cfg(debug_assertions)]
     fn check_release_from(&self) {
-        for (seqnum, p) in self.history.proposals.unsettled_from(0) {
+        for (seqnum, p) in self.history.proposals.unsettled() {
             if seqnum >= self.release_from {
                 break;
             }

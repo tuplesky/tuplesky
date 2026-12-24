@@ -770,6 +770,7 @@ impl Proposals {
 /// they change nothing here.
 impl Proposals {
     /// The proposals by command, for the checks of what is kept.
+    #[cfg(debug_assertions)]
     pub(super) const fn by_command(&self) -> &CommandMap<Proposal> {
         &self.by_command
     }
@@ -779,11 +780,11 @@ impl Proposals {
         self.by_command.values()
     }
 
-    /// The unsettled proposals, in the leader's order, from the number
-    /// `from` on.
-    pub(super) fn unsettled_from(&self, from: u64) -> impl Iterator<Item = (u64, &Proposal)> {
+    /// The unsettled proposals, in the leader's order.
+    #[cfg(debug_assertions)]
+    pub(super) fn unsettled(&self) -> impl Iterator<Item = (u64, &Proposal)> {
         self.unsettled
-            .range((from, CommandId(Digest32([0; 32])))..)
+            .iter()
             .map(|(seqnum, c)| (*seqnum, &self.by_command[c]))
     }
 
