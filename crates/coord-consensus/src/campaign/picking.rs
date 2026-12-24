@@ -1,5 +1,10 @@
 //! What a candidate selects from the reports it has read, and which of them it
 //! sets aside for it (task-12, task-20, task-d121).
+#![expect(
+    clippy::collapsible_if,
+    clippy::while_let_loop,
+    reason = "Verus reads no let chain, and keeps a loop's `ensures` only for a `break`"
+)]
 use alloc::vec::Vec;
 
 use coord_types::CommandId;

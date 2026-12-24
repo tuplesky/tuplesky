@@ -3,6 +3,7 @@
 //!
 //! A report counts only if its voter promised, and only from the store that
 //! promise came from.
+#![expect(clippy::collapsible_if, reason = "Verus reads no let chain")]
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::vec::Vec;
 

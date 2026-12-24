@@ -4,6 +4,7 @@
 //! Until the decision is submitted for binding it may be dropped and made
 //! again. From then on it never changes, and it is published only once its
 //! binding is durable.
+#![expect(clippy::collapsible_if, reason = "Verus reads no let chain")]
 use alloc::collections::BTreeSet;
 use alloc::vec::Vec;
 
