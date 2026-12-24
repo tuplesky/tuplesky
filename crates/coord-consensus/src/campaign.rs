@@ -8,54 +8,39 @@
 //! message is produced, so a crash after binding republishes the same
 //! result and never selects again under the same identity.
 
-use alloc::collections::{BTreeMap, BTreeSet};
+use alloc::collections::BTreeSet;
 use alloc::vec::Vec;
+use core::cell::RefCell;
 
 use coord_core::effect::{BarrierId, PeerId};
 use coord_types::CommandId;
 use coord_types::identity::Digest32;
 use coord_types::ids::{Ballot, ReplicaId, ReplicaIncarnation, StoreInstanceId};
 
-use crate::phase::Phase;
 use crate::quorum::BallotConfiguration;
 use crate::recovery::{
     CandidateDecisions, CountedStore, RecoveryError, RecoveryReport, SelectionCounts, SyncDecision,
-    select_counted,
 };
-use crate::summary::{PageError, ReportAssembler, ReportPage};
+use crate::summary::pages::{report_digest, verifies};
+use crate::summary::{PageError, ReportPage};
 
 mod answers;
+mod choice;
+mod picking;
 #[cfg(verus_keep_ghost)]
 mod proof;
+
+use answers::Answers;
+use choice::Choice;
+use picking::{Picked, Terms};
 
 /// The campaign for one ballot.
 #[derive(Clone, Debug)]
 pub struct Campaign {
-    config: BallotConfiguration,
-    assembler: ReportAssembler,
-    promised: BTreeSet<ReplicaId>,
-    /// The store each promise came from (task-d121): a voter's report
-    /// counts only from that store.
-    promise_stores: BTreeMap<ReplicaId, StoreInstanceId>,
-    /// The incarnation each of those promises came from, where the
-    /// transport named it: what the Sync's counted stores are keyed by
-    /// at the voters that install it (task-d121).
-    promise_incarnations: BTreeMap<ReplicaId, ReplicaIncarnation>,
-    /// The candidate's own store, counted with its own report.
-    own_store: Option<CountedStore>,
-    own: Option<RecoveryReport>,
-    decision: Option<SyncDecision>,
-    bound: Option<BarrierId>,
-    durable: bool,
-    published: bool,
-    /// What the selection waits for before it is bound: the commands
-    /// [`crate::follower::Follower`]'s selection read named missing when
-    /// the decision was checked, less those supplied since. `None` until
-    /// the decision is checked, which is once per decision: the
-    /// whole-selection checks and this read ran again on every payload
-    /// frame, and a candidate behind by 836 commands spent 12 s of its
-    /// domain thread in them before it led (#98, the takeover gap).
-    awaited: Option<BTreeSet<CommandId>>,
+    /// What the voters answered.
+    answers: Answers,
+    /// What it decided, and what it waits for.
+    choice: Choice,
     /// How many payload asks this campaign made to one voter: the next
     /// one goes to the next promised voter in turn.
     payload_asks: usize,
@@ -83,10 +68,6 @@ pub struct Campaign {
     /// it read them: the next selection from as many takes them rather
     /// than read them again (#335 review).
     answered_reports: Option<(usize, Vec<RecoveryReport>)>,
-    supply_moved: bool,
-    /// How many times a payload or an execution arrived while the
-    /// campaign had not selected (diagnostic, task-d33).
-    supply_moves: u64,
     /// Configurations of earlier ballots the candidate ran under, the
     /// source ballot's among them if it is known (task-d31).
     sources: Vec<BallotConfiguration>,
@@ -109,16 +90,6 @@ pub struct Campaign {
     /// Of those, whether that command is one the candidate doesn't hold
     /// decided either.
     selected_past_undecided: bool,
-    /// The dependency a selection was refused as `Behind` on while a
-    /// voter's report was still unread (task-d120): the campaign waits
-    /// for the reports it hasn't read and selects again as each one
-    /// completes.
-    report_wait: Option<CommandId>,
-    /// Whether that wait has ended: the runtime's bound passed, and the
-    /// next refusal gives the campaign up.
-    report_wait_over: bool,
-    /// Whether this campaign has waited so at all.
-    waited: bool,
     /// Commands the selection it holds decided as nothing (task-d121).
     decided_nothing: u64,
     /// Selections condition 5 kept the rule off in, since last taken
@@ -129,20 +100,9 @@ pub struct Campaign {
 impl Campaign {
     /// A campaign for the ballot of `config`.
     pub fn new(config: BallotConfiguration) -> Self {
-        let ballot = config.ballot();
         Campaign {
-            config,
-            assembler: ReportAssembler::new(ballot),
-            promised: BTreeSet::new(),
-            promise_stores: BTreeMap::new(),
-            promise_incarnations: BTreeMap::new(),
-            own_store: None,
-            own: None,
-            decision: None,
-            bound: None,
-            durable: false,
-            published: false,
-            awaited: None,
+            answers: Answers::new(config),
+            choice: Choice::new(),
             payload_asks: 0,
             payload_source: None,
             payload_sources_failed: BTreeSet::new(),
@@ -151,8 +111,6 @@ impl Campaign {
             answered: 0,
             answered_from: None,
             answered_reports: None,
-            supply_moved: false,
-            supply_moves: 0,
             sources: Vec::new(),
             rows_wanted: Vec::new(),
             rules: crate::recovery::SelectionRules::default(),
@@ -160,9 +118,6 @@ impl Campaign {
             prefix_drops: (0, 0),
             selected_past_unreported: false,
             selected_past_undecided: false,
-            report_wait: None,
-            report_wait_over: false,
-            waited: false,
             decided_nothing: 0,
             kept_by_drop: 0,
         }
@@ -183,7 +138,7 @@ impl Campaign {
     /// Voters whose promise for this ballot arrived (the candidate
     /// included once it promised itself).
     pub const fn promised(&self) -> &BTreeSet<ReplicaId> {
-        &self.promised
+        &self.answers.promised
     }
 
     /// Whether this campaign asked for payloads yet.
@@ -198,7 +153,8 @@ impl Campaign {
     /// left an ask unanswered is passed over while another is left.
     pub fn next_payload_source(&mut self, me: ReplicaId) -> Option<ReplicaId> {
         let others = |skip: &BTreeSet<ReplicaId>| -> Vec<ReplicaId> {
-            self.promised
+            self.answers
+                .promised
                 .iter()
                 .filter(|v| **v != me && !skip.contains(v))
                 .copied()
@@ -225,12 +181,12 @@ impl Campaign {
 
     /// What the selection waits for, once its decision is checked.
     pub const fn awaited(&self) -> Option<&BTreeSet<CommandId>> {
-        self.awaited.as_ref()
+        self.choice.awaited.as_ref()
     }
 
     /// The decision is checked, and it waits for `missing`.
     pub fn await_payloads(&mut self, missing: BTreeSet<CommandId>) {
-        self.awaited = Some(missing);
+        self.choice.awaited = Some(missing);
     }
 
     /// Drop from what the selection waits for `command`, if `still`
@@ -243,7 +199,8 @@ impl Campaign {
         command: Option<&CommandId>,
         still: impl Fn(&SyncDecision, &CommandId) -> bool,
     ) {
-        let (Some(decision), Some(awaited)) = (self.decision.as_ref(), self.awaited.as_mut())
+        let (Some(decision), Some(awaited)) =
+            (self.choice.decision.as_ref(), self.choice.awaited.as_mut())
         else {
             return;
         };
@@ -264,8 +221,7 @@ impl Campaign {
     /// the decision is fixed and only needs publishing.
     pub fn resumed(config: BallotConfiguration, decision: SyncDecision) -> Self {
         let mut c = Campaign::new(config);
-        c.decision = Some(decision);
-        c.durable = true;
+        c.choice = Choice::resumed(decision);
         c
     }
 
@@ -275,78 +231,54 @@ impl Campaign {
     #[cfg(test)]
     pub(crate) fn selected(config: BallotConfiguration, decision: SyncDecision) -> Self {
         let mut c = Campaign::new(config);
-        c.decision = Some(decision);
+        c.choice.select(decision);
         c
     }
 
     /// Ballot.
     pub const fn ballot(&self) -> Ballot {
-        self.config.ballot()
+        self.answers.config.ballot()
     }
 
     /// The new ballot's configuration.
     pub const fn config(&self) -> &BallotConfiguration {
-        &self.config
+        &self.answers.config
     }
 
     /// A voter promised from the store `store`. A second promise of the
     /// same voter from another store changes nothing: the first one's
     /// store is the one its report must come from (task-d121).
     pub fn promise(&mut self, replica: ReplicaId, store: StoreInstanceId) {
-        if self.config.is_voter(&replica) {
-            if self
-                .promise_stores
-                .get(&replica)
-                .is_some_and(|s| *s != store)
-            {
-                return;
-            }
-            self.promised.insert(replica);
-            self.promise_stores.insert(replica, store);
-        }
+        self.answers.promise(replica, store);
     }
 
     /// A voter promised as `peer` from the store `store`:
     /// [`Campaign::promise`], keeping the incarnation for the Sync's
     /// counted stores (task-d121).
     pub fn promise_from(&mut self, peer: PeerId, store: StoreInstanceId) {
-        self.promise(peer.replica, store);
-        if self.promise_stores.get(&peer.replica) == Some(&store) {
-            self.promise_incarnations
-                .entry(peer.replica)
-                .or_insert(peer.incarnation);
-        }
+        self.answers.promise_from(peer, store);
     }
 
     /// The candidate's own store and incarnation, counted with its own
     /// report in the Sync (task-d121).
     pub fn own_store(&mut self, incarnation: ReplicaIncarnation, store: StoreInstanceId) {
-        self.own_store = Some(CountedStore { incarnation, store });
+        self.answers.own_store(CountedStore { incarnation, store });
     }
 
     /// The candidate's own report (its promise to itself).
     pub fn own_report(&mut self, report: RecoveryReport) {
-        self.promised.insert(report.replica);
-        self.own = Some(report);
+        debug_assert_eq!(report.replica, self.answers.config.leader());
+        self.answers.own_report(report);
     }
 
     /// The candidate's own report, once taken.
     pub const fn own(&self) -> Option<&RecoveryReport> {
-        self.own.as_ref()
+        self.answers.own.as_ref()
     }
 
     /// A report page from a voter.
     pub fn page(&mut self, page: ReportPage) -> Result<(), PageError> {
-        // A page from another store than the voter's promise names
-        // another report (task-d121).
-        if self
-            .promise_stores
-            .get(&page.replica)
-            .is_some_and(|s| *s != page.store)
-        {
-            return Err(PageError::Inconsistent);
-        }
-        self.assembler.accept(page)
+        self.answers.page(page, verifies)
     }
 
     /// The configuration an earlier ballot ran under (task-d31): if it is
@@ -354,7 +286,7 @@ impl Campaign {
     /// applied to its fast set rather than the default one.
     #[must_use]
     pub fn knowing(mut self, source: BallotConfiguration) -> Self {
-        if source.ballot() != self.config.ballot() {
+        if source.ballot() != self.answers.config.ballot() {
             self.sources.push(source);
         }
         self
@@ -364,7 +296,7 @@ impl Campaign {
     /// (task-d28; [`ReportAssembler::bound_entries`]).
     #[must_use]
     pub fn bounded(mut self, report_limit: usize) -> Self {
-        self.assembler.bound_entries(report_limit);
+        self.answers.bound_entries(report_limit);
         self
     }
 
@@ -377,8 +309,8 @@ impl Campaign {
     /// payload was asked for again only after the selection was dropped,
     /// too late to count (#335 review).
     const fn selection_settled(&self) -> bool {
-        self.decision.is_some()
-            && (self.report_wait.is_none() || self.bound.is_some() || self.durable)
+        self.choice.decision.is_some()
+            && (self.choice.report_wait.is_none() || self.choice.settled())
     }
 
     /// The report pages to ask each promising voter for again (task-d28):
@@ -391,22 +323,7 @@ impl Campaign {
         if self.selection_settled() {
             return Vec::new();
         }
-        let me = self.config.leader();
-        self.promised
-            .iter()
-            .filter(|r| **r != me && !self.assembler.past_bound().contains_key(r))
-            .filter_map(|r| match self.assembler.missing(r) {
-                None => Some((*r, Vec::new())),
-                Some(missing) if missing.is_empty() => None,
-                Some(missing) => Some((
-                    *r,
-                    missing
-                        .into_iter()
-                        .take(crate::summary::MAX_PAGE_ASK)
-                        .collect(),
-                )),
-            })
-            .collect()
+        self.answers.missing_pages()
     }
 
     /// The voters to ask for their promise again (task-d82): every voter
@@ -423,16 +340,10 @@ impl Campaign {
     /// again, so the campaign held the voter until the election replaced
     /// it at its ceiling, 16 s later.
     pub fn unpromised(&self) -> Vec<ReplicaId> {
-        if self.selection_settled() || self.own.is_none() {
+        if self.selection_settled() {
             return Vec::new();
         }
-        let me = self.config.leader();
-        self.config
-            .voters()
-            .iter()
-            .filter(|r| **r != me && !self.promised.contains(r))
-            .copied()
-            .collect()
+        self.answers.unpromised()
     }
 
     /// The commands whose durable dependency rows the selection last
@@ -445,17 +356,14 @@ impl Campaign {
     /// A payload arrived that the selection may have been waiting on: the
     /// next [`Campaign::try_select`] assembles again (task-d33).
     pub fn supply_moved(&mut self) {
-        self.supply_moved = true;
-        if self.decision.is_none() {
-            self.supply_moves += 1;
-        }
+        self.choice.supply_moved();
     }
 
     /// How many times something the selection may wait on arrived before
     /// it was made, or the wait for the reports not read ended (task-d120,
     /// task-d121): each may cost one more assembly (task-d33).
     pub const fn supply_moves(&self) -> u64 {
-        self.supply_moves
+        self.choice.supply_moves
     }
 
     /// How many times the complete reports were assembled, for a selection
@@ -486,7 +394,7 @@ impl Campaign {
     /// candidate whose dependencies reach a command no report holds
     /// (task-d119).
     pub const fn selected_past_unreported(&self) -> bool {
-        self.decision.is_some() && self.selected_past_unreported
+        self.choice.decision.is_some() && self.selected_past_unreported
     }
 
     /// Whether every voter of the ballot has answered: its report read,
@@ -498,7 +406,7 @@ impl Campaign {
     /// voter's report in. The selection counts the same voters.
     pub fn all_reported(&mut self) -> bool {
         self.count_answers();
-        self.answered >= self.config.voters().len()
+        self.answered >= self.answers.config.voters().len()
     }
 
     /// Wait for the reports not read yet, rather than give the campaign
@@ -512,33 +420,27 @@ impl Campaign {
     /// `false`, and nothing changes, once every voter has answered or the
     /// wait has ended: the campaign is then given up as before.
     pub fn wait_for_reports(&mut self, missing: CommandId) -> bool {
-        if self.report_wait_over || self.bound.is_some() || self.durable || self.all_reported() {
-            return false;
-        }
-        self.report_wait = Some(missing);
-        self.waited = true;
-        self.decision = None;
-        self.awaited = None;
-        true
+        let everyone = self.choice.report_wait_over || self.choice.settled() || self.all_reported();
+        self.choice.wait_for_reports(missing, everyone)
     }
 
     /// Whether this campaign has waited for the other reports at all
     /// (task-d120).
     pub const fn waited(&self) -> bool {
-        self.waited
+        self.choice.waited
     }
 
     /// The dependency the campaign waits on the other reports for, while
     /// it does (task-d120).
     pub const fn report_wait(&self) -> Option<CommandId> {
-        self.report_wait
+        self.choice.report_wait
     }
 
     /// Whether the wait for the other reports has ended: the runtime's
     /// bound passed (task-d120). Where task-d121's rule is on, a selection
     /// decides a command as nothing only once it has (C5).
     pub const fn report_wait_passed(&self) -> bool {
-        self.report_wait_over
+        self.choice.report_wait_over
     }
 
     /// End the wait: the runtime's bound passed. The selection is made
@@ -553,21 +455,7 @@ impl Campaign {
     /// would otherwise let the next selection decide a nothing with no
     /// wait behind it.
     pub fn end_report_wait(&mut self) -> bool {
-        if self.report_wait.take().is_none() {
-            return false;
-        }
-        let over = core::mem::replace(&mut self.report_wait_over, true);
-        // The wait ends once, and the selection made after it may cost
-        // one more assembly.
-        if !over && self.bound.is_none() && !self.durable {
-            self.supply_moves += 1;
-        }
-        self.supply_moved = true;
-        if self.bound.is_none() && !self.durable {
-            self.decision = None;
-            self.awaited = None;
-        }
-        true
+        self.choice.end_report_wait()
     }
 
     /// Wait task-d120's bound before a selection under task-d121's rule
@@ -580,17 +468,7 @@ impl Campaign {
     /// read by the selection made after the wait. `false`, and nothing changes, where the rule is off,
     /// the wait has passed or already runs, or the selection is bound.
     pub fn wait_for_payload_holders(&mut self, missing: CommandId) -> bool {
-        if !self.rules.ruled()
-            || self.report_wait_over
-            || self.report_wait.is_some()
-            || self.bound.is_some()
-            || self.durable
-        {
-            return false;
-        }
-        self.report_wait = Some(missing);
-        self.waited = true;
-        true
+        self.rules.ruled() && self.choice.wait_for_payload_holders(missing)
     }
 
     /// Where task-d121's rule is on, end task-d120's wait at once, with
@@ -599,18 +477,7 @@ impl Campaign {
     /// rule. `false`, and nothing changes, where the rule is off, the wait
     /// has passed already, or the selection is bound.
     pub fn pass_report_wait(&mut self) -> bool {
-        if !self.rules.ruled() || self.report_wait_over || self.bound.is_some() || self.durable {
-            return false;
-        }
-        self.report_wait_over = true;
-        self.report_wait = None;
-        self.decision = None;
-        self.awaited = None;
-        self.supply_moved = true;
-        // The wait ends once, and the selection made again costs one
-        // more assembly.
-        self.supply_moves += 1;
-        true
+        self.rules.ruled() && self.choice.pass_report_wait()
     }
 
     /// The rules its selection applies.
@@ -621,7 +488,7 @@ impl Campaign {
     /// Commands the selection it holds decided as nothing (task-d121):
     /// zero without a selection.
     pub const fn decided_nothing(&self) -> u64 {
-        if self.decision.is_some() {
+        if self.choice.decision.is_some() {
             self.decided_nothing
         } else {
             0
@@ -638,12 +505,12 @@ impl Campaign {
     /// candidate whose dependencies reach a command no report holds and
     /// the candidate doesn't hold decided (task-d119).
     pub const fn selected_past_undecided(&self) -> bool {
-        self.decision.is_some() && self.selected_past_undecided
+        self.choice.decision.is_some() && self.selected_past_undecided
     }
 
     /// Report pages held (task-d28).
     pub fn pages_held(&self) -> usize {
-        self.assembler.pages_held()
+        self.answers.assembler.pages_held()
     }
 
     /// Count again the voters that answered, once one more could have:
@@ -651,11 +518,11 @@ impl Campaign {
     /// A selection held is not made again, and a report that completes
     /// meanwhile is counted here (#335 review).
     fn count_answers(&mut self) {
-        let could_be_complete = self.could_be_complete();
+        let could_be_complete = self.answers.could_be_complete();
         if self.answered_from != Some(could_be_complete) {
             self.answered_from = Some(could_be_complete);
             let reports = self.read_reports();
-            self.answered = self.count_answered(&reports);
+            self.answered = reports.len() + self.answers.past_bound(&reports).len();
             self.answered_reports = Some((could_be_complete, reports));
         }
     }
@@ -667,51 +534,9 @@ impl Campaign {
         self.reports()
     }
 
-    /// The promised voters whose report is complete or past the page
-    /// bound, the candidate's own included: those that could have
-    /// answered, before the reports are read.
-    fn could_be_complete(&self) -> usize {
-        self.assembler
-            .all_pages_held()
-            .iter()
-            .chain(self.assembler.past_bound().keys())
-            .filter(|r| self.promised.contains(r))
-            .count()
-            + usize::from(self.own.is_some())
-    }
-
-    /// The voters that answered, given the reports read: those, and
-    /// each promised voter whose report is past the page bound.
-    fn count_answered(&self, reports: &[RecoveryReport]) -> usize {
-        reports.len()
-            + self
-                .assembler
-                .past_bound()
-                .keys()
-                .filter(|r| self.promised.contains(r) && !reports.iter().any(|x| x.replica == **r))
-                .count()
-    }
-
     /// Complete reports from promising voters, own included.
     pub fn reports(&self) -> Vec<RecoveryReport> {
-        let mut out: Vec<RecoveryReport> = self
-            .assembler
-            .complete()
-            .into_iter()
-            .filter(|r| {
-                // Counted only from the store the promise came from; the
-                // page check above refuses a page that differs once the
-                // promise is in, and this one a report whose pages came
-                // first (task-d121).
-                self.promised.contains(&r.replica)
-                    && self.promise_stores.get(&r.replica)
-                        == self.assembler.store_of(&r.replica).as_ref()
-            })
-            .collect();
-        if let Some(own) = &self.own {
-            out.push(own.clone());
-        }
-        out
+        self.answers.reports(report_digest)
     }
 
     /// Run the selection once a majority of complete reports is present.
@@ -778,166 +603,78 @@ impl Campaign {
         // voter whose report is past the page bound answered too, and
         // counts: with too few in bounds the campaign fails on it by name
         // (task-d24) rather than waiting for pages it will never hold.
-        let could_be_complete = self.could_be_complete();
-        if self.decision.is_some() {
-            return Ok(self.decision.as_ref());
+        let could_be_complete = self.answers.could_be_complete();
+        if self.choice.decision.is_some() {
+            return Ok(self.choice.decision.as_ref());
         }
-        if could_be_complete < self.config.slow_size() {
+        if could_be_complete < self.answers.config.slow_size() {
             return Ok(None);
         }
         // A campaign is asked again on every page, promise and payload
         // that arrives. Nothing it selects from moved unless another
         // report completed or a payload arrived: assembled again, the
         // same reports gave the same wait (task-d33).
-        if self.assembled_from == Some(could_be_complete) && !self.supply_moved {
+        if self.assembled_from == Some(could_be_complete) && !self.choice.supply_moved {
             return Ok(None);
         }
         self.assembled_from = Some(could_be_complete);
-        self.supply_moved = false;
+        self.choice.supply_moved = false;
         // The count read these reports already where it read them from as
         // many: the last page of a payload wait is counted, then selected
         // from at once (#335 review).
-        let mut reports = match self.answered_reports.take() {
+        let reports = match self.answered_reports.take() {
             Some((from, reports)) if from == could_be_complete => reports,
             _ => self.read_reports(),
         };
-        // A voter whose report announced more pages than the bound
-        // answered too: its report is past the bound, as one too large is.
-        let past_pages: Vec<RecoveryError> = self
-            .assembler
-            .past_bound()
-            .iter()
-            .filter(|(r, _)| self.promised.contains(r) && !reports.iter().any(|x| x.replica == **r))
-            .map(|(r, pages)| RecoveryError::ReportPastPages {
-                replica: *r,
-                pages: *pages,
-                limit: self.assembler.max_pages(),
-            })
-            .collect();
-        self.answered = reports.len() + past_pages.len();
         self.answered_from = Some(could_be_complete);
-        debug_assert_eq!(self.answered, self.count_answered(&reports));
-        let everyone = self.answered >= self.config.voters().len();
-        let oversize = |r: &RecoveryReport| RecoveryError::ReportTooLarge {
-            replica: r.replica,
-            entries: r.entries.len(),
-            limit: report_limit,
-        };
-        if let Some(own) = reports
-            .iter()
-            .find(|r| r.replica == self.config.leader() && r.entries.len() > report_limit)
-        {
-            return Err(oversize(own));
+        let source = |b: &Ballot| self.sources.iter().find(|c| c.ballot() == *b).cloned();
+        let made: RefCell<Vec<SelectionCounts>> = RefCell::new(Vec::new());
+        let (picked, passed, answered) = self.answers.select(
+            reports,
+            Terms {
+                limit: report_limit,
+                waited_out: self.choice.report_wait_over,
+                rules: self.rules,
+            },
+            &supplied,
+            &source,
+            &decided,
+            SelectionCounts::default,
+            |counts| made.borrow_mut().push(counts),
+        );
+        self.answered = answered;
+        if passed {
+            self.choice.passed();
         }
-        let first_oversize = reports
-            .iter()
-            .find(|r| r.entries.len() > report_limit)
-            .map(oversize)
-            .or_else(|| past_pages.into_iter().next());
-        reports.retain(|r| r.entries.len() <= report_limit);
-        if reports.len() < self.config.slow_size() {
-            return match first_oversize {
-                Some(e) if everyone => Err(e),
-                _ => Ok(None),
-            };
-        }
-        // task-d121's rule decides a nothing only once task-d120's wait
-        // has passed: its bound, or every voter answered. Until then the
-        // campaign selects without it, sets a half-initialized report
-        // aside where that alone gives a selection, and otherwise waits
-        // the bound. After it, the rule applies to a selection over every
-        // report read, none set aside; where that selection still fails,
-        // the set-aside, without the rule, and task-d79's give-up are the
-        // fallback.
-        let ruled = self.rules.ruled();
-        let mut fire = ruled && self.report_wait_over;
-        // The reports before any was set aside, kept only where the rule
-        // may yet apply to them.
-        let mut every_report: Option<Vec<RecoveryReport>> = None;
-        let mut set_aside = false;
-        let mut decision = loop {
-            let source = |b: &Ballot| self.sources.iter().find(|c| c.ballot() == *b).cloned();
-            let counts = SelectionCounts::default();
-            let selected = select_counted(
-                &self.config,
-                &reports,
-                &supplied,
-                source,
-                &decided,
-                self.rules,
-                fire && !set_aside,
-                &counts,
-            );
+        let made = made.into_inner();
+        for counts in &made {
             self.unreported_undecided += counts.unreported_undecided.get();
             self.prefix_drops.0 += counts.prefix_other_path.get();
             self.prefix_drops.1 += counts.prefix_same_path.get();
             self.kept_by_drop += counts.kept_by_drop.get();
-            match selected {
-                Ok(decision) => {
+        }
+        match picked {
+            Picked::Selected(decision, _) => {
+                if let Some(counts) = made.last() {
                     self.selected_past_unreported = counts.unreported.get() > 0;
                     self.selected_past_undecided = counts.unreported_undecided.get() > 0;
                     self.decided_nothing = counts.decided_nothing.get();
-                    break decision;
                 }
-                // Rows the runtime reads for the candidate: waited for, as
-                // a payload is (task-d77).
-                Err(RecoveryError::ExecutedRowsUnread { commands }) => {
-                    self.rows_wanted = commands;
-                    return Ok(None);
-                }
-                Err(RecoveryError::HalfInitialized { replica, command }) => {
-                    if replica != self.config.leader() && reports.len() > self.config.slow_size() {
-                        if ruled && !fire && every_report.is_none() {
-                            every_report = Some(reports.clone());
-                        }
-                        reports.retain(|r| r.replica != replica);
-                        set_aside = true;
-                        continue;
-                    }
-                    if ruled && !fire {
-                        // Every voter answered: nothing is left to wait
-                        // for, and the wait has passed.
-                        if everyone {
-                            self.report_wait_over = true;
-                            fire = true;
-                            set_aside = false;
-                            if let Some(every) = every_report.take() {
-                                reports = every;
-                            }
-                            continue;
-                        }
-                        self.report_wait = Some(command);
-                        self.waited = true;
-                        return Ok(None);
-                    }
-                    if everyone {
-                        return Err(RecoveryError::HalfInitialized { replica, command });
-                    }
-                    return Ok(None);
-                }
-                Err(e) => return Err(e),
+                self.rows_wanted.clear();
+                self.choice.select(decision);
+                Ok(self.choice.decision.as_ref())
             }
-        };
-        self.rows_wanted.clear();
-        // The stores whose reports it was selected from (task-d121).
-        decision.counted = reports
-            .iter()
-            .filter_map(|r| {
-                let counted = if r.replica == self.config.leader() {
-                    self.own_store?
-                } else {
-                    CountedStore {
-                        incarnation: *self.promise_incarnations.get(&r.replica)?,
-                        store: *self.promise_stores.get(&r.replica)?,
-                    }
-                };
-                Some((r.replica, counted))
-            })
-            .collect();
-        self.decision = Some(decision);
-        // A new selection: refused as `Behind` again, it waits again.
-        self.report_wait = None;
-        Ok(self.decision.as_ref())
+            Picked::Unread(commands) => {
+                self.rows_wanted = commands;
+                Ok(None)
+            }
+            Picked::Waits(command) => {
+                self.choice.waits_on(command);
+                Ok(None)
+            }
+            Picked::NotYet => Ok(None),
+            Picked::Refused(error) => Err(error),
+        }
     }
 
     /// Mark committed every selected entry this candidate executed.
@@ -959,58 +696,43 @@ impl Campaign {
         &mut self,
         executed: impl Fn(&CommandId) -> Option<Option<Vec<CommandId>>>,
     ) {
-        let Some(decision) = self.decision.as_mut() else {
-            return;
-        };
-        for (command, entry) in &mut decision.entries {
-            if entry.phase >= Phase::Commit {
-                continue;
-            }
-            match executed(command) {
-                Some(None) => entry.phase = Phase::Commit,
-                Some(Some(deps)) if deps == entry.deps => entry.phase = Phase::Commit,
-                _ => {}
-            }
-        }
+        self.choice.commit_executed(executed);
     }
 
     /// The selection, once made.
     pub const fn decision(&self) -> Option<&SyncDecision> {
-        self.decision.as_ref()
+        self.choice.decision.as_ref()
     }
 
     /// The selection was submitted for durable binding under `barrier`.
     pub fn bound(&mut self, barrier: BarrierId) {
-        self.bound = Some(barrier);
-        // Bound, it waits for no report or payload holder (task-d121).
-        self.report_wait = None;
+        debug_assert!(self.choice.decision.is_some() && !self.choice.settled());
+        self.choice.bind(barrier);
     }
 
     /// Barrier of the binding, if submitted.
     pub const fn binding(&self) -> Option<BarrierId> {
-        self.bound
+        self.choice.bound
     }
 
     /// The binding became durable.
     pub fn on_durable(&mut self, barrier: BarrierId) -> bool {
-        if self.bound == Some(barrier) {
-            self.durable = true;
-        }
-        self.durable
+        self.choice.on_durable(barrier)
     }
 
     /// Whether the selection is durably bound.
     pub const fn is_durable(&self) -> bool {
-        self.durable
+        self.choice.durable
     }
 
     /// Whether the Sync was published.
     pub const fn is_published(&self) -> bool {
-        self.published
+        self.choice.published
     }
 
     /// Mark the Sync published.
     pub fn mark_published(&mut self) {
-        self.published = true;
+        debug_assert!(self.choice.durable);
+        self.choice.publish();
     }
 }

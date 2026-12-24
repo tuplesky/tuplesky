@@ -8,13 +8,15 @@ use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::vec::Vec;
 
 use coord_core::effect::PeerId;
+use coord_types::CommandId;
 use coord_types::identity::Digest32;
-use coord_types::ids::{ReplicaId, ReplicaIncarnation, StoreInstanceId};
+use coord_types::ids::{Ballot, ReplicaId, ReplicaIncarnation, StoreInstanceId};
 
+use super::picking::{Picked, Terms, pick};
 #[cfg(verus_keep_ghost)]
 use super::proof::*;
 use crate::quorum::BallotConfiguration;
-use crate::recovery::{CountedStore, RecoveryReport};
+use crate::recovery::{CandidateDecisions, Checks, CountedStore, RecoveryReport};
 use crate::summary::pages::copy_entries;
 use crate::summary::{MAX_PAGE_ASK, PageError, ReportAssembler, ReportPage};
 #[cfg(verus_keep_ghost)]
@@ -569,6 +571,83 @@ impl Answers {
             self.lemma_refuses_all(asked, reports@, out@);
         }
         out
+    }
+
+    /// Select from `reports` ([`pick`]): what came of it, whether the wait
+    /// for the other voters has passed since, and how many voters
+    /// answered. A voter whose report announced more pages than the bound
+    /// answered too: its report is past the bound, as one too large is.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the selection's inputs, and what it counts"
+    )]
+    #[cfg_attr(verus_keep_ghost, verus_spec(r =>
+        requires
+            self.inv(),
+            self.may_have_read(reports@),
+            forall|c: &CommandId, f: Option<Digest32>| #[trigger] supplied.requires((c, f)),
+            forall|b: &Ballot| #[trigger] source.requires((b,)),
+            fresh.requires(()),
+            forall|c: C| #[trigger] done.requires((c,)),
+        ensures
+            self.selects(decided, terms, reports@, r.0, r.1),
+            r.2 >= self.config@.voters.len() <==> self.everyone_answered(reports@),
+    ))]
+    pub(super) fn select<D, S, B, C, N, K>(
+        &self,
+        reports: Vec<RecoveryReport>,
+        terms: Terms,
+        supplied: &S,
+        source: &B,
+        decided: &D,
+        fresh: N,
+        done: K,
+    ) -> (Picked, bool, usize)
+    where
+        D: CandidateDecisions,
+        S: Fn(&CommandId, Option<Digest32>) -> bool,
+        B: Fn(&Ballot) -> Option<BallotConfiguration>,
+        C: Checks,
+        N: Fn() -> C,
+        K: Fn(C),
+    {
+        let past = self.past_bound(&reports);
+        let answered = reports.len().saturating_add(past.len());
+        let everyone = answered >= self.config.voter_count();
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            self.lemma_answered(reports@, past@);
+        }
+        let (picked, waited_out) = pick(
+            &self.config,
+            terms,
+            everyone,
+            reports,
+            &past,
+            self.assembler.max_pages(),
+            supplied,
+            source,
+            decided,
+            fresh,
+            done,
+        );
+        let picked = match picked {
+            Picked::Selected(mut decision, from) => {
+                #[cfg(verus_keep_ghost)]
+                proof_decl! {
+                    let ghost before = decision;
+                }
+                // The stores whose reports it was selected from (task-d121).
+                decision.counted = self.counted_stores(&from);
+                #[cfg(verus_keep_ghost)]
+                proof! {
+                    lemma_counted(decided, self.config@, from@, before, decision);
+                }
+                Picked::Selected(decision, from)
+            }
+            picked => picked,
+        };
+        (picked, waited_out, answered)
     }
 
     /// The stores `reports` came from, each under the incarnation that

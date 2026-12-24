@@ -212,7 +212,12 @@ fn copied_entry(entry: &ReportEntry) -> ReportEntry {
         final(into)@.take(old(into)@.len() as int) == old(into)@,
         copies(entries@.subrange(from as int, to as int), final(into)@.skip(old(into)@.len() as int)),
 ))]
-pub(crate) fn copy_entries(entries: &[ReportEntry], from: usize, to: usize, into: &mut Vec<ReportEntry>) {
+pub(crate) fn copy_entries(
+    entries: &[ReportEntry],
+    from: usize,
+    to: usize,
+    into: &mut Vec<ReportEntry>,
+) {
     let mut i = from;
     #[cfg(verus_keep_ghost)]
     proof! {
@@ -335,6 +340,21 @@ fn pages_of<D: Fn(u32, u32, &[ReportEntry]) -> Digest32>(
         lemma_pages_cut(*report, store, snapshot, per_page as int, pages@);
     }
     pages
+}
+
+/// Whether `page` is what its digest says.
+pub(crate) fn verifies(page: &ReportPage) -> bool {
+    page.digest
+        == page_digest(
+            &page.replica,
+            &page.store,
+            &page.ballot,
+            &page.committed_ballot,
+            page.page,
+            page.total,
+            &page.snapshot,
+            &page.entries,
+        )
 }
 
 /// What has arrived of one replica's report.
@@ -708,19 +728,7 @@ impl ReportAssembler {
 impl ReportAssembler {
     /// Accept a page after verification. Duplicates are idempotent.
     pub fn accept(&mut self, page: ReportPage) -> Result<(), PageError> {
-        self.take(page, |page| {
-            page.digest
-                == page_digest(
-                    &page.replica,
-                    &page.store,
-                    &page.ballot,
-                    &page.committed_ballot,
-                    page.page,
-                    page.total,
-                    &page.snapshot,
-                    &page.entries,
-                )
-        })
+        self.take(page, verifies)
     }
 
     /// The complete, verified reports; a replica with any page missing is

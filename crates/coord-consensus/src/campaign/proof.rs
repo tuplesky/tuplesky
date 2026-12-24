@@ -5,27 +5,36 @@
 pub use vstd::laws_cmp::obeys_cmp;
 use vstd::prelude::*;
 pub use vstd::std_specs::btree::{btree_map_inv, btree_set_inv};
+use vstd::std_specs::cmp::OrdSpec;
 pub use vstd::std_specs::iter::IteratorSpec;
 
 use super::answers::Answers;
+use super::choice::Choice;
+use super::picking::{Picked, Terms};
 use super::*;
+use crate::phase::Phase;
+pub use crate::phase::proof::rank;
 pub use crate::quorum::proof::{Policy, is_majority, majority_of};
-pub use crate::summary::pages::proof::{
-    copies, holds_one_more, is_held, lacks, same_transfers,
-};
+use crate::recovery::SelectionRules;
+use crate::recovery::SyncEntry;
+use crate::recovery::fast::FastRule;
+pub use crate::recovery::proof::{Entries, listing};
+pub use crate::recovery::selection::{decides_no_nothing, reporters, selected, selects};
 use crate::summary::MAX_PAGE_ASK;
 use crate::summary::pages::Transfer;
+pub use crate::summary::pages::proof::{copies, holds_one_more, is_held, lacks, same_transfers};
 
 verus! {
 
 pub broadcast group laws {
     coord_types::laws::group_bytes,
     coord_types::ids::proof::replica_id::lemma_ordered,
+    coord_types::ids::proof::command_id::lemma_ordered,
 }
 
 broadcast use laws;
-
 // ---- What the voters answered ----
+
 /// `copy` says what `report` does.
 pub open spec fn same_report(report: RecoveryReport, copy: RecoveryReport) -> bool {
     &&& copy.replica == report.replica
@@ -132,8 +141,9 @@ impl Answers {
             self.promised@.contains(r) && r != self.leader() ==> self.stores@.contains_key(r)
         &&& forall|r: ReplicaId| #[trigger]
             self.incarnations@.contains_key(r) ==> self.stores@.contains_key(r)
-        &&& self.own matches Some(own) ==> own.replica == self.leader()
-            && self.promised@.contains(self.leader())
+        &&& self.own matches Some(own) ==> own.replica == self.leader() && self.promised@.contains(
+            self.leader(),
+        )
         &&& !self.assembler.transfers().contains_key(self.leader())
         &&& !self.assembler.beyond().contains_key(self.leader())
     }
@@ -250,11 +260,7 @@ impl Answers {
         &&& self.own is Some <==> reported(out, self.leader())
         &&& forall|r: ReplicaId| #[trigger]
             self.counts(r) && self.whole(r) ==> reported(out, r) || exists|report: RecoveryReport|
-                report.replica == r && #[trigger] self.assembler.assembled_as(
-                    digest,
-                    report,
-                    false,
-                )
+                report.replica == r && #[trigger] self.assembler.assembled_as(digest, report, false)
     }
 
     /// `past` are those of `replicas` whose report is past the bound and is
@@ -296,6 +302,133 @@ impl Answers {
                 reports,
                 r,
             ) ==> exists|k: int| 0 <= k < past.len() && (#[trigger] past[k]).0 == r
+    }
+
+    // ---- What is selected ----
+    /// `reports` are of different voters that promised, the candidate's own
+    /// among them if it has one: what `reads` says of the reports read, and
+    /// what stays so of them.
+    pub(super) open spec fn may_have_read(self, reports: Seq<RecoveryReport>) -> bool {
+        &&& of_different_voters(reports)
+        &&& forall|k: int|
+            0 <= k < reports.len() ==> self.promised@.contains((#[trigger] reports[k]).replica)
+    }
+
+    /// Every voter gave one of `reports`, or announced a report past the bound.
+    pub(super) open spec fn everyone_answered(self, reports: Seq<RecoveryReport>) -> bool {
+        forall|v: ReplicaId| #[trigger]
+            self.config@.voters.contains(v) ==> reported(reports, v) || self.promised@.contains(v)
+                && self.assembler.beyond().contains_key(v)
+    }
+
+    #[verifier::prophetic]
+    pub(super) open spec fn selects<D: CandidateDecisions>(
+        self,
+        who: &D,
+        terms: Terms,
+        reports: Seq<RecoveryReport>,
+        picked: Picked,
+        passed: bool,
+    ) -> bool {
+        &&& picks(
+            who,
+            self.config@,
+            terms,
+            self.everyone_answered(reports),
+            reports,
+            picked,
+            passed,
+        )
+        &&& passed <==> terms.waited_out || passed && self.everyone_answered(reports) && is_ruled(
+            terms.rules,
+        )
+        &&& picked matches Picked::Selected(decision, from) ==> {
+            &&& forall|v: ReplicaId| #[trigger]
+                decision.counted@.contains_key(v) <==> reported(from@, v) && self.store_named(
+                    v,
+                ) is Some
+            &&& forall|v: ReplicaId| #[trigger]
+                decision.counted@.contains_key(v) ==> Some(decision.counted@[v])
+                    == self.store_named(v)
+        }
+    }
+
+    /// As many answers as voters are every voter's.
+    pub(super) proof fn lemma_answered(
+        self,
+        reports: Seq<RecoveryReport>,
+        past: Seq<(ReplicaId, u32)>,
+    )
+        requires
+            self.inv(),
+            self.may_have_read(reports),
+            self.refuses(reports, past),
+        ensures
+            reports.len() + past.len() >= self.config@.voters.len() <==> self.everyone_answered(
+                reports,
+            ),
+            reports.len() + past.len() <= self.config@.voters.len(),
+            self.config@.voters.len() >= majority_of(self.config@.voters),
+    {
+        let voters = self.config@.voters;
+        let named = Seq::new(
+            reports.len() + past.len(),
+            |k: int|
+                if k < reports.len() {
+                    reports[k].replica
+                } else {
+                    past[k - reports.len()].0
+                },
+        );
+        assert forall|j: int, k: int| 0 <= j < k < named.len() implies named[j] != named[k] by {
+            if k < reports.len() {
+                assert(reports[j].replica != reports[k].replica);
+            } else if j < reports.len() {
+                let p = past[k - reports.len()];
+                assert(!reported(reports, p.0));
+                assert(reports[j].replica != p.0);
+            } else {
+                assert(past[j - reports.len()].0 != past[k - reports.len()].0);
+            }
+        }
+        assert(named.no_duplicates());
+        named.unique_seq_to_set();
+        assert forall|v: ReplicaId| named.to_set().contains(v) implies voters.contains(v) by {
+            let k = choose|k: int| 0 <= k < named.len() && named[k] == v;
+            if k < reports.len() {
+                assert(self.promised@.contains(reports[k].replica));
+            } else {
+                assert(self.promised@.contains(past[k - reports.len()].0));
+            }
+        }
+        assert forall|v: ReplicaId| #[trigger]
+            named.to_set().contains(v) <==> reported(reports, v) || self.promised@.contains(v)
+                && self.assembler.beyond().contains_key(v) by {
+            if named.to_set().contains(v) {
+                let k = choose|k: int| 0 <= k < named.len() && named[k] == v;
+                if k < reports.len() {
+                    assert(reports[k].replica == v);
+                } else {
+                    assert(past[k - reports.len()].0 == v);
+                }
+            }
+            if reported(reports, v) {
+                let k = choose|k: int|
+                    0 <= k < reports.len() && (#[trigger] reports[k]).replica == v;
+                assert(named[k] == v);
+            } else if self.promised@.contains(v) && self.assembler.beyond().contains_key(v) {
+                let k = choose|k: int| 0 <= k < past.len() && (#[trigger] past[k]).0 == v;
+                assert(named[k + reports.len()] == v);
+            }
+        }
+        vstd::set_lib::lemma_len_subset(named.to_set(), voters);
+        if named.len() >= voters.len() {
+            vstd::set_lib::lemma_subset_equality(named.to_set(), voters);
+        }
+        if self.everyone_answered(reports) {
+            assert forall|v: ReplicaId| voters.contains(v) implies named.to_set().contains(v) by {}
+            vstd::set_lib::lemma_len_subset(voters, named.to_set());
+        }
     }
 
     /// The store that `replica`'s report counts from, under the incarnation
@@ -478,7 +611,11 @@ impl Answers {
             self.counts(r) && self.whole(r) && !reported(out, r) implies exists|
             report: RecoveryReport,
         |
-            report.replica == r && #[trigger] self.assembler.assembled_as(digest, report, false) by {
+            report.replica == r && #[trigger] self.assembler.assembled_as(
+                digest,
+                report,
+                false,
+            ) by {
             if exists|k: int| 0 <= k < all.len() && (#[trigger] all[k]).replica == r {
                 let k = choose|k: int| 0 <= k < all.len() && (#[trigger] all[k]).replica == r;
                 assert(others.contains(all[k]));
@@ -489,14 +626,596 @@ impl Answers {
     }
 }
 
+// ---- What a selection is made from ----
+pub open spec fn fits(limit: usize) -> spec_fn(RecoveryReport) -> bool {
+    |r: RecoveryReport| r.entries@.len() <= limit
+}
+
+/// task-d121's rule applies.
+pub open spec fn is_ruled(rules: SelectionRules) -> bool {
+    rules.decide_nothing && rules.leave_out_unheld
+}
+
+/// `error` names a report of `reports` past `limit`, of `of` if that is one.
+pub open spec fn is_oversize(
+    error: RecoveryError,
+    reports: Seq<RecoveryReport>,
+    limit: usize,
+    of: Option<ReplicaId>,
+) -> bool {
+    match error {
+        RecoveryError::ReportTooLarge { replica, entries, limit: most } => {
+            &&& most == limit
+            &&& of is Some ==> replica == of->0
+            &&& entries > limit
+            &&& exists|i: int|
+                0 <= i < reports.len() && (#[trigger] reports[i]).replica == replica
+                    && reports[i].entries@.len() == entries
+        },
+        _ => false,
+    }
+}
+
+/// `leader`'s own report is past `limit`.
+pub open spec fn own_oversize(
+    reports: Seq<RecoveryReport>,
+    leader: ReplicaId,
+    limit: usize,
+) -> bool {
+    exists|i: int|
+        0 <= i < reports.len() && (#[trigger] reports[i]).replica == leader
+            && reports[i].entries@.len() > limit
+}
+
+/// The reports there were before those `aside` were set aside, the last first.
+pub open spec fn put_back(held: Seq<RecoveryReport>, aside: Seq<(usize, RecoveryReport)>) -> Seq<
+    RecoveryReport,
+>
+    decreases aside.len(),
+{
+    if aside.len() == 0 {
+        held
+    } else {
+        put_back(held.insert(aside.last().0 as int, aside.last().1), aside.drop_last())
+    }
+}
+
+pub open spec fn were_at(held: Seq<RecoveryReport>, aside: Seq<(usize, RecoveryReport)>) -> bool
+    decreases aside.len(),
+{
+    aside.len() > 0 ==> {
+        &&& aside.last().0 <= held.len()
+        &&& were_at(held.insert(aside.last().0 as int, aside.last().1), aside.drop_last())
+    }
+}
+
+/// None of `aside` is `leader`'s.
+pub open spec fn none_of(aside: Seq<(usize, RecoveryReport)>, leader: ReplicaId) -> bool {
+    forall|k: int| 0 <= k < aside.len() ==> (#[trigger] aside[k]).1.replica != leader
+}
+
+/// What `picked` says of the reports `given`, `everyone` having answered or
+/// not, once the wait for the others has `passed` or not.
+#[verifier::prophetic]
+pub(super) open spec fn picks<D: CandidateDecisions>(
+    who: &D,
+    policy: Policy,
+    terms: Terms,
+    everyone: bool,
+    given: Seq<RecoveryReport>,
+    picked: Picked,
+    passed: bool,
+) -> bool {
+    let leader = policy.ballot.leader;
+    let all = given.filter(fits(terms.limit));
+    &&& own_oversize(given, leader, terms.limit) ==> picked is Refused
+    &&& !own_oversize(given, leader, terms.limit) && all.len() < majority_of(policy.voters) ==> {
+        if everyone {
+            picked is Refused
+        } else {
+            picked is NotYet
+        }
+    }
+    &&& match picked {
+        Picked::Selected(decision, from) => {
+            &&& selected(who, policy, from@, decision)
+            &&& forall|k: int| 0 <= k < from@.len() ==> all.contains(#[trigger] from@[k])
+            &&& forall|r: RecoveryReport| #[trigger]
+                given.contains(r) && r.replica == leader ==> from@.contains(r)
+            &&& decides_no_nothing(who, policy, from@, decision) || is_ruled(terms.rules) && passed
+                && from@ == all
+        },
+        Picked::Unread(_) => true,
+        Picked::Waits(_) => is_ruled(terms.rules) && !passed && !everyone,
+        Picked::NotYet => !everyone,
+        Picked::Refused(error) => error is HalfInitialized ==> everyone,
+    }
+}
+
+/// Which stores are counted is no part of what is selected.
+pub proof fn lemma_counted<D: CandidateDecisions>(
+    who: &D,
+    policy: Policy,
+    reports: Seq<RecoveryReport>,
+    before: SyncDecision,
+    after: SyncDecision,
+)
+    requires
+        selected(who, policy, reports, before),
+        after == (SyncDecision { counted: after.counted, ..before }),
+    ensures
+        selected(who, policy, reports, after),
+        decides_no_nothing(who, policy, reports, before) ==> decides_no_nothing(
+            who,
+            policy,
+            reports,
+            after,
+        ),
+{
+    let (carried, rule, entries) = choose|carried: Entries, rule: FastRule<'_>, entries: Entries|
+        selects(who, policy, reports, carried, rule, entries, before);
+    assert(selects(who, policy, reports, carried, rule, entries, after));
+    if decides_no_nothing(who, policy, reports, before) {
+        let (carried, rule) = choose|carried: Entries, rule: FastRule<'_>| #[trigger]
+            selects(who, policy, reports, carried, rule, before.entries@, before);
+        assert(selects(who, policy, reports, carried, rule, after.entries@, after));
+    }
+}
+
+pub proof fn lemma_all_fit(given: Seq<RecoveryReport>, limit: usize)
+    requires
+        forall|i: int| 0 <= i < given.len() ==> (#[trigger] given[i]).entries@.len() <= limit,
+    ensures
+        given.filter(fits(limit)) == given,
+    decreases given.len(),
+{
+    reveal(Seq::filter);
+    if given.len() > 0 {
+        assert forall|i: int| 0 <= i < given.len() - 1 implies (
+        #[trigger] given.drop_last()[i]).entries@.len() <= limit by {
+            assert(given.drop_last()[i] == given[i]);
+        }
+        lemma_all_fit(given.drop_last(), limit);
+        assert(given.last() == given[given.len() - 1]);
+        assert(given.drop_last().push(given.last()) =~= given);
+    } else {
+        assert(given =~= Seq::empty());
+    }
+}
+
+/// Setting the report at `at` aside changes nothing of what there was.
+pub proof fn lemma_set_aside(
+    held: Seq<RecoveryReport>,
+    aside: Seq<(usize, RecoveryReport)>,
+    at: usize,
+    leader: ReplicaId,
+)
+    requires
+        at < held.len(),
+        were_at(held, aside),
+        none_of(aside, leader),
+        held[at as int].replica != leader,
+    ensures
+        ({
+            let after = aside.push((at, held[at as int]));
+            &&& were_at(held.remove(at as int), after)
+            &&& put_back(held.remove(at as int), after) == put_back(held, aside)
+            &&& none_of(after, leader)
+        }),
+{
+    let after = aside.push((at, held[at as int]));
+    assert(after.drop_last() =~= aside);
+    assert(held.remove(at as int).insert(at as int, held[at as int]) =~= held);
+}
+
+/// What is held was there, and what was there of `leader` is held.
+pub proof fn lemma_kept(
+    held: Seq<RecoveryReport>,
+    aside: Seq<(usize, RecoveryReport)>,
+    leader: ReplicaId,
+)
+    requires
+        were_at(held, aside),
+        none_of(aside, leader),
+    ensures
+        put_back(held, aside).len() == held.len() + aside.len(),
+        forall|k: int| 0 <= k < held.len() ==> put_back(held, aside).contains(#[trigger] held[k]),
+        forall|r: RecoveryReport| #[trigger]
+            put_back(held, aside).contains(r) && r.replica == leader ==> held.contains(r),
+    decreases aside.len(),
+{
+    if aside.len() > 0 {
+        let (at, report) = aside.last();
+        let more = held.insert(at as int, report);
+        assert(aside[aside.len() - 1].1.replica != leader);
+        assert forall|k: int| 0 <= k < aside.drop_last().len() implies (
+        #[trigger] aside.drop_last()[k]).1.replica != leader by {
+            assert(aside.drop_last()[k] == aside[k]);
+        }
+        lemma_kept(more, aside.drop_last(), leader);
+        assert forall|k: int| 0 <= k < held.len() implies put_back(held, aside).contains(
+            #[trigger] held[k],
+        ) by {
+            if k < at {
+                assert(more[k] == held[k]);
+            } else {
+                assert(more[k + 1] == held[k]);
+            }
+        }
+        assert forall|r: RecoveryReport| #[trigger]
+            put_back(held, aside).contains(r) && r.replica == leader implies held.contains(r) by {
+            let k = choose|k: int| 0 <= k < more.len() && more[k] == r;
+            if k < at {
+                assert(held[k] == r);
+            } else {
+                assert(held[k - 1] == r);
+            }
+        }
+    }
+}
+
+// ---- One decision per ballot ----
+impl Choice {
+    /// The decision is submitted for binding, or was bound before a crash.
+    pub(super) open spec fn is_settled(self) -> bool {
+        self.bound is Some || self.durable
+    }
+
+    pub(super) open spec fn inv(self) -> bool {
+        &&& self.is_settled() ==> self.decision is Some && self.report_wait is None
+        &&& self.published ==> self.durable
+    }
+
+    /// What may become of a choice: once settled the decision stays, it is
+    /// durable only once the barrier it was submitted under is, and it is
+    /// published only once it is durable. The wait for the other voters ends
+    /// once.
+    pub(super) open spec fn leads_to(self, after: Choice) -> bool {
+        &&& self.is_settled() ==> after.decision == self.decision
+        &&& self.bound is Some ==> after.bound == self.bound
+        &&& self.durable ==> after.durable
+        &&& after.durable && !self.durable ==> self.bound is Some
+        &&& self.published ==> after.published
+        &&& after.published && !self.published ==> self.durable
+        &&& self.report_wait_over ==> after.report_wait_over
+        &&& self.waited ==> after.waited
+    }
+
+    /// Nothing but what is counted of the supply may differ.
+    pub(super) open spec fn same_but_supply(self, before: Choice) -> bool {
+        self == Choice {
+            supply_moved: self.supply_moved,
+            supply_moves: self.supply_moves,
+            ..before
+        }
+    }
+}
+
+/// Every step of `run` is one of a choice's.
+pub(super) open spec fn is_run(run: Seq<Choice>) -> bool {
+    &&& forall|i: int| 0 <= i < run.len() ==> (#[trigger] run[i]).inv()
+    &&& forall|i: int, j: int|
+        0 <= i && j == i + 1 && j < run.len() ==> (#[trigger] run[i]).leads_to(#[trigger] run[j])
+}
+
+/// A candidate decides once: what it submits for binding is what it holds at
+/// every later time, and what it publishes.
+pub(super) proof fn theorem_one_decision(run: Seq<Choice>, i: int, j: int)
+    requires
+        is_run(run),
+        0 <= i <= j < run.len(),
+        run[i].is_settled(),
+    ensures
+        run[j].is_settled(),
+        run[j].decision == run[i].decision,
+    decreases j - i,
+{
+    if i < j {
+        theorem_one_decision(run, i, j - 1);
+        assert(run[j - 1].leads_to(run[j]));
+    }
+}
+
+/// Of a decision published by a choice that began with none, there was a time
+/// before when it was submitted for binding, and one between when that was
+/// durable.
+pub(super) proof fn theorem_published_after_it_is_durable(run: Seq<Choice>, j: int) -> (at: (
+    int,
+    int,
+))
+    requires
+        is_run(run),
+        0 <= j < run.len(),
+        !run[0].is_settled(),
+        run[j].published,
+    ensures
+        0 < at.0 < at.1 < j,
+        run[at.0].bound is Some && !run[at.0].durable,
+        run[at.1].durable && !run[at.1].published,
+        run[at.0].decision == run[j].decision,
+        run[at.1].decision == run[j].decision,
+    decreases j,
+{
+    assert(run[0].inv());
+    assert(run[j - 1].leads_to(run[j]));
+    if run[j - 1].published {
+        let at = theorem_published_after_it_is_durable(run, j - 1);
+        theorem_one_decision(run, at.0, j);
+        theorem_one_decision(run, at.1, j);
+        at
+    } else {
+        let bound = lemma_durable_after_it_is_bound(run, j - 1);
+        theorem_one_decision(run, bound, j);
+        theorem_one_decision(run, j - 1, j);
+        (bound, j - 1)
+    }
+}
+
+pub(super) proof fn lemma_durable_after_it_is_bound(run: Seq<Choice>, j: int) -> (at: int)
+    requires
+        is_run(run),
+        0 <= j < run.len(),
+        !run[0].is_settled(),
+        run[j].durable,
+    ensures
+        0 < at < j,
+        run[at].bound is Some && !run[at].durable,
+    decreases j,
+{
+    assert(run[j - 1].leads_to(run[j]));
+    if run[j - 1].durable {
+        lemma_durable_after_it_is_bound(run, j - 1)
+    } else {
+        j - 1
+    }
+}
+
+/// `answer` is what `executed` said of `command`, and `says` whether that
+/// commits `entry`: the candidate executed the command, under the same
+/// dependencies if it still has them.
+#[verifier::prophetic]
+pub open spec fn says_so<E: Fn(&CommandId) -> Option<Option<Vec<CommandId>>>>(
+    executed: E,
+    command: CommandId,
+    entry: SyncEntry,
+    answer: Option<Option<Vec<CommandId>>>,
+    says: bool,
+) -> bool {
+    &&& executed.ensures((&command,), answer)
+    &&& says == match answer {
+        None => false,
+        Some(None) => true,
+        Some(Some(deps)) => deps@ == entry.deps@,
+    }
+}
+
+/// Whether `entry` is to be committed is `yes`.
+#[verifier::prophetic]
+pub open spec fn is_chosen<E: Fn(&CommandId) -> Option<Option<Vec<CommandId>>>>(
+    executed: E,
+    command: CommandId,
+    entry: SyncEntry,
+    yes: bool,
+) -> bool {
+    if rank(entry.phase) < rank(Phase::Commit) {
+        exists|answer: Option<Option<Vec<CommandId>>>| #[trigger]
+            says_so(executed, command, entry, answer, yes)
+    } else {
+        !yes
+    }
+}
+
+/// `commit` names those of `listed` to be committed.
+#[verifier::prophetic]
+pub open spec fn chosen<E: Fn(&CommandId) -> Option<Option<Vec<CommandId>>>>(
+    executed: E,
+    listed: Seq<(&CommandId, &SyncEntry)>,
+    commit: Seq<CommandId>,
+) -> bool {
+    &&& forall|i: int|
+        0 <= i < listed.len() ==> is_chosen(
+            executed,
+            *(#[trigger] listed[i]).0,
+            *listed[i].1,
+            commit.contains(*listed[i].0),
+        )
+    &&& forall|c: CommandId| #[trigger]
+        commit.contains(c) ==> exists|i: int|
+            0 <= i < listed.len() && *(#[trigger] listed[i]).0 == c
+}
+
+/// `after` is `before` with the entries that `commit` names at COMMIT.
+pub open spec fn raised(
+    before: Map<CommandId, SyncEntry>,
+    commit: Seq<CommandId>,
+    after: Map<CommandId, SyncEntry>,
+) -> bool {
+    &&& after.dom() == before.dom()
+    &&& forall|c: CommandId| #[trigger]
+        after.contains_key(c) ==> after[c] == if commit.contains(c) {
+            SyncEntry { phase: Phase::Commit, ..before[c] }
+        } else {
+            before[c]
+        }
+}
+
+/// `after` is `before` with every entry below COMMIT that the candidate
+/// executed, under the same dependencies if it still has them, at COMMIT.
+#[verifier::prophetic]
+pub open spec fn commits_executed<E: Fn(&CommandId) -> Option<Option<Vec<CommandId>>>>(
+    executed: E,
+    before: SyncDecision,
+    after: SyncDecision,
+) -> bool {
+    &&& after == SyncDecision { entries: after.entries, ..before }
+    &&& after.entries@.dom() == before.entries@.dom()
+    &&& forall|c: CommandId| #[trigger]
+        after.entries@.contains_key(c) ==> {
+            ||| after.entries@[c] == before.entries@[c] && is_chosen(
+                executed,
+                c,
+                before.entries@[c],
+                false,
+            )
+            ||| after.entries@[c] == SyncEntry { phase: Phase::Commit, ..before.entries@[c] }
+                && is_chosen(executed, c, before.entries@[c], true)
+        }
+}
+
+/// Each entry is listed once, and each listed is one.
+pub proof fn lemma_listed(entries: Map<CommandId, SyncEntry>, all: Seq<(&CommandId, &SyncEntry)>)
+    requires
+        listing(entries, all),
+    ensures
+        forall|i: int|
+            0 <= i < all.len() ==> entries.contains_key(*(#[trigger] all[i]).0)
+                && entries[*all[i].0] == *all[i].1,
+        forall|i: int, j: int|
+            0 <= i < j < all.len() ==> *(#[trigger] all[i]).0 != *(#[trigger] all[j]).0,
+        forall|c: CommandId| #[trigger]
+            entries.contains_key(c) ==> exists|i: int|
+                0 <= i < all.len() && *(#[trigger] all[i]).0 == c,
+{
+    let order = crate::recovery::proof::names(all);
+    crate::recovery::proof::lemma_increasing(order);
+    assert forall|i: int| 0 <= i < all.len() implies entries.contains_key(
+        *(#[trigger] all[i]).0,
+    ) by {
+        assert(order[i] == *all[i].0);
+        assert(order.to_set().contains(order[i]));
+    }
+    assert forall|i: int, j: int| 0 <= i < j < all.len() implies *(#[trigger] all[i]).0 != *(
+    #[trigger] all[j]).0 by {
+        assert(order[i] == *all[i].0 && order[j] == *all[j].0);
+    }
+    assert forall|c: CommandId| #[trigger] entries.contains_key(c) implies exists|i: int|
+        0 <= i < all.len() && *(#[trigger] all[i]).0 == c by {
+        assert(order.to_set().contains(c));
+        let i = choose|i: int| 0 <= i < order.len() && order[i] == c;
+        assert(*all[i].0 == c);
+    }
+}
+
+pub proof fn lemma_chosen_next<E: Fn(&CommandId) -> Option<Option<Vec<CommandId>>>>(
+    executed: E,
+    entries: Map<CommandId, SyncEntry>,
+    all: Seq<(&CommandId, &SyncEntry)>,
+    i: int,
+    before: Seq<CommandId>,
+    after: Seq<CommandId>,
+)
+    requires
+        listing(entries, all),
+        0 <= i < all.len(),
+        chosen(executed, all.take(i), before),
+        after == before && is_chosen(executed, *all[i].0, *all[i].1, false) || after == before.push(
+            *all[i].0,
+        ) && is_chosen(executed, *all[i].0, *all[i].1, true),
+    ensures
+        chosen(executed, all.take(i + 1), after),
+{
+    let (was, now) = (all.take(i), all.take(i + 1));
+    lemma_listed(entries, all);
+    lemma_pushed(before, *all[i].0);
+    assert(!before.contains(*all[i].0)) by {
+        if before.contains(*all[i].0) {
+            let k = choose|k: int| 0 <= k < was.len() && *(#[trigger] was[k]).0 == *all[i].0;
+            assert(all[k] == was[k]);
+        }
+    }
+    assert forall|k: int| 0 <= k < now.len() implies is_chosen(
+        executed,
+        *(#[trigger] now[k]).0,
+        *now[k].1,
+        after.contains(*now[k].0),
+    ) by {
+        assert(now[k] == all[k]);
+        if k < i {
+            assert(was[k] == all[k]);
+        }
+    }
+    assert forall|c: CommandId| #[trigger] after.contains(c) implies exists|k: int|
+        0 <= k < now.len() && *(#[trigger] now[k]).0 == c by {
+        if before.contains(c) {
+            let k = choose|k: int| 0 <= k < was.len() && *(#[trigger] was[k]).0 == c;
+            assert(now[k] == was[k]);
+        } else {
+            assert(now[i] == all[i]);
+        }
+    }
+}
+
+pub proof fn lemma_raised_next<E: Fn(&CommandId) -> Option<Option<Vec<CommandId>>>>(
+    executed: E,
+    first: Map<CommandId, SyncEntry>,
+    all: Seq<(&CommandId, &SyncEntry)>,
+    commit: Seq<CommandId>,
+    i: int,
+    before: Map<CommandId, SyncEntry>,
+    after: Map<CommandId, SyncEntry>,
+)
+    requires
+        listing(first, all),
+        chosen(executed, all, commit),
+        0 <= i < commit.len(),
+        raised(first, commit.take(i), before),
+        before.contains_key(commit[i]) ==> after == before.insert(
+            commit[i],
+            SyncEntry { phase: Phase::Commit, ..before[commit[i]] },
+        ),
+    ensures
+        raised(first, commit.take(i + 1), after),
+{
+    let c = commit[i];
+    lemma_take_contains(commit, i);
+    lemma_listed(first, all);
+    assert(commit.contains(c));
+    let k = choose|k: int| 0 <= k < all.len() && *(#[trigger] all[k]).0 == c;
+    assert(first.contains_key(c));
+    assert(after.dom() =~= first.dom());
+}
+
+pub proof fn lemma_commits<E: Fn(&CommandId) -> Option<Option<Vec<CommandId>>>>(
+    executed: E,
+    before: SyncDecision,
+    all: Seq<(&CommandId, &SyncEntry)>,
+    commit: Seq<CommandId>,
+    after: SyncDecision,
+)
+    requires
+        listing(before.entries@, all),
+        chosen(executed, all, commit),
+        raised(before.entries@, commit, after.entries@),
+        after == (SyncDecision { entries: after.entries, ..before }),
+    ensures
+        commits_executed(executed, before, after),
+{
+    lemma_listed(before.entries@, all);
+    assert forall|c: CommandId| #[trigger] after.entries@.contains_key(c) implies {
+        ||| after.entries@[c] == before.entries@[c] && is_chosen(
+            executed,
+            c,
+            before.entries@[c],
+            false,
+        )
+        ||| after.entries@[c] == SyncEntry { phase: Phase::Commit, ..before.entries@[c] }
+            && is_chosen(executed, c, before.entries@[c], true)
+    } by {
+        assert(before.entries@.contains_key(c));
+        let k = choose|k: int| 0 <= k < all.len() && *(#[trigger] all[k]).0 == c;
+        assert(is_chosen(executed, *all[k].0, *all[k].1, commit.contains(*all[k].0)));
+    }
+}
+
 pub proof fn lemma_unref_distinct(all: Seq<&ReplicaId>)
     requires
         all.no_duplicates(),
     ensures
         all.unref().no_duplicates(),
 {
-    assert forall|i: int, j: int| 0 <= i < all.len() && 0 <= j < all.len() && i != j implies
-        all.unref()[i] != all.unref()[j] by {
+    assert forall|i: int, j: int|
+        0 <= i < all.len() && 0 <= j < all.len() && i != j implies all.unref()[i]
+        != all.unref()[j] by {
         assert(all[i] != all[j]);
     }
 }
@@ -505,8 +1224,7 @@ pub proof fn lemma_pushed<T>(all: Seq<T>, next: T)
     ensures
         forall|t: T| #[trigger] all.push(next).contains(t) <==> all.contains(t) || t == next,
 {
-    assert forall|t: T| #[trigger] all.push(next).contains(t) <==> all.contains(t) || t
-        == next by {
+    assert forall|t: T| #[trigger] all.push(next).contains(t) <==> all.contains(t) || t == next by {
         crate::commands::proof::lemma_push_contains(all, next, t);
     }
 }
@@ -525,12 +1243,12 @@ pub proof fn lemma_take_contains<T>(all: Seq<T>, i: int)
     requires
         0 <= i < all.len(),
     ensures
-        forall|t: T| #[trigger] all.take(i + 1).contains(t) <==> all.take(i).contains(t) || t
-            == all[i],
+        forall|t: T| #[trigger]
+            all.take(i + 1).contains(t) <==> all.take(i).contains(t) || t == all[i],
 {
     assert(all.take(i + 1) =~= all.take(i).push(all[i]));
-    assert forall|t: T| #[trigger] all.take(i + 1).contains(t) <==> all.take(i).contains(t) || t
-        == all[i] by {
+    assert forall|t: T| #[trigger]
+        all.take(i + 1).contains(t) <==> all.take(i).contains(t) || t == all[i] by {
         lemma_pushed(all.take(i), all[i]);
     }
 }
@@ -551,9 +1269,8 @@ pub proof fn lemma_one_more_of(all: Seq<ReplicaId>, i: int, of: spec_fn(ReplicaI
     let before = all.take(i).to_set();
     let after = all.take(i + 1).to_set();
     lemma_take_contains(all, i);
-    assert forall|r: ReplicaId| after.contains(r) == #[trigger] before.insert(all[i]).contains(
-        r,
-    ) by {
+    assert forall|r: ReplicaId|
+        after.contains(r) == #[trigger] before.insert(all[i]).contains(r) by {
         assert(after.contains(r) == all.take(i + 1).contains(r));
         assert(before.contains(r) == all.take(i).contains(r));
     }
@@ -604,10 +1321,7 @@ pub proof fn lemma_filter_of<T>(all: Seq<T>, of: spec_fn(T) -> bool)
     }
 }
 
-pub proof fn lemma_filter_different(
-    all: Seq<RecoveryReport>,
-    of: spec_fn(RecoveryReport) -> bool,
-)
+pub proof fn lemma_filter_different(all: Seq<RecoveryReport>, of: spec_fn(RecoveryReport) -> bool)
     requires
         of_different_voters(all),
     ensures

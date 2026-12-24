@@ -4,8 +4,8 @@
 
 use vstd::prelude::*;
 use vstd::std_specs::btree::increasing_seq;
-use vstd::std_specs::cmp::OrdSpec;
 pub use vstd::std_specs::btree::{btree_map_inv, btree_set_inv};
+use vstd::std_specs::cmp::OrdSpec;
 pub use vstd::std_specs::iter::IteratorSpec;
 
 use super::*;
@@ -41,8 +41,7 @@ pub open spec fn same_entry(entry: ReportEntry, copy: ReportEntry) -> bool {
 
 pub open spec fn copies(entries: Seq<ReportEntry>, copied: Seq<ReportEntry>) -> bool {
     &&& copied.len() == entries.len()
-    &&& forall|i: int|
-        0 <= i < entries.len() ==> same_entry(entries[i], #[trigger] copied[i])
+    &&& forall|i: int| 0 <= i < entries.len() ==> same_entry(entries[i], #[trigger] copied[i])
 }
 
 /// How many pages of `per_page` entries `len` take: one for none.
@@ -360,12 +359,7 @@ pub open spec fn is_transfer(
         }
 }
 
-pub proof fn lemma_transfer_held(
-    transfer: Transfer,
-    ballot: Ballot,
-    most: u32,
-    replica: ReplicaId,
-)
+pub proof fn lemma_transfer_held(transfer: Transfer, ballot: Ballot, most: u32, replica: ReplicaId)
     requires
         is_transfer(transfer, ballot, most, replica),
     ensures
@@ -440,10 +434,7 @@ pub open spec fn same_transfers(
     after =~= before
 }
 
-pub proof fn lemma_lists(
-    transfers: Map<ReplicaId, Transfer>,
-    listed: Seq<(&ReplicaId, &Transfer)>,
-)
+pub proof fn lemma_lists(transfers: Map<ReplicaId, Transfer>, listed: Seq<(&ReplicaId, &Transfer)>)
     requires
         forall|i: int|
             0 <= i < listed.len() ==> transfers.contains_key(*(#[trigger] listed[i]).0)
@@ -458,8 +449,8 @@ pub proof fn lemma_lists(
 
     let order = listed.map_values(|kv: (&ReplicaId, &Transfer)| *kv.0);
     assert(vstd::laws_cmp::obeys_cmp::<ReplicaId>());
-    assert forall|i: int, j: int| 0 <= i < j < listed.len() implies *(#[trigger] listed[i]).0
-        != *(#[trigger] listed[j]).0 by {
+    assert forall|i: int, j: int| 0 <= i < j < listed.len() implies *(#[trigger] listed[i]).0 != *(
+    #[trigger] listed[j]).0 by {
         assert(order[i] == *listed[i].0);
         assert(order[j] == *listed[j].0);
         assert(order[i].cmp_spec(&order[j]) is Less);
@@ -471,12 +462,7 @@ pub proof fn lemma_lists(
     }
 }
 
-pub proof fn lemma_lacks_next(
-    transfer: Transfer,
-    page: u32,
-    before: Seq<u32>,
-    after: Seq<u32>,
-)
+pub proof fn lemma_lacks_next(transfer: Transfer, page: u32, before: Seq<u32>, after: Seq<u32>)
     requires
         lacks_below(transfer, page as int, before),
         after == if transfer.pages@.contains_key(page) {
@@ -488,8 +474,8 @@ pub proof fn lemma_lacks_next(
         lacks_below(transfer, page + 1, after),
 {
     if !transfer.pages@.contains_key(page) {
-        assert forall|p: u32| #[trigger] after.contains(p) <==> p < page + 1
-            && !transfer.pages@.contains_key(p) by {
+        assert forall|p: u32| #[trigger]
+            after.contains(p) <==> p < page + 1 && !transfer.pages@.contains_key(p) by {
             if before.contains(p) {
                 let i = choose|i: int| 0 <= i < before.len() && before[i] == p;
                 assert(after[i] == p);
@@ -619,8 +605,7 @@ impl ReportAssembler {
         digest: D,
         out: Seq<RecoveryReport>,
     ) -> bool {
-        &&& forall|k: int|
-            0 <= k < out.len() ==> self.assembled_as(digest, #[trigger] out[k], true)
+        &&& forall|k: int| 0 <= k < out.len() ==> self.assembled_as(digest, #[trigger] out[k], true)
         &&& forall|j: int, k: int|
             0 <= j < k < out.len() ==> (#[trigger] out[j]).replica != (#[trigger] out[k]).replica
         &&& forall|r: ReplicaId| #[trigger]
@@ -631,9 +616,7 @@ impl ReportAssembler {
             }
     }
 
-    pub proof fn lemma_assembles_one<
-        D: Fn(&RecoveryReport, &StoreInstanceId) -> Digest32,
-    >(
+    pub proof fn lemma_assembles_one<D: Fn(&RecoveryReport, &StoreInstanceId) -> Digest32>(
         self,
         digest: D,
         listed: Seq<(&ReplicaId, &Transfer)>,
@@ -668,8 +651,8 @@ impl ReportAssembler {
                 assert(*listed[i].0 == after[k].replica);
             }
         }
-        assert forall|j: int, k: int| 0 <= j < k < after.len() implies (
-        #[trigger] after[j]).replica != (#[trigger] after[k]).replica by {
+        assert forall|j: int, k: int| 0 <= j < k < after.len() implies (#[trigger] after[j]).replica
+            != (#[trigger] after[k]).replica by {
             assert(after[j] == before[j]);
             if k < before.len() {
                 assert(after[k] == before[k]);

@@ -848,8 +848,8 @@ pub fn select_ruled(
     select_counted(
         config,
         reports,
-        supplied,
-        source_configuration,
+        &supplied,
+        &source_configuration,
         decided,
         rules,
         rules.decide_nothing,
@@ -1881,8 +1881,8 @@ fn held_anywhere(reports: &[RecoveryReport]) -> BTreeSet<CommandId> {
 pub(crate) fn select_counted(
     config: &BallotConfiguration,
     reports: &[RecoveryReport],
-    supplied: impl Fn(&CommandId, Option<Digest32>) -> bool,
-    source_configuration: impl Fn(&Ballot) -> Option<BallotConfiguration>,
+    supplied: &impl Fn(&CommandId, Option<Digest32>) -> bool,
+    source_configuration: &impl Fn(&Ballot) -> Option<BallotConfiguration>,
     decided: &impl CandidateDecisions,
     rules: SelectionRules,
     fire: bool,
@@ -2068,14 +2068,14 @@ pub(crate) fn select_counted(
     }
     let mut nothing: BTreeSet<CommandId> = BTreeSet::new();
     if fire {
-        counts.no_payload_lost(&entries, &reported_payload, &supplied, decided);
+        counts.no_payload_lost(&entries, &reported_payload, supplied, decided);
         decide_nothing(
             &mut entries,
             &mut reproposed,
             &mut nothing,
             reports,
             &reported_payload,
-            &supplied,
+            supplied,
             decided,
             counts.undecided() > undecided_before,
             counts,
@@ -3336,8 +3336,8 @@ mod tests {
             let decision = select_counted(
                 &config,
                 &reports,
-                |_, _| false,
-                |_| None,
+                &|_, _| false,
+                &|_| None,
                 &|_: &CommandId| false,
                 rules,
                 true,
@@ -3434,8 +3434,8 @@ mod tests {
         let decision = select_counted(
             &config,
             reports,
-            |_, _| false,
-            |_| None,
+            &|_, _| false,
+            &|_| None,
             &|_: &CommandId| false,
             SelectionRules::default(),
             false,
@@ -3499,8 +3499,8 @@ mod tests {
             select_counted(
                 &config,
                 reports,
-                |_, _| false,
-                |_| None,
+                &|_, _| false,
+                &|_| None,
                 &|_: &CommandId| false,
                 SelectionRules::default(),
                 false,
@@ -3586,8 +3586,8 @@ mod tests {
         select_counted(
             &config,
             &[report(member, of_member), report(other, of_other)],
-            |_, _| false,
-            |_| None,
+            &|_, _| false,
+            &|_| None,
             decided,
             rules,
             rules.decide_nothing,
@@ -3800,8 +3800,8 @@ mod tests {
         select_counted(
             &config,
             &[report(member, of_member), report(other, of_other)],
-            |_, _| false,
-            |_| None,
+            &|_, _| false,
+            &|_| None,
             &|_: &CommandId| false,
             rules,
             rules.decide_nothing,
@@ -3905,8 +3905,8 @@ mod tests {
         select_counted(
             &config,
             &[report(1), report(2)],
-            |_, _| false,
-            |_| None,
+            &|_, _| false,
+            &|_| None,
             &|_: &CommandId| false,
             SelectionRules {
                 leave_out_unheld: true,
@@ -4045,8 +4045,8 @@ mod tests {
         select_counted(
             &config,
             &[report(member, of_member), report(other, of_other)],
-            |_, _| false,
-            |_| None,
+            &|_, _| false,
+            &|_| None,
             &HoldsPayloads(alloc::vec![id(d)]),
             SelectionRules {
                 leave_out_unheld: true,
@@ -4130,8 +4130,8 @@ mod tests {
         let selected = select_counted(
             &config,
             &[report(0), report(1)],
-            |_, _| false,
-            |_| None,
+            &|_, _| false,
+            &|_| None,
             &|_: &CommandId| false,
             SelectionRules::default(),
             false,
@@ -4310,8 +4310,8 @@ mod tests {
         let decision = select_counted(
             &config,
             &[report(member, of_member), report(other, held)],
-            |_, _| false,
-            |_| None,
+            &|_, _| false,
+            &|_| None,
             &|_: &CommandId| false,
             SelectionRules::default(),
             false,
@@ -4395,8 +4395,8 @@ mod tests {
         select_counted(
             &config,
             &[report(member, of_member), report(other, of_other)],
-            |command, _| supply && *command == id(d2),
-            |_| None,
+            &|command: &CommandId, _| supply && *command == id(d2),
+            &|_| None,
             &ExecutedInOrder(executed),
             rules,
             rules.decide_nothing,
@@ -4538,8 +4538,8 @@ mod tests {
         let decision = select_counted(
             &config,
             &[report(member, of_member), report(other, of_other)],
-            |_, _| false,
-            |_| None,
+            &|_, _| false,
+            &|_| None,
             &|_: &CommandId| false,
             SelectionRules::default(),
             false,
