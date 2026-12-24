@@ -312,7 +312,8 @@ NotTakeoverUnwritten == ~(Done /\ TakeoverUnwritten)
 \* round 8): a late report for b2, which waits for it
 \* (`TakeoverReported`), or its acceptance of command 2 at b1, behind it
 \* in the FIFO journal (`TakeoverAccepted`). A crash then, losing the
-\* execution or not, brings 1 back at COMMIT, not pending.
+\* execution or not, brings 1 back at COMMIT, not pending: checked on
+\* every outcome, with the script never stuck.
 \* @type: Seq({a: Str, v: Int, w: Int, b: Int, c: Int, q: Set(Int)});
 TakeoverReported ==
     SubSeq(TakeoverCrash, 1, Len(TakeoverCrash) - 1)
