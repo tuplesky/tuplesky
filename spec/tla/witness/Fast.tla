@@ -504,7 +504,7 @@ SyncCommitExecuted ==
 \* (`sync-commit-written`, `sync-commit-unwritten`).
 \* @type: Seq({a: Str, v: Int, w: Int, b: Int, c: Int, q: Set(Int)});
 SyncCommitReported ==
-    SubSeq(SyncCommitRequeued, 1, 8)
+    SubSeq(SyncCommitRequeued, 1, 11)
     \o << Camp(1, 1, {1, 2}),
           St("Install", 1, 1, 0),
           St("Install", 2, 1, 0),
