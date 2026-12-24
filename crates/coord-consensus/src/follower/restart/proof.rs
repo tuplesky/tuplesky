@@ -375,6 +375,25 @@ pub open spec fn in_that_order(order: Map<CommandId, u64>, executed: Seq<Command
     &&& forall|i: int| 0 <= i < executed.len() ==> order[#[trigger] executed[i]] == i
 }
 
+/// The last command executed, once those of `done` are.
+pub open spec fn last_after(before: Table, done: Seq<CommandId>) -> Option<CommandId> {
+    if done.len() == 0 {
+        before.last
+    } else {
+        Some(done.last())
+    }
+}
+
+/// `c`, which executed, was decided as nothing: its record says so, or, if
+/// only its identity was read, the history does.
+pub open spec fn executed_nothing(before: Table, c: CommandId) -> bool {
+    if before.initialized(c) {
+        before.records[c].payload == Some(NOTHING_ADMISSION)
+    } else {
+        before.nothings.contains(c)
+    }
+}
+
 /// The commands of `done` are marked executed: one that was initialized keeps
 /// its record, and one that wasn't is history.
 pub open spec fn executes(before: Table, after: Table, done: Seq<CommandId>) -> bool {
@@ -382,7 +401,7 @@ pub open spec fn executes(before: Table, after: Table, done: Seq<CommandId>) -> 
         records: after.records,
         history: after.history,
         order: after.order,
-        last: after.last,
+        last: last_after(before, done),
         ..before
     }
     &&& forall|c: CommandId| #[trigger]
@@ -436,7 +455,12 @@ pub proof fn lemma_executes_next(
     lemma_push_to_set(done, c);
     assert(next[i] == c);
     assert forall|d: CommandId| #[trigger] next.contains(d) <==> done.contains(d) || d == c by {}
-    assert(before.initialized(c) == first.initialized(c));
+    assert(before.initialized(c) == first.initialized(c)) by {
+        assert(before.records.contains_key(c) <==> first.records.contains_key(c) && (!done.contains(
+            c,
+        ) || first.records[c].payload is Some));
+    }
+    assert(next.last() == c);
     assert(after.order.dom() =~= first.order.dom().union(next.to_set()));
     if first.order == Map::<CommandId, u64>::empty() && next.no_duplicates() {
         assert(done.no_duplicates()) by {
@@ -467,8 +491,9 @@ pub open spec fn retires(before: Table, after: Table, done: Seq<CommandId>) -> b
         after.records.contains_key(c) <==> before.records.contains_key(c) && !done.contains(c)
 }
 
-/// Each command of `executed` is history, and executed in that order. Every
-/// other is as it was, and so is what the next command on each key depends on.
+/// Each command of `executed` is history, and executed in that order, the last
+/// of them last. One decided as nothing still reads so. Every other is as it
+/// was, and so is what the next command on each key depends on.
 pub open spec fn executions_restored(
     before: Table,
     after: Table,
@@ -480,6 +505,14 @@ pub open spec fn executions_restored(
         after.records.contains_key(c) ==> after.records[c] == before.records[c]
     &&& forall|c: CommandId| #[trigger]
         after.history.contains(c) <==> before.history.contains(c) || executed.contains(c)
+    &&& forall|c: CommandId| #[trigger]
+        after.decided_nothing(c) <==> if executed.contains(c) {
+            executed_nothing(before, c)
+        } else {
+            before.decided_nothing(c)
+        }
+    &&& after.last == last_after(before, executed)
+    &&& after.keys.dom() == before.keys.dom()
     &&& forall|key: Seq<u8>| #[trigger] after.tails(key) == before.tails(key)
     &&& after.capacity == before.capacity
     &&& after.durable == before.durable
@@ -506,6 +539,16 @@ pub proof fn lemma_executions_restored(
 {
     assert forall|key: Seq<u8>| #[trigger] after.tails(key) == before.tails(key) by {
         assert(after.tails(key) == marked.tails(key));
+    }
+    assert forall|c: CommandId| #[trigger]
+        after.decided_nothing(c) <==> if executed.contains(c) {
+            executed_nothing(before, c)
+        } else {
+            before.decided_nothing(c)
+        } by {
+        assert(after.decided_nothing(c) == marked.decided_nothing(c));
+        assert(marked.records.contains_key(c) <==> before.records.contains_key(c) && (
+        !executed.contains(c) || before.records[c].payload is Some));
     }
     assert forall|c: CommandId| #[trigger]
         after.executed(c) <==> before.executed(c) || executed.contains(c) by {
@@ -544,14 +587,15 @@ pub proof fn theorem_restart_forgets_only_past(
     i
 }
 
-/// What was adopted, and each command of `done` that has a record.
+/// What was adopted, as it was, and each other command of `done` whose record
+/// was read, as durable and past every sequence number.
 pub open spec fn adopts(
     before: Map<CommandId, (u64, bool)>,
-    table: Table,
+    was: Table,
     done: Seq<CommandId>,
 ) -> Map<CommandId, (u64, bool)> {
     Map::new(
-        before.dom().union(done.to_set().filter(|c: CommandId| table.records.contains_key(c))),
+        before.dom().union(done.to_set().filter(|c: CommandId| was.initialized(c))),
         |c: CommandId|
             if before.contains_key(c) {
                 before[c]
@@ -592,16 +636,22 @@ impl History {
     ) -> bool {
         let table = waiting.table@;
         let kept = |c: CommandId| !table.is_forgotten(c);
-        // Only what is forgotten is dropped, and all of that is.
-        &&& HistoryView { places: self.adopted@, ..before@ }.keeps_unforgotten(table, self@)
-        &&& self@.none_forgotten(table)
-        &&& forall|c: CommandId| #[trigger]
-            self.adopted@.contains_key(c) <==> kept(c) && (before.adopted@.contains_key(c)
-                || executed.contains(c) && was.initialized(
-                c,
-            ))
-            // The next executions forget the rest in turn.
+        let adopted = HistoryView { places: adopts(before.adopted@, was, executed), ..before@ };
+        // Nothing is left of what is forgotten, and all of the rest.
+        &&& adopted.sweeps_to(
+            table,
+            HistoryView { ledger: Ledger { queue: before.ledger@.queue, ..self.ledger@ }, ..self@ },
+        )
+        // The next executions forget the rest in turn.
         &&& self.ledger@.queue == before.ledger@.queue + executed.filter(kept)
+        &&& self@.none_forgotten(table)
+        &&& self.answer_on_release@ == before.answer_on_release@.intersect(table.records.dom())
+        &&& self.frontier_ready@ == adoptions_named(self.adopted@, before.frontier_ready@)
+        &&& waiters(self.held_waiters@) == still_waiting(
+            waiters(before.held_waiters@),
+            waiting.held@.dom(),
+        )
+        &&& self.held_check == before.held_check
         &&& (forall|c: CommandId| #[trigger] was.executed(c) ==> executed.contains(c))
             ==> self@.awaits_executed(table)
         &&& self.indexes_lacking(waiting)
@@ -628,12 +678,7 @@ pub(in crate::follower) proof fn lemma_executions_queued(
             ..swept.ledger@
         }),
         waiting.table@.is_sound(),
-        exists|marked: Table|
-            adopted.adopted@ == adopts(before.adopted@, marked, executed) && #[trigger] executes(
-                was,
-                marked,
-                executed,
-            ),
+        adopted.adopted@ == adopts(before.adopted@, was, executed),
         forall|c: CommandId| #[trigger]
             waiting.table@.executed(c) <==> was.executed(c) || executed.contains(c),
     ensures
@@ -641,12 +686,6 @@ pub(in crate::follower) proof fn lemma_executions_queued(
 {
     let table = waiting.table@;
     let kept = |c: CommandId| !table.is_forgotten(c);
-    let marked = choose|marked: Table|
-        adopted.adopted@ == adopts(before.adopted@, marked, executed) && #[trigger] executes(
-            was,
-            marked,
-            executed,
-        );
     adopted@.lemma_sweep(table, swept@);
     adopted@.lemma_none_forgotten(table, swept@);
     swept@.lemma_keeps_all(table, after@);

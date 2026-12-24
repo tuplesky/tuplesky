@@ -4669,6 +4669,15 @@ new = "        if !adopted.contains_key(command) {"
 fails = ["follower::restart::mark_executed"]
 
 [[mutant]]
+name = "restart-readopts"
+what = "what was adopted loses its sequence number when its execution is read"
+crate = "coord-consensus"
+file = "follower/restart.rs"
+old = "        if table.record(command).is_some() && !adopted.contains_key(command) {"
+new = "        if table.record(command).is_some() {"
+fails = ["follower::restart::mark_executed"]
+
+[[mutant]]
 name = "restart-retires-nothing"
 what = "the executed records stay live after a restart"
 crate = "coord-consensus"

@@ -390,7 +390,7 @@ pub(super) fn entries_to_install(
     ensures
         final(table).inv(),
         executes(old(table)@, final(table)@, executed@),
-        final(adopted)@ == adopts(old(adopted)@, final(table)@, executed@),
+        final(adopted)@ == adopts(old(adopted)@, old(table)@, executed@),
 ))]
 fn mark_executed(
     table: &mut CommandTable,
@@ -409,7 +409,7 @@ fn mark_executed(
             old(table)@.is_sound(),
             table.inv(),
             executes(old(table)@, table@, executed@.take(iter.index())),
-            adopted@ == adopts(old(adopted)@, table@, executed@.take(iter.index())),
+            adopted@ == adopts(old(adopted)@, old(table)@, executed@.take(iter.index())),
     ))]
     for command in executed {
         #[cfg(verus_keep_ghost)]
@@ -427,7 +427,7 @@ fn mark_executed(
         #[cfg(verus_keep_ghost)]
         proof! {
             lemma_take_one(executed@, iter.index());
-            assert(adopted@ =~= adopts(old(adopted)@, table@, executed@.take(iter.index() + 1)));
+            assert(adopted@ =~= adopts(old(adopted)@, old(table)@, executed@.take(iter.index() + 1)));
         }
     }
     #[cfg(verus_keep_ghost)]
