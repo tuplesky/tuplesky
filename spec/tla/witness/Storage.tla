@@ -325,6 +325,17 @@ TakeoverWaits ==
 \* @type: Seq({a: Str, v: Int, w: Int, b: Int, c: Int, q: Set(Int)});
 CommitLate == SubSeq(BehindLate, 1, 4) \o SubSeq(BehindLate, 6, Len(BehindLate))
 
-RePendedCommit == step = 11 => rec[0][1].bal = 0 /\ 1 \in pending[0]
+\* The crash finds b1's ACCEPT entry's row over node 0's in-memory commit
+\* written or not (Astra on #445, round 6): written, the record comes back
+\* at COMMIT and nothing is pending, and the script, which goes on from
+\* the other outcome, stops there.
+CommitRowWritten == rec[0][1].ph = COM /\ 1 \notin pending[0]
+RePendedCommit == step = 11 => \/ CommitRowWritten
+                                \/ (rec[0][1].bal = 0 /\ 1 \in pending[0])
+StuckOnlyWritten == Stuck => step = 11 /\ CommitRowWritten
+\* That outcome is reached (checked to fail).
+\* @type: Seq({a: Str, v: Int, w: Int, b: Int, c: Int, q: Set(Int)});
+CommitLateCrash == SubSeq(CommitLate, 1, 10)
+NotCommitRowWritten == ~(Done /\ CommitRowWritten)
 
 =============================================================================

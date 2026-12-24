@@ -323,6 +323,11 @@ VARIABLES
     \* demotes a commit held only in memory.
     \* @type: Int -> Set(Int);
     comRow,
+    \* The entries of v's Sync it found committed in memory and not
+    \* executed as it installed: their rows are written once ready
+    \* (`RowReady`).
+    \* @type: Int -> Set(Int);
+    rowDue,
     \* Env's "reads" (part 7): one current read at the leader read barrier
     \* (`reads.rs`, task-d50): its stage, ballot and leader, its index (the
     \* commands of its ballot it waits for), the commands some voter had
@@ -336,7 +341,7 @@ VARIABLES
     \* @type: Int -> Set(Int);
     rprop
 
-wipeVars == <<gen, peerRow, counted, comRow>>
+wipeVars == <<gen, peerRow, counted, comRow, rowDue>>
 fastVars == <<rpath, plog, ktail, ppath, pseq, facks, fastd, epath, priorPath, cwin, due>>
 envVars == <<dur, seen, deposed, sentEarly, ready, caught, prior, rep, fastVars, wipeVars, rd, rprop>>
 
@@ -451,6 +456,7 @@ Init ==
     /\ peerRow = [v \in Voters |-> [w \in Voters |-> -1]]
     /\ counted = [b \in Ballots |-> [w \in Voters |-> -1]]
     /\ comRow = [v \in Voters |-> {}]
+    /\ rowDue = [v \in Voters |-> {}]
     /\ rd = NoRead
     /\ rprop = [b \in Ballots |-> {}]
 
@@ -785,15 +791,15 @@ IsUndecided(ph) == ph \in {PRE, ACC}
 LostCommit(v, c) == rec[v][c].ph = COM /\ c \notin ExecSet(v) /\ copyKind[v][c] # K_COM
 LeadsOrRuns(v) == \E b \in bound \ deposed : LeaderOf(b) = v /\ prom[v] = b
 
-\* A Sync COMMIT entry over a commit v holds in memory: installing leaves
-\* the record as it is, and the entry's row is written once it is ready
-\* (`Follower::advance_sync` writes the committed record's row; Astra on
-\* #445, round 5), for a command not executed here. A restart finds each
-\* such row written or not; the write shows in no other way.
+\* An entry of v's Sync over a commit it holds in memory, not executed
+\* there (`rowDue`): installing leaves the record as it is, and the
+\* entry's row is written once it is ready (`Follower::advance_sync`
+\* persists the committed record; Astra on #445, rounds 5 and 6). A
+\* restart finds each such row written or not; the write shows in no
+\* other way.
 RowReady(v) ==
-    {c \in Cmds : /\ copyKind[v][c] = K_COM /\ rec[v][c].ph = COM
-                 /\ c \notin comRow[v] /\ c \notin pending[v] /\ c \notin ExecSet(v)
-                 /\ \A d \in copyDeps[v][c] : rec[v][d].ph >= ACC \/ d \in ExecSet(v)}
+    {c \in rowDue[v] : /\ rec[v][c].ph = COM
+                      /\ \A d \in copyDeps[v][c] : rec[v][d].ph >= ACC \/ d \in ExecSet(v)}
 
 \* A restart that keeps the first k executions.
 RestartKeeping(v, k) ==
@@ -839,6 +845,7 @@ RestartKeeping(v, k) ==
                     ELSE r1[c]]
        IN /\ rec' = [rec EXCEPT ![v] = r3]
           /\ comRow' = [comRow EXCEPT ![v] = @ \cup wrote]
+          /\ rowDue' = [rowDue EXCEPT ![v] = {}]
           /\ exec' = [exec EXCEPT ![v] = kept]
           /\ row' = [row EXCEPT ![v] = [c \in Cmds |-> IF c \in lost THEN {} ELSE row[v][c]]]
           /\ dur' = [dur EXCEPT ![v] = k]
@@ -1434,7 +1441,7 @@ CampaignFrom(cand, b, Q) ==
     /\ counted' = IF PeerStore THEN [counted EXCEPT ![b] = [w \in Voters |-> IF w \in Q THEN gen[w] ELSE -1]]
                   ELSE counted
     /\ UNCHANGED <<rec, exec, row, sync, copyKind, copyDeps, pending, accepted, submitted,
-                   restarts, dur, seen, deposed, sentEarly, ready, caught, prior, fastVars, gen, comRow, rd, rprop>>
+                   restarts, dur, seen, deposed, sentEarly, ready, caught, prior, fastVars, gen, comRow, rowDue, rd, rprop>>
 
 \* Env's "bag": v promises b to its candidate and sends its report, the
 \* rows it holds now and the cut a Sync of b may release (task-d24). A
@@ -1567,7 +1574,7 @@ LateReport(v, b) ==
                    pnothing, accepted, bound, kind, edeps, reporters, tail, submitted,
                    restarts, commitLinkRefusals, incompatible,
                    dur, seen, deposed, sentEarly, ready, caught, prior, rep,
-                   fastVars, gen, counted, comRow, rd, rprop>>
+                   fastVars, gen, counted, comRow, rowDue, rd, rprop>>
 
 (***************************************************************************)
 (* Installing a Sync.                                                      *)
@@ -1668,6 +1675,9 @@ Install(v, b) ==
                     ELSE IF c \in demoted THEN [rec[v][c] EXCEPT !.ph = PRE]
                     ELSE rec[v][c]]
        IN /\ rec' = [rec EXCEPT ![v] = r2]
+          /\ rowDue' = [rowDue EXCEPT ![v] =
+                          @ \cup {c \in Cmds : /\ nk[c] \in {K_ACC, K_COM} /\ r2[c].ph = COM
+                                             /\ c \notin ExecSet(v) /\ c \notin comRow[v]}]
           /\ copyKind' = [copyKind EXCEPT ![v] = nk]
           /\ copyDeps' = [copyDeps EXCEPT ![v] = nd]
           /\ pending' = [pending EXCEPT ![v] =
@@ -1754,7 +1764,7 @@ InstallEntry(v, c) ==
                    commitLinkRefusals, incompatible,
                    dur, seen, deposed, sentEarly, ready, caught, prior, rep,
                    ppath, pseq, facks, fastd, epath, priorPath, cwin, due, gen, peerRow, counted,
-                   rd, rprop>>
+                   rowDue, rd, rprop>>
 
 \* Env's "wipe": v's storage is lost and v starts again empty under its
 \* own identity, from a new store, which Section 5.4 rules out. Its
@@ -1776,6 +1786,7 @@ WipeVoter(v) ==
     /\ gen' = [gen EXCEPT ![v] = @ + 1]
     /\ peerRow' = [peerRow EXCEPT ![v] = [w \in Voters |-> -1]]
     /\ comRow' = [comRow EXCEPT ![v] = {}]
+    /\ rowDue' = [rowDue EXCEPT ![v] = {}]
     /\ dur' = [dur EXCEPT ![v] = 0]
     \* The genesis leader comes back to b0 with a new, empty table (no key
     \* tail); b0's proposals and votes so far stay (Astra on #434).

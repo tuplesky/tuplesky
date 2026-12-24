@@ -478,6 +478,14 @@ SyncCommitEither == Done => Written \/ Unwritten
 NotWritten == ~(Done /\ Written)
 NotUnwritten == ~(Done /\ Unwritten)
 
+\* Node 2 executes 1 after installing b1 and the crash loses the execution
+\* (Astra on #445, round 6): the row may have landed before, and the
+\* record then comes back at COMMIT (`NotWritten` checked to fail).
+\* @type: Seq({a: Str, v: Int, w: Int, b: Int, c: Int, q: Set(Int)});
+SyncCommitExecuted ==
+    SubSeq(SyncCommitInMemory, 1, Len(SyncCommitInMemory) - 1)
+    \o << St("Execute", 2, 0, 1), St("Crash", 2, 0, 0) >>
+
 (***************************************************************************)
 (* The first re-proposal's anchor (Astra on #445), on the selections      *)
 (* themselves, as `D71Cases`: the model reaches neither in its bounds      *)

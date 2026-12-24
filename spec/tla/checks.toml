@@ -460,6 +460,14 @@ config = "witness/commit-late.cfg"
 expect = "holds"
 
 [[check]]
+name = "commit-late-written"
+set = "pr"
+tool = "tlc"
+module = "Storage"
+config = "witness/commit-late-written.cfg"
+expect = "violates:NotCommitRowWritten"
+
+[[check]]
 name = "takeover-early"
 set = "pr"
 tool = "tlc"
@@ -1033,6 +1041,14 @@ tool = "tlc"
 module = "Fast"
 config = "witness/sync-commit-unwritten.cfg"
 expect = "violates:NotUnwritten"
+
+[[check]]
+name = "sync-commit-executed"
+set = "pr"
+tool = "tlc"
+module = "Fast"
+config = "witness/sync-commit-executed.cfg"
+expect = "violates:NotWritten"
 
 [[check]]
 name = "waiting-anchor"
