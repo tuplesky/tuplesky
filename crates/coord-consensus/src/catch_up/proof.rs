@@ -9,7 +9,7 @@ use super::*;
 pub use crate::commands::proof::{
     Step, Table, adopting, committing, distinct, initializing, rebinding, same_paths, steps,
 };
-use crate::commands::proof::{accepting, followed_all, is_refused, retiring};
+use crate::commands::proof::{accepting, followed_all, followed_on, is_refused, retiring};
 use crate::commands::{InitError, Initialized, RelayRoom};
 pub use crate::forgetting::proof::lemma_take_one;
 use crate::phase::GuardViolation;
@@ -275,6 +275,20 @@ pub(crate) open spec fn agrees(outcome: (CommandId, OwnExecution), pulled: Pulle
     &&& outcome.1.result_digest == pulled.entry.result_digest
 }
 
+/// Every execution kept here that `page` speaks of is as it says.
+pub(crate) open spec fn agrees_to(
+    since: SinceBoot,
+    page: Seq<PulledEntry>,
+    executed: ExecutionPosition,
+) -> bool {
+    forall|i: int|
+        0 <= i < page.len() && (#[trigger] page[i]).entry.position@ <= executed@
+            && since.outcomes@.contains_key(page[i].entry.position) ==> agrees(
+            since.outcomes@[page[i].entry.position],
+            page[i],
+        )
+}
+
 pub(crate) open spec fn unspoken(
     outcomes: Map<ExecutionPosition, (CommandId, OwnExecution)>,
     page: Seq<PulledEntry>,
@@ -284,7 +298,7 @@ pub(crate) open spec fn unspoken(
 }
 
 /// `found` is what a page that disagrees with an execution kept here says of
-/// it, and what this replica executed.
+/// the first it disagrees with, and what this replica executed.
 pub(crate) open spec fn differs(
     since: SinceBoot,
     page: Seq<PulledEntry>,
@@ -297,12 +311,45 @@ pub(crate) open spec fn differs(
             &&& pulled.entry.position@ <= executed@
             &&& since.outcomes@.contains_key(pulled.entry.position)
             &&& !agrees(since.outcomes@[pulled.entry.position], pulled)
+            &&& agrees_to(since, page.take(i), executed)
             &&& found == (CatchUpDivergence {
                 command: pulled.entry.command,
                 donor: executed_as(pulled),
                 own: Some(since.outcomes@[pulled.entry.position].1),
             })
         }
+}
+
+/// The first command that differs in the start of a page is the first in it.
+pub(crate) proof fn lemma_differs_from_the_start(
+    since: SinceBoot,
+    page: Seq<PulledEntry>,
+    len: int,
+    executed: ExecutionPosition,
+    found: CatchUpDivergence,
+)
+    requires
+        0 <= len <= page.len(),
+        differs(since, page.take(len), executed, found),
+    ensures
+        differs(since, page, executed, found),
+{
+    let start = page.take(len);
+    let i = choose|i: int|
+        0 <= i < start.len() && {
+            let pulled = #[trigger] start[i];
+            &&& pulled.entry.position@ <= executed@
+            &&& since.outcomes@.contains_key(pulled.entry.position)
+            &&& !agrees(since.outcomes@[pulled.entry.position], pulled)
+            &&& agrees_to(since, start.take(i), executed)
+            &&& found == (CatchUpDivergence {
+                command: pulled.entry.command,
+                donor: executed_as(pulled),
+                own: Some(since.outcomes@[pulled.entry.position].1),
+            })
+        };
+    assert(page[i] == start[i]);
+    assert(start.take(i) =~= page.take(i));
 }
 
 /// Every execution kept here that `page` speaks of is as it says, and waits
@@ -320,12 +367,7 @@ pub(crate) open spec fn compares(
         Some(found) => differs(before, page, executed, found),
         None => {
             &&& after.outcomes@ == unspoken(before.outcomes@, page, executed)
-            &&& forall|i: int|
-                0 <= i < page.len() && (#[trigger] page[i]).entry.position@ <= executed@
-                    && before.outcomes@.contains_key(page[i].entry.position) ==> agrees(
-                    before.outcomes@[page[i].entry.position],
-                    page[i],
-                )
+            &&& agrees_to(before, page, executed)
         },
     }
 }
@@ -697,10 +739,40 @@ impl CatchUp {
                 &&& result == Checked::Diverged(
                     CatchUpDivergence { command, donor: executed_as(pulled), own: Some(own) },
                 )
-                &&& after.in_hand().len() == 0
-                &&& after.continue_from is None
+                &&& self.abandons(after)
             }
         }
+    }
+
+    /// Nothing is in hand and nothing is owed, nor waits for a donor.
+    pub(crate) open spec fn abandons(self, after: CatchUp) -> bool {
+        &&& after == (CatchUp {
+            queue: after.queue,
+            running: after.running,
+            since_boot: after.since_boot,
+            continue_from: None,
+            chain_open: false,
+            ..self
+        })
+        &&& after.in_hand().len() == 0
+        &&& is_done(after.since_boot)
+    }
+
+    /// Only the window is in hand and no ask is owed, and the comparison after
+    /// a boot goes on from `executed` at the latest.
+    pub(crate) open spec fn stops(self, after: CatchUp, executed: ExecutionPosition) -> bool {
+        &&& after == (CatchUp {
+            queue: after.queue,
+            since_boot: SinceBoot { from: after.since_boot.from, ..self.since_boot },
+            continue_from: None,
+            ..self
+        })
+        &&& after.queue@.len() == 0
+        &&& after.since_boot.from is Some <==> self.since_boot.from is Some
+        &&& after.since_boot.from is Some ==> after.since_boot.from->0@ == least(
+            self.since_boot.from->0@,
+            executed@,
+        )
     }
 
     pub(crate) proof fn lemma_page_queued(
@@ -892,11 +964,12 @@ impl CatchUp {
         after: Table,
         pulled: PulledEntry,
         digest: Digest32,
+        keys: Seq<Vec<u8>>,
     )
         requires
             self.in_order(before),
             self.joins(at, executed, before, pulled, digest),
-            installs(before, after, pulled.entry.command, digest, pulled.entry.decided->0),
+            installs(before, after, pulled.entry.command, digest, pulled.entry.decided->0, keys),
             joined.running@ == self.running@.push(pulled),
         ensures
             joined.in_order(after),
@@ -1069,13 +1142,15 @@ pub(crate) open spec fn comes_before(window: Seq<PulledEntry>, i: int, c: Comman
 
 /// `command`, which had not executed, is committed under `digest`, with the
 /// dependencies and paths it was decided with, or as it was committed here.
-/// Nothing else changes in the records, but for the room made for it.
+/// Nothing else changes, but for the room made for it by retiring what
+/// executed, and what [`binds_over`] says of its keys.
 pub(crate) open spec fn installs(
     before: Table,
     after: Table,
     command: CommandId,
     digest: Digest32,
     decided: CommandRecord,
+    keys: Seq<Vec<u8>>,
 ) -> bool {
     &&& after.committed(command)
     &&& after.records[command].payload == Some(digest)
@@ -1085,11 +1160,51 @@ pub(crate) open spec fn installs(
         &&& after.records[command].deps@ == decided.deps@
         &&& after.records[command].path == decided.path
         &&& same_paths(decided.paths@, after.records[command].paths@)
+        &&& binds_to(before, after, command, keys)
     }
     &&& forall|c: CommandId| c != command ==> #[trigger] after.phase_of(c) == before.phase_of(c)
     &&& forall|c: CommandId| #[trigger]
         after.records.contains_key(c) && c != command ==> before.records.contains_key(c)
             && after.records[c] == before.records[c]
+}
+
+/// `after` is `kept` but for the record of `command`, which keeps its keys if
+/// it had its payload. Otherwise it is the latest command on each of `keys`,
+/// and no path log takes it.
+pub(crate) open spec fn binds_over(
+    kept: Table,
+    after: Table,
+    command: CommandId,
+    keys: Seq<Vec<u8>>,
+) -> bool {
+    let record = after.records[command];
+    &&& after == (Table { keys: after.keys, ..kept.with(command, record) })
+    &&& if kept.initialized(command) {
+        &&& after.keys == kept.keys
+        &&& record.keys == kept.records[command].keys
+        &&& record.synced_seq == kept.records[command].synced_seq
+    } else {
+        &&& followed_on(kept.keys, after.keys, keys, command, false)
+        &&& record.keys@ == keys
+        &&& record.synced_seq is None
+    }
+}
+
+/// `before` is bound over once room is made, which a command that has its
+/// payload doesn't need.
+pub(crate) open spec fn binds_to(
+    before: Table,
+    after: Table,
+    command: CommandId,
+    keys: Seq<Vec<u8>>,
+) -> bool {
+    exists|kept: Table| #[trigger]
+        retiring(before, kept) && (before.initialized(command) ==> kept == before) && binds_over(
+            kept,
+            after,
+            command,
+            keys,
+        )
 }
 
 /// What binding `command` to `digest` made of the table.
@@ -1098,7 +1213,9 @@ pub(crate) open spec fn binds(
     bound: Table,
     command: CommandId,
     digest: Digest32,
+    keys: Seq<Vec<u8>>,
 ) -> bool {
+    &&& binds_to(before, bound, command, keys)
     &&& bound.initialized(command)
     &&& bound.records[command].payload == Some(digest)
     &&& rank(bound.records[command].phase) < rank(Phase::Commit)
@@ -1120,7 +1237,7 @@ pub(crate) proof fn lemma_initialized_binds(
         before.phase_of(command) is None,
         initializing(before, bound, command, digest, keys, RelayRoom::Unbounded, false, result),
     ensures
-        binds(before, bound, command, digest),
+        binds(before, bound, command, digest, keys),
 {
     assert(!before.initialized(command));
     let made = result->Ok_0;
@@ -1133,6 +1250,25 @@ pub(crate) proof fn lemma_initialized_binds(
         == before.phase_of(c) by {
         assert(kept.phase_of(c) == before.phase_of(c));
     }
+    assert(kept.phase_of(command) == before.phase_of(command));
+    assert(binds_over(kept, bound, command, keys));
+}
+
+pub(crate) proof fn lemma_rebound_binds(
+    before: Table,
+    bound: Table,
+    command: CommandId,
+    digest: Digest32,
+    keys: Seq<Vec<u8>>,
+)
+    requires
+        before.initialized(command),
+        rebinding(before, bound, command, digest, true),
+    ensures
+        binds(before, bound, command, digest, keys),
+{
+    assert(retiring(before, before));
+    assert(binds_over(before, bound, command, keys));
 }
 
 pub(crate) proof fn lemma_installs(
@@ -1143,6 +1279,7 @@ pub(crate) proof fn lemma_installs(
     command: CommandId,
     digest: Digest32,
     decided: CommandRecord,
+    keys: Seq<Vec<u8>>,
     deps: Seq<CommandId>,
     taken: Result<(), GuardViolation>,
     committed: Result<(), GuardViolation>,
@@ -1150,12 +1287,12 @@ pub(crate) proof fn lemma_installs(
     requires
         !before.has_reached(command, Phase::Commit),
         before.all_reached(decided.deps@, Phase::Commit),
-        binds(before, bound, command, digest),
+        binds(before, bound, command, digest, keys),
         deps == decided.deps@,
         adopting(bound, adopted, command, deps, Some(decided.paths@), decided.path, taken),
         committing(adopted, after, command, committed),
     ensures
-        installs(before, after, command, digest, decided),
+        installs(before, after, command, digest, decided, keys),
 {
     assert forall|d: CommandId| #[trigger] deps.contains(d) implies bound.has_reached(
         d,
@@ -1186,6 +1323,15 @@ pub(crate) proof fn lemma_installs(
         assert(adopted.phase_of(c) == bound.phase_of(c));
         assert(bound.phase_of(c) == before.phase_of(c));
     }
+    let kept = choose|kept: Table| #[trigger]
+        retiring(before, kept) && (before.initialized(command) ==> kept == before) && binds_over(
+            kept,
+            bound,
+            command,
+            keys,
+        );
+    assert(after.records =~= kept.records.insert(command, after.records[command]));
+    assert(binds_over(kept, after, command, keys));
 }
 
 proof fn lemma_speaks_push(page: Seq<PulledEntry>, i: int, executed: ExecutionPosition)

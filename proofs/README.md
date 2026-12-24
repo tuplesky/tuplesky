@@ -596,8 +596,12 @@ hand, and each of its functions has a contract.
   changes nothing but the phase of the first command.
 - **Installing always works** (`install_decided`). A command that joined is committed
   under the donor's facts, dependencies and paths, or stays as it was committed here.
-  Nothing else changes. The code had a branch for an installation that fails, which
+  One that is new here becomes what the next command on each of its keys depends on.
+  Nothing else changes, but that executed commands may be retired to make room. The code had a branch for an installation that fails, which
   can't happen, and it is gone.
+- **Stopping.** A replica that found a difference has nothing in hand, asks for
+  nothing and compares nothing more. One whose window ended early drops what waits
+  and the ask it owed, and keeps what is still to be compared.
 - **The window's batch.** The window is durable only once the batch that wrote it is,
   or the one that wrote it again after a failure, and only payloads that exist are
   served.

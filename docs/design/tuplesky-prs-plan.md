@@ -3196,7 +3196,7 @@ Another 1,266 lines in the same files, 19%, are not proved and don't need to be:
 - **A window runs in the donor's order**, before a restart and after it: each command names the one before it, so no other is ready.
 - **Two pages at most**, in commands and in bytes, whatever the donor sent.
 - **Two simplifications.** A window has one batch, so the batch and whether it is durable are the window's and not each command's. And a command that joins a window always installs, so the branch for one that doesn't is gone.
-- **Size.** 1,651 lines of proof for 473 lines of code, 3.5 to one.
+- **Size.** 1,764 lines of proof for 473 lines of code, 3.7 to one.
 
 **Review boundary:** Ring 2. No change to messages, rows or what the machines emit.
 

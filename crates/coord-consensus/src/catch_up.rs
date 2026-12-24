@@ -710,10 +710,7 @@ impl CatchUp {
     #[cfg_attr(verus_keep_ghost, verus_spec(
         ensures
             final(self).inv(),
-            final(self).in_hand().len() == 0,
-            final(self).continue_from is None,
-            !final(self).chain_open,
-            final(self).since_boot.from is None,
+            old(self).abandons(*final(self)),
     ))]
     fn abandon(&mut self) {
         self.queue.clear();
@@ -740,7 +737,7 @@ impl CatchUp {
             final(self).starts_after(executed),
             match r {
                 PageTaken::Diverged(found) => {
-                    &&& final(self).in_hand().len() == 0
+                    &&& old(self).abandons(*final(self))
                     &&& differs(old(self).since_boot, page@, executed, found)
                 },
                 PageTaken::Commands(taken) => {
@@ -778,18 +775,9 @@ impl CatchUp {
         if let Some(found) = self.compare_page(after, &page, executed) {
             #[cfg(verus_keep_ghost)]
             proof! {
-                let ghost i = choose|i: int| 0 <= i < cut.len && {
-                    let pulled = #[trigger] page@[i];
-                    &&& pulled.entry.position@ <= executed@
-                    &&& old(self).since_boot.outcomes@.contains_key(pulled.entry.position)
-                    &&& !agrees(old(self).since_boot.outcomes@[pulled.entry.position], pulled)
-                    &&& found == (CatchUpDivergence {
-                        command: pulled.entry.command,
-                        donor: executed_as(pulled),
-                        own: Some(old(self).since_boot.outcomes@[pulled.entry.position].1),
-                    })
-                };
-                assert(all[i] == page@[i]);
+                lemma_differs_from_the_start(
+                    old(self).since_boot, all, cut.len as int, executed, found,
+                );
             }
             self.abandon();
             return PageTaken::Diverged(found);
@@ -1234,13 +1222,7 @@ impl CatchUp {
             old(self).running@.len() == 0,
         ensures
             final(self).inv(),
-            final(self).in_hand().len() == 0,
-            final(self).continue_from is None,
-            final(self).since_boot.from is Some <==> old(self).since_boot.from is Some,
-            final(self).since_boot.from is Some ==> final(self).since_boot.from->0@
-                == least(old(self).since_boot.from->0@, executed@),
-            final(self).since_boot.expected == old(self).since_boot.expected,
-            final(self).since_boot.outcomes == old(self).since_boot.outcomes,
+            old(self).stops(*final(self), executed),
     ))]
     pub(crate) fn stop_page(&mut self, executed: ExecutionPosition) {
         self.queue.clear();
@@ -1302,8 +1284,7 @@ impl CatchUp {
     #[cfg_attr(verus_keep_ghost, verus_spec(r =>
         ensures
             final(self).inv(),
-            final(self).in_hand().len() == 0,
-            final(self).continue_from is None,
+            old(self).abandons(*final(self)),
             r == (CatchUpDivergence {
                 command: pulled.entry.command,
                 donor: executed_as(*pulled),
@@ -1496,7 +1477,7 @@ fn names_command(deps: &[CommandId], command: &CommandId) -> bool {
         distinct(keys@),
     ensures
         final(table).inv(),
-        installs(old(table)@, final(table)@, command, digest, *decided),
+        installs(old(table)@, final(table)@, command, digest, *decided, keys@),
 ))]
 pub(crate) fn install_decided(
     table: &mut CommandTable,
@@ -1515,7 +1496,11 @@ pub(crate) fn install_decided(
             }
         }
         Some(_) => {
-            table.rebind(&command, digest);
+            let _done = table.rebind(&command, digest);
+            #[cfg(verus_keep_ghost)]
+            proof! {
+                lemma_rebound_binds(old(table)@, table@, command, digest, keys@);
+            }
         }
     }
     #[cfg(verus_keep_ghost)]
@@ -1536,7 +1521,7 @@ pub(crate) fn install_decided(
     #[cfg(verus_keep_ghost)]
     proof! {
         lemma_installs(
-            old(table)@, bound, adopted, table@, command, digest, *decided, named, _taken, _committed,
+            old(table)@, bound, adopted, table@, command, digest, *decided, keys@, named, _taken, _committed,
         );
     }
 }
