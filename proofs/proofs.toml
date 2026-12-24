@@ -1726,7 +1726,7 @@ name = "install-keeps-own-admission"
 what = "a pulled command is committed under the facts this replica took first"
 crate = "coord-consensus"
 file = "catch_up.rs"
-old = "            table.rebind(&command, digest);\n"
+old = "            let _done = table.rebind(&command, digest);\n"
 new = ""
 fails = ["catch_up::install_decided"]
 
