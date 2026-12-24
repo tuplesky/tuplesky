@@ -4312,6 +4312,7 @@ mod tests {
     use coord_types::wire_v1::RequestV1;
 
     use super::*;
+    use crate::commands::NOTHING_ADMISSION;
     use crate::rows::decode_dependency;
 
     const FRONTEND: PeerId = PeerId {
