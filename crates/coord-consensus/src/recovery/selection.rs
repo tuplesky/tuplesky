@@ -632,6 +632,21 @@ pub open spec fn says<D: CandidateDecisions>(who: &D, c: CommandId, executed: Ex
         call_ensures(D::executed, (who, &c), facts) && told(facts) == executed
 }
 
+/// An `error` that waits for rows names one command at least, each of which
+/// the candidate says that it executed and has not read the row of.
+#[verifier::prophetic]
+pub open spec fn names_rows<D: CandidateDecisions>(who: &D, error: RecoveryError) -> bool {
+    error matches RecoveryError::ExecutedRowsUnread { commands } ==> {
+        &&& commands@.len() > 0
+        &&& all_unread(who, commands@)
+    }
+}
+
+#[verifier::prophetic]
+pub open spec fn all_unread<D: CandidateDecisions>(who: &D, commands: Seq<CommandId>) -> bool {
+    forall|i: int| 0 <= i < commands.len() ==> says(who, #[trigger] commands[i], Executed::Unread)
+}
+
 /// The candidate may say that it did not decide `c`.
 #[verifier::prophetic]
 pub open spec fn denies<D: CandidateDecisions>(who: &D, c: CommandId) -> bool {

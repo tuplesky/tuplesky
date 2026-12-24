@@ -1831,10 +1831,10 @@ what = "a report of more pages than the bound is held"
 crate = "coord-consensus"
 file = "summary/pages.rs"
 old = """
-            self.past_bound.insert(page.replica, page.total);
+            self.past_from.insert(page.replica, page.store);
             return Err(PageError::PastBound);
 """
-new = "            self.past_bound.insert(page.replica, page.total);\n"
+new = "            self.past_from.insert(page.replica, page.store);\n"
 fails = ["summary::pages::ReportAssembler::take"]
 
 [[mutant]]
@@ -1888,6 +1888,30 @@ new = """
             proof_decl! {
                 let ghost before = missing@;"""
 fails = ["summary::pages::ReportAssembler::missing"]
+
+[[mutant]]
+name = "bound-set-over-pages"
+what = "pages stay that came before the bound that refuses their report"
+crate = "coord-consensus"
+file = "summary/pages.rs"
+old = """
+            self.max_pages = max_pages;
+            self.transfers = BTreeMap::new();
+"""
+new = "            self.max_pages = max_pages;\n"
+fails = ["summary::pages::ReportAssembler::bound_entries"]
+
+[[mutant]]
+name = "past-the-bound-from-another-store"
+what = "a report past the bound stays announced by another store than the promise"
+crate = "coord-consensus"
+file = "summary/pages.rs"
+old = """
+            self.past_bound.remove(replica);
+            self.past_from.remove(replica);
+"""
+new = "            let _ = replica;\n"
+fails = ["summary::pages::ReportAssembler::keep_from"]
 
 [[mutant]]
 name = "promise-from-a-second-store"
@@ -1982,23 +2006,18 @@ name = "report-without-a-promise"
 what = "the report of a voter that did not promise counts"
 crate = "coord-consensus"
 file = "campaign/answers.rs"
-old = """
-            (Some(promised), Some(sent)) => *promised == sent,
-            _ => false,"""
-new = """
-            (Some(promised), Some(sent)) => *promised == sent,
-            (None, Some(_)) => true,
-            _ => false,"""
-fails = ["campaign::answers::Answers::is_counted"]
+old = "            if self.stores.contains_key(&report.replica) {"
+new = "            if self.config.is_voter(&report.replica) {"
+fails = ["campaign::answers::Answers::reports"]
 
 [[mutant]]
 name = "report-from-another-store"
-what = "a report counts whose pages came from another store than the promise"
+what = "what came from another store than the promise is kept, and counts"
 crate = "coord-consensus"
 file = "campaign/answers.rs"
-old = "            (Some(promised), Some(sent)) => *promised == sent,"
-new = "            (Some(_), Some(_)) => true,"
-fails = ["campaign::answers::Answers::is_counted"]
+old = "        self.assembler.keep_from(&replica, &store);\n"
+new = ""
+fails = ["campaign::answers::Answers::promise"]
 
 [[mutant]]
 name = "own-report-left-out"
@@ -2043,6 +2062,28 @@ file = "campaign/answers.rs"
 old = "                decision.counted = self.counted_stores(&from);"
 new = "                decision.counted = BTreeMap::new();"
 fails = ["campaign::answers::Answers::select"]
+
+[[mutant]]
+name = "selects-before-its-own-report"
+what = "a candidate selects from the others' reports before its own is in"
+crate = "coord-consensus"
+file = "campaign/picking.rs"
+old = """
+    if place_of(&reports, leader).is_none() {
+        return (Picked::NotYet, terms.waited_out);
+    }
+"""
+new = ""
+fails = ["campaign::picking::pick"]
+
+[[mutant]]
+name = "waits-for-no-row"
+what = "a campaign waits for rows and names none"
+crate = "coord-consensus"
+file = "campaign/picking.rs"
+old = "                return (Picked::Unread(commands), waited_out);"
+new = "                return (Picked::Unread(Vec::new()), waited_out);"
+fails = ["campaign::picking::pick"]
 
 [[mutant]]
 name = "own-report-past-the-limit"

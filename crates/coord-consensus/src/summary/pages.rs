@@ -384,6 +384,8 @@ pub struct ReportAssembler {
     /// Replicas whose report announced more than `max_pages` pages, with
     /// the total announced (task-d24 review).
     past_bound: BTreeMap<ReplicaId, u32>,
+    /// The store each of those announced it from (task-d121).
+    past_from: BTreeMap<ReplicaId, StoreInstanceId>,
 }
 
 #[cfg_attr(verus_keep_ghost, verus_verify)]
@@ -395,6 +397,7 @@ impl ReportAssembler {
             r.of_ballot() == ballot,
             r.transfers() == Map::<ReplicaId, Transfer>::empty(),
             r.beyond() == Map::<ReplicaId, u32>::empty(),
+            r.beyond_from() == Map::<ReplicaId, StoreInstanceId>::empty(),
             r.most_pages() == MAX_REPORT_PAGES,
     ))]
     pub const fn new(ballot: Ballot) -> Self {
@@ -403,6 +406,7 @@ impl ReportAssembler {
             max_pages: MAX_REPORT_PAGES,
             transfers: BTreeMap::new(),
             past_bound: BTreeMap::new(),
+            past_from: BTreeMap::new(),
         }
     }
 
@@ -413,13 +417,20 @@ impl ReportAssembler {
     /// is up to one full page past the pages `entries` take, 2,304
     /// entries at the default, and the campaign then refuses what is past
     /// `entries` by name (task-d20); nothing larger is held.
+    ///
+    /// What came under another bound is dropped, to be asked for again.
     #[cfg_attr(verus_keep_ghost, verus_spec(
         ensures
-            old(self).inv() && old(self).transfers().is_empty() ==> final(self).inv(),
+            old(self).inv() ==> final(self).inv(),
             final(self).of_ballot() == old(self).of_ballot(),
-            final(self).transfers() == old(self).transfers(),
-            final(self).beyond() == old(self).beyond(),
             final(self).most_pages() == admitted_pages(entries as int),
+            if final(self).most_pages() == old(self).most_pages() {
+                *final(self) == *old(self)
+            } else {
+                &&& final(self).transfers() == Map::<ReplicaId, Transfer>::empty()
+                &&& final(self).beyond() == Map::<ReplicaId, u32>::empty()
+                &&& final(self).beyond_from() == Map::<ReplicaId, StoreInstanceId>::empty()
+            },
     ))]
     pub fn bound_entries(&mut self, entries: usize) {
         let pages = if entries == 0 {
@@ -427,11 +438,45 @@ impl ReportAssembler {
         } else {
             (entries - 1) / MAX_PAGE_ENTRIES + 2
         };
-        self.max_pages = if pages < MAX_REPORT_PAGES as usize {
+        let max_pages = if pages < MAX_REPORT_PAGES as usize {
             pages as u32
         } else {
             MAX_REPORT_PAGES
         };
+        if max_pages != self.max_pages {
+            self.max_pages = max_pages;
+            self.transfers = BTreeMap::new();
+            self.past_bound = BTreeMap::new();
+            self.past_from = BTreeMap::new();
+        }
+    }
+
+    /// Keep of what `replica` sent only what came from `store`: drop its
+    /// pages, and a report it announced past the bound, if they came from
+    /// another (task-d121).
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        requires
+            old(self).inv(),
+        ensures
+            final(self).inv(),
+            kept_from(*old(self), *final(self), *replica, *store),
+    ))]
+    pub(crate) fn keep_from(&mut self, replica: &ReplicaId, store: &StoreInstanceId) {
+        let other = match self.transfers.get(replica) {
+            Some(transfer) => transfer.store != *store,
+            None => false,
+        };
+        if other {
+            self.transfers.remove(replica);
+        }
+        let other = match self.past_from.get(replica) {
+            Some(from) => *from != *store,
+            None => false,
+        };
+        if other {
+            self.past_bound.remove(replica);
+            self.past_from.remove(replica);
+        }
     }
 
     /// The pages of `replica`'s report still missing: `None` when none has
@@ -503,6 +548,7 @@ impl ReportAssembler {
                     &&& verifies.ensures((&page,), true)
                     &&& old(self).takes(page)
                     &&& final(self).beyond() == old(self).beyond()
+                    &&& final(self).beyond_from() == old(self).beyond_from()
                     &&& holds_one_more(old(self).transfers(), final(self).transfers(), page)
                 },
                 Err(error) => {
@@ -513,8 +559,11 @@ impl ReportAssembler {
                         &&& page.total > old(self).most_pages()
                         &&& final(self).beyond() == old(self).beyond().insert(
                             page.replica, page.total)
+                        &&& final(self).beyond_from() == old(self).beyond_from().insert(
+                            page.replica, page.store)
                     } else {
                         &&& final(self).beyond() == old(self).beyond()
+                        &&& final(self).beyond_from() == old(self).beyond_from()
                         &&& !old(self).takes(page) || verifies.ensures((&page,), false)
                     }
                 },
@@ -541,6 +590,7 @@ impl ReportAssembler {
                 return Err(PageError::OutOfBounds);
             }
             self.past_bound.insert(page.replica, page.total);
+            self.past_from.insert(page.replica, page.store);
             return Err(PageError::PastBound);
         }
         if !verified {
@@ -598,9 +648,8 @@ impl ReportAssembler {
         }
     }
 
-    /// The replicas every page of whose report is held, not yet verified
-    /// against the report digest: what [`ReportAssembler::complete`] can
-    /// at most return, found without assembling anything (task-d26).
+    /// The replicas every page of whose report is held
+    /// ([`ReportAssembler::all_pages_held`]).
     #[cfg_attr(verus_keep_ghost, verus_spec(r =>
         requires
             self.inv(),
@@ -610,7 +659,7 @@ impl ReportAssembler {
                 <==> self.transfers().contains_key(replica)
                     && is_held(self.transfers()[replica]),
     ))]
-    pub fn all_pages_held(&self) -> BTreeSet<ReplicaId> {
+    pub(crate) fn held_whole(&self) -> BTreeSet<ReplicaId> {
         let mut held = BTreeSet::new();
         let listed = self.transfers.iter();
         #[cfg(verus_keep_ghost)]
@@ -739,6 +788,16 @@ impl ReportAssembler {
     /// of them could be complete to act on (task-d26).
     pub fn complete(&self) -> Vec<RecoveryReport> {
         self.assembled(report_digest)
+    }
+
+    /// The replicas every page of whose report is held, not yet verified
+    /// against the report digest: what [`ReportAssembler::complete`] can
+    /// at most return, found without assembling anything (task-d26).
+    pub fn all_pages_held(&self) -> impl Iterator<Item = &ReplicaId> {
+        self.transfers
+            .iter()
+            .filter(|(_, t)| t.pages.len() == t.total as usize)
+            .map(|(r, _)| r)
     }
 
     /// Pages held, across every replica.

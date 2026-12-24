@@ -639,21 +639,25 @@ them, binds the selection durably and publishes it. What it holds is in two stru
   together.
 - **Whose reports count** (`Answers::reports`). Each is of another voter, which
   promised, and comes from the store that promise came from; the first store a voter
-  promises from is the one that stays. The candidate's own is always among them. A
-  report that is whole and counts is left out only if its digest is wrong.
+  promises from is the one that stays, and what came from another before the promise is
+  dropped. The candidate's own is always among them, once it has one. A report that is
+  whole and counts is left out only if its digest is wrong. A voter whose report is past
+  the bound has answered only if the store that it promised from said so.
 - **Who is asked again.** Every voter that hasn't promised, and every one that has and
   whose report is neither whole nor past the bound: for the pages missing, or for the
   first ones if none came. No other voter is.
 - **What is selected from** (`pick`). A majority's reports, none past the limit, the
-  candidate's own among them. So what is proved of a selection above holds of it, and
-  its Sync names the stores that its reports came from.
+  candidate's own among them, and nothing before that one is in. So what is proved of a
+  selection above holds of it, and its Sync names the stores that its reports came from.
 - **When a command may be decided as nothing** (task-d121). Only under the rule, only
   once the wait for the other voters has passed or every voter has answered, and only
   over every report within the limit, none set aside. Every voter has answered
   exactly when as many answers are in as there are voters.
 - **A campaign doesn't stall on an answer it has.** Once every voter has answered it
-  selects, fails, or waits only for rows that the candidate reads itself. It doesn't
-  give up over a payload that nobody holds while a voter may still answer.
+  selects, fails, or waits only for rows that the candidate reads itself: of one command
+  at least, each of which it says that it executed and hasn't read the row of. That those
+  reads are outstanding, and end, is the runtime's and is assumed here. It doesn't give
+  up over a payload that nobody holds while a voter may still answer.
 - **One decision per ballot** (`theorem_one_decision`,
   `theorem_published_after_it_is_durable`). From when a decision is submitted for
   binding, it is what the candidate holds for good. It is durable only once the barrier

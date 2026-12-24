@@ -437,6 +437,31 @@ pub open spec fn holds_one_more(
     }
 }
 
+/// `after` keeps of what `replica` sent `before` only what came from `store`,
+/// and all that the others sent.
+pub open spec fn kept_from(
+    before: ReportAssembler,
+    after: ReportAssembler,
+    replica: ReplicaId,
+    store: StoreInstanceId,
+) -> bool {
+    &&& after.of_ballot() == before.of_ballot()
+    &&& after.most_pages() == before.most_pages()
+    &&& after.transfers() == if before.transfers().contains_key(replica)
+        && before.transfers()[replica].store != store {
+        before.transfers().remove(replica)
+    } else {
+        before.transfers()
+    }
+    &&& if before.beyond().contains_key(replica) && before.beyond_from()[replica] != store {
+        &&& after.beyond() == before.beyond().remove(replica)
+        &&& after.beyond_from() == before.beyond_from().remove(replica)
+    } else {
+        &&& after.beyond() == before.beyond()
+        &&& after.beyond_from() == before.beyond_from()
+    }
+}
+
 /// The same pages are held of the same reports.
 pub open spec fn same_transfers(
     before: Map<ReplicaId, Transfer>,
@@ -536,9 +561,19 @@ impl ReportAssembler {
         self.past_bound@
     }
 
+    /// The store that each of those past the bound announced its report from.
+    pub open(in crate::summary::pages) spec fn beyond_from(self) -> Map<
+        ReplicaId,
+        StoreInstanceId,
+    > {
+        self.past_from@
+    }
+
     pub open(in crate::summary::pages) spec fn inv(self) -> bool {
         &&& btree_map_inv(&self.transfers)
         &&& btree_map_inv(&self.past_bound)
+        &&& btree_map_inv(&self.past_from)
+        &&& self.past_from@.dom() == self.past_bound@.dom()
         &&& forall|r: ReplicaId| #[trigger]
             self.transfers@.contains_key(r) ==> is_transfer(
                 self.transfers@[r],

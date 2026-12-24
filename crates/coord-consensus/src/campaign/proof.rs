@@ -19,11 +19,13 @@ use crate::recovery::SelectionRules;
 use crate::recovery::SyncEntry;
 use crate::recovery::fast::FastRule;
 pub use crate::recovery::proof::{Entries, listing};
-pub use crate::recovery::selection::{decides_no_nothing, reporters, selected, selects};
+pub use crate::recovery::selection::{
+    all_unread, decides_no_nothing, reporters, selected, selects,
+};
 use crate::summary::MAX_PAGE_ASK;
 pub use crate::summary::pages::Transfer;
 pub use crate::summary::pages::proof::{
-    admitted_pages, copies, holds_one_more, is_held, lacks, same_transfers,
+    admitted_pages, copies, holds_one_more, is_held, kept_from, lacks, same_transfers,
 };
 
 verus! {
@@ -86,7 +88,7 @@ pub(super) open spec fn same_but_own(before: Answers, after: Answers) -> bool {
 }
 
 /// `replica` promised from `store`. The first store a voter promises from is
-/// the one that counts.
+/// the one that counts, and what came from another is dropped.
 pub(super) open spec fn promises(
     before: Answers,
     after: Answers,
@@ -96,14 +98,15 @@ pub(super) open spec fn promises(
     &&& after.config == before.config
     &&& after.own_store == before.own_store
     &&& after.own == before.own
-    &&& after.assembler == before.assembler
     &&& if before.config@.voters.contains(replica) && (before.stores@.contains_key(replica)
         ==> before.stores@[replica] == store) {
         &&& after.promised@ == before.promised@.insert(replica)
         &&& after.stores@ == before.stores@.insert(replica, store)
+        &&& kept_from(before.assembler, after.assembler, replica, store)
     } else {
         &&& after.promised@ == before.promised@
         &&& after.stores@ == before.stores@
+        &&& after.assembler == before.assembler
     }
 }
 
@@ -143,11 +146,31 @@ impl Answers {
             self.promised@.contains(r) && r != self.leader() ==> self.stores@.contains_key(r)
         &&& forall|r: ReplicaId| #[trigger]
             self.incarnations@.contains_key(r) ==> self.stores@.contains_key(r)
+        &&& forall|r: ReplicaId| #[trigger]
+            self.stores@.contains_key(r) ==> self.sent_from(r, self.stores@[r])
         &&& self.own matches Some(own) ==> own.replica == self.leader() && self.promised@.contains(
             self.leader(),
         )
         &&& !self.assembler.transfers().contains_key(self.leader())
         &&& !self.assembler.beyond().contains_key(self.leader())
+    }
+
+    /// Whatever is held of `replica`, its pages or that it is past the bound,
+    /// came from `store`.
+    pub(super) open spec fn sent_from(self, replica: ReplicaId, store: StoreInstanceId) -> bool {
+        &&& self.assembler.transfers().contains_key(replica)
+            ==> self.assembler.transfers()[replica].store == store
+        &&& self.assembler.beyond().contains_key(replica) ==> self.assembler.beyond_from()[replica]
+            == store
+    }
+
+    /// `replica` promised, and announced a report past the bound from the
+    /// store that it promised from.
+    pub(super) open spec fn is_past(self, replica: ReplicaId) -> bool {
+        &&& self.promised@.contains(replica)
+        &&& self.stores@.contains_key(replica)
+        &&& self.assembler.beyond().contains_key(replica)
+        &&& self.assembler.beyond_from()[replica] == self.stores@[replica]
     }
 
     /// A page of `replica`'s report may come from `store`.
@@ -319,8 +342,7 @@ impl Answers {
     /// Every voter gave one of `reports`, or announced a report past the bound.
     pub(super) open spec fn everyone_answered(self, reports: Seq<RecoveryReport>) -> bool {
         forall|v: ReplicaId| #[trigger]
-            self.config@.voters.contains(v) ==> reported(reports, v) || self.promised@.contains(v)
-                && self.assembler.beyond().contains_key(v)
+            self.config@.voters.contains(v) ==> reported(reports, v) || self.is_past(v)
     }
 
     #[verifier::prophetic]
@@ -713,8 +735,10 @@ pub(super) open spec fn picks<D: CandidateDecisions>(
 ) -> bool {
     let leader = policy.ballot.leader;
     let all = given.filter(fits(terms.limit));
+    &&& !reported(given, leader) ==> picked is NotYet
     &&& own_oversize(given, leader, terms.limit) ==> picked is Refused
-    &&& !own_oversize(given, leader, terms.limit) && all.len() < majority_of(policy.voters) ==> {
+    &&& reported(given, leader) && !own_oversize(given, leader, terms.limit) && all.len()
+        < majority_of(policy.voters) ==> {
         if everyone {
             picked is Refused
         } else {
@@ -725,12 +749,11 @@ pub(super) open spec fn picks<D: CandidateDecisions>(
         Picked::Selected(decision, from) => {
             &&& selected(who, policy, from@, decision)
             &&& forall|k: int| 0 <= k < from@.len() ==> all.contains(#[trigger] from@[k])
-            &&& forall|r: RecoveryReport| #[trigger]
-                given.contains(r) && r.replica == leader ==> from@.contains(r)
+            &&& reported(from@, leader)
             &&& decides_no_nothing(who, policy, from@, decision) || is_ruled(terms.rules) && passed
                 && from@ == all
         },
-        Picked::Unread(_) => true,
+        Picked::Unread(commands) => commands@.len() > 0 && all_unread(who, commands@),
         Picked::Waits(_) => is_ruled(terms.rules) && !passed && !everyone,
         Picked::NotYet => !everyone,
         Picked::Refused(error) => error is HalfInitialized ==> everyone,
