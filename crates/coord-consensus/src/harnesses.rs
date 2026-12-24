@@ -25,7 +25,7 @@ use crate::messages::{
 };
 use crate::recovery::{CountedStore, RecoveryReport, ReportEntry, SyncDecision, SyncEntry};
 use crate::rows::PayloadRecordV1;
-use crate::summary::{ReportPage, page_digest, report_digest};
+use crate::summary::pages::{ReportPage, page_digest, report_digest};
 use crate::vote::{FastAck, SlowAck};
 
 /// `DigestHasher::write`'s two `expect`s: a write of any bytes, shorter or
