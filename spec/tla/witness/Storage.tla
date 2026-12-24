@@ -181,6 +181,42 @@ CaughtCrash ==
        Camp(2, 2, {1, 2}) >>
 
 CaughtKept == Done => rec[2][1].ph = COM /\ exec[2] = <<>> /\ kind[2][1] = K_COM
+
+(***************************************************************************)
+(* Two crashes after catch-up, without the fast path (Astra on #441, round *)
+(* 3). Node 2 catches up command 1 from node 0, installing and executing  *)
+(* it in one step, and crashes losing the execution. If the row stays (the *)
+(* window was durable), it was reloaded: node 2 executes 1 again and      *)
+(* crashes again, and the row comes back at COMMIT again, as the restart   *)
+(* reloads the same durable row.                                           *)
+(***************************************************************************)
+\* @type: Seq({a: Str, v: Int, w: Int, b: Int, c: Int, q: Set(Int)});
+CaughtTwice ==
+    << St("Propose", 0, 0, 1),
+       St("Accept", 0, 0, 1),
+       St("Accept", 1, 0, 1),
+       St("Commit", 0, 0, 1),
+       St("Execute", 0, 0, 1),
+       St("Durable", 0, 0, 0),
+       [a |-> "CatchUp", v |-> 2, w |-> 0, b |-> 0, c |-> 0, q |-> {}],
+       St("Crash", 2, 0, 0),
+       St("Execute", 2, 0, 1),
+       St("Crash", 2, 0, 0) >>
+\* Checked over every branch of the crashes (a first crash that takes the
+\* row back leaves the script stuck, before its end), so "holds": the run
+\* reaches its end with `NotDone` too.
+RowStaysAtEnd == Done => rec[2][1].ph = COM /\ exec[2] = <<>>
+\* The same with the row pulled again in place of the second execution
+\* (Astra on #441, round 4): it stays durable.
+\* @type: Seq({a: Str, v: Int, w: Int, b: Int, c: Int, q: Set(Int)});
+CaughtRepulled ==
+    SubSeq(CaughtTwice, 1, 8)
+    \o << [a |-> "CatchUp", v |-> 2, w |-> 0, b |-> 0, c |-> 0, q |-> {}],
+          St("Crash", 2, 0, 0) >>
+\* A first crash that takes the row back lets the pull run again and the
+\* second crash take it back too: the row is gone or at COMMIT, never
+\* demoted.
+RowNotDemotedAtEnd == Done => rec[2][1].ph \in {NONE, COM} /\ exec[2] = <<>>
 (***************************************************************************)
 (* Astra on #425: the crash in `Behind` moved to just after node 0        *)
 (* installs b1's Sync. Its acceptance of 1 at b0 matches the entry's      *)

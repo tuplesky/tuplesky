@@ -106,6 +106,7 @@
 
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::io::Write as _;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Once;
 
@@ -1044,6 +1045,9 @@ struct Sim {
     stats: Stats,
     /// Recent actions, kept when `PROTOCOL_SIM_TRACE` is set.
     trace: Option<VecDeque<String>>,
+    /// The model's view of each transition (task-d135), written when
+    /// `PROTOCOL_SIM_MODEL_TRACE` names a file.
+    model_trace: Option<ModelTrace>,
     /// Every command admitted, as it was presented (oracle 6).
     offers: BTreeMap<CommandId, Offer>,
     /// Commands the frontend learned from evidence.
@@ -1483,6 +1487,7 @@ impl Sim {
             step: 0,
             stats: Stats::default(),
             trace: std::env::var_os("PROTOCOL_SIM_TRACE").map(|_| VecDeque::new()),
+            model_trace: ModelTrace::from_env(n, &knobs, seed),
             offers: BTreeMap::new(),
             learned: BTreeSet::new(),
             marked: BTreeSet::new(),
@@ -1554,6 +1559,49 @@ impl Sim {
             }
             t.push_back(format!("{:>5} {}", self.step, what()));
         }
+    }
+
+    /// Write the model's view of every node if a transition changed it
+    /// (task-d135).
+    fn observe(&mut self, label: &str) {
+        let Some(mut t) = self.model_trace.take() else {
+            return;
+        };
+        let views: Vec<Option<serde_json::Value>> =
+            (0..self.n).map(|i| self.model_view(i)).collect();
+        t.write(self.step, label, views);
+        self.model_trace = Some(t);
+    }
+
+    /// Node `i` as the model sees it: its promise and synchronized ballot,
+    /// its executed order and how much of it is durable, and its records
+    /// below execution with their phase and dependencies. `None` while it
+    /// is down.
+    fn model_view(&self, i: u8) -> Option<serde_json::Value> {
+        let node = &self.nodes[usize::from(i)];
+        let (ballots, table) = match node.role.as_ref()? {
+            Role::Leader(l) => (l.ballots(), l.table()),
+            Role::Follower(f) => (f.ballots(), f.table()),
+        };
+        let records: Vec<serde_json::Value> = table
+            .records()
+            .filter(|(_, r)| r.phase < coord_consensus::Phase::Executed)
+            .map(|(c, r)| {
+                serde_json::json!([
+                    model_id(c),
+                    format!("{:?}", r.phase),
+                    r.deps.iter().map(model_id).collect::<Vec<_>>(),
+                    r.payload.is_some(),
+                ])
+            })
+            .collect();
+        Some(serde_json::json!({
+            "p": wire_ballot(&ballots.promised()),
+            "y": wire_ballot(&ballots.synced()),
+            "x": node.executed.iter().map(model_id).collect::<Vec<_>>(),
+            "d": node.durable_executed,
+            "r": records,
+        }))
     }
 
     fn fail(&self, what: &str) -> ! {
@@ -2243,6 +2291,11 @@ impl Sim {
     }
 
     fn step_node_input(&mut self, i: u8, input: Input) {
+        let label = if self.model_trace.is_some() {
+            format!("{i} {}", input_label(&input))
+        } else {
+            String::new()
+        };
         let decided_before = match &self.nodes[usize::from(i)].role {
             Some(Role::Follower(f)) => f.campaign_state().and_then(|c| c.decision()).is_some(),
             _ => true,
@@ -2416,6 +2469,7 @@ impl Sim {
         self.handle(i, effects);
         self.convert(i);
         self.fence(i);
+        self.observe(&label);
     }
 
     /// Fence node `i`'s store at its promise once the promise has moved
@@ -3022,6 +3076,7 @@ impl Sim {
                     Role::Follower(m) => m.executions_durable_through(position),
                 }
                 self.note(|| format!("durable node {i} executions through {through}"));
+                self.observe(&format!("{i} durable"));
                 return;
             }
         };
@@ -3235,6 +3290,7 @@ impl Sim {
         }
         self.handle(i, effects);
         self.convert(i);
+        self.observe(&format!("{i} execute"));
     }
 
     /// Note the commands whose payload row `batch` writes at node `i` over
@@ -3745,6 +3801,9 @@ impl Sim {
         }
         self.stats.crashes += 1;
         self.check_promise(i);
+        if let Some(t) = self.model_trace.as_mut() {
+            t.crash(self.step, i);
+        }
     }
 
     /// Restart every node a fence left with an execution group lost
@@ -3840,6 +3899,9 @@ impl Sim {
         self.report_wait_timers[usize::from(i)] = None;
         self.note(|| format!("restart node {i} at {}", bn(&active)));
         self.step_node(i, boot_event(boot));
+        if let Some(t) = self.model_trace.as_mut() {
+            t.boot(self.step, i);
+        }
     }
 
     fn campaign(&mut self, i: u8) {
@@ -4266,6 +4328,9 @@ impl Sim {
             }
         }
         self.stats.decisions = decisions;
+        if let Some(t) = self.model_trace.as_mut() {
+            t.end(&self.stats);
+        }
         self.stats
     }
 
@@ -5085,6 +5150,124 @@ fn sync_size(d: &SyncDecision) -> u64 {
         .map(|e| 1 + e.deps.len() as u64)
         .sum::<u64>()
         + d.reproposed.len() as u64
+}
+
+/// The model's view of a run (task-d135): one JSON line for each
+/// transition that changed what the model sees, naming the nodes it
+/// changed, then the run's fault and heal counters. `scripts/ci/sim_trace.py`
+/// checks it against `spec/tla`'s model.
+struct ModelTrace {
+    out: std::io::BufWriter<std::fs::File>,
+    last: Vec<Option<serde_json::Value>>,
+}
+
+impl ModelTrace {
+    /// The trace of this run when `PROTOCOL_SIM_MODEL_TRACE` names a file:
+    /// `{row}`, `{voters}` and `{seed}` in the name are replaced.
+    fn from_env(n: u8, knobs: &Knobs, seed: u64) -> Option<ModelTrace> {
+        let name = std::env::var("PROTOCOL_SIM_MODEL_TRACE").ok()?;
+        let name = name
+            .replace("{row}", &knobs.row.to_string())
+            .replace("{voters}", &n.to_string())
+            .replace("{seed}", &seed.to_string());
+        let mut out = std::io::BufWriter::new(std::fs::File::create(name).unwrap());
+        let head = serde_json::json!({
+            "row": knobs.row,
+            "voters": n,
+            "seed": seed,
+            "fence": format!("{:?}", knobs.fence),
+            "rules": format!("{:?}", rules(knobs)),
+            "decide_nothing": rules(knobs).decide_nothing,
+            "capacity": knobs.capacity,
+            "early": knobs.early,
+            "catch_up": std::env::var_os("PROTOCOL_SIM_NO_CATCH_UP").is_none(),
+        });
+        writeln!(out, "{head}").unwrap();
+        Some(ModelTrace {
+            out,
+            last: vec![None; usize::from(n)],
+        })
+    }
+
+    fn write(&mut self, step: u32, label: &str, views: Vec<Option<serde_json::Value>>) {
+        let mut changed = serde_json::Map::new();
+        for (i, view) in views.into_iter().enumerate() {
+            if view.is_some() && view != self.last[i] {
+                changed.insert(i.to_string(), view.clone().unwrap());
+                self.last[i] = view;
+            }
+        }
+        if !changed.is_empty() {
+            let line = serde_json::json!({"s": step, "e": label, "n": changed});
+            writeln!(self.out, "{line}").unwrap();
+        }
+    }
+
+    /// A crash: what the node held in memory is gone, and its restart
+    /// writes what it came back with.
+    fn crash(&mut self, step: u32, i: u8) {
+        let line = serde_json::json!({"s": step, "e": format!("{i} crash"), "n": {}});
+        writeln!(self.out, "{line}").unwrap();
+    }
+
+    /// The restart after a crash, once its boot is written: the trace
+    /// pairs each crash with its own boot, whether or not the boot changed
+    /// what the model sees (Astra on #441, round 2).
+    fn boot(&mut self, step: u32, i: u8) {
+        let line = serde_json::json!({"s": step, "e": format!("{i} boot"), "n": {}});
+        writeln!(self.out, "{line}").unwrap();
+    }
+
+    fn end(&mut self, stats: &Stats) {
+        let line = serde_json::json!({"end": {
+            "crashes": stats.crashes,
+            "leader_crashes": stats.leader_crashes,
+            "total_crashes": stats.total_crashes,
+            "campaigns": stats.campaigns,
+            "ballots": stats.ballots,
+            "catch_up_pages": stats.catch_up_pages,
+            "caught_up": stats.caught_up,
+            "executions_lost": stats.executions_lost,
+            "executed": stats.executed,
+            "learned": stats.learned,
+            "heal_steps": stats.heal_steps,
+            "healed": stats.healed,
+            "stats": format!("{stats:?}"),
+        }});
+        writeln!(self.out, "{line}").unwrap();
+        self.out.flush().unwrap();
+    }
+}
+
+/// A command's identity as a model trace names it: its digest's first
+/// eight bytes.
+fn model_id(c: &CommandId) -> String {
+    c.0.0[..8].iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// A ballot as a trace names it: its number and its leader.
+fn wire_ballot(b: &Ballot) -> [u64; 2] {
+    [b.number, u64::from(b.leader.0[0])]
+}
+
+/// An input's kind, for a trace line.
+fn input_label(input: &Input) -> String {
+    let Input::Event(event) = input else {
+        return "Storage".to_owned();
+    };
+    if let Event::Peer(m) = event
+        && let Ok(message) = ProtocolMessage::decode(m.frame())
+    {
+        let text = describe(&message);
+        return text.split(' ').take(2).collect::<Vec<_>>().join(" ");
+    }
+    let text = format!("{event:?}");
+    let words: Vec<&str> = text
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .take(2)
+        .collect();
+    words.join(" ")
 }
 
 /// Trace lines kept: `PROTOCOL_SIM_TRACE_LINES`, or 4,000.
@@ -6841,6 +7024,16 @@ fn one_seed_from_the_environment() {
         Ok("fast-set") => knobs.early_to_fast_set = true,
         Ok(_) => knobs = knobs.with_early(),
         Err(_) => {}
+    }
+    // `PROTOCOL_SIM_SCALE=commands,steps` shortens the run, as a model
+    // trace check takes it (task-d135).
+    if let Ok(scale) = std::env::var("PROTOCOL_SIM_SCALE") {
+        let s: Vec<u32> = scale
+            .split(',')
+            .map(|x| x.trim().parse().unwrap())
+            .collect();
+        knobs.commands = u64::from(s[0]);
+        knobs.steps = s[1];
     }
     let stats = Sim::new(v[1] as u8, knobs, v[2]).run();
     println!("{stats:?}");
