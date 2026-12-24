@@ -12437,7 +12437,9 @@ fn a_committed_entry_waits_for_the_commit_of_an_entry_it_depends_on() {
     let mut cluster = Cluster::new(3);
     let d = cluster.admit_at(1, 1, &[1]);
     let c = cluster.admit_at(2, 1, &[1]);
-    let payloads: BTreeMap<_, _> = payload_rows(&cluster.nodes[1].storage).into_iter().collect();
+    let payloads: BTreeMap<_, _> = payload_rows(&cluster.nodes[1].storage)
+        .into_iter()
+        .collect();
     install_sync_reproposing(
         &mut cluster,
         ballot(1, 2),

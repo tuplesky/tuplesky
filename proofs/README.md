@@ -670,6 +670,77 @@ Not covered:
   read. They are of voters that promised, which is all that the contract asks.
 - **The digests**, and the counters of what a selection dropped.
 
+## What is proved of a change of leader
+
+The leader that won with a selection proposes what is still to be decided of it
+(`leader/takeover.rs`), and every follower installs it (`follower/install.rs`). Both
+hold a command as nothing the same way (`nothing.rs`).
+
+The new leader:
+
+- **Everything is proposed, each command once** (`TakeOver::takes`). Those are the
+  entries that it hasn't executed, what the selection proposes again, and what it took
+  in after it cut its own report. An entry keeps the dependencies it was selected with,
+  and every command has the value that the selection gives it.
+- **Nothing is proposed before what it depends on.** That holds whether a dependency
+  is an entry, proposed again, or brought by another entry.
+- **One order** (`theorem_proposes_in_one_order`). Of any two commands proposed that
+  haven't executed, the later one depends on the earlier, directly or through others. The
+  next proposal depends on all of them, and on what was committed or executed here
+  last. The theorem has these premises: the selection has no gap; what the table holds
+  as last is decided; every command to be proposed again is here or is given as
+  nothing; and the entries are in one order among themselves. `plan` itself asks that
+  a command both selected and to be proposed again is decided here.
+- **The value** (`take_order`). A record takes the selected value only together with its
+  order. A decision under other facts is never proposed over.
+
+A follower:
+
+- **What becomes of a Sync that arrives** (`standing`). It is new only if it is of the
+  ballot promised, from its leader, and has an order, if its marker isn't durable or
+  being written, and if no later promise is.
+- **Nothing decided here is lost** (`theorem_carries_every_commit`). What the replica
+  holds committed, as a record or as a pending entry, is in the Sync that it writes,
+  with what it was decided under. What is left out to make the Sync fit its row is
+  durable at COMMIT, over dependencies that the marker can't take away
+  (`theorem_left_out_is_durable`).
+- **What the marker takes back** (`theorem_only_the_selection_is_accepted`). After it, the
+  only acceptances left are those that the selection has under the same dependencies,
+  and no other record keeps a path. Of what this replica reported and hasn't decided, only
+  what the selection names is left. Decided records stay as they are. The theorem's
+  premise is that no vote was made after the marker's batch was issued. A released
+  command leaves nothing behind, and a retry key bound to another command since stays
+  bound to it.
+- **What an entry leaves** (`install`). It gives the record the selected value,
+  dependencies and path, and commits it if the selection does and its dependencies are
+  committed. An entry that can't be installed yet changes nothing, and neither does
+  one whose command is decided here under other facts, which the caller stops on.
+- **What the selection commits is committed**
+  (`theorem_a_commit_is_installed_as_one`), whatever order the payloads come in. A
+  COMMIT entry waits for the COMMIT entries it depends on. Before this proof it
+  didn't, and one installed too early stayed accepted until catch-up brought its
+  decision. The premise is that a COMMIT entry's dependencies are COMMIT entries or
+  committed here.
+- **Installing goes on** (`theorem_installing_goes_on`). While entries are pending, one of
+  them waits for nothing but its own payload or facts. Its premises are that the entries
+  have an order, and that a dependency that is no entry is accepted here.
+- **Who is examined again** (`Waiters`). An entry that has to wait is kept under the
+  command it waits for, and comes back when the table notes a change of that command.
+
+Not covered:
+
+- **That a selection meets the premises.** What `selection_gap` refuses, and that an
+  acyclic selection of real reports is in one order, are the system proof's (task-d142).
+- **How `Leader` and `Follower` put these together**: that the leader makes each
+  proposal of the plan in its order; that the follower persists the Sync, the demotions
+  and the releases in one batch, calls `take_back` once that is durable, and votes in
+  no ballot in between; and that it writes a row for each entry installed.
+- **What the table notes** (`take_raised`): that every change that an entry waits for is
+  among the commands it returns.
+- **What a retired command was executed under**, which `Follower::retired_facts` reads,
+  and `retired_otherwise` compares.
+- **The rows' sizes**: when a Sync fits its row, and how COMMIT rows are put in batches.
+
 ## What is proved of the journal's frontiers
 
 - **`C <= M <= J`** is a type invariant of a stream's frontiers, and none of

@@ -12,8 +12,8 @@ use crate::ballot::proof::Promises;
 pub use crate::ballot::proof::higher;
 pub use crate::commands::proof::{is_placeholder, lemma_listed_push, same_paths};
 use crate::graph::proof::Root;
-use crate::phase::GuardViolation;
 pub use crate::nothing::proof::{Attested, Step, distinct, replaces_facts, steps, takes_nothing};
+use crate::phase::GuardViolation;
 pub use crate::recovery::proof::{has_order, is_order, is_stuck, theorem_an_order_unless_a_cycle};
 use crate::vote::VoteSet;
 
@@ -122,8 +122,7 @@ pub open spec fn carries_pending(
             && !given.contains_key(c)
     &&& forall|c: CommandId| #[trigger]
         now.contains_key(c) <==> given.contains_key(c) || carried.contains(c)
-    &&& forall|c: CommandId| #[trigger]
-        given.contains_key(c) ==> now[c] == given[c]
+    &&& forall|c: CommandId| #[trigger] given.contains_key(c) ==> now[c] == given[c]
     &&& forall|c: CommandId| #[trigger] carried.contains(c) ==> same_entry(pending[c], now[c])
 }
 
@@ -195,8 +194,8 @@ pub(in crate::follower) proof fn theorem_carries_every_commit(
     requires
         carries(given, pending, table, carried, now),
     ensures
-        forall|c: CommandId| #[trigger] given.contains_key(c) ==> now.contains_key(c) && now[c]
-            == given[c],
+        forall|c: CommandId| #[trigger]
+            given.contains_key(c) ==> now.contains_key(c) && now[c] == given[c],
         forall|c: CommandId| #[trigger]
             pending.contains_key(c) && pending[c].phase == Phase::Commit ==> now.contains_key(c)
                 && (given.contains_key(c) || same_entry(pending[c], now[c])),
@@ -220,8 +219,8 @@ pub(in crate::follower) proof fn theorem_carries_every_commit(
         assert(between.contains_key(c));
     }
     assert forall|c: CommandId| #[trigger]
-        pending.contains_key(c) && pending[c].phase == Phase::Commit implies now.contains_key(c) && (
-    given.contains_key(c) || same_entry(pending[c], now[c])) by {
+        pending.contains_key(c) && pending[c].phase == Phase::Commit implies now.contains_key(c)
+        && (given.contains_key(c) || same_entry(pending[c], now[c])) by {
         assert(carried.pending@.contains(c) || given.contains_key(c));
         assert(between.contains_key(c));
     }
@@ -501,7 +500,10 @@ pub open spec fn demoted_all(
         |c: CommandId|
             if demoted.contains(c) && records[c].payload is Some && (records[c].phase
                 == Phase::PreAccept || records[c].phase == Phase::Accept) {
-                CommandRecord { phase: Phase::PreAccept, path: Root::Demoted.digest(), ..records[c]
+                CommandRecord {
+                    phase: Phase::PreAccept,
+                    path: Root::Demoted.digest(),
+                    ..records[c]
                 }
             } else {
                 records[c]
@@ -610,10 +612,8 @@ pub proof fn theorem_only_the_selection_is_accepted(
                 c,
             ),
         forall|c: CommandId| #[trigger]
-            after.records.contains_key(c) && is_undecided(after, c) ==> !cut.contains(c) || is_named(
-                decision,
-                c,
-            ) || !is_undecided(then, c),
+            after.records.contains_key(c) && is_undecided(after, c) ==> !cut.contains(c)
+                || is_named(decision, c) || !is_undecided(then, c),
         forall|c: CommandId| #[trigger]
             now.records.contains_key(c) && !is_undecided(now, c) ==> after.records.contains_key(c)
                 && after.records[c] == now.records[c],
@@ -812,10 +812,11 @@ pub proof fn lemma_makes_room(
     ensures
         makes_room(before, after, pending, selected, held),
 {
-    assert forall|c: CommandId| #[trigger] after.records.contains_key(c) <==> {
-        ||| before.records.contains_key(c) && !is_left(before, pending, selected, held, c)
-        ||| selected.contains(c) && !before.history.contains(c)
-    } by {
+    assert forall|c: CommandId| #[trigger]
+        after.records.contains_key(c) <==> {
+            ||| before.records.contains_key(c) && !is_left(before, pending, selected, held, c)
+            ||| selected.contains(c) && !before.history.contains(c)
+        } by {
         assert(cleared.records.contains_key(c) ==> after.records.contains_key(c));
         assert(selected.contains(c) ==> after.records.contains_key(c) || cleared.history.contains(
             c,
@@ -912,8 +913,9 @@ pub(in crate::follower) open spec fn waits(
                 table,
                 d,
             )),
-            None => table.all_reached(entry.deps@, Phase::Accept) && (commits
-                ==> forall|d: CommandId| #[trigger]
+            None => table.all_reached(entry.deps@, Phase::Accept) && (commits ==> forall|
+                d: CommandId,
+            | #[trigger]
                 entry.deps@.contains(d) ==> !commits_first(pending, table, d)),
         }
     }
@@ -1024,16 +1026,13 @@ pub(in crate::follower) open spec fn installs(
     } else if (decided || !is_nothing_in(entry)) && held_otherwise(before, c, entry) is Some {
         result == Installed::Contradicts(held_otherwise(before, c, entry)->0) && after == before
     } else {
-        &&& result == Installed::Yes {
-            replaced: is_nothing_in(entry) && replaces_facts(before, c),
-        }
+        &&& result == Installed::Yes { replaced: is_nothing_in(entry) && replaces_facts(before, c) }
         &&& if decided {
             orders_at(before, after, c, entry)
         } else {
             &&& installs_undecided(before, after, c, entry, keys)
             &&& is_installed(before, after, c, entry)
-            &&& forall|d: CommandId|
-                d != c ==> #[trigger] after.phase_of(d) == before.phase_of(d)
+            &&& forall|d: CommandId| d != c ==> #[trigger] after.phase_of(d) == before.phase_of(d)
         }
     }
 }
@@ -1132,6 +1131,165 @@ pub proof fn lemma_is_installed(
     }
 }
 
+// ---- A selection installed ----
+/// Where the installation of a selection stands: each entry is pending as the
+/// selection has it, or is in the table, committed if the selection commits it.
+pub open spec fn installing(entries: Entries, pending: Entries, table: Table) -> bool {
+    &&& forall|c: CommandId| #[trigger]
+        pending.contains_key(c) ==> entries.contains_key(c) && same_entry(entries[c], pending[c])
+    &&& forall|c: CommandId| #[trigger]
+        entries.contains_key(c) ==> pending.contains_key(c) || if entries[c].phase
+            == Phase::Commit {
+            table.has_reached(c, Phase::Commit)
+        } else {
+            table.has_reached(c, Phase::Accept)
+        }
+}
+
+/// What an entry depends on is an entry, or this replica has it accepted; and
+/// what a COMMIT entry depends on is a COMMIT entry, or this replica has it
+/// committed.
+pub open spec fn is_closed(entries: Entries, table: Table) -> bool {
+    forall|c: CommandId, d: CommandId|
+        #![trigger entries[c].deps@.contains(d)]
+        entries.contains_key(c) && entries[c].deps@.contains(d) ==> {
+            &&& entries.contains_key(d) || table.has_reached(d, Phase::Accept)
+            &&& entries[c].phase == Phase::Commit ==> {
+                ||| entries.contains_key(d) && entries[d].phase == Phase::Commit
+                ||| table.has_reached(d, Phase::Commit)
+            }
+        }
+}
+
+/// An entry that waits for nothing is installed as the selection has it: what
+/// the selection commits is committed here, whatever order the payloads come
+/// in.
+pub(in crate::follower) proof fn theorem_a_commit_is_installed_as_one(
+    entries: Entries,
+    pending: Entries,
+    before: Table,
+    after: Table,
+    c: CommandId,
+    awaited: Awaited,
+    keys: Seq<Vec<u8>>,
+    result: Installed,
+)
+    requires
+        before.is_sound(),
+        installing(entries, pending, before),
+        is_closed(entries, before),
+        pending.contains_key(c),
+        waits(pending, before, c, pending[c], awaited, None),
+        installs(before, after, c, pending[c], keys, result),
+        !(result is Contradicts),
+    ensures
+        installing(entries, pending.remove(c), after),
+        is_closed(entries, after),
+        entries[c].phase == Phase::Commit ==> after.has_reached(c, Phase::Commit),
+        after.has_reached(c, Phase::Accept),
+{
+    let entry = pending[c];
+    let decided = before.has_reached(c, Phase::Commit);
+    assert(is_installable(before, c, entry));
+    assert forall|d: CommandId| d != c implies #[trigger] after.phase_of(d) == before.phase_of(
+        d,
+    ) by {
+        if decided && result is Yes {
+            assert(after.records.contains_key(d) == before.records.contains_key(d));
+        }
+    }
+    if decided {
+        if result is Yes {
+            assert(after.records.contains_key(c) == before.records.contains_key(c));
+        }
+    } else if entry.phase == Phase::Commit {
+        assert forall|d: CommandId| #[trigger] entry.deps@.contains(d) implies before.has_reached(
+            d,
+            Phase::Commit,
+        ) by {
+            assert(entries[c].deps@.contains(d));
+            assert(!commits_first(pending, before, d));
+            if entries.contains_key(d) && pending.contains_key(d) {
+                assert(same_entry(entries[d], pending[d]));
+            }
+        }
+    }
+    assert forall|d: CommandId, phase: Phase| #[trigger]
+        before.has_reached(d, phase) && (phase == Phase::Accept || phase
+            == Phase::Commit) implies after.has_reached(d, phase) by {
+        if d != c {
+            assert(after.phase_of(d) == before.phase_of(d));
+        }
+    }
+}
+
+/// As long as an entry is pending, one of them waits for nothing but its own
+/// payload or facts: no two wait for each other.
+pub(in crate::follower) proof fn theorem_installing_goes_on(
+    entries: Entries,
+    pending: Entries,
+    table: Table,
+    order: Seq<CommandId>,
+) -> (c: CommandId)
+    requires
+        installing(entries, pending, table),
+        is_closed(entries, table),
+        is_order(entries, order),
+        pending.dom() != Set::<CommandId>::empty(),
+    ensures
+        pending.contains_key(c),
+        exists|on: Option<CommandId>| #[trigger]
+            waits(pending, table, c, pending[c], Awaited { row: false, facts: false }, on) && (
+            on is None || on == Some(c)),
+{
+    let some = choose|c: CommandId| pending.dom().contains(c);
+    assert(pending.dom() =~= Set::empty() || pending.dom().contains(some));
+    assert(order.to_set().contains(some));
+    let at = choose|i: int| 0 <= i < order.len() && order[i] == some;
+    let i = lemma_first_pending(order, pending, at);
+    let c = order[i];
+    let entry = pending[c];
+    assert forall|d: CommandId| #[trigger] entry.deps@.contains(d) implies table.has_reached(
+        d,
+        Phase::Accept,
+    ) && !commits_first(pending, table, d) by {
+        assert(entries[c].deps@.contains(d));
+        if entries.contains_key(d) {
+            assert(crate::recovery::proof::needs(entries, c).contains(d));
+            assert(order.take(i).to_set().contains(d));
+            let j = choose|j: int| 0 <= j < i && order.take(i)[j] == d;
+            assert(order[j] == d);
+            assert(!pending.contains_key(d));
+        }
+    }
+    let awaited = Awaited { row: false, facts: false };
+    let on = if !is_nothing_in(entry) && table.phase_of(c) is None {
+        Some(c)
+    } else {
+        None
+    };
+    assert(waits(pending, table, c, entry, awaited, on));
+    c
+}
+
+pub proof fn lemma_first_pending(order: Seq<CommandId>, pending: Entries, at: int) -> (i: int)
+    requires
+        0 <= at < order.len(),
+        pending.contains_key(order[at]),
+    ensures
+        0 <= i <= at,
+        pending.contains_key(order[i]),
+        forall|j: int| 0 <= j < i ==> !pending.contains_key(#[trigger] order[j]),
+    decreases at,
+{
+    if exists|j: int| 0 <= j < at && pending.contains_key(#[trigger] order[j]) {
+        let j = choose|j: int| 0 <= j < at && pending.contains_key(#[trigger] order[j]);
+        lemma_first_pending(order, pending, j)
+    } else {
+        at
+    }
+}
+
 // ---- What each entry waits on ----
 impl Waiters {
     pub(in crate::follower) open spec fn inv(self) -> bool {
@@ -1200,11 +1358,8 @@ pub(in crate::follower) proof fn lemma_raised_next(
     lemma_take_one(all, i);
     let read = all.take(i).to_set();
     let more = all.take(i + 1).to_set();
-    assert forall|c: CommandId| #[trigger] now.contains(c) <==> first.is_raised(
-        pending,
-        more,
-        c,
-    ) by {
+    assert forall|c: CommandId| #[trigger]
+        now.contains(c) <==> first.is_raised(pending, more, c) by {
         assert(examined.contains(c) <==> first.is_raised(pending, read, c));
         assert(before.holds(all[i], c) <==> first.holds(all[i], c));
         if first.is_raised(pending, more, c) && !(more.contains(c) && pending.contains_key(c)) {

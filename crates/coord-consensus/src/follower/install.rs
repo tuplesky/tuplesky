@@ -19,8 +19,8 @@ use crate::commands::NOTHING_ADMISSION;
 use crate::commands::{
     CommandRecord, CommandTable, add_to, copied_deps, copied_paths, copied_record, is_nothing,
 };
-use crate::graph::demoted_path;
 use crate::forgetting::unbind;
+use crate::graph::demoted_path;
 use crate::nothing::take_nothing;
 use crate::phase::Phase;
 use crate::recovery::{SyncDecision, SyncEntry, entry_order};
@@ -114,10 +114,7 @@ fn promises_past_it(ballots: &BallotState, ballot: &Ballot) -> bool {
 
 #[cfg_attr(verus_keep_ghost, verus_spec(r => ensures r == higher(*a, *b)))]
 fn is_higher(a: &Ballot, b: &Ballot) -> bool {
-    matches!(
-        a.compare_same_epoch(b),
-        Some(core::cmp::Ordering::Greater)
-    )
+    matches!(a.compare_same_epoch(b), Some(core::cmp::Ordering::Greater))
 }
 
 /// What becomes of `decision`, which `from` sent.
@@ -373,7 +370,9 @@ pub(super) fn carry_commits(
             continue;
         }
         if let Some(record) = table.record(command) {
-            decision.entries.insert(*command, committed_entry(command, record));
+            decision
+                .entries
+                .insert(*command, committed_entry(command, record));
             held.push(*command);
         }
     }
@@ -514,9 +513,7 @@ pub(super) fn leave_out(
             lemma_take_one(held@, iter.index());
             lemma_listed_push(out@, *command);
         }
-        if durable_commit(ledger, command)
-            && let_go(entries, table, ledger, command)
-        {
+        if durable_commit(ledger, command) && let_go(entries, table, ledger, command) {
             out.push(*command);
         }
     }
@@ -903,9 +900,7 @@ pub(super) fn demoted(
         }
         if let Some(record) = table.record(command) {
             let carried = match decision.entries.get(command) {
-                Some(entry) => {
-                    record.phase == Phase::Accept && same_set(&entry.deps, &record.deps)
-                }
+                Some(entry) => record.phase == Phase::Accept && same_set(&entry.deps, &record.deps),
                 None => false,
             };
             if !carried && !gone.contains(command) {
@@ -1376,11 +1371,7 @@ fn is_nothing_entry(entry: &SyncEntry) -> bool {
     requires table.inv(),
     ensures r == held_otherwise(table@, *command, *entry),
 ))]
-fn other_facts(
-    table: &CommandTable,
-    command: &CommandId,
-    entry: &SyncEntry,
-) -> Option<Digest32> {
+fn other_facts(table: &CommandTable, command: &CommandId, entry: &SyncEntry) -> Option<Digest32> {
     let held = match table.record(command) {
         Some(record) => record.payload,
         None => None,
