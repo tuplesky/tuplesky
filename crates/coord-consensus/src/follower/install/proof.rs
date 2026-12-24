@@ -240,15 +240,15 @@ pub(in crate::follower) proof fn theorem_carries_every_commit(
     }
 }
 
-/// `entry` has the dependencies `deps`, and names no other facts than
-/// `admission`.
+/// `entry` has the dependencies `deps` and names the facts `admission`: one that
+/// names none where they are known has lost them.
 pub open spec fn has_decision(
     entry: SyncEntry,
     deps: Seq<CommandId>,
     admission: Option<Digest32>,
 ) -> bool {
     &&& entry.deps@ == deps
-    &&& entry.admission is Some ==> entry.admission == admission
+    &&& entry.admission == admission
 }
 
 /// What the selection `given` names of what is committed here, as a pending
@@ -294,6 +294,27 @@ pub(in crate::follower) proof fn theorem_carries_every_decision(
             ),
 {
     theorem_carries_every_commit(given, pending, table, carried, now);
+}
+
+/// A selection that names no facts for a command at COMMIT here, whose facts are
+/// known, doesn't keep that decision.
+proof fn example_a_selection_that_drops_the_facts(
+    given: Entries,
+    pending: Entries,
+    table: Table,
+    c: CommandId,
+    facts: Digest32,
+)
+    requires
+        pending.contains_key(c),
+        pending[c].phase == Phase::Commit,
+        pending[c].admission == Some(facts),
+        given.contains_key(c),
+        given[c].deps@ == pending[c].deps@,
+        given[c].admission is None,
+    ensures
+        !keeps_decisions(given, pending, table),
+{
 }
 
 pub open spec fn durably_committed(ledger: Ledger, c: CommandId) -> bool {
@@ -639,13 +660,43 @@ pub open spec fn takes_back(
             gone.contains(c) <==> released.contains(c) && is_undecided(before, c)
 }
 
+/// What is a vote `now` was one `then`, in the same phase and over the same
+/// dependencies. Its facts may be others: a payload that a pending entry waits
+/// for may come while the marker is being written.
+pub open spec fn no_new_vote(then: Table, now: Table) -> bool {
+    forall|c: CommandId| #[trigger]
+        now.records.contains_key(c) && is_vote(now.records[c]) ==> {
+            &&& then.records.contains_key(c)
+            &&& is_vote(then.records[c])
+            &&& then.records[c].phase == now.records[c].phase
+            &&& then.records[c].deps@ == now.records[c].deps@
+        }
+}
+
+/// Binding a command to other facts makes no vote.
+proof fn lemma_a_rebind_is_no_vote(
+    then: Table,
+    now: Table,
+    after: Table,
+    c: CommandId,
+    payload: Digest32,
+    done: bool,
+)
+    requires
+        no_new_vote(then, now),
+        steps(now, Step::Rebind { c, payload, done }, after),
+    ensures
+        no_new_vote(then, after),
+{
+}
+
 /// Once the marker is durable, no acceptance is left here but those that the
 /// selection has under the same dependencies, and no path but those: what this
 /// replica reports next, at the new ballot, is the new ballot's.
 ///
 /// `then` is what the table held when the marker's batch was issued. A replica
-/// that promised a ballot votes in none before it, so what it holds undecided
-/// `now` it held `then`.
+/// that promised a ballot votes in none before it, so what is a vote of its
+/// `now` was one `then`.
 pub proof fn theorem_only_the_selection_is_accepted(
     decision: SyncDecision,
     cut: Set<CommandId>,
@@ -660,9 +711,7 @@ pub proof fn theorem_only_the_selection_is_accepted(
             released.contains(c) <==> is_released(decision, then, cut, c),
         demotes(decision.entries@, then, released, demoted),
         takes_back(now, after, firsts(demoted), released),
-        forall|c: CommandId| #[trigger]
-            now.records.contains_key(c) && is_vote(now.records[c]) ==> then.records.contains_key(c)
-                && then.records[c] == now.records[c],
+        no_new_vote(then, now),
     ensures
         forall|c: CommandId| #[trigger]
             after.records.contains_key(c) && is_vote(after.records[c]) ==> is_carried(

@@ -12653,6 +12653,75 @@ fn a_pending_commit_that_the_next_sync_has_accepted_is_accepted_again() {
     }
 }
 
+/// #449 review: the payload that a pending commit waits for comes while the
+/// next Sync's marker is being written. It binds the nothing accepted here to
+/// the decided facts, which is no vote: once the marker is durable the command
+/// is still accepted, under those facts, as that Sync has it.
+#[test]
+fn a_payload_that_binds_an_acceptance_while_a_marker_is_in_flight_leaves_it_carried() {
+    let (mut f, d) = follower_with_x_promised(ballot(1, 2));
+    let payload = payload_record(admission(1, 1).1);
+    let facts = payload.admission_digest();
+    let nothing = coord_consensus::NOTHING_ADMISSION;
+    let promise = |b| {
+        peer_event(
+            r(2),
+            ProtocolMessage::NewLeader {
+                ballot: b,
+                executed: ExecutionPosition::ZERO,
+                store: coord_types::ids::StoreInstanceId([0; 16]),
+            },
+        )
+    };
+    let sync = |b, phase, admission| {
+        peer_event(
+            r(2),
+            ProtocolMessage::Sync(SyncDecision {
+                ballot: b,
+                source_ballot: ballot(0, 0),
+                entries: BTreeMap::from([(d, sync_entry(d, phase, admission))]),
+                reproposed: BTreeSet::new(),
+                counted: Default::default(),
+                nothing: Default::default(),
+            }),
+        )
+    };
+    let held = |f: &Follower| {
+        let record = f.table().record(&d).unwrap();
+        (record.phase, record.payload)
+    };
+    drive_durable(&mut f, sync(ballot(1, 2), Phase::Accept, nothing));
+    drive_durable(&mut f, promise(ballot(2, 2)));
+    drive_durable(&mut f, sync(ballot(2, 2), Phase::Commit, facts));
+    assert_eq!(held(&f), (Phase::Accept, Some(nothing)));
+    let last = ballot(3, 2);
+    drive_durable(&mut f, promise(last));
+    let marker = f.step(sync(last, Phase::Accept, facts));
+    let bound = f.step(peer_event(
+        r(2),
+        ProtocolMessage::PayloadResponse {
+            command: d,
+            payload,
+        },
+    ));
+    // Bound already, and the marker isn't durable yet.
+    assert_eq!(held(&f), (Phase::Accept, Some(facts)));
+    assert_eq!(durable_events(&marker).len(), 1);
+    for event in durable_events(&marker)
+        .into_iter()
+        .chain(durable_events(&bound))
+    {
+        drive_durable(&mut f, event);
+    }
+    let report = f.report(ballot(4, 2));
+    let reported: Vec<_> = report
+        .entries
+        .iter()
+        .map(|e| (e.command, e.phase, e.admission))
+        .collect();
+    assert_eq!(reported, [(d, Phase::Accept, Some(facts))]);
+}
+
 /// A proposal of `d` under `admission` from the leader of `b`, with no
 /// order.
 fn propose(cluster: &mut Cluster, b: Ballot, d: CommandId, admission: Digest32) {

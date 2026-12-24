@@ -718,17 +718,20 @@ A follower:
   out, is in the Sync that it writes, with what it was decided under. What the selection
   names stays as it names it. So the decision itself is kept
   (`theorem_carries_every_decision`) if the selection gives such a command the
-  dependencies and the facts that it was committed with. A pending COMMIT entry that the
-  selection has at ACCEPT is accepted here again, until the new leader's proposal
-  decides it. What is left out to make the Sync fit its row is durable at COMMIT, over
-  dependencies that the marker can't take away (`theorem_left_out_is_durable`).
+  dependencies and the facts that it was committed with. One that names no facts, where
+  they are known here, doesn't. A pending COMMIT entry that the selection has at ACCEPT
+  is accepted here again, until the new leader's proposal decides it. What is left out
+  to make the Sync fit its row is durable at COMMIT, over dependencies that the marker
+  can't take away (`theorem_left_out_is_durable`).
 - **What the marker takes back** (`theorem_only_the_selection_is_accepted`). After it, the
   only acceptances left are those that the selection has under the same dependencies,
   and no other record keeps a path. Of what this replica reported and hasn't decided, only
   what the selection names is left. Decided records stay as they are. The theorem's
-  premise is that no vote was made after the marker's batch was issued. A released
-  command leaves nothing behind, and a retry key bound to another command since stays
-  bound to it.
+  premise is that no vote was made after the marker's batch was issued (`no_new_vote`):
+  what is a vote now was one then, in the same phase and over the same dependencies. A
+  payload that comes meanwhile may still bind it to the facts that its entry names. A
+  released command leaves nothing behind, and a retry key bound to another command since
+  stays bound to it.
 - **What an entry leaves** (`install`). It gives the record the selected value,
   dependencies and path, and commits it if the selection does and its dependencies are
   committed. An entry that can't be installed yet changes nothing, and neither does
@@ -752,7 +755,7 @@ Not covered:
   what `selection_gap` refuses; that the entries of an acyclic selection of real reports
   that follow the same re-proposed command last are in one order; that a COMMIT entry's
   dependencies are at COMMIT; and that a selection gives what a replica holds committed
-  the dependencies and facts of that decision. `admission_conflict` compares
+  the dependencies and facts of that decision, and names them. `admission_conflict` compares
   the facts of records committed here, and not the dependencies.
 - **How `Leader` and `Follower` put these together**: that the leader makes each
   proposal of the plan in its order; that the follower persists the Sync, the demotions
