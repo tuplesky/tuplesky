@@ -560,6 +560,7 @@ kind = "precondition"
 why = "beside the invariant: that the table has room for one more record, whose number is a `u32`; that a command is not started or expected again once it is history, which the leader and the follower ask `phase_of` or `retired` for first; that a command names no key twice, and every caller names just the one conservative key; that a cursor's set is one the standard library made; and that a question asked of the records can be asked of any, which a closure that does not panic can answer"
 
 [trust.requires]
+add_to = "btree_set_inv(old(set))"
 "CommandTable::commands_where" = "self.inv(), forall|record: CommandRecord| #[trigger] wanted.requires((&record,))"
 "CommandTable::expect_beyond_capacity" = "old(self).inv(), old(self)@.has_room(), !old(self)@.history.contains(command)"
 "CommandTable::expect" = "old(self).inv(), old(self)@.has_room(), !old(self)@.history.contains(command)"
@@ -668,7 +669,7 @@ why = "each asks for the assembler's invariant, which `new` establishes and the 
 [trust.requires]
 "ReportAssembler::missing" = "self.inv()"
 "ReportAssembler::keep_from" = "old(self).inv()"
-"ReportAssembler::held_whole" = "self.inv()"
+"ReportAssembler::holds_whole" = "self.inv()"
 "ReportAssembler::store_of" = "self.inv()"
 
 [[trust]]
@@ -747,6 +748,51 @@ why = "beside it: that a selection waits only before it is bound, and `campaign.
 "Choice::commit_executed" = "old(self).inv(), forall|c: &CommandId| #[trigger] executed.requires((c,)), old(self).decision is Some ==> btree_map_inv(&old(self).decision->0.entries)"
 
 [[trust]]
+file = "crates/coord-consensus/src/nothing.rs"
+kind = "precondition"
+why = "the table's invariant, that the ordered collections are ones the standard library made, and that the table holds fewer records than a u32 counts, which its capacity bounds"
+
+[trust.requires]
+take_nothing = "old(table).inv(), old(table)@.has_room(), btree_map_inv(old(payloads)), btree_map_inv(old(bindings)), btree_set_inv(old(served_payloads))"
+
+[[trust]]
+file = "crates/coord-consensus/src/leader/takeover.rs"
+kind = "precondition"
+why = "beside the invariants: that the order is the one `entry_order` gave, which `Leader::from_recovered` refuses a selection without; that a command both selected and to be proposed again is decided here: a selection has none (`no_entries`), and `carry_commits` adds only what is committed here, since a pending COMMIT entry is in the candidate's own report and so an entry already; that the table has room, as its capacity gives; and that the closure takes any payload"
+
+[trust.requires]
+plan = "selection_inv(*decision), btree_set_inv(arrived), table.inv(), is_order(decision.entries@, order@), (Taking { decision: *decision, table: table@, key: key@, arrived: arrived@, }).apart()"
+take_order = "old(table).inv(), old(table)@.has_room(), old(history).inv(), forall|payload: PayloadRecordV1| #[trigger] admission_of.requires((&payload,))"
+
+[[trust]]
+file = "crates/coord-consensus/src/follower/install.rs"
+kind = "precondition"
+why = "the invariants of the table, the ledger and the history, that the ordered collections are ones the standard library made, and that the table holds fewer records than a u32 counts, which its capacity and the bound of a Sync give; beside them, the commands held are those that `carry_commits` returned, each once and committed here, and those released are what `released` returned"
+
+[trust.requires]
+standing = "btree_map_inv(&decision.entries)"
+execution_wait = "btree_map_inv(&decision.entries), table.inv()"
+carry_commits = "btree_map_inv(&decision.entries), btree_map_inv(sync_pending), table.inv()"
+durable_commit = "ledger.inv()"
+leave_out = "ledger.inv(), table.inv(), btree_map_inv(old(entries)), held@.no_duplicates(), forall|c: CommandId| #[trigger] held@.contains(c) ==> table@.committed(c)"
+rows_to_write = "history.inv(), table.inv(), held@.no_duplicates()"
+released = "btree_map_inv(&decision.entries), btree_set_inv(&decision.reproposed), btree_set_inv(cut), table.inv()"
+demoted = "btree_map_inv(&decision.entries), table.inv()"
+take_back = "old(table).inv(), old(history).inv(), released@.no_duplicates()"
+replace_pending = "old(table).inv(), btree_map_inv(old(pending)), btree_map_inv(&decision.entries), btree_map_inv(held), old(table)@.records.len() + decision.entries@.len() <= u32::MAX"
+blocker = "btree_map_inv(pending), table.inv()"
+install = "old(table).inv(), old(table)@.has_room(), old(history).inv()"
+
+[[trust]]
+file = "crates/coord-consensus/src/follower/install.rs"
+kind = "precondition"
+why = "the invariant of the waiters, which `none` establishes and every function that changes them keeps, and that the maps are ones the standard library made"
+
+[trust.requires]
+"Waiters::wait" = "old(self).inv()"
+"Waiters::take_candidates" = "old(self).inv(), btree_map_inv(pending), btree_set_inv(&raised)"
+
+[[trust]]
 file = "crates/coord-consensus/src/forgetting.rs"
 kind = "precondition"
 why = "each asks for the invariants of the ledger and the table, and that the ordered collections it is given are ones the standard library made; no safe code can make another. The module is private to the crate, and the leader and the follower call it with their own fields"
@@ -804,6 +850,7 @@ kind = "precondition"
 why = "the ledger's invariant and the table's, and that the ordered collections are ones the standard library made: a follower makes its history with `History::new` or takes a recovered one, and nothing it does to a map of the standard library makes it another's"
 
 [trust.requires]
+drop_adoption = "btree_set_inv(old(lacking)), btree_set_inv(old(ready))"
 adopted_as_nothing = "table.inv()"
 proposes_nothing = "btree_map_inv(held)"
 carries_nothing = "btree_map_inv(pending)"

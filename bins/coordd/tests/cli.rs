@@ -2669,6 +2669,51 @@ async fn a_cut_off_follower_replays_a_watch_only_past_a_cut() {
     ask(&caller.connection, &caller.put(2, b"x", b"later"))
         .await
         .expect("the follower answered the second write");
+    // The follower may answer a write before it has applied it, and a
+    // watch from a revision it hasn't applied is live, not history. So
+    // wait for it to deliver the second write, on a watch of its own.
+    let open = coord_types::wire_v1::MessageV1::WatchOpen(coord_types::wire_v1::WatchOpenV1 {
+        watch_id: 8,
+        namespace: coord_types::ids::NamespaceId(REQUEST_NAMESPACE),
+        key: coord_types::wire_v1::BoundedBytes::new(b"x".to_vec()).expect("bounded"),
+        range_end: None,
+        start_revision: Some(coord_types::ids::KvRevision::new(2).expect("nonzero")),
+        prev_kv: false,
+        progress_notify: false,
+    })
+    .encode()
+    .expect("bounded");
+    let (mut send, mut recv) = caller
+        .connection
+        .open_bi()
+        .await
+        .expect("a stream for the watch");
+    send.write_all(&open).await.expect("the open is written");
+    send.finish().expect("the open is complete");
+    let delivered = tokio::time::timeout(Duration::from_secs(30), async {
+        let mut reader = coord_types::wire_v1::FrameReader::new();
+        let mut buf = [0u8; 4096];
+        while let Ok(Some(n)) = recv.read(&mut buf).await {
+            reader.push(&buf[..n]).expect("within the reader bound");
+            if let Some(frame) = reader.next_frame().expect("a frame") {
+                return Some(
+                    coord_types::wire_v1::decode(&frame).expect("a decodable watch frame"),
+                );
+            }
+        }
+        None
+    })
+    .await;
+    assert!(
+        matches!(
+            &delivered,
+            Ok(Some(coord_types::wire_v1::MessageV1::WatchEvents(events)))
+                if events.revision.get() == 2
+        ),
+        "the second write was delivered as {delivered:?}\n{}",
+        running[1].said()
+    );
+    drop(recv);
 
     let follower = running.remove(1);
     drop(running);

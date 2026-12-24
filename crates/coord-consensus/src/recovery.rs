@@ -41,7 +41,7 @@ use crate::phase::Phase;
 use crate::quorum::{BallotConfiguration, FastQuorumClass};
 use crate::vote::same_set;
 
-mod order;
+pub(crate) mod order;
 use order::possible_fast_decisions;
 #[cfg(verus_keep_ghost)]
 use order::proof::{board, is_read, records_of};

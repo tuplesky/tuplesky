@@ -3163,7 +3163,7 @@ Another 1,266 lines in the same files, 19%, are not proved and don't need to be:
 **Prerequisites:** task-d45, task-d128, task-d138.  
 **Design:** None.
 
-**Implement:** From TIP-0002 V3a (#382). Ring 2 is `commands.rs`, `leader.rs` and `follower.rs`: 10,342 lines at 04260e0. `commands.rs` goes first (decided at task-d138's re-plan gate); then the parts of the leader and the follower that a frame decision keeps: forgetting, restart, catch-up and campaigns, each its own PR (the owner's choice, Dec 23). The rest of both waits for what those measure, the owner's word, and task-d115's step-4 decision or a choice not to wait for it. If the batching rule's step 5 goes ahead, the frames' flagged suffix gets its own refinement proof, with Section 11.7's mixed-version takeover tests.
+**Implement:** From TIP-0002 V3a (#382). Ring 2 is `commands.rs`, `leader.rs` and `follower.rs`: 10,342 lines at 04260e0. `commands.rs` goes first (decided at task-d138's re-plan gate); then the parts of the leader and the follower that a frame decision keeps: forgetting, restart, catch-up and campaigns, each its own PR (the owner's choice, Dec 23). The change of leader goes next, which a frame leaves alone too (the owner's choice, Dec 24). The rest of both, proposing and voting, waits for what those measure, the owner's word, and task-d115's step-4 decision or a choice not to wait for it. If the batching rule's step 5 goes ahead, the frames' flagged suffix gets its own refinement proof, with Section 11.7's mixed-version takeover tests.
 - **On slabs.** The tables proved are task-d128's `CommandSlab` and `LedgerSlab`.
 - **What it proves.** `CommandTable` keeps `CONSERVATIVE_KEY`'s chains across `reclaim`. The leader and the follower establish the facts about a replica that `H(reports)` needs. S8: a command is forgotten only once its execution group is durable (`position <= D`). S8 is stated against task-d27's trim of history and of the execution ordinals (task-d131 is folded into it), as it stands when this starts.
 - **The panic sites.** Ring 2's 88 `.unwrap()` and `.expect(` calls, and `follower.rs`'s two `unreachable!(`, are proved unreachable or rewritten.
@@ -3207,7 +3207,15 @@ Another 1,266 lines in the same files, 19%, are not proved and don't need to be:
 - **Two fixes, from the review.** A candidate could select from the other voters' reports before its own promise was durable: now it waits for its own report. And what a voter sent from another store than the one it then promises from is dropped and asked for again. A report past the bound counted from any store, and pages from another store kept the right ones out. Neither is known to happen in a daemon: a voter asks the others only once its own promise is durable, and refuses a peer that speaks from another store than its first.
 - **Size.** 3,147 lines of proof for 874 lines of code, 3.6 to one.
 
-**Review boundary:** Ring 2. No change to messages, rows or what the machines emit.
+**The change of leader (Dec 24).** What a new leader proposes of the selection it won with is planned in `leader/takeover.rs`, and what a follower makes of its Sync is in `follower/install.rs`, each step a function with a contract over the table.
+- **The new leader** proposes everything that is left to decide, each command once and after what it depends on, all of it in one order that also follows what it committed or executed last.
+- **A follower** leaves out no command that is decided there. That a selection which names one keeps the decision's order and facts is the system proof's to show. After a Sync's marker, the only acceptances left are the selection's.
+- **A committed entry could stay accepted.** A COMMIT entry was installed as soon as its dependencies were accepted, and committed only if they were committed too. If one of them had its own COMMIT entry still waiting for a payload, nothing committed the first one later: a leader doesn't propose what it executed. It stayed until catch-up brought its decision. It now waits for that entry, and a test has the case.
+- **A released command could take another's retry key along.** If two commands came under one retry key, dropping the one that was presented first unbound the key from the other. It now stays bound.
+- **The plan takes one pass over the entries**, where it took one for each command proposed again: 4 ms instead of 240 ms for a selection of 1,600 entries. On 200,000 random selections it is the plan that it was.
+- **Size.** 5,591 lines of proof for 916 lines of code, 6.1 to one.
+
+**Review boundary:** Ring 2. No change to messages or rows, nor to what the machines emit beyond the fixes above.
 
 <a id="task-d140"></a>
 ### task-d140: Verify the runtime, the collector and the storage boundary in Verus
