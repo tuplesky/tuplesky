@@ -294,6 +294,20 @@ Takeover ==
        St("Propose", 1, 1, 2),
        St("Accept", 0, 1, 2) >>
 
+\* Node 0 crashes after installing b1, with the COMMIT entry over its
+\* in-memory commit unexecuted (Astra on #445, round 7): the Sync row may be
+\* durable before the entry's batch, so the record comes back at COMMIT,
+\* not pending (`TakeoverWritten`), or at ACCEPT with the entry pending
+\* again (`TakeoverUnwritten`); each outcome is reached (checked to fail).
+\* @type: Seq({a: Str, v: Int, w: Int, b: Int, c: Int, q: Set(Int)});
+TakeoverCrash ==
+    SubSeq(Takeover, 1, 4) \o SubSeq(Takeover, 6, 8) \o << St("Crash", 0, 0, 0) >>
+TakeoverWritten == exec[0] = <<>> /\ rec[0][1].ph = COM /\ 1 \notin pending[0]
+TakeoverUnwritten == exec[0] = <<>> /\ rec[0][1].ph = ACC /\ 1 \in pending[0]
+TakeoverEither == Done => TakeoverWritten \/ TakeoverUnwritten
+NotTakeoverWritten == ~(Done /\ TakeoverWritten)
+NotTakeoverUnwritten == ~(Done /\ TakeoverUnwritten)
+
 TakeoverEarly ==
     Done => /\ kind[1][1] = K_COM /\ 1 \in ready
             /\ 0 \in accepted[1][2] /\ 1 \notin accepted[1][2]
@@ -328,7 +342,9 @@ CommitLate == SubSeq(BehindLate, 1, 4) \o SubSeq(BehindLate, 6, Len(BehindLate))
 \* The crash finds b1's ACCEPT entry's row over node 0's in-memory commit
 \* written or not (Astra on #445, round 6): written, the record comes back
 \* at COMMIT and nothing is pending, and the script, which goes on from
-\* the other outcome, stops there.
+\* the other outcome, stops there. Only the unwritten outcome reaches the
+\* script's end, re-installing and executing the entry: `commit-late`
+\* checks it does (`NotDone`; Astra on #445, round 7).
 CommitRowWritten == rec[0][1].ph = COM /\ 1 \notin pending[0]
 RePendedCommit == step = 11 => \/ CommitRowWritten
                                 \/ (rec[0][1].bal = 0 /\ 1 \in pending[0])

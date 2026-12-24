@@ -486,6 +486,23 @@ SyncCommitExecuted ==
     SubSeq(SyncCommitInMemory, 1, Len(SyncCommitInMemory) - 1)
     \o << St("Execute", 2, 0, 1), St("Crash", 2, 0, 0) >>
 
+\* Node 2's b1 entry row is ready at once (no dependencies), and the b2
+\* campaign counts node 2's report, which waits for every batch queued
+\* before its cut (Astra on #445, round 7): the row is written, and the
+\* crash after installing b2 brings the record back at COMMIT. Crashed
+\* before the b2 campaign, the row may or may not be written
+\* (`sync-commit-written`, `sync-commit-unwritten`).
+\* @type: Seq({a: Str, v: Int, w: Int, b: Int, c: Int, q: Set(Int)});
+SyncCommitReported ==
+    SubSeq(SyncCommitRequeued, 1, 8)
+    \o << Camp(1, 1, {1, 2}),
+          St("Install", 1, 1, 0),
+          St("Install", 2, 1, 0),
+          Camp(2, 2, {1, 2}),
+          St("Install", 2, 2, 0),
+          St("Crash", 2, 0, 0) >>
+SyncCommitReportedEnd == Done => sync[2] = 2 /\ Written
+
 (***************************************************************************)
 (* The first re-proposal's anchor (Astra on #445), on the selections      *)
 (* themselves, as `D71Cases`: the model reaches neither in its bounds      *)

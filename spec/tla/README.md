@@ -293,7 +293,7 @@ for the bounds; Apalache 0.63.0). CI's runner has 4 cores too.
 | `fast`: `Env` {fast}, task-d125 on, 2 commands, ballots 0-2, 11 steps | pr | holds (`Safety`, `Progress`) | 0.74M | 196 s |
 | `fast-bag`: `Env` {fast, bag}, task-d125 on, 2 commands, ballots 0-2, 12 steps | pr | holds | 0.78M | 175 s |
 | `fast-catchup`: as `fast`, with catch-up | pr | holds | 0.83M | 242 s |
-| Fast-path scripts for task-d135: a fast decision recovered from reports as sent (`fast-bag-kept`), a follower's and the leader's restart after it (`fast-restarted`), a voter that never saw it catching it up (`fast-caught-up`), and that catch-up crashed before its window batch was durable (`fast-caught-lost`) or after, with its execution lost twice (`fast-caught-kept`), and a window of two commands durable as one batch (`fast-window-shared`), with no second window before the first has run (`fast-window-split`), and with a COMMIT held in memory (`fast-window-live`); a Sync COMMIT entry installed and a crash before it runs (`sync-commit-kept`), with a second Sync between (`sync-commit-kept-twice`), and one over the voter's own commit whose execution a crash lost (`sync-commit-requeued`), and one over a commit held in memory, its row written before a crash (`sync-commit-written`) or not (`sync-commit-unwritten`), and executed after the install, the execution lost (`sync-commit-executed`) | pr | run to their end | 6 to 22 | 1 s each |
+| Fast-path scripts for task-d135: a fast decision recovered from reports as sent (`fast-bag-kept`), a follower's and the leader's restart after it (`fast-restarted`), a voter that never saw it catching it up (`fast-caught-up`), and that catch-up crashed before its window batch was durable (`fast-caught-lost`) or after, with its execution lost twice (`fast-caught-kept`), and a window of two commands durable as one batch (`fast-window-shared`), with no second window before the first has run (`fast-window-split`), and with a COMMIT held in memory (`fast-window-live`); a Sync COMMIT entry installed and a crash before it runs (`sync-commit-kept`), with a second Sync between (`sync-commit-kept-twice`), and one over the voter's own commit whose execution a crash lost (`sync-commit-requeued`), and one over a commit held in memory, its row written before a crash (`sync-commit-written`) or not (`sync-commit-unwritten`), and executed after the install, the execution lost (`sync-commit-executed`), and written because a later campaign counted the voter's report (`sync-commit-reported`) | pr | run to their end | 6 to 22 | 1 s each |
 | A new leader's first re-proposal and an entry waiting for it, on the selections themselves: one entry alone, and `activation.rs`'s four commands (`waiting-anchor`) | pr | holds | 0 | 1 s |
 | `find-pf`: `fast`'s bound with the possible-fast rule off (`FixesOff` {"pf"}) | pr | violates `Safety` (a fast decision re-proposed, found unaided) | 599 when found | 1 s |
 | Fast-path scripts: a fast decision kept (`fast-kept`) and lost without the rule (`fast-lost`), two pre-acceptances out of order adopted in the member's order (`fast-reordered`); Astra's round 1 on #432: a kept pre-acceptance demoted (`pre-demoted`), an empty takeover (`empty-takeover`), a fast decision committed only where adopted (`fast-commit-adopted`), a duplicate synchronization (`duplicate-sync`) | pr | violates `Safety` for `fast-lost`; the others run to their end | 5 to 10 | 1 s each |
@@ -308,7 +308,7 @@ for the bounds; Apalache 0.63.0). CI's runner has 4 cores too.
 | `reads`: `Env` {reads}, task-d125 on, 2 commands, ballots 0-2, 11 steps | pr | holds (`Safety` with `ReadsSeeAnswered`, `Progress`) | 1.18M | 148 s |
 | `find-index`: `deep`'s bound with `Env` {reads} and the read barrier's wait for its index off (`FixesOff` {"index"}) | pr | violates `Safety` (a leader answers before executing a command a follower executed, found unaided in 9 steps) | 0.04M when found | 7 s |
 | Read scripts: a read at a deposed leader, with the confirmation round (`stale-read-on`, never confirmed) and without it (`stale-read-off`), and at the current leader (`current-read`); Astra's round 1 on #436: no index before the leader proposes (`read-index`), a confirming voter synchronized (`confirm-synced`), no answer after the ballot is lost (`answer-deposed`); round 2: a re-proposal's index (`read-reproposed`) | pr | holds; violates `Safety`; holds otherwise | 6 to 20 | 1 s each |
-| Storage scripts: the early send at three voters (`early-three`) and five with the leader's crash after the third adoption (`early-five`), the hold off and on (`hold-off`, `hold-on`), an execution lost ahead of its durability (`behind`), a crash losing a caught-up execution under a Sync row's commit (`caught-crash`), and a reloaded caught-up row crashed again (`caught-twice`) or pulled again first (`caught-repulled`), a crash after installing a Sync (`behind-late`, `commit-late`, and the ACCEPT entry's row over the in-memory commit written first, `commit-late-written`), a takeover's re-proposal (`takeover-early`, `takeover-executed`), a COMMIT record a restart keeps not queued for a later ACCEPT entry (`kept-not-queued`, five voters) | pr | holds; violates `ExecutedDecidedAtEnd` / holds; holds otherwise | 10 to 16 | 1 s each |
+| Storage scripts: the early send at three voters (`early-three`) and five with the leader's crash after the third adoption (`early-five`), the hold off and on (`hold-off`, `hold-on`), an execution lost ahead of its durability (`behind`), a crash losing a caught-up execution under a Sync row's commit (`caught-crash`), and a reloaded caught-up row crashed again (`caught-twice`) or pulled again first (`caught-repulled`), a crash after installing a Sync (`behind-late`, `commit-late`, and the ACCEPT entry's row over the in-memory commit written first, `commit-late-written`), a takeover's re-proposal (`takeover-early`, `takeover-executed`) and a crash before its COMMIT entry runs, the entry's row written or not (`takeover-crash-written`, `takeover-crash-unwritten`), a COMMIT record a restart keeps not queued for a later ACCEPT entry (`kept-not-queued`, five voters) | pr | holds; violates `ExecutedDecidedAtEnd` / holds; `commit-late` runs to its end; each `takeover-crash` outcome is reached; holds otherwise | 10 to 16 | 1 s each |
 | `find-d77`: `deep` with task-d77's carry off | pr | violates `NoReproposalOfDecided` (task-d77's shape, found unaided) | 0.91M when found | 21 s |
 | Calibration scripts: task-d77 (`d77-off`, `-on`), task-d80 pending (`d80-off`, `-on`, `-off-check`) and held (`d80-held-off`, `-on`, and with storage, a later Sync and a crash, `-row`), task-d33 (`d33-off`, `-on`) | pr | violates `NoReproposalOfDecided` / holds; violates `NoReproposalOfDecided` / holds / holds, refused; holds / holds / holds; violates `NoIncompatible` / holds | 14 to 27 | 1 to 2 s each |
 | `short`: task-d125 on, ballots 0-3, 12 steps | weekly | holds | 5.21M | 415 s |
@@ -531,7 +531,12 @@ voter installs b1's Sync: its acceptance at b0 matches the entry's
 dependencies but is not the entry's acceptance at b1, so the entry is
 pending again and the voter commits it at b1 (Astra on #425; stuck
 before). `commit-late` is the same with the commit held in memory and
-never executed (Astra's round 2). `takeover-early` has b1's new leader re-propose a COMMIT entry it
+never executed (Astra's round 2); it ends only where the entry's row was
+not written, re-installing and executing the entry (`NotDone`, Astra on
+#445). `takeover-crash-written` and `takeover-crash-unwritten` crash
+node 0 after it installs b1's COMMIT entry over its own commit held in
+memory, unexecuted, and reach both outcomes of the entry's row (Astra on
+#445, round 7). `takeover-early` has b1's new leader re-propose a COMMIT entry it
 has not executed: that batch makes the leadership ready, and the next
 command reaches node 0 before the leader accepts it; `takeover-executed`
 re-proposes nothing, since the leader executed the COMMIT, and the next
@@ -702,20 +707,18 @@ and what the first traces showed it lacked.
   (`deposed`), and a payload that reaches it there is pre-accepted as at
   any follower.
 
-With these (task-d135 step 2), `storage` reaches 3,537,838 states
-(3,529,292 before): a restart restores a record as its durable row,
+With these (task-d135 step 2), a restart restores a record as its durable row,
 COMMIT included, and an entry installed over a record alike is a step;
 the restart keeps the COMMIT record a Sync entry's install wrote, through
 later Syncs too (a ghost `comRow` names such records, since neither the
 latest Sync nor the ballot's selection need name the command: task-d80's
 merge carries it), and the row a Sync entry writes over a commit held in
-memory, which a restart finds written or not (`rowDue`, `RowReady`), and queues a Sync COMMIT entry again whose record came
-back below COMMIT (Astra on #445; 3,537,294 without).
-`deep`, `deep-tails`, `bag` and the fast bounds reach the states they
-did. On the full CI run (Dec 24) the weekly runs with storage and a
-restart reach a few more states: `storage-catchup` 11.48M (11.19M),
-`bag-storage` 7.92M (7.59M), `restarts` and `installer-catchup` 9.43M
-(9.41M), `three` 17.85M (17.83M); all hold.
+memory, which a restart finds written or not (`rowDue`, `RowReady`)
+unless a report counted or sent since waited for it (`WriteQueued`;
+`sync-commit-reported`), and queues a Sync COMMIT entry again whose
+record came back below COMMIT (Astra on #445). Both ghosts stay empty in
+a bound with no restart (`RowGhosts`). RE-MEASURING: counts from the full
+CI run on this head.
 
 It is a part of its own because it multiplies the fast path's
 interleavings: `fast` with it passed its 20 minutes, so `fast-payload`

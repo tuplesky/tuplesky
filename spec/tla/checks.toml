@@ -457,7 +457,7 @@ set = "pr"
 tool = "tlc"
 module = "Storage"
 config = "witness/commit-late.cfg"
-expect = "holds"
+expect = "violates:NotDone"
 
 [[check]]
 name = "commit-late-written"
@@ -466,6 +466,22 @@ tool = "tlc"
 module = "Storage"
 config = "witness/commit-late-written.cfg"
 expect = "violates:NotCommitRowWritten"
+
+[[check]]
+name = "takeover-crash-written"
+set = "pr"
+tool = "tlc"
+module = "Storage"
+config = "witness/takeover-crash-written.cfg"
+expect = "violates:NotTakeoverWritten"
+
+[[check]]
+name = "takeover-crash-unwritten"
+set = "pr"
+tool = "tlc"
+module = "Storage"
+config = "witness/takeover-crash-unwritten.cfg"
+expect = "violates:NotTakeoverUnwritten"
 
 [[check]]
 name = "takeover-early"
@@ -1016,6 +1032,14 @@ set = "pr"
 tool = "tlc"
 module = "Fast"
 config = "witness/sync-commit-kept-twice.cfg"
+expect = "violates:NotDone"
+
+[[check]]
+name = "sync-commit-reported"
+set = "pr"
+tool = "tlc"
+module = "Fast"
+config = "witness/sync-commit-reported.cfg"
 expect = "violates:NotDone"
 
 [[check]]

@@ -801,6 +801,24 @@ RowReady(v) ==
     {c \in rowDue[v] : /\ rec[v][c].ph = COM
                       /\ \A d \in copyDeps[v][c] : rec[v][d].ph >= ACC \/ d \in ExecSet(v)}
 
+\* `comRow` and `rowDue` tell restart outcomes apart, and nothing else
+\* reads them: a bound with no restart leaves them empty (Astra on #445,
+\* round 7).
+RowGhosts == MaxRestarts > 0
+
+\* A report waits for every batch queued before its cut to be durable
+\* (`report_cut`'s barrier; `deliver_due_report`), so once a report of the
+\* voters in S is counted, or sent, each Sync row they had queued, one
+\* ready to write, is written: no later crash takes it back (Astra on
+\* #445, round 7).
+WriteQueued(S) ==
+    /\ comRow' = IF RowGhosts
+                 THEN [w \in Voters |-> IF w \in S THEN comRow[w] \cup RowReady(w) ELSE comRow[w]]
+                 ELSE comRow
+    /\ rowDue' = IF RowGhosts
+                 THEN [w \in Voters |-> IF w \in S THEN rowDue[w] \ RowReady(w) ELSE rowDue[w]]
+                 ELSE rowDue
+
 \* A restart that keeps the first k executions.
 RestartKeeping(v, k) ==
     /\ restarts < MaxRestarts
@@ -810,6 +828,10 @@ RestartKeeping(v, k) ==
        \* A candidate holding its own report for its unbound ballot, which
        \* the crash takes back (Astra on #430, round 2).
        \/ Bag /\ prom[v] \notin bound /\ LeaderOf(prom[v]) = v /\ rep[prom[v]][v].has
+       \* An entry's row over a commit held in memory, not executed and
+       \* not yet written, ready or not: the Sync row may be durable
+       \* before the entry's batch (Astra on #445, round 7).
+       \/ \E c \in rowDue[v] : rec[v][c].ph = COM /\ c \notin ExecSet(v)
        \* With the fast path a restart rebuilds the key log from the records,
        \* and a leader comes back as a follower.
        \/ Fast
@@ -1440,8 +1462,9 @@ CampaignFrom(cand, b, Q) ==
     /\ peerRow' = IF PeerStore THEN Record(peerRow, cand, Q \ {cand}) ELSE peerRow
     /\ counted' = IF PeerStore THEN [counted EXCEPT ![b] = [w \in Voters |-> IF w \in Q THEN gen[w] ELSE -1]]
                   ELSE counted
+    /\ WriteQueued(Q)
     /\ UNCHANGED <<rec, exec, row, sync, copyKind, copyDeps, pending, accepted, submitted,
-                   restarts, dur, seen, deposed, sentEarly, ready, caught, prior, fastVars, gen, comRow, rowDue, rd, rprop>>
+                   restarts, dur, seen, deposed, sentEarly, ready, caught, prior, fastVars, gen, rd, rprop>>
 
 \* Env's "bag": v promises b to its candidate and sends its report, the
 \* rows it holds now and the cut a Sync of b may release (task-d24). A
@@ -1467,12 +1490,14 @@ Promise(v, cand, b) ==
     /\ rep' = [rep EXCEPT ![b][v] = IF Payload THEN [View(v) EXCEPT !.has = FALSE] ELSE View(v)]
     /\ cut' = [cut EXCEPT ![v][b] = IF Payload THEN {} ELSE Undecided(v)]
     /\ due' = IF Payload THEN [due EXCEPT ![v] = b] ELSE due
+    \* Without "payload" the report goes now; with it, when it is owed.
+    /\ IF Payload THEN UNCHANGED <<comRow, rowDue>> ELSE WriteQueued({v})
     /\ UNCHANGED <<rec, exec, row, sync, copyKind, copyDeps, pending, propd, pdeps,
                    pnothing, accepted, bound, kind, edeps, reporters, tail, submitted,
                    restarts, commitLinkRefusals, incompatible,
                    dur, seen, deposed, sentEarly, ready, caught, prior,
                    rpath, plog, ktail, ppath, pseq, facks, fastd, epath, priorPath, cwin,
-                   wipeVars, rd, rprop>>
+                   gen, peerRow, counted, rd, rprop>>
 
 \* Env's "payload": v sends the report it owes for b once every batch
 \* written before its promise is durable (`deliver_due_report`), from its
@@ -1495,12 +1520,16 @@ Report(v) ==
                           [View(v) EXCEPT !.ph = [c \in Cmds |-> IF c \in gone THEN NONE ELSE RepPh(v, c)]]]
             /\ cut' = [cut EXCEPT ![v][b] = Undecided(v) \ gone]
     /\ due' = [due EXCEPT ![v] = -1]
+    \* The rows queued before the promise. One a page made ready since is
+    \* taken as written too: the model keeps no mark of when a row was
+    \* queued.
+    /\ WriteQueued({v})
     /\ UNCHANGED <<rec, exec, row, sync, copyKind, copyDeps, pending, propd, pdeps,
                    pnothing, accepted, bound, kind, edeps, reporters, tail, submitted,
                    restarts, commitLinkRefusals, incompatible, prom,
                    dur, seen, deposed, sentEarly, ready, caught, prior,
                    rpath, plog, ktail, ppath, pseq, facks, fastd, epath, priorPath, cwin,
-                   wipeVars, rd, rprop>>
+                   gen, peerRow, counted, rd, rprop>>
 
 \* The candidate selects from the reports of a majority it holds, its own
 \* among them, while its own promise of b stands. Each report is the
@@ -1547,9 +1576,11 @@ CampaignFast(cand, b, Q) ==
        /\ epath' = IF Binds(LIVE, Q, cand, P)
                    THEN [epath EXCEPT ![b] = [c \in Cmds |-> EntryPath(LIVE, Q, cand, P, c)]]
                    ELSE epath
+    /\ WriteQueued(Q)
     /\ UNCHANGED <<rec, exec, row, sync, copyKind, copyDeps, pending, accepted, submitted,
                    restarts, dur, seen, deposed, sentEarly, ready, caught, prior,
-                   rpath, plog, ktail, ppath, pseq, facks, fastd, priorPath, cwin, due, wipeVars, rd, rprop>>
+                   rpath, plog, ktail, ppath, pseq, facks, fastd, priorPath, cwin, due,
+                   gen, peerRow, counted, rd, rprop>>
 
 Campaign(cand, b) == \E Q \in SUBSET Voters : CampaignFrom(cand, b, Q) \/ CampaignFast(cand, b, Q)
 
@@ -1675,7 +1706,7 @@ Install(v, b) ==
                     ELSE IF c \in demoted THEN [rec[v][c] EXCEPT !.ph = PRE]
                     ELSE rec[v][c]]
        IN /\ rec' = [rec EXCEPT ![v] = r2]
-          /\ rowDue' = [rowDue EXCEPT ![v] =
+          /\ rowDue' = IF ~RowGhosts THEN rowDue ELSE [rowDue EXCEPT ![v] =
                           @ \cup {c \in Cmds : /\ nk[c] \in {K_ACC, K_COM} /\ r2[c].ph = COM
                                              /\ c \notin ExecSet(v) /\ c \notin comRow[v]}]
           /\ copyKind' = [copyKind EXCEPT ![v] = nk]
@@ -1749,7 +1780,7 @@ InstallEntry(v, c) ==
                    THEN [accepted EXCEPT ![sync[v]][c] = @ \cup {v}]
                    ELSE accepted
     /\ pending' = [pending EXCEPT ![v] = @ \ {c}]
-    /\ comRow' = IF copyKind[v][c] = K_COM
+    /\ comRow' = IF RowGhosts /\ copyKind[v][c] = K_COM
                 THEN [comRow EXCEPT ![v] = @ \cup {c}] ELSE comRow
     \* With "fast" the record takes the entry's path, and the key log the
     \* entry, at no proposal position (`PathLog::sync`); a command new
