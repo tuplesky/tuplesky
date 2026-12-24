@@ -30,6 +30,12 @@
 //! restart the first ask starts at the frontier read at boot, so what the
 //! voter executed since then -- a window installed before the crash
 //! included -- is compared with the donor's too ([`SinceBoot`]).
+#![expect(
+    clippy::len_zero,
+    clippy::collapsible_if,
+    clippy::manual_map,
+    reason = "Verus reads neither a let chain nor `Option::map`, and vstd has no contract for `VecDeque::is_empty`"
+)]
 use alloc::collections::{BTreeMap, BTreeSet, VecDeque};
 use alloc::vec::Vec;
 
