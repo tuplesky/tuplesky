@@ -951,7 +951,6 @@ pub(super) fn demoted(
             votes: final(history).votes,
             adopted: final(history).adopted,
             adopted_lacking: final(history).adopted_lacking,
-            frontier_ready: final(history).frontier_ready,
             ..*old(history)
         }),
         final(history).held_of() == dropped_all(old(history).held_of(), r@),
@@ -1014,7 +1013,6 @@ pub(super) fn take_back(
                 votes: history.votes,
                 adopted: history.adopted,
                 adopted_lacking: history.adopted_lacking,
-                frontier_ready: history.frontier_ready,
                 ..*old(history)
             }),
             history.held_of() == dropped_all(old(history).held_of(), gone@),
@@ -1063,7 +1061,6 @@ pub(super) fn take_back(
             votes: final(history).votes,
             adopted: final(history).adopted,
             adopted_lacking: final(history).adopted_lacking,
-            frontier_ready: final(history).frontier_ready,
             ..*old(history)
         }),
         final(history).held_of() == old(history).held_of().dropped(command),
@@ -1077,12 +1074,7 @@ fn drop_undecided(history: &mut History, command: CommandId) {
     }
     history.served_payloads.remove(&command);
     history.votes.remove(&command);
-    drop_adoption(
-        &mut history.adopted,
-        &mut history.adopted_lacking,
-        &mut history.frontier_ready,
-        command,
-    );
+    drop_adoption(&mut history.adopted, &mut history.adopted_lacking, command);
 }
 
 // ---- What it leaves to install ----
@@ -1226,7 +1218,7 @@ pub(super) fn replace_pending(
 /// now (task-d121).
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum RetiredFacts {
+pub enum RetiredFacts {
     /// Under these facts, or the nothing marker.
     Under(Digest32),
     /// No row kept, so no telling.
@@ -1345,7 +1337,7 @@ pub(super) fn blocker(
     requires table.inv(),
     ensures r == table@.has_reached(*command, phase),
 ))]
-fn has_reached(table: &CommandTable, command: &CommandId, phase: Phase) -> bool {
+pub(super) fn has_reached(table: &CommandTable, command: &CommandId, phase: Phase) -> bool {
     match table.phase_of(command) {
         Some(reached) => reached >= phase,
         None => false,
@@ -1613,9 +1605,9 @@ impl Waiters {
             forall|b: CommandId, c: CommandId| #[trigger] final(self).holds(b, c)
                 <==> !old(self).examines_all() && old(self).holds(b, c) && !raised@.contains(b),
     ))]
-    pub(super) fn take_candidates(
+    pub(super) fn take_candidates<V>(
         &mut self,
-        pending: &BTreeMap<CommandId, SyncEntry>,
+        pending: &BTreeMap<CommandId, V>,
         raised: BTreeSet<CommandId>,
     ) -> BTreeSet<CommandId> {
         let mut out: BTreeSet<CommandId> = BTreeSet::new();
@@ -1720,7 +1712,7 @@ impl Waiters {
         btree_set_inv(final(set)),
         final(set)@ == old(set)@.union(from@),
 ))]
-fn add_all(from: &BTreeSet<CommandId>, set: &mut BTreeSet<CommandId>) {
+pub(super) fn add_all(from: &BTreeSet<CommandId>, set: &mut BTreeSet<CommandId>) {
     let listed = from.iter();
     #[cfg(verus_keep_ghost)]
     proof_decl! {

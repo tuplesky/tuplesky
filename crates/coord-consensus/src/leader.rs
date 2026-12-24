@@ -54,7 +54,7 @@ use crate::summary::DurableLedger;
 use crate::vote::{FastAck, MissedFast, MissedLog, SlowAck, Vote, VoteError, VoteSet};
 
 mod history;
-mod proposals;
+pub(crate) mod proposals;
 mod release;
 mod takeover;
 use history::History;
@@ -2526,20 +2526,10 @@ impl Leader {
             return None;
         }
         let ballot = self.config.quorum.ballot();
-        let ack = FastAck {
-            replica: self.config.identity.replica,
-            ballot,
-            command,
-            deps: proposal.deps.clone(),
-            paths: proposal.paths.clone(),
-            path: proposal.path,
-            admission: proposal.admission,
-            seqnum: Some(proposal.seqnum),
-        };
         let barrier = proposal.barrier;
         let context = self.ballots.context(boot, ballot, LocalJournalSeq::ZERO);
         // Encoded once for every voter it goes to (task-d61).
-        let frame = self.proposal_message(ack.clone()).encode();
+        let frame = self.proposal_frame(proposal);
         let outbox = self.outbox.as_mut()?;
         for voter in &self.config.identity.voters {
             if *voter == self.config.identity.replica {
@@ -3150,26 +3140,17 @@ impl Leader {
             base: None,
             updates: proposal.updates.clone(),
         };
-        let ack = FastAck {
-            replica: self.config.identity.replica,
-            ballot: self.config.quorum.ballot(),
-            command,
-            deps: proposal.deps.clone(),
-            paths: proposal.paths.clone(),
-            path: proposal.path,
-            admission: proposal.admission,
-            seqnum: Some(proposal.seqnum),
-        };
+        // The same proposal, unchanged. Encoded once for every voter it goes
+        // to (task-d61).
+        let frame = self.proposal_frame(proposal);
         let seqnum = proposal.seqnum;
         let deps = proposal.deps.clone();
         let path = proposal.path;
         let ballot = self.config.quorum.ballot();
         let context = self.ballots.context(boot, ballot, LocalJournalSeq::ZERO);
-        // The same proposal, unchanged, under the same rule as its first
-        // send (Section 4.8's third condition).
+        // Under the same rule as its first send (Section 4.8's third
+        // condition).
         let sends = self.proposal_sends(barrier);
-        // Encoded once for every voter it goes to (task-d61).
-        let frame = self.proposal_message(ack.clone()).encode();
         let outbox = self.outbox.as_mut().expect("booted");
         for (voter, requires) in sends {
             outbox.publish(PendingSend {

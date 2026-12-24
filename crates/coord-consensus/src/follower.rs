@@ -66,9 +66,11 @@ use crate::vote::{
     FastAck, FastPathCounts, MissedFast, MissedLog, SlowAck, Vote, VoteError, VoteSet,
 };
 
+mod adoption;
 mod history;
 mod install;
 mod restart;
+use adoption::{Adoptions, Arrival, Taken};
 use history::{
     History, Waiting, adopted_as_nothing, awaits_named_facts, carries_nothing, proposes_nothing,
 };
@@ -2846,8 +2848,7 @@ impl Follower {
         self.rebinds.clear();
         self.history.held_check.clear();
         self.history.held_waiters.clear();
-        self.history.adopted.clear();
-        self.history.frontier_ready.clear();
+        self.history.adopted = Adoptions::new();
         self.history.adopted_lacking.clear();
         self.leader_committed = None;
         self.named_facts = restart::named_facts(&decision);
@@ -3249,9 +3250,7 @@ impl Follower {
         }
         let next = self
             .learner
-            .next_executable(&self.table, |c| {
-                self.history.adopted.get(c).map(|(s, _)| *s)
-            })
+            .next_executable(&self.table, |c| self.history.adopted.number_of(c))
             .filter(|c| !self.stale(c));
         debug_assert!(
             next.is_none_or(
@@ -3398,7 +3397,7 @@ impl Follower {
             served_payloads: self.history.served_payloads.len(),
             votes: self.history.votes.len(),
             adopted: self.history.adopted.len(),
-            frontier_ready: self.history.frontier_ready.len(),
+            frontier_ready: self.history.adopted.offered(),
             bindings: self.history.bindings.len(),
             bare_bindings: self.history.ledger.bare_bindings(),
             answer_on_release: self.history.answer_on_release.len(),
@@ -3628,8 +3627,7 @@ impl Follower {
     /// Whether `command` was executed and retired here, and what it was
     /// executed under is still to be read.
     fn retired_unread(&self, command: &CommandId) -> bool {
-        self.table.record(command).is_none()
-            && self.table.phase_of(command) == Some(Phase::Executed)
+        adoption::is_retired(&self.table, command)
             && matches!(self.retired_facts(command), RetiredFacts::Unread)
     }
 
@@ -4527,8 +4525,7 @@ impl Follower {
     /// window holds in hand, which execute first (task-d25, #98).
     pub fn table_waits(&self) -> (crate::TableWaits, usize) {
         (
-            self.table
-                .waits(|c| self.history.adopted.get(c).map(|(s, _)| *s)),
+            self.table.waits(|c| self.history.adopted.number_of(c)),
             self.catch_up.running.len(),
         )
     }
@@ -5164,9 +5161,11 @@ impl Follower {
     fn held_missing(&self) -> impl Iterator<Item = &CommandId> {
         debug_assert_eq!(
             self.history.adopted_lacking,
-            lacking(self.history.adopted.keys(), &self.history.payloads, |c| {
-                adopted_as_nothing(&self.table, c)
-            }),
+            lacking(
+                self.history.adopted.iter().map(|(c, _)| c),
+                &self.history.payloads,
+                |c| { adopted_as_nothing(&self.table, c) }
+            ),
             "the adopted commands lacking a payload were not kept with the maps"
         );
         debug_assert_eq!(
@@ -5290,9 +5289,9 @@ impl Follower {
                 LearningMode::Full => v.learned_by().is_some(),
                 LearningMode::SlowOnly => v.learned_slow_by().is_some(),
             });
-        let by_frontier = self.leader_committed.is_some_and(|through| {
-            matches!(self.history.adopted.get(command), Some((seqnum, true)) if *seqnum <= through)
-        });
+        let by_frontier = self
+            .leader_committed
+            .is_some_and(|through| self.history.adopted.is_due(command, through));
         (by_votes || by_frontier)
             && crate::phase::guard_commit(&record.deps, |d| self.table.phase_of(d)).is_ok()
     }
@@ -5318,68 +5317,19 @@ impl Follower {
     /// restored from before a restart has no sequence number of this
     /// ballot, so it waits for the re-sent proposal to be adopted again.
     /// Sequence order, because a dependency needs to be committed first
-    /// and was proposed first.
-    ///
-    /// The candidates come from the durable adoptions by sequence number
-    /// at or below the frontier (`frontier_ready`), not a walk of every
-    /// accepted command (lever 2, step 1): the same commands, those at
-    /// ACCEPT whose adoption is durable at or below the frontier, in the
-    /// same order. An adoption with no sequence number of its ballot
-    /// (`u64::MAX`, restored) is never at or below a frontier, so it isn't
-    /// indexed. Debug builds check the candidates against the walk.
+    /// and was proposed first ([`Adoptions::commit_through`]).
     fn commit_through_leader(&mut self) -> bool {
         let Some(through) = self.leader_committed else {
             return false;
         };
-        let mut ready: Vec<(u64, CommandId)> = Vec::new();
-        let mut dropped: Vec<(u64, CommandId)> = Vec::new();
-        for &(seqnum, c) in self
+        let progressed = self
             .history
-            .frontier_ready
-            .iter()
-            .take_while(|(seqnum, _)| *seqnum <= through)
-        {
-            match (self.history.adopted.get(&c), self.table.phase_of(&c)) {
-                (Some(&(s, true)), Some(phase)) if s == seqnum => match phase {
-                    Phase::Accept => ready.push((seqnum, c)),
-                    // Committed: a commit is final.
-                    p if p > Phase::Accept => dropped.push((seqnum, c)),
-                    // Below ACCEPT (demoted, released): it may be
-                    // raised again under the same adoption.
-                    _ => {}
-                },
-                // The table forgot it ahead of its history: the adoption
-                // goes with that history, and the entry with it.
-                _ => dropped.push((seqnum, c)),
-            }
-        }
-        #[cfg(debug_assertions)]
-        {
-            let mut walked: Vec<(u64, CommandId)> = self
-                .table
-                .in_accept()
-                .into_iter()
-                .filter_map(|c| match self.history.adopted.get(&c) {
-                    Some((seqnum, true)) if *seqnum <= through => Some((*seqnum, c)),
-                    _ => None,
-                })
-                .collect();
-            walked.sort_unstable();
-            debug_assert_eq!(
-                ready, walked,
-                "the commit frontier's index and the walk it replaces"
-            );
-        }
-        for key in &dropped {
-            self.history.frontier_ready.remove(key);
-        }
-        let mut progressed = false;
-        for key in ready {
-            if self.table.commit_accepted(key.1) {
-                self.history.frontier_ready.remove(&key);
-                progressed = true;
-            }
-        }
+            .adopted
+            .commit_through(through, &mut self.table);
+        debug_assert!(
+            progressed || !self.table.in_accept().iter().any(|c| self.learnable(c)),
+            "an adoption the commit frontier covers was left at ACCEPT"
+        );
         progressed
     }
 
@@ -5464,12 +5414,9 @@ impl Follower {
     /// Never for a proposal of a nothing (task-d121): it has no payload to
     /// fetch, and it replaces the record at adoption.
     fn awaits_rebind(&self, command: &CommandId) -> bool {
-        self.held.get(command).is_some_and(|h| {
-            !is_nothing(&h.proposal.admission)
-                && self.table.record(command).is_some_and(|r| {
-                    r.phase < Phase::Commit && r.payload.is_some_and(|p| p != h.proposal.admission)
-                })
-        })
+        self.held
+            .get(command)
+            .is_some_and(|h| adoption::awaits_rebind(&self.table, &h.proposal))
     }
 
     /// The admission digest a selection names for `command` (task-d14):
@@ -5534,8 +5481,8 @@ impl Follower {
             .history
             .adopted
             .iter()
-            .filter(|(c, (seqnum, _))| {
-                *seqnum == u64::MAX && self.table.phase_of(c) == Some(Phase::Accept)
+            .filter(|(c, adoption)| {
+                adoption.seqnum.is_none() && self.table.phase_of(c) == Some(Phase::Accept)
             })
             .map(|(c, _)| *c)
             .collect();
@@ -5572,7 +5519,7 @@ impl Follower {
             .filter(|d| {
                 selection.reproposed.contains(d)
                     && !self.held.contains_key(d)
-                    && !self.history.adopted.contains_key(d)
+                    && !self.history.adopted.contains(d)
                     && self.table.phase_of(d) < Some(Phase::Accept)
             })
             .collect()
@@ -6580,28 +6527,33 @@ impl Follower {
         (self.kept.len(), self.kept_bytes)
     }
 
-    /// Whether a proposal of `command` under `admission` meets it decided
-    /// here, at COMMIT or executed, with a nothing against facts either
-    /// way round (task-d121): a second decision of one command. Reported,
-    /// and this replica stops.
-    fn stops_on_decided(&mut self, command: CommandId, admission: Digest32) -> bool {
-        let Some(accepted) = self.table.record(&command).and_then(|r| r.payload) else {
-            return false;
-        };
-        if accepted == admission
-            || self.table.phase_of(&command) < Some(Phase::Commit)
-            || !(is_nothing(&admission) || is_nothing(&accepted))
-        {
-            return false;
-        }
+    /// What `proposal` meets here ([`adoption::arrive`]).
+    fn arrival_of(&self, proposal: &FastAck) -> Arrival {
+        let command = proposal.command;
+        adoption::arrive(
+            &self.table,
+            &self.history.adopted,
+            proposal,
+            self.selected_admission(&command) == Some(proposal.admission),
+            if adoption::is_retired(&self.table, &command) {
+                self.retired_facts(&command)
+            } else {
+                RetiredFacts::WithoutRow
+            },
+        )
+    }
+
+    /// A proposal of `command` under `selected` meets it decided here under
+    /// `held`, a nothing against facts either way round (task-d121): a second
+    /// decision of one command. Reported, and this replica stops.
+    fn stop_on(&mut self, command: CommandId, held: Digest32, selected: Digest32) {
         self.rejections
             .push(FollowerRejection::IncompatibleAdmission {
                 command,
-                held: accepted,
-                selected: admission,
+                held,
+                selected,
             });
         self.halted = Some(command);
-        true
     }
 
     fn on_proposal(&mut self, from: ReplicaId, proposal: FastAck) -> Vec<Effect> {
@@ -6632,7 +6584,7 @@ impl Follower {
             // again for as long as it stays unlearned, so what keeps the
             // first copy held is said: an operator, and a test whose
             // quorum stops committing, can see what it waits on.
-            return match self.held_blocker(&command, held) {
+            return match self.held_blocker(held) {
                 Some(on) => {
                     let phase = self.table.phase_of(&on);
                     self.rejections
@@ -6653,15 +6605,13 @@ impl Follower {
                 }
             };
         }
-        // A nothing against what this replica decided, either way round,
-        // stops it before anything is acknowledged again, a duplicate of
-        // an adoption included: replayed, the acknowledgement reported the
-        // old facts and the replica went on executing them (Astra on
-        // #327).
-        if self.stops_on_decided(command, proposal.admission) {
-            return Vec::new();
-        }
-        if self.history.adopted.contains_key(&command) {
+        let mut arrival = self.arrival_of(&proposal);
+        if arrival == Arrival::Adopted {
+            // What was read of a retired command has said that this is no
+            // second decision of it.
+            if self.campaign.is_none() {
+                self.executed_rows.remove(&command);
+            }
             // Duplicate proposal: converges without change -- except that
             // the leader sends a proposal again only when it has no vote
             // from this replica for it (task-d07). An acknowledgement that
@@ -6684,87 +6634,41 @@ impl Follower {
             if self.table.phase_of(&command) >= Some(Phase::Commit) {
                 return self.acknowledge_decided(&proposal, from);
             }
-            if let Some((seqnum, _)) = self.history.adopted.remove(&command) {
-                self.history.frontier_ready.remove(&(seqnum, command));
-            }
+            self.history.adopted.forget(&command);
             self.note_lacking(command);
+            arrival = self.arrival_of(&proposal);
         }
-        if self.table.record(&command).is_none()
-            && self.table.phase_of(&command) == Some(Phase::Executed)
-        {
-            // Executed here and retired: there is no record to adopt the
-            // order into and nothing left to decide. Held, it would wait
-            // for ever for an adoption that cannot happen (task-d05).
-            //
-            // A nothing against what it was executed under, either way
-            // round, is a second decision, and this replica stops
-            // (task-d121). Where that is still to be read, the proposal
-            // is held, unanswered, and taken again after the read.
-            match self.retired_facts(&command) {
-                RetiredFacts::Unread => {
-                    self.retired_wanted.insert(command);
-                    self.retired_proposals.insert(command, (from, proposal));
-                    return Vec::new();
-                }
-                RetiredFacts::Under(held)
-                    if held != proposal.admission
-                        && (is_nothing(&held) || is_nothing(&proposal.admission)) =>
-                {
-                    self.rejections
-                        .push(FollowerRejection::IncompatibleAdmission {
-                            command,
-                            held,
-                            selected: proposal.admission,
-                        });
-                    self.halted = Some(command);
-                    return Vec::new();
-                }
-                RetiredFacts::Under(_) | RetiredFacts::WithoutRow => {}
-            }
-            if self.campaign.is_none() {
-                self.executed_rows.remove(&command);
-            }
-            return self.acknowledge_decided(&proposal, from);
-        }
-        // A proposal asserts something about a command, including the
-        // attested facts it was admitted under. Where this replica
-        // accepted the command under other facts, adopting the proposal
-        // would execute facts this replica never admitted. Reported,
-        // either way.
-        //
-        // Past PRE-ACCEPT the record's facts are the ones this replica
-        // acknowledged, so nothing is held or counted. Below it they are
-        // only a presentation this replica took first -- each
-        // presentation mints its own receipt, so a submitter's second one
-        // routinely differs from the one the leader proposed -- and the
-        // proposal is held while the leader's payload is fetched and
-        // bound in its place (`awaits_rebind`, task-d09). Dropped, the
-        // command sat at PRE-ACCEPT here for ever, and with the chain
-        // total, so did everything after it.
-        let mut rebinding = false;
-        // A proposal of a nothing (task-d121) replaces what this replica
-        // holds below COMMIT at adoption, payload and all: Paxos lets a
-        // ballot's proposal replace an acceptance at a lower one. At
-        // COMMIT or executed, a nothing against facts either way round is
-        // a second decision of one command, and this replica stopped
-        // above, as at a Sync's installation (`stops_on_decided`).
-        let nothing = is_nothing(&proposal.admission);
-        if let Some(accepted) = self.table.record(&command).and_then(|r| r.payload)
-            && accepted != proposal.admission
-            && !nothing
-        {
-            self.rejections
-                .push(FollowerRejection::AdmissionConflict { command, accepted });
-            // At ACCEPT the record's facts were accepted, but not decided,
-            // when the Sync names the proposal's: the payload is fetched
-            // and rebound as below (task-d14).
-            let named = self.table.phase_of(&command) == Some(Phase::Accept)
-                && self.selected_admission(&command) == Some(proposal.admission);
-            if self.table.phase_of(&command) != Some(Phase::PreAccept) && !named {
+        // Not counted below when the record is to be rebound.
+        let rebinding = match arrival {
+            Arrival::Contradicts(held) => {
+                self.stop_on(command, held, proposal.admission);
                 return Vec::new();
             }
-            rebinding = true;
-        }
+            Arrival::Unread => {
+                self.retired_wanted.insert(command);
+                self.retired_proposals.insert(command, (from, proposal));
+                return Vec::new();
+            }
+            Arrival::Adopted | Arrival::Decided => {
+                if self.campaign.is_none() {
+                    self.executed_rows.remove(&command);
+                }
+                return self.acknowledge_decided(&proposal, from);
+            }
+            Arrival::Conflicts(accepted) => {
+                self.rejections
+                    .push(FollowerRejection::AdmissionConflict { command, accepted });
+                return Vec::new();
+            }
+            Arrival::Held {
+                replaces: Some(accepted),
+            } => {
+                self.rejections
+                    .push(FollowerRejection::AdmissionConflict { command, accepted });
+                true
+            }
+            Arrival::Held { replaces: None } => false,
+        };
         // The leader's order goes into the path logs only when this replica
         // takes it as its own, at adoption (`advance_pending`) or a Sync's
         // installation, not on arrival as the prototype's
@@ -7139,74 +7043,23 @@ impl Follower {
     }
 
     /// What a held proposal waits on before it can be adopted, or `None`
-    /// if it can be adopted now: the command itself while its record is
-    /// not initialized or awaits a rebind, else its first dependency
-    /// below ACCEPT.
-    ///
-    /// Initialized, not merely known. A proposal that arrived before the
-    /// payload leaves a placeholder, and a placeholder cannot be
-    /// accepted: there is nothing to accept an order *for* yet. It stays
-    /// held until the payload arrives -- from the submission, or from the
-    /// leader that proposed it. Nor under other facts than the
-    /// proposal's: that one waits for the leader's payload to be bound.
-    ///
-    /// Nor with the admission digest alone (task-d90): a record a Sync
-    /// installed, or restored from a dependency row whose payload row was
-    /// never written, is initialized with no payload here, and adopted it
-    /// was a slow vote no recovery could re-execute from. It waits for
-    /// the payload, which `held_missing` asks for.
-    ///
-    /// A proposal of a nothing (task-d121) waits on neither: it has no
-    /// payload, and adoption makes or replaces its record.
-    fn held_blocker(&self, command: &CommandId, held: &HeldProposal) -> Option<CommandId> {
-        if !is_nothing(&held.proposal.admission)
-            && (!self.table.is_initialized(command)
-                || self.awaits_rebind(command)
-                || !self.history.payloads.contains_key(command))
-        {
-            return Some(*command);
-        }
-        match crate::phase::guard_accept(&held.proposal.deps, |d| self.table.phase_of(d)) {
-            Ok(()) => None,
-            Err(
-                crate::phase::GuardViolation::DependencyUnknown { dep }
-                | crate::phase::GuardViolation::DependencyNotAccepted { dep }
-                | crate::phase::GuardViolation::DependencyNotCommitted { dep }
-                | crate::phase::GuardViolation::DependencyNotExecuted { dep },
-            ) => Some(dep),
-        }
+    /// if it can be adopted now ([`adoption::blocker`]).
+    fn held_blocker(&self, held: &HeldProposal) -> Option<CommandId> {
+        adoption::blocker(&self.table, &self.history.payloads, &held.proposal)
     }
 
     /// The held proposals that can be adopted now, in identity order
-    /// (task-d46): of the ones held since the last call and the ones
-    /// waiting on a command the table noted a change for. Each that
-    /// cannot waits again, under what it waits on now.
+    /// ([`adoption::ready`]).
     fn held_ready(&mut self) -> Vec<CommandId> {
-        for command in self.table.take_moved() {
-            if let Some(waiting) = self.history.held_waiters.remove(&command) {
-                self.history.held_check.extend(waiting);
-            }
-            if self.held.contains_key(&command) {
-                self.history.held_check.insert(command);
-            }
-        }
-        let mut ready = Vec::new();
-        for command in core::mem::take(&mut self.history.held_check) {
-            let Some(held) = self.held.get(&command) else {
-                continue;
-            };
-            match self.held_blocker(&command, held) {
-                None => ready.push(command),
-                Some(blocker) => {
-                    self.history
-                        .held_waiters
-                        .entry(blocker)
-                        .or_default()
-                        .insert(command);
-                }
-            }
-        }
-        ready
+        let moved = self.table.take_moved();
+        adoption::ready(
+            &self.table,
+            &self.history.payloads,
+            &self.held,
+            moved,
+            &mut self.history.held_check,
+            &mut self.history.held_waiters,
+        )
     }
 
     /// Adopt every held proposal whose payload is initialized and whose
@@ -7236,9 +7089,7 @@ impl Follower {
             let ready = self.held_ready();
             if ready.is_empty() {
                 debug_assert!(
-                    self.held
-                        .iter()
-                        .all(|(c, h)| self.held_blocker(c, h).is_some()),
+                    self.held.values().all(|h| self.held_blocker(h).is_some()),
                     "a held proposal that can be adopted was not examined"
                 );
                 self.learn();
@@ -7248,55 +7099,23 @@ impl Follower {
                 let held = self.held.remove(&command).expect("ready");
                 self.unkeep(&command);
                 self.note_lacking(command);
-                // A nothing replaces what is held below COMMIT, and its
-                // payload row goes in this adoption's batch (task-d121).
-                if is_nothing(&held.proposal.admission) {
-                    // As a Sync's entry (#327 review A3): replaced only
-                    // where the adoption below then takes.
-                    if !self.table.accepts(&command, &held.proposal.deps) {
+                match adoption::adopt(
+                    &mut self.table,
+                    &mut self.history,
+                    &held.proposal,
+                    crate::leader::CONSERVATIVE_KEY,
+                ) {
+                    Taken::Yes { replaced } => {
+                        if replaced {
+                            self.payload_unwritten.remove(&command);
+                        }
+                    }
+                    Taken::Waits => continue,
+                    Taken::Conflicts(accepted) => {
+                        self.rejections
+                            .push(FollowerRejection::AdmissionConflict { command, accepted });
                         continue;
                     }
-                    self.take_nothing(command);
-                }
-                // The proposal asserts the admission it was ordered under.
-                // Adopted under other attested facts, this replica would
-                // execute a command the quorum never admitted as such --
-                // once committed, from the leader's frontier or from its
-                // peers' acknowledgements, which match the leader's
-                // (task-d09). Below ACCEPT such a proposal is not ready
-                // (`awaits_rebind`); this is a record past it, whose facts
-                // this replica acknowledged, and the proposal is refused.
-                if let Some(accepted) = self.table.record(&command).and_then(|r| r.payload)
-                    && accepted != held.proposal.admission
-                {
-                    self.rejections
-                        .push(FollowerRejection::AdmissionConflict { command, accepted });
-                    continue;
-                }
-                // Taken as this replica's own order now, so its logs follow
-                // the leader's from here (task-d34, F7), as a Sync's
-                // installation aligns them beside `adopt`.
-                self.table.record_leader_path(
-                    command,
-                    held.proposal.seqnum.unwrap_or(0),
-                    held.proposal.seqnum.map(|_| held.proposal.ballot),
-                    &held.proposal.paths,
-                );
-                // A command already learned or executed (installed from a
-                // Sync, or durable across a restart) keeps its phase: the
-                // re-proposal only supplies the new ballot's order.
-                if self.table.phase_of(&command) < Some(Phase::Commit)
-                    && self
-                        .table
-                        .adopt(
-                            command,
-                            held.proposal.deps.clone(),
-                            Some(&held.proposal.paths),
-                            held.proposal.path,
-                        )
-                        .is_err()
-                {
-                    continue;
                 }
                 // An acceptance of the new ballot, taken while the Sync's
                 // marker was still in flight (a duplicate Sync activates
@@ -7304,15 +7123,6 @@ impl Follower {
                 // marker's batch demotes, and its own row follows that
                 // batch, so the table must not be demoted under it.
                 self.sync_demoted.retain(|c| *c != command);
-                if let Some((seqnum, _)) = self
-                    .history
-                    .adopted
-                    .insert(command, (held.proposal.seqnum.unwrap_or(u64::MAX), false))
-                {
-                    self.history.frontier_ready.remove(&(seqnum, command));
-                }
-                self.touch_learning(command);
-                self.note_lacking(command);
                 let record = self.table.record(&command).expect("adopted").clone();
                 let admission = record.payload.unwrap_or_else(|| admission_digest(None, 0));
                 let mut updates = alloc::vec![self.dependency_row(&command, &record)];
@@ -7336,6 +7146,13 @@ impl Follower {
                 } else {
                     self.allocate()
                 };
+                self.history.adopted.take(
+                    command,
+                    held.proposal.seqnum.expect("numbered, or not held"),
+                    barrier,
+                );
+                self.touch_learning(command);
+                self.note_lacking(command);
                 if payload_written {
                     self.durable_payloads.push(barrier, command);
                 }
@@ -7624,13 +7441,8 @@ impl Follower {
             match event {
                 StorageEvent::JournalDurable { journal_seq, .. } => {
                     self.history.ledger.durable(barrier, *journal_seq);
-                    if let Pending::Adoption(c) = &pending
-                        && let Some(entry) = self.history.adopted.get_mut(c)
-                    {
-                        entry.1 = true;
-                        if entry.0 != u64::MAX {
-                            self.history.frontier_ready.insert((entry.0, *c));
-                        }
+                    if let Pending::Adoption(c) = &pending {
+                        self.history.adopted.written(*c, barrier);
                         self.touch_learning(*c);
                     }
                     // A frame's batch (step 2b): each adoption as one
@@ -7639,12 +7451,7 @@ impl Follower {
                     if let Pending::Adoptions(adoptions) = pending {
                         for deferred in adoptions {
                             let command = deferred.command;
-                            if let Some(entry) = self.history.adopted.get_mut(&command) {
-                                entry.1 = true;
-                                if entry.0 != u64::MAX {
-                                    self.history.frontier_ready.insert((entry.0, command));
-                                }
-                            }
+                            self.history.adopted.written(command, barrier);
                             if let Some(set) = self.history.votes.get_mut(&command) {
                                 let _ = set.add(deferred.vote);
                             }
@@ -8174,7 +7981,7 @@ impl Follower {
                 .is_some_and(|bound| *bound != command)
             && (self.held.contains_key(&command)
                 || self.sync_pending.contains_key(&command)
-                || self.history.adopted.contains_key(&command)
+                || self.history.adopted.contains(&command)
                 || self.campaign.as_ref().is_some_and(|c| {
                     c.decision().is_some_and(|d| {
                         d.entries.contains_key(&command) || d.reproposed.contains(&command)

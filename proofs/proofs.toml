@@ -75,6 +75,9 @@ measured = [
     { file = "crates/coord-consensus/src/leader/release/proof.rs" },
     { file = "crates/coord-consensus/src/follower/history.rs", unproved = [] },
     { file = "crates/coord-consensus/src/follower/history/proof.rs" },
+    { file = "crates/coord-consensus/src/follower/adoption.rs" },
+    { file = "crates/coord-consensus/src/follower/adoption/proof.rs" },
+    { file = "crates/coord-consensus/src/follower/adoption/proof/ballot.rs" },
     { file = "crates/coord-consensus/src/follower/restart.rs", unproved = [] },
     { file = "crates/coord-consensus/src/follower/restart/proof.rs" },
     { file = "crates/coord-consensus/src/nothing.rs" },
@@ -2806,14 +2809,7 @@ name = "released-keeps-its-adoption"
 what = "a released command stays adopted"
 crate = "coord-consensus"
 file = "follower/install.rs"
-old = """
-    drop_adoption(
-        &mut history.adopted,
-        &mut history.adopted_lacking,
-        &mut history.frontier_ready,
-        command,
-    );
-"""
+old = "    drop_adoption(&mut history.adopted, &mut history.adopted_lacking, command);\n"
 new = ""
 fails = ["follower::install::drop_undecided"]
 
@@ -5137,14 +5133,7 @@ name = "follower-forget-keeps-the-adoption"
 what = "a forgotten command stays adopted"
 crate = "coord-consensus"
 file = "follower/history.rs"
-old = """
-        drop_adoption(
-            &mut self.adopted,
-            &mut self.adopted_lacking,
-            &mut self.frontier_ready,
-            command,
-        );
-"""
+old = "        drop_adoption(&mut self.adopted, &mut self.adopted_lacking, command);\n"
 new = ""
 fails = ["follower::history::History::forget_one"]
 
@@ -5152,10 +5141,10 @@ fails = ["follower::history::History::forget_one"]
 name = "follower-forget-keeps-the-frontier"
 what = "a forgotten adoption stays in the index of what may commit"
 crate = "coord-consensus"
-file = "follower/history.rs"
-old = "        ready.remove(&(seqnum, command));\n"
+file = "follower/adoption.rs"
+old = "                self.ready.remove(&(seqnum, *command));\n"
 new = ""
-fails = ["follower::history::drop_adoption"]
+fails = ["follower::adoption::Adoptions::forget"]
 
 [[mutant]]
 name = "follower-forget-no-second-look"
@@ -5249,10 +5238,10 @@ fails = ["follower::history::History::forget"]
 name = "follower-sweep-keeps-adoptions"
 what = "a sweep keeps the adoptions of forgotten commands"
 crate = "coord-consensus"
-file = "follower/history.rs"
-old = "        keep_unforgotten_indexed(&mut self.adopted, table);\n"
+file = "follower/adoption.rs"
+old = "        keep_unforgotten_indexed(&mut self.by_command, table);\n"
 new = ""
-fails = ["follower::history::History::sweep"]
+fails = ["follower::adoption::Adoptions::sweep"]
 
 [[mutant]]
 name = "follower-nothing-lacks-a-payload"
@@ -5375,12 +5364,263 @@ new = "        paths: Vec::new(),"
 fails = ["follower::restart::copied_entry"]
 
 [[mutant]]
+name = "adoption-durable-by-another-batch"
+what = "an adoption counts as durable once an earlier one of the same command is"
+crate = "coord-consensus"
+file = "follower/adoption.rs"
+old = "                Some(waits) => *waits == barrier,\n"
+new = "                Some(_) => true,\n"
+fails = ["follower::adoption::Adoptions::written"]
+
+[[mutant]]
+name = "adoption-durable-and-not-offered"
+what = "the frontier never sees an adoption that became durable"
+crate = "coord-consensus"
+file = "follower/adoption.rs"
+old = "            self.ready.insert((seqnum, command));\n"
+new = ""
+fails = ["follower::adoption::Adoptions::written"]
+
+[[mutant]]
+name = "adoption-again-keeps-the-old-number"
+what = "a command adopted again is still offered to the frontier under its old number"
+crate = "coord-consensus"
+file = "follower/adoption.rs"
+old = """
+        self.forget(&command);
+        self.by_command.insert(command, adoption);
+"""
+new = "        self.by_command.insert(command, adoption);\n"
+fails = ["follower::adoption::Adoptions::enter"]
+
+[[mutant]]
+name = "adoption-sweep-keeps-the-index"
+what = "a sweep leaves forgotten commands offered to the frontier"
+crate = "coord-consensus"
+file = "follower/adoption.rs"
+old = "        keep_naming(&mut self.ready, &self.by_command);\n"
+new = ""
+fails = ["follower::adoption::Adoptions::sweep"]
+
+[[mutant]]
+name = "adoption-due-before-durable"
+what = "an adoption counts as due before its batch is durable"
+crate = "coord-consensus"
+file = "follower/adoption.rs"
+old = "                Some(seqnum) => adoption.waits.is_none() && seqnum <= through,\n"
+new = "                Some(seqnum) => seqnum <= through,\n"
+fails = ["follower::adoption::Adoptions::is_due"]
+
+[[mutant]]
+name = "frontier-commits-one-past"
+what = "the frontier commits the adoption just past it"
+crate = "coord-consensus"
+file = "follower/adoption.rs"
+old = "            if key.0 > through {\n"
+new = "            if key.0 > through && key.0 - through > 1 {\n"
+fails = ["follower::adoption::Adoptions::due"]
+
+[[mutant]]
+name = "frontier-commits-one-less"
+what = "the frontier leaves out the adoption it ends at"
+crate = "coord-consensus"
+file = "follower/adoption.rs"
+old = "            if key.0 > through {\n"
+new = "            if key.0 >= through {\n"
+fails = ["follower::adoption::Adoptions::due"]
+
+[[mutant]]
+name = "frontier-drops-the-uncommitted"
+what = "an adoption that cannot commit yet is not looked at again"
+crate = "coord-consensus"
+file = "follower/adoption.rs"
+old = """
+            if passed {
+                self.ready"""
+new = """
+            if passed || progressed {
+                self.ready"""
+fails = ["follower::adoption::Adoptions::commit_through"]
+
+[[mutant]]
+name = "frontier-commit-goes-unsaid"
+what = "a commit from the frontier is not reported, so nothing executes it"
+crate = "coord-consensus"
+file = "follower/adoption.rs"
+old = "                    progressed = true;\n"
+new = ""
+fails = ["follower::adoption::Adoptions::commit_through"]
+
+[[mutant]]
+name = "nothing-awaits-a-rebind"
+what = "the proposal of a nothing waits for facts to replace"
+crate = "coord-consensus"
+file = "follower/adoption.rs"
+old = """
+    if is_nothing(&proposal.admission) {
+        return false;
+    }
+"""
+new = ""
+fails = ["follower::adoption::awaits_rebind"]
+
+[[mutant]]
+name = "rebind-of-the-decided"
+what = "a proposal under other facts waits to replace those of a decided command"
+crate = "coord-consensus"
+file = "follower/adoption.rs"
+old = "        Some(record) if record.phase < Phase::Commit => match"
+new = "        Some(record) if record.phase <= Phase::Commit => match"
+fails = ["follower::adoption::awaits_rebind"]
+
+[[mutant]]
+name = "adopted-without-its-payload"
+what = "a proposal is adopted with the admission digest alone (task-d90)"
+crate = "coord-consensus"
+file = "follower/adoption.rs"
+old = """
+            || awaits_rebind(table, proposal)
+            || !payloads.contains_key(&command)
+"""
+new = "            || awaits_rebind(table, proposal)\n"
+fails = ["follower::adoption::blocker"]
+
+[[mutant]]
+name = "adopted-over-the-unaccepted"
+what = "a proposal is adopted over a dependency that is not accepted here"
+crate = "coord-consensus"
+file = "follower/adoption.rs"
+old = "        if !has_reached(table, d, Phase::Accept) {"
+new = "        if !has_reached(table, d, Phase::PreAccept) {"
+fails = ["follower::adoption::blocker"]
+
+[[mutant]]
+name = "held-waits-on-nothing"
+what = "a held proposal that cannot be adopted is not looked at again"
+crate = "coord-consensus"
+file = "follower/adoption.rs"
+old = "                Some(on) => waiting.wait(on, *command),\n"
+new = "                Some(_) => {}\n"
+fails = ["follower::adoption::ready"]
+
+[[mutant]]
+name = "held-check-dropped"
+what = "a proposal held since the last look is not looked at"
+crate = "coord-consensus"
+file = "follower/adoption.rs"
+old = "    add_all(check, &mut looked);\n"
+new = ""
+fails = ["follower::adoption::ready"]
+
+[[mutant]]
+name = "adopted-under-other-facts"
+what = "a proposal is adopted over facts that this replica acknowledged"
+crate = "coord-consensus"
+file = "follower/adoption.rs"
+old = """
+            if accepted != proposal.admission {
+                return Taken"""
+new = """
+            if accepted != proposal.admission && replaced {
+                return Taken"""
+fails = ["follower::adoption::adopt"]
+
+[[mutant]]
+name = "adopted-off-the-leaders-log"
+what = "an adopted command does not take the leader's place in the order of its keys (task-d34)"
+crate = "coord-consensus"
+file = "follower/adoption.rs"
+old = "        table.record_leader_path(command, number, Some(proposal.ballot), &proposal.paths);\n"
+new = ""
+fails = ["follower::adoption::adopt"]
+
+[[mutant]]
+name = "nothing-replaces-and-is-not-adopted"
+what = "a nothing replaces what is held, and its order is then refused"
+crate = "coord-consensus"
+file = "follower/adoption.rs"
+old = """
+    if !table.accepts(&command, &proposal.deps) {
+        return Taken::Waits;
+    }
+    let mut replaced"""
+new = "    let mut replaced"
+fails = ["follower::adoption::adopt"]
+
+[[mutant]]
+name = "adopted-again-once-decided"
+what = "a proposal takes a decided command back to ACCEPT"
+crate = "coord-consensus"
+file = "follower/adoption.rs"
+old = """
+    if !has_reached(table, &command, Phase::Commit) {
+        let deps"""
+new = """
+    if !has_reached(table, &command, Phase::Executed) {
+        let deps"""
+fails = ["follower::adoption::adopt"]
+
+[[mutant]]
+name = "arrival-replays-a-contradiction"
+what = "facts proposed for a command decided as nothing do not stop the replica"
+crate = "coord-consensus"
+file = "follower/adoption.rs"
+old = "            && (nothing || is_nothing(&accepted))\n"
+new = "            && nothing\n"
+fails = ["follower::adoption::arrive"]
+
+[[mutant]]
+name = "arrival-replays-a-retired-contradiction"
+what = "a duplicate proposal of nothing is answered as adopted, where the command was executed under facts and retired (Astra on #451)"
+crate = "coord-consensus"
+file = "follower/adoption.rs"
+old = "                if held != proposal.admission && (nothing || is_nothing(&held)) =>\n            {\n                Arrival::Contradicts(held)"
+new = "                if !known && held != proposal.admission && (nothing || is_nothing(&held)) =>\n            {\n                Arrival::Contradicts(held)"
+fails = ["follower::adoption::arrive"]
+
+[[mutant]]
+name = "arrival-replaces-an-acceptance"
+what = "facts that this replica acknowledged are replaced, where no Sync names the others"
+crate = "coord-consensus"
+file = "follower/adoption.rs"
+old = "                Some(Phase::Accept) => named,\n"
+new = "                Some(Phase::Accept) => true,\n"
+fails = ["follower::adoption::arrive"]
+
+[[mutant]]
+name = "arrival-refuses-another-presentation"
+what = "a proposal is refused where this replica took another presentation first"
+crate = "coord-consensus"
+file = "follower/adoption.rs"
+old = "                Some(Phase::PreAccept) => true,\n"
+new = "                Some(Phase::PreAccept) => named,\n"
+fails = ["follower::adoption::arrive"]
+
+[[mutant]]
+name = "arrival-answers-unread"
+what = "a proposal of a retired command is answered before the row it was executed under is read"
+crate = "coord-consensus"
+file = "follower/adoption.rs"
+old = "            RetiredFacts::Unread => Arrival::Unread,\n"
+new = "            RetiredFacts::Unread => Arrival::Decided,\n"
+fails = ["follower::adoption::arrive"]
+
+[[mutant]]
+name = "retired-with-a-record"
+what = "an executed command that still has its record counts as retired"
+crate = "coord-consensus"
+file = "follower/adoption.rs"
+old = "    table.record(command).is_none() && matches!"
+new = "    matches!"
+fails = ["follower::adoption::is_retired"]
+
+[[mutant]]
 name = "restart-adopts-history"
 what = "a command with no record left is adopted, so its payload is asked for and never comes (#420)"
 crate = "coord-consensus"
 file = "follower/restart.rs"
-old = "        if table.record(command).is_some() && !adopted.contains_key(command) {"
-new = "        if !adopted.contains_key(command) {"
+old = "        if table.record(command).is_some() && !adopted.contains(command) {"
+new = "        if !adopted.contains(command) {"
 fails = ["follower::restart::mark_executed"]
 
 [[mutant]]
@@ -5388,7 +5628,7 @@ name = "restart-readopts"
 what = "what was adopted loses its sequence number when its execution is read"
 crate = "coord-consensus"
 file = "follower/restart.rs"
-old = "        if table.record(command).is_some() && !adopted.contains_key(command) {"
+old = "        if table.record(command).is_some() && !adopted.contains(command) {"
 new = "        if table.record(command).is_some() {"
 fails = ["follower::restart::mark_executed"]
 

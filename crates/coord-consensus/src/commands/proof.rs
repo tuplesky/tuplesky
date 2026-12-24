@@ -249,6 +249,13 @@ impl Table {
         forall|d: CommandId| #[trigger] deps.contains(d) ==> self.has_reached(d, phase)
     }
 
+    /// Accepted here, after what is all committed.
+    pub open spec fn committable(self, c: CommandId) -> bool {
+        &&& self.initialized(c)
+        &&& self.records[c].phase == Phase::Accept
+        &&& self.all_reached(self.records[c].deps@, Phase::Commit)
+    }
+
     /// Decided here and not executed.
     pub open spec fn committed(self, c: CommandId) -> bool {
         self.phase_of(c) == Some(Phase::Commit)

@@ -9,9 +9,10 @@ use coord_types::{CommandId, RetryKey};
 use vstd::prelude::*;
 
 use super::HeldProposal;
+use super::adoption::Adoptions;
 use super::history::{History, Waiting};
 use crate::commands::{CommandRecord, CommandTable, copied_deps, copied_paths};
-use crate::index::{CommandMap, keep_in_map};
+use crate::index::keep_in_map;
 use crate::phase::Phase;
 use crate::recovery::{SyncDecision, SyncEntry};
 use crate::rows::PayloadRecordV1;
@@ -387,21 +388,20 @@ pub(super) fn entries_to_install(
 #[cfg_attr(verus_keep_ghost, verus_spec(
     requires
         old(table).inv(),
+        old(adopted).inv(),
     ensures
         final(table).inv(),
         executes(old(table)@, final(table)@, executed@),
-        final(adopted)@ == adopts(old(adopted)@, old(table)@, executed@),
+        final(adopted).inv(),
+        final(adopted)@.held == adopts(old(adopted)@.held, old(table)@, executed@),
+        final(adopted)@.ready == old(adopted)@.ready,
 ))]
-fn mark_executed(
-    table: &mut CommandTable,
-    adopted: &mut CommandMap<(u64, bool)>,
-    executed: &[CommandId],
-) {
+fn mark_executed(table: &mut CommandTable, adopted: &mut Adoptions, executed: &[CommandId]) {
     #[cfg(verus_keep_ghost)]
     proof! {
         assert(executed@.take(0) =~= Seq::empty());
         lemma_executes_none(table@);
-        assert(adopted@ =~= adopts(adopted@, table@, executed@.take(0)));
+        assert(adopted@.held =~= adopts(adopted@.held, table@, executed@.take(0)));
     }
     #[cfg_attr(verus_keep_ghost, verus_spec(iter =>
         invariant
@@ -409,7 +409,9 @@ fn mark_executed(
             old(table)@.is_sound(),
             table.inv(),
             executes(old(table)@, table@, executed@.take(iter.index())),
-            adopted@ == adopts(old(adopted)@, old(table)@, executed@.take(iter.index())),
+            adopted.inv(),
+            adopted@.held == adopts(old(adopted)@.held, old(table)@, executed@.take(iter.index())),
+            adopted@.ready == old(adopted)@.ready,
     ))]
     for command in executed {
         #[cfg(verus_keep_ghost)]
@@ -421,13 +423,15 @@ fn mark_executed(
         proof! {
             lemma_executes_next(old(table)@, before, table@, executed@, iter.index());
         }
-        if table.record(command).is_some() && !adopted.contains_key(command) {
-            adopted.insert(*command, (u64::MAX, true));
+        if table.record(command).is_some() && !adopted.contains(command) {
+            adopted.restore(*command);
         }
         #[cfg(verus_keep_ghost)]
         proof! {
             lemma_take_one(executed@, iter.index());
-            assert(adopted@ =~= adopts(old(adopted)@, old(table)@, executed@.take(iter.index() + 1)));
+            assert(adopted@.held =~= adopts(
+                old(adopted)@.held, old(table)@, executed@.take(iter.index() + 1),
+            ));
         }
     }
     #[cfg(verus_keep_ghost)]

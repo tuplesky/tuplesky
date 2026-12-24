@@ -823,6 +823,67 @@ Not covered:
   walks under them (`iter`, `to_resend`, `durable_below`, `held_back_past`), which have no
   contract.
 
+## What is proved of a follower's adoptions
+
+A follower holds each proposal of its leader until it can take the proposal's order as its
+own, and commits what it adopted once the leader's frontier covers it. Those decisions are
+in `follower/adoption.rs`.
+
+- **What a proposal meets when it arrives** (`arrive`). It is held only where it can be
+  adopted later (`theorem_what_is_held_can_be_adopted`): its command isn't retired, and
+  what is held under other facts isn't decided. Where this replica decided the command under
+  other facts, or acknowledged it under others and the Sync doesn't name the proposal's, the
+  proposal is refused (`theorem_other_facts_are_refused`), unless the command is adopted: a
+  proposal of that is answered as the adoption was. If one of the two facts is a nothing and
+  the command is decided, the replica stops, adopted or not, and retired or not
+  (`theorem_a_second_decision_stops`). Where what a retired command was executed under is
+  still to be read, the proposal waits for that.
+- **When its adoption is tried** (`may_adopt`). A payload of the command is here, the record
+  isn't below COMMIT under other facts, and every dependency is accepted here. A nothing
+  needs only the dependencies.
+- **No proposal is overlooked** (`ready`). Every held proposal that can be adopted now is
+  returned, and each other one waits under a command that it needs. The premise is that
+  each one is among those to look at, or waits under what it needs or under something that
+  the table noted a change of (`attended`), which `ready` leaves so for the next time.
+- **What an adoption does** (`adopts_it`). The record has the proposal's facts, dependencies
+  and path at ACCEPT, and its place in the order of its keys. A decided command keeps its
+  phase and its dependencies. A nothing replaces what was held under facts, and only where
+  the adoption then takes. No other record changes, but that executed ones may be retired. A
+  proposal that is refused, or that isn't ready, changes nothing.
+- **What the frontier commits** (`commit_through`). It commits only commands adopted
+  under a number up to the frontier, once the batch of that very adoption is durable, and
+  each after what it depends on. When it stops, no command that it covers can commit.
+- **The leader had committed it**
+  (`theorem_the_frontier_commits_what_the_leader_did`). Over a whole ballot, whatever a
+  follower commits up to a frontier that its leader gave, the leader had committed or
+  executed when it gave that. The follower commits it after the dependencies and by the
+  facts that the leader proposed. This holds in whatever order the proposal, a repeat of it
+  and the frontier arrive, and after a restart, which restores adoptions without a number.
+
+The theorem is over a run of the follower's adoptions and command table, and a run of the
+leader's proposals and table. Its premises are these. Every proposal adopted is one that the
+leader made, with the same number, dependencies and facts, and the frontier is the
+leader's. Catch-up installs a command as a whole, in one turn that leaves it committed. No
+other step of the follower takes an adopted command that isn't decided back from ACCEPT, to
+other facts or to other dependencies (`unsettles`).
+
+Not covered:
+
+- **How `Follower` puts these together**: that it refuses a proposal from another
+  replica, of another ballot or without a number; that it votes in no ballot it promised
+  away; that it installs, catches up and learns without breaking the last premise; and
+  that the Sync names what `named` says.
+- **What the table notes** (`take_moved`): that every change that a held proposal waits for
+  is among the commands it returns. A debug build checks after each pass that no held
+  proposal could be adopted.
+- **That the payload held is of the record's facts.** An adoption is tried where a payload
+  of the command is held and taken by the record's facts, which are the proposal's. That the
+  two are of the same facts is what `Follower` keeps when it takes a payload.
+- **What an acknowledgement rests on**: the rows in the adoption's batch, and that the
+  acknowledgement and the vote wait for it.
+- **That the leader committed after the dependencies it proposed.** The theorem says that it
+  had committed the command, not under which record.
+
 ## What is proved of the journal's frontiers
 
 - **`C <= M <= J`** is a type invariant of a stream's frontiers, and none of

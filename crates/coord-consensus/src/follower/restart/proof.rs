@@ -304,7 +304,7 @@ impl History {
         &&& self.ledger@ == ledger
         &&& self.payloads@ == payloads
         &&& self.served_payloads@ == payloads.dom()
-        &&& self.adopted@ == accepted_adoptions(table)
+        &&& self.adopted@ == (Adopted { held: accepted_adoptions(table), ready: Set::empty() })
         &&& binds_furthest(table, payloads, asked(None), self.bindings@)
         &&& forall|c: CommandId| #[trigger]
             self.adopted_lacking@.contains(c) <==> self.adopted_lacks(table, c)
@@ -589,18 +589,17 @@ pub proof fn theorem_restart_forgets_only_past(
 
 /// What was adopted, as it was, and each other command of `done` whose record
 /// was read, as durable and past every sequence number.
-pub open spec fn adopts(
-    before: Map<CommandId, (u64, bool)>,
-    was: Table,
-    done: Seq<CommandId>,
-) -> Map<CommandId, (u64, bool)> {
+pub open spec fn adopts(before: Map<CommandId, Adoption>, was: Table, done: Seq<CommandId>) -> Map<
+    CommandId,
+    Adoption,
+> {
     Map::new(
         before.dom().union(done.to_set().filter(|c: CommandId| was.initialized(c))),
         |c: CommandId|
             if before.contains_key(c) {
                 before[c]
             } else {
-                (u64::MAX, true)
+                restored()
             },
     )
 }
@@ -636,7 +635,10 @@ impl History {
     ) -> bool {
         let table = waiting.table@;
         let kept = |c: CommandId| !table.is_forgotten(c);
-        let adopted = HistoryView { places: adopts(before.adopted@, was, executed), ..before@ };
+        let adopted = HistoryView {
+            places: adopts(before.adopted@.held, was, executed),
+            ..before@
+        };
         // Nothing is left of what is forgotten, and all of the rest.
         &&& adopted.sweeps_to(
             table,
@@ -671,7 +673,8 @@ pub(in crate::follower) proof fn lemma_executions_queued(
             ..swept.ledger@
         }),
         waiting.table@.is_sound(),
-        adopted.adopted@ == adopts(before.adopted@, was, executed),
+        adopted.adopted@.held == adopts(before.adopted@.held, was, executed),
+        adopted.adopted@.ready == before.adopted@.ready,
         forall|c: CommandId| #[trigger]
             waiting.table@.executed(c) <==> was.executed(c) || executed.contains(c),
     ensures
