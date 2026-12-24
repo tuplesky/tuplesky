@@ -33,6 +33,7 @@ bounded checks beside them, with Kani, are in [kani.md](kani.md).
 | [`summary/proof.rs`](../crates/coord-consensus/src/summary/proof.rs) | What the ledger of durable records says, the batches in flight included, and which record of a command wins. |
 | [`forgetting/proof.rs`](../crates/coord-consensus/src/forgetting/proof.rs) | What a machine may drop of a command's history, and when. The leader's and the follower's own parts are in [`leader/history/proof.rs`](../crates/coord-consensus/src/leader/history/proof.rs) and [`follower/history/proof.rs`](../crates/coord-consensus/src/follower/history/proof.rs). |
 | [`follower/durability/proof.rs`](../crates/coord-consensus/src/follower/durability/proof.rs) | Which rows an acknowledgement claims, and that they are durable when it leaves. |
+| [`submission/proof.rs`](../crates/coord-consensus/src/submission/proof.rs) | What a submission is to a replica, and that a payload held is of its command's facts. |
 | [`follower/restart/proof.rs`](../crates/coord-consensus/src/follower/restart/proof.rs) | What a follower rebuilds from its rows is what they say. |
 | [`catch_up/proof.rs`](../crates/coord-consensus/src/catch_up/proof.rs) | What is pulled from a donor is bounded, compared, and runs in the donor's order. |
 | [`summary/pages/proof.rs`](../crates/coord-consensus/src/summary/pages/proof.rs) | A recovery report cut into pages and put together again is the report that was cut. |
@@ -879,9 +880,6 @@ Not covered:
 - **What the table notes** (`take_moved`): that every change that a held proposal waits for
   is among the commands it returns. A debug build checks after each pass that no held
   proposal could be adopted.
-- **That the payload held is of the record's facts.** An adoption is tried where a payload
-  of the command is held and taken by the record's facts, which are the proposal's. That the
-  two are of the same facts is what `Follower` keeps when it takes a payload.
 - **That the leader committed after the dependencies it proposed.** The theorem says that it
   had committed the command, not under which record.
 
@@ -948,6 +946,54 @@ Not covered:
   for, and one of a decided command waits for the payload row alone, since its record is
   durable.
 - **What a frame of proposals waits for**: every batch of the proposals in it.
+
+## What is proved of a submission
+
+A collector sends a submission to every voter, or again when it hears nothing, and each
+presentation has its own admission. What the leader and the followers make of one is in
+`submission.rs`, with what they make of a payload sent for a command.
+
+- **What it is here** (`present`, `presented`): new, a duplicate, one under other facts, one
+  whose retry key another command has, one whose command was executed and retired, or one of a
+  command held or decided as nothing.
+- **What is said of it is so** (`theorem_what_an_answer_says`). It is answered as a duplicate
+  only under the very facts of the payload held. Refused for its facts, its command is held
+  under those that the refusal names. Refused as decided as nothing, the table has it decided
+  so. The caller hears that another command has the key only once that command's payload row
+  is durable.
+- **What taking it does** (`enter`, `entering`). The record, the payload and the key's binding
+  are there together, or nothing of the submission is. A table with no room takes none of it.
+- **A command is taken here once** (`theorem_a_command_is_taken_once`), whatever submissions,
+  copies of its proposal and payloads come for it, unless a Sync released it in between.
+- **A payload held is of its command's facts** (`theorem_a_payload_is_of_its_facts`): those of
+  its record, and those it was decided under, once it is decided here and ever after
+  (`theorem_what_is_decided_keeps_its_facts`). So no command is executed here, or given to a
+  peer, as a presentation that nobody accepted. The theorem is over every turn that changes a
+  record or a payload: submissions, relayed payloads, a payload that comes later or replaces
+  another, a command carried as nothing, one that catch-up installs, a release and what is
+  forgotten.
+- **What becomes of a payload sent for a command** (`transfer`,
+  `theorem_a_payload_sent_is_taken_as_sought`). It is held beside a record only under that
+  record's facts. It replaces others only below COMMIT, for a selection or a proposal that
+  names its facts, and nothing is taken that a selection rules out.
+
+Two premises are on digests: that the digest of a command's facts depends on nothing else
+(`trusted.rs`), and that a payload's identity is its command's, which `follower.rs` checks
+before it asks.
+
+Not covered:
+
+- **After a restart**, that a payload row read is of the facts of the record read with it. One
+  batch writes both, or the payload's comes after the record's.
+- **What `Leader` and `Follower` do with the answer**: the refusal that is sent, the evidence
+  published again for a duplicate, the proposal or the acknowledgement of a new command, and
+  that a turn of theirs is one of those of the theorems.
+- **What a payload is sought for** (`Follower::sought`), and the room that a command may take
+  (`turn_has_come`).
+- **A relayed payload kept for want of room**: its bound, and that it goes with its held
+  proposal.
+- **That a submission is answered at all.** One dropped for a full table, a fence or a seal is
+  the collector's to send again.
 
 ## What is proved of the journal's frontiers
 

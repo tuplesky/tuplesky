@@ -182,7 +182,7 @@ why = "the votes, and what is learned, as they are declared"
 [[trust]]
 file = "crates/coord-consensus/src/trusted.rs"
 kind = "trusted"
-sha256 = { module = "ccf45ae09081356acfef7f0e00f1b54be047c12ce7757930da40db5662e8557b" }
+sha256 = { module = "49cbcbfd02c30c373c7e035030f923967d797cfd3dca92fc73b56cd736c75697" }
 why = "what the proofs assume of a digest and of a sort; nothing in it says that a digest has no collisions"
 
 [[trust]]
@@ -200,14 +200,14 @@ why = "no proof reads what a payload's record says of its admission"
 [[trust]]
 file = "crates/coord-consensus/src/trusted.rs"
 kind = "assume_specification"
-names = ["HashDomain::digest"]
-why = "a digest is a function of its domain and its parts; the parts go to BLAKE3 each after its length, so parts that differ are inputs that differ, and a proof that needs more has a collision as its other case"
+names = ["HashDomain::digest", "coord_core::capability::admission_digest"]
+why = "a digest is a function of its domain and its parts, and the digest of a command's facts one of what was attested and of the acknowledged floor; the parts go to BLAKE3 each after its length, so parts that differ are inputs that differ, and a proof that needs more has a collision as its other case"
 
 [[trust]]
 file = "crates/coord-consensus/src/trusted.rs"
 kind = "uninterp"
-names = ["hash", "in_key_order"]
-why = "the digest, and the order a sort by key gives, which the proofs do not define"
+names = ["hash", "admitted_under", "in_key_order"]
+why = "the digest, the digest of the facts a command is submitted under, and the order a sort by key gives, which the proofs do not define"
 
 [[trust]]
 file = "crates/coord-consensus/src/graph.rs"
@@ -759,6 +759,19 @@ why = "the table's invariant, that the ordered collections are ones the standard
 
 [trust.requires]
 take_nothing = "old(table).inv(), old(table)@.has_room(), btree_map_inv(old(payloads)), btree_map_inv(old(bindings)), btree_set_inv(old(served_payloads))"
+
+[[trust]]
+file = "crates/coord-consensus/src/submission.rs"
+kind = "precondition"
+why = "the invariants of the table and the ledger, that the ordered collections are ones the standard library made, that the table holds fewer records than a u32 counts, which its capacity bounds, that a command names one key, that the facts given are the payload's, which the callers compute from it or compare with it, and that what is taken isn't executed here, which `present` or the caller's own check says"
+
+[trust.requires]
+bind = "btree_map_inv(old(payloads)), btree_map_inv(old(bindings))"
+enter = "old(table).inv(), old(table)@.has_room(), !old(table)@.history.contains(submitted.command), btree_map_inv(old(payloads)), btree_map_inv(old(bindings)), old(ledger).inv(), distinct(keys@), submitted.facts == facts_of(submitted.payload)"
+enter_relayed = "old(table).inv(), old(table)@.has_room(), old(table)@.phase_of(submitted.command) != Some(Phase::Executed), !old(table)@.initialized(submitted.command), btree_map_inv(old(payloads)), btree_map_inv(old(bindings)), distinct(keys@), submitted.facts == facts_of(submitted.payload)"
+present = "table.inv(), btree_map_inv(payloads), btree_map_inv(bindings), btree_set_inv(served)"
+rebind = "old(table).inv(), btree_map_inv(old(payloads)), btree_map_inv(old(bindings)), btree_set_inv(old(served)), *facts == facts_of(payload)"
+transfer = "table.inv(), btree_map_inv(payloads), btree_map_inv(bindings)"
 
 [[trust]]
 file = "crates/coord-consensus/src/leader/takeover.rs"

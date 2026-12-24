@@ -71,6 +71,9 @@ measured = [
     { file = "crates/coord-consensus/src/leader/history/proof.rs" },
     { file = "crates/coord-consensus/src/leader/proposals.rs" },
     { file = "crates/coord-consensus/src/leader/proposals/proof.rs" },
+    { file = "crates/coord-consensus/src/submission.rs" },
+    { file = "crates/coord-consensus/src/submission/proof.rs" },
+    { file = "crates/coord-consensus/src/submission/proof/facts.rs" },
     { file = "crates/coord-consensus/src/leader/voting.rs" },
     { file = "crates/coord-consensus/src/leader/voting/proof.rs" },
     { file = "crates/coord-consensus/src/leader/release.rs" },
@@ -5843,6 +5846,204 @@ file = "leader/voting.rs"
 old = "                alloc::vec![barrier]\n"
 new = "                Vec::new()\n"
 fails = ["leader::voting::proposal_sends"]
+
+[[mutant]]
+name = "submission-taken-over-a-nothing"
+what = "a submission of a command held as nothing is taken for a new one or a duplicate, not held back (task-d121)"
+crate = "coord-consensus"
+file = "submission.rs"
+old = "    if table.undecided_nothing(&command) {\n        return Presented::OverNothing;\n    }\n"
+new = ""
+fails = ["submission::present"]
+
+[[mutant]]
+name = "submission-of-a-decided-nothing-waits"
+what = "a submission of a command decided as nothing is not refused so"
+crate = "coord-consensus"
+file = "submission.rs"
+old = "    if table.decided_nothing(&command) {\n        return Presented::DecidedNothing;\n    }\n"
+new = ""
+fails = ["submission::present"]
+
+[[mutant]]
+name = "submission-tells-of-a-volatile-key"
+what = "the caller hears that another command has its key before that is durable (task-d22)"
+crate = "coord-consensus"
+file = "submission.rs"
+old = "durable: served.contains(bound),"
+new = "durable: true,"
+fails = ["submission::present"]
+
+[[mutant]]
+name = "submission-again-under-other-facts"
+what = "a submission under other facts is answered as a duplicate"
+crate = "coord-consensus"
+file = "submission.rs"
+old = "                if accepted == *facts {\n"
+new = "                if accepted == *facts || true {\n"
+fails = ["submission::present"]
+
+[[mutant]]
+name = "submission-of-a-retired-command-is-new"
+what = "a retired command whose key is unbound is taken again (task-d33)"
+crate = "coord-consensus"
+file = "submission.rs"
+old = "        None if table.retired(&command) => Presented::Gone,\n"
+new = ""
+fails = ["submission::present"]
+
+[[mutant]]
+name = "submission-of-a-lost-payload-is-again"
+what = "a submission is called a duplicate with no payload to compare its facts with"
+crate = "coord-consensus"
+file = "submission.rs"
+old = "            None => Presented::Gone,\n        },\n        None if"
+new = "            None => Presented::Again,\n        },\n        None if"
+fails = ["submission::present"]
+
+[[mutant]]
+name = "enter-ignores-the-reserve"
+what = "a command whose turn has come is held to the room for new admission (task-d71)"
+crate = "coord-consensus"
+file = "submission.rs"
+old = "RelayRoom::Reserve => table.initialize_in_reserve(command, facts, keys)"
+new = "RelayRoom::Reserve => table.initialize(command, facts, keys)"
+fails = ["submission::enter"]
+
+[[mutant]]
+name = "enter-leaves-the-payload"
+what = "a command is initialized and its payload is not held"
+crate = "coord-consensus"
+file = "submission.rs"
+old = "            bind(payloads, bindings, command, payload);\n            Entered::Took(made)"
+new = "            Entered::Took(made)"
+fails = ["submission::enter"]
+
+[[mutant]]
+name = "enter-again-leaves-the-key"
+what = "the key of a command initialized without its payload row stays unbound"
+crate = "coord-consensus"
+file = "submission.rs"
+old = "            bindings.insert(payload.retry_key, command);\n            if !payloads"
+new = "            if !payloads"
+fails = ["submission::enter"]
+
+[[mutant]]
+name = "enter-again-forgets-the-bare-key"
+what = "a key bound with no payload is not noted, and outlives its command"
+crate = "coord-consensus"
+file = "submission.rs"
+old = "                ledger.bound_bare(command, payload.retry_key);\n"
+new = ""
+fails = ["submission::enter"]
+
+[[mutant]]
+name = "bind-leaves-the-key"
+what = "a payload is held and its retry key is not bound"
+crate = "coord-consensus"
+file = "submission.rs"
+old = "    bindings.insert(payload.retry_key, command);\n    payloads.insert(command, payload);"
+new = "    payloads.insert(command, payload);"
+fails = ["submission::bind"]
+
+[[mutant]]
+name = "relayed-keeps-its-path"
+what = "a command that came with its proposal is evidence of a path it was never pre-accepted on (task-d102)"
+crate = "coord-consensus"
+file = "submission.rs"
+old = "    let _done = table.demote(&command);\n"
+new = ""
+fails = ["submission::enter_relayed"]
+
+[[mutant]]
+name = "relayed-leaves-the-payload"
+what = "a command that came with its proposal is initialized and its payload is not held"
+crate = "coord-consensus"
+file = "submission.rs"
+old = "    let _done = table.demote(&command);\n    bind(payloads, bindings, command, payload);\n"
+new = "    let _done = table.demote(&command);\n"
+fails = ["submission::enter_relayed"]
+
+[[mutant]]
+name = "payload-against-the-selection"
+what = "a payload under other facts than a selection names is taken (task-d14)"
+crate = "coord-consensus"
+file = "submission.rs"
+old = "            if *named != *facts {\n                return Transferred::Unwanted;\n            }\n            true\n"
+new = "            *named == *facts\n"
+fails = ["submission::transfer"]
+
+[[mutant]]
+name = "payload-of-a-released-command"
+what = "a payload is taken for a command that the Sync being written releases (task-d24)"
+crate = "coord-consensus"
+file = "submission.rs"
+old = "    if sought.releasing {\n        return Transferred::Unwanted;\n    }\n"
+new = ""
+fails = ["submission::transfer"]
+
+[[mutant]]
+name = "payload-under-other-facts-bound"
+what = "a payload is held beside a record of other facts (task-d139)"
+crate = "coord-consensus"
+file = "submission.rs"
+old = "    if *held == *facts {\n        return if sought"
+new = "    if *held == *facts || !payloads.contains_key(&command) {\n        return if sought"
+fails = ["submission::transfer"]
+
+[[mutant]]
+name = "payload-replaces-unasked"
+what = "a payload replaces the facts of a record that nothing names others for"
+crate = "coord-consensus"
+file = "submission.rs"
+old = "    if (named || proposed) && record"
+new = "    if record"
+fails = ["submission::transfer"]
+
+[[mutant]]
+name = "payload-replaces-a-decision"
+what = "a payload replaces the facts that a command was decided under"
+crate = "coord-consensus"
+file = "submission.rs"
+old = "&& record.phase < Phase::Commit {\n        Transferred::Rebinds"
+new = "{\n        Transferred::Rebinds"
+fails = ["submission::transfer"]
+
+[[mutant]]
+name = "payload-frees-a-key-unasked"
+what = "a payload that nothing orders takes the key from the presentation held (task-d33)"
+crate = "coord-consensus"
+file = "submission.rs"
+old = "Some(bound) => sought.ordered && *bound != command,"
+new = "Some(bound) => *bound != command,"
+fails = ["submission::transfer"]
+
+[[mutant]]
+name = "payload-under-a-nothing"
+what = "a payload is taken for a command that a proposal carries as nothing (task-d121)"
+crate = "coord-consensus"
+file = "submission.rs"
+old = "            if sought.as_nothing || payloads.contains_key(&command) {\n                return Transferred::Unwanted;\n            }\n            let frees"
+new = "            if payloads.contains_key(&command) {\n                return Transferred::Unwanted;\n            }\n            let frees"
+fails = ["submission::transfer"]
+
+[[mutant]]
+name = "rebind-serves-the-old-row"
+what = "a payload row of the facts that were replaced still counts as durable"
+crate = "coord-consensus"
+file = "submission.rs"
+old = "    served.remove(&command);\n    true\n"
+new = "    true\n"
+fails = ["submission::rebind"]
+
+[[mutant]]
+name = "rebind-keeps-the-old-payload"
+what = "the payload held is not replaced with the facts"
+crate = "coord-consensus"
+file = "submission.rs"
+old = "        return false;\n    }\n    bind(payloads, bindings, command, payload);\n"
+new = "        return false;\n    }\n"
+fails = ["submission::rebind"]
 
 [[mutant]]
 name = "restart-adopts-history"
