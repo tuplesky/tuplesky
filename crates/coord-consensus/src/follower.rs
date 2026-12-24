@@ -43,9 +43,7 @@ use crate::catch_up::{
     CatchUp, CatchUpDivergence, CatchUpPaths, Checked, Judged, OwnExecution, PageRefusal,
     PageTaken, PulledEntry, SinceBoot, Unfit, install_decided,
 };
-use crate::commands::{
-    CommandRecord, CommandTable, InitError, NOTHING_ADMISSION, RelayRoom, is_nothing,
-};
+use crate::commands::{CommandRecord, CommandTable, InitError, RelayRoom, is_nothing};
 use crate::forgetting;
 use crate::learner::{AppliedOutcome, LearnError, Learner, LearningMode};
 use crate::messages::{
@@ -69,10 +67,12 @@ use crate::vote::{
 };
 
 mod history;
+mod install;
 mod restart;
 use history::{
     History, Waiting, adopted_as_nothing, awaits_named_facts, carries_nothing, proposes_nothing,
 };
+use install::{Carried, Installed, RetiredFacts, Standing, Waiters};
 
 /// Static configuration of a follower.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -504,16 +504,6 @@ enum Pending {
     CommitRows(CommandId),
 }
 
-/// The entries `Follower::carry_commits` carried into a Sync, by where
-/// they came from (task-d106).
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-struct Carried {
-    /// Pending COMMIT entries of the Sync it replaces.
-    pending: Vec<CommandId>,
-    /// Records held at COMMIT and not executed.
-    held: Vec<CommandId>,
-}
-
 /// A batch of COMMIT rows being filled (task-d106).
 #[derive(Default)]
 struct CommitRowsBatch {
@@ -572,18 +562,6 @@ fn payload_write(
         "a payload row under a nothing: {command:?}"
     );
     payload_update(command, payload)
-}
-
-/// What a retired command was executed under, as far as this replica
-/// can tell now (task-d121).
-#[derive(Clone, Copy)]
-enum RetiredFacts {
-    /// Under these facts, or the nothing marker.
-    Under(Digest32),
-    /// No row kept, so no telling.
-    WithoutRow,
-    /// Its dependency row is still to be read.
-    Unread,
 }
 
 /// A vote this replica produced whose supporting batch is not durable
@@ -833,11 +811,7 @@ pub struct Follower {
     /// re-examines them, and nothing else does, so a Sync installs in
     /// time linear in its entries and edges rather than rescanning every
     /// pending entry each round.
-    sync_waiters: BTreeMap<CommandId, BTreeSet<CommandId>>,
-    /// Every pending entry is to be examined at the next pass: set when
-    /// the entries were replaced or restored, before any waits on
-    /// anything.
-    sync_rescan: bool,
+    sync_waiters: Waiters,
     /// How many times a pending Sync entry was examined for
     /// installation, ever: what installing a Sync cost (task-d26).
     sync_examined: u64,
@@ -1310,8 +1284,7 @@ impl Follower {
             served_refusal: None,
             report_cut,
             sync_pending: BTreeMap::new(),
-            sync_waiters: BTreeMap::new(),
-            sync_rescan: false,
+            sync_waiters: Waiters::none(),
             sync_examined: 0,
             sync_carried: 0,
             named_facts: BTreeMap::new(),
@@ -1355,7 +1328,7 @@ impl Follower {
         self.named_facts = restart::named_facts(&decision);
         self.sync_pending = restart::entries_to_install(&mut self.table, &decision);
         self.note_sync_all();
-        self.sync_rescan = true;
+        self.sync_waiters.examine_all();
         self.table.watch_raises(!self.sync_pending.is_empty());
         self.won = None;
         self
@@ -1531,8 +1504,7 @@ impl Follower {
             served_refusal: state.served_refusal,
             report_cut: state.report_cut,
             sync_pending: BTreeMap::new(),
-            sync_waiters: BTreeMap::new(),
-            sync_rescan: false,
+            sync_waiters: Waiters::none(),
             sync_examined: 0,
             sync_carried: 0,
             named_facts: BTreeMap::new(),
@@ -2585,20 +2557,6 @@ impl Follower {
             .take_if(|(_, kept, _)| kept.ballot == ballot);
     }
 
-    /// The first dependency of a COMMIT entry of `decision` that the
-    /// Sync leaves out and this replica has not executed (task-d147).
-    fn execution_wait(&self, decision: &SyncDecision) -> Option<CommandId> {
-        decision
-            .entries
-            .values()
-            .filter(|e| e.phase == Phase::Commit)
-            .flat_map(|e| e.deps.iter())
-            .find(|d| {
-                !decision.entries.contains_key(d) && self.table.phase_of(d) != Some(Phase::Executed)
-            })
-            .copied()
-    }
-
     /// The Sync held behind an execution, if any (task-d147): its ballot
     /// and the command it waits on first. The catch-up pacer reads this
     /// replica as behind while one is held
@@ -2639,333 +2597,225 @@ impl Follower {
     /// installed under the guards (missing payloads are fetched first),
     /// the ballot's fast set is activated and ballot-scoped votes reset.
     pub fn on_sync(&mut self, from: ReplicaId, decision: SyncDecision) -> Vec<Effect> {
-        let promised = self.ballots.promised();
-        if from == decision.ballot.leader
-            && decision.ballot.compare_same_epoch(&promised) == Some(core::cmp::Ordering::Greater)
-        {
-            // Ahead of this replica's promise: kept, not refused. Only the
-            // highest such Sync is worth keeping, since a promise for it
-            // would void every lower one.
-            let higher = self.early_sync.as_ref().is_none_or(|(_, kept)| {
-                decision.ballot.compare_same_epoch(&kept.ballot)
-                    == Some(core::cmp::Ordering::Greater)
-            });
-            if higher {
-                self.early_sync = Some((from, decision));
+        let here = install::Here {
+            active: self.config.quorum.ballot(),
+            writing: self.sync_barrier.as_ref().map(|(_, d)| d.ballot),
+            unwritten: self.sync_unwritten,
+        };
+        match install::standing(&self.ballots, here, from, &decision) {
+            Standing::Early => {
+                // Only the highest such Sync is worth keeping, since a
+                // promise for it would void every lower one.
+                let higher = self.early_sync.as_ref().is_none_or(|(_, kept)| {
+                    decision.ballot.compare_same_epoch(&kept.ballot)
+                        == Some(core::cmp::Ordering::Greater)
+                });
+                if higher {
+                    self.early_sync = Some((from, decision));
+                }
+                return Vec::new();
             }
+            Standing::Refused => {
+                self.rejections.push(FollowerRejection::SyncRejected {
+                    ballot: decision.ballot,
+                    promised: self.ballots.promised(),
+                });
+                return Vec::new();
+            }
+            Standing::Cyclic(cycle) => {
+                self.halt_on_cycle(cycle);
+                return Vec::new();
+            }
+            Standing::Active | Standing::Writing => return Vec::new(),
+            Standing::BehindPromise => {
+                self.sync_behind_promise = Some((from, decision));
+                return Vec::new();
+            }
+            // The promise row already records this synchronized ballot (a
+            // recovered replica, or the row just became durable):
+            // activating and installing are idempotent.
+            Standing::Synchronized => return self.activate(decision),
+            Standing::New => {}
+        }
+        if let Some(held) = &self.sync_behind_rows {
+            if held.decision.ballot == decision.ballot {
+                // Sent again while the rows ahead of it are written:
+                // the copy held is taken once they are durable.
+                return Vec::new();
+            }
+            // Another ballot's Sync replaces the one held; the rows
+            // written for it are facts either way.
+            let superseded = held.decision.ballot;
+            self.sync_behind_rows = None;
+            self.rejections
+                .push(FollowerRejection::SyncSuperseded(superseded));
+        }
+        // The installer-side rule (task-d147, design Section 4.9): a
+        // COMMIT entry whose dependency the Sync leaves out was
+        // ordered after a command its selection took as executed. A
+        // voter that has not executed that command would install the
+        // entry over nothing, and its next report, under this ballot,
+        // no longer speaks for the acceptance it holds of the command
+        // below it: with every executor gone the command is then only
+        // re-proposed, and task-d125's check refuses every campaign
+        // (seed 19/3/507). Held instead, this voter keeps reporting
+        // under its synchronized ballot, and catch-up brings the
+        // command from a voter that executed it: one of the quorum
+        // that bound the ballot did (the model's `InstallWaitServed`).
+        // A candidate's own Sync is never held: what it leaves out it
+        // executed, or the order it carries came from a reporter that
+        // did (`LeaderNeverWaits`).
+        if self.installer_rule
+            && from != self.config.identity.replica
+            && let Some(wait) = install::execution_wait(&decision, &self.table)
+        {
+            match self.sync_behind_execution.take() {
+                Some((_, held, _)) if held.ballot == decision.ballot => {}
+                Some((_, held, _)) => {
+                    self.rejections
+                        .push(FollowerRejection::SyncSuperseded(held.ballot));
+                    self.syncs_held_for_execution += 1;
+                }
+                None => self.syncs_held_for_execution += 1,
+            }
+            self.sync_behind_execution = Some((from, decision, wait));
             return Vec::new();
         }
-        if decision.ballot != promised || from != decision.ballot.leader {
-            self.rejections.push(FollowerRejection::SyncRejected {
-                ballot: decision.ballot,
-                promised,
-            });
-            return Vec::new();
+        if let Some((_, held, _)) = self.sync_behind_execution.take()
+            && held.ballot != decision.ballot
+        {
+            self.rejections
+                .push(FollowerRejection::SyncSuperseded(held.ballot));
         }
-        // A selection this replica cannot order is refused before any of
-        // it is kept or made durable, whoever bound it: a leader of this
-        // build halts on it before binding, so only another build or a
-        // corrupt peer sends one, and installing its acyclic part would
-        // execute what the rest of the domain may never (task-d21).
+        // What this replica holds decided goes down with the Sync it
+        // installs, whichever ballot decided it (task-d80).
+        let given = sync_work(&decision);
+        let given_entries = decision.entries.len();
+        let given_ballot = decision.ballot;
+        let (decision, carried) = install::carry_commits(decision, &self.sync_pending, &self.table);
         if let Err(cycle) = crate::recovery::entry_order(&decision) {
             self.halt_on_cycle(cycle);
             return Vec::new();
         }
-        let already_synced = self.ballots.synced() == decision.ballot
-            && self.sync_unwritten != Some(decision.ballot);
-        if already_synced && self.config.quorum.ballot() == decision.ballot {
-            // Duplicate Sync of the active ballot: converges without change,
-            // and is not held behind a promise in flight, which would only
-            // report it superseded later.
-            return Vec::new();
-        }
-        if already_synced
-            && self
-                .sync_barrier
-                .as_ref()
-                .is_some_and(|(_, d)| d.ballot == decision.ballot)
-        {
-            // The same Sync again while its marker is being written: the
-            // ballot is synchronized in memory only, and the marker's
-            // durability activates it (task-d85). Activated here, this
-            // replica adopted and acknowledged the new ballot's held
-            // proposals before its row was durable, and the release at
-            // the marker's durability then dropped what it had just
-            // accepted. Its acknowledgement still counted, so a later
-            // selection read a fresh pre-acceptance of a decided command
-            // (protocol_sim row 10, three voters, seed 986).
-            return Vec::new();
-        }
-        if self.ballots.promises_in_flight().iter().any(|p| {
-            p.ballot.compare_same_epoch(&decision.ballot) == Some(core::cmp::Ordering::Greater)
-        }) {
-            // Behind a promise in flight: held, not installed (task-d18).
-            self.sync_behind_promise = Some((from, decision));
-            return Vec::new();
-        }
-        if !already_synced {
-            if let Some(held) = &self.sync_behind_rows {
-                if held.decision.ballot == decision.ballot {
-                    // Sent again while the rows ahead of it are written:
-                    // the copy held is taken once they are durable.
-                    return Vec::new();
-                }
-                // Another ballot's Sync replaces the one held; the rows
-                // written for it are facts either way.
-                let superseded = held.decision.ballot;
-                self.sync_behind_rows = None;
-                self.rejections
-                    .push(FollowerRejection::SyncSuperseded(superseded));
-            }
-            // The installer-side rule (task-d147, design Section 4.9): a
-            // COMMIT entry whose dependency the Sync leaves out was
-            // ordered after a command its selection took as executed. A
-            // voter that has not executed that command would install the
-            // entry over nothing, and its next report, under this ballot,
-            // no longer speaks for the acceptance it holds of the command
-            // below it: with every executor gone the command is then only
-            // re-proposed, and task-d125's check refuses every campaign
-            // (seed 19/3/507). Held instead, this voter keeps reporting
-            // under its synchronized ballot, and catch-up brings the
-            // command from a voter that executed it: one of the quorum
-            // that bound the ballot did (the model's `InstallWaitServed`).
-            // A candidate's own Sync is never held: what it leaves out it
-            // executed, or the order it carries came from a reporter that
-            // did (`LeaderNeverWaits`).
-            if self.installer_rule
-                && from != self.config.identity.replica
-                && let Some(wait) = self.execution_wait(&decision)
-            {
-                match self.sync_behind_execution.take() {
-                    Some((_, held, _)) if held.ballot == decision.ballot => {}
-                    Some((_, held, _)) => {
-                        self.rejections
-                            .push(FollowerRejection::SyncSuperseded(held.ballot));
-                        self.syncs_held_for_execution += 1;
-                    }
-                    None => self.syncs_held_for_execution += 1,
-                }
-                self.sync_behind_execution = Some((from, decision, wait));
-                return Vec::new();
-            }
-            if let Some((_, held, _)) = self.sync_behind_execution.take()
-                && held.ballot != decision.ballot
-            {
-                self.rejections
-                    .push(FollowerRejection::SyncSuperseded(held.ballot));
-            }
-            // What this replica holds decided goes down with the Sync it
-            // installs, whichever ballot decided it (task-d80).
-            let given = sync_work(&decision);
-            let given_entries = decision.entries.len();
-            let given_ballot = decision.ballot;
-            let (decision, carried) = self.carry_commits(decision);
-            if let Err(cycle) = crate::recovery::entry_order(&decision) {
-                self.halt_on_cycle(cycle);
-                return Vec::new();
-            }
-            // A Sync that does not fit its row is refused before anything
-            // of it is marked (task-d20). A candidate of this build never
-            // binds one; installing it ended the process at the write.
-            let (decision, sync_row) =
-                match crate::rows::bounded_sync_update(self.config.identity.epoch, &decision) {
-                    Ok(update) => (decision, update),
-                    Err(RecoveryError::SyncTooLarge { bytes, limit, .. }) => {
-                        // Carried past its row: what this voter holds
-                        // committed goes down in rows of its own first
-                        // (task-d106).
-                        match self.fit_carried(from, decision, &carried) {
-                            Fitted::Row(decision, update) => (decision, update),
-                            Fitted::Writing(effects) => return effects,
-                            Fitted::No => {
-                                // What it was given and what this voter
-                                // carried, so a refusal says which of the
-                                // two outgrew the row (task-d106).
-                                self.rejections.push(FollowerRejection::SyncTooLarge {
-                                    ballot: given_ballot,
-                                    bytes,
-                                    limit,
-                                    given: given_entries,
-                                    carried_pending: carried.pending.len(),
-                                    carried_held: carried.held.len(),
-                                });
-                                return Vec::new();
-                            }
+        // A Sync that does not fit its row is refused before anything
+        // of it is marked (task-d20). A candidate of this build never
+        // binds one; installing it ended the process at the write.
+        let (decision, sync_row) =
+            match crate::rows::bounded_sync_update(self.config.identity.epoch, &decision) {
+                Ok(update) => (decision, update),
+                Err(RecoveryError::SyncTooLarge { bytes, limit, .. }) => {
+                    // Carried past its row: what this voter holds
+                    // committed goes down in rows of its own first
+                    // (task-d106).
+                    match self.fit_carried(from, decision, &carried) {
+                        Fitted::Row(decision, update) => (decision, update),
+                        Fitted::Writing(effects) => return effects,
+                        Fitted::No => {
+                            // What it was given and what this voter
+                            // carried, so a refusal says which of the
+                            // two outgrew the row (task-d106).
+                            self.rejections.push(FollowerRejection::SyncTooLarge {
+                                ballot: given_ballot,
+                                bytes,
+                                limit,
+                                given: given_entries,
+                                carried_pending: carried.pending.len(),
+                                carried_held: carried.held.len(),
+                            });
+                            return Vec::new();
                         }
                     }
-                    Err(_) => return Vec::new(),
-                };
-            // The synchronized ballot becomes a fact before anything of the
-            // new ballot happens: activating first would let adoption rows
-            // and acknowledgements of the new ballot become durable while
-            // the synchronized ballot exists only in memory, so a crash in
-            // that window would recover the old source state next to new
-            // ballot votes.
-            self.synced_before = Some(self.ballots.synced());
-            let record = match self.ballots.mark_synced(decision.ballot) {
-                Ok(record) => record,
-                Err(rejection) => {
-                    self.rejections
-                        .push(FollowerRejection::SyncRegression(rejection));
-                    return Vec::new();
                 }
+                Err(_) => return Vec::new(),
             };
-            // Counted for the Sync installed only: one refused, or held
-            // while rows ahead of it are written and then taken again,
-            // carried nothing (#213 review).
-            self.sync_carried += sync_work(&decision).saturating_sub(given);
-            let barrier = self.allocate();
-            // The selection goes down with the marker, in the one batch.
-            // A marker without it would let this replica restart claiming
-            // it had synchronized ballot B while its command ledger still
-            // held the old state, and recovery selection treats the
-            // highest synchronized ballot as the authoritative source of
-            // accepted state. Either both rows are durable or neither is,
-            // and a restart resumes the installation from the row.
-            let mut updates = alloc::vec![
-                sync_row,
-                promise_update(self.config.identity.epoch, &record).expect("bounded"),
-            ];
-            // An acceptance of an earlier ballot that the selection does
-            // not carry is not this ballot's, and it goes down with the
-            // marker too (task-d11). A report is labelled with the
-            // synchronized ballot, so kept at ACCEPT it would read as the
-            // new ballot's acceptance: beside a voter that adopted the
-            // command again under the new ballot, with other dependencies,
-            // every later selection fails as `IncompatibleAccepted`, and
-            // without one, a selection installs dependencies no quorum of
-            // the new ballot agreed on. The selection re-proposes such a
-            // command, or omits it because a majority executed it; either
-            // way this replica's acceptance decides nothing more. Demoted
-            // to PRE-ACCEPT, it keeps its payload and dependencies, and
-            // adoption under the new ballot replaces them. In the same
-            // batch, so a restart cannot bring the acceptance back beside
-            // the new marker; only here, at the first installation, since
-            // an acceptance written after it is the new ballot's own.
-            let epoch = self.config.identity.epoch;
-            // A record the selection neither selected nor re-proposed,
-            // and no selected entry depends on, was decided nowhere
-            // (task-d24). The dependency clause is redundant and kept as
-            // a guard: a record a kept entry depends on is itself kept, a
-            // followed re-proposal, or executed and retired, so it changes
-            // no outcome, unless a selection-completeness bug would turn
-            // into a lost payload. The selection is taken from a majority's
-            // reports and keeps every command a quorum of an earlier
-            // ballot could have decided, so a command it leaves out was
-            // not decided below this ballot. Kept, it held its slot until
-            // the command was decided somewhere, which may be never; with
-            // one voter gone for good the table filled with them. It is
-            // released in this batch, as the demotions are. A restart
-            // resumes the installation from the Sync row, so nothing
-            // proposed after it is released this way. A later
-            // decision of the command reaches this voter as any command
-            // does, through the leader or catch-up. Its payload goes too:
-            // kept beside no record, a later proposal of the command would
-            // find the payload present and never bind it again.
-            let named: BTreeSet<CommandId> = decision
-                .entries
-                .values()
-                .flat_map(|e| e.deps.iter().copied())
-                .chain(decision.entries.keys().copied())
-                .chain(decision.reproposed.iter().copied())
-                .collect();
-            // Only what this replica's own report for the ballot named:
-            // a command the new leader proposes after its Sync can reach
-            // this voter, as a payload, before the Sync does, and it is
-            // no record the selection could speak for.
-            // Kept until the marker's batch is durable (review): taken
-            // here, a failed batch lost it, and the Sync sent again
-            // released nothing for the rest of the boot.
-            let cut = self
-                .report_cut
-                .as_ref()
-                .filter(|(b, _)| *b == decision.ballot)
-                .map(|(_, cut)| cut.clone())
-                .unwrap_or_default();
-            let released: Vec<CommandId> = self
-                .table
-                .undecided()
-                .filter(|c| cut.contains(c) && !named.contains(c))
-                .copied()
-                .collect();
-            for command in &released {
-                // A record whose batch is still in flight too: written
-                // after this deletion was decided, it became durable
-                // beside the marker, and every later report named an
-                // acceptance the Sync had released (task-d33,
-                // protocol_sim row 4, five voters, seed 6).
-                if self.history.ledger.written(command) {
-                    updates.push(dependency_delete(epoch, command));
-                    self.history.ledger.stage_removal(barrier, *command);
-                }
-                if self.history.payloads.contains_key(command) {
-                    updates.push(crate::rows::payload_delete(command));
-                }
+        // The synchronized ballot becomes a fact before anything of the
+        // new ballot happens: activating first would let adoption rows
+        // and acknowledgements of the new ballot become durable while
+        // the synchronized ballot exists only in memory, so a crash in
+        // that window would recover the old source state next to new
+        // ballot votes.
+        self.synced_before = Some(self.ballots.synced());
+        let record = match self.ballots.mark_synced(decision.ballot) {
+            Ok(record) => record,
+            Err(rejection) => {
+                self.rejections
+                    .push(FollowerRejection::SyncRegression(rejection));
+                return Vec::new();
             }
-            // An earlier ballot's acceptance the Sync does not carry as it
-            // stands, and every pre-acceptance it does not release: the
-            // report after the marker labels them with this ballot, and the
-            // next selection must not read their paths as its order
-            // (task-d11, task-d34). Nothing pre-accepted before this ballot
-            // is active was a vote in it, and one an earlier ballot's
-            // leader never ordered, kept, was adopted as a fast decision of
-            // this ballot by a majority that left out its leader (task-d74,
-            // found by the protocol simulator once acknowledgements went to
-            // the leader only). A carried entry is installed over it.
-            let demoted: Vec<(CommandId, CommandRecord)> = self
-                .table
-                .records()
-                .filter(|(c, r)| {
-                    r.payload.is_some()
-                        && !released.contains(c)
-                        && (r.phase == Phase::Accept
-                            && decision
-                                .entries
-                                .get(c)
-                                .is_none_or(|e| !crate::vote::same_set(&e.deps, &r.deps))
-                            || r.phase == Phase::PreAccept
-                                && r.path != crate::graph::demoted_path())
-                })
-                .map(|(c, r)| {
-                    let mut r = r.clone();
-                    r.demote();
-                    (*c, r)
-                })
-                .collect();
-            for (command, demoted) in &demoted {
-                // With its payload row where none is durable or being
-                // written: a record whose own batch failed is demoted
-                // here too, and its dependency row alone left a record
-                // durable without its payload, which a later vote named
-                // and a selection then re-proposed with no supplier
-                // (protocol_sim row 21, five voters, seed 609).
-                // The row first (task-d121), as everywhere a record's
-                // rows go down together.
-                updates.push(self.dependency_row(command, demoted));
-                updates.extend(nothing_purge(command, demoted));
-                if self.payload_row(command).is_none()
-                    && let Some(payload) = self.history.payloads.get(command)
-                {
-                    updates.push(payload_write(&self.table, command, payload).expect("bounded"));
-                    self.durable_payloads.push(barrier, *command);
-                }
-                self.history
-                    .ledger
-                    .stage(barrier, *command, demoted.clone());
+        };
+        // Counted for the Sync installed only: one refused, or held
+        // while rows ahead of it are written and then taken again,
+        // carried nothing (#213 review).
+        self.sync_carried += sync_work(&decision).saturating_sub(given);
+        let barrier = self.allocate();
+        // The selection goes down with the marker, in the one batch.
+        // A marker without it would let this replica restart claiming
+        // it had synchronized ballot B while its command ledger still
+        // held the old state, and recovery selection treats the
+        // highest synchronized ballot as the authoritative source of
+        // accepted state. Either both rows are durable or neither is,
+        // and a restart resumes the installation from the row.
+        let mut updates = alloc::vec![
+            sync_row,
+            promise_update(self.config.identity.epoch, &record).expect("bounded"),
+        ];
+        // What the selection leaves out goes in the same batch, so a
+        // restart cannot bring an acceptance back beside the new
+        // marker.
+        let epoch = self.config.identity.epoch;
+        // Kept until the marker's batch is durable (review): taken
+        // here, a failed batch lost it, and the Sync sent again
+        // released nothing for the rest of the boot.
+        let released = match &self.report_cut {
+            Some((ballot, cut)) if *ballot == decision.ballot => {
+                install::released(&decision, cut, &self.table)
             }
-            self.sync_demoted = demoted.into_iter().map(|(c, _)| c).collect();
-            self.sync_released = released;
-            self.sync_barrier = Some((barrier, decision));
-            return alloc::vec![Effect::Persist(PersistBatch {
-                barrier,
-                base: None,
-                updates,
-            })];
+            _ => Vec::new(),
+        };
+        for command in &released {
+            // A record whose batch is still in flight too: written
+            // after this deletion was decided, it became durable
+            // beside the marker, and every later report named an
+            // acceptance the Sync had released (task-d33,
+            // protocol_sim row 4, five voters, seed 6).
+            if self.history.ledger.written(command) {
+                updates.push(dependency_delete(epoch, command));
+                self.history.ledger.stage_removal(barrier, *command);
+            }
+            if self.history.payloads.contains_key(command) {
+                updates.push(crate::rows::payload_delete(command));
+            }
         }
-        // The promise row already records this synchronized ballot (a
-        // recovered replica, or the row just became durable): activating
-        // and installing are idempotent.
-        self.activate(decision)
+        let demoted = install::demoted(&decision, &released, &self.table);
+        for (command, demoted) in &demoted {
+            // With its payload row where none is durable or being
+            // written: a record whose own batch failed is demoted
+            // here too, and its dependency row alone left a record
+            // durable without its payload, which a later vote named
+            // and a selection then re-proposed with no supplier
+            // (protocol_sim row 21, five voters, seed 609).
+            // The row first (task-d121), as everywhere a record's
+            // rows go down together.
+            updates.push(self.dependency_row(command, demoted));
+            updates.extend(nothing_purge(command, demoted));
+            if self.payload_row(command).is_none()
+                && let Some(payload) = self.history.payloads.get(command)
+            {
+                updates.push(payload_write(&self.table, command, payload).expect("bounded"));
+                self.durable_payloads.push(barrier, *command);
+            }
+            self.history
+                .ledger
+                .stage(barrier, *command, demoted.clone());
+        }
+        self.sync_demoted = demoted.into_iter().map(|(c, _)| c).collect();
+        self.sync_released = released;
+        self.sync_barrier = Some((barrier, decision));
+        alloc::vec![Effect::Persist(PersistBatch {
+            barrier,
+            base: None,
+            updates,
+        })]
     }
 
     /// Activate `decision`'s ballot: its fast set, its entries, and the
@@ -3008,136 +2858,38 @@ impl Follower {
     }
 
     /// Hold `command` as nothing (task-d121), for a Sync entry or a
-    /// proposal that carries it so: a record it doesn't hold yet is made,
-    /// and one below COMMIT under facts is replaced, its payload dropped
-    /// as a release drops it. The payload row on disk goes with every
-    /// batch that writes the nothing's row ([`crate::rows::nothing_purge`]).
-    ///
-    /// A record at COMMIT or executed is left as it is: under facts, the
-    /// nothing is a second decision, which the caller's admission check
-    /// stops on.
+    /// proposal that carries it so ([`crate::nothing::take_nothing`]).
     fn take_nothing(&mut self, command: CommandId) {
-        match self.table.phase_of(&command) {
-            None => {
-                let keys = alloc::vec![crate::leader::CONSERVATIVE_KEY.to_vec()];
-                // Recovery work, bounded by the Sync or the proposal that
-                // carries it, as a selected entry's payload is.
-                let _ = self
-                    .table
-                    .initialize_beyond_capacity(command, NOTHING_ADMISSION, keys);
-            }
-            Some(phase)
-                if phase < Phase::Commit
-                    && self.table.record(&command).is_some_and(|r| !r.is_nothing()) =>
-            {
-                self.table.rebind(&command, NOTHING_ADMISSION);
-                if let Some(payload) = self.history.payloads.remove(&command)
-                    && self.history.bindings.get(&payload.retry_key) == Some(&command)
-                {
-                    self.history.bindings.remove(&payload.retry_key);
-                }
-                self.history.served_payloads.remove(&command);
-                self.payload_unwritten.remove(&command);
-                self.note_lacking(command);
-            }
-            Some(_) => {}
+        let replaced = crate::nothing::take_nothing(
+            &mut self.table,
+            &mut self.history.payloads,
+            &mut self.history.bindings,
+            &mut self.history.served_payloads,
+            command,
+            crate::leader::CONSERVATIVE_KEY,
+        );
+        if replaced {
+            self.payload_unwritten.remove(&command);
+            self.note_lacking(command);
         }
     }
 
-    /// Drop what this replica holds of an undecided command a durable Sync
-    /// released (task-d24): its table slot, its payload and binding, and
-    /// ballot-scoped state, as if it had never held it.
-    fn release_undecided(&mut self, command: &CommandId) {
-        if !self.table.release(command) {
-            return;
-        }
-        if let Some(payload) = self.history.payloads.remove(command) {
-            self.history.bindings.remove(&payload.retry_key);
-        }
-        if let Some(key) = self.history.ledger.unbind_bare(command)
-            && self.history.bindings.get(&key) == Some(command)
-        {
-            self.history.bindings.remove(&key);
-        }
-        self.history.served_payloads.remove(command);
-        self.history.votes.remove(command);
-        if let Some((seqnum, _)) = self.history.adopted.remove(command) {
-            self.history.frontier_ready.remove(&(seqnum, *command));
-        }
-        self.held.remove(command);
-        self.unkeep(command);
-        self.note_lacking(*command);
+    /// Drop what is left here of an undecided command that a durable Sync
+    /// released (task-d24), besides what [`install::take_back`] drops, as
+    /// if this replica had never held it.
+    fn note_released(&mut self, command: CommandId) {
+        self.held.remove(&command);
+        self.unkeep(&command);
+        self.note_lacking(command);
         // Nothing waits on a released command: it will not move here
         // again, and the sweep that pruned such an entry is rare now
         // (task-d111's cut (d)).
-        if let Some(waiting) = self.history.held_waiters.remove(command) {
+        if let Some(waiting) = self.history.held_waiters.remove(&command) {
             let held = &self.held;
             self.history
                 .held_check
                 .extend(waiting.into_iter().filter(|c| held.contains_key(c)));
         }
-    }
-
-    /// `decision` with every command this replica holds committed that it
-    /// leaves out, carried at COMMIT under the facts it was committed with
-    /// (task-d80): a pending COMMIT entry of the Sync it replaces, or a
-    /// record committed here and not yet executed.
-    ///
-    /// A commit is a decision, whichever ballot carried it, and nothing
-    /// else keeps it here. It is not written as a row, so a restart reads
-    /// the acceptance back and knows the commit only from the Sync row it
-    /// resumes; the next Sync replaces that row and its pending entries,
-    /// and its marker demotes the acceptance it does not carry and
-    /// releases what it does not name. A Sync leaves such a command out
-    /// when its majority executed and forgot it, or never held it, and
-    /// without catch-up nothing serves it here again. Left so, the voter
-    /// reported a decided command at PRE-ACCEPT, without the one it was
-    /// decided after, and a later selection from voters as far behind
-    /// re-proposed it under other dependencies (protocol_sim row 9, three
-    /// voters, seed 296, with three acknowledgements in four to a
-    /// follower lost and catch-up off). Carried, it is named, so the
-    /// marker neither releases it nor demotes an acceptance under the
-    /// same dependencies; it is written in the Sync row, so a restart
-    /// resumes it; and it is reported at COMMIT, which every later
-    /// selection keeps by the source rule's commit exception.
-    ///
-    /// Only this replica's copy changes. The Sync each voter installs is
-    /// its own row, and no other voter reads it: a candidate's sources are
-    /// fast sets, and its selection is from the reports.
-    ///
-    /// Returned with how many entries of each kind were carried
-    /// (task-d106).
-    fn carry_commits(&self, mut decision: SyncDecision) -> (SyncDecision, Carried) {
-        let mut carried: BTreeMap<CommandId, SyncEntry> = self
-            .sync_pending
-            .iter()
-            .filter(|(c, e)| e.phase == Phase::Commit && !decision.entries.contains_key(c))
-            .map(|(c, e)| (*c, e.clone()))
-            .collect();
-        let pending: Vec<CommandId> = carried.keys().copied().collect();
-        let mut held = Vec::new();
-        for (c, r) in self.table.records() {
-            if r.phase == Phase::Commit
-                && !decision.entries.contains_key(c)
-                && !carried.contains_key(c)
-            {
-                held.push(*c);
-                carried.insert(
-                    *c,
-                    SyncEntry {
-                        command: *c,
-                        phase: Phase::Commit,
-                        deps: r.deps.clone(),
-                        path: r.path,
-                        paths: r.paths.clone(),
-                        seqnum: r.synced_seq.unwrap_or(0),
-                        admission: r.payload,
-                    },
-                );
-            }
-        }
-        decision.entries.extend(carried);
-        (decision, Carried { pending, held })
     }
 
     /// `decision`, carried past its row, made to fit by what this
@@ -3170,46 +2922,16 @@ impl Follower {
         carried: &Carried,
     ) -> Fitted {
         let epoch = self.config.identity.epoch;
-        let durable_commit = |ledger: &DurableLedger, c: &CommandId| {
-            ledger.record(c).is_some_and(|r| r.phase == Phase::Commit)
-        };
-        // Left out only while every dependency stays protected: executed,
-        // durable at COMMIT itself, still in the Sync, which names it, or
-        // not held here, which the marker cannot release or demote. A
-        // later Sync judges again, and one that fits carries the record.
-        // A record durable at COMMIT over a dependency whose commit is in
-        // memory only, as a crash between these rows and the marker
-        // leaves it, stays carried: left out, nothing named the
-        // dependency, and the marker released it under a command durable
-        // at COMMIT (Codex review).
-        let leave_out: Vec<CommandId> = carried
-            .held
-            .iter()
-            .filter(|c| {
-                durable_commit(&self.history.ledger, c)
-                    && self.table.record(c).is_some_and(|r| {
-                        r.deps.iter().all(|d| {
-                            matches!(self.table.phase_of(d), None | Some(Phase::Executed))
-                                || durable_commit(&self.history.ledger, d)
-                                || decision.entries.contains_key(d)
-                        })
-                    })
-            })
-            .copied()
-            .collect();
-        let left_out = !leave_out.is_empty();
-        for c in &leave_out {
-            decision.entries.remove(c);
-        }
+        let left_out = install::leave_out(
+            &mut decision.entries,
+            &carried.held,
+            &self.table,
+            &self.history.ledger,
+        );
         if left_out && let Ok(update) = crate::rows::bounded_sync_update(epoch, &decision) {
             return Fitted::Row(decision, update);
         }
-        let writable: Vec<CommandId> = carried
-            .held
-            .iter()
-            .filter(|c| !durable_commit(&self.history.ledger, c) && self.commit_row_writable(c))
-            .copied()
-            .collect();
+        let writable = install::rows_to_write(&carried.held, &self.history, &self.table);
         if writable.is_empty() || self.alloc.is_none() {
             return Fitted::No;
         }
@@ -3232,18 +2954,6 @@ impl Follower {
             failed: false,
         });
         Fitted::Writing(effects)
-    }
-
-    /// Whether `command`, held at COMMIT, can have its COMMIT row written
-    /// (task-d106): its payload row is durable or its payload is held to
-    /// write beside it, or it names no payload.
-    fn commit_row_writable(&self, command: &CommandId) -> bool {
-        self.table.record(command).is_some_and(|r| {
-            r.phase == Phase::Commit
-                && (r.facts().is_none()
-                    || self.history.served_payloads.contains(command)
-                    || self.history.payloads.contains_key(command))
-        })
     }
 
     /// Write the COMMIT rows of `commands`, held at COMMIT, in batches of
@@ -3319,122 +3029,27 @@ impl Follower {
     }
 
     /// Hold `decision`'s entries for installation, in place of whatever an
-    /// earlier Sync left pending (task-d20).
-    ///
-    /// The Sync whose row is durable is the synchronized ballot's
-    /// selection, and it supersedes every earlier one: a decision of an
-    /// earlier ballot was accepted by a majority there, which the later
-    /// selection's reports intersect, so a voter there reports it unless
-    /// it executed and retired it past its window. An earlier entry the
-    /// later selection leaves out was therefore never decided, or was
-    /// executed by a reporter and retired, which catch-up serves; its
-    /// acceptance, if any, was demoted with the later marker (task-d11).
-    /// Without catch-up nothing serves it, so an earlier entry this
-    /// replica holds at COMMIT is not left to this: `carry_commits` merged
-    /// it into `decision` before the marker (task-d80).
-    /// Kept, the earlier entries went into every report after it, so a
-    /// voter behind across failed ballots reported more each time, and
-    /// the Sync selected from its report grew with them.
-    ///
-    /// What an earlier Sync left uninstalled is not this ballot's, and
-    /// installing one of its entries would write an acceptance the new
-    /// selection re-proposed or left out, back over the demotion
-    /// (task-d34: a restart resumed an older Sync, took a newer one, and
-    /// the older entry's ACCEPT came back at the new synchronized
-    /// ballot).
+    /// earlier Sync left pending ([`install::replace_pending`]).
     fn replace_sync_pending(&mut self, decision: &SyncDecision) {
-        // The placeholders the superseded entries made go with them,
-        // unless a proposal held here is waiting on the command: kept,
-        // repeated failed ballots with entries whose payloads never came
-        // filled the table with slots nothing would ever fill (Codex
-        // review).
-        let superseded: Vec<CommandId> = self
-            .sync_pending
-            .keys()
-            .filter(|c| !decision.entries.contains_key(c) && !self.held.contains_key(c))
-            .copied()
-            .collect();
-        for command in superseded {
-            self.table.forget_placeholder(&command);
-        }
-        self.sync_pending.clear();
-        for (c, e) in &decision.entries {
-            if self.table.phase_of(c).is_none() {
-                self.table.expect_beyond_capacity(*c);
-            }
-            self.sync_pending.insert(*c, e.clone());
-        }
+        install::replace_pending(
+            &mut self.sync_pending,
+            &mut self.table,
+            decision,
+            &self.held,
+        );
         self.note_sync_all();
-        self.sync_waiters.clear();
-        self.sync_rescan = true;
+        self.sync_waiters.examine_all();
         self.table.watch_raises(!self.sync_pending.is_empty());
     }
 
     /// What a pending Sync entry waits on before it can be installed, or
-    /// `None` if it can be installed now: the entry itself while it has
-    /// no record here or awaits the selected facts, else its first
-    /// dependency below ACCEPT.
-    ///
-    /// A nothing entry (task-d121) waits on neither: it has no payload to
-    /// fetch, and it replaces whatever this replica holds below COMMIT.
+    /// `None` if it can be installed now ([`install::blocker`]).
     fn sync_blocker(&self, command: &CommandId, entry: &SyncEntry) -> Option<CommandId> {
-        // Retired here, with what it was executed under still to be read:
-        // the entry waits for the read, and is checked against it
-        // (task-d121).
-        if entry.admission.is_some() && self.retired_unread(command) {
-            return Some(*command);
-        }
-        // Committed or executed here under other facts than the entry
-        // names: a second decision of one command, which `advance_sync`
-        // stops on. Nothing the entry waits for can change that, and held
-        // behind a dependency it never reported while the replica went on
-        // executing its own facts (Astra on #327).
-        if let (Some(selected), Some(held)) = (
-            entry.admission,
-            self.table
-                .record(command)
-                .filter(|r| r.phase >= Phase::Commit)
-                .and_then(|r| r.payload),
-        ) && held != selected
-        {
-            return None;
-        }
-        let nothing = entry.admission.as_ref().is_some_and(is_nothing);
-        if !nothing
-            && (self.table.phase_of(command).is_none() || self.awaits_selected_facts(command))
-        {
-            return Some(*command);
-        }
-        match crate::phase::guard_accept(&entry.deps, |d| self.table.phase_of(d)) {
-            Ok(()) => None,
-            Err(
-                crate::phase::GuardViolation::DependencyUnknown { dep }
-                | crate::phase::GuardViolation::DependencyNotAccepted { dep }
-                | crate::phase::GuardViolation::DependencyNotCommitted { dep }
-                | crate::phase::GuardViolation::DependencyNotExecuted { dep },
-            ) => Some(dep),
-        }
-    }
-
-    /// The pending Sync entries to examine now: every one after a
-    /// replacement or a restart, else the ones waiting on a command the
-    /// table noted a change for, and each such command's own entry.
-    fn sync_candidates(&mut self) -> BTreeSet<CommandId> {
-        let raised = self.table.take_raised();
-        if core::mem::take(&mut self.sync_rescan) {
-            self.sync_waiters.clear();
-            return self.sync_pending.keys().copied().collect();
-        }
-        let mut out = BTreeSet::new();
-        for command in raised {
-            if let Some(waiting) = self.sync_waiters.remove(&command) {
-                out.extend(waiting);
-            }
-            if self.sync_pending.contains_key(&command) {
-                out.insert(command);
-            }
-        }
-        out
+        let awaited = install::Awaited {
+            row: self.retired_unread(command),
+            facts: self.awaits_selected_facts(command),
+        };
+        install::blocker(&self.sync_pending, &self.table, command, entry, awaited)
     }
 
     /// Install every Sync entry whose payload is known and whose
@@ -3454,14 +3069,18 @@ impl Follower {
             // undemoted: an acceptance the next report names at the new
             // ballot, which the guard keeps as decided (task-d20 review).
             // Activation replaces what is pending anyway and examines
-            // every entry again (`sync_rescan`); what the table noted
+            // every entry again ([`Waiters::examine_all`]); what the table noted
             // meanwhile stays noted, since nothing takes it here.
             if self.sync_barrier.is_some() {
                 self.learn();
                 return effects;
             }
             let mut ready = Vec::new();
-            for command in self.sync_candidates() {
+            let raised = self.table.take_raised();
+            for command in self
+                .sync_waiters
+                .take_candidates(&self.sync_pending, raised)
+            {
                 let Some(entry) = self.sync_pending.get(&command) else {
                     continue;
                 };
@@ -3472,16 +3091,13 @@ impl Follower {
                         if blocker == command && self.retired_unread(&command) {
                             self.retired_wanted.insert(command);
                         }
-                        self.sync_waiters
-                            .entry(blocker)
-                            .or_default()
-                            .insert(command);
+                        self.sync_waiters.wait(blocker, command);
                     }
                 }
             }
             if ready.is_empty() {
                 if self.sync_pending.is_empty() {
-                    self.sync_waiters.clear();
+                    self.sync_waiters = Waiters::none();
                     self.table.watch_raises(false);
                 }
                 self.learn();
@@ -3490,98 +3106,47 @@ impl Follower {
             for command in ready {
                 let entry = self.sync_pending.remove(&command).expect("ready");
                 self.note_sync(command);
-                if entry.admission.as_ref().is_some_and(is_nothing) {
-                    // Taken only where the selection's acceptance then
-                    // takes, so the nothing is in memory only with its row
-                    // (#327 review A3). Otherwise the entry is skipped as
-                    // one whose acceptance is refused below, facts intact.
-                    if !self.table.accepts(&command, &entry.deps) {
-                        continue;
+                let installed = install::install(
+                    &mut self.table,
+                    &mut self.history,
+                    command,
+                    &entry,
+                    crate::leader::CONSERVATIVE_KEY,
+                );
+                let held = match installed {
+                    Installed::Skipped => continue,
+                    Installed::Retired => {
+                        // Its payload row, where it is still kept, is what
+                        // it was executed under. Past that, its ledger
+                        // record or its dependency row, read before the
+                        // entry was ready, says it.
+                        let facts = self.retired_facts(&command);
+                        if self.campaign.is_none() {
+                            self.executed_rows.remove(&command);
+                        }
+                        match install::retired_otherwise(&entry, facts) {
+                            None => continue,
+                            Some(held) => Some(held),
+                        }
                     }
-                    self.take_nothing(command);
-                }
-                if self.table.record(&command).is_none() {
-                    // Executed here and already retired: `phase_of` answers
-                    // EXECUTED from the tombstone, and there is no record
-                    // left to install the selection over or to write a row
-                    // for. Its place in every key's order is covered by the
-                    // log's prefix digest, as for any retired command, and
-                    // realigning a log to it would leave an anchor that no
-                    // append ever claims. A voter that led, retired what it
-                    // executed, was killed and came back as a follower
-                    // receives exactly these entries in the next leader's
-                    // Sync, and installing them was a panic.
-                    //
-                    // Its payload row, where it is still kept, is what it
-                    // was executed under: other facts in the selection are
-                    // a second decision, as for a record (task-d14). Past
-                    // that, its ledger record or its dependency row, read
-                    // before the entry was ready, says it, and a nothing
-                    // against facts either way round is one too
-                    // (task-d121).
-                    let facts = self.retired_facts(&command);
-                    if self.campaign.is_none() {
-                        self.executed_rows.remove(&command);
+                    Installed::Contradicts(held) => Some(held),
+                    Installed::Yes { replaced } => {
+                        if replaced {
+                            self.payload_unwritten.remove(&command);
+                            self.note_lacking(command);
+                        }
+                        None
                     }
-                    if let (Some(selected), RetiredFacts::Under(held)) = (entry.admission, facts)
-                        && held != selected
-                    {
-                        self.rejections
-                            .push(FollowerRejection::IncompatibleAdmission {
-                                command,
-                                held,
-                                selected,
-                            });
-                        self.halted = Some(command);
-                    }
-                    continue;
-                }
-                // Committed or executed here under other facts than the
-                // selection names: a second decision of one command, which
-                // no rebinding may paper over (task-d14). Only a record
-                // below COMMIT is rebound (`awaits_selected_facts`).
-                if let (Some(selected), Some(held)) = (
-                    entry.admission,
-                    self.table.record(&command).and_then(|r| r.payload),
-                ) && held != selected
-                {
+                };
+                if let Some(held) = held {
                     self.rejections
                         .push(FollowerRejection::IncompatibleAdmission {
                             command,
                             held,
-                            selected,
+                            selected: entry.admission.expect("compared"),
                         });
                     self.halted = Some(command);
                     continue;
-                }
-                // Installing the selection means installing its whole
-                // evidence, not only the combined digest: the per-key
-                // logs are realigned to the selected order first, so a
-                // later command derives its dependencies from the chosen
-                // tail rather than this replica's pre-accept one. The
-                // realignment is idempotent and monotone in the sequence
-                // number, so it also runs for a record already committed
-                // here, whose dependencies are then left alone.
-                self.table
-                    .record_leader_path(command, entry.seqnum, None, &entry.paths);
-                // The selected order replaces a local one that is merely
-                // accepted: an ACCEPT record from a lower synchronized
-                // ballot may legally disagree with the chosen entry, and
-                // keeping it would execute against another dependency
-                // graph than the replicas that installed the selection.
-                // Committed and executed records keep their dependencies.
-                if self.table.phase_of(&command) < Some(Phase::Commit)
-                    && self
-                        .table
-                        .adopt(command, entry.deps.clone(), Some(&entry.paths), entry.path)
-                        .is_err()
-                {
-                    continue;
-                }
-                if entry.phase == Phase::Commit
-                    && self.table.phase_of(&command) < Some(Phase::Commit)
-                {
-                    let _ = self.table.commit(command);
                 }
                 let record = self.table.record(&command).expect("installed").clone();
                 let row = self.dependency_row(&command, &record);
@@ -4024,7 +3589,7 @@ impl Follower {
                 .filter(|c| read.contains_key(c))
                 .copied()
                 .collect();
-            self.sync_rescan = true;
+            self.sync_waiters.examine_all();
             effects.extend(self.advance_sync());
             for command in ready {
                 let (from, proposal) = self.retired_proposals.remove(&command).expect("held");
@@ -6002,7 +5567,7 @@ impl Follower {
             return Vec::new();
         };
         self.sync_waiters
-            .keys()
+            .blockers()
             .copied()
             .filter(|d| {
                 selection.reproposed.contains(d)
@@ -7926,7 +7491,7 @@ impl Follower {
                     {
                         self.sync_pending.entry(command).or_insert(entry);
                         self.note_sync(command);
-                        self.sync_rescan = true;
+                        self.sync_waiters.examine_all();
                         self.table.watch_raises(true);
                         self.sync_reinstall = true;
                     }
@@ -8000,11 +7565,12 @@ impl Follower {
                     if self.sync_unwritten == Some(decision.ballot) {
                         self.sync_unwritten = None;
                     }
-                    for command in core::mem::take(&mut self.sync_demoted) {
-                        self.table.demote(&command);
-                    }
-                    for command in core::mem::take(&mut self.sync_released) {
-                        self.release_undecided(&command);
+                    let demoted = core::mem::take(&mut self.sync_demoted);
+                    let released = core::mem::take(&mut self.sync_released);
+                    for command in
+                        install::take_back(&mut self.table, &mut self.history, &demoted, &released)
+                    {
+                        self.note_released(command);
                     }
                     // Unless a higher ballot was promised while the row was
                     // becoming durable: that cut supersedes this one and its

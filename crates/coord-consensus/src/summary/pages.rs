@@ -648,49 +648,26 @@ impl ReportAssembler {
         }
     }
 
-    /// The replicas every page of whose report is held
-    /// ([`ReportAssembler::all_pages_held`]).
+    /// Whether every page of `replica`'s report is held.
     #[cfg_attr(verus_keep_ghost, verus_spec(r =>
         requires
             self.inv(),
         ensures
-            btree_set_inv(&r),
-            forall|replica: ReplicaId| #[trigger] r@.contains(replica)
-                <==> self.transfers().contains_key(replica)
-                    && is_held(self.transfers()[replica]),
+            r == (self.transfers().contains_key(*replica)
+                && is_held(self.transfers()[*replica])),
     ))]
-    pub(crate) fn held_whole(&self) -> BTreeSet<ReplicaId> {
-        let mut held = BTreeSet::new();
-        let listed = self.transfers.iter();
-        #[cfg(verus_keep_ghost)]
-        proof_decl! {
-            let ghost all = listed.remaining();
-        }
-        #[cfg(verus_keep_ghost)]
-        proof! {
-            lemma_lists(self.transfers(), all);
-        }
-        #[cfg_attr(verus_keep_ghost, verus_spec(iter =>
-            invariant
-                self.inv(),
-                iter.seq() == all,
-                lists(self.transfers(), all),
-                btree_set_inv(&held),
-                forall|replica: ReplicaId| #[trigger] held@.contains(replica)
-                    <==> exists|i: int| 0 <= i < iter.index() && *(#[trigger] all[i]).0 == replica
-                        && is_held(*all[i].1),
-        ))]
-        for (replica, transfer) in listed {
-            #[cfg(verus_keep_ghost)]
-            proof! {
-                assert(all[iter.index()] == (replica, transfer));
-                lemma_transfer_held(*transfer, self.of_ballot(), self.most_pages(), *replica);
+    pub(crate) fn holds_whole(&self, replica: &ReplicaId) -> bool {
+        match self.transfers.get(replica) {
+            Some(transfer) => {
+                #[cfg(verus_keep_ghost)]
+                proof! {
+                    lemma_transfer_held(
+                        *transfer, self.of_ballot(), self.most_pages(), *replica);
+                }
+                transfer.pages.len() == transfer.total as usize
             }
-            if transfer.pages.len() == transfer.total as usize {
-                held.insert(*replica);
-            }
+            None => false,
         }
-        held
     }
 
     /// The reports of the replicas every page of whose report is held,

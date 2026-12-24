@@ -12532,6 +12532,196 @@ fn a_nothing_sync_entry_over_a_commit_under_facts_stops() {
     );
 }
 
+/// A committed entry is installed committed, whichever order the payloads
+/// arrive in (task-d139). A voter holding `d` accepted under other facts than
+/// the Sync names waits for its payload, and `c`, committed after `d`, was
+/// installed over the acceptance meanwhile: its commit was refused, since `d`
+/// was not committed yet, and nothing committed it again when `d` was. The
+/// leader proposes no command that it executed, so `c` and everything after
+/// it waited for catch-up.
+#[test]
+fn a_committed_entry_waits_for_the_commit_of_an_entry_it_depends_on() {
+    let mut cluster = Cluster::new(3);
+    let d = cluster.admit_at(1, 1, &[1]);
+    let c = cluster.admit_at(2, 1, &[1]);
+    let payloads: BTreeMap<_, _> = payload_rows(&cluster.nodes[1].storage)
+        .into_iter()
+        .collect();
+    install_sync_reproposing(
+        &mut cluster,
+        ballot(1, 2),
+        vec![sync_entry(
+            d,
+            Phase::Accept,
+            coord_consensus::NOTHING_ADMISSION,
+        )],
+        BTreeSet::from([c]),
+    );
+    let mut after = sync_entry(c, Phase::Commit, payloads[&c].admission_digest());
+    after.deps = vec![d];
+    install_sync(
+        &mut cluster,
+        ballot(2, 2),
+        vec![
+            sync_entry(d, Phase::Commit, payloads[&d].admission_digest()),
+            after,
+        ],
+    );
+    let phase = |cluster: &Cluster, x| cluster.nodes[1].follower().table().phase_of(x);
+    assert!(
+        phase(&cluster, &d) < Some(Phase::Commit),
+        "its payload is missing"
+    );
+    let effects = cluster.nodes[1].step(peer_event(
+        r(2),
+        ProtocolMessage::PayloadResponse {
+            command: d,
+            payload: payloads[&d].clone(),
+        },
+    ));
+    cluster.handle(1, effects);
+    assert!(phase(&cluster, &d) >= Some(Phase::Commit));
+    assert!(
+        phase(&cluster, &c) >= Some(Phase::Commit),
+        "{:?}",
+        phase(&cluster, &c)
+    );
+}
+
+/// #449 review: a commit held only as a pending entry, which the next Sync
+/// has at ACCEPT, stays as that Sync has it. The voter reports it accepted
+/// under the same facts and dependencies, and installs it so once its payload
+/// comes: the selection keeps the decision, and the new leader commits it
+/// again. One that the next Sync leaves out is carried at COMMIT: the control.
+#[test]
+fn a_pending_commit_that_the_next_sync_has_accepted_is_accepted_again() {
+    for named in [true, false] {
+        let mut cluster = Cluster::new(3);
+        let d = cluster.admit_at(1, 1, &[1]);
+        let payloads: BTreeMap<_, _> = payload_rows(&cluster.nodes[1].storage)
+            .into_iter()
+            .collect();
+        let facts = payloads[&d].admission_digest();
+        install_sync(
+            &mut cluster,
+            ballot(1, 2),
+            vec![sync_entry(
+                d,
+                Phase::Accept,
+                coord_consensus::NOTHING_ADMISSION,
+            )],
+        );
+        // Decided under its facts, and pending: its payload is gone here.
+        install_sync(
+            &mut cluster,
+            ballot(2, 2),
+            vec![sync_entry(d, Phase::Commit, facts)],
+        );
+        let phase = |cluster: &Cluster| cluster.nodes[1].follower().table().phase_of(&d);
+        assert!(
+            phase(&cluster) < Some(Phase::Commit),
+            "its payload is missing"
+        );
+        let next = if named {
+            vec![sync_entry(d, Phase::Accept, facts)]
+        } else {
+            vec![]
+        };
+        install_sync(&mut cluster, ballot(3, 2), next);
+        let expected = if named { Phase::Accept } else { Phase::Commit };
+        let report = cluster.nodes[1].follower().report(ballot(4, 2));
+        let [entry] = &report.entries[..] else {
+            panic!("one entry: {report:?}");
+        };
+        assert_eq!(
+            (entry.command, entry.phase, entry.admission, &entry.deps[..]),
+            (d, expected, Some(facts), &[][..])
+        );
+        let effects = cluster.nodes[1].step(peer_event(
+            r(2),
+            ProtocolMessage::PayloadResponse {
+                command: d,
+                payload: payloads[&d].clone(),
+            },
+        ));
+        cluster.handle(1, effects);
+        if named {
+            assert_eq!(phase(&cluster), Some(expected));
+        } else {
+            assert!(phase(&cluster) >= Some(expected));
+        }
+    }
+}
+
+/// #449 review: the payload that a pending commit waits for comes while the
+/// next Sync's marker is being written. It binds the nothing accepted here to
+/// the decided facts, which is no vote: once the marker is durable the command
+/// is still accepted, under those facts, as that Sync has it.
+#[test]
+fn a_payload_that_binds_an_acceptance_while_a_marker_is_in_flight_leaves_it_carried() {
+    let (mut f, d) = follower_with_x_promised(ballot(1, 2));
+    let payload = payload_record(admission(1, 1).1);
+    let facts = payload.admission_digest();
+    let nothing = coord_consensus::NOTHING_ADMISSION;
+    let promise = |b| {
+        peer_event(
+            r(2),
+            ProtocolMessage::NewLeader {
+                ballot: b,
+                executed: ExecutionPosition::ZERO,
+                store: coord_types::ids::StoreInstanceId([0; 16]),
+            },
+        )
+    };
+    let sync = |b, phase, admission| {
+        peer_event(
+            r(2),
+            ProtocolMessage::Sync(SyncDecision {
+                ballot: b,
+                source_ballot: ballot(0, 0),
+                entries: BTreeMap::from([(d, sync_entry(d, phase, admission))]),
+                reproposed: BTreeSet::new(),
+                counted: Default::default(),
+                nothing: Default::default(),
+            }),
+        )
+    };
+    let held = |f: &Follower| {
+        let record = f.table().record(&d).unwrap();
+        (record.phase, record.payload)
+    };
+    drive_durable(&mut f, sync(ballot(1, 2), Phase::Accept, nothing));
+    drive_durable(&mut f, promise(ballot(2, 2)));
+    drive_durable(&mut f, sync(ballot(2, 2), Phase::Commit, facts));
+    assert_eq!(held(&f), (Phase::Accept, Some(nothing)));
+    let last = ballot(3, 2);
+    drive_durable(&mut f, promise(last));
+    let marker = f.step(sync(last, Phase::Accept, facts));
+    let bound = f.step(peer_event(
+        r(2),
+        ProtocolMessage::PayloadResponse {
+            command: d,
+            payload,
+        },
+    ));
+    // Bound already, and the marker isn't durable yet.
+    assert_eq!(held(&f), (Phase::Accept, Some(facts)));
+    assert_eq!(durable_events(&marker).len(), 1);
+    for event in durable_events(&marker)
+        .into_iter()
+        .chain(durable_events(&bound))
+    {
+        drive_durable(&mut f, event);
+    }
+    let report = f.report(ballot(4, 2));
+    let reported: Vec<_> = report
+        .entries
+        .iter()
+        .map(|e| (e.command, e.phase, e.admission))
+        .collect();
+    assert_eq!(reported, [(d, Phase::Accept, Some(facts))]);
+}
+
 /// A proposal of `d` under `admission` from the leader of `b`, with no
 /// order.
 fn propose(cluster: &mut Cluster, b: Ballot, d: CommandId, admission: Digest32) {

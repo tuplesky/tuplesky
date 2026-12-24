@@ -146,6 +146,7 @@ mod index;
 pub mod leader;
 pub mod learner;
 pub mod messages;
+mod nothing;
 pub mod phase;
 pub mod publication;
 pub mod quorum;

@@ -73,6 +73,12 @@ measured = [
     { file = "crates/coord-consensus/src/follower/history/proof.rs" },
     { file = "crates/coord-consensus/src/follower/restart.rs", unproved = [] },
     { file = "crates/coord-consensus/src/follower/restart/proof.rs" },
+    { file = "crates/coord-consensus/src/nothing.rs" },
+    { file = "crates/coord-consensus/src/nothing/proof.rs" },
+    { file = "crates/coord-consensus/src/leader/takeover.rs" },
+    { file = "crates/coord-consensus/src/leader/takeover/proof.rs" },
+    { file = "crates/coord-consensus/src/follower/install.rs" },
+    { file = "crates/coord-consensus/src/follower/install/proof.rs" },
     { file = "crates/coord-journal-api/src/frontier.rs", unproved = ["CheckpointPointerV1", "select_recovery_pointer", "AppliedFrontier"] },
     { file = "crates/coord-journal-api/src/frontier/proof.rs" },
     { file = "crates/coord-journal-api/src/head.rs", unproved = ["StreamPosition", "WrittenBytes"] },
@@ -1914,6 +1920,21 @@ new = "            let _ = replica;\n"
 fails = ["summary::pages::ReportAssembler::keep_from"]
 
 [[mutant]]
+name = "whole-with-a-page-missing"
+what = "a report counts as whole while one of its pages is missing"
+crate = "coord-consensus"
+file = "summary/pages.rs"
+old = """
+                transfer.pages.len() == transfer.total as usize
+            }
+            None => false,"""
+new = """
+                transfer.pages.len() + 1 >= transfer.total as usize
+            }
+            None => false,"""
+fails = ["summary::pages::ReportAssembler::holds_whole"]
+
+[[mutant]]
 name = "promise-from-a-second-store"
 what = "a second promise from another store takes the place of the first"
 crate = "coord-consensus"
@@ -2303,6 +2324,628 @@ file = "campaign/choice.rs"
 old = "                    Some(Some(deps)) => same_deps(deps, &entry.deps),"
 new = "                    Some(Some(_)) => false,"
 fails = ["campaign::choice::Choice::commit_executed"]
+
+# Taking over (task-d11, task-d121): what a new leader proposes, and what the others install.
+
+[[mutant]]
+name = "nothing-taken-for-facts"
+what = "a command selected as nothing is proposed under facts"
+crate = "coord-consensus"
+file = "leader/takeover.rs"
+old = """
+        if decision.nothing.contains(command) {
+            return Selected::Nothing;
+        }
+        match"""
+new = "        match"
+fails = ["leader::takeover::Selected::of"]
+
+[[mutant]]
+name = "entry-ahead-of-the-reproposed"
+what = "an entry is proposed before a re-proposed command it depends on"
+crate = "coord-consensus"
+file = "leader/takeover.rs"
+old = """
+        } else if decision.reproposed.contains(d) && undecided_here(table, d) {
+            Some(*d)"""
+new = """
+        } else if decision.reproposed.contains(d) && undecided_here(table, d) {
+            None"""
+fails = ["leader::takeover::last_followed"]
+
+[[mutant]]
+name = "entry-ahead-by-way-of-an-entry"
+what = "an entry is proposed before a re-proposed command that an entry it depends on follows"
+crate = "coord-consensus"
+file = "leader/takeover.rs"
+old = """
+        let followed = if decision.entries.contains_key(d) {
+            after.get(d).copied()"""
+new = """
+        let followed = if decision.entries.contains_key(d) {
+            None"""
+fails = ["leader::takeover::last_followed"]
+
+[[mutant]]
+name = "entry-after-the-first-followed"
+what = "an entry goes after the first re-proposed command it follows, not the last"
+crate = "coord-consensus"
+file = "leader/takeover.rs"
+old = """
+                if b > a {
+                    Some(b)
+                } else {
+                    Some(a)
+                }"""
+new = """
+                if b > a {
+                    Some(a)
+                } else {
+                    Some(b)
+                }"""
+fails = ["leader::takeover::last_followed"]
+
+[[mutant]]
+name = "accepted-entry-not-proposed"
+what = "an entry committed here and not executed is not proposed"
+crate = "coord-consensus"
+file = "leader/takeover.rs"
+old = "    if entry.phase >= Phase::Commit && executed_here(table, command) {"
+new = "    if entry.phase >= Phase::Commit {"
+fails = ["leader::takeover::entry_again"]
+
+[[mutant]]
+name = "followers-dropped"
+what = "of the entries that follow one re-proposed command only the first is proposed"
+crate = "coord-consensus"
+file = "leader/takeover.rs"
+old = "                waiting.push(*command);\n"
+new = "                let _ = waiting;\n"
+fails = ["leader::takeover::read_entries"]
+
+[[mutant]]
+name = "executed-tail-of-the-selection"
+what = "the chain starts after an entry that executed here"
+crate = "coord-consensus"
+file = "leader/takeover.rs"
+old = """
+            if !executed_here(table, command) {
+                read.tail = Some(*command);
+            }
+"""
+new = "            read.tail = Some(*command);\n"
+fails = ["leader::takeover::read_entries"]
+
+[[mutant]]
+name = "chain-ignores-commits"
+what = "a re-proposed command does not follow what is committed here"
+crate = "coord-consensus"
+file = "leader/takeover.rs"
+old = "    add_tails(&table.committed_tails(key), &nothing, &mut last);\n"
+new = "    add_tails(&[], &nothing, &mut last);\n"
+fails = ["leader::takeover::recovered_tails"]
+
+[[mutant]]
+name = "chain-ignores-executions"
+what = "a re-proposed command does not follow what executed here last"
+crate = "coord-consensus"
+file = "leader/takeover.rs"
+old = """
+        if !last.contains(&executed) {
+            last.push(executed);
+        }
+"""
+new = "        let _ = executed;\n"
+fails = ["leader::takeover::recovered_tails"]
+
+[[mutant]]
+name = "chain-forks"
+what = "two re-proposed commands follow the same one"
+crate = "coord-consensus"
+file = "leader/takeover.rs"
+old = """
+    let mut before = alloc::vec![command];
+    core::mem::swap(last, &mut before);
+    before
+"""
+new = """
+    let _ = command;
+    last.clone()
+"""
+fails = ["leader::takeover::followed_by"]
+
+[[mutant]]
+name = "decided-command-reproposed"
+what = "a command decided here is proposed again under other dependencies"
+crate = "coord-consensus"
+file = "leader/takeover.rs"
+old = """
+        if undecided_here(table, command)
+            && (table.phase_of(command).is_some() || decision.nothing.contains(command))"""
+new = "        if table.phase_of(command).is_some() || decision.nothing.contains(command)"
+fails = ["leader::takeover::plan"]
+
+[[mutant]]
+name = "unknown-nothing-not-proposed"
+what = "a command selected as nothing is not proposed if this leader never heard of it"
+crate = "coord-consensus"
+file = "leader/takeover.rs"
+old = "            && (table.phase_of(command).is_some() || decision.nothing.contains(command))"
+new = "            && table.phase_of(command).is_some()"
+fails = ["leader::takeover::plan"]
+
+[[mutant]]
+name = "chain-goes-on-beside-the-ready"
+what = "the next re-proposed command does not follow the entries that follow the last"
+crate = "coord-consensus"
+file = "leader/takeover.rs"
+old = "            last = ready_tails(&decision.entries, &last, ready);\n"
+new = ""
+fails = ["leader::takeover::plan"]
+
+[[mutant]]
+name = "arrived-proposed-twice"
+what = "a selected command that arrived since is proposed twice"
+crate = "coord-consensus"
+file = "leader/takeover.rs"
+old = """
+        if !decision.entries.contains_key(command)
+            && !decision.reproposed.contains(command)
+            && preaccepted_here"""
+new = """
+        if !decision.entries.contains_key(command)
+            && preaccepted_here"""
+fails = ["leader::takeover::plan"]
+
+[[mutant]]
+name = "arrived-dropped"
+what = "what arrived since the report was cut is proposed by nobody"
+crate = "coord-consensus"
+file = "leader/takeover.rs"
+old = """
+            && preaccepted_here(table, command)
+        {"""
+new = """
+            && preaccepted_here(table, command)
+            && decision.nothing.contains(command)
+        {"""
+fails = ["leader::takeover::plan"]
+
+[[mutant]]
+name = "proposed-under-the-facts-held"
+what = "a command held under other facts than the selection names is proposed under those"
+crate = "coord-consensus"
+file = "leader/takeover.rs"
+old = """
+                if held != digest {
+                    return Takes::Contradicts;
+                }
+"""
+new = "                let _ = held;\n"
+fails = ["leader::takeover::take_order"]
+
+[[mutant]]
+name = "reproposed-under-other-facts"
+what = "a command is proposed under facts other than those selected"
+crate = "coord-consensus"
+file = "leader/takeover.rs"
+old = "                    Some(payload) => admission_of(payload) == digest,"
+new = "                    Some(_) => true,"
+fails = ["leader::takeover::take_order"]
+
+[[mutant]]
+name = "nothing-proposed-over-a-decision"
+what = "a nothing is proposed for a command decided here under facts"
+crate = "coord-consensus"
+file = "leader/takeover.rs"
+old = """
+                if !held_as_nothing && !retired {
+                    return Takes::Contradicts;
+                }
+"""
+new = "                let _ = retired;\n"
+fails = ["leader::takeover::take_order"]
+
+[[mutant]]
+name = "value-without-its-order"
+what = "a record takes a selected nothing whose order it then refuses"
+crate = "coord-consensus"
+file = "leader/takeover.rs"
+old = """
+            } else if !held_as_nothing {
+                if !table.accepts(&command, &made.deps) {
+                    return Takes::No;
+                }
+"""
+new = "            } else if !held_as_nothing {\n"
+fails = ["leader::takeover::take_order"]
+
+[[mutant]]
+name = "nothing-replaces-a-decision"
+what = "a nothing takes the place of a decided command"
+crate = "coord-consensus"
+file = "nothing.rs"
+old = """
+            if phase >= Phase::Commit {
+                return false;
+            }
+"""
+new = "            let _ = phase;\n"
+fails = ["nothing::take_nothing"]
+
+[[mutant]]
+name = "nothing-keeps-the-payload"
+what = "the payload of a command stays beside the nothing that replaced it"
+crate = "coord-consensus"
+file = "nothing.rs"
+old = "    if let Some(payload) = payloads.remove(&command) {"
+new = "    if let Some(payload) = payloads.get(&command) {"
+fails = ["nothing::take_nothing"]
+
+[[mutant]]
+name = "sync-installed-twice"
+what = "the Sync of the ballot being voted in is installed again"
+crate = "coord-consensus"
+file = "follower/install.rs"
+old = "    if synced && here.active == ballot {"
+new = "    if !synced && here.active == ballot {"
+fails = ["follower::install::standing"]
+
+[[mutant]]
+name = "sync-activated-before-its-marker"
+what = "a Sync sent again is taken up before its marker is durable"
+crate = "coord-consensus"
+file = "follower/install.rs"
+old = """
+    if synced && writing {
+        return Standing::Writing;
+    }
+"""
+new = ""
+fails = ["follower::install::standing"]
+
+[[mutant]]
+name = "sync-past-a-promise"
+what = "a Sync is installed while a later promise is being written"
+crate = "coord-consensus"
+file = "follower/install.rs"
+old = """
+    if promises_past_it(ballots, &ballot) {
+        return Standing::BehindPromise;
+    }
+"""
+new = ""
+fails = ["follower::install::standing"]
+
+[[mutant]]
+name = "sync-of-a-stranger"
+what = "a Sync is taken from another replica than its leader"
+crate = "coord-consensus"
+file = "follower/install.rs"
+old = "    if ballot != promised || from != ballot.leader {"
+new = "    if ballot != promised {"
+fails = ["follower::install::standing"]
+
+[[mutant]]
+name = "cyclic-sync-installed"
+what = "a selection that has no order is installed"
+crate = "coord-consensus"
+file = "follower/install.rs"
+old = "        return Standing::Cyclic(cycle);\n"
+new = "        let _ = cycle;\n"
+fails = ["follower::install::standing"]
+
+[[mutant]]
+name = "committed-over-an-unexecuted"
+what = "a COMMIT entry is installed over a command left out and not executed here"
+crate = "coord-consensus"
+file = "follower/install.rs"
+old = "                if !decision.entries.contains_key(d) && !executed {"
+new = "                if !decision.entries.contains_key(d) && !executed && table.phase_of(d).is_none() {"
+fails = ["follower::install::execution_wait"]
+
+[[mutant]]
+name = "pending-commit-dropped"
+what = "a pending COMMIT entry of the earlier Sync is dropped"
+crate = "coord-consensus"
+file = "follower/install.rs"
+old = """
+            decision.entries.insert(*command, copied_entry(entry));
+            pending.push(*command);
+"""
+new = "            let _ = copied_entry(entry);\n"
+fails = ["follower::install::carry_commits"]
+
+[[mutant]]
+name = "held-commit-dropped"
+what = "a command committed here and left out by the selection is not carried"
+crate = "coord-consensus"
+file = "follower/install.rs"
+old = """
+            held.push(*command);
+        }
+    }
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        lemma_took_all(committed@);"""
+new = """
+        }
+    }
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        lemma_took_all(committed@);"""
+fails = ["follower::install::carry_commits"]
+
+[[mutant]]
+name = "carried-below-commit"
+what = "a commit is carried as an acceptance"
+crate = "coord-consensus"
+file = "follower/install.rs"
+old = """
+        phase: Phase::Commit,
+        deps: copied_deps(&record.deps),"""
+new = """
+        phase: record.phase,
+        deps: copied_deps(&record.deps),"""
+fails = ["follower::install::committed_entry"]
+
+[[mutant]]
+name = "left-out-over-a-commit-in-memory"
+what = "a durable commit is left out over a dependency that nothing then names"
+crate = "coord-consensus"
+file = "follower/install.rs"
+old = "        if durable_commit(ledger, command) && let_go(entries, table, ledger, command) {"
+new = "        if durable_commit(ledger, command) {"
+fails = ["follower::install::leave_out"]
+
+[[mutant]]
+name = "left-out-undurable"
+what = "a commit whose row says ACCEPT is left out"
+crate = "coord-consensus"
+file = "follower/install.rs"
+old = "        if durable_commit(ledger, command) && let_go(entries, table, ledger, command) {"
+new = "        if let_go(entries, table, ledger, command) {"
+fails = ["follower::install::leave_out"]
+
+[[mutant]]
+name = "row-without-its-payload"
+what = "a COMMIT row is written with its payload nowhere"
+crate = "coord-consensus"
+file = "follower/install.rs"
+old = "                        || history.payloads.contains_key(command))"
+new = "                        || !history.payloads.contains_key(command))"
+fails = ["follower::install::rows_to_write"]
+
+[[mutant]]
+name = "dependency-released"
+what = "a command that a selected entry depends on is released"
+crate = "coord-consensus"
+file = "follower/install.rs"
+old = "        add_to(&entry.deps, &mut named);\n"
+new = ""
+fails = ["follower::install::named"]
+
+[[mutant]]
+name = "reproposed-released"
+what = "a command selected for re-proposal is released"
+crate = "coord-consensus"
+file = "follower/install.rs"
+old = """
+        named.insert(*command);
+    }
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        lemma_took_all(all);
+    }
+    named"""
+new = """
+    }
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        lemma_took_all(all);
+    }
+    named"""
+fails = ["follower::install::named"]
+
+[[mutant]]
+name = "decided-released"
+what = "a decided command that the selection leaves out is released"
+crate = "coord-consensus"
+file = "follower/install.rs"
+old = """
+            Some(record) => record.phase < Phase::Commit,
+            None => false,
+        };
+        if undecided"""
+new = """
+            Some(_) => true,
+            None => false,
+        };
+        if undecided"""
+fails = ["follower::install::released"]
+
+[[mutant]]
+name = "acceptance-under-other-dependencies-kept"
+what = "an acceptance stays although the selection has the command under other dependencies"
+crate = "coord-consensus"
+file = "follower/install.rs"
+old = "record.phase == Phase::Accept && same_set(&entry.deps, &record.deps)"
+new = "record.phase == Phase::Accept || same_set(&entry.deps, &record.deps)"
+fails = ["follower::install::demoted"]
+
+[[mutant]]
+name = "preacceptance-keeps-its-path"
+what = "a pre-acceptance of an earlier ballot keeps its path"
+crate = "coord-consensus"
+file = "follower/install.rs"
+old = "                    || record.phase == Phase::PreAccept && record.path != demoted_path())\n"
+new = "                    || record.phase == Phase::PreAccept && record.path == demoted_path())\n"
+fails = ["follower::install::demoted"]
+
+[[mutant]]
+name = "released-binding-of-another"
+what = "a release drops the retry key that another command has since"
+crate = "coord-consensus"
+file = "follower/install.rs"
+old = """
+        unbind(&mut history.bindings, payload.retry_key, command);
+    }
+    if let Some(key)"""
+new = """
+        history.bindings.remove(&payload.retry_key);
+    }
+    if let Some(key)"""
+fails = ["follower::install::drop_undecided"]
+
+[[mutant]]
+name = "released-keeps-its-adoption"
+what = "a released command stays adopted"
+crate = "coord-consensus"
+file = "follower/install.rs"
+old = """
+    drop_adoption(
+        &mut history.adopted,
+        &mut history.adopted_lacking,
+        &mut history.frontier_ready,
+        command,
+    );
+"""
+new = ""
+fails = ["follower::install::drop_undecided"]
+
+[[mutant]]
+name = "held-placeholder-dropped"
+what = "the placeholder that a held proposal waits on is dropped"
+crate = "coord-consensus"
+file = "follower/install.rs"
+old = "        if !decision.entries.contains_key(command) && !held.contains_key(command) {"
+new = "        if !decision.entries.contains_key(command) {"
+fails = ["follower::install::replace_pending"]
+
+[[mutant]]
+name = "superseded-entry-kept"
+what = "the entries an earlier Sync left pending stay in place of the new ones"
+crate = "coord-consensus"
+file = "follower/install.rs"
+old = "    *pending = installing;\n"
+new = "    let _ = installing;\n"
+fails = ["follower::install::replace_pending"]
+
+[[mutant]]
+name = "commit-installed-at-accept"
+what = "a committed entry is installed before a dependency that is to commit too"
+crate = "coord-consensus"
+file = "follower/install.rs"
+old = "        if selected && !has_reached(table, d, Phase::Commit) {"
+new = "        if selected && !has_reached(table, d, Phase::Accept) {"
+fails = ["follower::install::blocker"]
+
+[[mutant]]
+name = "installed-under-other-facts"
+what = "an entry is installed over a payload with other facts"
+crate = "coord-consensus"
+file = "follower/install.rs"
+old = "    if !nothing && (table.phase_of(command).is_none() || awaited.facts) {"
+new = "    if !nothing && table.phase_of(command).is_none() {"
+fails = ["follower::install::blocker"]
+
+[[mutant]]
+name = "second-decision-waits"
+what = "a second decision waits behind a dependency instead of stopping the replica"
+crate = "coord-consensus"
+file = "follower/install.rs"
+old = """
+    if decided && other_facts(table, command, entry).is_some() {
+        return None;
+    }
+"""
+new = ""
+fails = ["follower::install::blocker"]
+
+[[mutant]]
+name = "second-decision-taken"
+what = "a committed command takes the facts of a second decision"
+crate = "coord-consensus"
+file = "follower/install.rs"
+old = """
+    if let Some(held) = otherwise {
+        return Installed::Contradicts(held);
+    }
+"""
+new = "    let _ = otherwise;\n"
+fails = ["follower::install::install"]
+
+[[mutant]]
+name = "installed-without-its-commit"
+what = "an entry that the selection commits is left accepted"
+crate = "coord-consensus"
+file = "follower/install.rs"
+old = "            let _committed = table.commit(command);\n"
+new = ""
+fails = ["follower::install::install"]
+
+[[mutant]]
+name = "installed-under-its-own-order"
+what = "an entry is installed under the path of this replica"
+crate = "coord-consensus"
+file = "follower/install.rs"
+old = """
+            entry.path,
+        );"""
+new = """
+            table.path_head(&[]),
+        );"""
+fails = ["follower::install::install"]
+
+[[mutant]]
+name = "nothing-without-its-order"
+what = "a nothing replaces facts although its order is refused"
+crate = "coord-consensus"
+file = "follower/install.rs"
+old = "    if !nothing && table.phase_of(&command).is_none() || !table.accepts(&command, &entry.deps) {"
+new = "    if !nothing && (table.phase_of(&command).is_none() || !table.accepts(&command, &entry.deps)) {"
+fails = ["follower::install::install"]
+
+[[mutant]]
+name = "waiter-lost"
+what = "an entry that begins to wait takes the place of those that waited"
+crate = "coord-consensus"
+file = "follower/install.rs"
+old = """
+            Some(waiting) => waiting,
+            None => BTreeSet::new(),"""
+new = """
+            Some(_) => BTreeSet::new(),
+            None => BTreeSet::new(),"""
+fails = ["follower::install::Waiters::wait"]
+
+[[mutant]]
+name = "waiter-not-examined"
+what = "what waited on a command that moved is forgotten"
+crate = "coord-consensus"
+file = "follower/install.rs"
+old = "                add_all(&waiting, &mut out);\n"
+new = "                let _ = waiting;\n"
+fails = ["follower::install::Waiters::take_candidates"]
+
+[[mutant]]
+name = "restart-examines-nothing"
+what = "after a replacement no entry is examined"
+crate = "coord-consensus"
+file = "follower/install.rs"
+old = """
+                out.insert(*command);
+            }
+            #[cfg(verus_keep_ghost)]
+            proof! {
+                lemma_read_all"""
+new = """
+                let _ = command;
+            }
+            #[cfg(verus_keep_ghost)]
+            proof! {
+                lemma_read_all"""
+fails = ["follower::install::Waiters::take_candidates"]
 
 # The floor (S6): one certified at a position, and recovery finds the highest.
 
