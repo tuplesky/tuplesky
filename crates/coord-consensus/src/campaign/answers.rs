@@ -379,9 +379,9 @@ impl Answers {
     }
 
     /// Whether a report of `replica` counts: it promised, from the store
-    /// its pages came from. The page check refuses a page that differs once
-    /// the promise is in, and this one a report whose pages came first
-    /// (task-d121).
+    /// its pages came from. Only a voter that promised has a store here.
+    /// The page check refuses a page that differs once the promise is in,
+    /// and this one a report whose pages came first (task-d121).
     #[cfg_attr(verus_keep_ghost, verus_spec(r =>
         requires
             self.inv(),
@@ -389,9 +389,6 @@ impl Answers {
             r == self.counts(*replica),
     ))]
     fn is_counted(&self, replica: &ReplicaId) -> bool {
-        if !self.promised.contains(replica) {
-            return false;
-        }
         match (self.stores.get(replica), self.assembler.store_of(replica)) {
             (Some(promised), Some(sent)) => *promised == sent,
             _ => false,

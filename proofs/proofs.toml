@@ -1956,11 +1956,12 @@ what = "the report of a voter that did not promise counts"
 crate = "coord-consensus"
 file = "campaign/answers.rs"
 old = """
-        if !self.promised.contains(replica) {
-            return false;
-        }
-"""
-new = ""
+            (Some(promised), Some(sent)) => *promised == sent,
+            _ => false,"""
+new = """
+            (Some(promised), Some(sent)) => *promised == sent,
+            (None, Some(_)) => true,
+            _ => false,"""
 fails = ["campaign::answers::Answers::is_counted"]
 
 [[mutant]]
