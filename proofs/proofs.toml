@@ -1745,7 +1745,7 @@ what = "a pulled command is accepted and not committed"
 crate = "coord-consensus"
 file = "catch_up.rs"
 old = "    let _committed = table.commit(command);"
-new = "    let _committed = Ok(());"
+new = "    let _committed = Ok::<(), crate::phase::GuardViolation>(());"
 fails = ["catch_up::install_decided"]
 
 # The floor (S6): one certified at a position, and recovery finds the highest.
