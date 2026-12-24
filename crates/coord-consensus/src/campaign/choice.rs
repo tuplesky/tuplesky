@@ -186,6 +186,11 @@ impl Choice {
             old(self).leads_to(*final(self)),
             final(self).supply_moved,
             final(self).same_but_supply(*old(self)),
+            final(self).supply_moves == if old(self).decision is None {
+                one_more(old(self).supply_moves)
+            } else {
+                old(self).supply_moves
+            },
     ))]
     pub(super) const fn supply_moved(&mut self) {
         self.supply_moved = true;
@@ -297,7 +302,11 @@ impl Choice {
                 report_wait: None,
                 report_wait_over: true,
                 supply_moved: true,
-                supply_moves: final(self).supply_moves,
+                supply_moves: if old(self).report_wait_over {
+                    old(self).supply_moves
+                } else {
+                    one_more(old(self).supply_moves)
+                },
                 ..*old(self)
             }),
             !r ==> *final(self) == *old(self),
@@ -335,7 +344,7 @@ impl Choice {
                 report_wait: None,
                 report_wait_over: true,
                 supply_moved: true,
-                supply_moves: final(self).supply_moves,
+                supply_moves: one_more(old(self).supply_moves),
                 ..*old(self)
             }),
             !r ==> *final(self) == *old(self),
