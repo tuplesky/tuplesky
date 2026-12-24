@@ -316,6 +316,12 @@ VARIABLES
     peerRow,
     \* @type: Int -> (Int -> Int);
     counted,
+    \* The commands whose COMMIT record v wrote as a row installing its
+    \* Sync copy's COMMIT entry (`Follower` writes the row as it installs;
+    \* Astra on #445): a restart keeps such a record whatever Syncs came
+    \* since, where it demotes a commit held only in memory.
+    \* @type: Int -> Set(Int);
+    comRow,
     \* Env's "reads" (part 7): one current read at the leader read barrier
     \* (`reads.rs`, task-d50): its stage, ballot and leader, its index (the
     \* commands of its ballot it waits for), the commands some voter had
@@ -329,7 +335,7 @@ VARIABLES
     \* @type: Int -> Set(Int);
     rprop
 
-wipeVars == <<gen, peerRow, counted>>
+wipeVars == <<gen, peerRow, counted, comRow>>
 fastVars == <<rpath, plog, ktail, ppath, pseq, facks, fastd, epath, priorPath, cwin, due>>
 envVars == <<dur, seen, deposed, sentEarly, ready, caught, prior, rep, fastVars, wipeVars, rd, rprop>>
 
@@ -443,6 +449,7 @@ Init ==
     /\ gen = [v \in Voters |-> 0]
     /\ peerRow = [v \in Voters |-> [w \in Voters |-> -1]]
     /\ counted = [b \in Ballots |-> [w \in Voters |-> -1]]
+    /\ comRow = [v \in Voters |-> {}]
     /\ rd = NoRead
     /\ rprop = [b \in Ballots |-> {}]
 
@@ -808,15 +815,9 @@ RestartKeeping(v, k) ==
            p1 == [c \in Cmds |-> IF c \in back THEN priorPath[v][c] ELSE rpath[v][c]]
            still == {c \in rows : \A i \in 1..k : exec[v][i] # c}
            keptSet == {kept[i] : i \in DOMAIN kept}
-           \* The COMMIT record installing a Sync row's COMMIT entry wrote
-           \* stays (`Follower` writes it as it installs the entry; Astra on
-           \* #445), through later Syncs too: a record at COMMIT under the
-           \* ballot whose selection committed it is one.
-           synced(c) == \/ /\ copyKind[v][c] = K_COM
-                           /\ r1[c].deps = copyDeps[v][c] /\ r1[c].bal = sync[v]
-                        \/ /\ r1[c].bal \in bound
-                           /\ kind[r1[c].bal][c] = K_COM
-                           /\ r1[c].deps = edeps[r1[c].bal][c]
+           \* The COMMIT record installing a Sync copy's COMMIT entry wrote
+           \* stays, through later Syncs too (`comRow`; Astra on #445).
+           synced(c) == c \in comRow[v] /\ r1[c].ph = COM
            r3 == [c \in Cmds |->
                     IF /\ r1[c].ph = COM
                        /\ (c \in lost \/ c \notin ExecSet(v))
@@ -1416,7 +1417,7 @@ CampaignFrom(cand, b, Q) ==
     /\ counted' = IF PeerStore THEN [counted EXCEPT ![b] = [w \in Voters |-> IF w \in Q THEN gen[w] ELSE -1]]
                   ELSE counted
     /\ UNCHANGED <<rec, exec, row, sync, copyKind, copyDeps, pending, accepted, submitted,
-                   restarts, dur, seen, deposed, sentEarly, ready, caught, prior, fastVars, gen, rd, rprop>>
+                   restarts, dur, seen, deposed, sentEarly, ready, caught, prior, fastVars, gen, comRow, rd, rprop>>
 
 \* Env's "bag": v promises b to its candidate and sends its report, the
 \* rows it holds now and the cut a Sync of b may release (task-d24). A
@@ -1549,7 +1550,7 @@ LateReport(v, b) ==
                    pnothing, accepted, bound, kind, edeps, reporters, tail, submitted,
                    restarts, commitLinkRefusals, incompatible,
                    dur, seen, deposed, sentEarly, ready, caught, prior, rep,
-                   fastVars, gen, counted, rd, rprop>>
+                   fastVars, gen, counted, comRow, rd, rprop>>
 
 (***************************************************************************)
 (* Installing a Sync.                                                      *)
@@ -1706,7 +1707,7 @@ Install(v, b) ==
     /\ UNCHANGED <<exec, row, pnothing, accepted, bound, edeps,
                    reporters, cut, submitted, restarts, commitLinkRefusals, incompatible,
                    dur, seen, deposed, sentEarly, caught, prior, rep,
-                   ppath, pseq, facks, fastd, epath, priorPath, cwin, due, gen, counted, rd>>
+                   ppath, pseq, facks, fastd, epath, priorPath, cwin, due, gen, counted, comRow, rd>>
 
 \* A pending entry installs once its dependencies are at ACCEPT or
 \* executed here (task-d26). An ACCEPT entry's installation is this
@@ -1721,6 +1722,8 @@ InstallEntry(v, c) ==
                    THEN [accepted EXCEPT ![sync[v]][c] = @ \cup {v}]
                    ELSE accepted
     /\ pending' = [pending EXCEPT ![v] = @ \ {c}]
+    /\ comRow' = IF copyKind[v][c] = K_COM
+                THEN [comRow EXCEPT ![v] = @ \cup {c}] ELSE comRow
     \* With "fast" the record takes the entry's path, and the key log the
     \* entry, at no proposal position (`PathLog::sync`); a command new
     \* here is initialized as the key's latest.
@@ -1733,7 +1736,8 @@ InstallEntry(v, c) ==
                    bound, kind, edeps, reporters, cut, tail, submitted, restarts,
                    commitLinkRefusals, incompatible,
                    dur, seen, deposed, sentEarly, ready, caught, prior, rep,
-                   ppath, pseq, facks, fastd, epath, priorPath, cwin, due, wipeVars, rd, rprop>>
+                   ppath, pseq, facks, fastd, epath, priorPath, cwin, due, gen, peerRow, counted,
+                   rd, rprop>>
 
 \* Env's "wipe": v's storage is lost and v starts again empty under its
 \* own identity, from a new store, which Section 5.4 rules out. Its
@@ -1754,6 +1758,7 @@ WipeVoter(v) ==
     /\ cut' = [cut EXCEPT ![v] = [b \in Ballots |-> {}]]
     /\ gen' = [gen EXCEPT ![v] = @ + 1]
     /\ peerRow' = [peerRow EXCEPT ![v] = [w \in Voters |-> -1]]
+    /\ comRow' = [comRow EXCEPT ![v] = {}]
     /\ dur' = [dur EXCEPT ![v] = 0]
     \* The genesis leader comes back to b0 with a new, empty table (no key
     \* tail); b0's proposals and votes so far stay (Astra on #434).

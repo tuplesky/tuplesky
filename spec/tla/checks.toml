@@ -336,6 +336,14 @@ config = "witness/d80-held-on.cfg"
 expect = "holds"
 
 [[check]]
+name = "d80-held-row"
+set = "pr"
+tool = "tlc"
+module = "Calibration"
+config = "witness/d80-held-row.cfg"
+expect = "holds"
+
+[[check]]
 name = "d33-off"
 case = "d33"
 role = "off"

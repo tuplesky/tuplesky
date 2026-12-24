@@ -310,7 +310,7 @@ for the bounds; Apalache 0.63.0). CI's runner has 4 cores too.
 | Read scripts: a read at a deposed leader, with the confirmation round (`stale-read-on`, never confirmed) and without it (`stale-read-off`), and at the current leader (`current-read`); Astra's round 1 on #436: no index before the leader proposes (`read-index`), a confirming voter synchronized (`confirm-synced`), no answer after the ballot is lost (`answer-deposed`); round 2: a re-proposal's index (`read-reproposed`) | pr | holds; violates `Safety`; holds otherwise | 6 to 20 | 1 s each |
 | Storage scripts: the early send at three voters (`early-three`) and five with the leader's crash after the third adoption (`early-five`), the hold off and on (`hold-off`, `hold-on`), an execution lost ahead of its durability (`behind`), a crash losing a caught-up execution under a Sync row's commit (`caught-crash`), and a reloaded caught-up row crashed again (`caught-twice`) or pulled again first (`caught-repulled`), a crash after installing a Sync (`behind-late`, `commit-late`), a takeover's re-proposal (`takeover-early`, `takeover-executed`) | pr | holds; violates `ExecutedDecidedAtEnd` / holds; holds otherwise | 10 to 16 | 1 s each |
 | `find-d77`: `deep` with task-d77's carry off | pr | violates `NoReproposalOfDecided` (task-d77's shape, found unaided) | 0.91M when found | 21 s |
-| Calibration scripts: task-d77 (`d77-off`, `-on`), task-d80 pending (`d80-off`, `-on`, `-off-check`) and held (`d80-held-off`, `-on`), task-d33 (`d33-off`, `-on`) | pr | violates `NoReproposalOfDecided` / holds; violates `NoReproposalOfDecided` / holds / holds, refused; holds / holds; violates `NoIncompatible` / holds | 14 to 27 | 1 to 2 s each |
+| Calibration scripts: task-d77 (`d77-off`, `-on`), task-d80 pending (`d80-off`, `-on`, `-off-check`) and held (`d80-held-off`, `-on`, and with storage, a later Sync and a crash, `-row`), task-d33 (`d33-off`, `-on`) | pr | violates `NoReproposalOfDecided` / holds; violates `NoReproposalOfDecided` / holds / holds, refused; holds / holds / holds; violates `NoIncompatible` / holds | 14 to 27 | 1 to 2 s each |
 | `short`: task-d125 on, ballots 0-3, 12 steps | weekly | holds | 5.21M | 415 s |
 | `short-rule`: as `short`, rule on | weekly | holds | 5.21M | 860 s on CI (full run, Dec 22) |
 | `restarts`: a restart and catch-up, ballots 0-2, 14 steps | weekly | holds | 9.43M | 2,158 s on CI (full run, Dec 24) |
@@ -705,9 +705,11 @@ and what the first traces showed it lacked.
 With these (task-d135 step 2), `storage` reaches 3,537,838 states
 (3,529,292 before): a restart restores a record as its durable row,
 COMMIT included, and an entry installed over a record alike is a step;
-the restart keeps the COMMIT record a Sync entry's install wrote, and
-queues a Sync COMMIT entry again whose record came back below COMMIT
-(Astra on #445; 3,537,294 without).
+the restart keeps the COMMIT record a Sync entry's install wrote, through
+later Syncs too (a ghost `comRow` names such records, since neither the
+latest Sync nor the ballot's selection need name the command: task-d80's
+merge carries it), and queues a Sync COMMIT entry again whose record came
+back below COMMIT (Astra on #445; 3,537,294 without).
 `deep`, `deep-tails`, `bag` and the fast bounds reach the states they
 did. On the full CI run (Dec 24) the weekly runs with storage and a
 restart reach a few more states: `storage-catchup` 11.48M (11.19M),
