@@ -645,16 +645,9 @@ impl History {
         // The next executions forget the rest in turn.
         &&& self.ledger@.queue == before.ledger@.queue + executed.filter(kept)
         &&& self@.none_forgotten(table)
-        &&& self.answer_on_release@ == before.answer_on_release@.intersect(table.records.dom())
-        &&& self.frontier_ready@ == adoptions_named(self.adopted@, before.frontier_ready@)
-        &&& waiters(self.held_waiters@) == still_waiting(
-            waiters(before.held_waiters@),
-            waiting.held@.dom(),
-        )
-        &&& self.held_check == before.held_check
         &&& (forall|c: CommandId| #[trigger] was.executed(c) ==> executed.contains(c))
             ==> self@.awaits_executed(table)
-        &&& self.indexes_lacking(waiting)
+        &&& before.sweeps_indexes(waiting, self)
     }
 }
 
@@ -712,6 +705,22 @@ pub open spec fn remembered(table: Table, c: CommandId) -> bool {
 /// `rows` has a payload of `c`.
 pub open spec fn has_row(rows: Seq<(CommandId, PayloadRecordV1)>, c: CommandId) -> bool {
     exists|i: int| 0 <= i < rows.len() && (#[trigger] rows[i]).0 == c
+}
+
+/// `key` is that of a payload taken in from `rows`, or of one that such a
+/// payload replaces.
+pub open spec fn is_replayed(
+    table: Table,
+    payloads: Payloads,
+    rows: Seq<(CommandId, PayloadRecordV1)>,
+    key: RetryKey,
+) -> bool {
+    ||| exists|i: int|
+        0 <= i < rows.len() && remembered(table, (#[trigger] rows[i]).0) && rows[i].1.retry_key
+            == key
+    ||| exists|c: CommandId| #[trigger]
+        payloads.contains_key(c) && remembered(table, c) && has_row(rows, c)
+            && payloads[c].retry_key == key
 }
 
 /// `bindings` binds `key` to what `restored` does, for each key of `done`.
@@ -809,10 +818,13 @@ impl History {
             remembered(waiting.table@, c) && has_row(rows, c) ==> touched.contains(
                 self.payloads@[c].retry_key,
             )
+        &&& forall|key: RetryKey| #[trigger]
+            touched.contains(key) <==> is_replayed(waiting.table@, before.payloads@, rows, key)
     }
 
-    /// The payloads of `rows` are taken in. The key of each is bound again, by
-    /// what is held now, and a key that isn't is bound as it was.
+    /// The payloads of `rows` are taken in. The key of each, and of each that
+    /// it replaces, is bound again by what is held now. Every other key is
+    /// bound as it was, or to nothing if it wasn't.
     pub(in crate::follower) open spec fn restores_payloads(
         self,
         before: History,
@@ -833,22 +845,20 @@ impl History {
         }
         &&& self.holds_payloads(before, table, rows)
         &&& before.indexes_lacking(waiting) ==> self.indexes_lacking(waiting)
-        &&& forall|c: CommandId| #[trigger]
-            remembered(table, c) && has_row(rows, c) ==> bound_to_furthest(
-                table,
-                self.payloads@,
-                now,
-                self.payloads@[c].retry_key,
-            )
         &&& forall|key: RetryKey| #[trigger]
-            now.contains_key(key) ==> was.contains_key(key) && now[key] == was[key]
-                || bound_to_furthest(
+            is_replayed(table, before.payloads@, rows, key) ==> bound_to_furthest(
                 table,
                 self.payloads@,
                 now,
                 key,
             )
-        // So what is kept stays bounded.
+        &&& forall|key: RetryKey|
+            #![trigger now.contains_key(key)]
+            #![trigger was.contains_key(key)]
+            !is_replayed(table, before.payloads@, rows, key) ==> now.contains_key(key)
+                == was.contains_key(key) && (now.contains_key(key) ==> now[key]
+                == was[key])
+            // So what is kept stays bounded.
         &&& before@.none_forgotten(table) ==> self@.none_forgotten(table)
         &&& bindings_found(was, before.ledger@.bare, before.payloads@) ==> bindings_found(
             now,
@@ -966,6 +976,26 @@ impl History {
             assert(after@.served =~= unforgotten_set(table, after@.served));
             assert(after@.bindings =~= unforgotten_bindings(table, after@.bindings));
         }
+    }
+
+    /// With no rows, everything a caller held is what it was.
+    pub(in crate::follower) proof fn lemma_no_rows_change_nothing(
+        self,
+        before: History,
+        waiting: Waiting,
+    )
+        requires
+            self.restores_payloads(before, waiting, Seq::empty()),
+        ensures
+            self.payloads@ == before.payloads@,
+            self.served_payloads@ == before.served_payloads@,
+            self.bindings@ == before.bindings@,
+    {
+        let none = Seq::<(CommandId, PayloadRecordV1)>::empty();
+        assert(forall|c: CommandId| !has_row(none, c));
+        assert(self.payloads@ =~= before.payloads@);
+        assert(self.served_payloads@ =~= before.served_payloads@);
+        assert(self.bindings@ =~= before.bindings@);
     }
 }
 

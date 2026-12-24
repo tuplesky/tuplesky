@@ -4262,6 +4262,15 @@ new = "                let _ = replaced;\n"
 fails = ["follower::restart::restore_payloads"]
 
 [[mutant]]
+name = "restart-untouched-keys-unbound"
+what = "reading some payloads again unbinds every other key"
+crate = "coord-consensus"
+file = "follower/restart.rs"
+old = "    let keys = touched.iter();\n"
+new = "    history.bindings = BTreeMap::new();\n    let keys = touched.iter();\n"
+fails = ["follower::restart::restore_payloads"]
+
+[[mutant]]
 name = "kept-payload-reads-as-lacking"
 what = "a held proposal whose payload is kept beside it reads as lacking it"
 crate = "coord-consensus"
