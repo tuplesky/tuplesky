@@ -42,7 +42,7 @@ measured = [
     { file = "crates/coord-consensus/src/speculation/proof.rs" },
     { file = "crates/coord-consensus/src/learner.rs" },
     { file = "crates/coord-consensus/src/learner/proof.rs" },
-    { file = "crates/coord-consensus/src/catch_up.rs", unproved = ["CatchUp"] },
+    { file = "crates/coord-consensus/src/catch_up.rs", unproved = ["CatchUpPaths"] },
     { file = "crates/coord-consensus/src/catch_up/proof.rs" },
     { file = "crates/coord-consensus/src/floor.rs" },
     { file = "crates/coord-consensus/src/floor/proof.rs" },
@@ -1385,6 +1385,386 @@ file = "catch_up.rs"
 old = "        !self.expected.is_empty() || !self.outcomes.is_empty()\n"
 new = "        !self.expected.is_empty()\n"
 fails = ["catch_up::SinceBoot::waiting"]
+
+# Catch-up (task-d08, task-d25): the pages taken, and the windows installed.
+
+[[mutant]]
+name = "page-cut-over-gap"
+what = "a page is taken past a position it leaves out"
+crate = "coord-consensus"
+file = "catch_up.rs"
+old = "        if pulled.entry.position != position {"
+new = "        if pulled.entry.position < position {"
+fails = ["catch_up::cut_of"]
+
+[[mutant]]
+name = "page-unbounded-bytes"
+what = "a page is as large as its donor makes it"
+crate = "coord-consensus"
+file = "catch_up.rs"
+old = "        if cut.len > 0 && more > MAX_CATCH_UP_BYTES {"
+new = "        if cut.len > 0 && more > usize::MAX - 1 {"
+fails = ["catch_up::cut_of"]
+
+[[mutant]]
+name = "page-unbounded-commands"
+what = "a page takes one command more than its bound"
+crate = "coord-consensus"
+file = "catch_up.rs"
+old = "cut.len < page.len() && cut.len < MAX_CATCH_UP_COMMANDS {"
+new = "cut.len < page.len() && cut.len <= MAX_CATCH_UP_COMMANDS {"
+fails = ["catch_up::cut_of"]
+
+[[mutant]]
+name = "page-late-one-asks-again"
+what = "a page taken while another is in hand need not answer the last ask"
+crate = "coord-consensus"
+file = "catch_up.rs"
+old = "        let ahead = follows && answers && !comparing;"
+new = "        let ahead = follows && !comparing;"
+fails = ["catch_up::CatchUp::place"]
+
+[[mutant]]
+name = "page-gap-taken"
+what = "a page that starts past the frontier is taken"
+crate = "coord-consensus"
+file = "catch_up.rs"
+old = "            None => after == executed,"
+new = "            None => after >= executed,"
+fails = ["catch_up::CatchUp::place"]
+
+[[mutant]]
+name = "page-taken-while-campaigning"
+what = "a page is taken while a campaign runs"
+crate = "coord-consensus"
+file = "catch_up.rs"
+old = """
+        } else if campaigning {
+            Err(PageRefusal::Campaign)
+"""
+new = ""
+fails = ["catch_up::CatchUp::place"]
+
+[[mutant]]
+name = "page-difference-in-revision"
+what = "a replica that produced another revision than its donor goes on"
+crate = "coord-consensus"
+file = "catch_up.rs"
+old = "                    || own.revision != pulled.entry.revision\n"
+new = ""
+fails = ["catch_up::CatchUp::compare_page"]
+
+[[mutant]]
+name = "page-keeps-the-compared"
+what = "an execution that a donor confirmed waits for another"
+crate = "coord-consensus"
+file = "catch_up.rs"
+old = "self.since_boot.outcomes.remove(&pulled.entry.position)"
+new = "self.since_boot.outcomes.get(&pulled.entry.position).copied()"
+fails = ["catch_up::CatchUp::compare_page"]
+
+[[mutant]]
+name = "page-queues-the-executed"
+what = "a command executed here is queued to run again"
+crate = "coord-consensus"
+file = "catch_up.rs"
+old = "            if pulled.entry.position > executed {"
+new = "            if pulled.entry.position >= executed {"
+fails = ["catch_up::CatchUp::queue_page"]
+
+[[mutant]]
+name = "page-newest-not-noted"
+what = "a second page is not told from the first, so a third is asked for"
+crate = "coord-consensus"
+file = "catch_up.rs"
+old = """
+        if newest.is_some() {
+            self.newest_page = newest;
+        }
+"""
+new = ""
+fails = ["catch_up::CatchUp::queue_page"]
+
+[[mutant]]
+name = "page-comparison-starts-over"
+what = "the comparison after a boot asks for the same page again"
+crate = "coord-consensus"
+file = "catch_up.rs"
+old = "                self.since_boot.from = Some(cut.next);\n"
+new = ""
+fails = ["catch_up::CatchUp::compared_through"]
+
+[[mutant]]
+name = "page-comparison-never-ends"
+what = "a donor that can show nothing is asked again for good"
+crate = "coord-consensus"
+file = "catch_up.rs"
+old = "            if cut.len > 0 && self.since_boot.waiting() {"
+new = "            if self.since_boot.waiting() {"
+fails = ["catch_up::CatchUp::compared_through"]
+
+[[mutant]]
+name = "chain-closed-by-a-donor-behind"
+what = "a donor that is behind itself closes the chain another left open (#236)"
+crate = "coord-consensus"
+file = "catch_up.rs"
+old = "                Some(said) if self.chain_open && said > through => said,\n"
+new = ""
+fails = ["catch_up::CatchUp::go_on"]
+
+[[mutant]]
+name = "chain-two-asks-out"
+what = "a late answer to an earlier ask asks again"
+crate = "coord-consensus"
+file = "catch_up.rs"
+old = "        self.continue_from = if (short || compares) && !late {"
+new = "        self.continue_from = if short || compares {"
+fails = ["catch_up::CatchUp::go_on"]
+
+[[mutant]]
+name = "chain-waits-for-the-pacer"
+what = "a full page is not followed by the next ask"
+crate = "coord-consensus"
+file = "catch_up.rs"
+old = "        let short = whole && next < through;"
+new = "        let short = !whole && next < through;"
+fails = ["catch_up::CatchUp::go_on"]
+
+[[mutant]]
+name = "window-past-a-page-in-bytes"
+what = "a window takes more bytes than a page"
+crate = "coord-consensus"
+file = "catch_up.rs"
+old = "bytes.saturating_add(self.queue[0].bytes) > MAX_CATCH_UP_BYTES"
+new = "bytes > MAX_CATCH_UP_BYTES"
+fails = ["catch_up::CatchUp::next_for_window"]
+
+[[mutant]]
+name = "window-past-a-page-in-commands"
+what = "a window takes more commands than the reserve holds"
+crate = "coord-consensus"
+file = "catch_up.rs"
+old = "self.running.len() >= MAX_CATCH_UP_COMMANDS {"
+new = "self.running.len() > MAX_CATCH_UP_COMMANDS {"
+fails = ["catch_up::CatchUp::next_for_window"]
+
+[[mutant]]
+name = "window-takes-an-old-ballot"
+what = "a page of a ballot this replica left is installed"
+crate = "coord-consensus"
+file = "catch_up.rs"
+old = "        if !here {"
+new = "        if at.is_none() {"
+fails = ["catch_up::CatchUp::unfit"]
+
+[[mutant]]
+name = "window-skips-a-position"
+what = "a command is installed out of its position"
+crate = "coord-consensus"
+file = "catch_up.rs"
+old = "            Ok(next) => next == pulled.entry.position,"
+new = "            Ok(next) => next <= pulled.entry.position,"
+fails = ["catch_up::CatchUp::unfit"]
+
+[[mutant]]
+name = "window-second-decision"
+what = "a command committed here under other facts is installed"
+crate = "coord-consensus"
+file = "catch_up.rs"
+old = "                    Some(held) if held != digest => return Some(Unfit::OtherAdmission(held)),\n"
+new = ""
+fails = ["catch_up::CatchUp::unfit"]
+
+[[mutant]]
+name = "window-runs-twice"
+what = "a command executed here is installed again"
+crate = "coord-consensus"
+file = "catch_up.rs"
+old = """
+        if phase == Some(Phase::Executed) {
+            return Some(Unfit::AlreadyExecuted);
+        }
+"""
+new = ""
+fails = ["catch_up::CatchUp::unfit"]
+
+[[mutant]]
+name = "window-under-the-donor-s-dependencies"
+what = "a command committed here is judged by dependencies that it is not committed with"
+crate = "coord-consensus"
+file = "catch_up.rs"
+old = "                    _ => deps = &record.deps,"
+new = "                    _ => {}"
+fails = ["catch_up::CatchUp::unfit"]
+
+[[mutant]]
+name = "window-not-chained"
+what = "a window has a command that does not name the one before it, so a restart runs them in another order"
+crate = "coord-consensus"
+file = "catch_up.rs"
+old = "            || last > 0 && !names_command(deps, &self.running[last - 1].entry.command)\n"
+new = ""
+fails = ["catch_up::CatchUp::unfit"]
+
+[[mutant]]
+name = "window-durable-at-once"
+what = "a pulled command executes before its decision is on disk"
+crate = "coord-consensus"
+file = "catch_up.rs"
+old = """
+        self.batch = Some(batch);
+        self.durable = false;
+        #[cfg"""
+new = """
+        self.batch = Some(batch);
+        self.durable = true;
+        #[cfg"""
+fails = ["catch_up::CatchUp::join"]
+
+[[mutant]]
+name = "window-loses-what-ends-it"
+what = "a command that ends a window is dropped"
+crate = "coord-consensus"
+file = "catch_up.rs"
+old = "        self.queue.push_front(pulled);\n"
+new = "        let _ = pulled;\n"
+fails = ["catch_up::CatchUp::give_back"]
+
+[[mutant]]
+name = "page-stopped-asks-past"
+what = "after a stopped page the next ask leaves out positions (#213)"
+crate = "coord-consensus"
+file = "catch_up.rs"
+old = """
+            Some(from) if from > executed => self.since_boot.from = Some(executed),
+            _ => {}"""
+new = """
+            _ => {
+                let _ = executed;
+            }"""
+fails = ["catch_up::CatchUp::stop_page"]
+
+[[mutant]]
+name = "window-difference-in-result"
+what = "a pulled command that gave another result than the donor's goes unnoticed"
+crate = "coord-consensus"
+file = "catch_up.rs"
+old = """
+            || own.result_digest != pulled.entry.result_digest
+        {
+            self.abandon();"""
+new = """
+        {
+            self.abandon();"""
+fails = ["catch_up::CatchUp::check"]
+
+[[mutant]]
+name = "window-executed-still-expected"
+what = "a commit restored at boot and run in a window waits for a donor for good (#213)"
+crate = "coord-consensus"
+file = "catch_up.rs"
+old = "        if self.since_boot.expected.remove(&command) && !self.since_boot.waiting() {"
+new = "        if self.since_boot.expected.contains(&command) && !self.since_boot.waiting() {"
+fails = ["catch_up::CatchUp::check"]
+
+[[mutant]]
+name = "window-durable-by-any-batch"
+what = "another batch makes the window durable"
+crate = "coord-consensus"
+file = "catch_up.rs"
+old = "            Some(batch) => self.running.len() > 0 && batch == barrier,"
+new = "            Some(_) => self.running.len() > 0,"
+fails = ["catch_up::CatchUp::waits_on"]
+
+[[mutant]]
+name = "window-serves-a-nothing"
+what = "a nothing is served as if it had a payload"
+crate = "coord-consensus"
+file = "catch_up.rs"
+old = "            if pulled.entry.payload.is_some() {\n"
+new = "            {\n"
+fails = ["catch_up::CatchUp::batch_durable"]
+
+[[mutant]]
+name = "window-rewritten-stays-durable"
+what = "a window whose rows are written again executes before they are"
+crate = "coord-consensus"
+file = "catch_up.rs"
+old = """
+        self.batch = Some(batch);
+        self.durable = false;
+    }
+
+    /// Whether `barrier`"""
+new = """
+        self.batch = Some(batch);
+    }
+
+    /// Whether `barrier`"""
+fails = ["catch_up::CatchUp::write_again"]
+
+[[mutant]]
+name = "ask-ahead-of-two-pages"
+what = "a third page is asked for while two are in hand"
+crate = "coord-consensus"
+file = "catch_up.rs"
+old = "self.pages_held() > 1) {"
+new = "self.pages_held() > 2) {"
+fails = ["catch_up::CatchUp::next_ask"]
+
+[[mutant]]
+name = "ask-ahead-while-comparing"
+what = "a page is asked ahead while executions wait to be compared"
+crate = "coord-consensus"
+file = "catch_up.rs"
+old = "(self.since_boot.from.is_some() || self.pages_held() > 1)"
+new = "(self.pages_held() > 1)"
+fails = ["catch_up::CatchUp::next_ask"]
+
+[[mutant]]
+name = "install-keeps-own-admission"
+what = "a pulled command is committed under the facts this replica took first"
+crate = "coord-consensus"
+file = "catch_up.rs"
+old = "            let _done = table.rebind(&command, digest);\n"
+new = ""
+fails = ["catch_up::install_decided"]
+
+[[mutant]]
+name = "install-under-nothing"
+what = "a pulled command is committed with no dependencies"
+crate = "coord-consensus"
+file = "catch_up.rs"
+old = "    let deps = copied_deps(&decided.deps);"
+new = "    let deps: Vec<CommandId> = Vec::new();"
+fails = ["catch_up::install_decided"]
+
+[[mutant]]
+name = "install-names-no-key"
+what = "the next command on a key doesn't depend on one that catch-up installed"
+crate = "coord-consensus"
+file = "catch_up.rs"
+old = "            let _made = table.initialize_installed(command, digest, keys);"
+new = "            let _made = table.initialize_installed(command, digest, Vec::new());"
+fails = ["catch_up::install_decided"]
+
+[[mutant]]
+name = "stop-closes-the-chain"
+what = "a window that ends early closes the chain, short of what a donor executed"
+crate = "coord-consensus"
+file = "catch_up.rs"
+old = "        self.continue_from = None;\n        match self.since_boot.from {"
+new = "        self.continue_from = None;\n        self.chain_open = false;\n        match self.since_boot.from {"
+fails = ["catch_up::CatchUp::stop_page"]
+
+[[mutant]]
+name = "install-not-committed"
+what = "a pulled command is accepted and not committed"
+crate = "coord-consensus"
+file = "catch_up.rs"
+old = "    let _committed = table.commit(command);"
+new = "    let _committed = Ok::<(), crate::phase::GuardViolation>(());"
+fails = ["catch_up::install_decided"]
 
 # The floor (S6): one certified at a position, and recovery finds the highest.
 

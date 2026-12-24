@@ -363,10 +363,37 @@ why = "that the executions waited for are in collections the standard library ma
 "SinceBoot::waiting" = "is_whole(*self)"
 
 [[trust]]
+file = "crates/coord-consensus/src/catch_up.rs"
+kind = "precondition"
+why = "each asks that what is in hand is one position after the other and two pages at most: an empty one is, and every function that changes it keeps it"
+
+[trust.requires]
+"CatchUp::check" = "old(self).inv()"
+"CatchUp::write_again" = "old(self).inv()"
+"CatchUp::next_ask" = "old(self).inv()"
+
+[[trust]]
+file = "crates/coord-consensus/src/catch_up.rs"
+kind = "precondition"
+why = "beside that: that a page is taken where `place` said, by a replica that executed up to the first position in hand; that a command taken off the queue goes back or into the window; that a window is filled under one batch, before that is durable; that a page is stopped only when no window is in hand; that an ask goes out from the end of the one page in hand; and, to install a command, what `judge` said of it. `follower.rs` calls them so, and a debug assertion checks the frontier"
+
+[trust.requires]
+"CatchUp::place" = "self.inv(), self.starts_after(executed)"
+"CatchUp::take_page" = "old(self).inv(), old(self).starts_after(executed), old(self).takes(after, executed, place), page@.len() <= offered"
+"CatchUp::next_for_window" = "old(self).inv(), bytes == bytes_of(old(self).running@)"
+"CatchUp::judge" = "table.inv()"
+"CatchUp::join" = "old(self).running@.len() > 0 ==> old(self).batch == Some(batch) && !old(self).durable, old(self).inv_with(pulled), page_fits(old(self).running@.push(pulled))"
+"CatchUp::give_back" = "old(self).inv_with(pulled), page_fits(old(self).running@)"
+"CatchUp::stop_page" = "is_whole(old(self).since_boot), old(self).running@.len() == 0"
+"CatchUp::batch_durable" = "old(self).inv(), btree_set_inv(old(served))"
+"CatchUp::asks" = "old(self).inv(), old(self).may_ask_from(after)"
+install_decided = "old(table).inv(), old(table)@.has_room(), !old(table)@.executed(command), old(table)@.committed(command) ==> old(table)@.records[command].payload == Some(digest), old(table)@.all_reached(decided.deps@, Phase::Commit) || old(table)@.committed(command), distinct(keys@)"
+
+[[trust]]
 file = "crates/coord-consensus/src/catch_up/proof.rs"
 kind = "external_type_specification"
-names = ["OwnExecution", "SinceBoot"]
-why = "what waits for a donor to confirm it, as it is declared"
+names = ["OwnExecution", "SinceBoot", "CatchUpEntry", "DonorExecution", "CatchUpDivergence", "PulledEntry", "CatchUpPaths", "CatchUp", "PageRefusal", "PagePlace", "Cut", "PageTaken", "Checked", "Unfit", "Judged"]
+why = "what is pulled from a donor, what waits for one to confirm it, and what becomes of either, as they are declared"
 
 [[trust]]
 file = "crates/coord-consensus/src/floor/proof.rs"

@@ -28,11 +28,12 @@ bounded checks beside them, with Kani, are in [kani.md](kani.md).
 | [`recovery/selection.rs`](../crates/coord-consensus/src/recovery/selection.rs) | What a selection carries, and that a slow decision survives it. |
 | [`recovery/order/proof.rs`](../crates/coord-consensus/src/recovery/order/proof.rs) | What the order check asks of a possible fast decision. |
 | [`recovery/fast.rs`](../crates/coord-consensus/src/recovery/fast.rs) | That a fast decision survives a selection, and that no selection makes a cycle. |
-| `feature`, `replay`, `speculation`, `learner` and `catch_up`, each with a `proof.rs` | What each decides alone, without the command table. |
+| `feature`, `replay`, `speculation` and `learner`, and what `catch_up` keeps since a boot, each with a `proof.rs` | What each decides alone, without the command table. |
 | [`commands/proof.rs`](../crates/coord-consensus/src/commands/proof.rs) | What the command table is, what each operation makes of it, and what holds over a run of them; [`index.rs`](../crates/coord-consensus/src/index.rs) is what they assume of its maps. |
 | [`summary/proof.rs`](../crates/coord-consensus/src/summary/proof.rs) | What the ledger of durable records says, the batches in flight included, and which record of a command wins. |
 | [`forgetting/proof.rs`](../crates/coord-consensus/src/forgetting/proof.rs) | What a machine may drop of a command's history, and when. The leader's and the follower's own parts are in [`leader/history/proof.rs`](../crates/coord-consensus/src/leader/history/proof.rs) and [`follower/history/proof.rs`](../crates/coord-consensus/src/follower/history/proof.rs). |
 | [`follower/restart/proof.rs`](../crates/coord-consensus/src/follower/restart/proof.rs) | What a follower rebuilds from its rows is what they say. |
+| [`catch_up/proof.rs`](../crates/coord-consensus/src/catch_up/proof.rs) | What is pulled from a donor is bounded, compared, and runs in the donor's order. |
 
 ## What is proved of the identifiers
 
@@ -558,6 +559,70 @@ Not covered:
   a command is forgotten.
 - **The promise, the seal and the ballots**: `ballot/proof.rs` has what
   `BallotState::recover_sealed` makes of them.
+
+## What is proved of a page of catch-up
+
+A voter that fell behind asks a peer for what it executed, a page at a time, and
+installs what it gets a window at a time (`catch_up.rs`). `CatchUp` holds what is in
+hand, and each of its functions has a contract.
+
+- **What is in hand is in order and bounded.** The commands pulled are at one
+  position after the other: first the window, then what waits. They are two pages at
+  most, each within the bounds in commands and in bytes that a page has here, whatever
+  the donor sent. While a page is asked for ahead, there is only one. A window is
+  within one page's bounds as well.
+- **Which page is taken** (`place`). With nothing in hand, one that starts at the
+  frontier or below it, or, after a boot, where the comparison goes on. With a page in
+  hand, only one that follows it and answers the last ask. None is taken by a replica
+  that stopped or campaigns.
+- **How much of it** (`take_page`). As many of its commands as are at the next
+  positions and fit a page. Those that this replica executed before are not queued.
+- **What a restart ran is compared.** Each execution kept since the boot, of a
+  position that the part of the page it takes speaks of, is the donor's command with
+  the donor's revision and result, or the replica stops and names both. The comparison
+  goes on from where the page stopped, while something waits.
+- **What is asked next** (`go_on`). A page that starts below the replica's frontier,
+  with nothing left to compare after a boot, is stale. If it doesn't answer the last
+  ask either, it neither leads to another ask nor changes the chain. Any other page
+  that something was taken of updates the chain, and it closes the chain only if it
+  reaches the furthest that any donor said it executed, over the pages that updated
+  the chain while it was open.
+- **What joins a window** (`judge`). Exactly the command at the next position that was
+  answered at the ballot in force, has a decided record, hasn't executed here, isn't
+  committed here under other facts, depends only on what executed or is in the window,
+  and names the command before it. If the first one doesn't join, the reason given
+  is true.
+- **A window runs in the donor's order** (`theorem_joining_keeps_the_order`,
+  `theorem_executing_keeps_the_order`). The first command of a window is ready to
+  execute, and none of the others is until the one before it executed. So a replica
+  that restarts with no window in hand runs them in that order too. The premises are
+  that each command was installed as `install_decided` says, and that an execution
+  changes nothing but the phase of the first command.
+- **Installing always works** (`install_decided`). A command that joined is committed
+  under the donor's facts, dependencies and paths, or stays as it was committed here.
+  One that is new here becomes what the next command on each of its keys depends on.
+  Nothing else changes, but that executed commands may be retired to make room. The code had a branch for an installation that fails, which
+  can't happen, and it is gone.
+- **Stopping.** A replica that found a difference has nothing in hand, asks for
+  nothing and compares nothing more. One whose window ended early drops what waits
+  and the ask it owed, and keeps what is still to be compared.
+- **The window's batch.** Every command of a window joins under the same batch, before
+  it is durable. The window is durable only once that batch is, or the one that wrote it
+  again after a failure, and only payloads that exist are served.
+
+Not covered:
+
+- **How `Follower` puts these together**: that nothing else executes while a window is
+  in hand, that `next_executable` runs only the first command of a durable window, and
+  that a page is judged with the replica's own frontier and ballot. A debug assertion
+  checks at each page that what is in hand starts right after the frontier.
+- **That an entry is whole**: `pulled_entry_is_whole` hashes the payload and compares
+  it with the identity. The length of an entry is what `encoded_len` says.
+- **What a batch holds**: that the window's first batch, and the one that writes it
+  again, have the rows of every command in it. `Follower::pulled_rows` makes them for
+  both.
+- **The donor's side**, which reads its rows and cuts the page.
+- **The counters** of the paths that asks and pages took.
 
 ## What is proved of the journal's frontiers
 
