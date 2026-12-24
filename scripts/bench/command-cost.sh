@@ -122,6 +122,7 @@ domain_up() {
     sleep 1
   done
   note "command-cost.sh: the domain in $dir never came up"
+  tail -n 20 "$dir/harness.log" "$dir"/n*/coordd.log >&2
   return 1
 }
 

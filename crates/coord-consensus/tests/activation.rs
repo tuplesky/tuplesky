@@ -7334,6 +7334,113 @@ fn a_campaign_sets_aside_a_report_past_its_bound_and_names_it() {
     );
 }
 
+/// The reports of ballot 1 at three voters, for the campaign tests below:
+/// the ballot's configuration, and a voter's report of `entries`.
+fn reports_of_three(
+    entries: &[(u8, Vec<coord_consensus::ReportEntry>)],
+) -> (
+    coord_consensus::BallotConfiguration,
+    Vec<coord_consensus::RecoveryReport>,
+) {
+    let config = quorum(ballot(1, 0));
+    let reports = entries
+        .iter()
+        .map(|(replica, entries)| coord_consensus::RecoveryReport {
+            replica: r(*replica),
+            ballot: config.ballot(),
+            committed_ballot: ballot(0, 0),
+            entries: entries.clone(),
+        })
+        .collect();
+    (config, reports)
+}
+
+/// #448 review: the others' promises and whole reports are a majority
+/// before the candidate's own promise is durable. Nothing is selected until
+/// its own report is in, and then what that report says is in the selection.
+#[test]
+fn a_campaign_selects_nothing_before_its_own_report() {
+    let own = CommandId(Digest32([0x10; 32]));
+    let (config, reports) = reports_of_three(&[
+        (0, vec![accepted_entry(own, &[])]),
+        (1, vec![]),
+        (2, vec![]),
+    ]);
+    let mut c = coord_consensus::Campaign::new(config);
+    for rep in &reports[1..] {
+        let store = coord_types::ids::StoreInstanceId(rep.replica.0);
+        c.promise(rep.replica, store);
+        for page in coord_consensus::paginate(rep, store, 64) {
+            c.page(page).unwrap();
+        }
+    }
+    assert_eq!(c.try_select(8, |_, _| true), Ok(None));
+    assert_eq!(c.assemblies(), 0, "nothing was read for it");
+    assert!(!c.all_reported());
+    c.own_report(reports[0].clone());
+    let decision = c
+        .try_select(8, |_, _| true)
+        .expect("every voter reported")
+        .expect("a majority, its own among them");
+    assert!(decision.entries.contains_key(&own));
+}
+
+/// #448 review: what came from another store than a voter promises from is
+/// dropped as it promises, be it a report past the bound or every page of
+/// one within it. The voter has not answered, is asked for its first pages,
+/// and its report counts once it comes from the store of its promise. Sent
+/// from that store at first, either is its answer: the control.
+#[test]
+fn what_came_from_another_store_than_the_promise_is_asked_for_again() {
+    let cmd = |n: u8| accepted_entry(CommandId(Digest32([n; 32])), &[]);
+    let (config, reports) = reports_of_three(&[
+        (0, vec![]),
+        (1, vec![cmd(1)]),
+        (1, (1..=4).map(cmd).collect()),
+    ]);
+    let (small, large) = (&reports[1], &reports[2]);
+    let promised = coord_types::ids::StoreInstanceId(r(1).0);
+    let other = coord_types::ids::StoreInstanceId(r(3).0);
+    for (first, past) in [(small, false), (large, true)] {
+        for from in [promised, other] {
+            // Two pages at most.
+            let mut c = coord_consensus::Campaign::new(config.clone()).bounded(1);
+            c.own_report(reports[0].clone());
+            for page in coord_consensus::paginate(first, from, 1) {
+                let taken = c.page(page);
+                assert_eq!(taken.is_err(), past, "{taken:?}");
+            }
+            c.promise(r(1), promised);
+            let answered = from == promised;
+            // The third voter's answer is all that may be missing.
+            c.promise(r(2), coord_types::ids::StoreInstanceId(r(2).0));
+            let third = coord_consensus::RecoveryReport {
+                replica: r(2),
+                ..reports[0].clone()
+            };
+            for page in
+                coord_consensus::paginate(&third, coord_types::ids::StoreInstanceId(r(2).0), 1)
+            {
+                c.page(page).unwrap();
+            }
+            assert_eq!(c.all_reported(), answered, "past the bound: {past}");
+            let asked = if answered {
+                vec![]
+            } else {
+                vec![(r(1), vec![])]
+            };
+            assert_eq!(c.missing_pages(), asked, "past the bound: {past}");
+            if !answered {
+                for page in coord_consensus::paginate(small, promised, 1) {
+                    c.page(page).expect("from the store it promised from");
+                }
+                assert!(c.all_reported());
+                assert_eq!(c.reports().len(), 3);
+            }
+        }
+    }
+}
+
 /// task-d20: a voter behind through three failed ballots reports no more
 /// than one ballot's worth. Each Sync's entries wait for payloads that
 /// never come; the earlier ones used to stay pending beside the later, and
@@ -12184,6 +12291,47 @@ fn a_report_whose_pages_came_before_a_promise_from_another_store_is_not_counted(
     same.promise(r(1), STORE_B);
     assert!(same.reports().iter().any(|rep| rep.replica == r(1)));
     assert!(same.try_select(usize::MAX, |_, _| false).unwrap().is_some());
+}
+
+/// The candidate's own report comes in no page: one that names it would
+/// count it twice (task-d139).
+#[test]
+fn a_page_that_names_the_candidate_is_refused() {
+    let (mut c, report) = store_campaign();
+    for page in coord_consensus::paginate(&report(0), STORE_A, 64) {
+        assert_eq!(c.page(page), Err(PageError::Inconsistent));
+    }
+    assert_eq!(c.pages_held(), 0);
+    assert_eq!(c.reports().len(), 1);
+}
+
+/// A report page is its voter's own to send, as a promise is (task-d139).
+#[test]
+fn a_page_that_another_voter_sends_is_not_taken() {
+    let b = ballot(1, 1);
+    for (sender, taken) in [(2, 0), (0, 1)] {
+        let mut f = Follower::new(FollowerConfig {
+            identity: identity(1),
+            quorum: quorum(ballot(0, 0)),
+            genesis: ballot(0, 0),
+            frontend: FRONTEND,
+            capacity: 16,
+        });
+        f.step(boot_event(1));
+        for e in durable_events(&f.campaign(b)) {
+            f.step(e);
+        }
+        let report = RecoveryReport {
+            replica: r(0),
+            ballot: b,
+            committed_ballot: ballot(0, 0),
+            entries: Vec::new(),
+        };
+        for page in coord_consensus::paginate(&report, STORE_A, 64) {
+            f.step(peer_event(r(sender), ProtocolMessage::ReportPage(page)));
+        }
+        assert_eq!(f.report_pages_held(), taken, "sent by {sender}");
+    }
 }
 
 /// A Sync entry for `d` at `phase` under `admission`, with no order.

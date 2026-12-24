@@ -42,7 +42,7 @@ measured = [
     { file = "crates/coord-consensus/src/speculation/proof.rs" },
     { file = "crates/coord-consensus/src/learner.rs" },
     { file = "crates/coord-consensus/src/learner/proof.rs" },
-    { file = "crates/coord-consensus/src/catch_up.rs", unproved = ["CatchUp"] },
+    { file = "crates/coord-consensus/src/catch_up.rs", unproved = ["CatchUpPaths"] },
     { file = "crates/coord-consensus/src/catch_up/proof.rs" },
     { file = "crates/coord-consensus/src/floor.rs" },
     { file = "crates/coord-consensus/src/floor/proof.rs" },
@@ -57,6 +57,22 @@ measured = [
     { file = "crates/coord-consensus/src/commands.rs", unproved = [] },
     { file = "crates/coord-consensus/src/commands/proof.rs" },
     { file = "crates/coord-consensus/src/index.rs" },
+    { file = "crates/coord-consensus/src/summary.rs", unproved = ["HistoryMaps"] },
+    { file = "crates/coord-consensus/src/summary/proof.rs" },
+    { file = "crates/coord-consensus/src/summary/pages.rs", unproved = ["ServedReport", "ReportPage", "PageError", "report_digest", "page_digest", "paginate", "verifies"] },
+    { file = "crates/coord-consensus/src/summary/pages/proof.rs" },
+    { file = "crates/coord-consensus/src/campaign/answers.rs" },
+    { file = "crates/coord-consensus/src/campaign/picking.rs" },
+    { file = "crates/coord-consensus/src/campaign/choice.rs" },
+    { file = "crates/coord-consensus/src/campaign/proof.rs" },
+    { file = "crates/coord-consensus/src/forgetting.rs", unproved = [] },
+    { file = "crates/coord-consensus/src/forgetting/proof.rs" },
+    { file = "crates/coord-consensus/src/leader/history.rs", unproved = [] },
+    { file = "crates/coord-consensus/src/leader/history/proof.rs" },
+    { file = "crates/coord-consensus/src/follower/history.rs", unproved = [] },
+    { file = "crates/coord-consensus/src/follower/history/proof.rs" },
+    { file = "crates/coord-consensus/src/follower/restart.rs", unproved = [] },
+    { file = "crates/coord-consensus/src/follower/restart/proof.rs" },
     { file = "crates/coord-journal-api/src/frontier.rs", unproved = ["CheckpointPointerV1", "select_recovery_pointer", "AppliedFrontier"] },
     { file = "crates/coord-journal-api/src/frontier/proof.rs" },
     { file = "crates/coord-journal-api/src/head.rs", unproved = ["StreamPosition", "WrittenBytes"] },
@@ -1375,6 +1391,918 @@ file = "catch_up.rs"
 old = "        !self.expected.is_empty() || !self.outcomes.is_empty()\n"
 new = "        !self.expected.is_empty()\n"
 fails = ["catch_up::SinceBoot::waiting"]
+
+# Catch-up (task-d08, task-d25): the pages taken, and the windows installed.
+
+[[mutant]]
+name = "page-cut-over-gap"
+what = "a page is taken past a position it leaves out"
+crate = "coord-consensus"
+file = "catch_up.rs"
+old = "        if pulled.entry.position != position {"
+new = "        if pulled.entry.position < position {"
+fails = ["catch_up::cut_of"]
+
+[[mutant]]
+name = "page-unbounded-bytes"
+what = "a page is as large as its donor makes it"
+crate = "coord-consensus"
+file = "catch_up.rs"
+old = "        if cut.len > 0 && more > MAX_CATCH_UP_BYTES {"
+new = "        if cut.len > 0 && more > usize::MAX - 1 {"
+fails = ["catch_up::cut_of"]
+
+[[mutant]]
+name = "page-unbounded-commands"
+what = "a page takes one command more than its bound"
+crate = "coord-consensus"
+file = "catch_up.rs"
+old = "cut.len < page.len() && cut.len < MAX_CATCH_UP_COMMANDS {"
+new = "cut.len < page.len() && cut.len <= MAX_CATCH_UP_COMMANDS {"
+fails = ["catch_up::cut_of"]
+
+[[mutant]]
+name = "page-late-one-asks-again"
+what = "a page taken while another is in hand need not answer the last ask"
+crate = "coord-consensus"
+file = "catch_up.rs"
+old = "        let ahead = follows && answers && !comparing;"
+new = "        let ahead = follows && !comparing;"
+fails = ["catch_up::CatchUp::place"]
+
+[[mutant]]
+name = "page-gap-taken"
+what = "a page that starts past the frontier is taken"
+crate = "coord-consensus"
+file = "catch_up.rs"
+old = "            None => after == executed,"
+new = "            None => after >= executed,"
+fails = ["catch_up::CatchUp::place"]
+
+[[mutant]]
+name = "page-taken-while-campaigning"
+what = "a page is taken while a campaign runs"
+crate = "coord-consensus"
+file = "catch_up.rs"
+old = """
+        } else if campaigning {
+            Err(PageRefusal::Campaign)
+"""
+new = ""
+fails = ["catch_up::CatchUp::place"]
+
+[[mutant]]
+name = "page-difference-in-revision"
+what = "a replica that produced another revision than its donor goes on"
+crate = "coord-consensus"
+file = "catch_up.rs"
+old = "                    || own.revision != pulled.entry.revision\n"
+new = ""
+fails = ["catch_up::CatchUp::compare_page"]
+
+[[mutant]]
+name = "page-keeps-the-compared"
+what = "an execution that a donor confirmed waits for another"
+crate = "coord-consensus"
+file = "catch_up.rs"
+old = "self.since_boot.outcomes.remove(&pulled.entry.position)"
+new = "self.since_boot.outcomes.get(&pulled.entry.position).copied()"
+fails = ["catch_up::CatchUp::compare_page"]
+
+[[mutant]]
+name = "page-queues-the-executed"
+what = "a command executed here is queued to run again"
+crate = "coord-consensus"
+file = "catch_up.rs"
+old = "            if pulled.entry.position > executed {"
+new = "            if pulled.entry.position >= executed {"
+fails = ["catch_up::CatchUp::queue_page"]
+
+[[mutant]]
+name = "page-newest-not-noted"
+what = "a second page is not told from the first, so a third is asked for"
+crate = "coord-consensus"
+file = "catch_up.rs"
+old = """
+        if newest.is_some() {
+            self.newest_page = newest;
+        }
+"""
+new = ""
+fails = ["catch_up::CatchUp::queue_page"]
+
+[[mutant]]
+name = "page-comparison-starts-over"
+what = "the comparison after a boot asks for the same page again"
+crate = "coord-consensus"
+file = "catch_up.rs"
+old = "                self.since_boot.from = Some(cut.next);\n"
+new = ""
+fails = ["catch_up::CatchUp::compared_through"]
+
+[[mutant]]
+name = "page-comparison-never-ends"
+what = "a donor that can show nothing is asked again for good"
+crate = "coord-consensus"
+file = "catch_up.rs"
+old = "            if cut.len > 0 && self.since_boot.waiting() {"
+new = "            if self.since_boot.waiting() {"
+fails = ["catch_up::CatchUp::compared_through"]
+
+[[mutant]]
+name = "chain-closed-by-a-donor-behind"
+what = "a donor that is behind itself closes the chain another left open (#236)"
+crate = "coord-consensus"
+file = "catch_up.rs"
+old = "                Some(said) if self.chain_open && said > through => said,\n"
+new = ""
+fails = ["catch_up::CatchUp::go_on"]
+
+[[mutant]]
+name = "chain-two-asks-out"
+what = "a late answer to an earlier ask asks again"
+crate = "coord-consensus"
+file = "catch_up.rs"
+old = "        self.continue_from = if (short || compares) && !late {"
+new = "        self.continue_from = if short || compares {"
+fails = ["catch_up::CatchUp::go_on"]
+
+[[mutant]]
+name = "chain-waits-for-the-pacer"
+what = "a full page is not followed by the next ask"
+crate = "coord-consensus"
+file = "catch_up.rs"
+old = "        let short = whole && next < through;"
+new = "        let short = !whole && next < through;"
+fails = ["catch_up::CatchUp::go_on"]
+
+[[mutant]]
+name = "window-past-a-page-in-bytes"
+what = "a window takes more bytes than a page"
+crate = "coord-consensus"
+file = "catch_up.rs"
+old = "bytes.saturating_add(self.queue[0].bytes) > MAX_CATCH_UP_BYTES"
+new = "bytes > MAX_CATCH_UP_BYTES"
+fails = ["catch_up::CatchUp::next_for_window"]
+
+[[mutant]]
+name = "window-past-a-page-in-commands"
+what = "a window takes more commands than the reserve holds"
+crate = "coord-consensus"
+file = "catch_up.rs"
+old = "self.running.len() >= MAX_CATCH_UP_COMMANDS {"
+new = "self.running.len() > MAX_CATCH_UP_COMMANDS {"
+fails = ["catch_up::CatchUp::next_for_window"]
+
+[[mutant]]
+name = "window-takes-an-old-ballot"
+what = "a page of a ballot this replica left is installed"
+crate = "coord-consensus"
+file = "catch_up.rs"
+old = "        if !here {"
+new = "        if at.is_none() {"
+fails = ["catch_up::CatchUp::unfit"]
+
+[[mutant]]
+name = "window-skips-a-position"
+what = "a command is installed out of its position"
+crate = "coord-consensus"
+file = "catch_up.rs"
+old = "            Ok(next) => next == pulled.entry.position,"
+new = "            Ok(next) => next <= pulled.entry.position,"
+fails = ["catch_up::CatchUp::unfit"]
+
+[[mutant]]
+name = "window-second-decision"
+what = "a command committed here under other facts is installed"
+crate = "coord-consensus"
+file = "catch_up.rs"
+old = "                    Some(held) if held != digest => return Some(Unfit::OtherAdmission(held)),\n"
+new = ""
+fails = ["catch_up::CatchUp::unfit"]
+
+[[mutant]]
+name = "window-runs-twice"
+what = "a command executed here is installed again"
+crate = "coord-consensus"
+file = "catch_up.rs"
+old = """
+        if phase == Some(Phase::Executed) {
+            return Some(Unfit::AlreadyExecuted);
+        }
+"""
+new = ""
+fails = ["catch_up::CatchUp::unfit"]
+
+[[mutant]]
+name = "window-under-the-donor-s-dependencies"
+what = "a command committed here is judged by dependencies that it is not committed with"
+crate = "coord-consensus"
+file = "catch_up.rs"
+old = "                    _ => deps = &record.deps,"
+new = "                    _ => {}"
+fails = ["catch_up::CatchUp::unfit"]
+
+[[mutant]]
+name = "window-not-chained"
+what = "a window has a command that does not name the one before it, so a restart runs them in another order"
+crate = "coord-consensus"
+file = "catch_up.rs"
+old = "            || last > 0 && !names_command(deps, &self.running[last - 1].entry.command)\n"
+new = ""
+fails = ["catch_up::CatchUp::unfit"]
+
+[[mutant]]
+name = "window-durable-at-once"
+what = "a pulled command executes before its decision is on disk"
+crate = "coord-consensus"
+file = "catch_up.rs"
+old = """
+        self.batch = Some(batch);
+        self.durable = false;
+        #[cfg"""
+new = """
+        self.batch = Some(batch);
+        self.durable = true;
+        #[cfg"""
+fails = ["catch_up::CatchUp::join"]
+
+[[mutant]]
+name = "window-loses-what-ends-it"
+what = "a command that ends a window is dropped"
+crate = "coord-consensus"
+file = "catch_up.rs"
+old = "        self.queue.push_front(pulled);\n"
+new = "        let _ = pulled;\n"
+fails = ["catch_up::CatchUp::give_back"]
+
+[[mutant]]
+name = "page-stopped-asks-past"
+what = "after a stopped page the next ask leaves out positions (#213)"
+crate = "coord-consensus"
+file = "catch_up.rs"
+old = """
+            Some(from) if from > executed => self.since_boot.from = Some(executed),
+            _ => {}"""
+new = """
+            _ => {
+                let _ = executed;
+            }"""
+fails = ["catch_up::CatchUp::stop_page"]
+
+[[mutant]]
+name = "window-difference-in-result"
+what = "a pulled command that gave another result than the donor's goes unnoticed"
+crate = "coord-consensus"
+file = "catch_up.rs"
+old = """
+            || own.result_digest != pulled.entry.result_digest
+        {
+            self.abandon();"""
+new = """
+        {
+            self.abandon();"""
+fails = ["catch_up::CatchUp::check"]
+
+[[mutant]]
+name = "window-executed-still-expected"
+what = "a commit restored at boot and run in a window waits for a donor for good (#213)"
+crate = "coord-consensus"
+file = "catch_up.rs"
+old = "        if self.since_boot.expected.remove(&command) && !self.since_boot.waiting() {"
+new = "        if self.since_boot.expected.contains(&command) && !self.since_boot.waiting() {"
+fails = ["catch_up::CatchUp::check"]
+
+[[mutant]]
+name = "window-durable-by-any-batch"
+what = "another batch makes the window durable"
+crate = "coord-consensus"
+file = "catch_up.rs"
+old = "            Some(batch) => self.running.len() > 0 && batch == barrier,"
+new = "            Some(_) => self.running.len() > 0,"
+fails = ["catch_up::CatchUp::waits_on"]
+
+[[mutant]]
+name = "window-serves-a-nothing"
+what = "a nothing is served as if it had a payload"
+crate = "coord-consensus"
+file = "catch_up.rs"
+old = "            if pulled.entry.payload.is_some() {\n"
+new = "            {\n"
+fails = ["catch_up::CatchUp::batch_durable"]
+
+[[mutant]]
+name = "window-rewritten-stays-durable"
+what = "a window whose rows are written again executes before they are"
+crate = "coord-consensus"
+file = "catch_up.rs"
+old = """
+        self.batch = Some(batch);
+        self.durable = false;
+    }
+
+    /// Whether `barrier`"""
+new = """
+        self.batch = Some(batch);
+    }
+
+    /// Whether `barrier`"""
+fails = ["catch_up::CatchUp::write_again"]
+
+[[mutant]]
+name = "ask-ahead-of-two-pages"
+what = "a third page is asked for while two are in hand"
+crate = "coord-consensus"
+file = "catch_up.rs"
+old = "self.pages_held() > 1) {"
+new = "self.pages_held() > 2) {"
+fails = ["catch_up::CatchUp::next_ask"]
+
+[[mutant]]
+name = "ask-ahead-while-comparing"
+what = "a page is asked ahead while executions wait to be compared"
+crate = "coord-consensus"
+file = "catch_up.rs"
+old = "(self.since_boot.from.is_some() || self.pages_held() > 1)"
+new = "(self.pages_held() > 1)"
+fails = ["catch_up::CatchUp::next_ask"]
+
+[[mutant]]
+name = "install-keeps-own-admission"
+what = "a pulled command is committed under the facts this replica took first"
+crate = "coord-consensus"
+file = "catch_up.rs"
+old = "            let _done = table.rebind(&command, digest);\n"
+new = ""
+fails = ["catch_up::install_decided"]
+
+[[mutant]]
+name = "install-under-nothing"
+what = "a pulled command is committed with no dependencies"
+crate = "coord-consensus"
+file = "catch_up.rs"
+old = "    let deps = copied_deps(&decided.deps);"
+new = "    let deps: Vec<CommandId> = Vec::new();"
+fails = ["catch_up::install_decided"]
+
+[[mutant]]
+name = "install-names-no-key"
+what = "the next command on a key doesn't depend on one that catch-up installed"
+crate = "coord-consensus"
+file = "catch_up.rs"
+old = "            let _made = table.initialize_installed(command, digest, keys);"
+new = "            let _made = table.initialize_installed(command, digest, Vec::new());"
+fails = ["catch_up::install_decided"]
+
+[[mutant]]
+name = "stop-closes-the-chain"
+what = "a window that ends early closes the chain, short of what a donor executed"
+crate = "coord-consensus"
+file = "catch_up.rs"
+old = "        self.continue_from = None;\n        match self.since_boot.from {"
+new = "        self.continue_from = None;\n        self.chain_open = false;\n        match self.since_boot.from {"
+fails = ["catch_up::CatchUp::stop_page"]
+
+[[mutant]]
+name = "install-not-committed"
+what = "a pulled command is accepted and not committed"
+crate = "coord-consensus"
+file = "catch_up.rs"
+old = "    let _committed = table.commit(command);"
+new = "    let _committed = Ok::<(), crate::phase::GuardViolation>(());"
+fails = ["catch_up::install_decided"]
+
+# Campaigns (task-26, task-d121): the reports that count, and the one decision.
+
+[[mutant]]
+name = "bound-admits-no-page-more"
+what = "a report a little past the bound is refused as its pages come, and not by name"
+crate = "coord-consensus"
+file = "summary/pages.rs"
+old = "            (entries - 1) / MAX_PAGE_ENTRIES + 2"
+new = "            (entries - 1) / MAX_PAGE_ENTRIES + 1"
+fails = ["summary::pages::ReportAssembler::bound_entries"]
+
+[[mutant]]
+name = "report-page-of-another-store"
+what = "pages of two reports of one voter are put together"
+crate = "coord-consensus"
+file = "summary/pages.rs"
+old = """
+            && transfer.snapshot == page.snapshot
+            && transfer.store == page.store;"""
+new = "            && transfer.snapshot == page.snapshot;"
+fails = ["summary::pages::ReportAssembler::take"]
+
+[[mutant]]
+name = "report-page-replaced"
+what = "a page that differs from the one held at its number is taken as the same"
+crate = "coord-consensus"
+file = "summary/pages.rs"
+old = "                Some(held) => held.digest == page.digest,"
+new = "                Some(_) => true,"
+fails = ["summary::pages::ReportAssembler::take"]
+
+[[mutant]]
+name = "report-page-unverified"
+what = "a page that is not what its digest says is held"
+crate = "coord-consensus"
+file = "summary/pages.rs"
+old = """
+        if !verified {
+            return Err(PageError::Corrupt);
+        }
+"""
+new = ""
+fails = ["summary::pages::ReportAssembler::take"]
+
+[[mutant]]
+name = "report-page-past-its-total"
+what = "a page numbered past the pages there are is held"
+crate = "coord-consensus"
+file = "summary/pages.rs"
+old = "page.total == 0 || page.page >= page.total"
+new = "page.total == 0 || page.page > page.total"
+fails = ["summary::pages::ReportAssembler::take"]
+
+[[mutant]]
+name = "report-past-the-bound-held"
+what = "a report of more pages than the bound is held"
+crate = "coord-consensus"
+file = "summary/pages.rs"
+old = """
+            self.past_from.insert(page.replica, page.store);
+            return Err(PageError::PastBound);
+"""
+new = "            self.past_from.insert(page.replica, page.store);\n"
+fails = ["summary::pages::ReportAssembler::take"]
+
+[[mutant]]
+name = "report-bound-by-a-forged-page"
+what = "a page that does not verify makes its voter one past the bound"
+crate = "coord-consensus"
+file = "summary/pages.rs"
+old = """
+            if !verified {
+                return Err(PageError::OutOfBounds);
+            }
+"""
+new = ""
+fails = ["summary::pages::ReportAssembler::take"]
+
+[[mutant]]
+name = "report-with-a-page-missing"
+what = "a report with a page missing is put together"
+crate = "coord-consensus"
+file = "summary/pages.rs"
+old = """
+            if transfer.pages.len() == transfer.total as usize {
+                let report"""
+new = """
+            if transfer.pages.len() + 1 >= transfer.total as usize {
+                let report"""
+fails = ["summary::pages::ReportAssembler::assembled"]
+
+[[mutant]]
+name = "report-not-the-one-claimed"
+what = "a report counts that is not the one its pages claim"
+crate = "coord-consensus"
+file = "summary/pages.rs"
+old = "                if claimed {\n"
+new = "                if claimed || true {\n"
+fails = ["summary::pages::ReportAssembler::assembled"]
+
+[[mutant]]
+name = "report-last-page-never-asked"
+what = "the last page of a report is never asked for again"
+crate = "coord-consensus"
+file = "summary/pages.rs"
+old = """
+        while page < transfer.total {
+            #[cfg(verus_keep_ghost)]
+            proof_decl! {
+                let ghost before = missing@;"""
+new = """
+        while page + 1 < transfer.total {
+            #[cfg(verus_keep_ghost)]
+            proof_decl! {
+                let ghost before = missing@;"""
+fails = ["summary::pages::ReportAssembler::missing"]
+
+[[mutant]]
+name = "bound-set-over-pages"
+what = "pages stay that came before the bound that refuses their report"
+crate = "coord-consensus"
+file = "summary/pages.rs"
+old = """
+            self.max_pages = max_pages;
+            self.transfers = BTreeMap::new();
+"""
+new = "            self.max_pages = max_pages;\n"
+fails = ["summary::pages::ReportAssembler::bound_entries"]
+
+[[mutant]]
+name = "past-the-bound-from-another-store"
+what = "a report past the bound stays announced by another store than the promise"
+crate = "coord-consensus"
+file = "summary/pages.rs"
+old = """
+            self.past_bound.remove(replica);
+            self.past_from.remove(replica);
+"""
+new = "            let _ = replica;\n"
+fails = ["summary::pages::ReportAssembler::keep_from"]
+
+[[mutant]]
+name = "promise-from-a-second-store"
+what = "a second promise from another store takes the place of the first"
+crate = "coord-consensus"
+file = "campaign/answers.rs"
+old = """
+            if *known != store {
+                return;
+            }
+"""
+new = "            let _ = known;\n"
+fails = ["campaign::answers::Answers::promise"]
+
+[[mutant]]
+name = "promise-of-a-stranger"
+what = "a replica that is no voter promises"
+crate = "coord-consensus"
+file = "campaign/answers.rs"
+old = """
+        if !self.config.is_voter(&replica) {
+            return;
+        }
+"""
+new = ""
+fails = ["campaign::answers::Answers::promise"]
+
+[[mutant]]
+name = "promise-renames-its-incarnation"
+what = "a later incarnation takes the place of the one that promised"
+crate = "coord-consensus"
+file = "campaign/answers.rs"
+old = "        if from_it && !self.incarnations.contains_key(&peer.replica) {"
+new = "        if from_it {"
+fails = ["campaign::answers::Answers::promise_from"]
+
+[[mutant]]
+name = "page-of-the-candidate"
+what = "a page names the candidate itself, whose report comes in none"
+crate = "coord-consensus"
+file = "campaign/answers.rs"
+old = """
+        if page.replica == self.config.leader() {
+            return Err(PageError::Inconsistent);
+        }
+"""
+new = ""
+fails = ["campaign::answers::Answers::page"]
+
+[[mutant]]
+name = "page-from-another-store"
+what = "a page is taken from another store than the promise named"
+crate = "coord-consensus"
+file = "campaign/answers.rs"
+old = """
+            if *store != page.store {
+                return Err(PageError::Inconsistent);
+            }
+"""
+new = "            let _ = store;\n"
+fails = ["campaign::answers::Answers::page"]
+
+[[mutant]]
+name = "pages-asked-of-the-whole"
+what = "a voter whose report is whole is asked for its first pages"
+crate = "coord-consensus"
+file = "campaign/answers.rs"
+old = "                        if !missing.is_empty() {\n"
+new = "                        {\n"
+fails = ["campaign::answers::Answers::missing_pages"]
+
+[[mutant]]
+name = "pages-not-asked-of-the-silent"
+what = "a voter whose first page was lost is never asked"
+crate = "coord-consensus"
+file = "campaign/answers.rs"
+old = "                    None => asks.push((*replica, Vec::new())),"
+new = "                    None => {}"
+fails = ["campaign::answers::Answers::missing_pages"]
+
+[[mutant]]
+name = "promise-not-asked-again"
+what = "a voter that has not promised is not asked again"
+crate = "coord-consensus"
+file = "campaign/answers.rs"
+old = "            if *voter != me && !self.promised.contains(voter) {"
+new = "            if *voter != me && self.promised.contains(voter) {"
+fails = ["campaign::answers::Answers::unpromised"]
+
+[[mutant]]
+name = "report-without-a-promise"
+what = "the report of a voter that did not promise counts"
+crate = "coord-consensus"
+file = "campaign/answers.rs"
+old = "            if self.stores.contains_key(&report.replica) {"
+new = "            if self.config.is_voter(&report.replica) {"
+fails = ["campaign::answers::Answers::reports"]
+
+[[mutant]]
+name = "report-from-another-store"
+what = "what came from another store than the promise is kept, and counts"
+crate = "coord-consensus"
+file = "campaign/answers.rs"
+old = "        self.assembler.keep_from(&replica, &store);\n"
+new = ""
+fails = ["campaign::answers::Answers::promise"]
+
+[[mutant]]
+name = "own-report-left-out"
+what = "the candidate selects without its own report"
+crate = "coord-consensus"
+file = "campaign/answers.rs"
+old = """
+        if let Some(own) = &self.own {
+            out.push(copy_of(own));
+        }
+"""
+new = ""
+fails = ["campaign::answers::Answers::reports"]
+
+[[mutant]]
+name = "refused-counted-twice"
+what = "a voter counts as having answered twice, by its report and past the bound"
+crate = "coord-consensus"
+file = "campaign/answers.rs"
+old = """
+                if !is_reported(reports, *replica) {
+                    out.push((*replica, *pages));
+                }
+"""
+new = "                out.push((*replica, *pages));\n"
+fails = ["campaign::answers::Answers::past_bound"]
+
+[[mutant]]
+name = "everyone-one-short"
+what = "every voter counts as having answered while one has not"
+crate = "coord-consensus"
+file = "campaign/answers.rs"
+old = "        let everyone = answered >= self.config.voter_count();"
+new = "        let everyone = answered + 1 >= self.config.voter_count();"
+fails = ["campaign::answers::Answers::select"]
+
+[[mutant]]
+name = "store-counted-of-a-set-aside"
+what = "the Sync names no store that its reports came from"
+crate = "coord-consensus"
+file = "campaign/answers.rs"
+old = "                decision.counted = self.counted_stores(&from);"
+new = "                decision.counted = BTreeMap::new();"
+fails = ["campaign::answers::Answers::select"]
+
+[[mutant]]
+name = "selects-before-its-own-report"
+what = "a candidate selects from the others' reports before its own is in"
+crate = "coord-consensus"
+file = "campaign/picking.rs"
+old = """
+    if place_of(&reports, leader).is_none() {
+        return (Picked::NotYet, terms.waited_out);
+    }
+"""
+new = ""
+fails = ["campaign::picking::pick"]
+
+[[mutant]]
+name = "waits-for-no-row"
+what = "a campaign waits for rows and names none"
+crate = "coord-consensus"
+file = "campaign/picking.rs"
+old = "                return (Picked::Unread(commands), waited_out);"
+new = "                return (Picked::Unread(Vec::new()), waited_out);"
+fails = ["campaign::picking::pick"]
+
+[[mutant]]
+name = "own-report-past-the-limit"
+what = "a candidate whose own report is too large selects without it"
+crate = "coord-consensus"
+file = "campaign/picking.rs"
+old = """
+    if let Some(error) = oversize(&reports, terms.limit, Some(leader)) {
+        return (Picked::Refused(error), terms.waited_out);
+    }
+"""
+new = ""
+fails = ["campaign::picking::pick"]
+
+[[mutant]]
+name = "fails-while-a-voter-is-left"
+what = "a campaign fails on a large report while another voter may answer"
+crate = "coord-consensus"
+file = "campaign/picking.rs"
+old = "        Some(error) if everyone => (Picked::Refused(error), terms.waited_out),"
+new = "        Some(error) => (Picked::Refused(error), terms.waited_out),"
+fails = ["campaign::picking::pick"]
+
+[[mutant]]
+name = "large-report-kept"
+what = "a report past the limit is selected from"
+crate = "coord-consensus"
+file = "campaign/picking.rs"
+old = """
+        if report.entries.len() <= limit {
+            kept.push(report);
+        }
+"""
+new = "        kept.push(report);\n"
+fails = ["campaign::picking::within"]
+
+[[mutant]]
+name = "own-report-set-aside"
+what = "the candidate's own report is set aside"
+crate = "coord-consensus"
+file = "campaign/picking.rs"
+old = "        if replica != leader && held.len() > need {"
+new = "        if held.len() > need {"
+fails = ["campaign::picking::pick"]
+
+[[mutant]]
+name = "nothing-before-the-wait"
+what = "a command is decided as nothing while a voter that may hold its payload is waited for"
+crate = "coord-consensus"
+file = "campaign/picking.rs"
+old = "        let fire = ruled && waited_out && aside.is_empty();"
+new = "        let fire = ruled && aside.is_empty();"
+fails = ["campaign::picking::pick"]
+
+[[mutant]]
+name = "nothing-with-a-report-aside"
+what = "a command is decided as nothing with a report set aside"
+crate = "coord-consensus"
+file = "campaign/picking.rs"
+old = "        let fire = ruled && waited_out && aside.is_empty();"
+new = "        let fire = ruled && waited_out;"
+fails = ["campaign::picking::pick"]
+
+[[mutant]]
+name = "nothing-without-those-set-aside"
+what = "once every voter answered, the reports set aside stay so"
+crate = "coord-consensus"
+file = "campaign/picking.rs"
+old = "            restore(&mut held, &mut aside);\n"
+new = "            aside.clear();\n"
+fails = ["campaign::picking::pick"]
+
+[[mutant]]
+name = "waits-for-nobody"
+what = "a campaign waits for the other voters when every one has answered"
+crate = "coord-consensus"
+file = "campaign/picking.rs"
+old = """
+            if !everyone {
+                return (Picked::Waits(command), waited_out);
+            }
+"""
+new = """
+            if !everyone || held.len() > need {
+                return (Picked::Waits(command), waited_out);
+            }
+"""
+fails = ["campaign::picking::pick"]
+
+[[mutant]]
+name = "gives-up-early"
+what = "a campaign fails while a voter that may hold the payload has not answered"
+crate = "coord-consensus"
+file = "campaign/picking.rs"
+old = "        return if everyone {\n"
+new = "        return if everyone || ruled {\n"
+fails = ["campaign::picking::pick"]
+
+[[mutant]]
+name = "decides-again"
+what = "a second selection takes the place of the first"
+crate = "coord-consensus"
+file = "campaign/choice.rs"
+old = """
+        if self.decision.is_none() {
+            self.decision = Some(decision);
+            self.report_wait = None;
+        }
+"""
+new = """
+        self.decision = Some(decision);
+        self.report_wait = None;
+"""
+fails = ["campaign::choice::Choice::select"]
+
+[[mutant]]
+name = "drops-what-is-bound"
+what = "a decision submitted for binding is dropped to wait for reports"
+crate = "coord-consensus"
+file = "campaign/choice.rs"
+old = "        if self.report_wait_over || self.settled() || everyone {"
+new = "        if self.report_wait_over || self.durable || everyone {"
+fails = ["campaign::choice::Choice::wait_for_reports"]
+
+[[mutant]]
+name = "drops-what-was-bound-before"
+what = "a decision resumed after a crash is dropped"
+crate = "coord-consensus"
+file = "campaign/choice.rs"
+old = "        if self.report_wait_over || self.settled() {"
+new = "        if self.report_wait_over || self.bound.is_some() {"
+fails = ["campaign::choice::Choice::pass_report_wait"]
+
+[[mutant]]
+name = "waits-once-bound"
+what = "a decision submitted for binding waits for payload holders"
+crate = "coord-consensus"
+file = "campaign/choice.rs"
+old = "        if self.report_wait_over || self.report_wait.is_some() || self.settled() {"
+new = "        if self.report_wait_over || self.report_wait.is_some() {"
+fails = ["campaign::choice::Choice::wait_for_payload_holders"]
+
+[[mutant]]
+name = "waits-again"
+what = "the wait for the other voters runs a second time"
+crate = "coord-consensus"
+file = "campaign/choice.rs"
+old = "        if self.report_wait_over || self.report_wait.is_some() || self.settled() {"
+new = "        if self.report_wait.is_some() || self.settled() {"
+fails = ["campaign::choice::Choice::wait_for_payload_holders"]
+
+[[mutant]]
+name = "binds-twice"
+what = "a decision is submitted for binding a second time"
+crate = "coord-consensus"
+file = "campaign/choice.rs"
+old = "        if self.decision.is_some() && !self.settled() {"
+new = "        if self.decision.is_some() {"
+fails = ["campaign::choice::Choice::bind"]
+
+[[mutant]]
+name = "durable-by-any-barrier"
+what = "another barrier makes the binding durable"
+crate = "coord-consensus"
+file = "campaign/choice.rs"
+old = """
+            if bound == barrier {
+                self.durable = true;
+            }
+"""
+new = """
+            let _ = bound;
+            self.durable = true;
+"""
+fails = ["campaign::choice::Choice::on_durable"]
+
+[[mutant]]
+name = "published-before-durable"
+what = "a Sync is published before its binding is durable"
+crate = "coord-consensus"
+file = "campaign/choice.rs"
+old = """
+        if self.durable {
+            self.published = true;
+        }
+"""
+new = "        self.published = true;\n"
+fails = ["campaign::choice::Choice::publish"]
+
+[[mutant]]
+name = "commits-once-bound"
+what = "a decision submitted for binding is changed"
+crate = "coord-consensus"
+file = "campaign/choice.rs"
+old = """
+        if self.settled() {
+            return;
+        }
+        let Some(mut"""
+new = "        let Some(mut"
+fails = ["campaign::choice::Choice::commit_executed"]
+
+[[mutant]]
+name = "commits-under-other-dependencies"
+what = "an entry is committed under other dependencies than it executed with"
+crate = "coord-consensus"
+file = "campaign/choice.rs"
+old = "                    Some(Some(deps)) => same_deps(deps, &entry.deps),"
+new = "                    Some(Some(_)) => true,"
+fails = ["campaign::choice::Choice::commit_executed"]
+
+[[mutant]]
+name = "commits-only-the-retired"
+what = "an entry the candidate executed and still has is left below COMMIT"
+crate = "coord-consensus"
+file = "campaign/choice.rs"
+old = "                    Some(Some(deps)) => same_deps(deps, &entry.deps),"
+new = "                    Some(Some(_)) => false,"
+fails = ["campaign::choice::Choice::commit_executed"]
 
 # The floor (S6): one certified at a position, and recovery finds the highest.
 
@@ -3074,3 +4002,877 @@ new = """
             Some(_) => Some(Vec::new()),
             None if self.history.contains(command) => Some(Vec::new()),"""
 fails = ["commands::CommandTable::deps_of"]
+
+# What both machines keep of a command beside the table (task-d139): the
+# ledger of durable records, and when a forgotten command's history is dropped.
+
+[[mutant]]
+name = "ledger-slab-older-write-wins"
+what = "a completion of an older batch replaces what a later one wrote"
+crate = "coord-consensus"
+file = "summary.rs"
+old = "            Some(seen) => seen > journal_seq,"
+new = "            Some(_) => false,"
+fails = ["summary::LedgerSlab::apply_durable"]
+
+[[mutant]]
+name = "ledger-slab-equal-write-lost"
+what = "the second record a batch writes for a command is dropped"
+crate = "coord-consensus"
+file = "summary.rs"
+old = "            Some(seen) => seen > journal_seq,"
+new = "            Some(seen) => seen >= journal_seq,"
+fails = ["summary::LedgerSlab::apply_durable"]
+
+[[mutant]]
+name = "ledger-slab-removal-drops-the-sequence"
+what = "a removal leaves no trace of when it was"
+crate = "coord-consensus"
+file = "summary.rs"
+old = "        self.place(command, record, Some(journal_seq));"
+new = "        if record.is_some() { self.place(command, record, Some(journal_seq)); } else { self.place(command, record, None); }"
+fails = ["summary::LedgerSlab::apply_durable"]
+
+[[mutant]]
+name = "ledger-slab-restored-loses-the-sequence"
+what = "setting a record forgets which batch wrote the command"
+crate = "coord-consensus"
+file = "summary.rs"
+old = """
+        let sequence = self.sequence(&command);
+        self.place(command, Some(record), sequence);"""
+new = "        self.place(command, Some(record), None);"
+fails = ["summary::LedgerSlab::set_record"]
+
+[[mutant]]
+name = "ledger-slab-count-replaced"
+what = "replacing a record counts it twice"
+crate = "coord-consensus"
+file = "summary.rs"
+old = """
+                if self.slots[slot].record.is_some() {
+                    self.records -= 1;
+                }
+"""
+new = ""
+fails = ["summary::LedgerSlab::place"]
+
+[[mutant]]
+name = "ledger-slab-moved-slot-lost"
+what = "the slot that takes a removed one's place is no longer found"
+crate = "coord-consensus"
+file = "summary.rs"
+old = "            self.index.insert(moved.command, slot);\n"
+new = ""
+fails = ["summary::LedgerSlab::remove_at"]
+
+[[mutant]]
+name = "ledger-slab-sweep-skips-a-slot"
+what = "a sweep passes over the slot that took a removed one's place"
+crate = "coord-consensus"
+file = "summary.rs"
+old = """
+                self.remove_at(slot);
+            }
+        }"""
+new = """
+                self.remove_at(slot);
+                slot += 1;
+            }
+        }"""
+fails = ["summary::LedgerSlab::retain"]
+
+[[mutant]]
+name = "ledger-slab-unsorted"
+what = "a walk of the records is in the order of the slots"
+crate = "coord-consensus"
+file = "summary.rs"
+old = "        sorted.sort_unstable_by_key(key);\n"
+new = ""
+fails = ["summary::LedgerSlab::sorted"]
+
+[[mutant]]
+name = "ledger-stage-replaces"
+what = "a batch that writes a second record forgets the first"
+crate = "coord-consensus"
+file = "summary.rs"
+old = """
+            Some(batch) => batch.push((command, record)),
+            None => {
+                self.staged.insert"""
+new = """
+            Some(batch) => *batch = alloc::vec![(command, record)],
+            None => {
+                self.staged.insert"""
+fails = ["summary::DurableLedger::stage"]
+
+[[mutant]]
+name = "ledger-durable-keeps-removals"
+what = "a removal made durable is not applied"
+crate = "coord-consensus"
+file = "summary.rs"
+old = "            self.records.apply_durable(*command, journal_seq, None);\n"
+new = ""
+fails = ["summary::DurableLedger::durable"]
+
+[[mutant]]
+name = "ledger-durable-leaves-the-removals-staged"
+what = "a durable batch's removals stay in flight"
+crate = "coord-consensus"
+file = "summary.rs"
+old = "        let removed = self.removals.remove(&barrier).unwrap_or_default();"
+new = "        let removed = match self.removals.get(&barrier) { Some(r) => r.clone(), None => Vec::new() };"
+fails = ["summary::DurableLedger::durable"]
+
+[[mutant]]
+name = "ledger-failed-keeps-the-batch"
+what = "a failed batch stays in flight"
+crate = "coord-consensus"
+file = "summary.rs"
+old = "        let rows = self.staged.remove(&barrier).unwrap_or_default();"
+new = "        let rows = match self.staged.get(&barrier) { Some(r) => r.clone(), None => Vec::new() };"
+fails = ["summary::DurableLedger::failed_rows"]
+
+[[mutant]]
+name = "ledger-failed-keeps-the-removals"
+what = "a failed batch's removals stay in flight"
+crate = "coord-consensus"
+file = "summary.rs"
+old = """
+        self.removals.remove(&barrier);
+        let rows"""
+new = "        let rows"
+fails = ["summary::DurableLedger::failed_rows"]
+
+[[mutant]]
+name = "ledger-first-of-batch"
+what = "a completion names the batch's last command, not its first"
+crate = "coord-consensus"
+file = "summary.rs"
+old = "        Some(batch[0].0)"
+new = "        Some(batch[batch.len() - 1].0)"
+fails = ["summary::first_command"]
+
+[[mutant]]
+name = "ledger-newest-prefers-durable"
+what = "the durable record hides a newer one in flight"
+crate = "coord-consensus"
+file = "summary.rs"
+old = """
+        match self.staged_newest(command) {
+            Some(record) => Some(record),
+            None => self.records.get(command),
+        }"""
+new = """
+        match self.records.get(command) {
+            Some(record) => Some(record),
+            None => self.staged_newest(command),
+        }"""
+fails = ["summary::DurableLedger::newest"]
+
+[[mutant]]
+name = "ledger-newest-first-batch"
+what = "the newest record in flight is the oldest batch's"
+crate = "coord-consensus"
+file = "summary.rs"
+old = "                newest = Some(record);"
+new = "                if newest.is_none() { newest = Some(record); }"
+fails = ["summary::DurableLedger::staged_newest"]
+
+[[mutant]]
+name = "ledger-last-write-first"
+what = "a batch's last write of a command is read as its first"
+crate = "coord-consensus"
+file = "summary.rs"
+old = "    let mut at = batch.len();"
+new = "    let mut at = if batch.len() > 1 { 1 } else { batch.len() };"
+fails = ["summary::last_write_of"]
+
+[[mutant]]
+name = "ledger-in-flight-first-wins"
+what = "the records in flight show an older batch's write"
+crate = "coord-consensus"
+file = "summary.rs"
+old = "                out.insert(*command, record);"
+new = "                if !out.contains_key(command) { out.insert(*command, record); }"
+fails = ["summary::DurableLedger::in_flight_records"]
+
+[[mutant]]
+name = "ledger-written-forgets-in-flight"
+what = "a command whose only record is in flight reads as unwritten"
+crate = "coord-consensus"
+file = "summary.rs"
+old = "        self.records.contains_key(command) || self.staged_newest(command).is_some()"
+new = "        self.records.contains_key(command)"
+fails = ["summary::DurableLedger::written"]
+
+[[mutant]]
+name = "ledger-outstanding-misses-removals"
+what = "a batch that only removes is not outstanding"
+crate = "coord-consensus"
+file = "summary.rs"
+old = """
+            if !self.staged.contains_key(b) {
+                out.push(*b);
+            }"""
+new = ""
+fails = ["summary::DurableLedger::outstanding"]
+
+[[mutant]]
+name = "ledger-reports-a-placeholder"
+what = "a report names a command whose payload is not durable"
+crate = "coord-consensus"
+file = "summary.rs"
+old = """
+            if record.payload.is_some() {
+                entries.push"""
+new = """
+            if record.payload.is_some() || record.synced_seq.is_some() {
+                entries.push"""
+fails = ["summary::DurableLedger::report"]
+
+[[mutant]]
+name = "ledger-report-phase"
+what = "a report says that every command is only accepted"
+crate = "coord-consensus"
+file = "summary.rs"
+old = "                    phase: record.phase,\n"
+new = "                    phase: crate::phase::Phase::Accept,\n"
+fails = ["summary::DurableLedger::report"]
+
+[[mutant]]
+name = "ledger-report-keys"
+what = "a report leaves out the conflict keys of a command"
+crate = "coord-consensus"
+file = "summary.rs"
+old = "                    keys: copied_keys(&record.keys),\n"
+new = "                    keys: Vec::new(),\n"
+fails = ["summary::DurableLedger::report"]
+
+[[mutant]]
+name = "ledger-report-paths"
+what = "a report leaves out the path digests of a command"
+crate = "coord-consensus"
+file = "summary.rs"
+old = "                    paths: copied_paths(&record.paths),\n"
+new = "                    paths: Vec::new(),\n"
+fails = ["summary::DurableLedger::report"]
+
+[[mutant]]
+name = "ledger-take-unforgotten"
+what = "a command is taken from the queue before the table forgets it"
+crate = "coord-consensus"
+file = "summary.rs"
+old = "            if queued == 0 || !forgotten(&self.forget_queue[0]) {"
+new = "            if queued == 0 {"
+fails = ["summary::DurableLedger::take_forgotten"]
+
+[[mutant]]
+name = "ledger-take-none"
+what = "the queue never gives up a forgotten command"
+crate = "coord-consensus"
+file = "summary.rs"
+old = "            if queued == 0 || !forgotten(&self.forget_queue[0]) {"
+new = "            if queued == 0 || forgotten(&self.forget_queue[0]) || true {"
+fails = ["summary::DurableLedger::take_forgotten"]
+
+[[mutant]]
+name = "ledger-let-go-not-owed"
+what = "a command the queue lets go is owed to no sweep"
+crate = "coord-consensus"
+file = "summary.rs"
+old = """
+                self.owed.push_back(command);
+            }
+"""
+new = "            }\n"
+fails = ["summary::DurableLedger::take_forgotten"]
+
+[[mutant]]
+name = "ledger-queue-unbounded"
+what = "the queue grows past its bound"
+crate = "coord-consensus"
+file = "summary.rs"
+old = "        while self.forget_queue.len() > bound {"
+new = "        while self.forget_queue.len() > bound && self.forget_queue.len() > limit {"
+fails = ["summary::DurableLedger::take_forgotten"]
+
+[[mutant]]
+name = "ledger-owed-sweep-first"
+what = "the sweep owed waits for the first command let go, not the last"
+crate = "coord-consensus"
+file = "summary.rs"
+old = "            owed => Some(&self.owed[owed - 1]),"
+new = "            _ => Some(&self.owed[0]),"
+fails = ["summary::DurableLedger::owed_sweep"]
+
+[[mutant]]
+name = "ledger-sweep-clears-what-is-owed"
+what = "a sweep clears a command it keeps from what is owed"
+crate = "coord-consensus"
+file = "summary.rs"
+old = """
+                if kept {
+                    self.owed"""
+new = """
+                if kept && false {
+                    self.owed"""
+fails = ["summary::DurableLedger::retain"]
+
+[[mutant]]
+name = "ledger-sweep-keeps-bare-keys"
+what = "a sweep keeps the bare binding of a forgotten command"
+crate = "coord-consensus"
+file = "summary.rs"
+old = "-> bool { keep(command) }"
+new = "-> bool { keep(command) || true }"
+fails = ["summary::DurableLedger::retain"]
+
+[[mutant]]
+name = "ledger-forget-keeps-the-key"
+what = "forgetting a command leaves its bare binding"
+crate = "coord-consensus"
+file = "summary.rs"
+old = """
+        self.records.remove(command);
+        self.bare_bindings.remove(command)
+"""
+new = """
+        self.records.remove(command);
+        None
+"""
+fails = ["summary::DurableLedger::forget"]
+
+[[mutant]]
+name = "ledger-sweep-never-due-by-executions"
+what = "executions alone never bring a sweep"
+crate = "coord-consensus"
+file = "summary.rs"
+old = "            && (len - self.swept_at).saturating_add(self.executed_since) > self.swept_at / 2"
+new = "            && (len - self.swept_at) > self.swept_at / 2"
+fails = ["summary::DurableLedger::sweep_due"]
+
+[[mutant]]
+name = "ledger-swept-keeps-the-count"
+what = "a sweep does not start the count of executions again"
+crate = "coord-consensus"
+file = "summary.rs"
+old = """
+        self.executed_since = 0;
+        self.sweeps"""
+new = "        self.sweeps"
+fails = ["summary::DurableLedger::swept"]
+
+[[mutant]]
+name = "history-unbinds-another"
+what = "forgetting a command unbinds a key that another command holds"
+crate = "coord-consensus"
+file = "forgetting.rs"
+old = "        Some(bound) => *bound == command,"
+new = "        Some(_) => true,"
+fails = ["forgetting::unbind"]
+
+[[mutant]]
+name = "history-forget-keeps-served"
+what = "a forgotten command's payload is still served"
+crate = "coord-consensus"
+file = "forgetting.rs"
+old = "    served.remove(&command);\n"
+new = ""
+fails = ["forgetting::forget_shared"]
+
+[[mutant]]
+name = "history-forget-keeps-votes"
+what = "a forgotten command's votes are kept"
+crate = "coord-consensus"
+file = "forgetting.rs"
+old = "    votes.remove(&command);\n"
+new = ""
+fails = ["forgetting::forget_shared"]
+
+[[mutant]]
+name = "history-forget-keeps-the-binding"
+what = "a forgotten command's retry key stays bound to it"
+crate = "coord-consensus"
+file = "forgetting.rs"
+old = "            unbind(bindings, payload.retry_key, command);\n"
+new = ""
+fails = ["forgetting::forget_shared"]
+
+[[mutant]]
+name = "history-sweep-keeps-payloads"
+what = "a sweep keeps the payloads of forgotten commands"
+crate = "coord-consensus"
+file = "forgetting.rs"
+old = "    keep_unforgotten(payloads, table);\n"
+new = ""
+fails = ["forgetting::sweep_shared"]
+
+[[mutant]]
+name = "history-sweep-not-noted"
+what = "a sweep is not counted, so the next is due at once"
+crate = "coord-consensus"
+file = "forgetting.rs"
+old = "    ledger.swept();\n"
+new = ""
+fails = ["forgetting::sweep_shared"]
+
+[[mutant]]
+name = "history-sweep-takes-the-rest"
+what = "a sweep drops the payloads of the commands the table holds"
+crate = "coord-consensus"
+file = "forgetting.rs"
+old = """
+fn keep_unforgotten<V>(map: &mut BTreeMap<CommandId, V>, table: &CommandTable) {
+    keep_in_map(
+        map,
+        specified!((r: bool => ensures r == !table@.is_forgotten(*c))
+            |c: &CommandId, _v: &V| -> bool { !table.forgotten(c) }),
+    );
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        assert(map@ =~= unforgotten(table@, old(map)@));
+    }"""
+new = """
+fn keep_unforgotten<V>(map: &mut BTreeMap<CommandId, V>, table: &CommandTable) {
+    keep_in_map(
+        map,
+        specified!((r: bool => ensures r == !table@.is_forgotten(*c))
+            |c: &CommandId, _v: &V| -> bool { table.forgotten(c) }),
+    );
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        assert(map@ =~= unforgotten(table@, old(map)@));
+    }"""
+fails = ["forgetting::keep_unforgotten"]
+
+[[mutant]]
+name = "history-owed-sweep-ignored"
+what = "a sweep owed is not run"
+crate = "coord-consensus"
+file = "forgetting.rs"
+old = "    owed || ledger.sweep_due(threshold)"
+new = "    ledger.sweep_due(threshold)"
+fails = ["forgetting::sweep_due"]
+
+[[mutant]]
+name = "history-waiter-set-kept-empty"
+what = "a wait on a command that nothing held waits on is kept"
+crate = "coord-consensus"
+file = "forgetting.rs"
+old = "                on.is_empty()\n"
+new = "                false\n"
+fails = ["forgetting::keep_waiting"]
+
+[[mutant]]
+name = "history-wakes-the-departed"
+what = "a proposal no longer held is to be looked at again"
+crate = "coord-consensus"
+file = "forgetting.rs"
+old = """
+        if held.contains_key(c) {
+            set.insert(*c);
+        }"""
+new = "        set.insert(*c);"
+fails = ["forgetting::add_held"]
+
+[[mutant]]
+name = "history-reports-the-forgotten"
+what = "a report names a command that the table has forgotten"
+crate = "coord-consensus"
+file = "forgetting.rs"
+old = "        if !table.forgotten(&entry.command) {"
+new = "        if !table.forgotten(&entry.command) || entry.payload_present {"
+fails = ["forgetting::leave_out_forgotten"]
+
+[[mutant]]
+name = "follower-forget-keeps-the-adoption"
+what = "a forgotten command stays adopted"
+crate = "coord-consensus"
+file = "follower/history.rs"
+old = """
+        drop_adoption(
+            &mut self.adopted,
+            &mut self.adopted_lacking,
+            &mut self.frontier_ready,
+            command,
+        );
+"""
+new = ""
+fails = ["follower::history::History::forget_one"]
+
+[[mutant]]
+name = "follower-forget-keeps-the-frontier"
+what = "a forgotten adoption stays in the index of what may commit"
+crate = "coord-consensus"
+file = "follower/history.rs"
+old = "        ready.remove(&(seqnum, command));\n"
+new = ""
+fails = ["follower::history::drop_adoption"]
+
+[[mutant]]
+name = "follower-forget-no-second-look"
+what = "held proposals that waited on a forgotten command are not looked at again"
+crate = "coord-consensus"
+file = "follower/history.rs"
+old = """
+        wake_held(
+            &mut self.held_check,
+            &mut self.held_waiters,
+            waiting.held,
+            command,
+        );
+"""
+new = ""
+fails = ["follower::history::History::look_again"]
+
+[[mutant]]
+name = "follower-forget-sync-not-reread"
+what = "a Sync that waits on a forgotten payload is not told"
+crate = "coord-consensus"
+file = "follower/history.rs"
+old = """
+        self.note_sync(command, waiting);
+    }
+
+    /// The sweep itself"""
+new = """
+    }
+
+    /// The sweep itself"""
+fails = ["follower::history::History::look_again"]
+
+[[mutant]]
+name = "follower-held-lacks-a-kept-payload"
+what = "a held proposal whose payload is kept reads as lacking it"
+crate = "coord-consensus"
+file = "follower/history.rs"
+old = "    if held.contains_key(&command) && !kept.contains_key(&command) {"
+new = "    if held.contains_key(&command) {"
+fails = ["follower::history::lack_held"]
+
+[[mutant]]
+name = "follower-forget-one-only"
+what = "of the commands the queue gives up, the first alone is forgotten"
+crate = "coord-consensus"
+file = "follower/history.rs"
+old = "            self.forget_one(c, waiting);\n"
+new = """
+            if self.payloads.contains_key(&c) {
+                self.forget_one(c, waiting);
+            }
+"""
+fails = ["follower::history::History::forget_in_order"]
+
+[[mutant]]
+name = "follower-sweep-not-run"
+what = "a sweep that is due does not run"
+crate = "coord-consensus"
+file = "follower/history.rs"
+old = """
+        if due {
+            self.sweep(waiting);"""
+new = """
+        if due && threshold == 0 {
+            self.sweep(waiting);"""
+fails = ["follower::history::History::forget"]
+
+[[mutant]]
+name = "follower-forgets-nothing-in-order"
+what = "an execution drops no forgotten command from the front of the queue"
+crate = "coord-consensus"
+file = "follower/history.rs"
+old = "        self.forget_in_order(waiting, threshold);\n"
+new = ""
+fails = ["follower::history::History::forget"]
+
+[[mutant]]
+name = "follower-queues-twice"
+what = "an execution puts its command in the queue twice"
+crate = "coord-consensus"
+file = "follower/history.rs"
+old = "        self.ledger.executed(executed);\n"
+new = """
+        self.ledger.executed(executed);
+        self.ledger.executed(executed);
+"""
+fails = ["follower::history::History::forget"]
+
+[[mutant]]
+name = "follower-sweep-keeps-adoptions"
+what = "a sweep keeps the adoptions of forgotten commands"
+crate = "coord-consensus"
+file = "follower/history.rs"
+old = "        keep_unforgotten_indexed(&mut self.adopted, table);\n"
+new = ""
+fails = ["follower::history::History::sweep"]
+
+[[mutant]]
+name = "follower-nothing-lacks-a-payload"
+what = "a command held as nothing reads as lacking its payload"
+crate = "coord-consensus"
+file = "follower/history.rs"
+old = "            if !self.payloads.contains_key(c) && !adopted_as_nothing(table, c) {"
+new = "            if !self.payloads.contains_key(c) {"
+fails = ["follower::history::History::adopted_without_payload"]
+
+[[mutant]]
+name = "history-durable-through"
+what = "the table is told that the executions past the journal are the durable ones"
+crate = "coord-consensus"
+file = "forgetting.rs"
+old = "    table.executions_durable_except(undurable);\n"
+new = "    table.executions_durable_except(position.get());\n"
+fails = ["forgetting::executions_durable_through"]
+
+[[mutant]]
+name = "table-walk-leaves-out-placeholders"
+what = "a walk of the records leaves out the placeholders"
+crate = "coord-consensus"
+file = "commands.rs"
+old = "            if wanted(record) {"
+new = "            if wanted(record) && record.payload.is_some() {"
+fails = ["commands::CommandTable::commands_where"]
+
+[[mutant]]
+name = "ledger-restore-keeps-the-first"
+what = "a restart keeps the first row it reads of a command, not the last"
+crate = "coord-consensus"
+file = "summary.rs"
+old = "            ledger.restore_row(*command, copied_record(record));"
+new = """
+            if ledger.record(command).is_none() {
+                ledger.restore_row(*command, copied_record(record));
+            }"""
+fails = ["summary::DurableLedger::restored"]
+
+[[mutant]]
+name = "restart-binds-a-tie"
+what = "a retry key that two commands hold equally far along is bound to the first"
+crate = "coord-consensus"
+file = "follower/restart.rs"
+old = "                    bindings.remove(&key);\n"
+new = "                    let _ = &bindings;\n"
+fails = ["follower::restart::furthest_bindings"]
+
+[[mutant]]
+name = "restart-binds-the-last"
+what = "a retry key is bound to the last command read, not to the one furthest along"
+crate = "coord-consensus"
+file = "follower/restart.rs"
+old = "                Some(before) if before > here => {}\n"
+new = "                Some(before) if before > here && here == 0 => {}\n"
+fails = ["follower::restart::furthest_bindings"]
+
+[[mutant]]
+name = "restart-serves-nothing"
+what = "the durable payloads are not served after a restart"
+crate = "coord-consensus"
+file = "follower/restart.rs"
+old = "    history.serve_payloads();\n"
+new = ""
+fails = ["follower::restart::restored_history"]
+
+[[mutant]]
+name = "restart-lacks-nothing"
+what = "a restart does not notice that an adopted command lacks its payload"
+crate = "coord-consensus"
+file = "follower/restart.rs"
+old = "    history.adopted_lacking = history.adopted_without_payload(table);\n"
+new = ""
+fails = ["follower::restart::restored_history"]
+
+[[mutant]]
+name = "restart-adopts-preaccepted"
+what = "a command at PRE-ACCEPT comes back as adopted"
+crate = "coord-consensus"
+file = "follower/history.rs"
+old = "record.phase >= Phase::Accept"
+new = "record.phase >= Phase::PreAccept"
+fails = ["follower::history::History::adopt_accepted"]
+
+[[mutant]]
+name = "restart-cut-leaves-out-accepted"
+what = "the cut owed to a Sync leaves out what was accepted"
+crate = "coord-consensus"
+file = "follower/restart.rs"
+old = "record.phase < Phase::Commit }"
+new = "record.phase < Phase::Accept }"
+fails = ["follower::restart::undecided_records"]
+
+[[mutant]]
+name = "restart-installs-the-committed"
+what = "a resumed selection installs an entry again whose command is committed"
+crate = "coord-consensus"
+file = "follower/restart.rs"
+old = "        if undecided_here(table, command) {"
+new = "        if undecided_here(table, command) || entry.phase == Phase::Commit {"
+fails = ["follower::restart::entries_to_install"]
+
+[[mutant]]
+name = "restart-expects-nothing"
+what = "an entry of a resumed selection gets no placeholder"
+crate = "coord-consensus"
+file = "follower/restart.rs"
+old = "            table.expect_beyond_capacity(*command);\n"
+new = ""
+fails = ["follower::restart::entries_to_install"]
+
+[[mutant]]
+name = "restart-entry-loses-its-paths"
+what = "a resumed entry has lost its path digests"
+crate = "coord-consensus"
+file = "follower/restart.rs"
+old = "        paths: copied_paths(&entry.paths),"
+new = "        paths: Vec::new(),"
+fails = ["follower::restart::copied_entry"]
+
+[[mutant]]
+name = "restart-adopts-history"
+what = "a command with no record left is adopted, so its payload is asked for and never comes (#420)"
+crate = "coord-consensus"
+file = "follower/restart.rs"
+old = "        if table.record(command).is_some() && !adopted.contains_key(command) {"
+new = "        if !adopted.contains_key(command) {"
+fails = ["follower::restart::mark_executed"]
+
+[[mutant]]
+name = "restart-readopts"
+what = "what was adopted loses its sequence number when its execution is read"
+crate = "coord-consensus"
+file = "follower/restart.rs"
+old = "        if table.record(command).is_some() && !adopted.contains_key(command) {"
+new = "        if table.record(command).is_some() {"
+fails = ["follower::restart::mark_executed"]
+
+[[mutant]]
+name = "restart-retires-nothing"
+what = "the executed records stay live after a restart"
+crate = "coord-consensus"
+file = "follower/restart.rs"
+old = "    retire_in_order(table, executed);\n"
+new = ""
+fails = ["follower::restart::restore_executions"]
+
+[[mutant]]
+name = "restart-sweeps-nothing"
+what = "what a restart leaves forgotten is not swept"
+crate = "coord-consensus"
+file = "follower/restart.rs"
+old = "    history.sweep(&waiting);\n"
+new = ""
+fails = ["follower::restart::restore_executions"]
+
+[[mutant]]
+name = "restart-queues-the-forgotten"
+what = "the commands forgotten at a restart wait at the front of the queue (#221)"
+crate = "coord-consensus"
+file = "follower/restart.rs"
+old = "        if !table.forgotten(command) {"
+new = "        if !table.forgotten(command) || ledger.is_empty() {"
+fails = ["follower::restart::queue_unforgotten"]
+
+[[mutant]]
+name = "restart-nothing-lacks-a-payload"
+what = "a decided nothing still reads as lacking its payload after a restart"
+crate = "coord-consensus"
+file = "follower/restart.rs"
+old = "        history.note_lacking(*command, &waiting);\n"
+new = ""
+fails = ["follower::restart::restore_nothings"]
+
+[[mutant]]
+name = "restart-reloads-the-forgotten"
+what = "the payload of a forgotten command is held again"
+crate = "coord-consensus"
+file = "follower/restart.rs"
+old = "        if waiting.table.phase_of(&command).is_some() && !waiting.table.forgotten(&command) {"
+new = "        if waiting.table.phase_of(&command).is_some() {"
+fails = ["follower::restart::restore_payloads"]
+
+[[mutant]]
+name = "restart-replaced-key-stays"
+what = "a key that only a replaced payload named stays bound"
+crate = "coord-consensus"
+file = "follower/restart.rs"
+old = "                touched.insert(replaced.retry_key);\n"
+new = "                let _ = replaced;\n"
+fails = ["follower::restart::restore_payloads"]
+
+[[mutant]]
+name = "restart-untouched-keys-unbound"
+what = "reading some payloads again unbinds every other key"
+crate = "coord-consensus"
+file = "follower/restart.rs"
+old = "    let keys = touched.iter();\n"
+new = "    history.bindings = BTreeMap::new();\n    let keys = touched.iter();\n"
+fails = ["follower::restart::restore_payloads"]
+
+[[mutant]]
+name = "kept-payload-reads-as-lacking"
+what = "a held proposal whose payload is kept beside it reads as lacking it"
+crate = "coord-consensus"
+file = "follower/history.rs"
+old = "            && !waiting.kept.contains_key(&command)\n"
+new = ""
+fails = ["follower::history::History::note_lacking"]
+
+[[mutant]]
+name = "leader-sweep-not-run"
+what = "a sweep that is due does not run at a leader"
+crate = "coord-consensus"
+file = "leader/history.rs"
+old = """
+        if due {
+            self.sweep(table);"""
+new = """
+        if due && threshold == 0 {
+            self.sweep(table);"""
+fails = ["leader::history::History::forget"]
+
+[[mutant]]
+name = "leader-forgets-one-at-a-time"
+what = "an execution drops one forgotten command at most, so a queue that fell behind never catches up"
+crate = "coord-consensus"
+file = "leader/history.rs"
+old = "take_forgotten(&mut self.ledger, table, FORGET_PER_EXECUTION, threshold)"
+new = "take_forgotten(&mut self.ledger, table, 1, threshold)"
+fails = ["leader::history::History::forget_in_order"]
+
+[[mutant]]
+name = "leader-forget-keeps-the-barrier"
+what = "a forgotten proposal is still found by its barrier"
+crate = "coord-consensus"
+file = "leader/history.rs"
+old = "            unbind(&mut self.by_barrier, proposal.barrier, command);\n"
+new = ""
+fails = ["leader::history::History::forget_one"]
+
+[[mutant]]
+name = "leader-forget-keeps-held-back"
+what = "a forgotten proposal stays held back"
+crate = "coord-consensus"
+file = "leader/history.rs"
+old = """
+            self.held_back.remove(&(proposal.seqnum, command));
+        """
+new = "        "
+fails = ["leader::history::History::forget_one"]
+
+[[mutant]]
+name = "leader-sweep-keeps-unsettled"
+what = "a sweep keeps forgotten proposals among the unsettled"
+crate = "coord-consensus"
+file = "leader/history.rs"
+old = "        keep_naming(&mut self.unsettled, &self.proposals);\n"
+new = ""
+fails = ["leader::history::History::sweep"]
+
+[[mutant]]
+name = "leader-forgets-the-table-s"
+what = "a sweep of the leader's relays looks at the wrong set"
+crate = "coord-consensus"
+file = "leader/history.rs"
+old = "        keep_among(&mut self.relayed, &self.answer_on_release);\n"
+new = "        keep_recorded(&mut self.relayed, table);\n"
+fails = ["leader::history::History::sweep"]

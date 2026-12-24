@@ -39,17 +39,6 @@ use crate::graph::{ClosureCursor, ClosureProgress, PathLog, Position, combined_p
 use crate::index::{CommandMap, CommandSet, KeyMap, same_key};
 use crate::phase::{GuardViolation, Phase, guard_accept, guard_commit, guard_execute};
 
-/// A closure with its contract, which only Verus reads: a `verus_spec`
-/// attribute on an expression, which stable Rust does not take.
-#[cfg(not(verus_keep_ghost))]
-macro_rules! specified {
-    (($($spec:tt)*) $($closure:tt)*) => { $($closure)* };
-}
-#[cfg(verus_keep_ghost)]
-macro_rules! specified {
-    (($($spec:tt)*) $($closure:tt)*) => { #[verus_spec($($spec)*)] $($closure)* };
-}
-
 #[cfg(verus_keep_ghost)]
 pub mod proof;
 #[cfg(verus_keep_ghost)]
@@ -670,9 +659,42 @@ fn copied(key: &[u8]) -> Vec<u8> {
     copy
 }
 
+/// A copy of `record`.
+#[cfg_attr(verus_keep_ghost, verus_spec(r => ensures same_record(*record, r)))]
+pub(crate) fn copied_record(record: &CommandRecord) -> CommandRecord {
+    CommandRecord {
+        phase: record.phase,
+        deps: copied_deps(&record.deps),
+        keys: copied_keys(&record.keys),
+        payload: record.payload,
+        paths: copied_paths(&record.paths),
+        synced_seq: record.synced_seq,
+        path: record.path,
+    }
+}
+
+/// A copy of `keys`.
+#[cfg_attr(verus_keep_ghost, verus_spec(r => ensures same_keys(keys@, r@)))]
+pub(crate) fn copied_keys(keys: &[Vec<u8>]) -> Vec<Vec<u8>> {
+    let mut copy = Vec::with_capacity(keys.len());
+    #[cfg_attr(verus_keep_ghost, verus_spec(iter =>
+        invariant
+            iter.seq().unref() == keys@,
+            same_keys(keys@.take(iter.index()), copy@),
+    ))]
+    for key in keys {
+        copy.push(copied(key));
+    }
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        assert(keys@.take(keys@.len() as int) =~= keys@);
+    }
+    copy
+}
+
 /// A copy of `deps`.
 #[cfg_attr(verus_keep_ghost, verus_spec(r => ensures r@ == deps@))]
-fn copied_deps(deps: &[CommandId]) -> Vec<CommandId> {
+pub(crate) fn copied_deps(deps: &[CommandId]) -> Vec<CommandId> {
     let mut copy = Vec::with_capacity(deps.len());
     copy.extend_from_slice(deps);
     #[cfg(verus_keep_ghost)]
@@ -684,7 +706,7 @@ fn copied_deps(deps: &[CommandId]) -> Vec<CommandId> {
 
 /// A copy of `paths`.
 #[cfg_attr(verus_keep_ghost, verus_spec(r => ensures same_paths(paths@, r@)))]
-fn copied_paths(paths: &[(Vec<u8>, Digest32)]) -> Vec<(Vec<u8>, Digest32)> {
+pub(crate) fn copied_paths(paths: &[(Vec<u8>, Digest32)]) -> Vec<(Vec<u8>, Digest32)> {
     let mut copy = Vec::with_capacity(paths.len());
     #[cfg_attr(verus_keep_ghost, verus_spec(iter =>
         invariant
@@ -1558,6 +1580,56 @@ impl CommandTable {
 
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 impl CommandTable {
+    /// The commands whose record `wanted` takes, placeholders included,
+    /// each once, in no order that means anything.
+    #[cfg_attr(verus_keep_ghost, verus_spec(r =>
+        requires
+            self.inv(),
+            forall|record: CommandRecord| #[trigger] wanted.requires((&record,)),
+        ensures
+            r@.no_duplicates(),
+            forall|c: CommandId| #[trigger] r@.contains(c) ==> self@.records.contains_key(c)
+                && wanted.ensures((&self@.records[c],), true),
+            forall|c: CommandId| #[trigger] self@.records.contains_key(c)
+                ==> r@.contains(c) || wanted.ensures((&self@.records[c],), false),
+    ))]
+    pub(crate) fn commands_where<F: Fn(&CommandRecord) -> bool>(
+        &self,
+        wanted: F,
+    ) -> Vec<CommandId> {
+        let mut found: Vec<CommandId> = Vec::new();
+        #[cfg_attr(verus_keep_ghost, verus_spec(iter =>
+            invariant
+                iter.seq().unref() == self.records.slots@,
+                self.records.inv(),
+                forall|record: CommandRecord| #[trigger] wanted.requires((&record,)),
+                found@.no_duplicates(),
+                forall|c: CommandId| #[trigger] found@.contains(c) ==> {
+                    let read = rows_held(self.records.slots@.take(iter.index()));
+                    read.contains_key(c) && wanted.ensures((&read[c],), true)
+                },
+                forall|c: CommandId|
+                    #[trigger] rows_held(self.records.slots@.take(iter.index())).contains_key(c)
+                        ==> found@.contains(c) || wanted.ensures(
+                            (&rows_held(self.records.slots@.take(iter.index()))[c],), false),
+        ))]
+        for (command, record) in &self.records.slots {
+            #[cfg(verus_keep_ghost)]
+            proof! {
+                lemma_slot_read(self.records, iter.index());
+                lemma_listed_push(found@, *command);
+            }
+            if wanted(record) {
+                found.push(*command);
+            }
+        }
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            lemma_slots_are_rows(self.records);
+        }
+        found
+    }
+
     /// Whether new admission has no room left: a bounded table admits new
     /// work only up to its capacity less the share reserved for recovery
     /// and catch-up ([`RECOVERY_RESERVE_PARTS`], task-d24).

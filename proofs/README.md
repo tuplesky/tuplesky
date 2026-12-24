@@ -28,8 +28,14 @@ bounded checks beside them, with Kani, are in [kani.md](kani.md).
 | [`recovery/selection.rs`](../crates/coord-consensus/src/recovery/selection.rs) | What a selection carries, and that a slow decision survives it. |
 | [`recovery/order/proof.rs`](../crates/coord-consensus/src/recovery/order/proof.rs) | What the order check asks of a possible fast decision. |
 | [`recovery/fast.rs`](../crates/coord-consensus/src/recovery/fast.rs) | That a fast decision survives a selection, and that no selection makes a cycle. |
-| `feature`, `replay`, `speculation`, `learner` and `catch_up`, each with a `proof.rs` | What each decides alone, without the command table. |
+| `feature`, `replay`, `speculation` and `learner`, and what `catch_up` keeps since a boot, each with a `proof.rs` | What each decides alone, without the command table. |
 | [`commands/proof.rs`](../crates/coord-consensus/src/commands/proof.rs) | What the command table is, what each operation makes of it, and what holds over a run of them; [`index.rs`](../crates/coord-consensus/src/index.rs) is what they assume of its maps. |
+| [`summary/proof.rs`](../crates/coord-consensus/src/summary/proof.rs) | What the ledger of durable records says, the batches in flight included, and which record of a command wins. |
+| [`forgetting/proof.rs`](../crates/coord-consensus/src/forgetting/proof.rs) | What a machine may drop of a command's history, and when. The leader's and the follower's own parts are in [`leader/history/proof.rs`](../crates/coord-consensus/src/leader/history/proof.rs) and [`follower/history/proof.rs`](../crates/coord-consensus/src/follower/history/proof.rs). |
+| [`follower/restart/proof.rs`](../crates/coord-consensus/src/follower/restart/proof.rs) | What a follower rebuilds from its rows is what they say. |
+| [`catch_up/proof.rs`](../crates/coord-consensus/src/catch_up/proof.rs) | What is pulled from a donor is bounded, compared, and runs in the donor's order. |
+| [`summary/pages/proof.rs`](../crates/coord-consensus/src/summary/pages/proof.rs) | A recovery report cut into pages and put together again is the report that was cut. |
+| [`campaign/proof.rs`](../crates/coord-consensus/src/campaign/proof.rs) | Which reports a candidate counts, when it may decide a command as nothing, and that it decides once. |
 
 ## What is proved of the identifiers
 
@@ -437,6 +443,242 @@ Not covered:
   its command last in the recency window is proved; that a reclaim goes in the
   order the commands executed rests on the tests.
 - **The debug checks**, `row_failed`'s among them.
+
+## What is proved of the history beside the table
+
+A replica keeps more of a command than its record in the table: its durable
+record, its payload, its votes, its retry key's binding, the leader's proposal
+or the follower's adoption, and the indexes over those. Each machine has them in
+one struct, `History`, and drops them once the table forgets the command (S8).
+
+**The ledger of durable records** (`DurableLedger`). Every operation's contract
+says which ledger it leaves, the batches in flight included.
+
+- **The newest record of a command** is what the newest batch in flight that
+  writes it stages, or else the durable one, whether or not a batch in flight
+  removes it.
+- **The latest batch in the journal wins** (`theorem_newest_completion_wins`).
+  Completions arrive in any order. Of a run of them, a command's durable record
+  is what the batch latest in the journal made of it. The theorem has three
+  premises: the newest batch writes or removes the command, every other batch of
+  the run that does is at a lower sequence, and so was whatever wrote the
+  command's row before the run. A run that forgets the command in between isn't
+  covered, because forgetting drops its sequence too: an older batch that
+  completed after that would write the record again.
+- **A report** has each command whose durable record holds its payload, once, by
+  identity, as the record has it, its conflict keys and path digests included.
+- **The queue.** A command that the table has not forgotten when the queue is
+  over its bound isn't lost: it is owed to a sweep, and a sweep is due once the
+  table has forgotten the last one owed.
+
+**Forgetting**, at a leader and at a follower (`forget`):
+
+- **Only a forgotten command's history is dropped.** Of every other command, the
+  durable record, the payload, the votes, the proposal or adoption and the
+  bindings are unchanged, and so are the batches in flight. With the table's part
+  of S8 above, a command's history is dropped only after it executed durably,
+  with a capacity of others durable after it, if the command has a place in the
+  order of the executions and the machine told the table the truth about what is
+  durable.
+- **What is kept is bounded.** If something is kept only of executed commands that
+  wait in the queue or are owed to a sweep, and of the one that just executed, that
+  is so afterwards, without the exception. So it holds from one execution to the
+  next, if the machine keeps nothing new of a command that executed before. It also
+  asks that each binding is found by its command's payload or by the key noted for
+  it (`bindings_found`), and leaves it so.
+- **It keeps up.** Each execution takes the forgotten commands off the front of
+  the queue, up to the first that isn't forgotten and four at most. If the queue is
+  then past its bound, it lets the first ones go, and they are owed to a sweep,
+  after those owed already. The rest stays in its order. What is owed stays owed
+  until a sweep finds its command forgotten. Afterwards no sweep is due.
+- **One command at a time, or all at once.** Dropping one command takes it out of
+  every map, and its proposal or adoption out of the indexes over those. Its
+  bindings go as `bindings_found` says they are found. A sweep walks the bindings
+  themselves, and leaves nothing of any command that the table has forgotten. It
+  also drops the marks (`answer_on_release`, `relayed`) of a command that has no
+  record in the table, forgotten or not. What becomes of the marks and the indexes
+  is said of these two steps, and not of `forget` as a whole.
+- **What lacks a payload.** After a sweep, a follower's indexes of the adopted, the
+  held and the pending commands without a payload are what a walk over the maps
+  would find. When one command is dropped, they are read again for that command.
+- **Only what is durable counts.** `executions_durable_through` tells the table
+  that what the learner's fence has not passed is not durable, and changes nothing
+  else.
+
+Not covered:
+
+- **The rest of the machines.** `leader.rs` and `follower.rs` themselves are not
+  proved. That what they do between two calls keeps `bindings_found` and the
+  bound, that the `Waiting` that a follower passes is made of its own maps, and
+  that the position in the learner's fence is the durable one, is theirs to show.
+  The debug check `check_forgetting` samples the first two at run time, every 64
+  executions: it walks what is kept, and each binding, for one that breaks them.
+- **The walks of a ledger** `records` and `in_flight`.
+
+## What is proved of a restart
+
+A follower starts again from its durable rows: the records, the payloads, the
+Sync rows and the executed identities in the order they executed. The functions
+in `follower/restart.rs` make its table and its history of them, and each one's
+contract says what of.
+
+- **The ledger and the history.** The ledger has the last row read of each
+  command. As adopted counts every command at ACCEPT or past it. A payload is
+  served, and its retry key is bound to the command that the table holds furthest
+  along, or to none if two are equally far.
+- **The selection to resume.** The entries that wait to be installed are exactly
+  those of the selection of the last Sync whose commands are short of COMMIT, and
+  each of them has a record or a placeholder. So a restart between a Sync's marker
+  and its last entry doesn't take it for installed. If a promise is not
+  synchronized yet, the cut that its Sync is owed is every undecided record.
+- **The executions.** Every executed identity is marked, in that order, before any
+  is retired. Then each is history, the last of them is the last command executed,
+  and one decided as nothing still reads so. Every other command is as it was, and so
+  is what the next command on each key depends on (#99). What was adopted keeps its
+  sequence number and whether it is durable, and an executed command whose record was
+  read is adopted as durable. What the table forgets is swept, and what it doesn't is
+  queued in that order, so what is kept stays bounded from the first execution on.
+  That asks that every row at EXECUTED has an executed identity.
+- **S8 across a restart** (`theorem_restart_forgets_only_past`). A restart forgets a
+  command only if at least a capacity of others executed after it. The theorem has
+  three premises: the table was made of the rows and nothing else, each command is
+  among the executed identities once, and every row at EXECUTED is of one of them.
+- **The payloads read last.** Those of forgotten commands, and of commands that the
+  table doesn't know, are left out. The keys of the others, and of the payloads they
+  replace, are bound again as above. Every other key stays as it was, so reading no
+  rows changes nothing (`lemma_no_rows_change_nothing`). A decided nothing doesn't read as lacking its payload.
+
+Not covered:
+
+- **That the rows are what the replica wrote**, that they include every executed
+  identity, and what the bounded read of them leaves out (task-d116): coord-storage's.
+- **How `Follower` puts these together**: `recover_with_syncs`, `resume_sync` and the
+  three `restore_` functions call them, once each and in this order, and set the
+  learner to the last executed position.
+- **Which retired commands a table keeps longest**: its last retired ones and its
+  tombstones are each `retire`'s to say, one command at a time. They only delay when
+  a command is forgotten.
+- **The promise, the seal and the ballots**: `ballot/proof.rs` has what
+  `BallotState::recover_sealed` makes of them.
+
+## What is proved of a page of catch-up
+
+A voter that fell behind asks a peer for what it executed, a page at a time, and
+installs what it gets a window at a time (`catch_up.rs`). `CatchUp` holds what is in
+hand, and each of its functions has a contract.
+
+- **What is in hand is in order and bounded.** The commands pulled are at one
+  position after the other: first the window, then what waits. They are two pages at
+  most, each within the bounds in commands and in bytes that a page has here, whatever
+  the donor sent. While a page is asked for ahead, there is only one. A window is
+  within one page's bounds as well.
+- **Which page is taken** (`place`). With nothing in hand, one that starts at the
+  frontier or below it, or, after a boot, where the comparison goes on. With a page in
+  hand, only one that follows it and answers the last ask. None is taken by a replica
+  that stopped or campaigns.
+- **How much of it** (`take_page`). As many of its commands as are at the next
+  positions and fit a page. Those that this replica executed before are not queued.
+- **What a restart ran is compared.** Each execution kept since the boot, of a
+  position that the part of the page it takes speaks of, is the donor's command with
+  the donor's revision and result, or the replica stops and names both. The comparison
+  goes on from where the page stopped, while something waits.
+- **What is asked next** (`go_on`). A page that starts below the replica's frontier,
+  with nothing left to compare after a boot, is stale. If it doesn't answer the last
+  ask either, it neither leads to another ask nor changes the chain. Any other page
+  that something was taken of updates the chain, and it closes the chain only if it
+  reaches the furthest that any donor said it executed, over the pages that updated
+  the chain while it was open.
+- **What joins a window** (`judge`). Exactly the command at the next position that was
+  answered at the ballot in force, has a decided record, hasn't executed here, isn't
+  committed here under other facts, depends only on what executed or is in the window,
+  and names the command before it. If the first one doesn't join, the reason given
+  is true.
+- **A window runs in the donor's order** (`theorem_joining_keeps_the_order`,
+  `theorem_executing_keeps_the_order`). The first command of a window is ready to
+  execute, and none of the others is until the one before it executed. So a replica
+  that restarts with no window in hand runs them in that order too. The premises are
+  that each command was installed as `install_decided` says, and that an execution
+  changes nothing but the phase of the first command.
+- **Installing always works** (`install_decided`). A command that joined is committed
+  under the donor's facts, dependencies and paths, or stays as it was committed here.
+  One that is new here becomes what the next command on each of its keys depends on.
+  Nothing else changes, but that executed commands may be retired to make room. The code had a branch for an installation that fails, which
+  can't happen, and it is gone.
+- **Stopping.** A replica that found a difference has nothing in hand, asks for
+  nothing and compares nothing more. One whose window ended early drops what waits
+  and the ask it owed, and keeps what is still to be compared.
+- **The window's batch.** Every command of a window joins under the same batch, before
+  it is durable. The window is durable only once that batch is, or the one that wrote it
+  again after a failure, and only payloads that exist are served.
+
+Not covered:
+
+- **How `Follower` puts these together**: that nothing else executes while a window is
+  in hand, that `next_executable` runs only the first command of a durable window, and
+  that a page is judged with the replica's own frontier and ballot. A debug assertion
+  checks at each page that what is in hand starts right after the frontier.
+- **That an entry is whole**: `pulled_entry_is_whole` hashes the payload and compares
+  it with the identity. The length of an entry is what `encoded_len` says.
+- **What a batch holds**: that the window's first batch, and the one that writes it
+  again, have the rows of every command in it. `Follower::pulled_rows` makes them for
+  both.
+- **The donor's side**, which reads its rows and cuts the page.
+- **The counters** of the paths that asks and pages took.
+
+## What is proved of a campaign
+
+A candidate asks the voters for promises and reports, selects from a majority of
+them, binds the selection durably and publishes it. What it holds is in two structs,
+`Answers` and `Choice`, and `pick` selects between them.
+
+- **A report comes as it was cut** (`theorem_the_report_cut_is_the_one_assembled`).
+  Pages are held only if they are of one report from one store, within the bound, and
+  what their digest says. If the pages held are those a voter cut its report into, the
+  report put together has the same entries, in the same order. It counts only if its
+  digest is the one that its pages name, and one with a page missing is never put
+  together.
+- **Whose reports count** (`Answers::reports`). Each is of another voter, which
+  promised, and comes from the store that promise came from; the first store a voter
+  promises from is the one that stays, and what came from another before the promise is
+  dropped. The candidate's own is always among them, once it has one. A report that is
+  whole and counts is left out only if its digest is wrong. A voter whose report is past
+  the bound has answered only if the store that it promised from said so.
+- **Who is asked again.** Every voter that hasn't promised, and every one that has and
+  whose report is neither whole nor past the bound: for the pages missing, or for the
+  first ones if none came. No other voter is.
+- **What is selected from** (`pick`). A majority's reports, none past the limit, the
+  candidate's own among them, and nothing before that one is in. So what is proved of a
+  selection above holds of it, and its Sync names the stores that its reports came from.
+- **When a command may be decided as nothing** (task-d121). Only under the rule, only
+  once the wait for the other voters has passed or every voter has answered, and only
+  over every report within the limit, none set aside. Every voter has answered
+  exactly when as many answers are in as there are voters.
+- **A campaign doesn't stall on an answer it has.** Once every voter has answered it
+  selects, fails, or waits only for rows that the candidate reads itself: of one command
+  at least, each of which it says that it executed and hasn't read the row of. That those
+  reads are outstanding, and end, is the runtime's and is assumed here. It doesn't give
+  up over a payload that nobody holds while a voter may still answer.
+- **One decision per ballot** (`theorem_one_decision`,
+  `theorem_published_after_it_is_durable`). From when a decision is submitted for
+  binding, it is what the candidate holds for good. It is durable only once the barrier
+  it was submitted under is, and it is published only after that.
+- **Marking what was executed** (`commit_executed`). An entry goes to COMMIT exactly if
+  the candidate executed its command, under the same dependencies if it still has
+  them. Nothing else of the entry changes, and nothing at all once the decision is
+  submitted.
+
+Not covered:
+
+- **How `Campaign` and `Follower` put these together**: that `Campaign` hands the
+  reports it read to the selection, and tries again when one more could be whole; that
+  the follower binds a selection only once it holds every payload, submits the row
+  under the barrier it names, and publishes what it bound.
+- **One decision across a restart.** `Choice::resumed` starts from what was bound. That
+  the row read is the one written, and that a replica doesn't start another campaign
+  for a ballot it promised itself, is not said here.
+- **The cached reports.** A selection may use the reports that the count of answers
+  read. They are of voters that promised, which is all that the contract asks.
+- **The digests**, and the counters of what a selection dropped.
 
 ## What is proved of the journal's frontiers
 
