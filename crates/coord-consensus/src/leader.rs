@@ -55,7 +55,9 @@ use crate::summary::DurableLedger;
 use crate::vote::{FastAck, MissedFast, MissedLog, SlowAck, Vote, VoteError, VoteSet};
 
 mod history;
+mod takeover;
 use history::History;
+use takeover::{Reproposal, Selected};
 
 /// The single conservative conflict key: every command in a domain
 /// conflicts with every other (design Section 3, reference contract).
@@ -713,55 +715,6 @@ fn raise(
     }
 }
 
-/// The value a selection gives a command it re-proposes (task-d121, C4):
-/// what [`Leader::repropose`] proposes, not the value of the record it
-/// happens to hold.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Selected {
-    /// Nothing: an entry whose admission is the marker, or a re-proposal
-    /// the Sync lists among its nothing re-proposals.
-    Nothing,
-    /// The facts an entry names.
-    Facts(Digest32),
-    /// What this leader holds: a re-proposal the selection names no value
-    /// for, an entry naming no digest, or a command it took in after
-    /// cutting its report.
-    Held,
-}
-
-impl Selected {
-    fn of(decision: &SyncDecision, command: &CommandId) -> Self {
-        if decision.nothing.contains(command) {
-            return Selected::Nothing;
-        }
-        match decision.entries.get(command).and_then(|e| e.admission) {
-            Some(d) if is_nothing(&d) => Selected::Nothing,
-            Some(d) => Selected::Facts(d),
-            None => Selected::Held,
-        }
-    }
-}
-
-/// The commands a chain of re-proposals follows once `ready`, entries of
-/// `decision` that were waiting on re-proposed commands, are placed after
-/// `last` (task-d34): those of `last` and `ready` that no other of them
-/// depends on, over the selected dependencies.
-fn ready_tails(decision: &SyncDecision, last: &[CommandId], ready: &[CommandId]) -> Vec<CommandId> {
-    let set: BTreeSet<CommandId> = last.iter().chain(ready).copied().collect();
-    let depended: BTreeSet<CommandId> = set
-        .iter()
-        .filter_map(|c| decision.entries.get(c))
-        .flat_map(|e| e.deps.iter().copied())
-        .collect();
-    let mut tails: Vec<CommandId> = Vec::new();
-    for c in last.iter().chain(ready) {
-        if !depended.contains(c) && !tails.contains(c) {
-            tails.push(*c);
-        }
-    }
-    tails
-}
-
 /// Whether `config` lets its leader lead at all, whatever its ballots
 /// say: what [`Leader::is_leading`] reads of the configuration.
 fn configured_to_lead(config: &LeaderConfig) -> bool {
@@ -1018,81 +971,13 @@ impl Leader {
             }
         };
         let mut effects = Vec::new();
-        // The tail of the recovered order, not the largest identity: a
-        // command identifier says nothing about execution order, and
-        // chaining re-proposals after an arbitrary entry lets a
-        // re-proposed command become executable before an earlier one.
-        //
-        // Nor an entry this leader has executed: every voter that could
-        // report it may have retired it, so it can sit far behind what
-        // this leader executed since.
-        //
-        // Nor any one candidate alone. The last entry this leader has not
-        // executed, the last commands it committed and has not executed
-        // yet, and the last command it executed are each the tail when
-        // the table is right, and each has been wrong: a command that
-        // executed with no executed row came back unexecuted after a
-        // restart, and a chain after it forked from everything executed
-        // since (task-d12, stress run d12-11). Depending on a command that
-        // is already behind the tail orders nothing wrongly, so the chain
-        // starts after all of them.
-        //
-        // Nor an entry that follows a re-proposed command: an acceptance
-        // the selection carries may name a dependency it re-proposes
-        // (task-d34, protocol_sim row 10, three voters, seed 58). Such an
-        // entry comes after that command's re-proposal, and chaining the
-        // re-proposals after it made a cycle; chaining them after the
-        // command alone left the entry and the next re-proposal both
-        // following it, two branches of one key's order that voters
-        // executed in different orders.
-        let mut dependents: BTreeMap<CommandId, Vec<CommandId>> = BTreeMap::new();
-        for (c, e) in &decision.entries {
-            for d in &e.deps {
-                dependents.entry(*d).or_default().push(*c);
-            }
-        }
-        // For each entry that follows a re-proposed command, the
-        // re-proposed commands it follows.
-        //
-        // Not one this leader committed: it is not proposed again (below),
-        // so nothing would ever re-propose an entry waiting on it or chain
-        // after one. The entry was left out of the order while the
-        // re-proposals went on after the command it follows: two branches
-        // of one key's order, which a voter that joined late executed the
-        // other way round (task-d33, protocol_sim row 4, three voters,
-        // seed 11). It is accepted here already, so the entry is proposed
-        // with the others.
-        let mut awaits: BTreeMap<CommandId, BTreeSet<CommandId>> = BTreeMap::new();
-        for r in decision
-            .reproposed
-            .iter()
-            .filter(|r| leader.table.phase_of(r) < Some(Phase::Commit))
-        {
-            let mut stack = dependents.get(r).cloned().unwrap_or_default();
-            while let Some(e) = stack.pop() {
-                if awaits.entry(e).or_default().insert(*r) {
-                    stack.extend(dependents.get(&e).into_iter().flatten().copied());
-                }
-            }
-        }
-        let mut last: Vec<CommandId> = Vec::new();
-        if let Some(tail) = order
-            .iter()
-            .rev()
-            .find(|c| leader.table.phase_of(c) < Some(Phase::Executed) && !awaits.contains_key(c))
-        {
-            last.push(*tail);
-        }
-        for c in leader
-            .table
-            .committed_tails(CONSERVATIVE_KEY)
-            .into_iter()
-            .chain(leader.table.last_executed())
-        {
-            if !last.contains(&c) {
-                last.push(c);
-            }
-        }
+        let plan = takeover::plan(
+            decision,
+            &order,
+            &state.arrived,
+            &leader.table,
+            CONSERVATIVE_KEY,
+        );
         // Published in a first batch; the rest go out oldest first as each
         // voter's adoptions come back (`top_up`), and through the re-send
         // for what is lost. A new leader after a long
@@ -1100,105 +985,10 @@ impl Leader {
         // control lane in one pass, and the lane refused dozens of them
         // (task-d07).
         let mut published = 0usize;
-        // An entry waiting on a re-proposed command is re-proposed right
-        // after it, below: before it, its dependency is not accepted here
-        // and the acceptance guard refuses it.
-        for c in order.iter().filter(|c| !awaits.contains_key(c)) {
-            let entry = &decision.entries[c];
-            // A command selected as committed that this leader executed
-            // has nothing left to decide: the Sync carries the commit, and
-            // every voter installing it commits the command without a vote.
-            // Proposing it again only spent the lanes -- a new leader after
-            // a long history proposed hundreds of such commands in one
-            // pass, and the lanes refused the ones it had not executed
-            // along with them (task-d05).
-            if entry.phase >= Phase::Commit && leader.table.phase_of(c) == Some(Phase::Executed) {
-                continue;
-            }
-            let deps = entry.deps.clone();
-            effects.extend(leader.repropose_counted(
-                *c,
-                deps,
-                Selected::of(decision, c),
-                &mut published,
-            ));
+        for made in plan.entries.into_iter().chain(plan.chain) {
+            effects.extend(leader.repropose_counted(made, &mut published));
         }
-        let mut done: BTreeSet<CommandId> = BTreeSet::new();
-        for c in &decision.reproposed {
-            // The entries that follow `c` and nothing re-proposed after it:
-            // the chain goes on after the last of them, not after `c`.
-            done.insert(*c);
-            let ready: Vec<CommandId> = order
-                .iter()
-                .filter(|e| {
-                    awaits
-                        .get(e)
-                        .is_some_and(|rs| rs.contains(c) && rs.is_subset(&done))
-                })
-                .copied()
-                .collect();
-            // A re-proposal this leader holds no record of, which the
-            // selection doesn't give the value nothing: nothing to propose
-            // it from. A nothing re-proposal goes on below, chained after
-            // the recovered order like any other (task-d121, C4): it is
-            // where a `Behind`-shape dependency lands.
-            if leader.table.phase_of(c).is_none() && !decision.nothing.contains(c) {
-                effects.extend(leader.repropose_entries(decision, &ready, &mut published));
-                if !ready.is_empty() {
-                    last = ready_tails(decision, &last, &ready);
-                }
-                continue;
-            }
-            // A command this leader committed was decided in an earlier
-            // ballot, with the dependencies it has here. A reporter behind
-            // the source ballot put it in `reproposed` because the voters
-            // that executed it retired it. Chaining it after the tail
-            // would give it other dependencies than the ones it was
-            // decided with, and anchoring the next proposal after it
-            // would fork the order at a command executed long ago.
-            //
-            // The entries that follow it are still this ballot's to
-            // propose: they were held out of the first pass, and leaving
-            // them here left them proposed nowhere, installed at ACCEPT
-            // with nothing to vote on, and everything chained after them
-            // waiting (task-d34 review). They name it among their
-            // dependencies, so they order after it everywhere.
-            if leader.table.phase_of(c) >= Some(Phase::Commit) {
-                effects.extend(leader.repropose_entries(decision, &ready, &mut published));
-                if !ready.is_empty() {
-                    last = ready_tails(decision, &last, &ready);
-                }
-                continue;
-            }
-            let deps = core::mem::replace(&mut last, alloc::vec![*c]);
-            if !ready.is_empty() {
-                last = ready_tails(decision, &last, &ready);
-            }
-            effects.extend(leader.repropose_counted(
-                *c,
-                deps,
-                Selected::of(decision, c),
-                &mut published,
-            ));
-            effects.extend(leader.repropose_entries(decision, &ready, &mut published));
-        }
-        // What the candidate took in after cutting its own report, which
-        // its selection cannot name, is proposed after the recovered
-        // order as a fresh command would be (task-d33). This replica
-        // acknowledged none of it, and a command a quorum accepted, or a
-        // fast quorum could have learned, is in the selection, whose
-        // reports intersect every such quorum: what is left was decided
-        // nowhere.
-        for c in &state.arrived {
-            if decision.entries.contains_key(c)
-                || decision.reproposed.contains(c)
-                || leader.table.phase_of(c) != Some(Phase::PreAccept)
-            {
-                continue;
-            }
-            let deps = core::mem::replace(&mut last, alloc::vec![*c]);
-            effects.extend(leader.repropose_counted(*c, deps, Selected::Held, &mut published));
-        }
+        let last = plan.tails;
         // The first fresh proposal of this ballot follows the recovered
         // order's tail. Re-proposing moved nothing in the table, so its
         // latest command is still the payload that reached this voter
@@ -1219,44 +1009,13 @@ impl Leader {
             .forget(executed, &self.table, self.config.capacity);
     }
 
-    /// Re-propose `entries` of `decision`, in the order given, with their
-    /// selected dependencies (task-d34): the entries that waited on a
-    /// re-proposed command, once it is.
-    fn repropose_entries(
-        &mut self,
-        decision: &SyncDecision,
-        entries: &[CommandId],
-        published: &mut usize,
-    ) -> Vec<Effect> {
-        let mut effects = Vec::new();
-        for c in entries {
-            let entry = &decision.entries[c];
-            if entry.phase >= Phase::Commit && self.table.phase_of(c) == Some(Phase::Executed) {
-                continue;
-            }
-            effects.extend(self.repropose_counted(
-                *c,
-                entry.deps.clone(),
-                Selected::of(decision, c),
-                published,
-            ));
-        }
-        effects
-    }
-
     /// [`Leader::repropose`], published with its batch while fewer than
     /// `REPROPOSE_BATCH` have been, and counted in `published` only if a
     /// proposal was made. Counted before, a command this leader executed
     /// and retired, which `repropose` makes nothing of, used up a place in
     /// the first batch (the takeover gap on #98).
-    fn repropose_counted(
-        &mut self,
-        command: CommandId,
-        deps: Vec<CommandId>,
-        value: Selected,
-        published: &mut usize,
-    ) -> Vec<Effect> {
-        let made = self.repropose(command, deps, value, *published < REPROPOSE_BATCH);
+    fn repropose_counted(&mut self, proposal: Reproposal, published: &mut usize) -> Vec<Effect> {
+        let made = self.repropose(proposal, *published < REPROPOSE_BATCH);
         if !made.is_empty() {
             *published += 1;
         }
@@ -1267,13 +1026,12 @@ impl Leader {
     /// value the selection gives it (task-d121, C4): see [`Selected`].
     /// With `publish` false the proposal is recorded and made durable but
     /// not sent: [`Leader::resend_unvoted`] sends it, paced (task-d07).
-    fn repropose(
-        &mut self,
-        command: CommandId,
-        deps: Vec<CommandId>,
-        value: Selected,
-        publish: bool,
-    ) -> Vec<Effect> {
+    fn repropose(&mut self, proposal: Reproposal, publish: bool) -> Vec<Effect> {
+        let Reproposal {
+            command,
+            deps,
+            value,
+        } = proposal;
         let Some(boot) = self.boot else {
             return Vec::new();
         };

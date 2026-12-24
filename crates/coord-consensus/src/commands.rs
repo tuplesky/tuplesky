@@ -527,7 +527,7 @@ fn resumed(records: &CommandSlab, key: &[u8], members: &[CommandId]) -> KeyState
         btree_set_inv(final(set)),
         final(set)@ == old(set)@.union(commands@.to_set()),
 ))]
-fn add_to(commands: &[CommandId], set: &mut BTreeSet<CommandId>) {
+pub(crate) fn add_to(commands: &[CommandId], set: &mut BTreeSet<CommandId>) {
     #[cfg_attr(verus_keep_ghost, verus_spec(iter =>
         invariant
             iter.seq().unref() == commands@,
