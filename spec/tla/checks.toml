@@ -416,6 +416,22 @@ config = "witness/caught-crash.cfg"
 expect = "holds"
 
 [[check]]
+name = "caught-twice"
+set = "pr"
+tool = "tlc"
+module = "Storage"
+config = "witness/caught-twice.cfg"
+expect = "holds"
+
+[[check]]
+name = "caught-repulled"
+set = "pr"
+tool = "tlc"
+module = "Storage"
+config = "witness/caught-repulled.cfg"
+expect = "holds"
+
+[[check]]
 name = "behind-late"
 set = "pr"
 tool = "tlc"
@@ -799,6 +815,56 @@ minutes = 20
 expect = "holds"
 
 [[check]]
+name = "fast-bag"
+set = "pr"
+tool = "tlc"
+module = "MC"
+config = "bounds/fast-bag.cfg"
+parallel = true
+minutes = 30
+expect = "holds"
+
+[[check]]
+name = "fast-restarts"
+set = "weekly"
+tool = "tlc"
+module = "MC"
+config = "bounds/fast-restarts.cfg"
+parallel = true
+minutes = 30
+expect = "holds"
+
+[[check]]
+name = "fast-catchup"
+set = "pr"
+tool = "tlc"
+module = "MC"
+config = "bounds/fast-catchup.cfg"
+parallel = true
+minutes = 30
+expect = "holds"
+
+[[check]]
+name = "fast-payload"
+set = "weekly"
+tool = "tlc"
+module = "MC"
+config = "bounds/fast-payload.cfg"
+parallel = true
+minutes = 90
+expect = "holds"
+
+[[check]]
+name = "fast-storage"
+set = "weekly"
+tool = "tlc"
+module = "MC"
+config = "bounds/fast-storage.cfg"
+parallel = true
+minutes = 60
+expect = "holds"
+
+[[check]]
 name = "fast-deep"
 set = "weekly"
 tool = "tlc"
@@ -866,6 +932,70 @@ set = "pr"
 tool = "tlc"
 module = "Fast"
 config = "witness/fast-kept.cfg"
+expect = "violates:NotDone"
+
+[[check]]
+name = "fast-bag-kept"
+set = "pr"
+tool = "tlc"
+module = "Fast"
+config = "witness/fast-bag-kept.cfg"
+expect = "violates:NotDone"
+
+[[check]]
+name = "fast-restarted"
+set = "pr"
+tool = "tlc"
+module = "Fast"
+config = "witness/fast-restarted.cfg"
+expect = "violates:NotDone"
+
+[[check]]
+name = "fast-caught-up"
+set = "pr"
+tool = "tlc"
+module = "Fast"
+config = "witness/fast-caught-up.cfg"
+expect = "violates:NotDone"
+
+[[check]]
+name = "fast-caught-lost"
+set = "pr"
+tool = "tlc"
+module = "Fast"
+config = "witness/fast-caught-lost.cfg"
+expect = "violates:NotDone"
+
+[[check]]
+name = "fast-caught-kept"
+set = "pr"
+tool = "tlc"
+module = "Fast"
+config = "witness/fast-caught-kept.cfg"
+expect = "violates:NotDone"
+
+[[check]]
+name = "fast-window-shared"
+set = "pr"
+tool = "tlc"
+module = "Fast"
+config = "witness/fast-window-shared.cfg"
+expect = "violates:NotDone"
+
+[[check]]
+name = "fast-window-split"
+set = "pr"
+tool = "tlc"
+module = "Fast"
+config = "witness/fast-window-split.cfg"
+expect = "violates:NotDone"
+
+[[check]]
+name = "fast-window-live"
+set = "pr"
+tool = "tlc"
+module = "Fast"
+config = "witness/fast-window-live.cfg"
 expect = "violates:NotDone"
 
 [[check]]
