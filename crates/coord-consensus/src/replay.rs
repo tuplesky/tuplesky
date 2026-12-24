@@ -162,17 +162,15 @@ impl EvidenceStore {
         }
     }
 
-    /// Drop what was kept for `command` that required `failed`, a batch
-    /// that will never be durable (task-d90): its send was dropped, and
-    /// published again it would be dropped again, so the next proposal
-    /// is answered afresh instead.
-    pub fn drop_requiring(&mut self, command: &CommandId, failed: &BarrierId) {
-        if let Some(kept) = self.own.get_mut(command) {
+    /// Drop what was kept that required `failed`, a batch that will never
+    /// be durable (task-d90): its send was dropped, and published again it
+    /// would be dropped again, so the next proposal is answered afresh
+    /// instead. Costs a walk of what is kept, at a failure alone.
+    pub fn drop_requiring(&mut self, failed: &BarrierId) {
+        self.own.retain(|_, kept| {
             kept.retain(|e| !e.requires.contains(failed));
-            if kept.is_empty() {
-                self.own.remove(command);
-            }
-        }
+            !kept.is_empty()
+        });
     }
 
     /// Count one more publication of a marked command's release again

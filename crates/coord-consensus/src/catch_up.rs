@@ -1325,6 +1325,32 @@ impl CatchUp {
         }
     }
 
+    /// The batch in flight that writes the rows of the window.
+    #[cfg_attr(verus_keep_ghost, verus_spec(r => ensures r == self.window()))]
+    pub(crate) const fn writing(&self) -> Option<BarrierId> {
+        if self.durable { None } else { self.batch }
+    }
+
+    /// Whether `command` is in the window.
+    #[cfg_attr(verus_keep_ghost, verus_spec(r => ensures r == self.runs(*command)))]
+    pub(crate) fn is_running(&self, command: &CommandId) -> bool {
+        let mut i = 0;
+        #[cfg_attr(verus_keep_ghost, verus_spec(
+            invariant
+                i <= self.running@.len(),
+                forall|j: int| 0 <= j < i
+                    ==> (#[trigger] self.running@[j]).entry.command != *command,
+            decreases self.running@.len() - i,
+        ))]
+        while i < self.running.len() {
+            if self.running[i].entry.command == *command {
+                return true;
+            }
+            i += 1;
+        }
+        false
+    }
+
     /// The batch of `barrier` is durable. If it is the window's, every
     /// command of the window is decided here now, and its payload is on
     /// disk, to be served. A nothing has none (task-d121).

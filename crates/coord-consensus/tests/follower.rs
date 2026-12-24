@@ -1520,6 +1520,62 @@ fn an_adoption_waits_for_the_payload_row_not_only_its_digest() {
     assert!(reported(&g), "durable now, and reported present");
 }
 
+/// The same for a command that depends on it (task-d139): its
+/// acknowledgement claims the rows of what it names too, so it waits for
+/// the batch that writes the dependency's payload row alone.
+#[test]
+fn an_acknowledgement_waits_for_the_payload_row_of_what_it_depends_on() {
+    let (c1, (rows, mut payloads)) = durable_admission();
+    let payload = payloads.remove(0).1;
+    let mut g = Follower::recover(config(2), None, rows, Vec::new(), ExecutionPosition::ZERO);
+    g.step(boot_event());
+    let first = g.table().record(&c1).unwrap().clone();
+    g.step(peer(
+        0,
+        proposal(c1, vec![], 0, first.paths.clone(), first.path),
+    ));
+    let taken = persisted(&g.step(peer(
+        0,
+        ProtocolMessage::PayloadResponse {
+            command: c1,
+            payload,
+        },
+    )));
+    assert_eq!(taken.len(), 2, "the payload batch and the adoption");
+    let (e2, c2) = admitted(2, 1, 2);
+    let mut others = vec![taken[1].barrier];
+    others.extend(persisted(&g.step(e2)).iter().map(|b| b.barrier));
+    let second = g.table().record(&c2).unwrap().clone();
+    assert_eq!(second.deps, vec![c1]);
+    let adopted = persisted(&g.step(peer(
+        0,
+        proposal(c2, vec![c1], 1, second.paths.clone(), second.path),
+    )));
+    assert_eq!(adopted.len(), 1, "adopted");
+    others.push(adopted[0].barrier);
+    let mut durable = |barrier, seq| {
+        sends(&g.step(Event::Storage(StorageEvent::JournalDurable {
+            barrier_id: barrier,
+            journal_seq: LocalJournalSeq::new(seq).unwrap(),
+        })))
+    };
+    for (barrier, seq) in others.into_iter().zip(1..) {
+        let sent = durable(barrier, seq);
+        assert!(
+            sent.is_empty(),
+            "the payload row of what it depends on is still volatile: {sent:?}"
+        );
+    }
+    let sent = durable(taken[0].barrier, 4);
+    for c in [c1, c2] {
+        assert!(
+            sent.iter()
+                .any(|(_, m)| matches!(m, ProtocolMessage::SlowAck(a) if a.command == c)),
+            "{sent:?}"
+        );
+    }
+}
+
 /// A decided record is answered from its durable record when the leader
 /// proposes it again (task-d07), and only with its payload row durable
 /// here too (task-d90, point 4): without one the answer was a vote no

@@ -71,6 +71,8 @@ measured = [
     { file = "crates/coord-consensus/src/leader/history/proof.rs" },
     { file = "crates/coord-consensus/src/leader/proposals.rs" },
     { file = "crates/coord-consensus/src/leader/proposals/proof.rs" },
+    { file = "crates/coord-consensus/src/leader/voting.rs" },
+    { file = "crates/coord-consensus/src/leader/voting/proof.rs" },
     { file = "crates/coord-consensus/src/leader/release.rs" },
     { file = "crates/coord-consensus/src/leader/release/proof.rs" },
     { file = "crates/coord-consensus/src/follower/history.rs", unproved = [] },
@@ -78,6 +80,9 @@ measured = [
     { file = "crates/coord-consensus/src/follower/adoption.rs" },
     { file = "crates/coord-consensus/src/follower/adoption/proof.rs" },
     { file = "crates/coord-consensus/src/follower/adoption/proof/ballot.rs" },
+    { file = "crates/coord-consensus/src/follower/durability.rs" },
+    { file = "crates/coord-consensus/src/follower/durability/proof.rs" },
+    { file = "crates/coord-consensus/src/follower/durability/proof/leaving.rs" },
     { file = "crates/coord-consensus/src/follower/restart.rs", unproved = [] },
     { file = "crates/coord-consensus/src/follower/restart/proof.rs" },
     { file = "crates/coord-consensus/src/nothing.rs" },
@@ -5613,6 +5618,231 @@ file = "follower/adoption.rs"
 old = "    table.record(command).is_none() && matches!"
 new = "    matches!"
 fails = ["follower::adoption::is_retired"]
+
+[[mutant]]
+name = "payload-row-unlisted"
+what = "a second batch that writes a payload row isn't listed for the command"
+crate = "coord-consensus"
+file = "follower/durability.rs"
+old = "                    barriers.push(barrier);\n"
+new = ""
+fails = ["follower::durability::PayloadsInFlight::push"]
+
+[[mutant]]
+name = "payload-row-still-in-flight"
+what = "a batch that landed stays listed as writing its commands' payload rows"
+crate = "coord-consensus"
+file = "follower/durability.rs"
+old = "                    drop_from(barriers, barrier);\n"
+new = ""
+fails = ["follower::durability::PayloadsInFlight::remove"]
+
+[[mutant]]
+name = "payload-served-too-early"
+what = "a payload row is served while a batch in flight writes it again"
+crate = "coord-consensus"
+file = "follower/durability.rs"
+old = "history.payloads.contains_key(command) && again.is_empty()"
+new = "history.payloads.contains_key(command)"
+fails = ["follower::durability::land"]
+
+[[mutant]]
+name = "payload-served-after-a-failure"
+what = "a payload row whose batch failed is served"
+crate = "coord-consensus"
+file = "follower/durability.rs"
+old = "    if durable {\n"
+new = "    if true {\n"
+fails = ["follower::durability::land"]
+
+[[mutant]]
+name = "payload-row-of-a-failed-batch"
+what = "a vote waits for a payload row in a batch that failed (task-d90)"
+crate = "coord-consensus"
+file = "follower/durability.rs"
+old = "            if !self.is_failed(barrier) {\n"
+new = "            if true {\n"
+fails = ["follower::durability::RowsHere::payload_row"]
+
+[[mutant]]
+name = "payload-row-of-nothing"
+what = "a nothing has no payload row, so no vote for it can leave (task-d121)"
+crate = "coord-consensus"
+file = "follower/durability.rs"
+old = "contains(command) || self.is_nothing(command) {"
+new = "contains(command) {"
+fails = ["follower::durability::RowsHere::payload_row"]
+
+[[mutant]]
+name = "row-current-under-other-facts"
+what = "a row of other facts counts as the record's"
+crate = "coord-consensus"
+file = "follower/durability.rs"
+old = "row.payload == record.payload && same_set"
+new = "same_set"
+fails = ["follower::durability::row_current"]
+
+[[mutant]]
+name = "carries-no-lost-payload"
+what = "a vote names a command whose payload row's batch failed, and doesn't write it again (seed 378)"
+crate = "coord-consensus"
+file = "follower/durability.rs"
+old = "\n            && self.payload_row(command).is_some()"
+new = ""
+fails = ["follower::durability::RowsHere::is_settled"]
+
+[[mutant]]
+name = "carries-no-lost-row"
+what = "a vote names a command whose row's batch failed, and doesn't write it again (seed 608)"
+crate = "coord-consensus"
+file = "follower/durability.rs"
+old = "\n            && !self.is_behind(command)"
+new = ""
+fails = ["follower::durability::RowsHere::is_settled"]
+
+[[mutant]]
+name = "carries-one-step"
+what = "what a carried command depends on isn't looked at"
+crate = "coord-consensus"
+file = "follower/durability.rs"
+old = "                stack.extend_from_slice(&record.deps);\n"
+new = ""
+fails = ["follower::durability::RowsHere::unwritten"]
+
+[[mutant]]
+name = "carries-what-it-has"
+what = "every command that a vote names is written again"
+crate = "coord-consensus"
+file = "follower/durability.rs"
+old = "if self.is_settled(&next) || !self.is_writable(&next) {"
+new = "if !self.is_writable(&next) {"
+fails = ["follower::durability::RowsHere::unwritten"]
+
+[[mutant]]
+name = "rests-on-no-payload-batch"
+what = "an acknowledgement leaves before a batch that writes payload rows alone"
+crate = "coord-consensus"
+file = "follower/durability.rs"
+old = "            if !ledger.is_outstanding(barrier) {\n                waits.push(*barrier);\n            }\n"
+new = ""
+fails = ["follower::durability::RowsHere::rests_on"]
+
+[[mutant]]
+name = "rests-on-no-window"
+what = "an acknowledgement leaves before the batch of a catch-up window"
+crate = "coord-consensus"
+file = "follower/durability.rs"
+old = "                waits.push(batch);\n"
+new = ""
+fails = ["follower::durability::RowsHere::rests_on"]
+
+[[mutant]]
+name = "stages-no-carried-row"
+what = "the rows a vote's batch carries aren't noted in the ledger"
+crate = "coord-consensus"
+file = "follower/durability.rs"
+old = "            ledger.stage(barrier, *named, copy);\n"
+new = ""
+fails = ["follower::durability::stage"]
+
+[[mutant]]
+name = "stages-no-carried-payload"
+what = "the payload rows a vote's batch carries aren't noted as in flight"
+crate = "coord-consensus"
+file = "follower/durability.rs"
+old = "        in_flight.push(barrier, *named);\n"
+new = ""
+fails = ["follower::durability::stage"]
+
+[[mutant]]
+name = "rows-due-undecided"
+what = "a record accepted only is written again apart from the vote that names it"
+crate = "coord-consensus"
+file = "follower/durability.rs"
+old = "phase >= Phase::Commit"
+new = "phase >= Phase::Accept"
+fails = ["follower::durability::rows_due"]
+
+[[mutant]]
+name = "window-durable-still-waits"
+what = "the batch of a window counts as in flight once it is durable"
+crate = "coord-consensus"
+file = "catch_up.rs"
+old = "if self.durable { None } else { self.batch }"
+new = "self.batch"
+fails = ["catch_up::CatchUp::writing"]
+
+[[mutant]]
+name = "outstanding-forgets-removals"
+what = "a batch that only removes rows counts as landed"
+crate = "coord-consensus"
+file = "summary.rs"
+old = "self.staged.contains_key(barrier) || self.removals.contains_key(barrier)"
+new = "self.staged.contains_key(barrier)"
+fails = ["summary::DurableLedger::is_outstanding"]
+
+[[mutant]]
+name = "learner-commits-the-ineligible"
+what = "a command that may not commit yet is committed"
+crate = "coord-consensus"
+file = "learner.rs"
+old = "                if !eligible(candidate) {\n                    continue;\n                }\n"
+new = ""
+fails = ["learner::Learner::commit_learned_where"]
+
+[[mutant]]
+name = "learner-says-fast"
+what = "what the slow predicate learned is noted as learned fast"
+crate = "coord-consensus"
+file = "learner.rs"
+old = "                    if matches!(by, LearnedBy::Fast) {\n"
+new = "                    if true {\n"
+fails = ["learner::Learner::commit_learned_where"]
+
+[[mutant]]
+name = "learner-stops-after-one-pass"
+what = "a command that a commit unblocked is left for the next pass"
+crate = "coord-consensus"
+file = "learner.rs"
+old = "            if !progressed {\n"
+new = "            if true {\n"
+fails = ["learner::Learner::commit_learned_where"]
+
+[[mutant]]
+name = "leader-commits-over-a-volatile-proposal"
+what = "a leader counts its own vote before the proposal's batch is durable (task-d89)"
+crate = "coord-consensus"
+file = "leader/voting.rs"
+old = "Some(proposal) => proposal.durable,"
+new = "Some(_proposal) => true,"
+fails = ["leader::voting::learn"]
+
+[[mutant]]
+name = "early-to-a-fast-quorum"
+what = "a proposal goes early to a follower that makes a fast quorum with the leader (task-d98)"
+crate = "coord-consensus"
+file = "leader/voting.rs"
+old = "1 + own < quorum.fast_size()"
+new = "own < quorum.fast_size()"
+fails = ["leader::voting::sends_early_to"]
+
+[[mutant]]
+name = "early-before-a-batch-is-durable"
+what = "a proposal goes early before any batch of the leadership is durable"
+crate = "coord-consensus"
+file = "leader/voting.rs"
+old = "    early.ready && holds"
+new = "    holds"
+fails = ["leader::voting::sends_early_to"]
+
+[[mutant]]
+name = "proposal-waits-for-nothing"
+what = "a proposal that may not go early doesn't wait for its batch"
+crate = "coord-consensus"
+file = "leader/voting.rs"
+old = "                alloc::vec![barrier]\n"
+new = "                Vec::new()\n"
+fails = ["leader::voting::proposal_sends"]
 
 [[mutant]]
 name = "restart-adopts-history"

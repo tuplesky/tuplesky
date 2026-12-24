@@ -3230,6 +3230,12 @@ Another 1,266 lines in the same files, 19%, are not proved and don't need to be:
 - **A second fix, from the review.** A voter that decided a command stops when its leader proposes the opposite: nothing instead of facts, or facts instead of nothing. Once the command had executed and the table had retired it, a duplicate proposal was answered like the first one as long as the adoption was still kept. It stops now, and a test has the case.
 - **Size.** 1,530 lines of proof for 317 lines of code, 4.8 to one. 25 more lines of the file have no proof.
 
+**What an acknowledgement rests on (Dec 24).** Which rows a vote claims and which batches it waits for are in `follower/durability.rs`, whom a proposal reaches before its batch is durable and what a leader commits are in `leader/voting.rs`, and the learning pass in `learner.rs` has a contract too.
+- **Every row that an acknowledgement claims is durable when it leaves**: its command's, and those of all that comes before it by the rows here. That needs a journal that takes batches in order and a voter that stops at a failure, which `coordd` has.
+- **A leader commits nothing over a proposal that isn't durable**, and a proposal that leaves early decides nothing where it arrives.
+- **One gap closed.** A payload that comes for a command already initialized is written in a batch of its own. An acknowledgement of a later command that depends on it didn't wait for that batch. It does now, and a test has the case. The journal takes batches in order, so `coordd` could not lose the one and keep the other. If such a batch fails, every acknowledgement that waited for it is forgotten here, and the leader's next proposal is answered afresh.
+- **Size.** 2,386 lines of proof for 474 lines of code, 5.0 to one. 41 more lines of the learner have no proof.
+
 **Review boundary:** Ring 2. No change to messages or rows, nor to what the machines emit beyond the fixes above.
 
 <a id="task-d140"></a>

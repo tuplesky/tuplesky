@@ -67,10 +67,12 @@ use crate::vote::{
 };
 
 mod adoption;
+mod durability;
 mod history;
 mod install;
 mod restart;
 use adoption::{Adoptions, Arrival, Taken};
+use durability::{PayloadsInFlight, RowsHere};
 use history::{
     History, Waiting, adopted_as_nothing, awaits_named_facts, carries_nothing, proposes_nothing,
 };
@@ -601,56 +603,6 @@ struct FrameBatch {
 /// The bytes task-d106's bounds count for a row: its key and its value.
 fn row_bytes(update: &StoreUpdate) -> usize {
     update.key.len() + update.value.as_ref().map_or(0, Vec::len)
-}
-
-/// The payload rows in flight: the batches writing them, each with the
-/// commands whose rows it holds, and an index from a command to those
-/// batches (step 2b). A frame's batch holds up to a frame's payload
-/// rows, and each adoption asks whether its command's row is being
-/// written; the index answers that without a scan of every batch.
-#[derive(Debug)]
-struct PayloadsInFlight {
-    by_barrier: BTreeMap<BarrierId, Vec<CommandId>>,
-    /// Each command's batches, in barrier order, without repeats.
-    by_command: crate::digest::DigestMap<CommandId, Vec<BarrierId>>,
-}
-
-impl PayloadsInFlight {
-    fn new() -> Self {
-        Self {
-            by_barrier: BTreeMap::new(),
-            by_command: crate::digest::map(),
-        }
-    }
-
-    /// `barrier`'s batch holds `command`'s payload row.
-    fn push(&mut self, barrier: BarrierId, command: CommandId) {
-        self.by_barrier.entry(barrier).or_default().push(command);
-        let barriers = self.by_command.entry(command).or_default();
-        if let Err(at) = barriers.binary_search(&barrier) {
-            barriers.insert(at, barrier);
-        }
-    }
-
-    /// `barrier`'s batch is durable or failed: its rows are no longer in
-    /// flight. Returns the commands whose rows it held.
-    fn remove(&mut self, barrier: &BarrierId) -> Option<Vec<CommandId>> {
-        let written = self.by_barrier.remove(barrier)?;
-        for command in &written {
-            if let Some(barriers) = self.by_command.get_mut(command) {
-                barriers.retain(|b| b != barrier);
-                if barriers.is_empty() {
-                    self.by_command.remove(command);
-                }
-            }
-        }
-        Some(written)
-    }
-
-    /// The batches writing `command`'s payload row.
-    fn writing(&self, command: &CommandId) -> &[BarrierId] {
-        self.by_command.get(command).map_or(&[], Vec::as_slice)
-    }
 }
 
 /// The follower machine of one domain.
@@ -3179,14 +3131,14 @@ impl Follower {
                 {
                     self.payload_unwritten.insert(command);
                 }
-                self.carry_unwritten(barrier, command, &record.deps, &mut updates);
+                let carried = self.unwritten(command, &record.deps, &mut updates);
                 effects.push(Effect::Persist(PersistBatch {
                     barrier,
                     base: None,
                     updates,
                 }));
                 self.pending.insert(barrier, Pending::Adoption(command));
-                self.history.ledger.stage(barrier, command, record);
+                self.stage(barrier, (command, record, false), &carried);
                 self.installs
                     .insert(barrier, (self.ballots.synced(), command, entry));
             }
@@ -3262,17 +3214,16 @@ impl Follower {
         next
     }
 
-    /// Whether the newest row written here of `command`, durable or in
-    /// flight, holds what its record does: its dependencies and its
-    /// payload. A commit is not a row of its own, so the phase may be
-    /// ahead. A command without a record has nothing to write.
-    fn row_current(&self, command: &CommandId) -> bool {
-        let Some(record) = self.table.record(command) else {
-            return true;
-        };
-        self.history.ledger.newest(command).is_some_and(|row| {
-            row.payload == record.payload && crate::vote::same_set(&row.deps, &record.deps)
-        })
+    /// What the rows here are read from.
+    fn rows(&self) -> RowsHere<'_> {
+        RowsHere {
+            table: &self.table,
+            history: &self.history,
+            in_flight: &self.durable_payloads,
+            catch_up: &self.catch_up,
+            outbox: self.outbox.as_ref(),
+            unwritten: &self.unwritten,
+        }
     }
 
     /// Whether `command`'s record is ahead of its rows because the batch
@@ -3289,7 +3240,7 @@ impl Follower {
     /// the row again at the next event that is not a failure: a
     /// dependency row of it is written, or its record is itself due.
     fn stale(&self, command: &CommandId) -> bool {
-        (self.unwritten.contains(command) && !self.row_current(command))
+        self.rows().is_behind(command)
             || (self.payload_unwritten.contains(command)
                 && self.history.payloads.contains_key(command)
                 && self.payload_row(command).is_none()
@@ -3317,21 +3268,7 @@ impl Follower {
         {
             return Vec::new();
         }
-        let table = &self.table;
-        let ledger = &self.history.ledger;
-        self.unwritten.retain(|c| {
-            table.record(c).is_some_and(|record| {
-                ledger.newest(c).is_none_or(|row| {
-                    row.payload != record.payload || !crate::vote::same_set(&row.deps, &record.deps)
-                })
-            })
-        });
-        let due: Vec<CommandId> = self
-            .unwritten
-            .iter()
-            .copied()
-            .filter(|c| self.table.phase_of(c) >= Some(Phase::Commit))
-            .collect();
+        let due = durability::rows_due(&self.table, &self.history.ledger, &mut self.unwritten);
         // A payload row whose batch failed while a later batch, an
         // adoption waiting on it say, wrote the record's dependency row
         // alone: the acceptance is durable and its payload durable
@@ -5260,7 +5197,7 @@ impl Follower {
         loop {
             let learned = self
                 .learner
-                .commit_learned(&mut self.table, |c| self.history.votes.get(c));
+                .commit_learned(&mut self.table, &self.history.votes);
             if !self.commit_through_leader() && learned.is_empty() {
                 break;
             }
@@ -5720,11 +5657,9 @@ impl Follower {
             .fast_eligible(&self.config.identity.replica)
     }
 
-    /// Publish an acknowledgement that waits for `barrier` and for every
-    /// batch still outstanding: the payload batch of this command and the
-    /// acceptance batches of its prerequisites are all part of what the
-    /// acknowledgement claims, so none of them may still be volatile when
-    /// it leaves. (The outbox drops a send whose barrier fails.)
+    /// Publish an acknowledgement that waits for `barrier`, where its rows
+    /// are staged, and for every other batch still outstanding
+    /// ([`RowsHere::rests_on`]).
     fn publish_to_leader_and_frontend(
         &mut self,
         command: CommandId,
@@ -5736,18 +5671,11 @@ impl Follower {
         };
         let ballot = self.config.quorum.ballot();
         let context = self.ballots.context(boot, ballot, LocalJournalSeq::ZERO);
-        let mut requires: Vec<BarrierId> = self.pending.keys().copied().collect();
-        if !requires.contains(&barrier) {
-            requires.push(barrier);
-        }
-        // The batch writing the command's payload row, which need not be
-        // a vote's (task-d90): a payload sent for a record already
-        // initialized is written in a batch of its own.
-        for b in self.payload_row(&command).unwrap_or_default() {
-            if !requires.contains(&b) {
-                requires.push(b);
-            }
-        }
+        let requires = self.rows().rests_on();
+        debug_assert!(
+            requires.contains(&barrier),
+            "an acknowledgement is published once its batch is staged"
+        );
         let frame = message.encode();
         let leader = self.config.quorum.leader();
         let outbox = self.outbox.as_mut().expect("booted");
@@ -6175,15 +6103,14 @@ impl Follower {
             row,
             payload_write(&self.table, &command, &payload).expect("bounded")
         ];
-        self.carry_unwritten(barrier, command, &record.deps, &mut updates);
+        let carried = self.unwritten(command, &record.deps, &mut updates);
         let mut effects = alloc::vec![Effect::Persist(PersistBatch {
             barrier,
             base: None,
             updates,
         })];
         self.pending.insert(barrier, Pending::Vote(command));
-        self.history.ledger.stage(barrier, command, record);
-        self.durable_payloads.push(barrier, command);
+        self.stage(barrier, (command, record, true), &carried);
         // Own vote joins whatever evidence (a held proposal) already
         // arrived for this command; it never replaces it.
         self.votes_of(command);
@@ -6818,88 +6745,45 @@ impl Follower {
         effects
     }
 
-    /// Put into the batch under `barrier`, beside `command`'s own rows,
-    /// the payload and dependency rows of every record `deps` reach that
-    /// this replica holds with its payload and has no row of, durable or
-    /// in flight (task-d90). Such a record is one whose own batch failed:
-    /// it stays in the table, and every later batch on its keys names it.
-    /// Written with the batch that names it, it is durable with that
-    /// batch or fails with it, so no durable row here names a command
-    /// this replica holds no row of. Before, a restart lost it while the
-    /// later vote's row kept naming it, the member's records stopped short
-    /// of what the leader had ordered before that vote, and a recovery
-    /// re-proposed under other dependencies a command a fast quorum had
-    /// decided (protocol_sim row 21, five voters, seed 608).
-    ///
-    /// Nothing is written at the failure itself: a fenced queue refuses
-    /// every batch, and a write there would be refused and written again
-    /// for ever (#197 review). Keyed on the record, not on the batch that
-    /// failed, it covers a vote batch failed and then an adoption batch,
-    /// in the order a journal failure fails a queue.
-    fn carry_unwritten(
-        &mut self,
-        barrier: BarrierId,
-        command: CommandId,
-        deps: &[CommandId],
-        updates: &mut Vec<StoreUpdate>,
-    ) {
-        let carried = self.unwritten(command, deps, updates);
-        self.stage_unwritten(barrier, carried);
-    }
-
-    /// [`Follower::carry_unwritten`]'s rows, appended to `updates`, and
-    /// the records they carry, to be staged under the batch's barrier
-    /// once it is chosen ([`Follower::stage_unwritten`]). Staging changes
-    /// nothing the walk reads for another command, so gathering first and
-    /// staging after is the same as staging as it goes.
+    /// The commands whose rows a batch of `command`, which depends on
+    /// `deps`, writes too ([`RowsHere::unwritten`]), with those rows
+    /// appended to `updates`. They are staged once the batch's barrier is
+    /// chosen ([`Follower::stage`]).
     fn unwritten(
         &self,
         command: CommandId,
         deps: &[CommandId],
         updates: &mut Vec<StoreUpdate>,
-    ) -> Vec<(CommandId, CommandRecord)> {
-        let mut carried = Vec::new();
-        let mut seen = BTreeSet::from([command]);
-        let mut stack: Vec<CommandId> = deps.to_vec();
-        while let Some(d) = stack.pop() {
-            // Its payload row too: a later vote's batch can write the
-            // dependency row alone, waiting on the payload row in an
-            // earlier batch that then fails (task-d90). Named by a vote
-            // with the dependency row alone, a command whose payload no
-            // voter held durably was one a selection had to re-propose
-            // for that vote's sake, and the candidate waited on its
-            // payload for ever (protocol_sim row 21 with its queue
-            // failed, five voters, seed 378).
-            if !seen.insert(d)
-                || (self.history.ledger.written(&d)
-                    && !self.stale(&d)
-                    && self.payload_row(&d).is_some())
-            {
-                continue;
-            }
-            let Some(record) = self.table.record(&d) else {
-                continue;
-            };
-            // A nothing's row is its dependency row alone (task-d121).
-            let payload = match self.history.payloads.get(&d) {
-                Some(payload) => Some(payload),
-                None if record.is_nothing() => None,
-                None => continue,
-            };
-            if record.payload.is_none() {
-                continue;
-            }
-            let record = record.clone();
+    ) -> Vec<CommandId> {
+        let carried = self.rows().unwritten(command, deps);
+        for d in &carried {
+            let record = self.table.record(d).expect("held");
             // The row before the payload (task-d121).
-            updates.push(self.dependency_row(&d, &record));
-            updates.extend(nothing_purge(&d, &record));
-            if let Some(payload) = payload {
-                updates.push(payload_write(&self.table, &d, payload).expect("bounded"));
+            updates.push(self.dependency_row(d, record));
+            updates.extend(nothing_purge(d, record));
+            if let Some(payload) = self.history.payloads.get(d) {
+                updates.push(payload_write(&self.table, d, payload).expect("bounded"));
             }
-            stack.extend(record.deps.iter().copied());
-            carried.push((d, record));
         }
         carried
+    }
+
+    /// Stage under `barrier` the rows of a vote's batch
+    /// ([`durability::stage`]).
+    fn stage(
+        &mut self,
+        barrier: BarrierId,
+        own: (CommandId, CommandRecord, bool),
+        carried: &[CommandId],
+    ) {
+        durability::stage(
+            &self.table,
+            &mut self.history.ledger,
+            &mut self.durable_payloads,
+            barrier,
+            own,
+            carried,
+        );
     }
 
     /// The dependency row of `command` as `record` holds it. Every row of
@@ -6943,60 +6827,10 @@ impl Follower {
         dependency_update(self.config.identity.epoch, command, record).expect("bounded")
     }
 
-    /// Stage under `barrier` the records [`Follower::unwritten`] carried,
-    /// with their payload rows.
-    fn stage_unwritten(&mut self, barrier: BarrierId, carried: Vec<(CommandId, CommandRecord)>) {
-        for (d, record) in carried {
-            self.history.ledger.stage(barrier, d, record);
-            self.durable_payloads.push(barrier, d);
-        }
-    }
-
     /// What a vote for `command` waits on for its payload row here
-    /// (task-d90, design Section 4.5, point 4): nothing once the row is
-    /// durable, the batches writing it while they are in flight, and
-    /// `None` when no row is durable or being written, such as a record
-    /// a Sync installed, or a dependency row restored without its payload
-    /// row.
-    ///
-    /// Recovery re-executes a decided command, so every vote that counts
-    /// toward a decision has to rest on the command's payload at the
-    /// voter, not only on its admission digest: else a crash of every
-    /// voter can leave a released command's payload durable nowhere.
-    ///
-    /// A nothing (task-d121) has no payload row to wait on: what makes its
-    /// acknowledgement safe is its dependency row, which the batch the
-    /// acknowledgement follows writes.
+    /// ([`RowsHere::payload_row`]).
     fn payload_row(&self, command: &CommandId) -> Option<Vec<BarrierId>> {
-        if self.history.served_payloads.contains(command)
-            || self
-                .table
-                .record(command)
-                .is_some_and(CommandRecord::is_nothing)
-        {
-            return Some(Vec::new());
-        }
-        if !self.history.payloads.contains_key(command) {
-            return None;
-        }
-        let failed = |b: &BarrierId| self.outbox.as_ref().is_some_and(|o| o.is_failed(b));
-        let writing: Vec<BarrierId> = self
-            .durable_payloads
-            .writing(command)
-            .iter()
-            .filter(|b| !failed(b))
-            .copied()
-            .chain(self.catch_up.batch.filter(|batch| {
-                !self.catch_up.durable
-                    && !failed(batch)
-                    && self
-                        .catch_up
-                        .running
-                        .iter()
-                        .any(|r| r.entry.command == *command)
-            }))
-            .collect();
-        (!writing.is_empty()).then_some(writing)
+        self.rows().payload_row(command)
     }
 
     /// Whether this boot kept what this replica acknowledged for `command`
@@ -7153,10 +6987,7 @@ impl Follower {
                 );
                 self.touch_learning(command);
                 self.note_lacking(command);
-                if payload_written {
-                    self.durable_payloads.push(barrier, command);
-                }
-                self.stage_unwritten(barrier, carried);
+                self.stage(barrier, (command, record, payload_written), &carried);
                 let ack = SlowAck {
                     replica: self.config.identity.replica,
                     ballot: self.config.quorum.ballot(),
@@ -7187,7 +7018,6 @@ impl Follower {
                     self.pending.insert(barrier, Pending::Adoption(command));
                     self.deferred.insert(barrier, deferred);
                 }
-                self.history.ledger.stage(barrier, command, record);
                 self.publish_to_leader_and_frontend(
                     command,
                     barrier,
@@ -7290,7 +7120,7 @@ impl Follower {
                     // not hold: noted for the table's check that it never
                     // goes durable (task-d124).
                     for (c, _) in self.history.ledger.failed_noting(barrier, &mut self.table) {
-                        if !self.row_current(&c) {
+                        if !self.rows().is_current(&c) {
                             self.unwritten.insert(c);
                         }
                     }
@@ -7321,33 +7151,32 @@ impl Follower {
         // sent for a record already initialized is written in a batch no
         // vote stages (task-d90). Left to the votes' batches, it was never
         // served and never counted durable.
-        if let Some(barrier) = event.barrier()
-            && let Some(written) = self.durable_payloads.remove(&barrier)
-        {
-            for c in written {
-                if matches!(event, StorageEvent::Failed { .. }) {
-                    self.payload_unwritten.insert(c);
-                }
-                match event {
-                    StorageEvent::JournalDurable { .. }
-                        if self.history.payloads.contains_key(&c)
-                            && self.durable_payloads.writing(&c).is_empty() =>
-                    {
-                        self.history.served_payloads.insert(c);
-                    }
-                    // A payload batch of its own: an acknowledgement that
-                    // waited on it was dropped, and published again it would
-                    // be dropped again. Forgotten, the leader's next proposal
-                    // is answered afresh: adopted again, which writes the
-                    // payload row again, or answered from the decided record,
-                    // which does (#195 review). A vote's own batch failing is
-                    // that vote never made, and keeps its refusal.
-                    StorageEvent::Failed { .. } if !self.pending.contains_key(&barrier) => {
-                        self.replay.drop_requiring(&c, &barrier);
-                    }
-                    _ => {}
-                }
+        if let StorageEvent::JournalDurable { barrier_id, .. } = event {
+            durability::land(
+                &mut self.durable_payloads,
+                &mut self.history,
+                *barrier_id,
+                true,
+            );
+        }
+        if let StorageEvent::Failed { barrier_id, .. } = event {
+            let written = durability::land(
+                &mut self.durable_payloads,
+                &mut self.history,
+                *barrier_id,
+                false,
+            );
+            // A payload batch of its own: every acknowledgement that
+            // waited on it was dropped, and published again it would be
+            // dropped again. Forgotten, the leader's next proposal is
+            // answered afresh: adopted again, which writes the payload
+            // row again, or answered from the decided record, which does
+            // (#195 review). A vote's own batch failing is that vote never
+            // made, and keeps its refusal.
+            if !written.is_empty() && !self.pending.contains_key(barrier_id) {
+                self.replay.drop_requiring(barrier_id);
             }
+            self.payload_unwritten.extend(written);
         }
         // The synchronized-ballot row carries its own barrier, which is not
         // one of the pending vote or adoption batches: the new ballot
@@ -8077,15 +7906,14 @@ impl Follower {
             row,
             payload_write(&self.table, &command, &payload).expect("bounded")
         ];
-        self.carry_unwritten(barrier, command, &record.deps, &mut updates);
+        let carried = self.unwritten(command, &record.deps, &mut updates);
         let mut effects = alloc::vec![Effect::Persist(PersistBatch {
             barrier,
             base: None,
             updates,
         })];
         self.pending.insert(barrier, Pending::Vote(command));
-        self.history.ledger.stage(barrier, command, record);
-        self.durable_payloads.push(barrier, command);
+        self.stage(barrier, (command, record, true), &carried);
         effects.extend(self.advance_pending());
         effects
     }

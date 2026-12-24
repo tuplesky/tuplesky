@@ -32,6 +32,7 @@ bounded checks beside them, with Kani, are in [kani.md](kani.md).
 | [`commands/proof.rs`](../crates/coord-consensus/src/commands/proof.rs) | What the command table is, what each operation makes of it, and what holds over a run of them; [`index.rs`](../crates/coord-consensus/src/index.rs) is what they assume of its maps. |
 | [`summary/proof.rs`](../crates/coord-consensus/src/summary/proof.rs) | What the ledger of durable records says, the batches in flight included, and which record of a command wins. |
 | [`forgetting/proof.rs`](../crates/coord-consensus/src/forgetting/proof.rs) | What a machine may drop of a command's history, and when. The leader's and the follower's own parts are in [`leader/history/proof.rs`](../crates/coord-consensus/src/leader/history/proof.rs) and [`follower/history/proof.rs`](../crates/coord-consensus/src/follower/history/proof.rs). |
+| [`follower/durability/proof.rs`](../crates/coord-consensus/src/follower/durability/proof.rs) | Which rows an acknowledgement claims, and that they are durable when it leaves. |
 | [`follower/restart/proof.rs`](../crates/coord-consensus/src/follower/restart/proof.rs) | What a follower rebuilds from its rows is what they say. |
 | [`catch_up/proof.rs`](../crates/coord-consensus/src/catch_up/proof.rs) | What is pulled from a donor is bounded, compared, and runs in the donor's order. |
 | [`summary/pages/proof.rs`](../crates/coord-consensus/src/summary/pages/proof.rs) | A recovery report cut into pages and put together again is the report that was cut. |
@@ -202,7 +203,9 @@ functions take them as closures, and `seal`, `on_new_leader`, `refusal` and
   after, which is Ring 2's.
 - **Learning.** A forced slow path never takes the fast predicate. Results are
   sealed at one position after another, and each says which path learned it.
-  The scan of the command table is Ring 2's.
+  What a pass over the command table commits is proved below, with what an
+  acknowledgement rests on. Which command executes next, and that a result is
+  sealed after all it depends on, are not covered.
 - **Catch-up.** `SinceBoot` keeps what a replica executed since it booted only
   if it was restored, and says that something is still to be compared as long as
   it holds anything. Not covered: that a donor confirmed what it lets go. The
@@ -879,10 +882,67 @@ Not covered:
 - **That the payload held is of the record's facts.** An adoption is tried where a payload
   of the command is held and taken by the record's facts, which are the proposal's. That the
   two are of the same facts is what `Follower` keeps when it takes a payload.
-- **What an acknowledgement rests on**: the rows in the adoption's batch, and that the
-  acknowledgement and the vote wait for it.
 - **That the leader committed after the dependencies it proposed.** The theorem says that it
   had committed the command, not under which record.
+
+## What is proved of what an acknowledgement rests on
+
+An acknowledgement claims rows: its command's, and those of everything that they name. A
+vote that a crash can take back is no vote, so none of those rows may still be volatile
+when it leaves. The follower's side is in `follower/durability.rs`, the leader's in
+`leader/voting.rs`, and what a learning pass commits in `learner.rs`.
+
+- **What a vote's batch writes** (`RowsHere::unwritten`, `carries`). Beside its own rows, it
+  carries the rows of every command that its dependencies reach, each held here with its
+  payload and without a current row, durable or in flight. It carries nothing else. The walk
+  goes on through what it carries and stops at a command whose rows are settled or that has
+  none to write.
+- **What it leaves** (`theorem_a_batch_settles_what_it_names`). The rows of its command and
+  of all it carries are settled: the newest dependency row is of the record's dependencies
+  and facts, and the payload row is durable or in flight. What was settled before still is.
+  If nothing was owed of what the rows here name, nothing is
+  (`theorem_a_batch_leaves_nothing_owed`). The premises: the batch's barrier is the newest
+  given, and the batch writes the command's payload row, unless one is durable or in flight.
+- **What the acknowledgement waits for** (`rests_on`). Every batch in flight: those that write
+  or remove dependency rows, those that write payload rows alone, and that of a catch-up
+  window.
+- **What is durable when it leaves**
+  (`theorem_an_acknowledgement_leaves_over_durable_rows`). The outbox lets it go once each of
+  those batches is durable (`prerequisites_hold`). For every command that was settled when it
+  was published, the durable row is then the newest that was written, and the payload row is
+  durable, unless the command is nothing and has none. As long as nothing is owed, that holds
+  for its command and all that comes before it by the rows
+  (`theorem_what_comes_before_is_settled`). The premises are on the journal: the batches that
+  write a command go into it in the order of their barriers, none in flight removes its row,
+  and none queued since writes it.
+- **What a learning pass commits** (`commit_learned_where`). Only commands at ACCEPT that may
+  commit and that the votes counted here have learned, each after its dependencies. When it
+  stops, no such command is left. It says which the fast predicate learned.
+- **A leader commits nothing over a volatile proposal** (`learn`). Its proposal is its fast
+  vote, so what it proposed commits only once the proposal's batch is durable.
+- **Which proposals leave early** (`proposal_sends`). A proposal goes to each other voter once
+  and waits for its batch, unless early proposals are on, a batch of this leadership was
+  durable, the voter holds the activation, and the two make no fast quorum. From such a
+  proposal a follower learns nothing by itself: not from it with its own acknowledgement or
+  its own adoption (`theorem_an_early_proposal_decides_nothing`).
+
+Not covered:
+
+- **A batch that fails alone.** A failure can leave rows that name a command whose own rows
+  are gone, and `theorem_a_batch_leaves_nothing_owed` says nothing of that. `coordd` stops at
+  a failure, and its journal fails every batch behind the one that failed. Short of that, the
+  next vote that reaches the command writes its rows again, and `carry_stale` does it for a
+  decided one. What `carry_stale` writes is covered only as to which records it looks at
+  (`rows_due`).
+- **What `follower.rs` gives**: that the updates of a batch are the rows staged for it; that
+  the rows a Sync's installation, a catch-up window and a rebinding write leave nothing owed;
+  and that every command whose rows may be older than its record is among `unwritten`.
+- **When a vote is counted.** That a follower counts its own vote only once its batch is
+  durable, and that it hears no other voter's fast acknowledgement.
+- **What is sent again**: a kept acknowledgement goes out under the batches it first waited
+  for, and one of a decided command waits for the payload row alone, since its record is
+  durable.
+- **What a frame of proposals waits for**: every batch of the proposals in it.
 
 ## What is proved of the journal's frontiers
 
