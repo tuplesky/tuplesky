@@ -719,7 +719,7 @@ why = "a held proposal, as it is declared"
 [[trust]]
 file = "crates/coord-consensus/src/follower/restart.rs"
 kind = "precondition"
-why = "the invariants of the table, the ledger and the history, that the ordered collections are ones the standard library made, and that the table has room for a placeholder of each entry of the selection, whose number is a `u32`: a selection has at most `MAX_REPORT_ENTRIES`. The follower calls these before it boots, with its own fields"
+why = "the invariants of the table, the ledger and the history, that the ordered collections are ones the standard library made, and that the table has room for a placeholder of each entry of the selection, whose number is a `u32`: a selection has at most `MAX_REPORT_ENTRIES`. The follower calls these before it boots, with its own fields. `theorem_restart_forgets_only_past` asks two more things of the executed identities read, which are coord-storage's to give: each is there once, and every row at EXECUTED has one"
 
 [trust.requires]
 restored_history = "ledger.inv(), btree_map_inv(&payloads), table.inv()"

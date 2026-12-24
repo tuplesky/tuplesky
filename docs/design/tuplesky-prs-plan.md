@@ -3190,7 +3190,7 @@ Another 1,266 lines in the same files, 19%, are not proved and don't need to be:
 - **S8 across a restart.** Every executed identity is marked before any is retired, so a restart forgets a command only if a capacity of others executed after it. That asks for what coord-storage reads: every executed identity, once, in order.
 - **The bound holds between executions.** The contract of forgetting now speaks of every command that executed, not only of those forgotten by then, and a restart establishes it.
 - **One small change.** If a payload row replaces a payload held under another retry key, the key that nothing names any more is unbound. No daemon has two such rows.
-- **Size.** 1,542 lines of proof for 297 lines of code, 5.2 to one.
+- **Size.** 1,574 lines of proof for 297 lines of code, 5.3 to one.
 
 **Review boundary:** Ring 2. No change to messages, rows or what the machines emit.
 
