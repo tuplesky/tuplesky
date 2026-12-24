@@ -810,9 +810,13 @@ RestartKeeping(v, k) ==
            keptSet == {kept[i] : i \in DOMAIN kept}
            \* The COMMIT record installing a Sync row's COMMIT entry wrote
            \* stays (`Follower` writes it as it installs the entry; Astra on
-           \* #445).
-           synced(c) == /\ copyKind[v][c] = K_COM
-                        /\ r1[c].deps = copyDeps[v][c] /\ r1[c].bal = sync[v]
+           \* #445), through later Syncs too: a record at COMMIT under the
+           \* ballot whose selection committed it is one.
+           synced(c) == \/ /\ copyKind[v][c] = K_COM
+                           /\ r1[c].deps = copyDeps[v][c] /\ r1[c].bal = sync[v]
+                        \/ /\ r1[c].bal \in bound
+                           /\ kind[r1[c].bal][c] = K_COM
+                           /\ r1[c].deps = edeps[r1[c].bal][c]
            r3 == [c \in Cmds |->
                     IF /\ r1[c].ph = COM
                        /\ (c \in lost \/ c \notin ExecSet(v))

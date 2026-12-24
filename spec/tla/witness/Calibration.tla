@@ -98,9 +98,10 @@ D77Carried == Done => 2 \in bound /\ kind[2][X] = K_COM /\ edeps[2][X] = {}
 (* task-d80's held case: as `D80`, but node 0 installs x's COMMIT entry   *)
 (* at b1, so it holds x as a committed record, not a pending entry. b4's  *)
 (* Sync leaves x out; the merge carries the record into node 0's copy, so *)
-(* a restart, which keeps a commit only where the copy names it (a commit *)
-(* is not written as a row), keeps x committed. Without the merge the     *)
-(* restart turns x back into an acceptance. The seed's second command,    *)
+(* a restart keeps x committed. The install also wrote x's COMMIT record  *)
+(* as a row, which a restart keeps whatever the copy names (Astra on      *)
+(* #445), so without the merge x stays committed too; this model once     *)
+(* kept a commit only where the copy named it. The seed's second command, *)
 (* lost this way and then re-proposed, is left to the Rust replay         *)
 (* (`activation.rs`).                                                      *)
 (***************************************************************************)
@@ -123,7 +124,7 @@ HeldNotPending ==
 \* With the merge, node 0's copy names x committed, so a restart has nothing
 \* to lose (Restart is enabled only where a commit would be lost).
 HeldKept == Done => copyKind[0][X] = K_COM /\ ~ENABLED Restart(0)
-\* With it off, the restart leaves x an acceptance (checked to fail).
+\* With it off, the restart keeps x committed too, by its row.
 XStillCommitted == Done => rec[0][X].ph = COM
 (***************************************************************************)
 (* task-d33's shape (protocol_sim row 5, three voters, seed 39; Astra on   *)

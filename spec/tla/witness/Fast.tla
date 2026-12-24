@@ -417,6 +417,19 @@ SyncCommitKeptEnd ==
     Done => /\ kind[1][1] = K_COM
             /\ exec[2] = <<>> /\ rec[2][1].ph = COM /\ RepPh(2, 1) = COM
 
+\* With a second Sync between (Astra on #445, round 2): node 2 binds b2
+\* and installs it, which leaves its COMMIT record at b1 as it is; the
+\* record still comes back at COMMIT.
+\* @type: Seq({a: Str, v: Int, w: Int, b: Int, c: Int, q: Set(Int)});
+SyncCommitKeptTwice ==
+    SubSeq(SyncCommitKept, 1, Len(SyncCommitKept) - 1)
+    \o << Camp(2, 2, {1, 2}),
+          St("Install", 2, 2, 0),
+          St("Crash", 2, 0, 0) >>
+SyncCommitKeptTwiceEnd ==
+    Done => /\ sync[2] = 2 /\ rec[2][1].bal = 1
+            /\ exec[2] = <<>> /\ rec[2][1].ph = COM /\ RepPh(2, 1) = COM
+
 (***************************************************************************)
 (* The same entry where node 2's record is its own commit at b0: it       *)
 (* executed 1 before the Sync, so installing b1 had nothing to write, and *)

@@ -318,21 +318,17 @@ expect = "holds"
 [[check]]
 name = "d80-held-off"
 case = "d80"
-role = "off"
-variant = "d80-held"
-seeds = ["9/3/296"]
+role = "related"
 set = "pr"
 tool = "tlc"
 module = "Calibration"
 config = "witness/d80-held-off.cfg"
-expect = "violates:XStillCommitted"
+expect = "holds"
 
 [[check]]
 name = "d80-held-on"
 case = "d80"
-role = "on"
-variant = "d80-held"
-seeds = ["9/3/296"]
+role = "related"
 set = "pr"
 tool = "tlc"
 module = "Calibration"
@@ -988,6 +984,14 @@ set = "pr"
 tool = "tlc"
 module = "Fast"
 config = "witness/sync-commit-kept.cfg"
+expect = "violates:NotDone"
+
+[[check]]
+name = "sync-commit-kept-twice"
+set = "pr"
+tool = "tlc"
+module = "Fast"
+config = "witness/sync-commit-kept-twice.cfg"
 expect = "violates:NotDone"
 
 [[check]]
