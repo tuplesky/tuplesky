@@ -219,9 +219,20 @@ impl History {
     /// everything about every other, but for the marks of a command with no
     /// record. The indexes of what lacks a payload say what they are for.
     pub(in crate::follower) open spec fn swept_to(self, waiting: Waiting, after: History) -> bool {
-        let table = waiting.table@;
-        &&& self@.sweeps_to(table, after@)
-        &&& after.answer_on_release@ == self.answer_on_release@.intersect(table.records.dom())
+        &&& self@.sweeps_to(waiting.table@, after@)
+        &&& self.sweeps_indexes(waiting, after)
+    }
+
+    /// The part of a sweep that is of what a follower keeps beside the shared
+    /// history.
+    pub(in crate::follower) open spec fn sweeps_indexes(
+        self,
+        waiting: Waiting,
+        after: History,
+    ) -> bool {
+        &&& after.answer_on_release@ == self.answer_on_release@.intersect(
+            waiting.table@.records.dom(),
+        )
         &&& after.frontier_ready@ == adoptions_named(after.adopted@, self.frontier_ready@)
         &&& after.indexes_lacking(waiting)
         &&& waiters(after.held_waiters@) == still_waiting(
