@@ -2366,7 +2366,7 @@ what = "a re-proposed command does not follow what is committed here"
 crate = "coord-consensus"
 file = "leader/takeover.rs"
 old = "    add_tails(&table.committed_tails(key), &nothing, &mut last);\n"
-new = ""
+new = "    add_tails(&[], &nothing, &mut last);\n"
 fails = ["leader::takeover::recovered_tails"]
 
 [[mutant]]
@@ -2625,8 +2625,8 @@ name = "left-out-over-a-commit-in-memory"
 what = "a durable commit is left out over a dependency that nothing then names"
 crate = "coord-consensus"
 file = "follower/install.rs"
-old = "            && let_go(entries, table, ledger, command)\n"
-new = ""
+old = "        if durable_commit(ledger, command) && let_go(entries, table, ledger, command) {"
+new = "        if durable_commit(ledger, command) {"
 fails = ["follower::install::leave_out"]
 
 [[mutant]]
@@ -2634,10 +2634,8 @@ name = "left-out-undurable"
 what = "a commit whose row says ACCEPT is left out"
 crate = "coord-consensus"
 file = "follower/install.rs"
-old = """
-        if durable_commit(ledger, command)
-            && let_go"""
-new = "        if let_go"
+old = "        if durable_commit(ledger, command) && let_go(entries, table, ledger, command) {"
+new = "        if let_go(entries, table, ledger, command) {"
 fails = ["follower::install::leave_out"]
 
 [[mutant]]
@@ -2702,8 +2700,8 @@ name = "acceptance-under-other-dependencies-kept"
 what = "an acceptance stays although the selection has the command under other dependencies"
 crate = "coord-consensus"
 file = "follower/install.rs"
-old = "                    record.phase == Phase::Accept && same_set(&entry.deps, &record.deps)"
-new = "                    record.phase == Phase::Accept || same_set(&entry.deps, &record.deps)"
+old = "record.phase == Phase::Accept && same_set(&entry.deps, &record.deps)"
+new = "record.phase == Phase::Accept || same_set(&entry.deps, &record.deps)"
 fails = ["follower::install::demoted"]
 
 [[mutant]]
@@ -2757,15 +2755,11 @@ fails = ["follower::install::replace_pending"]
 
 [[mutant]]
 name = "superseded-entry-kept"
-what = "the entries an earlier Sync left pending stay"
+what = "the entries an earlier Sync left pending stay in place of the new ones"
 crate = "coord-consensus"
 file = "follower/install.rs"
-old = """
-    let mut installing: BTreeMap<CommandId, SyncEntry> = BTreeMap::new();
-    let listed = decision"""
-new = """
-    let mut installing: BTreeMap<CommandId, SyncEntry> = core::mem::take(pending);
-    let listed = decision"""
+old = "    *pending = installing;\n"
+new = "    let _ = installing;\n"
 fails = ["follower::install::replace_pending"]
 
 [[mutant]]
