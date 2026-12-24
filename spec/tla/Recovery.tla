@@ -557,9 +557,9 @@ RowReady(v) ==
                       /\ \A d \in copyDeps[v][c] : rec[v][d].ph >= ACC \/ d \in ExecSet(v)}
 
 \* `comRow` and `rowDue` tell restart outcomes apart, and nothing else
-\* reads them: a bound with no restart leaves them empty (Astra on #445,
-\* round 7).
-RowGhosts == MaxRestarts > 0
+\* reads them: once no restart is left, they stay empty (Astra on #445,
+\* round 7, for bounds with none).
+RowGhosts == restarts < MaxRestarts
 
 \* A report waits for every batch queued before its cut to be durable
 \* (`report_cut`'s barrier; `deliver_due_report`), so once a report of the
@@ -875,8 +875,12 @@ RestartKeeping(v, k) ==
                     THEN [r1[c] EXCEPT !.ph = ACC]
                     ELSE r1[c]]
        IN /\ rec' = [rec EXCEPT ![v] = r3]
-          /\ comRow' = [comRow EXCEPT ![v] = @ \cup wrote]
-          /\ rowDue' = [rowDue EXCEPT ![v] = {}]
+          /\ comRow' = IF restarts + 1 < MaxRestarts
+                       THEN [comRow EXCEPT ![v] = @ \cup wrote]
+                       ELSE [w \in Voters |-> {}]
+          /\ rowDue' = IF restarts + 1 < MaxRestarts
+                       THEN [rowDue EXCEPT ![v] = {}]
+                       ELSE [w \in Voters |-> {}]
           /\ exec' = [exec EXCEPT ![v] = kept]
           /\ row' = [row EXCEPT ![v] = [c \in Cmds |-> IF c \in lost THEN {} ELSE row[v][c]]]
           /\ dur' = [dur EXCEPT ![v] = k]

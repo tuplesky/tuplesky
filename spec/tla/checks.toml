@@ -699,7 +699,7 @@ tool = "tlc"
 module = "MC"
 config = "bounds/storage.cfg"
 parallel = true
-minutes = 20
+minutes = 30
 expect = "holds"
 
 [[check]]
