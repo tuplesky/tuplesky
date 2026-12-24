@@ -249,7 +249,7 @@ pub(super) fn committed_records(table: &CommandTable) -> BTreeSet<CommandId> {
 
 /// A copy of `entry`.
 #[cfg_attr(verus_keep_ghost, verus_spec(r => ensures same_entry(*entry, r)))]
-fn copied_entry(entry: &SyncEntry) -> SyncEntry {
+pub(super) fn copied_entry(entry: &SyncEntry) -> SyncEntry {
     SyncEntry {
         command: entry.command,
         phase: entry.phase,

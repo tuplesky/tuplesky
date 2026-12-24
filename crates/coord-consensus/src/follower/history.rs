@@ -259,7 +259,7 @@ fn lack_held<H, K>(
             old(ready)@
         }),
 ))]
-fn drop_adoption(
+pub(super) fn drop_adoption(
     adopted: &mut CommandMap<(u64, bool)>,
     lacking: &mut BTreeSet<CommandId>,
     ready: &mut BTreeSet<(u64, CommandId)>,
