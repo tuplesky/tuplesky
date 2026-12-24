@@ -311,23 +311,23 @@ for the bounds; Apalache 0.63.0). CI's runner has 4 cores too.
 | Calibration scripts: task-d77 (`d77-off`, `-on`), task-d80 pending (`d80-off`, `-on`, `-off-check`) and held (`d80-held-off`, `-on`), task-d33 (`d33-off`, `-on`) | pr | violates `NoReproposalOfDecided` / holds; violates `NoReproposalOfDecided` / holds / holds, refused; violates `XStillCommitted` / holds; violates `NoIncompatible` / holds | 14 to 27 | 1 to 2 s each |
 | `short`: task-d125 on, ballots 0-3, 12 steps | weekly | holds | 5.21M | 415 s |
 | `short-rule`: as `short`, rule on | weekly | holds | 5.21M | 860 s on CI (full run, Dec 22) |
-| `restarts`: a restart and catch-up, ballots 0-2, 14 steps | weekly | holds | 9.41M | 2,108 s on CI (weekly run, Dec 21) |
-| `three`: 3 commands, a restart and catch-up, ballots 0-2, 13 steps | weekly | holds | 17.83M | 3,896 s on CI (full run, Dec 22) |
-| `three-rule`: as `three`, rule on | weekly | holds | 17.83M | 5,261 s on CI (full run, Dec 22) |
-| `three-tails`: as `three`, with the code's anchors | weekly | holds | 18.45M | 5,162 s on CI (full run, Dec 22) |
-| `find-forgotten-anchor`: `three-tails`'s bound, for an acceptance naming two anchors at a voter that forgot one | weekly | violates `NoForgottenAnchor` (at the first successor past the 13-step bound, which TLC checks but does not expand) | 18.31M when found | 1,216 s on CI (full run, Dec 22) |
+| `restarts`: a restart and catch-up, ballots 0-2, 14 steps | weekly | holds | 9.43M | 2,158 s on CI (full run, Dec 24) |
+| `three`: 3 commands, a restart and catch-up, ballots 0-2, 13 steps | weekly | holds | 17.85M | 7,497 s on CI (full run, Dec 24) |
+| `three-rule`: as `three`, rule on | weekly | holds | 17.85M | 8,612 s on CI (full run, Dec 24) |
+| `three-tails`: as `three`, with the code's anchors | weekly | holds | 18.47M | 5,883 s on CI (full run, Dec 24) |
+| `find-forgotten-anchor`: `three-tails`'s bound, for an acceptance naming two anchors at a voter that forgot one | weekly | violates `NoForgottenAnchor` (at the first successor past the 13-step bound, which TLC checks but does not expand) | 12.57M when found | 1,172 s on CI (full run, Dec 24) |
 | `installer`: the installer-side rule alone (task-d125 off), 14 steps, with `InstallWaitServed` and `LeaderNeverWaits` | weekly | holds | 4.26M | 260 s |
-| `installer-catchup`: the rule as built (task-d147), with task-d125's check, a restart and catch-up, 14 steps | weekly | holds | 9.41M | 1,278 s on CI (full run, Dec 22) |
+| `installer-catchup`: the rule as built (task-d147), with task-d125's check, a restart and catch-up, 14 steps | weekly | holds | 9.43M | 1,963 s on CI (full run, Dec 24) |
 | `w`: W alone (task-d125 off), 14 steps | weekly | holds | 4.24M | 299 s |
-| `find-d33`: `deep` with catch-up, refused campaigns counted and task-d33's overlay off, with `NoIncompatible` | weekly | holds (6.08M with the overlay on) | 6.03M | 330 s (3 workers) |
-| `storage-deep`: as `storage`, 13 steps | weekly | holds | 8.74M | 771 s |
-| `storage-catchup`: as `storage`, with catch-up, 13 steps | weekly | holds | 11.19M (18.44M before a page carried only the donor's durable prefix, #430) | 1,841 s locally |
-| `storage-five`: `Env` {storage, early} at five voters (every follower gets early copies), ballots 0-1, a crash, 11 steps | weekly | holds | 3.87M | 1,408 s on CI (weekly run, Dec 21) |
-| `bag-storage`: `Env` {storage, bag}, with catch-up, a crash, ballots 0-2, 14 steps | weekly | holds | 7.59M (13.62M before a page carried only the donor's durable prefix, #430) | 736 s locally |
+| `find-d33`: `deep` with catch-up, refused campaigns counted and task-d33's overlay off, with `NoIncompatible` | weekly | holds (6.08M with the overlay on) | 6.08M | 679 s on CI (full run, Dec 24) |
+| `storage-deep`: as `storage`, 13 steps | weekly | holds | 8.77M | 1,674 s on CI (full run, Dec 24) |
+| `storage-catchup`: as `storage`, with catch-up, 13 steps | weekly | holds | 11.48M (11.19M before task-d135 step 2; 18.44M before a page carried only the donor's durable prefix, #430) | 2,653 s on CI (full run, Dec 24) |
+| `storage-five`: `Env` {storage, early} at five voters (every follower gets early copies), ballots 0-1, a crash, 11 steps | weekly | holds | 3.88M | 1,594 s on CI (full run, Dec 24) |
+| `bag-storage`: `Env` {storage, bag}, with catch-up, a crash, ballots 0-2, 14 steps | weekly | holds | 7.92M (7.59M before task-d135 step 2; 13.62M before a page carried only the donor's durable prefix, #430) | 1,576 s on CI (full run, Dec 24) |
 | `fast-deep`: as `fast`, 12 steps | weekly | holds | 1.73M | 437 s |
-| `fast-restarts`: as `fast`, with a restart | weekly | holds | 2.64M | 793 s |
+| `fast-restarts`: as `fast`, with a restart | weekly | holds | 2.64M | 1,210 s on CI (full run, Dec 24) |
 | `fast-storage`: `Env` {fast, storage}, with catch-up and a crash | weekly | holds | 2.01M | 637 s |
-| `fast-payload`: `Env` {fast, payload} | weekly | holds | measuring | |
+| `fast-payload`: `Env` {fast, payload} | weekly | holds | 7.00M | 3,274 s on CI (full run, Dec 24) |
 | `reads-deep`: as `reads`, 13 steps | weekly | holds | 6.72M | 789 s |
 
 The runs with task-d121's rule on reach exactly the states the runs with it
@@ -701,7 +701,10 @@ With these (task-d135 step 2), `storage` reaches 3,537,294 states
 (3,529,292 before): a restart restores a record as its durable row,
 COMMIT included, and an entry installed over a record alike is a step.
 `deep`, `deep-tails`, `bag` and the fast bounds reach the states they
-did. The weekly runs with storage were re-measured on the full CI run.
+did. On the full CI run (Dec 24) the weekly runs with storage and a
+restart reach a few more states: `storage-catchup` 11.48M (11.19M),
+`bag-storage` 7.92M (7.59M), `restarts` and `installer-catchup` 9.43M
+(9.41M), `three` 17.85M (17.83M); all hold.
 
 It is a part of its own because it multiplies the fast path's
 interleavings: `fast` with it passed its 20 minutes, so `fast-payload`
