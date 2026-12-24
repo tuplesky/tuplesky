@@ -157,6 +157,31 @@ CrashKeptAcceptance ==
 PromiseOnly == step = 8 => prom[2] = 1 /\ dur[2] = 0 /\ exec[2] = <<>>
 BehindEnd == Done => exec[0] = <<1>> /\ dur[0] = 1 /\ seen[0] = <<1>>
 (***************************************************************************)
+(* A COMMIT record kept at a restart is no ACCEPT entry to install again  *)
+(* (Astra on #445, round 4). Five voters. Command 1 is accepted at b0 by  *)
+(* nodes 0, 1 and 2, and node 0 commits it. Node 1 binds b1 from nodes 0, *)
+(* 1 and 3 (1 at COMMIT), installs it and the entry, writing its COMMIT   *)
+(* row. Node 2 binds b2 from nodes 2, 3 and 4: only node 2's acceptance,  *)
+(* so 1 is an ACCEPT entry. Node 1 reports late, installs b2, keeping its *)
+(* COMMIT record at b1, executes 1 and crashes losing the execution. The  *)
+(* record comes back COMMIT and is not queued for b2's ACCEPT entry,      *)
+(* whose installation would turn it into an acceptance and count it at   *)
+(* b2 (`Follower::resume_sync` queues only what is below COMMIT).          *)
+(***************************************************************************)
+\* @type: Seq({a: Str, v: Int, w: Int, b: Int, c: Int, q: Set(Int)});
+KeptNotQueued ==
+    << St("Propose", 0, 0, 1),
+       St("Accept", 0, 0, 1), St("Accept", 1, 0, 1), St("Accept", 2, 0, 1),
+       St("Commit", 0, 0, 1),
+       Camp(1, 1, {0, 1, 3}), St("Install", 1, 1, 0), St("InstallEntry", 1, 0, 1),
+       Camp(2, 2, {2, 3, 4}), St("Install", 2, 2, 0),
+       St("Report", 1, 2, 0), St("Install", 1, 2, 0),
+       St("Execute", 1, 0, 1), St("Crash", 1, 0, 0) >>
+KeptNotQueuedEnd ==
+    Done => /\ kind[2][1] = K_ACC /\ sync[1] = 2
+            /\ rec[1][1].ph = COM /\ 1 \notin pending[1]
+
+(***************************************************************************)
 (* A crash that loses an execution catch-up made, where the voter's Sync  *)
 (* row commits the command (found by `storage-catchup`). Node 2 pulls x   *)
 (* from node 0 by catch-up (a page carries what node 0 made durable),    *)

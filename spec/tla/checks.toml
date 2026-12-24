@@ -412,6 +412,14 @@ config = "witness/behind.cfg"
 expect = "holds"
 
 [[check]]
+name = "kept-not-queued"
+set = "pr"
+tool = "tlc"
+module = "Storage"
+config = "witness/kept-not-queued.cfg"
+expect = "holds"
+
+[[check]]
 name = "caught-crash"
 set = "pr"
 tool = "tlc"

@@ -119,8 +119,10 @@ D80HeldRestart ==
 \* With storage (Astra on #445, round 3): node 1's executions are durable,
 \* so it forgets x; node 0 installs x's COMMIT entry from the commit its
 \* copy merged in, which b4's selection left out, then binds b6 from nodes
-\* 0 and 2, installs it and crashes. The record it wrote as a row stays
-\* COMMIT, though neither its Sync nor b4's selection names x committed.
+\* 0 and 2, installs it and crashes. b6's selection takes x at COMMIT from
+\* node 0's report, but the record's ballot is 4, not the Sync's 6, and
+\* b4's selection does not name x committed: the record stays COMMIT as
+\* the row node 0 wrote installing it.
 \* @type: Seq({a: Str, v: Int, w: Int, b: Int, c: Int, q: Set(Int)});
 D80HeldRow ==
     SubSeq(D80, 1, 13)
@@ -134,6 +136,7 @@ D80HeldRow ==
 HeldRowNotNamed ==
     step = Len(D80HeldRow) => /\ rec[0][X].ph = COM /\ rec[0][X].bal = 4
                               /\ kind[4][X] = K_NONE /\ sync[0] = 6
+                              /\ kind[6][X] = K_COM
 
 \* Before b4's install node 0 holds x as a committed record, not pending,
 \* and b4's Sync leaves x out.

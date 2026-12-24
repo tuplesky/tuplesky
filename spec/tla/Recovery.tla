@@ -843,6 +843,10 @@ RestartKeeping(v, k) ==
           /\ pending' = [pending EXCEPT ![v] =
                            @ \cup {c \in lost \cup {d \in Cmds : LostCommit(v, d)} :
                                                /\ copyKind[v][c] = K_ACC
+                                               \* Not a COMMIT record kept (`resume_sync`
+                                               \* queues only what is below COMMIT;
+                                               \* Astra on #445, round 4).
+                                               /\ r3[c].ph # COM
                                                /\ ~(/\ r3[c].ph >= ACC
                                                     /\ r3[c].deps = copyDeps[v][c]
                                                     /\ r3[c].bal = sync[v])}
