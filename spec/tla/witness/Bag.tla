@@ -21,6 +21,7 @@ BagNext ==
     /\ LET s == Script[step] IN
        CASE s.a = "Promise" -> Promise(s.v, s.w, s.b)
          [] s.a = "Select" -> Select(s.v, s.b, s.q)
+         [] s.a = "Due" -> Report(s.v)
          [] OTHER -> Do(s)
     /\ step' = step + 1
 
@@ -115,6 +116,20 @@ CrashedCandidate ==
        St("Crash", 1, 0, 0) >>
 SelectionGone ==
     Done => /\ prom[1] = 1 /\ ~rep[1][1].has
+            /\ ~\E Q \in SUBSET Voters : ENABLED Select(1, 1, Q)
+
+\* With the fast path, storage and reports owed (Env's "payload"; Astra on
+\* #445): node 2 sends its report, and node 1 crashes owing its own. It
+\* owes none after the crash (`Follower::restore` restores no report due),
+\* so it cannot send one and no selection of b1 counts it.
+\* @type: Seq({a: Str, v: Int, w: Int, b: Int, c: Int, q: Set(Int)});
+CrashedCandidateOwing ==
+    << Pr(1, 1, 1),
+       Pr(2, 1, 1),
+       St("Due", 2, 0, 0),
+       St("Crash", 1, 0, 0) >>
+OwedReportGone ==
+    Done => /\ rep[1][2].has /\ due[1] = -1 /\ ~ENABLED Report(1)
             /\ ~\E Q \in SUBSET Voters : ENABLED Select(1, 1, Q)
 
 (***************************************************************************)

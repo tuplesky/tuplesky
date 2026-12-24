@@ -807,10 +807,17 @@ RestartKeeping(v, k) ==
            rows == caught[v] \ back
            p1 == [c \in Cmds |-> IF c \in back THEN priorPath[v][c] ELSE rpath[v][c]]
            still == {c \in rows : \A i \in 1..k : exec[v][i] # c}
+           keptSet == {kept[i] : i \in DOMAIN kept}
+           \* The COMMIT record installing a Sync row's COMMIT entry wrote
+           \* stays (`Follower` writes it as it installs the entry; Astra on
+           \* #445).
+           synced(c) == /\ copyKind[v][c] = K_COM
+                        /\ r1[c].deps = copyDeps[v][c] /\ r1[c].bal = sync[v]
            r3 == [c \in Cmds |->
                     IF /\ r1[c].ph = COM
                        /\ (c \in lost \/ c \notin ExecSet(v))
                        /\ c \notin rows
+                       /\ ~synced(c)
                     THEN [r1[c] EXCEPT !.ph = ACC]
                     ELSE r1[c]]
        IN /\ rec' = [rec EXCEPT ![v] = r3]
@@ -824,12 +831,19 @@ RestartKeeping(v, k) ==
           \* dependencies is not: the restored voter could not commit it
           \* at its ballot; `Follower::resume_sync` queues every entry
           \* below COMMIT; Astra on #425, rounds 1 and 2).
+          \* So is a COMMIT entry restored below COMMIT and not executed
+          \* (an execution the crash lost, of a command whose record was
+          \* not the entry's): the report overlays it at COMMIT again
+          \* (Astra on #445).
           /\ pending' = [pending EXCEPT ![v] =
                            @ \cup {c \in lost \cup {d \in Cmds : LostCommit(v, d)} :
                                                /\ copyKind[v][c] = K_ACC
                                                /\ ~(/\ r3[c].ph >= ACC
                                                     /\ r3[c].deps = copyDeps[v][c]
-                                                    /\ r3[c].bal = sync[v])}]
+                                                    /\ r3[c].bal = sync[v])}
+                             \cup {c \in Cmds : /\ copyKind[v][c] = K_COM
+                                                /\ r3[c].ph # COM
+                                                /\ c \notin keptSet}]
           /\ cut' = IF prom[v] # sync[v]
                     THEN [cut EXCEPT ![v][prom[v]] = {c \in Cmds : IsUndecided(r3[c].ph)}]
                     ELSE cut
@@ -862,11 +876,14 @@ RestartKeeping(v, k) ==
                       IF LeaderOf(b) = v /\ b \notin bound
                       THEN [rep[b] EXCEPT ![v].has = FALSE] ELSE rep[b]]
               ELSE rep
+    \* Nor a report it owed (`Follower::restore` restores no report due;
+    \* Astra on #445): its own, for its own campaign, is gone with it.
+    /\ due' = [due EXCEPT ![v] = -1]
     /\ restarts' = restarts + 1
     /\ UNCHANGED <<prom, sync, copyKind, copyDeps, propd, pdeps,
                    pnothing, accepted, bound, kind, edeps, reporters, tail, submitted,
                    commitLinkRefusals, incompatible, seen, sentEarly, ready,
-                   ppath, pseq, facks, fastd, epath, due, wipeVars, rd, rprop>>
+                   ppath, pseq, facks, fastd, epath, wipeVars, rd, rprop>>
 
 Restart(v) == \E k \in 0..K : RestartKeeping(v, k)
 
@@ -1272,6 +1289,33 @@ EntryReach(entries, ed, e) ==
         R2 == R1 \cup UNION {ed[x] : x \in R1 \cap entries}
     IN R2 \cup UNION {ed[x] : x \in R2 \cap entries}
 
+\* A new leader's re-proposals, from its selection's entries `ents` (their
+\* dependencies `ed`) and the re-proposed commands it has not committed
+\* (`open`). An entry awaits the open re-proposals it reaches.
+\* @type: (Set(Int), Int -> Set(Int), Set(Int), Int) => Set(Int);
+Awaits(ents, ed, open, e) == EntryReach(ents, ed, e) \cap open
+\* The latest the leader knows of what awaits nothing: an entry waiting
+\* for a re-proposal is no anchor of it (`last` skips what awaits; Astra
+\* on #445).
+\* @type: (Int, Set(Int), Int -> Set(Int), Set(Int)) => Set(Int);
+FirstLatest(cand, ents, ed, open) ==
+    LatestKnown(cand, {e \in ents : Awaits(ents, ed, open, e) = {}}, ed)
+\* The entries placed after re-proposal r, the last they await, and the
+\* tails of r with them (`ready_tails`).
+\* @type: (Set(Int), Int -> Set(Int), Set(Int), Int) => Set(Int);
+TailsAfter(ents, ed, open, r) ==
+    LET placed == {e \in ents : /\ r \in Awaits(ents, ed, open, e)
+                              /\ \A q \in Awaits(ents, ed, open, e) : q <= r}
+        S == {r} \cup placed
+    IN {c \in S : c \notin UNION {ed[x] : x \in S \cap ents}}
+\* A re-proposal's dependencies: the anchors for the first, else the tails
+\* after the one before it.
+\* @type: (Set(Int), Set(Int), Set(Int), Int -> Set(Int), Set(Int), Int) => Set(Int);
+ChainDeps(anc, repr, ents, ed, open, c) ==
+    LET before == {r \in repr : r < c} IN
+    IF before = {} THEN anc
+    ELSE TailsAfter(ents, ed, open, Max(before))
+
 \* A re-proposal's dependency: the re-proposal before it, or the anchors.
 \* @type: (Set(Int), Set(Int), Int) => Set(Int);
 ReproposalDeps(repr, anchors, c) ==
@@ -1547,28 +1591,26 @@ Install(v, b) ==
     \* (`arrived`) follows, chained in identity order and re-proposed
     \* (`Follower::into_recovered`): no ballot decided it, and no selection
     \* of this campaign names it (task-d33; task-d135's traces).
+    \* An entry that follows re-proposed commands (`awaits`, over the
+    \* entries' selected dependencies) is proposed right after the last of
+    \* them, and the chain goes on after the tails of what that placed
+    \* (`ready_tails`; task-d33, task-d34; task-d135's traces). Such an
+    \* entry is no anchor of the first re-proposal either (`last` skips
+    \* what awaits; Astra on #445).
     /\ IF CodeTails /\ v = LeaderOf(b) /\ b \notin deposed
-       THEN \E t0 \in LatestKnown(v, {c \in Cmds : IsEntry(kind[b][c])}, edeps[b]) :
-              LET repr == {c \in Cmds : kind[b][c] \in {K_REPROP, K_NOTHING}}
-                  anc == Anchors(v, kind[b], edeps[b], t0)
+       THEN LET ents == {c \in Cmds : IsEntry(kind[b][c])}
+                ed == edeps[b]
+                repr == {c \in Cmds : kind[b][c] \in {K_REPROP, K_NOTHING}}
+                open == {r \in repr : rec[v][r].ph # COM /\ r \notin ExecSet(v)}
+            IN
+            \E t0 \in FirstLatest(v, ents, ed, open) :
+              LET anc == Anchors(v, kind[b], edeps[b], t0)
                   arrived == IF Fast
                              THEN {c \in Cmds : /\ rec[v][c].ph = PRE /\ c \notin cut[v][b]
                                                 /\ kind[b][c] = K_NONE}
                              ELSE {}
-                  \* An entry that follows re-proposed commands (`awaits`, over
-                  \* the entries' selected dependencies) is proposed right
-                  \* after the last of them, and the chain goes on after the
-                  \* tails of what that placed (`ready_tails`; task-d33,
-                  \* task-d34; task-d135's traces).
-                  ents == {c \in Cmds : IsEntry(kind[b][c])}
-                  ed == edeps[b]
-                  open == {r \in repr : rec[v][r].ph # COM /\ r \notin ExecSet(v)}
-                  Aw(e) == EntryReach(ents, ed, e) \cap open
-                  Ready(r) == {e \in ents : r \in Aw(e) /\ \A q \in Aw(e) : q <= r}
-                  Tails(r) == LET S == {r} \cup Ready(r)
-                              IN {c \in S : c \notin UNION {ed[x] : x \in S \cap ents}}
-                  Chain(c) == IF Before(repr, c) = {} THEN anc ELSE Tails(Max(Before(repr, c)))
-                  after == IF repr # {} THEN Tails(Max(repr)) ELSE anc
+                  Chain(c) == ChainDeps(anc, repr, ents, ed, open, c)
+                  after == IF repr # {} THEN TailsAfter(ents, ed, open, Max(repr)) ELSE anc
               IN /\ propd' = [propd EXCEPT ![b] = @ \cup repr \cup arrived]
                  /\ pdeps' = [pdeps EXCEPT ![b] =
                                 [c \in Cmds |-> IF c \in repr THEN Chain(c)

@@ -288,11 +288,12 @@ for the bounds; Apalache 0.63.0). CI's runner has 4 cores too.
 | `storage`: `Env` {storage, early}, task-d125 on, a crash, ballots 0-2, 12 steps | pr | holds | 3.54M | 313 s |
 | `find-hold`: `storage` with task-d98's commit hold off | pr | violates `ExecutedDecided` (found unaided) | 0.01M when found | 2 s |
 | `bag`: `Env` {bag}, task-d125 on, ballots 0-2, 14 steps (a campaign takes a step for each promise and one to select) | pr | holds | 2.20M | 171 s |
-| Bag scripts: a selection reading a report older than its reporter (`stale-report`) or as sent where its reporter's live record differs (`saved-report`), a promise whose report it never reads (`lost-report`), a candidate's crash before its selection (`crashed-candidate`), a page its donor never served because a crash took the undurable execution (`stale-page`) and one it served after a durable execution and a crash (`durable-page`) | pr | holds | 4 to 10 | 1 to 2 s each |
+| Bag scripts: a selection reading a report older than its reporter (`stale-report`) or as sent where its reporter's live record differs (`saved-report`), a promise whose report it never reads (`lost-report`), a candidate's crash before its selection (`crashed-candidate`), also owing its own report, with the fast path, storage and reports owed (`crashed-candidate-owing`), a page its donor never served because a crash took the undurable execution (`stale-page`) and one it served after a durable execution and a crash (`durable-page`) | pr | holds | 4 to 10 | 1 to 2 s each |
 | `fast`: `Env` {fast}, task-d125 on, 2 commands, ballots 0-2, 11 steps | pr | holds (`Safety`, `Progress`) | 0.74M | 196 s |
 | `fast-bag`: `Env` {fast, bag}, task-d125 on, 2 commands, ballots 0-2, 12 steps | pr | holds | 0.78M | 175 s |
 | `fast-catchup`: as `fast`, with catch-up | pr | holds | 0.83M | 242 s |
-| Fast-path scripts for task-d135: a fast decision recovered from reports as sent (`fast-bag-kept`), a follower's and the leader's restart after it (`fast-restarted`), a voter that never saw it catching it up (`fast-caught-up`), and that catch-up crashed before its window batch was durable (`fast-caught-lost`) or after, with its execution lost twice (`fast-caught-kept`), and a window of two commands durable as one batch (`fast-window-shared`), with no second window before the first has run (`fast-window-split`), and with a COMMIT held in memory (`fast-window-live`) | pr | run to their end | 6 to 22 | 1 s each |
+| Fast-path scripts for task-d135: a fast decision recovered from reports as sent (`fast-bag-kept`), a follower's and the leader's restart after it (`fast-restarted`), a voter that never saw it catching it up (`fast-caught-up`), and that catch-up crashed before its window batch was durable (`fast-caught-lost`) or after, with its execution lost twice (`fast-caught-kept`), and a window of two commands durable as one batch (`fast-window-shared`), with no second window before the first has run (`fast-window-split`), and with a COMMIT held in memory (`fast-window-live`); a Sync COMMIT entry installed and a crash before it runs (`sync-commit-kept`), and one over the voter's own commit whose execution a crash lost (`sync-commit-requeued`) | pr | run to their end | 6 to 22 | 1 s each |
+| A new leader's first re-proposal and an entry waiting for it, on the selections themselves: one entry alone, and `activation.rs`'s four commands (`waiting-anchor`) | pr | holds | 0 | 1 s |
 | `find-pf`: `fast`'s bound with the possible-fast rule off (`FixesOff` {"pf"}) | pr | violates `Safety` (a fast decision re-proposed, found unaided) | 599 when found | 1 s |
 | Fast-path scripts: a fast decision kept (`fast-kept`) and lost without the rule (`fast-lost`), two pre-acceptances out of order adopted in the member's order (`fast-reordered`); Astra's round 1 on #432: a kept pre-acceptance demoted (`pre-demoted`), an empty takeover (`empty-takeover`), a fast decision committed only where adopted (`fast-commit-adopted`), a duplicate synchronization (`duplicate-sync`) | pr | violates `Safety` for `fast-lost`; the others run to their end | 5 to 10 | 1 s each |
 | `find-d71`: `fast`'s bound with task-d71's two exceptions to the order check off (`FixesOff` {"d71"}) | weekly | holds | 742,643 | 192 s |
@@ -394,8 +395,9 @@ What the model does not reach is left to the Rust replay, as each entry's
     overlaid, as the code once did: a command the voter executed, or
     committed under the copy's dependencies, stays COMMIT, and the
     dependencies are the copy's. `find-d33` (`deep`'s bound with catch-up,
-    weekly) does not reach it: the script reaches ballot 4 in 26 steps,
-    beyond that bound (6,028,088 states, 6,075,504 with the fix on).
+    weekly, the fix off) does not reach it: the script reaches ballot 4 in
+    26 steps, beyond that bound (6,075,504 states on the full CI run of
+    Dec 24).
   - 2/3/6, task-d34's part 2: a fast-set member's acknowledgement carries
     the leader's path under dependencies of its own. With the fix off
     (`"d34"`) it counts toward the fast quorum: `d34-off` learns command 2
@@ -697,9 +699,12 @@ and what the first traces showed it lacked.
   (`deposed`), and a payload that reaches it there is pre-accepted as at
   any follower.
 
-With these (task-d135 step 2), `storage` reaches 3,537,294 states
+With these (task-d135 step 2), `storage` reaches 3,537,924 states
 (3,529,292 before): a restart restores a record as its durable row,
-COMMIT included, and an entry installed over a record alike is a step.
+COMMIT included, and an entry installed over a record alike is a step;
+the restart keeps the COMMIT record a Sync entry's install wrote, and
+queues a Sync COMMIT entry again whose record came back below COMMIT
+(Astra on #445; 3,537,294 without).
 `deep`, `deep-tails`, `bag` and the fast bounds reach the states they
 did. On the full CI run (Dec 24) the weekly runs with storage and a
 restart reach a few more states: `storage-catchup` 11.48M (11.19M),
@@ -708,9 +713,9 @@ restart reach a few more states: `storage-catchup` 11.48M (11.19M),
 
 It is a part of its own because it multiplies the fast path's
 interleavings: `fast` with it passed its 20 minutes, so `fast-payload`
-runs it weekly, and every trace check takes it. `fast`, `bag`, `restarts`,
-`storage` and `deep` reach the states they did (742,643, 2,197,456,
-9,408,724, 3,529,292 and 4,259,286): the other changes act only with
+runs it weekly, and every trace check takes it. `fast`, `bag` and `deep`
+reach the states they did (742,643, 2,197,456 and 4,259,286), and
+`restarts` and `storage` the counts above: the other changes act only with
 `"fast"`'s restarts, catch-up or storage.
 
 ### Checking a simulator trace (task-d135)

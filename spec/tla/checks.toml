@@ -504,6 +504,14 @@ config = "witness/crashed-candidate.cfg"
 expect = "holds"
 
 [[check]]
+name = "crashed-candidate-owing"
+set = "pr"
+tool = "tlc"
+module = "Bag"
+config = "witness/crashed-candidate-owing.cfg"
+expect = "holds"
+
+[[check]]
 name = "saved-report"
 set = "pr"
 tool = "tlc"
@@ -973,6 +981,30 @@ tool = "tlc"
 module = "Fast"
 config = "witness/fast-caught-kept.cfg"
 expect = "violates:NotDone"
+
+[[check]]
+name = "sync-commit-kept"
+set = "pr"
+tool = "tlc"
+module = "Fast"
+config = "witness/sync-commit-kept.cfg"
+expect = "violates:NotDone"
+
+[[check]]
+name = "sync-commit-requeued"
+set = "pr"
+tool = "tlc"
+module = "Fast"
+config = "witness/sync-commit-requeued.cfg"
+expect = "violates:NotDone"
+
+[[check]]
+name = "waiting-anchor"
+set = "pr"
+tool = "tlc"
+module = "Fast"
+config = "witness/waiting-anchor.cfg"
+expect = "holds"
 
 [[check]]
 name = "fast-window-shared"
