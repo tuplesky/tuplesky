@@ -896,6 +896,15 @@ impl Choice {
     }
 }
 
+/// One more than `n`, or the most a count holds.
+pub(super) open spec fn one_more(n: u64) -> u64 {
+    if n < u64::MAX {
+        (n + 1) as u64
+    } else {
+        u64::MAX
+    }
+}
+
 /// Nothing is decided, and nothing waited for.
 pub(super) open spec fn undecided() -> Choice {
     Choice {
