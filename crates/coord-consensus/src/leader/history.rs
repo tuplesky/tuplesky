@@ -100,7 +100,7 @@ impl History {
             table.inv(),
         ensures
             final(self).inv(),
-            old(self)@.only_forgets(table@, final(self)@),
+            old(self)@.forgets_after(table@, executed, final(self)@),
             !sweep_waits(final(self).ledger@, table@, history_bound(capacity)),
             final(self).ledger@.queue == queue_left(
                 old(self).ledger@.queue.push(executed),
@@ -128,17 +128,12 @@ impl History {
         }
         #[cfg(verus_keep_ghost)]
         proof! {
-            assert(counted.ledger@.queue == old(self).ledger@.queue.push(executed));
-            old(self)@.lemma_counted(table@, counted@);
+            assert(counted@ == (HistoryView { ledger: counted.ledger@, ..old(self)@ }));
         }
         self.forget_in_order(table, threshold);
         #[cfg(verus_keep_ghost)]
         proof_decl! {
             let ghost in_order = *self;
-        }
-        #[cfg(verus_keep_ghost)]
-        proof! {
-            old(self)@.lemma_forgets_on(table@, counted@, in_order@);
         }
         #[cfg(all(debug_assertions, not(verus_keep_ghost)))]
         if self.ledger.executions().is_multiple_of(FORGET_CHECK_EVERY) {
@@ -152,7 +147,7 @@ impl History {
         #[cfg(verus_keep_ghost)]
         proof! {
             in_order@.lemma_counted(table@, asked@);
-            old(self)@.lemma_forgets_on(table@, in_order@, asked@);
+            counted@.lemma_forgets_on(table@, in_order@, asked@);
         }
         if due {
             self.sweep(table);
@@ -160,8 +155,12 @@ impl History {
             proof! {
                 lemma_none_owed(table@, asked.ledger@.owed);
                 asked@.lemma_swept(table@, self@);
-                old(self)@.lemma_forgets_on(table@, asked@, self@);
+                counted@.lemma_forgets_on(table@, asked@, self@);
             }
+        }
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            old(self)@.lemma_executed(table@, executed, counted@, self@);
         }
     }
 
@@ -318,7 +317,7 @@ impl History {
         );
         debug_assert!(
             stray.is_none(),
-            "a forgotten command's history was kept and is not in the forget queue: {stray:?}"
+            "an executed command's history is kept and it is not in the forget queue: {stray:?}"
         );
         let unfound = unfound(&self.ledger, &self.payloads, &self.bindings);
         debug_assert!(

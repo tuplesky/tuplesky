@@ -277,10 +277,9 @@ pub open spec fn awaited(ledger: Ledger) -> Set<CommandId> {
     ledger.queue.to_set().union(ledger.owed.to_set())
 }
 
-/// Every command in `held` that the table has forgotten is in `waiting`.
+/// Every command in `held` that executed is in `waiting`.
 pub open spec fn waits(table: Table, waiting: Set<CommandId>, held: Set<CommandId>) -> bool {
-    forall|c: CommandId| #[trigger]
-        held.contains(c) && table.is_forgotten(c) ==> waiting.contains(c)
+    forall|c: CommandId| #[trigger] held.contains(c) && table.executed(c) ==> waiting.contains(c)
 }
 
 /// The key each binding has is the one its command's payload names, or the one
@@ -496,8 +495,8 @@ impl<P> HistoryView<P> {
         &&& keeps_bindings(table, self.bindings, after.bindings)
     }
 
-    /// Everything kept about a forgotten command is of one in `waiting`, which
-    /// forgetting has still to look at.
+    /// Everything kept about a command that executed is of one in `waiting`,
+    /// which forgetting has still to look at.
     #[verifier::opaque]
     pub open spec fn waits(self, table: Table, waiting: Set<CommandId>) -> bool {
         &&& waits(table, waiting, self.ledger.rows.dom())
@@ -509,10 +508,58 @@ impl<P> HistoryView<P> {
         &&& bindings_found(self.bindings, self.ledger.bare, self.payloads)
     }
 
-    /// What is kept about forgotten commands is bounded: each is in the queue,
-    /// or owed to a sweep.
+    /// What is kept about commands that executed is bounded: each is in the
+    /// queue, or owed to a sweep, until it is forgotten and dropped.
     pub open spec fn bounded(self, table: Table) -> bool {
         self.waits(table, awaited(self.ledger))
+    }
+
+    /// Nothing is kept about a command that the table has forgotten.
+    #[verifier::opaque]
+    pub open spec fn none_forgotten(self, table: Table) -> bool {
+        &&& self.ledger.rows == unforgotten(table, self.ledger.rows)
+        &&& self.ledger.bare == unforgotten(table, self.ledger.bare)
+        &&& self.payloads == unforgotten(table, self.payloads)
+        &&& self.served == unforgotten_set(table, self.served)
+        &&& self.votes == unforgotten(table, self.votes)
+        &&& self.places == unforgotten(table, self.places)
+        &&& self.bindings == unforgotten_bindings(table, self.bindings)
+    }
+
+    /// Every command that executed and isn't forgotten yet is in the queue, or
+    /// owed to a sweep.
+    pub open spec fn awaits_executed(self, table: Table) -> bool {
+        forall|c: CommandId| #[trigger]
+            table.executed(c) && !table.is_forgotten(c) ==> awaited(self.ledger).contains(c)
+    }
+
+    pub proof fn lemma_none_forgotten(self, table: Table, after: HistoryView<P>)
+        requires
+            self.sweeps_to(table, after),
+        ensures
+            after.none_forgotten(table),
+    {
+        reveal(HistoryView::none_forgotten);
+        assert(after.ledger.rows =~= unforgotten(table, after.ledger.rows));
+        assert(after.ledger.bare =~= unforgotten(table, after.ledger.bare));
+        assert(after.payloads =~= unforgotten(table, after.payloads));
+        assert(after.served =~= unforgotten_set(table, after.served));
+        assert(after.votes =~= unforgotten(table, after.votes));
+        assert(after.places =~= unforgotten(table, after.places));
+        assert(after.bindings =~= unforgotten_bindings(table, after.bindings));
+    }
+
+    /// So what is kept is bounded.
+    pub proof fn lemma_bounded(self, table: Table)
+        requires
+            self.none_forgotten(table),
+            self.awaits_executed(table),
+            bindings_found(self.bindings, self.ledger.bare, self.payloads),
+        ensures
+            self.bounded(table),
+    {
+        reveal(HistoryView::none_forgotten);
+        reveal(HistoryView::waits);
     }
 
     pub proof fn lemma_forget(self, table: Table, c: CommandId, waiting: Set<CommandId>)
@@ -526,15 +573,25 @@ impl<P> HistoryView<P> {
         reveal(HistoryView::waits);
     }
 
-    pub proof fn lemma_sweep(self, table: Table, after: HistoryView<P>, waiting: Set<CommandId>)
+    pub proof fn lemma_sweep(self, table: Table, after: HistoryView<P>)
         requires
             self.sweeps_to(table, after),
         ensures
             self.keeps_unforgotten(table, after),
-            self.waits(table, waiting) ==> after.bounded(table),
+            self.bounded(table) ==> after.bounded(table),
     {
         reveal(HistoryView::keeps_unforgotten);
         reveal(HistoryView::waits);
+        let p = |c: CommandId| !table.is_forgotten(c);
+        assert forall|c: CommandId| #[trigger]
+            awaited(self.ledger).contains(c) && !table.is_forgotten(c) implies awaited(
+            after.ledger,
+        ).contains(c) by {
+            if self.ledger.owed.contains(c) {
+                let i = choose|i: int| 0 <= i < self.ledger.owed.len() && self.ledger.owed[i] == c;
+                self.ledger.owed.lemma_filter_contains(p, i);
+            }
+        }
     }
 
     pub proof fn lemma_keeps_all(self, table: Table, after: HistoryView<P>)
@@ -614,7 +671,7 @@ pub proof fn lemma_taken_waits(
 
 impl<P> HistoryView<P> {
     /// Between this and `after`, history was dropped of forgotten commands
-    /// alone, no batch in flight was touched, and what is kept of forgotten
+    /// alone, no batch in flight was touched, and what is kept of executed
     /// commands is bounded if it was.
     #[verifier::opaque]
     pub open spec fn only_forgets(self, table: Table, after: HistoryView<P>) -> bool {
@@ -631,6 +688,43 @@ impl<P> HistoryView<P> {
     {
         reveal(HistoryView::only_forgets);
         self.lemma_keeps_on(table, then, after);
+    }
+
+    /// `c` executed since, and nothing else did. History was dropped as
+    /// `only_forgets` says, and what is kept of executed commands is bounded
+    /// if it was but for `c`.
+    #[verifier::opaque]
+    pub open spec fn forgets_after(
+        self,
+        table: Table,
+        c: CommandId,
+        after: HistoryView<P>,
+    ) -> bool {
+        &&& self.keeps_unforgotten(table, after)
+        &&& self.waits(table, awaited(self.ledger).insert(c)) ==> after.bounded(table)
+    }
+
+    /// `c` executed and is queued.
+    pub proof fn lemma_executed(
+        self,
+        table: Table,
+        c: CommandId,
+        counted: HistoryView<P>,
+        after: HistoryView<P>,
+    )
+        requires
+            counted == (HistoryView { ledger: counted.ledger, ..self }),
+            counted.ledger == self.ledger.execute(c),
+            counted.only_forgets(table, after),
+        ensures
+            self.forgets_after(table, c, after),
+    {
+        reveal(HistoryView::only_forgets);
+        reveal(HistoryView::forgets_after);
+        self.lemma_keeps_all(table, counted);
+        self.lemma_keeps_on(table, counted, after);
+        lemma_push_to_set(self.ledger.queue, c);
+        assert(awaited(counted.ledger) =~= awaited(self.ledger).insert(c));
     }
 
     /// The ledger counts something, or queues one command more.
@@ -659,7 +753,7 @@ impl<P> HistoryView<P> {
             self.only_forgets(table, after),
     {
         reveal(HistoryView::only_forgets);
-        self.lemma_sweep(table, after, awaited(self.ledger));
+        self.lemma_sweep(table, after);
     }
 
     /// The first `i` of the commands `gone` from the queue are forgotten, and

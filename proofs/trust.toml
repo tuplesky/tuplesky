@@ -530,9 +530,10 @@ why = "each asks for the table's invariant, or the part of it that a reader need
 [[trust]]
 file = "crates/coord-consensus/src/commands.rs"
 kind = "precondition"
-why = "beside the invariant: that the table has room for one more record, whose number is a `u32`; that a command is not started or expected again once it is history, which the leader and the follower ask `phase_of` or `retired` for first; that a command names no key twice, and every caller names just the one conservative key; and that a cursor's set is one the standard library made"
+why = "beside the invariant: that the table has room for one more record, whose number is a `u32`; that a command is not started or expected again once it is history, which the leader and the follower ask `phase_of` or `retired` for first; that a command names no key twice, and every caller names just the one conservative key; that a cursor's set is one the standard library made; and that a question asked of the records can be asked of any, which a closure that does not panic can answer"
 
 [trust.requires]
+"CommandTable::commands_where" = "self.inv(), forall|record: CommandRecord| #[trigger] wanted.requires((&record,))"
 "CommandTable::expect_beyond_capacity" = "old(self).inv(), old(self)@.has_room(), !old(self)@.history.contains(command)"
 "CommandTable::expect" = "old(self).inv(), old(self)@.has_room(), !old(self)@.history.contains(command)"
 "CommandTable::initialize" = "old(self).inv(), old(self)@.has_room(), !old(self)@.history.contains(command), distinct(keys@)"
@@ -611,6 +612,7 @@ why = "each asks for the ledger's invariant, which `new` and `restore` establish
 "DurableLedger::len" = "self.inv()"
 "DurableLedger::is_empty" = "self.inv()"
 "DurableLedger::executed" = "old(self).inv()"
+"DurableLedger::queue" = "old(self).inv()"
 "DurableLedger::forget" = "old(self).inv()"
 "DurableLedger::bound_bare" = "old(self).inv()"
 "DurableLedger::unbind_bare" = "old(self).inv()"
@@ -695,8 +697,12 @@ carries_nothing = "btree_map_inv(pending)"
 awaits_named_facts = "table.inv(), btree_map_inv(named_facts)"
 "History::forget" = "old(self).inv(), waiting.inv()"
 "History::sweep" = "old(self).inv(), waiting.inv()"
+"History::adopted_without_payload" = "self.inv(), table.inv()"
 "History::note_sync" = "old(self).inv(), waiting.inv()"
 "History::note_sync_all" = "old(self).inv(), waiting.inv()"
+"History::serve_payloads" = "old(self).inv()"
+"History::adopt_accepted" = "old(self).inv(), table.inv(), old(self).adopted@ == Map::<CommandId, (u64, bool)>::empty()"
+"History::note_lacking" = "old(self).inv(), waiting.inv()"
 
 [[trust]]
 file = "crates/coord-consensus/src/leader/history/proof.rs"
@@ -709,6 +715,21 @@ file = "crates/coord-consensus/src/follower/history/proof.rs"
 kind = "external_type_specification"
 names = ["HeldProposal"]
 why = "a held proposal, as it is declared"
+
+[[trust]]
+file = "crates/coord-consensus/src/follower/restart.rs"
+kind = "precondition"
+why = "the invariants of the table, the ledger and the history, that the ordered collections are ones the standard library made, and that the table has room for a placeholder of each entry of the selection, whose number is a `u32`: a selection has at most `MAX_REPORT_ENTRIES`. The follower calls these before it boots, with its own fields. `theorem_restart_forgets_only_past` asks two more things of the executed identities read, which are coord-storage's to give: each is there once, and every row at EXECUTED has one"
+
+[trust.requires]
+restored_history = "ledger.inv(), btree_map_inv(&payloads), table.inv()"
+undecided_records = "table.inv()"
+committed_records = "table.inv()"
+named_facts = "btree_map_inv(&decision.entries)"
+entries_to_install = "old(table).inv(), btree_map_inv(&decision.entries), old(table)@.records.len() + decision.entries@.len() <= u32::MAX"
+restore_executions = "old(table).inv(), old(history).inv(), btree_map_inv(old(sync_pending)), btree_map_inv(held), btree_map_inv(kept), btree_map_inv(named_facts)"
+restore_nothings = "old(table).inv(), old(history).inv(), btree_map_inv(sync_pending), btree_map_inv(held), btree_map_inv(kept), btree_map_inv(named_facts)"
+restore_payloads = "old(history).inv(), waiting.inv()"
 
 [[trust]]
 file = "crates/coord-journal-api/src/frontier/proof.rs"

@@ -32,6 +32,7 @@ bounded checks beside them, with Kani, are in [kani.md](kani.md).
 | [`commands/proof.rs`](../crates/coord-consensus/src/commands/proof.rs) | What the command table is, what each operation makes of it, and what holds over a run of them; [`index.rs`](../crates/coord-consensus/src/index.rs) is what they assume of its maps. |
 | [`summary/proof.rs`](../crates/coord-consensus/src/summary/proof.rs) | What the ledger of durable records says, the batches in flight included, and which record of a command wins. |
 | [`forgetting/proof.rs`](../crates/coord-consensus/src/forgetting/proof.rs) | What a machine may drop of a command's history, and when. The leader's and the follower's own parts are in [`leader/history/proof.rs`](../crates/coord-consensus/src/leader/history/proof.rs) and [`follower/history/proof.rs`](../crates/coord-consensus/src/follower/history/proof.rs). |
+| [`follower/restart/proof.rs`](../crates/coord-consensus/src/follower/restart/proof.rs) | What a follower rebuilds from its rows is what they say. |
 
 ## What is proved of the identifiers
 
@@ -476,10 +477,12 @@ says which ledger it leaves, the batches in flight included.
   with a capacity of others durable after it, if the command has a place in the
   order of the executions and the machine told the table the truth about what is
   durable.
-- **What is kept is bounded.** If each forgotten command that one of those is kept
-  of waits in the queue or is owed to a sweep, and each binding is found by its
-  command's payload or by the key noted for it (`bindings_found`), that is so
-  afterwards.
+- **What is kept is bounded.** If something is kept only of executed commands that
+  wait in the queue or are owed to a sweep, and of the one that just executed, that
+  is so afterwards, without the exception. So it holds from one execution to the
+  next, if the machine keeps nothing new of a command that executed before. It also
+  asks that each binding is found by its command's payload or by the key noted for
+  it (`bindings_found`), and leaves it so.
 - **It keeps up.** Each execution takes the forgotten commands off the front of
   the queue, up to the first that isn't forgotten and four at most. If the queue is
   then past its bound, it lets the first ones go, and they are owed to a sweep,
@@ -507,9 +510,54 @@ Not covered:
   that the position in the learner's fence is the durable one, is theirs to show.
   The debug check `check_forgetting` samples the first two at run time, every 64
   executions: it walks what is kept, and each binding, for one that breaks them.
-- **What of a ledger is read at restart**: `restore` and `executed_before`, and the
-  walks `records` and `in_flight`. Restart is the next part of the task.
+- **The walks of a ledger** `records` and `in_flight`.
 - **The pages of a report** (`paginate`, `ReportAssembler`) and their digests.
+
+## What is proved of a restart
+
+A follower starts again from its durable rows: the records, the payloads, the
+Sync rows and the executed identities in the order they executed. The functions
+in `follower/restart.rs` make its table and its history of them, and each one's
+contract says what of.
+
+- **The ledger and the history.** The ledger has the last row read of each
+  command. As adopted counts every command at ACCEPT or past it. A payload is
+  served, and its retry key is bound to the command that the table holds furthest
+  along, or to none if two are equally far.
+- **The selection to resume.** The entries that wait to be installed are exactly
+  those of the selection of the last Sync whose commands are short of COMMIT, and
+  each of them has a record or a placeholder. So a restart between a Sync's marker
+  and its last entry doesn't take it for installed. If a promise is not
+  synchronized yet, the cut that its Sync is owed is every undecided record.
+- **The executions.** Every executed identity is marked, in that order, before any
+  is retired. Then each is history, the last of them is the last command executed,
+  and one decided as nothing still reads so. Every other command is as it was, and so
+  is what the next command on each key depends on (#99). What was adopted keeps its
+  sequence number and whether it is durable, and an executed command whose record was
+  read is adopted as durable. What the table forgets is swept, and what it doesn't is
+  queued in that order, so what is kept stays bounded from the first execution on.
+  That asks that every row at EXECUTED has an executed identity.
+- **S8 across a restart** (`theorem_restart_forgets_only_past`). A restart forgets a
+  command only if at least a capacity of others executed after it. The theorem has
+  three premises: the table was made of the rows and nothing else, each command is
+  among the executed identities once, and every row at EXECUTED is of one of them.
+- **The payloads read last.** Those of forgotten commands, and of commands that the
+  table doesn't know, are left out. The keys of the others, and of the payloads they
+  replace, are bound again as above. Every other key stays as it was, so reading no
+  rows changes nothing (`lemma_no_rows_change_nothing`). A decided nothing doesn't read as lacking its payload.
+
+Not covered:
+
+- **That the rows are what the replica wrote**, that they include every executed
+  identity, and what the bounded read of them leaves out (task-d116): coord-storage's.
+- **How `Follower` puts these together**: `recover_with_syncs`, `resume_sync` and the
+  three `restore_` functions call them, once each and in this order, and set the
+  learner to the last executed position.
+- **Which retired commands a table keeps longest**: its last retired ones and its
+  tombstones are each `retire`'s to say, one command at a time. They only delay when
+  a command is forgotten.
+- **The promise, the seal and the ballots**: `ballot/proof.rs` has what
+  `BallotState::recover_sealed` makes of them.
 
 ## What is proved of the journal's frontiers
 

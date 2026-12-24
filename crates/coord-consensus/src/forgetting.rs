@@ -19,6 +19,8 @@ use vstd::prelude::*;
 use crate::commands::CommandTable;
 use crate::index::{CommandMap, keep_in_map, keep_in_set};
 use crate::learner::Learner;
+#[cfg(debug_assertions)]
+use crate::phase::Phase;
 use crate::recovery::ReportEntry;
 use crate::rows::PayloadRecordV1;
 use crate::summary::DurableLedger;
@@ -593,11 +595,10 @@ pub fn sweep_due(ledger: &mut DurableLedger, table: &CommandTable, threshold: us
     owed || ledger.sweep_due(threshold)
 }
 
-/// A command of which something is kept, and what, that the table has
-/// forgotten and that is neither queued nor owed to a sweep: what the
-/// proofs show there is none of after a step if there was none before
-/// (debug checks). `places` is a leader's proposals, a follower's
-/// adoptions.
+/// A command of which something is kept, and what, that executed and is
+/// neither queued nor owed to a sweep: what the proofs show there is none
+/// of after a step if there was none before (debug checks). `places` is a
+/// leader's proposals, a follower's adoptions.
 #[cfg(debug_assertions)]
 pub fn stray<P>(
     ledger: &DurableLedger,
@@ -609,8 +610,9 @@ pub fn stray<P>(
     table: &CommandTable,
 ) -> Option<(&'static str, CommandId)> {
     let queued = ledger.forget_queued();
-    let stray =
-        |c: &&CommandId| table.forgotten(c) && !queued.contains(*c) && !ledger.sweep_owes(c);
+    let stray = |c: &&CommandId| {
+        table.phase_of(c) == Some(Phase::Executed) && !queued.contains(*c) && !ledger.sweep_owes(c)
+    };
     let ledger = ledger.commands_kept().find(stray);
     let payload = payloads.keys().find(stray);
     [
