@@ -2811,11 +2811,11 @@ impl Follower {
         self.sync_demoted = demoted.into_iter().map(|(c, _)| c).collect();
         self.sync_released = released;
         self.sync_barrier = Some((barrier, decision));
-        return alloc::vec![Effect::Persist(PersistBatch {
+        alloc::vec![Effect::Persist(PersistBatch {
             barrier,
             base: None,
             updates,
-        })];
+        })]
     }
 
     /// Activate `decision`'s ballot: its fast set, its entries, and the

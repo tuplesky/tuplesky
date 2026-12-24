@@ -413,10 +413,7 @@ fn committed_entry(command: &CommandId, record: &CommandRecord) -> SyncEntry {
         deps: copied_deps(&record.deps),
         path: record.path,
         paths: copied_paths(&record.paths),
-        seqnum: match record.synced_seq {
-            Some(seqnum) => seqnum,
-            None => 0,
-        },
+        seqnum: record.synced_seq.unwrap_or(0),
         admission: record.payload,
     }
 }
@@ -1583,6 +1580,10 @@ impl Waiters {
             forall|b: CommandId, c: CommandId| #[trigger] final(self).holds(b, c)
                 <==> old(self).holds(b, c) || b == blocker && c == command,
     ))]
+    #[expect(
+        clippy::manual_unwrap_or_default,
+        reason = "vstd has no contract for `unwrap_or_default` of a set"
+    )]
     pub(super) fn wait(&mut self, blocker: CommandId, command: CommandId) {
         let mut waiting = match self.under.remove(&blocker) {
             Some(waiting) => waiting,
