@@ -12425,6 +12425,60 @@ fn a_nothing_sync_entry_over_a_commit_under_facts_stops() {
     );
 }
 
+/// A committed entry is installed committed, whichever order the payloads
+/// arrive in (task-d139). A voter holding `d` accepted under other facts than
+/// the Sync names waits for its payload, and `c`, committed after `d`, was
+/// installed over the acceptance meanwhile: its commit was refused, since `d`
+/// was not committed yet, and nothing committed it again when `d` was. The
+/// leader proposes no command that it executed, so `c` and everything after
+/// it waited for catch-up.
+#[test]
+fn a_committed_entry_waits_for_the_commit_of_an_entry_it_depends_on() {
+    let mut cluster = Cluster::new(3);
+    let d = cluster.admit_at(1, 1, &[1]);
+    let c = cluster.admit_at(2, 1, &[1]);
+    let payloads: BTreeMap<_, _> = payload_rows(&cluster.nodes[1].storage).into_iter().collect();
+    install_sync_reproposing(
+        &mut cluster,
+        ballot(1, 2),
+        vec![sync_entry(
+            d,
+            Phase::Accept,
+            coord_consensus::NOTHING_ADMISSION,
+        )],
+        BTreeSet::from([c]),
+    );
+    let mut after = sync_entry(c, Phase::Commit, payloads[&c].admission_digest());
+    after.deps = vec![d];
+    install_sync(
+        &mut cluster,
+        ballot(2, 2),
+        vec![
+            sync_entry(d, Phase::Commit, payloads[&d].admission_digest()),
+            after,
+        ],
+    );
+    let phase = |cluster: &Cluster, x| cluster.nodes[1].follower().table().phase_of(x);
+    assert!(
+        phase(&cluster, &d) < Some(Phase::Commit),
+        "its payload is missing"
+    );
+    let effects = cluster.nodes[1].step(peer_event(
+        r(2),
+        ProtocolMessage::PayloadResponse {
+            command: d,
+            payload: payloads[&d].clone(),
+        },
+    ));
+    cluster.handle(1, effects);
+    assert!(phase(&cluster, &d) >= Some(Phase::Commit));
+    assert!(
+        phase(&cluster, &c) >= Some(Phase::Commit),
+        "{:?}",
+        phase(&cluster, &c)
+    );
+}
+
 /// A proposal of `d` under `admission` from the leader of `b`, with no
 /// order.
 fn propose(cluster: &mut Cluster, b: Ballot, d: CommandId, admission: Digest32) {
