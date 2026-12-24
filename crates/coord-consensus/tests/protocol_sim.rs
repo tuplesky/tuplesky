@@ -6411,7 +6411,7 @@ fn seed_2971_decides_both_shapes_as_nothing_at_five_voters_and_the_survivors_lea
     // The selection counter's positive control (Astra on #337): the
     // selection that leads decides `753c` as a re-proposal and marks the
     // adopted `c03a` and `cf3d`, three in all, which the zero of seeds
-    // 880 and 9857 is read against.
+    // 880 and 10776 is read against.
     assert!(
         gone.nothing_selected >= 3,
         "not every selected nothing counted: {gone:?}"
@@ -7564,7 +7564,7 @@ fn a_selection_is_superseded_only_by_a_quorum_of_durable_later_promises() {
     );
 }
 
-/// Seeds 880 and 9857 (row 10, three voters, task-d119's targeted
+/// Seeds 880 and 10776 (row 10, three voters, task-d119's targeted
 /// schedule, no catch-up): without the rule each gives a campaign up as
 /// `Behind` on a command no voter executed. With the rule neither gives
 /// up, and neither decides a nothing (lead on #336): where its selection
@@ -7572,7 +7572,7 @@ fn a_selection_is_superseded_only_by_a_quorum_of_durable_later_promises() {
 /// task-d120's bound for the payload's holders, and the command commits
 /// with its payload. No selection that leads decides a nothing.
 #[test]
-fn seeds_880_and_9857_lead_under_the_rule_where_they_gave_up_as_behind() {
+fn seeds_880_and_10776_lead_under_the_rule_where_they_gave_up_as_behind() {
     let knobs = |rule: bool| Knobs {
         peer_ack_loss: 750_000,
         hold: 160_000,
@@ -7581,7 +7581,7 @@ fn seeds_880_and_9857_lead_under_the_rule_where_they_gave_up_as_behind() {
         decide_nothing: Some(rule),
         ..Knobs::row(10)
     };
-    for seed in [880, 9857] {
+    for seed in [880, 10776] {
         let ruled = run_knobs(3, knobs(true), seed, Some(false)).unwrap();
         assert_eq!(ruled.behind, 0, "seed {seed}: {ruled:?}");
         assert!(ruled.healed, "seed {seed}: {ruled:?}");

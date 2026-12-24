@@ -1267,6 +1267,96 @@ pub(in crate::leader) proof fn lemma_chain_starts(
     }
 }
 
+/// `lemma_chain_fresh` where the selection is whole.
+proof fn lemma_chain_fresh_whole(
+    on: Taking,
+    after: Map<CommandId, CommandId>,
+    read: Read,
+    order: Seq<CommandId>,
+    chain: Seq<Reproposal>,
+    last: Seq<CommandId>,
+    fresh: Set<CommandId>,
+    settled: Set<CommandId>,
+    made: Reproposal,
+)
+    requires
+        is_read(on, after, read),
+        is_order(on.entries(), order),
+        is_chain(on, after, read, chain, last, fresh, settled),
+        on.gives(made),
+        on.is_fresh(made),
+        !fresh.contains(made.command),
+        made.deps@ == last,
+        on.whole(),
+    ensures
+        ({
+            let (more, at) = (chain.push(made), read.at_once@.len() as int);
+            &&& forall|i: int|
+                0 <= i < more.len() ==> proposed_before(
+                    on,
+                    read.at_once@ + more,
+                    (#[trigger] more[i]).deps@,
+                    at + i,
+                )
+            &&& forall|i: int|
+                0 <= i < more.len() && on.is_fresh(#[trigger] more[i]) ==> are_of(
+                    on,
+                    read.at_once@,
+                    more,
+                    more[i].deps@,
+                    i,
+                )
+            &&& are_of(on, read.at_once@, more, seq![made.command], more.len() as int)
+        }),
+{
+    let c = made.command;
+    let (more, next) = (chain.push(made), seq![c]);
+    let (at_once, at, n) = (read.at_once@, read.at_once@.len() as int, chain.len() as int);
+    let (all, before) = (at_once + more, at_once + chain);
+    assert(commands(more) =~= commands(chain).push(c));
+    assert(commands(all) =~= commands(before).push(c));
+    lemma_listed_push(commands(chain), c);
+    lemma_contains_both(at_once, chain);
+    assert(commands(more)[n] == c);
+    assert forall|i: int| 0 <= i < more.len() implies proposed_before(
+        on,
+        all,
+        (#[trigger] more[i]).deps@,
+        at + i,
+    ) by {
+        if i < n {
+            assert(more[i] == chain[i]);
+            assert(commands(all).take(at + i) =~= commands(before).take(at + i));
+            assert(proposed_before(on, before, chain[i].deps@, at + i));
+        } else {
+            assert(commands(all).take(at + n) =~= commands(before));
+            assert forall|d: CommandId| #[trigger]
+                last.contains(d) && on.proposes(d) implies commands(before).contains(d) by {
+                if on.comes_first(at_once, d) {
+                    lemma_first_is_proposed(on, after, read, order, d);
+                } else {
+                    assert(commands(chain).take(n) =~= commands(chain));
+                }
+            }
+        }
+    }
+    assert forall|i: int| 0 <= i < more.len() && on.is_fresh(#[trigger] more[i]) implies are_of(
+        on,
+        at_once,
+        more,
+        more[i].deps@,
+        i,
+    ) by {
+        assert(commands(more).take(i) =~= commands(chain).take(i));
+        if i < n {
+            assert(more[i] == chain[i]);
+            assert(are_of(on, at_once, chain, chain[i].deps@, i));
+        }
+    }
+    assert(commands(more).take(n + 1) =~= commands(more));
+    assert(are_of(on, at_once, more, next, n + 1));
+}
+
 pub(in crate::leader) proof fn lemma_chain_fresh(
     on: Taking,
     after: Map<CommandId, CommandId>,
@@ -1385,43 +1475,7 @@ pub(in crate::leader) proof fn lemma_chain_fresh(
         }
     }
     if on.whole() {
-        assert forall|i: int| 0 <= i < more.len() implies proposed_before(
-            on,
-            all,
-            (#[trigger] more[i]).deps@,
-            at + i,
-        ) by {
-            if i < n {
-                assert(more[i] == chain[i]);
-                assert(commands(all).take(at + i) =~= commands(before).take(at + i));
-                assert(proposed_before(on, before, chain[i].deps@, at + i));
-            } else {
-                assert(commands(all).take(at + n) =~= commands(before));
-                assert forall|d: CommandId| #[trigger]
-                    last.contains(d) && on.proposes(d) implies commands(before).contains(d) by {
-                    if on.comes_first(at_once, d) {
-                        lemma_first_is_proposed(on, after, read, order, d);
-                    } else {
-                        assert(commands(chain).take(n) =~= commands(chain));
-                    }
-                }
-            }
-        }
-        assert forall|i: int| 0 <= i < more.len() && on.is_fresh(#[trigger] more[i]) implies are_of(
-            on,
-            at_once,
-            more,
-            more[i].deps@,
-            i,
-        ) by {
-            assert(commands(more).take(i) =~= commands(chain).take(i));
-            if i < n {
-                assert(more[i] == chain[i]);
-                assert(are_of(on, at_once, chain, chain[i].deps@, i));
-            }
-        }
-        assert(commands(more).take(n + 1) =~= commands(more));
-        assert(are_of(on, at_once, more, next, n + 1));
+        lemma_chain_fresh_whole(on, after, read, order, chain, last, fresh, settled, made);
     }
 }
 
