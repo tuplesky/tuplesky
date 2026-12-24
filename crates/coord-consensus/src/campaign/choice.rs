@@ -4,7 +4,6 @@
 //! Until the decision is submitted for binding it may be dropped and made
 //! again. From then on it never changes, and it is published only once its
 //! binding is durable.
-
 use alloc::collections::BTreeSet;
 use alloc::vec::Vec;
 

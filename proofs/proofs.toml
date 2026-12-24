@@ -57,8 +57,14 @@ measured = [
     { file = "crates/coord-consensus/src/commands.rs", unproved = [] },
     { file = "crates/coord-consensus/src/commands/proof.rs" },
     { file = "crates/coord-consensus/src/index.rs" },
-    { file = "crates/coord-consensus/src/summary.rs", unproved = ["MAX_REPORT_PAGES", "MAX_PAGE_ENTRIES", "MAX_PAGE_ASK", "ServedReport", "ReportPage", "report_digest", "page_digest", "PageError", "paginate", "ReportAssembler", "HistoryMaps"] },
+    { file = "crates/coord-consensus/src/summary.rs", unproved = ["HistoryMaps"] },
     { file = "crates/coord-consensus/src/summary/proof.rs" },
+    { file = "crates/coord-consensus/src/summary/pages.rs", unproved = ["ServedReport", "ReportPage", "PageError", "report_digest", "page_digest", "paginate", "verifies"] },
+    { file = "crates/coord-consensus/src/summary/pages/proof.rs" },
+    { file = "crates/coord-consensus/src/campaign/answers.rs" },
+    { file = "crates/coord-consensus/src/campaign/picking.rs" },
+    { file = "crates/coord-consensus/src/campaign/choice.rs" },
+    { file = "crates/coord-consensus/src/campaign/proof.rs" },
     { file = "crates/coord-consensus/src/forgetting.rs", unproved = [] },
     { file = "crates/coord-consensus/src/forgetting/proof.rs" },
     { file = "crates/coord-consensus/src/leader/history.rs", unproved = [] },
@@ -1747,6 +1753,487 @@ file = "catch_up.rs"
 old = "    let _committed = table.commit(command);"
 new = "    let _committed = Ok::<(), crate::phase::GuardViolation>(());"
 fails = ["catch_up::install_decided"]
+
+# Campaigns (task-26, task-d121): the reports that count, and the one decision.
+
+[[mutant]]
+name = "report-page-of-another-store"
+what = "pages of two reports of one voter are put together"
+crate = "coord-consensus"
+file = "summary/pages.rs"
+old = """
+            && transfer.snapshot == page.snapshot
+            && transfer.store == page.store;"""
+new = "            && transfer.snapshot == page.snapshot;"
+fails = ["summary::pages::ReportAssembler::take"]
+
+[[mutant]]
+name = "report-page-replaced"
+what = "a page that differs from the one held at its number is taken as the same"
+crate = "coord-consensus"
+file = "summary/pages.rs"
+old = "                Some(held) => held.digest == page.digest,"
+new = "                Some(_) => true,"
+fails = ["summary::pages::ReportAssembler::take"]
+
+[[mutant]]
+name = "report-page-unverified"
+what = "a page that is not what its digest says is held"
+crate = "coord-consensus"
+file = "summary/pages.rs"
+old = """
+        if !verified {
+            return Err(PageError::Corrupt);
+        }
+"""
+new = ""
+fails = ["summary::pages::ReportAssembler::take"]
+
+[[mutant]]
+name = "report-page-past-its-total"
+what = "a page numbered past the pages there are is held"
+crate = "coord-consensus"
+file = "summary/pages.rs"
+old = "page.total == 0 || page.page >= page.total"
+new = "page.total == 0 || page.page > page.total"
+fails = ["summary::pages::ReportAssembler::take"]
+
+[[mutant]]
+name = "report-past-the-bound-held"
+what = "a report of more pages than the bound is held"
+crate = "coord-consensus"
+file = "summary/pages.rs"
+old = """
+            self.past_bound.insert(page.replica, page.total);
+            return Err(PageError::PastBound);
+"""
+new = "            self.past_bound.insert(page.replica, page.total);\n"
+fails = ["summary::pages::ReportAssembler::take"]
+
+[[mutant]]
+name = "report-bound-by-a-forged-page"
+what = "a page that does not verify makes its voter one past the bound"
+crate = "coord-consensus"
+file = "summary/pages.rs"
+old = """
+            if !verified {
+                return Err(PageError::OutOfBounds);
+            }
+"""
+new = ""
+fails = ["summary::pages::ReportAssembler::take"]
+
+[[mutant]]
+name = "report-with-a-page-missing"
+what = "a report with a page missing is put together"
+crate = "coord-consensus"
+file = "summary/pages.rs"
+old = """
+            if transfer.pages.len() == transfer.total as usize {
+                let report"""
+new = """
+            if transfer.pages.len() + 1 >= transfer.total as usize {
+                let report"""
+fails = ["summary::pages::ReportAssembler::assembled"]
+
+[[mutant]]
+name = "report-not-the-one-claimed"
+what = "a report counts that is not the one its pages claim"
+crate = "coord-consensus"
+file = "summary/pages.rs"
+old = "                if claimed {\n"
+new = "                if claimed || true {\n"
+fails = ["summary::pages::ReportAssembler::assembled"]
+
+[[mutant]]
+name = "report-last-page-never-asked"
+what = "the last page of a report is never asked for again"
+crate = "coord-consensus"
+file = "summary/pages.rs"
+old = """
+        while page < transfer.total {
+            #[cfg(verus_keep_ghost)]
+            proof_decl! {
+                let ghost before = missing@;"""
+new = """
+        while page + 1 < transfer.total {
+            #[cfg(verus_keep_ghost)]
+            proof_decl! {
+                let ghost before = missing@;"""
+fails = ["summary::pages::ReportAssembler::missing"]
+
+[[mutant]]
+name = "promise-from-a-second-store"
+what = "a second promise from another store takes the place of the first"
+crate = "coord-consensus"
+file = "campaign/answers.rs"
+old = """
+            if *known != store {
+                return;
+            }
+"""
+new = "            let _ = known;\n"
+fails = ["campaign::answers::Answers::promise"]
+
+[[mutant]]
+name = "promise-of-a-stranger"
+what = "a replica that is no voter promises"
+crate = "coord-consensus"
+file = "campaign/answers.rs"
+old = """
+        if !self.config.is_voter(&replica) {
+            return;
+        }
+"""
+new = ""
+fails = ["campaign::answers::Answers::promise"]
+
+[[mutant]]
+name = "promise-renames-its-incarnation"
+what = "a later incarnation takes the place of the one that promised"
+crate = "coord-consensus"
+file = "campaign/answers.rs"
+old = "        if from_it && !self.incarnations.contains_key(&peer.replica) {"
+new = "        if from_it {"
+fails = ["campaign::answers::Answers::promise_from"]
+
+[[mutant]]
+name = "page-of-the-candidate"
+what = "a page names the candidate itself, whose report comes in none"
+crate = "coord-consensus"
+file = "campaign/answers.rs"
+old = """
+        if page.replica == self.config.leader() {
+            return Err(PageError::Inconsistent);
+        }
+"""
+new = ""
+fails = ["campaign::answers::Answers::page"]
+
+[[mutant]]
+name = "page-from-another-store"
+what = "a page is taken from another store than the promise named"
+crate = "coord-consensus"
+file = "campaign/answers.rs"
+old = """
+            if *store != page.store {
+                return Err(PageError::Inconsistent);
+            }
+"""
+new = "            let _ = store;\n"
+fails = ["campaign::answers::Answers::page"]
+
+[[mutant]]
+name = "pages-asked-of-the-whole"
+what = "a voter whose report is whole is asked for its first pages"
+crate = "coord-consensus"
+file = "campaign/answers.rs"
+old = "                        if !missing.is_empty() {\n"
+new = "                        {\n"
+fails = ["campaign::answers::Answers::missing_pages"]
+
+[[mutant]]
+name = "pages-not-asked-of-the-silent"
+what = "a voter whose first page was lost is never asked"
+crate = "coord-consensus"
+file = "campaign/answers.rs"
+old = "                    None => asks.push((*replica, Vec::new())),"
+new = "                    None => {}"
+fails = ["campaign::answers::Answers::missing_pages"]
+
+[[mutant]]
+name = "promise-not-asked-again"
+what = "a voter that has not promised is not asked again"
+crate = "coord-consensus"
+file = "campaign/answers.rs"
+old = "            if *voter != me && !self.promised.contains(voter) {"
+new = "            if *voter != me && self.promised.contains(voter) {"
+fails = ["campaign::answers::Answers::unpromised"]
+
+[[mutant]]
+name = "report-without-a-promise"
+what = "the report of a voter that did not promise counts"
+crate = "coord-consensus"
+file = "campaign/answers.rs"
+old = """
+        if !self.promised.contains(replica) {
+            return false;
+        }
+"""
+new = ""
+fails = ["campaign::answers::Answers::is_counted"]
+
+[[mutant]]
+name = "report-from-another-store"
+what = "a report counts whose pages came from another store than the promise"
+crate = "coord-consensus"
+file = "campaign/answers.rs"
+old = "            (Some(promised), Some(sent)) => *promised == sent,"
+new = "            (Some(_), Some(_)) => true,"
+fails = ["campaign::answers::Answers::is_counted"]
+
+[[mutant]]
+name = "own-report-left-out"
+what = "the candidate selects without its own report"
+crate = "coord-consensus"
+file = "campaign/answers.rs"
+old = """
+        if let Some(own) = &self.own {
+            out.push(copy_of(own));
+        }
+"""
+new = ""
+fails = ["campaign::answers::Answers::reports"]
+
+[[mutant]]
+name = "refused-counted-twice"
+what = "a voter counts as having answered twice, by its report and past the bound"
+crate = "coord-consensus"
+file = "campaign/answers.rs"
+old = """
+                if !is_reported(reports, *replica) {
+                    out.push((*replica, *pages));
+                }
+"""
+new = "                out.push((*replica, *pages));\n"
+fails = ["campaign::answers::Answers::past_bound"]
+
+[[mutant]]
+name = "everyone-one-short"
+what = "every voter counts as having answered while one has not"
+crate = "coord-consensus"
+file = "campaign/answers.rs"
+old = "        let everyone = answered >= self.config.voter_count();"
+new = "        let everyone = answered + 1 >= self.config.voter_count();"
+fails = ["campaign::answers::Answers::select"]
+
+[[mutant]]
+name = "store-counted-of-a-set-aside"
+what = "the Sync names no store that its reports came from"
+crate = "coord-consensus"
+file = "campaign/answers.rs"
+old = "                decision.counted = self.counted_stores(&from);"
+new = "                decision.counted = BTreeMap::new();"
+fails = ["campaign::answers::Answers::select"]
+
+[[mutant]]
+name = "own-report-past-the-limit"
+what = "a candidate whose own report is too large selects without it"
+crate = "coord-consensus"
+file = "campaign/picking.rs"
+old = """
+    if let Some(error) = oversize(&reports, terms.limit, Some(leader)) {
+        return (Picked::Refused(error), terms.waited_out);
+    }
+"""
+new = ""
+fails = ["campaign::picking::pick"]
+
+[[mutant]]
+name = "fails-while-a-voter-is-left"
+what = "a campaign fails on a large report while another voter may answer"
+crate = "coord-consensus"
+file = "campaign/picking.rs"
+old = "        Some(error) if everyone => (Picked::Refused(error), terms.waited_out),"
+new = "        Some(error) => (Picked::Refused(error), terms.waited_out),"
+fails = ["campaign::picking::pick"]
+
+[[mutant]]
+name = "large-report-kept"
+what = "a report past the limit is selected from"
+crate = "coord-consensus"
+file = "campaign/picking.rs"
+old = """
+        if report.entries.len() <= limit {
+            kept.push(report);
+        }
+"""
+new = "        kept.push(report);\n"
+fails = ["campaign::picking::within"]
+
+[[mutant]]
+name = "own-report-set-aside"
+what = "the candidate's own report is set aside"
+crate = "coord-consensus"
+file = "campaign/picking.rs"
+old = "        if replica != leader && held.len() > need {"
+new = "        if held.len() > need {"
+fails = ["campaign::picking::pick"]
+
+[[mutant]]
+name = "nothing-before-the-wait"
+what = "a command is decided as nothing while a voter that may hold its payload is waited for"
+crate = "coord-consensus"
+file = "campaign/picking.rs"
+old = "        let fire = ruled && waited_out && aside.is_empty();"
+new = "        let fire = ruled && aside.is_empty();"
+fails = ["campaign::picking::pick"]
+
+[[mutant]]
+name = "nothing-with-a-report-aside"
+what = "a command is decided as nothing with a report set aside"
+crate = "coord-consensus"
+file = "campaign/picking.rs"
+old = "        let fire = ruled && waited_out && aside.is_empty();"
+new = "        let fire = ruled && waited_out;"
+fails = ["campaign::picking::pick"]
+
+[[mutant]]
+name = "nothing-without-those-set-aside"
+what = "once every voter answered, the reports set aside stay so"
+crate = "coord-consensus"
+file = "campaign/picking.rs"
+old = "            restore(&mut held, &mut aside);\n"
+new = "            aside.clear();\n"
+fails = ["campaign::picking::pick"]
+
+[[mutant]]
+name = "waits-for-nobody"
+what = "a campaign waits for the other voters when every one has answered"
+crate = "coord-consensus"
+file = "campaign/picking.rs"
+old = """
+            if !everyone {
+                return (Picked::Waits(command), waited_out);
+            }
+"""
+new = """
+            if !everyone || held.len() > need {
+                return (Picked::Waits(command), waited_out);
+            }
+"""
+fails = ["campaign::picking::pick"]
+
+[[mutant]]
+name = "gives-up-early"
+what = "a campaign fails while a voter that may hold the payload has not answered"
+crate = "coord-consensus"
+file = "campaign/picking.rs"
+old = "        return if everyone {\n"
+new = "        return if everyone || ruled {\n"
+fails = ["campaign::picking::pick"]
+
+[[mutant]]
+name = "decides-again"
+what = "a second selection takes the place of the first"
+crate = "coord-consensus"
+file = "campaign/choice.rs"
+old = """
+        if self.decision.is_none() {
+            self.decision = Some(decision);
+            self.report_wait = None;
+        }
+"""
+new = """
+        self.decision = Some(decision);
+        self.report_wait = None;
+"""
+fails = ["campaign::choice::Choice::select"]
+
+[[mutant]]
+name = "drops-what-is-bound"
+what = "a decision submitted for binding is dropped to wait for reports"
+crate = "coord-consensus"
+file = "campaign/choice.rs"
+old = "        if self.report_wait_over || self.settled() || everyone {"
+new = "        if self.report_wait_over || self.durable || everyone {"
+fails = ["campaign::choice::Choice::wait_for_reports"]
+
+[[mutant]]
+name = "drops-what-was-bound-before"
+what = "a decision resumed after a crash is dropped"
+crate = "coord-consensus"
+file = "campaign/choice.rs"
+old = "        if self.report_wait_over || self.settled() {"
+new = "        if self.report_wait_over || self.bound.is_some() {"
+fails = ["campaign::choice::Choice::pass_report_wait"]
+
+[[mutant]]
+name = "waits-once-bound"
+what = "a decision submitted for binding waits for payload holders"
+crate = "coord-consensus"
+file = "campaign/choice.rs"
+old = "        if self.report_wait_over || self.report_wait.is_some() || self.settled() {"
+new = "        if self.report_wait_over || self.report_wait.is_some() {"
+fails = ["campaign::choice::Choice::wait_for_payload_holders"]
+
+[[mutant]]
+name = "waits-again"
+what = "the wait for the other voters runs a second time"
+crate = "coord-consensus"
+file = "campaign/choice.rs"
+old = "        if self.report_wait_over || self.report_wait.is_some() || self.settled() {"
+new = "        if self.report_wait.is_some() || self.settled() {"
+fails = ["campaign::choice::Choice::wait_for_payload_holders"]
+
+[[mutant]]
+name = "binds-twice"
+what = "a decision is submitted for binding a second time"
+crate = "coord-consensus"
+file = "campaign/choice.rs"
+old = "        if self.decision.is_some() && !self.settled() {"
+new = "        if self.decision.is_some() {"
+fails = ["campaign::choice::Choice::bind"]
+
+[[mutant]]
+name = "durable-by-any-barrier"
+what = "another barrier makes the binding durable"
+crate = "coord-consensus"
+file = "campaign/choice.rs"
+old = """
+            if bound == barrier {
+                self.durable = true;
+            }
+"""
+new = """
+            let _ = bound;
+            self.durable = true;
+"""
+fails = ["campaign::choice::Choice::on_durable"]
+
+[[mutant]]
+name = "published-before-durable"
+what = "a Sync is published before its binding is durable"
+crate = "coord-consensus"
+file = "campaign/choice.rs"
+old = """
+        if self.durable {
+            self.published = true;
+        }
+"""
+new = "        self.published = true;\n"
+fails = ["campaign::choice::Choice::publish"]
+
+[[mutant]]
+name = "commits-once-bound"
+what = "a decision submitted for binding is changed"
+crate = "coord-consensus"
+file = "campaign/choice.rs"
+old = """
+        if self.settled() {
+            return;
+        }
+        let Some(mut"""
+new = "        let Some(mut"
+fails = ["campaign::choice::Choice::commit_executed"]
+
+[[mutant]]
+name = "commits-under-other-dependencies"
+what = "an entry is committed under other dependencies than it executed with"
+crate = "coord-consensus"
+file = "campaign/choice.rs"
+old = "                    Some(Some(deps)) => same_deps(deps, &entry.deps),"
+new = "                    Some(Some(_)) => true,"
+fails = ["campaign::choice::Choice::commit_executed"]
+
+[[mutant]]
+name = "commits-only-the-retired"
+what = "an entry the candidate executed and still has is left below COMMIT"
+crate = "coord-consensus"
+file = "campaign/choice.rs"
+old = "                    Some(Some(deps)) => same_deps(deps, &entry.deps),"
+new = "                    Some(Some(_)) => false,"
+fails = ["campaign::choice::Choice::commit_executed"]
 
 # The floor (S6): one certified at a position, and recovery finds the highest.
 

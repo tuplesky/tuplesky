@@ -3,7 +3,6 @@
 //!
 //! A report counts only if its voter promised, and only from the store that
 //! promise came from.
-
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::vec::Vec;
 
@@ -662,10 +661,7 @@ impl Answers {
             forall|v: ReplicaId| #[trigger] r@.contains_key(v) ==>
                 Some(r@[v]) == self.store_named(v),
     ))]
-    pub(super) fn counted_stores(
-        &self,
-        reports: &[RecoveryReport],
-    ) -> BTreeMap<ReplicaId, CountedStore> {
+    fn counted_stores(&self, reports: &[RecoveryReport]) -> BTreeMap<ReplicaId, CountedStore> {
         let mut counted = BTreeMap::new();
         #[cfg_attr(verus_keep_ghost, verus_spec(iter =>
             invariant

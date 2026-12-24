@@ -1,6 +1,5 @@
 //! What a candidate selects from the reports it has read, and which of them it
 //! sets aside for it (task-12, task-20, task-d121).
-
 use alloc::vec::Vec;
 
 use coord_types::CommandId;

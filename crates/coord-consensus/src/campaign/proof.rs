@@ -393,7 +393,9 @@ impl Answers {
         }
         assert(named.no_duplicates());
         named.unique_seq_to_set();
-        assert forall|v: ReplicaId| named.to_set().contains(v) implies voters.contains(v) by {
+        assert forall|v: ReplicaId| #[trigger] named.to_set().contains(v) implies voters.contains(
+            v,
+        ) by {
             let k = choose|k: int| 0 <= k < named.len() && named[k] == v;
             if k < reports.len() {
                 assert(self.promised@.contains(reports[k].replica));
@@ -426,7 +428,8 @@ impl Answers {
             vstd::set_lib::lemma_subset_equality(named.to_set(), voters);
         }
         if self.everyone_answered(reports) {
-            assert forall|v: ReplicaId| voters.contains(v) implies named.to_set().contains(v) by {}
+            assert forall|v: ReplicaId| #[trigger]
+                voters.contains(v) implies named.to_set().contains(v) by {}
             vstd::set_lib::lemma_len_subset(voters, named.to_set());
         }
     }
