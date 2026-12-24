@@ -3217,10 +3217,17 @@ Another 1,266 lines in the same files, 19%, are not proved and don't need to be:
 
 **The leader's proposals (Dec 24).** What a leader proposed, with the indexes over it, is in `leader/proposals.rs`, and the walk that releases results is in `leader/release.rs`.
 - **One number is one proposal**, in a ballot, whatever is retried or forgotten in between.
-- **The commit frontier** covers only what is decided here and was made durable, and never goes back. A read that waits for the proposals before it sees all of them.
+- **The commit frontier** covers only commands that are decided here, and every proposal of them that is still kept is durable. It never goes back. A read that waits for the proposals before it sees all of them.
 - **A released result follows only decided proposals**, and the walk that releases them never has to start over.
 - **One fix.** A batch that the store rejected is presented again under the same number. Its facts came from the command's record, and a command that a new leader took over at COMMIT can execute and be retired while its batch is in flight. The proposal then went out again naming no facts. They now come from the proposal, and a test has the case.
-- **Size.** 1,771 lines of proof for 309 lines of code, 5.7 to one. 71 more lines of the files have no proof.
+- **Size.** 1,771 lines of proof for 307 lines of code, 5.8 to one. 73 more lines of the files have no proof.
+
+**A follower's adoption (Dec 24).** What a follower holds of its leader's proposals, when it adopts one and what it commits up to the leader's frontier are in `follower/adoption.rs`.
+- **What it commits, the leader had committed**, after the dependencies and by the facts that the leader proposed. This holds over a whole ballot, whatever order the messages come in.
+- **No held proposal is overlooked**, if the table notes each change that one waits for. A proposal is held only where it can be adopted later.
+- **One fix.** An adoption counted as durable once any batch with an adoption of the same command was. A batch of the ballot before could still be in flight when the command was adopted again, and the frontier then committed it here before its own row was on disk. The leader had committed it, so nothing was decided wrongly. Only the adoption's own batch counts now.
+- **A seed moved.** The pinned seed 2135 of task-d121 no longer reaches its moment with that fix. Seed 5156 reaches it with and without, and the two tests use it now.
+- **Size.** 1,464 lines of proof for 320 lines of code, 4.6 to one. 25 more lines of the file have no proof.
 
 **Review boundary:** Ring 2. No change to messages or rows, nor to what the machines emit beyond the fixes above.
 

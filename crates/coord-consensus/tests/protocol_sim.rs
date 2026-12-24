@@ -6231,7 +6231,7 @@ fn the_two_campaign_stops_heal_when_another_donor_serves_the_record() {
     }
 }
 
-/// Seed 2135's knobs (row 10), which the holders-gone tests share: the
+/// Seed 5156's knobs (row 10), which the holders-gone tests share: the
 /// voters holding the command a campaign gave up on are destroyed when
 /// `destroy`, and the moment is only marked otherwise
 /// ([`Knobs::holders_gone`]), with task-d121's rule set to `rule`.
@@ -6251,39 +6251,38 @@ fn holders_gone_knobs(destroy: bool, rule: bool) -> Knobs {
 /// command another depends on loses its storage for good. Row 10 at
 /// three voters under task-d119's targeted schedule (acknowledgements to
 /// followers lost three times in four, no catch-up, holds, campaigns and
-/// crashes as its runs set them), seed 2135. Every voter is down, and
-/// node 2 alone holds the command in its rows, when a
+/// crashes as its runs set them), seed 5156. Every voter is down, and
+/// node 0 alone holds the command in its rows, when a
 /// campaign is given up as `Behind` on it: a selection names it as a
-/// dependency and no report holds it. With node 2's storage destroyed,
+/// dependency and no report holds it. With node 0's storage destroyed,
 /// the two voters left are restarted three times more each while healing
 /// and neither ever leads: each campaign is given up as `Behind` on the
-/// same command, which nothing can bring back. With node 2's storage
+/// same command, which nothing can bring back. With node 0's storage
 /// only marked, the same run leads again. Task-d121 reads such a
 /// dependency as undecided, and then this run leads.
 ///
-/// The seed was found before task-d120, and it ran without the wait for
-/// unread reports, which then kept its campaign waiting while every
-/// holder was down, so the moment was never reached. On this head it
-/// reaches the moment with the wait on, as the wait ships, and the wait
-/// does not lead either (lead on #336): a destroyed holder never
-/// reports, so each wait ends at its bound and the campaign is given up
-/// as before.
+/// Task-d121 found it with seed 2135. That run no longer reaches the moment
+/// since task-d139 counts an adoption durable by its own batch only, and
+/// seed 5156 reaches it either way. The wait for unread reports (task-d120)
+/// is on, as it ships, and it does not lead either (lead on #336): a
+/// destroyed holder never reports, so each wait ends at its bound and the
+/// campaign is given up as before.
 #[test]
 fn a_dependency_whose_only_holder_is_destroyed_leaves_the_domain_without_a_leader() {
     // Without the rule, whatever the environment says.
     let knobs = |destroy| holders_gone_knobs(destroy, false);
     let run =
-        |destroy| run_knobs(3, knobs(destroy), 2135, Some(false)).unwrap_or_else(|e| panic!("{e}"));
+        |destroy| run_knobs(3, knobs(destroy), 5156, Some(false)).unwrap_or_else(|e| panic!("{e}"));
     let (gone, marked) = (run(true), run(false));
     let Some(on) = gone.gone_on else {
-        panic!("seed 2135 no longer reaches a moment with every holder down: {gone:?}");
+        panic!("seed 5156 no longer reaches a moment with every holder down: {gone:?}");
     };
     assert_eq!(
         marked.gone_on,
         Some(on),
         "the control marks another command"
     );
-    assert_eq!(gone.gone, 0b100, "not node 2 alone destroyed");
+    assert_eq!(gone.gone, 0b001, "not node 0 alone destroyed");
     assert!(
         !gone.led_after_gone,
         "a voter led after {}'s only holder was destroyed",
@@ -6314,7 +6313,7 @@ fn a_dependency_whose_only_holder_is_destroyed_leaves_the_domain_without_a_leade
 }
 
 /// The same run under task-d121's rule (its acceptance: the test above
-/// flips). Node 2's storage is destroyed as before; the two voters left
+/// flips). Node 0's storage is destroyed as before; the two voters left
 /// decide the command it alone held as nothing, lead, and settle every
 /// command their own clients submitted. With the storage only marked the
 /// run leads too, and decides nothing as nothing on the marked command
@@ -6328,14 +6327,14 @@ fn a_dependency_whose_only_holder_is_destroyed_leaves_the_domain_without_a_leade
 fn a_dependency_whose_only_holder_is_destroyed_is_decided_as_nothing_and_the_survivors_lead() {
     let knobs = |destroy| holders_gone_knobs(destroy, true);
     let run =
-        |destroy| run_knobs(3, knobs(destroy), 2135, Some(false)).unwrap_or_else(|e| panic!("{e}"));
+        |destroy| run_knobs(3, knobs(destroy), 5156, Some(false)).unwrap_or_else(|e| panic!("{e}"));
     let (gone, marked) = (run(true), run(false));
     println!("destroyed: {gone:?}");
     println!("marked: {marked:?}");
     let Some(on) = gone.gone_on else {
-        panic!("seed 2135 no longer reaches a moment with every holder down: {gone:?}");
+        panic!("seed 5156 no longer reaches a moment with every holder down: {gone:?}");
     };
-    assert_eq!(gone.gone, 0b100, "not node 2 alone destroyed");
+    assert_eq!(gone.gone, 0b001, "not node 0 alone destroyed");
     assert!(
         gone.led_after_gone,
         "no voter led after {}'s only holder was destroyed",

@@ -5,6 +5,8 @@
 use coord_types::{CommandId, RetryKey};
 use vstd::prelude::*;
 
+pub use super::super::adoption::Adoption;
+pub use super::super::adoption::proof::{Adopted, restored};
 use super::*;
 pub use crate::commands::NOTHING_ADMISSION;
 pub use crate::forgetting::proof::*;
@@ -22,22 +24,6 @@ pub open spec fn was_nothing(table: Table, c: CommandId) -> bool {
     } else {
         table.decided_nothing(c)
     }
-}
-
-/// An entry of the commit frontier's index names a durable adoption, under its
-/// sequence number.
-pub open spec fn adoption_named(
-    adopted: Map<CommandId, (u64, bool)>,
-    named: (u64, CommandId),
-) -> bool {
-    adopted.contains_key(named.1) && adopted[named.1] == (named.0, true)
-}
-
-pub open spec fn adoptions_named(
-    adopted: Map<CommandId, (u64, bool)>,
-    index: Set<(u64, CommandId)>,
-) -> Set<(u64, CommandId)> {
-    index.filter(|named: (u64, CommandId)| adoption_named(adopted, named))
 }
 
 /// `c` is held below COMMIT under other facts than the last Sync named.
@@ -83,13 +69,13 @@ impl History {
         &&& btree_set_inv(&self.sync_lacking)
         &&& btree_set_inv(&self.sync_refacts)
         &&& btree_set_inv(&self.held_check)
-        &&& btree_set_inv(&self.frontier_ready)
+        &&& self.adopted.inv()
         &&& sets_inv(&self.held_waiters)
     }
 
     // ---- What lacks a payload ----
     pub(in crate::follower) open spec fn adopted_lacks(self, table: Table, c: CommandId) -> bool {
-        &&& self.adopted@.contains_key(c)
+        &&& self.adopted@.held.contains_key(c)
         &&& !self.payloads@.contains_key(c)
         &&& !was_nothing(table, c)
     }
@@ -188,12 +174,8 @@ impl History {
     ) -> bool {
         &&& after@ == self@.forget(c)
         &&& after.answer_on_release@ == self.answer_on_release@.remove(c)
-        &&& after.frontier_ready@ == if self.adopted@.contains_key(c) {
-            self.frontier_ready@.remove((self.adopted@[c].0, c))
-        } else {
-            self.frontier_ready@
-        }
-        &&& after.adopted_lacking@ == if self.adopted@.contains_key(c) {
+        &&& after.adopted@ == self.adopted@.forget(c)
+        &&& after.adopted_lacking@ == if self.adopted@.held.contains_key(c) {
             self.adopted_lacking@.remove(c)
         } else {
             self.adopted_lacking@
@@ -233,7 +215,7 @@ impl History {
         &&& after.answer_on_release@ == self.answer_on_release@.intersect(
             waiting.table@.records.dom(),
         )
-        &&& after.frontier_ready@ == adoptions_named(after.adopted@, self.frontier_ready@)
+        &&& after.adopted@.ready == naming(self.adopted@.ready, after.adopted@.held.dom())
         &&& after.indexes_lacking(waiting)
         &&& waiters(after.held_waiters@) == still_waiting(
             waiters(self.held_waiters@),
@@ -253,29 +235,29 @@ impl History {
         &&& self.held_check@ == Set::<CommandId>::empty()
         &&& self.held_waiters@ == Map::<CommandId, BTreeSet<CommandId>>::empty()
         &&& self.answer_on_release@ == Set::<CommandId>::empty()
-        &&& self.frontier_ready@ == Set::<(u64, CommandId)>::empty()
+        &&& self.adopted@.ready == Set::<(u64, CommandId)>::empty()
     }
 }
 
 /// Every command at ACCEPT or past it, as adopted in no order of a ballot's and
 /// durable.
-pub open spec fn accepted_adoptions(table: Table) -> Map<CommandId, (u64, bool)> {
+pub open spec fn accepted_adoptions(table: Table) -> Map<CommandId, Adoption> {
     Map::new(
         table.records.dom().filter(|c: CommandId| table.has_reached(c, Phase::Accept)),
-        |c: CommandId| (u64::MAX, true),
+        |c: CommandId| restored(),
     )
 }
 
 impl View for History {
-    type V = HistoryView<(u64, bool)>;
+    type V = HistoryView<Adoption>;
 
-    open(in crate::follower) spec fn view(&self) -> HistoryView<(u64, bool)> {
+    open(in crate::follower) spec fn view(&self) -> HistoryView<Adoption> {
         HistoryView {
             ledger: self.ledger@,
             payloads: self.payloads@,
             served: self.served_payloads@,
             votes: self.votes@,
-            places: self.adopted@,
+            places: self.adopted@.held,
             bindings: self.bindings@,
         }
     }

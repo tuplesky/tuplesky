@@ -696,7 +696,7 @@ impl Proposals {
 }
 
 /// What a set of entries lists goes up by number.
-proof fn lemma_ascending(listed: Seq<&(u64, CommandId)>)
+pub proof fn lemma_ascending(listed: Seq<&(u64, CommandId)>)
     requires
         increasing_seq(listed),
     ensures

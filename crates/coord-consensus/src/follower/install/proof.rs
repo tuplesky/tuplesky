@@ -767,9 +767,8 @@ pub ghost struct Kept {
     pub served: Set<CommandId>,
     pub ledger: Ledger,
     pub votes: Map<CommandId, VoteSet>,
-    pub adopted: Map<CommandId, (u64, bool)>,
+    pub adopted: Adopted,
     pub adopted_lacking: Set<CommandId>,
-    pub frontier_ready: Set<(u64, CommandId)>,
 }
 
 impl Kept {
@@ -791,16 +790,11 @@ impl Kept {
             served: self.served.remove(c),
             ledger: Ledger { bare: self.ledger.bare.remove(c), ..self.ledger },
             votes: self.votes.remove(c),
-            adopted: self.adopted.remove(c),
-            adopted_lacking: if self.adopted.contains_key(c) {
+            adopted: self.adopted.forget(c),
+            adopted_lacking: if self.adopted.held.contains_key(c) {
                 self.adopted_lacking.remove(c)
             } else {
                 self.adopted_lacking
-            },
-            frontier_ready: if self.adopted.contains_key(c) {
-                self.frontier_ready.remove((self.adopted[c].0, c))
-            } else {
-                self.frontier_ready
             },
         }
     }
@@ -826,7 +820,6 @@ impl History {
             votes: self.votes@,
             adopted: self.adopted@,
             adopted_lacking: self.adopted_lacking@,
-            frontier_ready: self.frontier_ready@,
         }
     }
 
@@ -1424,9 +1417,9 @@ impl Waiters {
     }
 
     /// `c` waits on one of `raised`, or is one that is pending.
-    pub(in crate::follower) open spec fn is_raised(
+    pub(in crate::follower) open spec fn is_raised<V>(
         self,
-        pending: Entries,
+        pending: Map<CommandId, V>,
         raised: Set<CommandId>,
         c: CommandId,
     ) -> bool {
@@ -1441,11 +1434,11 @@ impl Waiters {
     }
 }
 
-pub(in crate::follower) proof fn lemma_raised_next(
+pub(in crate::follower) proof fn lemma_raised_next<V>(
     first: Waiters,
     before: Waiters,
     after: Waiters,
-    pending: Entries,
+    pending: Map<CommandId, V>,
     all: Seq<CommandId>,
     i: int,
     examined: Set<CommandId>,

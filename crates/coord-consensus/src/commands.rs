@@ -3314,7 +3314,8 @@ impl CommandTable {
             r ==> old(self)@.records.contains_key(command)
                 && old(self)@.records[command].phase == Phase::Accept
                 && steps(old(self)@, Step::Commit { c: command, result: Ok(()) }, final(self)@),
-            !r ==> final(self)@ == old(self)@,
+            !r ==> final(self)@ == old(self)@
+                && !(old(self)@.committable(command)),
     ))]
     pub fn commit_accepted(&mut self, command: CommandId) -> bool {
         let at_accept = match self.records.get(&command) {
