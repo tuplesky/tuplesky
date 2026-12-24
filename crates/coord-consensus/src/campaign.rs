@@ -669,6 +669,7 @@ impl Campaign {
     fn could_be_complete(&self) -> usize {
         self.assembler
             .all_pages_held()
+            .iter()
             .chain(self.assembler.past_bound().keys())
             .filter(|r| self.promised.contains(r))
             .count()

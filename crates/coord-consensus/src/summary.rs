@@ -13,11 +13,9 @@
 use alloc::collections::{BTreeMap, BTreeSet, VecDeque};
 use alloc::vec::Vec;
 
-use coord_core::effect::{BarrierId, PeerId};
-use coord_types::identity::{Digest32, HashDomain};
-use coord_types::ids::{Ballot, LocalJournalSeq, ReplicaId, StoreInstanceId};
+use coord_core::effect::BarrierId;
+use coord_types::ids::{Ballot, LocalJournalSeq, ReplicaId};
 use coord_types::{CommandId, RetryKey};
-use serde::{Deserialize, Serialize};
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
 
@@ -25,8 +23,13 @@ use crate::commands::{CommandRecord, copied_keys, copied_paths, copied_record};
 use crate::index::{CommandMap, keep_in_map};
 use crate::recovery::{RecoveryReport, ReportEntry};
 
+mod pages;
 #[cfg(verus_keep_ghost)]
 pub mod proof;
+pub use pages::{
+    MAX_PAGE_ASK, MAX_PAGE_ENTRIES, MAX_REPORT_PAGES, PageError, ReportAssembler, ReportPage,
+    ServedReport, paginate,
+};
 #[cfg(verus_keep_ghost)]
 use proof::*;
 
@@ -36,64 +39,6 @@ verus! {
 broadcast use laws;
 
 } // verus!
-/// Maximum pages one report may announce.
-pub const MAX_REPORT_PAGES: u32 = 4096;
-/// Maximum entries per page.
-pub const MAX_PAGE_ENTRIES: usize = 256;
-/// Most report pages one request asks for, and one answer carries
-/// (task-d28): an answer is a burst on the lane that drops when full.
-pub const MAX_PAGE_ASK: usize = 16;
-
-/// The pages of the report this replica last sent a candidate (task-d28).
-///
-/// A page is published once on a lane that drops when full, so one lost
-/// page used to cost the whole ballot: nothing asked for it, and a
-/// regenerated report of the same ballot is another snapshot, which the
-/// candidate's assembler refuses as inconsistent. The pages are kept, one
-/// report at a time, and a page the candidate asks for again comes from
-/// the same version.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ServedReport {
-    /// The candidate, at the incarnation it asked from.
-    pub to: PeerId,
-    /// The pages, in order.
-    pub pages: Vec<ReportPage>,
-}
-
-impl ServedReport {
-    /// Keep the pages of `report`, sent to `to` from the store `store`.
-    pub fn new(to: PeerId, report: &RecoveryReport, store: StoreInstanceId) -> Self {
-        ServedReport {
-            to,
-            pages: paginate(report, store, MAX_PAGE_ENTRIES),
-        }
-    }
-
-    /// The ballot the report is for.
-    pub fn ballot(&self) -> Option<Ballot> {
-        self.pages.first().map(|p| p.ballot)
-    }
-
-    /// The pages `from` asks for under `ballot`: nothing unless it is the
-    /// candidate this report went to, for that ballot; the first
-    /// [`MAX_PAGE_ASK`] for an empty list; otherwise those named that
-    /// exist, at most [`MAX_PAGE_ASK`].
-    pub fn answer(&self, from: ReplicaId, ballot: Ballot, asked: &[u32]) -> Vec<ReportPage> {
-        if from != self.to.replica || self.ballot() != Some(ballot) {
-            return Vec::new();
-        }
-        if asked.is_empty() {
-            return self.pages.iter().take(MAX_PAGE_ASK).cloned().collect();
-        }
-        let wanted: BTreeSet<u32> = asked.iter().copied().take(MAX_PAGE_ASK).collect();
-        self.pages
-            .iter()
-            .filter(|p| wanted.contains(&p.page))
-            .cloned()
-            .collect()
-    }
-}
-
 /// The durable ledger's records and the journal sequence each was last
 /// written at, in one vector reached through a digest index (task-d128,
 /// TIP-0001 P2a). A slot holds a command's sequence while its record is
@@ -1680,322 +1625,6 @@ fn last_write_of<'a>(
     None
 }
 
-/// One page of a report transfer.
-#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub struct ReportPage {
-    /// Reporting replica.
-    pub replica: ReplicaId,
-    /// The reporting replica's store (task-d121): a candidate counts the
-    /// report only under the store its promise came from.
-    pub store: StoreInstanceId,
-    /// New ballot.
-    pub ballot: Ballot,
-    /// Synchronized ballot.
-    pub committed_ballot: Ballot,
-    /// Page number (0-based).
-    pub page: u32,
-    /// Total pages.
-    pub total: u32,
-    /// Entries of this page.
-    pub entries: Vec<ReportEntry>,
-    /// Digest of the whole report this page belongs to. Pages of one
-    /// transfer all carry it, so a delayed page of an earlier report of
-    /// the same ballot cannot be assembled together with pages of a later
-    /// one into a report the replica never produced.
-    pub snapshot: Digest32,
-    /// Digest binding replica, store, ballots, page, total, snapshot and
-    /// entries.
-    pub digest: Digest32,
-}
-
-/// Digest of a complete report from the store `store`: what every one of
-/// its pages carries.
-pub(crate) fn report_digest(report: &RecoveryReport, store: &StoreInstanceId) -> Digest32 {
-    let body = postcard::to_allocvec(&(
-        &report.replica,
-        store,
-        &report.ballot,
-        &report.committed_ballot,
-        &report.entries,
-    ))
-    .expect("bounded");
-    HashDomain::JournalBatch.digest(&[b"recovery-report", &body])
-}
-
-#[expect(
-    clippy::too_many_arguments,
-    reason = "every field is one the digest binds"
-)]
-pub(crate) fn page_digest(
-    replica: &ReplicaId,
-    store: &StoreInstanceId,
-    ballot: &Ballot,
-    committed: &Ballot,
-    page: u32,
-    total: u32,
-    snapshot: &Digest32,
-    entries: &[ReportEntry],
-) -> Digest32 {
-    let body = postcard::to_allocvec(&(
-        replica, store, ballot, committed, page, total, snapshot, entries,
-    ))
-    .expect("bounded");
-    HashDomain::JournalBatch.digest(&[b"recovery-page", &body])
-}
-
-/// Why a page was refused.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum PageError {
-    /// The digest does not match the page contents.
-    Corrupt,
-    /// The total exceeds the bound, or the page number is beyond it.
-    OutOfBounds,
-    /// Pages of one transfer disagree on the total or the ballots.
-    Inconsistent,
-    /// Page for another ballot.
-    WrongBallot,
-    /// A verified page of a report announcing more pages than the bound
-    /// (task-d24 review): its reporter is recorded as past the bound, and
-    /// nothing of it is held.
-    PastBound,
-}
-
-/// Split a report from the store `store` into verified pages.
-pub fn paginate(
-    report: &RecoveryReport,
-    store: StoreInstanceId,
-    per_page: usize,
-) -> Vec<ReportPage> {
-    let per_page = per_page.clamp(1, MAX_PAGE_ENTRIES);
-    let chunks: Vec<&[ReportEntry]> = if report.entries.is_empty() {
-        alloc::vec![&report.entries[..]]
-    } else {
-        report.entries.chunks(per_page).collect()
-    };
-    let total = chunks.len() as u32;
-    let snapshot = report_digest(report, &store);
-    chunks
-        .into_iter()
-        .enumerate()
-        .map(|(i, entries)| ReportPage {
-            replica: report.replica,
-            store,
-            ballot: report.ballot,
-            committed_ballot: report.committed_ballot,
-            page: i as u32,
-            total,
-            entries: entries.to_vec(),
-            snapshot,
-            digest: page_digest(
-                &report.replica,
-                &store,
-                &report.ballot,
-                &report.committed_ballot,
-                i as u32,
-                total,
-                &snapshot,
-                entries,
-            ),
-        })
-        .collect()
-}
-
-/// Per-replica page collector for one new ballot.
-#[derive(Clone, Debug)]
-pub struct ReportAssembler {
-    ballot: Ballot,
-    /// The most pages a report may announce (task-d28).
-    max_pages: u32,
-    pages: BTreeMap<ReplicaId, BTreeMap<u32, ReportPage>>,
-    /// Per replica: page total, synchronized ballot, report digest and
-    /// the store the pages came from (task-d121).
-    totals: BTreeMap<ReplicaId, (u32, Ballot, Digest32, StoreInstanceId)>,
-    /// Replicas whose report announced more than `max_pages` pages, with
-    /// the total announced (task-d24 review).
-    past_bound: BTreeMap<ReplicaId, u32>,
-}
-
-impl ReportAssembler {
-    /// Collect pages for `ballot`.
-    pub const fn new(ballot: Ballot) -> Self {
-        ReportAssembler {
-            ballot,
-            max_pages: MAX_REPORT_PAGES,
-            pages: BTreeMap::new(),
-            totals: BTreeMap::new(),
-            past_bound: BTreeMap::new(),
-        }
-    }
-
-    /// Refuse a report announcing more than the pages `entries` entries
-    /// take, and one page more (task-d28). The page more is slack, not
-    /// what lets a report just past the bound assemble: at 2,000 entries
-    /// and 256 a page, 8 pages already hold 2,048. What the bound admits
-    /// is up to one full page past the pages `entries` take, 2,304
-    /// entries at the default, and the campaign then refuses what is past
-    /// `entries` by name (task-d20); nothing larger is held.
-    pub fn bound_entries(&mut self, entries: usize) {
-        let pages = entries.div_ceil(MAX_PAGE_ENTRIES).saturating_add(1);
-        self.max_pages = u32::try_from(pages).map_or(MAX_REPORT_PAGES, |p| p.min(MAX_REPORT_PAGES));
-    }
-
-    /// The pages of `replica`'s report still missing: `None` when none has
-    /// arrived, so its total is unknown; empty when it is complete.
-    pub fn missing(&self, replica: &ReplicaId) -> Option<Vec<u32>> {
-        let (total, _, _, _) = self.totals.get(replica)?;
-        let held = self.pages.get(replica);
-        Some(
-            (0..*total)
-                .filter(|p| held.is_none_or(|h| !h.contains_key(p)))
-                .collect(),
-        )
-    }
-
-    /// The replicas whose report announced more pages than the bound, and
-    /// the total each announced.
-    pub const fn past_bound(&self) -> &BTreeMap<ReplicaId, u32> {
-        &self.past_bound
-    }
-
-    /// The most pages a report may announce.
-    pub const fn max_pages(&self) -> u32 {
-        self.max_pages
-    }
-
-    /// Pages held, across every replica.
-    pub fn pages_held(&self) -> usize {
-        self.pages.values().map(BTreeMap::len).sum()
-    }
-
-    /// Accept a page after verification. Duplicates are idempotent.
-    pub fn accept(&mut self, page: ReportPage) -> Result<(), PageError> {
-        if page.ballot != self.ballot {
-            return Err(PageError::WrongBallot);
-        }
-        if page.total == 0 || page.page >= page.total || page.entries.len() > MAX_PAGE_ENTRIES {
-            return Err(PageError::OutOfBounds);
-        }
-        let expected = page_digest(
-            &page.replica,
-            &page.store,
-            &page.ballot,
-            &page.committed_ballot,
-            page.page,
-            page.total,
-            &page.snapshot,
-            &page.entries,
-        );
-        if page.total > self.max_pages {
-            // A report past the bound however its pages come out: named,
-            // so the campaign sets it aside or fails on it rather than
-            // waiting for pages it will never hold. A page that does not
-            // verify says nothing about its reporter.
-            if expected != page.digest {
-                return Err(PageError::OutOfBounds);
-            }
-            self.past_bound.insert(page.replica, page.total);
-            return Err(PageError::PastBound);
-        }
-        if expected != page.digest {
-            return Err(PageError::Corrupt);
-        }
-        // Every page of one replica's transfer must name the same report.
-        match self.totals.get(&page.replica) {
-            Some((total, committed, snapshot, store))
-                if *total != page.total
-                    || *committed != page.committed_ballot
-                    || *snapshot != page.snapshot
-                    || *store != page.store =>
-            {
-                return Err(PageError::Inconsistent);
-            }
-            Some(_) => {}
-            None => {
-                self.totals.insert(
-                    page.replica,
-                    (page.total, page.committed_ballot, page.snapshot, page.store),
-                );
-            }
-        }
-        // A duplicate is idempotent only if it is the same page; two
-        // different pages with the same number are a conflict, never an
-        // arrival-order decision.
-        match self.pages.entry(page.replica).or_default().entry(page.page) {
-            alloc::collections::btree_map::Entry::Occupied(held) => {
-                if *held.get() != page {
-                    return Err(PageError::Inconsistent);
-                }
-            }
-            alloc::collections::btree_map::Entry::Vacant(slot) => {
-                slot.insert(page);
-            }
-        }
-        Ok(())
-    }
-
-    /// The replicas every page of whose report is held, not yet verified
-    /// against the report digest: what [`ReportAssembler::complete`] can
-    /// at most return, found without assembling anything (task-d26).
-    pub fn all_pages_held(&self) -> impl Iterator<Item = &ReplicaId> {
-        self.pages.iter().filter_map(|(replica, pages)| {
-            self.totals
-                .get(replica)
-                .is_some_and(|(total, _, _, _)| pages.len() == *total as usize)
-                .then_some(replica)
-        })
-    }
-
-    /// The complete, verified reports; a replica with any page missing is
-    /// absent and never counts. Each call assembles every complete report
-    /// afresh, a copy of every entry held: a caller asks only once enough
-    /// of them could be complete to act on (task-d26).
-    pub fn complete(&self) -> Vec<RecoveryReport> {
-        let mut out = Vec::new();
-        for (replica, pages) in &self.pages {
-            let Some((total, committed, snapshot, store)) = self.totals.get(replica) else {
-                continue;
-            };
-            if pages.len() != *total as usize {
-                continue;
-            }
-            let entries = (0..*total)
-                .flat_map(|i| pages[&i].entries.iter().cloned())
-                .collect();
-            let report = RecoveryReport {
-                replica: *replica,
-                ballot: self.ballot,
-                committed_ballot: *committed,
-                entries,
-            };
-            // The assembled report is the one the pages claimed.
-            if report_digest(&report, store) != *snapshot {
-                continue;
-            }
-            out.push(report);
-        }
-        out
-    }
-
-    /// The store `replica`'s pages came from, once one of them verified
-    /// (task-d121).
-    pub fn store_of(&self, replica: &ReplicaId) -> Option<StoreInstanceId> {
-        self.totals.get(replica).map(|(_, _, _, store)| *store)
-    }
-
-    /// Replicas with at least one page but not all.
-    pub fn incomplete(&self) -> Vec<ReplicaId> {
-        self.pages
-            .iter()
-            .filter(|(r, pages)| {
-                self.totals
-                    .get(r)
-                    .is_some_and(|(total, _, _, _)| pages.len() != *total as usize)
-            })
-            .map(|(r, _)| *r)
-            .collect()
-    }
-}
-
 /// How many entries each map keyed by command holds that forgetting
 /// drops (task-d111's cut (d), #221 review): what a voter keeps of its
 /// history beside the ledger's records. A leader holds no adoptions or
@@ -2066,8 +1695,11 @@ impl HistoryMaps {
 
 #[cfg(test)]
 mod tests {
+    use super::pages::{page_digest, report_digest};
     use super::*;
     use crate::Phase;
+    use coord_types::identity::Digest32;
+    use coord_types::ids::StoreInstanceId;
 
     fn rows(from: u64, to: u64) -> Vec<(CommandId, CommandRecord)> {
         (from..to)
