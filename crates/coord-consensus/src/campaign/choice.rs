@@ -104,10 +104,7 @@ impl Choice {
     #[cfg_attr(verus_keep_ghost, verus_spec(r =>
         ensures
             r.inv(),
-            r.decision is None,
-            !r.is_settled(),
-            r.report_wait is None,
-            !r.report_wait_over,
+            r == undecided(),
     ))]
     pub(super) const fn new() -> Self {
         Choice {
@@ -128,9 +125,7 @@ impl Choice {
     #[cfg_attr(verus_keep_ghost, verus_spec(r =>
         ensures
             r.inv(),
-            r.decision == Some(decision),
-            r.durable,
-            !r.published,
+            r == (Choice { decision: Some(decision), durable: true, ..undecided() }),
     ))]
     pub(super) fn resumed(decision: SyncDecision) -> Self {
         let mut choice = Choice::new();
@@ -434,6 +429,7 @@ impl Choice {
             match old(self).decision {
                 Some(before) if !old(self).is_settled() => {
                     &&& final(self).decision matches Some(after)
+                        && btree_map_inv(&after.entries)
                         && commits_executed(executed, before, after)
                     &&& *final(self) == (Choice {
                         decision: final(self).decision,

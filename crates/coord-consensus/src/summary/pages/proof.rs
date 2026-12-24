@@ -53,6 +53,17 @@ pub open spec fn page_count(len: int, per_page: int) -> int {
     }
 }
 
+/// The pages of a report that is admitted under a bound of `entries`: what
+/// that many take and one more, within the most a report may have.
+pub open spec fn admitted_pages(entries: int) -> int {
+    let pages = if entries == 0 {
+        1
+    } else {
+        page_count(entries, MAX_PAGE_ENTRIES as int) + 1
+    };
+    least(pages, MAX_REPORT_PAGES as int)
+}
+
 pub open spec fn least(a: int, b: int) -> int {
     if a <= b {
         a

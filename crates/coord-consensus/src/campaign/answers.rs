@@ -95,7 +95,12 @@ impl Answers {
             r.inv(),
             r.config@ == config@,
             r.promised@ == Set::<ReplicaId>::empty(),
+            r.stores@ == Map::<ReplicaId, StoreInstanceId>::empty(),
+            r.incarnations@ == Map::<ReplicaId, ReplicaIncarnation>::empty(),
+            r.own_store is None,
             r.own is None,
+            r.assembler.transfers() == Map::<ReplicaId, Transfer>::empty(),
+            r.assembler.beyond() == Map::<ReplicaId, u32>::empty(),
     ))]
     pub(super) const fn new(config: BallotConfiguration) -> Self {
         #[cfg(verus_keep_ghost)]
@@ -121,6 +126,7 @@ impl Answers {
             same_promises(*old(self), *final(self)),
             final(self).assembler.transfers() == old(self).assembler.transfers(),
             final(self).assembler.beyond() == old(self).assembler.beyond(),
+            final(self).assembler.most_pages() == admitted_pages(limit as int),
     ))]
     pub(super) fn bound_entries(&mut self, limit: usize) {
         self.assembler.bound_entries(limit);
@@ -221,6 +227,10 @@ impl Answers {
                 old(self).assembler.transfers(), final(self).assembler.transfers()),
             r matches Err(e) && !(e is PastBound) && old(self).may_send(page.replica, page.store)
                 ==> !old(self).assembler.takes(page) || verifies.ensures((&page,), false),
+            r == Err::<(), _>(PageError::PastBound) ==> verifies.ensures((&page,), true)
+                && old(self).may_send(page.replica, page.store)
+                && page.total > old(self).assembler.most_pages(),
+            final(self).assembler.most_pages() == old(self).assembler.most_pages(),
             final(self).assembler.beyond() == if r == Err::<(), _>(PageError::PastBound) {
                 old(self).assembler.beyond().insert(page.replica, page.total)
             } else {

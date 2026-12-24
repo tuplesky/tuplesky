@@ -1775,6 +1775,15 @@ fails = ["catch_up::install_decided"]
 # Campaigns (task-26, task-d121): the reports that count, and the one decision.
 
 [[mutant]]
+name = "bound-admits-no-page-more"
+what = "a report a little past the bound is refused as its pages come, and not by name"
+crate = "coord-consensus"
+file = "summary/pages.rs"
+old = "            (entries - 1) / MAX_PAGE_ENTRIES + 2"
+new = "            (entries - 1) / MAX_PAGE_ENTRIES + 1"
+fails = ["summary::pages::ReportAssembler::bound_entries"]
+
+[[mutant]]
 name = "report-page-of-another-store"
 what = "pages of two reports of one voter are put together"
 crate = "coord-consensus"

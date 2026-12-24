@@ -395,6 +395,7 @@ impl ReportAssembler {
             r.of_ballot() == ballot,
             r.transfers() == Map::<ReplicaId, Transfer>::empty(),
             r.beyond() == Map::<ReplicaId, u32>::empty(),
+            r.most_pages() == MAX_REPORT_PAGES,
     ))]
     pub const fn new(ballot: Ballot) -> Self {
         ReportAssembler {
@@ -418,6 +419,7 @@ impl ReportAssembler {
             final(self).of_ballot() == old(self).of_ballot(),
             final(self).transfers() == old(self).transfers(),
             final(self).beyond() == old(self).beyond(),
+            final(self).most_pages() == admitted_pages(entries as int),
     ))]
     pub fn bound_entries(&mut self, entries: usize) {
         let pages = if entries == 0 {

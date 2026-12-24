@@ -21,8 +21,10 @@ use crate::recovery::fast::FastRule;
 pub use crate::recovery::proof::{Entries, listing};
 pub use crate::recovery::selection::{decides_no_nothing, reporters, selected, selects};
 use crate::summary::MAX_PAGE_ASK;
-use crate::summary::pages::Transfer;
-pub use crate::summary::pages::proof::{copies, holds_one_more, is_held, lacks, same_transfers};
+pub use crate::summary::pages::Transfer;
+pub use crate::summary::pages::proof::{
+    admitted_pages, copies, holds_one_more, is_held, lacks, same_transfers,
+};
 
 verus! {
 
@@ -891,6 +893,22 @@ impl Choice {
             supply_moves: self.supply_moves,
             ..before
         }
+    }
+}
+
+/// Nothing is decided, and nothing waited for.
+pub(super) open spec fn undecided() -> Choice {
+    Choice {
+        decision: None,
+        bound: None,
+        durable: false,
+        published: false,
+        awaited: None,
+        report_wait: None,
+        report_wait_over: false,
+        waited: false,
+        supply_moved: false,
+        supply_moves: 0,
     }
 }
 
