@@ -212,7 +212,7 @@ fn copied_entry(entry: &ReportEntry) -> ReportEntry {
         final(into)@.take(old(into)@.len() as int) == old(into)@,
         copies(entries@.subrange(from as int, to as int), final(into)@.skip(old(into)@.len() as int)),
 ))]
-fn copy_entries(entries: &[ReportEntry], from: usize, to: usize, into: &mut Vec<ReportEntry>) {
+pub(crate) fn copy_entries(entries: &[ReportEntry], from: usize, to: usize, into: &mut Vec<ReportEntry>) {
     let mut i = from;
     #[cfg(verus_keep_ghost)]
     proof! {
@@ -498,7 +498,7 @@ impl ReportAssembler {
                 },
             },
     ))]
-    fn take<V: Fn(&ReportPage) -> bool>(
+    pub(crate) fn take<V: Fn(&ReportPage) -> bool>(
         &mut self,
         page: ReportPage,
         verifies: V,
@@ -632,7 +632,7 @@ impl ReportAssembler {
         ensures
             self.assembles(digest, r@),
     ))]
-    fn assembled<D: Fn(&RecoveryReport, &StoreInstanceId) -> Digest32>(
+    pub(crate) fn assembled<D: Fn(&RecoveryReport, &StoreInstanceId) -> Digest32>(
         &self,
         digest: D,
     ) -> Vec<RecoveryReport> {

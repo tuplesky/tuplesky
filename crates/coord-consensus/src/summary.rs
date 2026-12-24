@@ -23,7 +23,7 @@ use crate::commands::{CommandRecord, copied_keys, copied_paths, copied_record};
 use crate::index::{CommandMap, keep_in_map};
 use crate::recovery::{RecoveryReport, ReportEntry};
 
-mod pages;
+pub(crate) mod pages;
 #[cfg(verus_keep_ghost)]
 pub mod proof;
 pub use pages::{

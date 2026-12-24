@@ -24,6 +24,10 @@ use crate::recovery::{
 };
 use crate::summary::{PageError, ReportAssembler, ReportPage};
 
+mod answers;
+#[cfg(verus_keep_ghost)]
+mod proof;
+
 /// The campaign for one ballot.
 #[derive(Clone, Debug)]
 pub struct Campaign {
