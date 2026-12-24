@@ -3201,7 +3201,7 @@ Another 1,266 lines in the same files, 19%, are not proved and don't need to be:
 - **Nothing is decided as nothing too early.** Only once the wait has passed or every voter answered, and only over every report within the limit.
 - **Reports.** The pages of a report join to the report that was cut, and a report counts only from the store its voter promised from.
 - **Three small changes.** A page is taken only from the voter whose report it is, as a promise is. A page that names the candidate itself is refused. And reports set aside are put back where they were, so they are no longer copied.
-- **Size.** 2,996 lines of proof for 846 lines of code, 3.5 to one.
+- **Size.** 2,999 lines of proof for 850 lines of code, 3.5 to one.
 
 **Review boundary:** Ring 2. No change to messages, rows or what the machines emit.
 
