@@ -485,8 +485,9 @@ says which ledger it leaves, the batches in flight included.
   it (`bindings_found`), and leaves it so.
 - **It keeps up.** Each execution takes the forgotten commands off the front of
   the queue, up to the first that isn't forgotten and four at most. If the queue is
-  then past its bound, it lets the first ones go, and they are owed to a sweep. The
-  rest stays in its order. Afterwards no sweep is due.
+  then past its bound, it lets the first ones go, and they are owed to a sweep,
+  after those owed already. The rest stays in its order. What is owed stays owed
+  until a sweep finds its command forgotten. Afterwards no sweep is due.
 - **One command at a time, or all at once.** Dropping one command takes it out of
   every map, and its proposal or adoption out of the indexes over those. Its
   bindings go as `bindings_found` says they are found. A sweep walks the bindings
