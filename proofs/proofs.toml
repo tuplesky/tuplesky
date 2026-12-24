@@ -1920,6 +1920,21 @@ new = "            let _ = replica;\n"
 fails = ["summary::pages::ReportAssembler::keep_from"]
 
 [[mutant]]
+name = "whole-with-a-page-missing"
+what = "a report counts as whole while one of its pages is missing"
+crate = "coord-consensus"
+file = "summary/pages.rs"
+old = """
+                transfer.pages.len() == transfer.total as usize
+            }
+            None => false,"""
+new = """
+                transfer.pages.len() + 1 >= transfer.total as usize
+            }
+            None => false,"""
+fails = ["summary::pages::ReportAssembler::holds_whole"]
+
+[[mutant]]
 name = "promise-from-a-second-store"
 what = "a second promise from another store takes the place of the first"
 crate = "coord-consensus"

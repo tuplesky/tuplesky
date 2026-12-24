@@ -669,7 +669,7 @@ why = "each asks for the assembler's invariant, which `new` establishes and the 
 [trust.requires]
 "ReportAssembler::missing" = "self.inv()"
 "ReportAssembler::keep_from" = "old(self).inv()"
-"ReportAssembler::held_whole" = "self.inv()"
+"ReportAssembler::holds_whole" = "self.inv()"
 "ReportAssembler::store_of" = "self.inv()"
 
 [[trust]]

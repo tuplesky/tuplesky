@@ -412,7 +412,6 @@ impl Answers {
             r == at_most(self.could_answer()),
     ))]
     pub(super) fn could_be_complete(&self) -> usize {
-        let held = self.assembler.held_whole();
         let past = self.assembler.past_bound();
         #[cfg(verus_keep_ghost)]
         proof! {
@@ -429,10 +428,8 @@ impl Answers {
         #[cfg_attr(verus_keep_ghost, verus_spec(iter =>
             invariant
                 self.inv(),
-                btree_set_inv(&held),
                 btree_map_inv(past),
                 past@ == self.assembler.beyond(),
-                forall|r: ReplicaId| #[trigger] held@.contains(r) <==> self.whole(r),
                 iter.seq().no_duplicates(),
                 iter.seq().unref() == asked,
                 asked.to_set() == self.promised@,
@@ -451,7 +448,7 @@ impl Answers {
                 lemma_one_more_of(
                     all, iter.index(), |r: ReplicaId| self.assembler.beyond().contains_key(r));
             }
-            if held.contains(replica) {
+            if self.assembler.holds_whole(replica) {
                 whole = whole.saturating_add(1);
             }
             if past.contains_key(replica) {
