@@ -38,7 +38,7 @@ measured = [
     { file = "crates/coord-consensus/src/feature/proof.rs" },
     { file = "crates/coord-consensus/src/replay.rs", unproved = ["EvidenceStore"] },
     { file = "crates/coord-consensus/src/replay/proof.rs" },
-    { file = "crates/coord-consensus/src/speculation.rs", unproved = ["ReleaseGate"] },
+    { file = "crates/coord-consensus/src/speculation.rs" },
     { file = "crates/coord-consensus/src/speculation/proof.rs" },
     { file = "crates/coord-consensus/src/learner.rs" },
     { file = "crates/coord-consensus/src/learner/proof.rs" },
@@ -69,6 +69,10 @@ measured = [
     { file = "crates/coord-consensus/src/forgetting/proof.rs" },
     { file = "crates/coord-consensus/src/leader/history.rs", unproved = [] },
     { file = "crates/coord-consensus/src/leader/history/proof.rs" },
+    { file = "crates/coord-consensus/src/leader/proposals.rs" },
+    { file = "crates/coord-consensus/src/leader/proposals/proof.rs" },
+    { file = "crates/coord-consensus/src/leader/release.rs" },
+    { file = "crates/coord-consensus/src/leader/release/proof.rs" },
     { file = "crates/coord-consensus/src/follower/history.rs", unproved = [] },
     { file = "crates/coord-consensus/src/follower/history/proof.rs" },
     { file = "crates/coord-consensus/src/follower/restart.rs", unproved = [] },
@@ -1176,7 +1180,7 @@ old = """
         }
 """
 new = ""
-fails = ["speculation::release"]
+fails = ["speculation::release_prefix"]
 
 [[mutant]]
 name = "speculation-released-past-a-gap"
@@ -1193,7 +1197,7 @@ new = """
             continue;
         }
 """
-fails = ["speculation::release"]
+fails = ["speculation::release_prefix"]
 
 [[mutant]]
 name = "speculation-failure-keeps-marks"
@@ -1202,7 +1206,7 @@ crate = "coord-consensus"
 file = "speculation.rs"
 old = "                unmark(speculation, &out);\n"
 new = ""
-fails = ["speculation::release"]
+fails = ["speculation::release_prefix"]
 
 [[mutant]]
 name = "speculation-released-as-final"
@@ -1211,7 +1215,7 @@ crate = "coord-consensus"
 file = "speculation.rs"
 old = "ReleasedResult::from_gate(established, response, true)"
 new = "ReleasedResult::from_gate(established, response, false)"
-fails = ["speculation::release"]
+fails = ["speculation::release_prefix"]
 
 [[mutant]]
 name = "speculation-released-past-no-outcome"
@@ -1228,7 +1232,7 @@ new = """
             continue;
         };
 """
-fails = ["speculation::release"]
+fails = ["speculation::release_prefix"]
 
 [[mutant]]
 name = "speculation-release-stops-early"
@@ -1245,7 +1249,7 @@ new = """
             return Ok(out);
         }
 """
-fails = ["speculation::release"]
+fails = ["speculation::release_prefix"]
 
 [[mutant]]
 name = "speculation-released-twice"
@@ -1258,7 +1262,7 @@ old = """
         }
 """
 new = ""
-fails = ["speculation::release"]
+fails = ["speculation::release_prefix"]
 
 [[mutant]]
 name = "speculation-released-twice-at-once"
@@ -1281,7 +1285,7 @@ new = """
         })?;
         out.push(ReleasedResult::from_gate(again, t.response.clone(), true));
 """
-fails = ["speculation::release"]
+fails = ["speculation::release_prefix"]
 
 [[mutant]]
 name = "speculation-released-outcome-replaced"
@@ -1303,7 +1307,7 @@ crate = "coord-consensus"
 file = "speculation.rs"
 old = "        speculation.released.insert(c);\n"
 new = ""
-fails = ["speculation::release"]
+fails = ["speculation::release_prefix"]
 
 [[mutant]]
 name = "speculation-digest-not-compared"
@@ -5483,35 +5487,6 @@ new = "take_forgotten(&mut self.ledger, table, 1, threshold)"
 fails = ["leader::history::History::forget_in_order"]
 
 [[mutant]]
-name = "leader-forget-keeps-the-barrier"
-what = "a forgotten proposal is still found by its barrier"
-crate = "coord-consensus"
-file = "leader/history.rs"
-old = "            unbind(&mut self.by_barrier, proposal.barrier, command);\n"
-new = ""
-fails = ["leader::history::History::forget_one"]
-
-[[mutant]]
-name = "leader-forget-keeps-held-back"
-what = "a forgotten proposal stays held back"
-crate = "coord-consensus"
-file = "leader/history.rs"
-old = """
-            self.held_back.remove(&(proposal.seqnum, command));
-        """
-new = "        "
-fails = ["leader::history::History::forget_one"]
-
-[[mutant]]
-name = "leader-sweep-keeps-unsettled"
-what = "a sweep keeps forgotten proposals among the unsettled"
-crate = "coord-consensus"
-file = "leader/history.rs"
-old = "        keep_naming(&mut self.unsettled, &self.proposals);\n"
-new = ""
-fails = ["leader::history::History::sweep"]
-
-[[mutant]]
 name = "leader-forgets-the-table-s"
 what = "a sweep of the leader's relays looks at the wrong set"
 crate = "coord-consensus"
@@ -5519,3 +5494,231 @@ file = "leader/history.rs"
 old = "        keep_among(&mut self.relayed, &self.answer_on_release);\n"
 new = "        keep_recorded(&mut self.relayed, table);\n"
 fails = ["leader::history::History::sweep"]
+
+[[mutant]]
+name = "proposal-number-used-twice"
+what = "a leader gives the number of a proposal to the next one too"
+crate = "coord-consensus"
+file = "leader/proposals.rs"
+old = "        self.next = proposal.seqnum + 1;\n"
+new = "        self.next = proposal.seqnum;\n"
+fails = ["leader::proposals::Proposals::put"]
+
+[[mutant]]
+name = "proposal-number-skipped"
+what = "a leader leaves a number out, which its frontier then passes with nothing proposed under it"
+crate = "coord-consensus"
+file = "leader/proposals.rs"
+old = "        self.next = proposal.seqnum + 1;\n"
+new = "        self.next = (proposal.seqnum + 1).saturating_add(1);\n"
+fails = ["leader::proposals::Proposals::put"]
+
+[[mutant]]
+name = "proposal-not-open"
+what = "a new proposal is not looked at by the frontier"
+crate = "coord-consensus"
+file = "leader/proposals.rs"
+old = """
+        self.unsettled.insert(key);
+        if !proposal.published {
+"""
+new = "        if !proposal.published {\n"
+fails = ["leader::proposals::Proposals::put"]
+
+[[mutant]]
+name = "proposal-settled-when-durable"
+what = "a proposal counts as settled once its batch is durable, committed or not"
+crate = "coord-consensus"
+file = "leader/proposals.rs"
+old = """
+        self.durable.insert(key);
+        if executed {
+"""
+new = """
+        self.durable.insert(key);
+        if executed || self.next > 0 {
+"""
+fails = ["leader::proposals::Proposals::written"]
+
+[[mutant]]
+name = "proposal-settled-when-executed"
+what = "a proposal counts as settled once it executed, durable or not"
+crate = "coord-consensus"
+file = "leader/proposals.rs"
+old = """
+        p.executed = true;
+        if p.durable {
+"""
+new = """
+        p.executed = true;
+        if p.durable || p.published {
+"""
+fails = ["leader::proposals::Proposals::executed"]
+
+[[mutant]]
+name = "frontier-over-a-volatile-batch"
+what = "the commit frontier passes a proposal whose batch is not durable"
+crate = "coord-consensus"
+file = "leader/proposals.rs"
+old = "            if !(p.durable && (p.executed || !undecided_here(table, c))) {\n"
+new = "            if !(p.executed || !undecided_here(table, c)) {\n"
+fails = ["leader::proposals::Proposals::frontier"]
+
+[[mutant]]
+name = "frontier-over-an-uncommitted-command"
+what = "the commit frontier passes a durable proposal that is not committed"
+crate = "coord-consensus"
+file = "leader/proposals.rs"
+old = "            if !(p.durable && (p.executed || !undecided_here(table, c))) {\n"
+new = "            if !p.durable {\n"
+fails = ["leader::proposals::Proposals::frontier"]
+
+[[mutant]]
+name = "frontier-covers-the-open-one"
+what = "the commit frontier covers the first proposal that is not committed"
+crate = "coord-consensus"
+file = "leader/proposals.rs"
+old = "                return seqnum.checked_sub(1);\n"
+new = "                return Some(*seqnum);\n"
+fails = ["leader::proposals::Proposals::frontier"]
+
+[[mutant]]
+name = "frontier-stops-short"
+what = "the commit frontier leaves out the last proposal"
+crate = "coord-consensus"
+file = "leader/proposals.rs"
+old = "        self.next.checked_sub(1)\n"
+new = "        self.next.checked_sub(2)\n"
+fails = ["leader::proposals::Proposals::frontier"]
+
+[[mutant]]
+name = "read-waits-for-nothing"
+what = "a read does not wait for the proposal just before it"
+crate = "coord-consensus"
+file = "leader/proposals.rs"
+old = "            if *seqnum >= index {\n"
+new = "            if *seqnum >= index || index - *seqnum == 1 {\n"
+fails = ["leader::proposals::Proposals::executed_below"]
+
+[[mutant]]
+name = "retry-found-by-the-old-batch"
+what = "a proposal sent again is found by the batch that was rejected"
+crate = "coord-consensus"
+file = "leader/proposals.rs"
+old = "        self.by_barrier.remove(&before);\n"
+new = ""
+fails = ["leader::proposals::Proposals::retried"]
+
+[[mutant]]
+name = "retry-stays-held-back"
+what = "a proposal sent again to every voter stays held back"
+crate = "coord-consensus"
+file = "leader/proposals.rs"
+old = """
+        p.published = true;
+        let key = (p.seqnum, command);
+        self.held_back.remove(&key);
+"""
+new = "        p.published = true;\n"
+fails = ["leader::proposals::Proposals::retried"]
+
+[[mutant]]
+name = "held-back-let-go-too-far"
+what = "a proposal past what every voter was sent is held back no longer"
+crate = "coord-consensus"
+file = "leader/proposals.rs"
+old = "            if first.0 > through {\n"
+new = "            if first.0 > through && first.0 - through > 1 {\n"
+fails = ["leader::proposals::Proposals::sent_to_all"]
+
+[[mutant]]
+name = "forget-keeps-the-barrier"
+what = "a forgotten proposal is still found by its barrier"
+crate = "coord-consensus"
+file = "leader/proposals.rs"
+old = "            unbind(&mut self.by_barrier, proposal.barrier, command);\n"
+new = ""
+fails = ["leader::proposals::Proposals::forget"]
+
+[[mutant]]
+name = "forget-keeps-held-back"
+what = "a forgotten proposal stays held back"
+crate = "coord-consensus"
+file = "leader/proposals.rs"
+old = """
+            self.held_back.remove(&key);
+            unbind("""
+new = "            unbind("
+fails = ["leader::proposals::Proposals::forget"]
+
+[[mutant]]
+name = "sweep-keeps-unsettled"
+what = "a sweep keeps forgotten proposals among the unsettled"
+crate = "coord-consensus"
+file = "leader/proposals.rs"
+old = "        keep_naming(&mut self.unsettled, &self.by_command);\n"
+new = ""
+fails = ["leader::proposals::Proposals::sweep"]
+
+[[mutant]]
+name = "unwritten-leaves-one-out"
+what = "a recovery cut does not wait for the batch of a proposal that was sent again"
+crate = "coord-consensus"
+file = "leader/proposals.rs"
+old = "            if !p.durable {\n"
+new = "            if !p.durable && p.attempts == 1 {\n"
+fails = ["leader::proposals::Proposals::unwritten"]
+
+[[mutant]]
+name = "unaccepted-before-durable"
+what = "a leader accepts a proposal whose batch is not durable"
+crate = "coord-consensus"
+file = "leader/proposals.rs"
+old = "            if p.durable && preaccepted_here(table, c) {\n"
+new = "            if preaccepted_here(table, c) {\n"
+fails = ["leader::proposals::Proposals::unaccepted"]
+
+[[mutant]]
+name = "unexecuted-reads-the-flag-alone"
+what = "a command that executed and is not marked yet is speculated over"
+crate = "coord-consensus"
+file = "leader/proposals.rs"
+old = "            if !p.executed && !executed_here(table, c) {\n"
+new = "            if !p.executed {\n"
+fails = ["leader::proposals::Proposals::unexecuted"]
+
+[[mutant]]
+name = "walk-skips-one"
+what = "the walk that releases results passes over a proposal"
+crate = "coord-consensus"
+file = "leader/release.rs"
+old = "        self.from = seqnum + 1;\n"
+new = "        self.from = (seqnum + 1).saturating_add(1);\n"
+fails = ["<leader::release::Unexecuted as core::iter::Iterator>::next"]
+
+[[mutant]]
+name = "release-of-the-undecided"
+what = "a speculative result leaves before its command is committed"
+crate = "coord-consensus"
+file = "leader/release.rs"
+old = "!undecided_here(table, c) });"
+new = "true });"
+fails = ["leader::release::release_ready"]
+
+[[mutant]]
+name = "next-walk-past-the-unreleased"
+what = "the next walk starts past a proposal whose result has not left"
+crate = "coord-consensus"
+file = "leader/release.rs"
+old = "                    at = seqnum;\n"
+new = "                    at = seqnum + 1;\n"
+fails = ["leader::release::release_ready"]
+
+[[mutant]]
+name = "next-walk-starts-over"
+what = "the next walk starts at a proposal whose result has left"
+crate = "coord-consensus"
+file = "leader/release.rs"
+old = "                if !speculation.released(&c) {\n"
+new = "                if !speculation.released(&c) || seqnum == *from {\n"
+fails = ["leader::release::release_ready"]

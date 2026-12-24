@@ -20,7 +20,6 @@
 
 use alloc::collections::{BTreeMap, BTreeSet, VecDeque};
 use alloc::vec::Vec;
-use core::ops::Bound;
 
 use coord_core::capability::{AdmissionFacts, ReleasedResult, admission_digest};
 use coord_core::effect::{BarrierId, BootId, Effect, PeerId, PersistBatch, StoreUpdate};
@@ -50,11 +49,13 @@ use crate::rows::{
     PayloadRecordV1, PromiseRecordV1, ProposalRecordV1, dependency_update, nothing_purge,
     payload_update, proposal_update,
 };
-use crate::speculation::{ReleaseGate, Speculation, SpeculationRequest, TentativeOutcome};
+use crate::speculation::{Speculation, SpeculationRequest, TentativeOutcome};
 use crate::summary::DurableLedger;
 use crate::vote::{FastAck, MissedFast, MissedLog, SlowAck, Vote, VoteError, VoteSet};
 
 mod history;
+mod proposals;
+mod release;
 mod takeover;
 use history::History;
 use takeover::{Reproposal, Takes};
@@ -528,13 +529,9 @@ pub struct Leader {
     /// unexecuted proposal numbered below it has had its result released.
     /// The gate passes over those, so [`Leader::release_ready`] starts
     /// here rather than at the first unsettled proposal, and walks only
-    /// as far as the gate goes. A proposal entered below it lowers it
-    /// ([`Leader::put_proposal`]).
+    /// as far as the gate goes. It is never past the next proposal's
+    /// number, so no proposal is entered below it.
     release_from: u64,
-    /// Proposals the release gate was handed (task-d111's cut (e)), for
-    /// the test that bounds them.
-    #[cfg(test)]
-    release_walked: core::cell::Cell<u64>,
     /// Per voter, the durable proposal with the highest sequence number
     /// it adopted (task-d59), raised as adoptions are counted and as a
     /// proposal a voter adopted becomes durable. Never below the truth;
@@ -548,7 +545,6 @@ pub struct Leader {
     /// dropped when the hold is full.
     early_order: VecDeque<CommandId>,
     learner: Learner,
-    seqnum: u64,
     report_due: Option<ReportDue>,
     /// The pages of the last report sent a candidate, which a lost page
     /// is answered from (task-d28).
@@ -789,13 +785,10 @@ impl Leader {
             ballots,
             table,
             release_from: 0,
-            #[cfg(test)]
-            release_walked: core::cell::Cell::new(0),
             adopted_through: BTreeMap::new(),
             early_votes: BTreeMap::new(),
             early_order: VecDeque::new(),
             learner: Learner::new(executed_through),
-            seqnum: 0,
             report_due: None,
             served_report: None,
             served_refusal: None,
@@ -863,7 +856,7 @@ impl Leader {
             served_payloads: self
                 .history
                 .proposals
-                .values()
+                .iter()
                 .filter(|p| p.durable && writes_payload(&p.updates))
                 .map(|p| p.command)
                 .chain(self.history.served_payloads)
@@ -905,14 +898,11 @@ impl Leader {
             ballots: state.ballots,
             table: state.table,
             release_from: 0,
-            #[cfg(test)]
-            release_walked: core::cell::Cell::new(0),
             adopted_through: BTreeMap::new(),
             early_votes: BTreeMap::new(),
             early_order: VecDeque::new(),
             own_adoptions: BTreeMap::new(),
             learner: state.learner,
-            seqnum: 0,
             report_due: state.report_due,
             served_report: state.served_report,
             served_refusal: state.served_refusal,
@@ -1047,8 +1037,7 @@ impl Leader {
         let Reproposal { command, deps, .. } = proposal;
         let ballot = self.config.quorum.ballot();
         let epoch = self.config.identity.epoch;
-        let seqnum = self.seqnum;
-        self.seqnum += 1;
+        let seqnum = self.history.proposals.next();
         let record = self.table.record(&command).expect("known").clone();
         let barrier = self.alloc.as_mut().expect("booted").allocate();
         let mut updates = alloc::vec![
@@ -1127,7 +1116,7 @@ impl Leader {
         set.add(Vote::Fast(proposal)).expect("leader proposal");
         self.history.votes.insert(command, set);
         self.adopt_early_votes(command);
-        self.put_proposal(Proposal {
+        self.history.proposals.put(Proposal {
             command,
             barrier,
             seqnum,
@@ -1219,7 +1208,7 @@ impl Leader {
         {
             let (proposals, votes) = (&self.history.proposals, &self.history.votes);
             self.resent.retain(|(command, voter), _| {
-                proposals.contains_key(command)
+                proposals.contains(command)
                     && !votes.get(command).is_some_and(|v| v.adopted_by(voter))
             });
             // A second copy comes back within a round trip of the first,
@@ -1248,27 +1237,17 @@ impl Leader {
             // Before the voter's highest adoption only an undecided
             // proposal can be due, and every undecided one is unsettled;
             // past it, any durable one.
-            let below = through
-                .map(|top| self.history.unsettled.range(..=top))
-                .into_iter()
-                .flatten();
-            let past = match through {
-                Some(top) => self
-                    .history
-                    .durable
-                    .range((Bound::Excluded(*top), Bound::Unbounded)),
-                None => self.history.durable.range::<(u64, CommandId), _>(..),
-            };
-            for (seqnum, command) in below.chain(past) {
+            for (seqnum, proposal) in self.history.proposals.to_resend(*through) {
+                let command = &proposal.command;
                 if taken == per_voter {
                     break;
                 }
                 scanned += 1;
-                if !self.history.proposals[command].durable || self.adopted(command, voter) {
+                if !proposal.durable || self.adopted(command, voter) {
                     continue;
                 }
                 if let Some(kind) = self.resend_kind(
-                    *seqnum,
+                    seqnum,
                     command,
                     voter,
                     through.map(|(t, _)| t),
@@ -1287,12 +1266,7 @@ impl Leader {
         for (command, voter, kind) in chosen {
             match kind {
                 Resend::Deferred => {
-                    let p = self
-                        .history
-                        .proposals
-                        .get_mut(&command)
-                        .expect("in the order");
-                    p.sent.get_or_insert(call);
+                    self.history.proposals.sent(command, call);
                     self.counts.deferred += 1;
                     // Out to the voter now: it counts in the window
                     // `top_up` keeps, and is not sent it twice.
@@ -1335,7 +1309,7 @@ impl Leader {
                     }
                 }
             }
-            let p = &self.history.proposals[&command];
+            let p = self.history.proposals.get(&command).expect("in the order");
             let frame = self.proposal_frame(p);
             let to = PeerId {
                 replica: voter,
@@ -1514,13 +1488,9 @@ impl Leader {
     /// The highest sequence number of this ballot whose whole prefix is
     /// committed here with its batch durable, if any (task-d09).
     ///
-    /// Every sequence number below `seqnum` went to a proposal of this
-    /// ballot. One that is no longer in `proposals` was forgotten, which
-    /// only happens to a command executed long ago. So the prefix ends
-    /// just before the lowest proposal that is either not durable or not
-    /// committed.
+    /// See [`Proposals::frontier`].
     pub fn committed_through(&self) -> Option<u64> {
-        debug_assert!(self.indexes_agree());
+        debug_assert!(self.history.proposals.indexes_agree());
         self.commit_frontier()
     }
 
@@ -1528,23 +1498,7 @@ impl Leader {
     /// every peer and storage event (task-d74), where the check, which
     /// rebuilds every index, would be the whole cost of a debug build.
     fn commit_frontier(&self) -> Option<u64> {
-        // A settled proposal is durable and executed, so the first open
-        // one is unsettled (task-d46), and `unsettled` is in sequence
-        // order, so the first open one found is the lowest.
-        let open = self
-            .history
-            .unsettled
-            .iter()
-            .map(|(_, c)| &self.history.proposals[c])
-            .find(|p| {
-                !(p.durable
-                    && (p.executed || self.table.phase_of(&p.command) >= Some(Phase::Commit)))
-            })
-            .map(|p| p.seqnum);
-        match open {
-            Some(first) => first.checked_sub(1),
-            None => self.seqnum.checked_sub(1),
-        }
+        self.history.proposals.frontier(&self.table)
     }
 
     /// The read index of a read arriving now (task-d50; design Section
@@ -1557,23 +1511,15 @@ impl Leader {
     /// task-d06), so a read waits for one of them to execute, and with
     /// none there is nothing to wait for that proves it.
     pub fn read_index(&self) -> Option<u64> {
-        (self.is_leading() && self.seqnum > 0).then_some(self.seqnum)
+        let next = self.history.proposals.next();
+        (self.is_leading() && next > 0).then_some(next)
     }
 
     /// Whether every proposal of this ballot below `index` has executed
     /// here (task-d50). A proposal no longer held executed long ago.
     pub fn executed_below(&self, index: u64) -> bool {
-        debug_assert!(self.indexes_agree());
-        // The unsettled set is in sequence order, and a settled proposal
-        // is executed (task-d46).
-        self.history
-            .unsettled
-            .iter()
-            .take_while(|(seqnum, _)| *seqnum < index)
-            .all(|(_, c)| {
-                self.history.proposals[c].executed
-                    || self.table.phase_of(c) >= Some(Phase::Executed)
-            })
+        debug_assert!(self.history.proposals.indexes_agree());
+        self.history.proposals.executed_below(index, &self.table)
     }
 
     /// Announce the commit frontier if it moved since it was last
@@ -1915,10 +1861,7 @@ impl Leader {
         self.speculation
             .reconcile(command, outcome.position, outcome.result_digest)
             .map_err(LearnError::Speculation)?;
-        if let Some(proposal) = self.history.proposals.get_mut(&command) {
-            proposal.executed = true;
-        }
-        self.settle(command);
+        self.history.proposals.executed(command, &self.table);
         let mut effects = alloc::vec![Effect::Established(result.clone())];
         // A marked command's collector answers only on a final release
         // (task-d100, step A), so it goes out even where the command was
@@ -1987,14 +1930,13 @@ impl Leader {
     /// passes over them as it would have from the start.
     #[cfg(debug_assertions)]
     fn check_release_from(&self) {
-        for (seqnum, c) in &self.history.unsettled {
-            if *seqnum >= self.release_from {
+        for (seqnum, p) in self.history.proposals.unsettled() {
+            if seqnum >= self.release_from {
                 break;
             }
-            let executed = self.history.proposals[c].executed
-                || self.table.phase_of(c) >= Some(Phase::Executed);
+            let executed = p.executed || self.table.phase_of(&p.command) >= Some(Phase::Executed);
             debug_assert!(
-                executed || self.speculation.released(c),
+                executed || self.speculation.released(&p.command),
                 "an unexecuted proposal below the release frontier was not released"
             );
         }
@@ -2002,82 +1944,8 @@ impl Leader {
 
     /// Unexecuted proposals in the leader's order.
     fn unexecuted_in_order(&self) -> Vec<CommandId> {
-        debug_assert!(self.indexes_agree());
-        // An unexecuted proposal is unsettled, and the set is in sequence
-        // order already (task-d46).
-        self.history
-            .unsettled
-            .iter()
-            .filter(|(_, c)| {
-                !self.history.proposals[c].executed
-                    && self.table.phase_of(c) < Some(Phase::Executed)
-            })
-            .map(|(_, c)| *c)
-            .collect()
-    }
-
-    /// Enter `proposal`, keeping the indexes over proposals exact: a
-    /// proposal replacing one of the same command takes its place in
-    /// them (task-d46).
-    fn put_proposal(&mut self, proposal: Proposal) {
-        let command = proposal.command;
-        self.release_from = self.release_from.min(proposal.seqnum);
-        if let Some(old) = self.history.proposals.get(&command) {
-            self.history.unsettled.remove(&(old.seqnum, command));
-            self.history.durable.remove(&(old.seqnum, command));
-            self.history.held_back.remove(&(old.seqnum, command));
-            self.history.by_barrier.remove(&old.barrier);
-        }
-        if !(proposal.durable && proposal.executed) {
-            self.history.unsettled.insert((proposal.seqnum, command));
-        }
-        if proposal.durable {
-            self.history.durable.insert((proposal.seqnum, command));
-        }
-        if !proposal.published {
-            self.history.held_back.insert((proposal.seqnum, command));
-        }
-        self.history.by_barrier.insert(proposal.barrier, command);
-        self.history.proposals.insert(command, proposal);
-    }
-
-    /// Leave the unsettled set once `command`'s proposal is both durable
-    /// and executed (task-d46).
-    fn settle(&mut self, command: CommandId) {
-        if let Some(p) = self.history.proposals.get(&command)
-            && p.durable
-            && p.executed
-        {
-            self.history.unsettled.remove(&(p.seqnum, command));
-        }
-    }
-
-    /// Whether the indexes over proposals say what a pass over every
-    /// proposal would; checked in debug builds.
-    fn indexes_agree(&self) -> bool {
-        let unsettled: BTreeSet<(u64, CommandId)> = self
-            .history
-            .proposals
-            .values()
-            .filter(|p| !(p.durable && p.executed))
-            .map(|p| (p.seqnum, p.command))
-            .collect();
-        let by_barrier: BTreeMap<BarrierId, CommandId> = self
-            .history
-            .proposals
-            .values()
-            .map(|p| (p.barrier, p.command))
-            .collect();
-        let durable: BTreeSet<(u64, CommandId)> = self
-            .history
-            .proposals
-            .values()
-            .filter(|p| p.durable)
-            .map(|p| (p.seqnum, p.command))
-            .collect();
-        unsettled == self.history.unsettled
-            && by_barrier == self.history.by_barrier
-            && durable == self.history.durable
+        debug_assert!(self.history.proposals.indexes_agree());
+        self.history.proposals.unexecuted(&self.table)
     }
 
     /// The next proposal to speculate (task-29), if the bound allows and
@@ -2093,7 +1961,7 @@ impl Leader {
     /// Record a tentative outcome; releases whatever the learned prefix
     /// now allows.
     pub fn speculated(&mut self, outcome: TentativeOutcome) -> Vec<Effect> {
-        if !self.history.proposals.contains_key(&outcome.command) {
+        if !self.history.proposals.contains(&outcome.command) {
             return Vec::new();
         }
         self.speculation.record(outcome);
@@ -2124,43 +1992,14 @@ impl Leader {
         }
         #[cfg(debug_assertions)]
         self.check_release_from();
-        let table = &self.table;
-        let learner = &self.learner;
-        let committed = |c: &CommandId| table.phase_of(c) >= Some(Phase::Commit);
-        let fast = |c: &CommandId| learner.learned_fast(c);
-        let gate = ReleaseGate {
-            epoch: self.config.identity.epoch,
-            ballot: self.config.quorum.ballot(),
-            committed: &committed,
-            fast: &fast,
-        };
-        // The unexecuted proposals from the frontier on, in order, read
-        // only as far as the gate walks (task-d111's cut (e)). The last
-        // one it took is where the walk stopped, or the last it passed.
-        let proposals = &self.history.proposals;
-        let last = core::cell::Cell::new(None);
-        let walk = self
-            .history
-            .unsettled
-            .range((self.release_from, CommandId(Digest32([0; 32])))..)
-            .filter(|(_, c)| !proposals[c].executed && table.phase_of(c) < Some(Phase::Executed))
-            .inspect(|entry| {
-                last.set(Some(**entry));
-                #[cfg(test)]
-                self.release_walked.set(self.release_walked.get() + 1);
-            })
-            .map(|(_, c)| *c);
-        let released = gate.release(&mut self.speculation, walk);
-        // Every unexecuted proposal before the last one taken was
-        // released; the last one too, if the walk went past it. A walk that
-        // failed released none, so the next one starts where it did.
-        if let (Ok(_), Some((seqnum, c))) = (&released, last.get()) {
-            self.release_from = if self.speculation.released(&c) {
-                seqnum.saturating_add(1)
-            } else {
-                seqnum
-            };
-        }
+        let released = release::release_ready(
+            &self.history.proposals,
+            &self.table,
+            &mut self.speculation,
+            &mut self.release_from,
+            (self.config.identity.epoch, self.config.quorum.ballot()),
+            |c| self.learner.learned_fast(c),
+        );
         match released {
             // A marked command's collector holds a speculative release and
             // answers only on the final one (task-d100, step A), which
@@ -2566,13 +2405,7 @@ impl Leader {
     }
 
     fn outstanding(&self) -> Vec<BarrierId> {
-        let mut out: Vec<BarrierId> = self
-            .history
-            .proposals
-            .values()
-            .filter(|p| !p.durable)
-            .map(|p| p.barrier)
-            .collect();
+        let mut out: Vec<BarrierId> = self.history.proposals.unwritten();
         out.sort();
         out
     }
@@ -2692,11 +2525,6 @@ impl Leader {
         if proposal.executed || self.table.phase_of(&command) >= Some(Phase::Commit) {
             return None;
         }
-        let admission = self
-            .table
-            .record(&command)
-            .and_then(|r| r.payload)
-            .unwrap_or_else(|| admission_digest(None, 0));
         let ballot = self.config.quorum.ballot();
         let ack = FastAck {
             replica: self.config.identity.replica,
@@ -2705,7 +2533,7 @@ impl Leader {
             deps: proposal.deps.clone(),
             paths: proposal.paths.clone(),
             path: proposal.path,
-            admission,
+            admission: proposal.admission,
             seqnum: Some(proposal.seqnum),
         };
         let barrier = proposal.barrier;
@@ -2896,8 +2724,7 @@ impl Leader {
         self.history.payloads.insert(command, payload);
         let ballot = self.config.quorum.ballot();
         let epoch = self.config.identity.epoch;
-        let seqnum = self.seqnum;
-        self.seqnum += 1;
+        let seqnum = self.history.proposals.next();
         // Ordered as it is proposed: the leader's own logs take it as their
         // prefix, so their suffix stays empty (task-d68).
         self.table.synchronize_own(command, ballot, seqnum);
@@ -3031,7 +2858,7 @@ impl Leader {
         set.add(Vote::Fast(proposal)).expect("leader proposal");
         self.history.votes.insert(command, set);
         self.adopt_early_votes(command);
-        self.put_proposal(Proposal {
+        self.history.proposals.put(Proposal {
             command,
             barrier,
             seqnum,
@@ -3121,13 +2948,13 @@ impl Leader {
             }
         }
         if let Some(barrier) = event.barrier()
-            && let Some(command) = self.history.by_barrier.get(&barrier).copied()
+            && let Some(command) = self.history.proposals.at_barrier(&barrier)
         {
             match event {
                 StorageEvent::JournalDurable { .. } => {
                     let calls = self.resend_calls;
-                    if let Some(p) = self.history.proposals.get_mut(&command) {
-                        p.durable = true;
+                    self.history.proposals.written(command, calls);
+                    if let Some(p) = self.history.proposals.get(&command) {
                         // Its payload row is durable here now, if the
                         // batch wrote it (task-d90).
                         if writes_payload(&p.updates) {
@@ -3136,24 +2963,17 @@ impl Leader {
                         // A restart finds this batch from now on, so it
                         // comes back following (task-d98).
                         self.early_ready = true;
-                        // Its first send was released with the batch.
-                        if p.published && p.sent.is_none() {
-                            p.sent = Some(calls);
-                        }
-                        let key = (p.seqnum, command);
-                        self.history.durable.insert(key);
-                        held_back_durable |= self.history.held_back.contains(&key);
+                        held_back_durable |= self.history.proposals.is_held_back(command);
                         // An adoption counted before the proposal was
                         // durable raises the voter's highest now.
                         if let Some(set) = self.history.votes.get(&command) {
                             for voter in &self.config.identity.voters {
                                 if set.adopted_by(voter) {
-                                    raise(&mut self.adopted_through, *voter, key);
+                                    raise(&mut self.adopted_through, *voter, (p.seqnum, command));
                                 }
                             }
                         }
                     }
-                    self.settle(command);
                 }
                 // Only a definite rejection proves the rows are absent; the
                 // same batch is then presented again unchanged, keeping the
@@ -3215,7 +3035,7 @@ impl Leader {
     /// and sends at the pace of its answers. `resend_unvoted` still sends
     /// what a lost frame or a voter's silence leaves unanswered.
     fn top_up(&mut self, voter: ReplicaId) -> Vec<Effect> {
-        if self.history.held_back.is_empty() || !self.is_leading() {
+        if self.history.proposals.none_held_back() || !self.is_leading() {
             return Vec::new();
         }
         let Some(boot) = self.boot else {
@@ -3225,25 +3045,17 @@ impl Leader {
         {
             let (proposals, votes) = (&self.history.proposals, &self.history.votes);
             window.out.retain(|c| {
-                proposals.contains_key(c) && !votes.get(c).is_some_and(|v| v.adopted_by(&voter))
+                proposals.contains(c) && !votes.get(c).is_some_and(|v| v.adopted_by(&voter))
             });
         }
         let mut room = RESEND_PER_VOTER.saturating_sub(window.out.len());
         let mut chosen = Vec::new();
-        let start = match window.through {
-            Some(t) => Bound::Excluded((t, CommandId(Digest32([0xff; 32])))),
-            None => Bound::Unbounded,
-        };
-        for (seqnum, command) in self.history.held_back.range((start, Bound::Unbounded)) {
-            // Every path that drops a proposal drops it from `held_back`
-            // too; one missing here is passed over, not a panic.
-            let Some(p) = self.history.proposals.get(command) else {
-                continue;
-            };
+        for (seqnum, p) in self.history.proposals.held_back_past(window.through) {
+            let command = &p.command;
             if room == 0 || !p.durable {
                 break;
             }
-            window.through = Some(*seqnum);
+            window.through = Some(seqnum);
             if self.adopted(command, &voter) || window.out.contains(command) {
                 continue;
             }
@@ -3261,9 +3073,8 @@ impl Leader {
         for command in chosen {
             window.out.insert(command);
             self.counts.topped_up += 1;
-            let p = self.history.proposals.get_mut(&command).expect("held back");
-            p.sent.get_or_insert(call);
-            let p = &self.history.proposals[&command];
+            self.history.proposals.sent(command, call);
+            let p = self.history.proposals.get(&command).expect("held back");
             sends.push(PendingSend {
                 context,
                 requires: alloc::vec![p.barrier],
@@ -3285,11 +3096,8 @@ impl Leader {
             .map(|v| self.first_sends.get(v).and_then(|w| w.through))
             .min()
             .flatten();
-        while let (Some(first), Some(reached)) = (self.history.held_back.first(), reached) {
-            if first.0 > reached {
-                break;
-            }
-            self.history.held_back.pop_first();
+        if let Some(reached) = reached {
+            self.history.proposals.sent_to_all(reached);
         }
         if sends.is_empty() {
             return Vec::new();
@@ -3332,26 +3140,11 @@ impl Leader {
         for (c, record) in rows {
             self.history.ledger.stage(barrier, c, record);
         }
-        let admission = self
-            .table
-            .record(&command)
-            .and_then(|r| r.payload)
-            .unwrap_or_else(|| admission_digest(None, 0));
-        let proposal = self
-            .history
-            .proposals
-            .get_mut(&command)
-            .expect("checked above");
-        self.history.by_barrier.remove(&proposal.barrier);
-        self.history.by_barrier.insert(barrier, command);
-        proposal.barrier = barrier;
-        proposal.attempts += 1;
         // Republished below to every voter: a re-proposal held back from
         // a new leader's first batch has had its first send now, and its
         // re-sends are timed from its batch (task-d49).
-        proposal.published = true;
-        let republished = (proposal.seqnum, command);
-        self.history.held_back.remove(&republished);
+        self.history.proposals.retried(command, barrier);
+        let proposal = self.history.proposals.get(&command).expect("checked above");
         let batch = PersistBatch {
             barrier,
             base: None,
@@ -3364,7 +3157,7 @@ impl Leader {
             deps: proposal.deps.clone(),
             paths: proposal.paths.clone(),
             path: proposal.path,
-            admission,
+            admission: proposal.admission,
             seqnum: Some(proposal.seqnum),
         };
         let seqnum = proposal.seqnum;
@@ -3485,11 +3278,9 @@ impl Leader {
         // every batch submitted before its own, not on its own alone.
         let requires: Vec<BarrierId> = self
             .history
-            .unsettled
-            .iter()
-            .map(|(_, c)| &self.history.proposals[c])
-            .filter(|p| !p.durable)
-            .map(|p| p.barrier)
+            .proposals
+            .unwritten()
+            .into_iter()
             .chain(self.own_adoptions.keys().copied())
             .chain(self.history.ledger.in_flight())
             .filter(|b| !self.outbox.as_ref().is_some_and(|o| o.is_failed(b)))
@@ -3548,19 +3339,15 @@ impl Leader {
         }
         loop {
             let mut progressed = false;
-            // A proposal at PRE-ACCEPT is unexecuted, so unsettled; in
-            // identity order, as a pass over every proposal took them
+            // In identity order, as a pass over every proposal took them
             // (task-d46).
-            let mut candidates: Vec<(CommandId, Vec<CommandId>)> = self
-                .history
-                .unsettled
-                .iter()
-                .map(|(_, c)| &self.history.proposals[c])
-                .filter(|p| p.durable && self.table.phase_of(&p.command) == Some(Phase::PreAccept))
-                .map(|p| (p.command, p.deps.clone()))
-                .collect();
-            candidates.sort_unstable_by_key(|(c, _)| *c);
-            for (command, deps) in candidates {
+            let mut candidates = self.history.proposals.unaccepted(&self.table);
+            candidates.sort_unstable();
+            for command in candidates {
+                let Some(proposal) = self.history.proposals.get(&command) else {
+                    continue;
+                };
+                let deps = proposal.deps.clone();
                 if self.table.accept(command, deps).is_ok() {
                     progressed = true;
                     // The acceptance happened: record it durably now, not
@@ -4050,14 +3837,13 @@ impl Leader {
     /// a new proposal of the command, the highest is looked for below.
     fn adopted_through(&mut self, voter: &ReplicaId) -> Option<(u64, CommandId)> {
         let top = *self.adopted_through.get(voter)?;
-        if self.history.durable.contains(&top) && self.adopted(&top.1, voter) {
+        if self.history.proposals.is_durable(&top) && self.adopted(&top.1, voter) {
             return Some(top);
         }
         let found = self
             .history
-            .durable
-            .range(..top)
-            .rev()
+            .proposals
+            .durable_below(top)
             .find(|(_, c)| self.adopted(c, voter))
             .copied();
         match found {
@@ -4089,7 +3875,7 @@ impl Leader {
             return None;
         }
         let resent = self.resent.get(&(*command, *voter));
-        let sent = self.history.proposals[command].sent;
+        let sent = self.history.proposals.get(command)?.sent;
         let old = decided && sent.is_some_and(|at| call >= at.saturating_add(RESEND_HANDOFF_CALLS));
         Some(match (resent, sent) {
             (Some(r), _) if call < r.next => return None,
@@ -4119,7 +3905,7 @@ impl Leader {
         let mut order: Vec<(u64, CommandId)> = self
             .history
             .proposals
-            .values()
+            .iter()
             .filter(|p| p.durable)
             .map(|p| (p.seqnum, p.command))
             .collect();
@@ -4365,6 +4151,15 @@ mod tests {
     /// authentication boundary's (`cargo xtask check-deps`), and the
     /// guard does not read them.
     fn request(seq: u64) -> (Vec<u8>, CommandId) {
+        let (retry_key, request) = put(seq);
+        let command = CommandId::derive(&retry_key, &request).unwrap();
+        let frame = MessageV1::Request(RequestV1::new(retry_key, &request, 0, 0).unwrap())
+            .encode()
+            .unwrap();
+        (frame, command)
+    }
+
+    fn put(seq: u64) -> (RetryKey, LogicalRequest) {
         let retry_key = RetryKey {
             cluster_id: ClusterId([1; 16]),
             domain_id: DomainId([2; 16]),
@@ -4381,11 +4176,7 @@ mod tests {
                 prev_kv: false,
             }),
         );
-        let command = CommandId::derive(&retry_key, &request).unwrap();
-        let frame = MessageV1::Request(RequestV1::new(retry_key, &request, 0, 0).unwrap())
-            .encode()
-            .unwrap();
-        (frame, command)
+        (retry_key, request)
     }
 
     fn persisted(effects: &[Effect]) -> Vec<PersistBatch> {
@@ -4456,7 +4247,7 @@ mod tests {
         let row = decode_dependency(batch.updates[1].value.as_ref().unwrap()).unwrap();
         assert_eq!(row.deps, vec![held]);
         assert_eq!(row.phase, Phase::PreAccept, "the guard failed");
-        assert!(!leader.history.proposals[&c].accepts);
+        assert!(!leader.proposal(&c).unwrap().accepts);
         assert_eq!(leader.table.phase_of(&c), Some(Phase::PreAccept));
         // Only the proposal and the reply wait on the batch: no adoption.
         assert_eq!(leader.pending_sends(), 3);
@@ -4489,7 +4280,7 @@ mod tests {
         let [batch] = persisted(&proposed).try_into().unwrap();
         let row = decode_dependency(batch.updates[1].value.as_ref().unwrap()).unwrap();
         assert_eq!(row.phase, Phase::Accept);
-        assert!(leader.history.proposals[&c].accepts);
+        assert!(leader.proposal(&c).unwrap().accepts);
         assert!(leader.own_adoptions.contains_key(&batch.barrier));
         // Durable: nothing more is written for it.
         let after = leader.step(Event::Storage(StorageEvent::JournalDurable {
@@ -4515,9 +4306,7 @@ mod tests {
 
     /// task-d111's cut (e): the release gate starts where it last
     /// stopped. With the table full of proposals unexecuted and none
-    /// committed, each call hands the gate one, not every one, and a
-    /// proposal entered at a lower number than the frontier is walked
-    /// again.
+    /// committed, each call hands the gate one, not every one.
     #[test]
     fn the_release_gate_walks_from_where_it_stopped() {
         let mut leader = booted();
@@ -4529,19 +4318,59 @@ mod tests {
         }
         let held = leader.unexecuted_in_order().len();
         assert!(held > 1, "{held} held");
-        leader.release_walked.set(0);
+        leader.history.proposals.walked.set(0);
         for _ in 0..10 {
             assert!(leader.release_ready().is_empty());
         }
-        assert_eq!(leader.release_walked.get(), 10, "one of {held} a call");
-        let first = leader.history.proposals[&commands[0]].seqnum;
+        // Once for the walk, and once to see where the next one starts.
+        let walked = leader.history.proposals.walked.get();
+        assert_eq!(walked, 20, "two of {held} a call");
+        let first = leader.proposal(&commands[0]).unwrap().seqnum;
         assert_eq!(leader.release_from, first);
-        // A proposal entered below the frontier lowers it.
-        leader.release_from = first + 50;
-        let mut again = leader.history.proposals[&commands[1]].clone();
-        again.seqnum = first + 1;
-        leader.put_proposal(again);
-        assert_eq!(leader.release_from, first + 1);
+        // The next proposal is entered past it, whatever it reached.
+        assert_eq!(leader.history.proposals.next(), first + held as u64);
+    }
+
+    /// A rejected batch goes again as the same proposal, also when the
+    /// command executed and its record went to history meanwhile, as one
+    /// that a new leader took over at COMMIT can: the record no longer
+    /// says which facts it was proposed under (task-d139).
+    #[test]
+    fn a_proposal_sent_again_names_its_facts_after_its_record_went() {
+        let mut leader = booted();
+        let (_, c) = request(1);
+        let (retry_key, put) = put(1);
+        let frame = MessageV1::Request(RequestV1::new(retry_key, &put, 0, 7).unwrap());
+        let effects = leader.propose(&frame.encode().unwrap(), None);
+        let [batch] = persisted(&effects).try_into().unwrap();
+        let admission = leader.proposal(&c).unwrap().admission;
+        assert_ne!(admission, admission_digest(None, 0));
+        leader.table.commit(c).unwrap();
+        leader.table.execute(c).unwrap();
+        leader.table.retire(&c).unwrap();
+        let failed = leader.step(Event::Storage(StorageEvent::Failed {
+            barrier_id: batch.barrier,
+            error: StorageError::DefinitelyNotCommitted,
+        }));
+        let [again] = persisted(&failed).try_into().unwrap();
+        assert_eq!(again.updates, batch.updates);
+        let sent = leader.step(Event::Storage(StorageEvent::JournalDurable {
+            barrier_id: again.barrier,
+            journal_seq: LocalJournalSeq::new(1).unwrap(),
+        }));
+        let proposed: Vec<Digest32> = failed
+            .iter()
+            .chain(&sent)
+            .filter_map(|e| match e {
+                Effect::SendWhenDurable { frame, .. } => ProtocolMessage::decode(frame).ok(),
+                _ => None,
+            })
+            .filter_map(|m| match m {
+                ProtocolMessage::Proposal(ack) => Some(ack.admission),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(proposed, [admission; 2]);
     }
 
     /// #435 review: a walk that failed released nothing, so the next one
@@ -4715,7 +4544,7 @@ mod tests {
                 "{at}"
             );
             assert_eq!(leader.pending_sends(), sends, "{at}: something was sent");
-            assert!(!leader.history.proposals.contains_key(&c), "{at}: proposed");
+            assert!(!leader.history.proposals.contains(&c), "{at}: proposed");
             assert!(
                 !leader.history.payloads.contains_key(&c),
                 "{at}: payload taken"
@@ -4746,7 +4575,7 @@ mod tests {
         let effects = leader.propose(&frame, None);
         assert!(persisted(&effects).is_empty(), "{effects:?}");
         assert_eq!(leader.take_rejections(), vec![Rejection::DecidedNothing(c)]);
-        assert!(!leader.history.proposals.contains_key(&c));
+        assert!(!leader.history.proposals.contains(&c));
         assert!(!leader.history.payloads.contains_key(&c));
     }
 }

@@ -219,8 +219,8 @@ pub use rows::{
     promise_update, proposal_key, proposal_update, seal_key, seal_update, sync_key, sync_update,
 };
 pub use speculation::{
-    DEFAULT_SPECULATION_BOUND, ReleaseGate, Speculation, SpeculationMismatch, SpeculationRequest,
-    TentativeOutcome,
+    DEFAULT_SPECULATION_BOUND, Speculation, SpeculationMismatch, SpeculationRequest,
+    TentativeOutcome, release_prefix,
 };
 pub use summary::{
     DurableLedger, HistoryMaps, MAX_PAGE_ASK, MAX_PAGE_ENTRIES, MAX_REPORT_PAGES, PageError,

@@ -14,6 +14,7 @@ use core::fmt;
 use core::ops::Deref;
 
 use coord_types::CommandId;
+use coord_types::identity::Digest32;
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
 #[cfg(verus_keep_ghost)]
@@ -116,6 +117,24 @@ pub fn keep_in_map<K: Ord, V, F: Fn(&K, &V) -> bool>(map: &mut BTreeMap<K, V>, k
 ))]
 pub fn keep_in_set<T: Ord, F: Fn(&T) -> bool>(set: &mut BTreeSet<T>, keep: F) {
     set.retain(keep);
+}
+
+/// The first entry of an index by sequence number that is numbered `from`
+/// or later.
+#[cfg_attr(verus_keep_ghost, verifier::external_body, verus_spec(r =>
+    requires
+        btree_set_inv(index),
+    ensures
+        match r {
+            Some(first) => index@.contains(*first) && first.0 >= from
+                && forall|key: (u64, CommandId)| #[trigger] index@.contains(key)
+                    && key.0 >= from ==> key.0 >= first.0,
+            None => forall|key: (u64, CommandId)| #[trigger] index@.contains(key)
+                ==> key.0 < from,
+        },
+))]
+pub fn first_from(index: &BTreeSet<(u64, CommandId)>, from: u64) -> Option<&(u64, CommandId)> {
+    index.range((from, CommandId(Digest32([0; 32])))..).next()
 }
 
 /// Whether two conflict keys are the same.

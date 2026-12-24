@@ -5,13 +5,11 @@
 use coord_types::{CommandId, RetryKey};
 use vstd::prelude::*;
 
+use super::super::Proposal;
 use super::*;
 pub use crate::forgetting::proof::*;
 
 verus! {
-
-#[verifier::external_type_specification]
-pub struct ExProposal(Proposal);
 
 impl History {
     /// What the functions that drop history need of the maps.
@@ -19,43 +17,19 @@ impl History {
         &&& self.ledger.inv()
         &&& btree_map_inv(&self.bindings)
         &&& btree_map_inv(&self.payloads)
-        &&& btree_map_inv(&self.by_barrier)
         &&& btree_set_inv(&self.served_payloads)
         &&& btree_set_inv(&self.answer_on_release)
         &&& btree_set_inv(&self.relayed)
-        &&& btree_set_inv(&self.unsettled)
-        &&& btree_set_inv(&self.durable)
-        &&& btree_set_inv(&self.held_back)
+        &&& self.proposals.inv()
     }
 
     /// `after` keeps nothing about `c`, and everything about every other
     /// command.
     pub(in crate::leader) open spec fn forgot(self, c: CommandId, after: History) -> bool {
-        let proposal = self.proposals@[c];
-        let proposed = self.proposals@.contains_key(c);
         &&& after@ == self@.forget(c)
         &&& after.answer_on_release@ == self.answer_on_release@.remove(c)
         &&& after.relayed@ == self.relayed@.remove(c)
-        &&& after.unsettled@ == if proposed {
-            self.unsettled@.remove((proposal.seqnum, c))
-        } else {
-            self.unsettled@
-        }
-        &&& after.durable@ == if proposed {
-            self.durable@.remove((proposal.seqnum, c))
-        } else {
-            self.durable@
-        }
-        &&& after.held_back@ == if proposed {
-            self.held_back@.remove((proposal.seqnum, c))
-        } else {
-            self.held_back@
-        }
-        &&& after.by_barrier@ == if proposed {
-            unbound(self.by_barrier@, proposal.barrier, c)
-        } else {
-            self.by_barrier@
-        }
+        &&& after.proposals@ == self.proposals@.forget(c)
     }
 
     /// `after` keeps nothing about any command the table has forgotten, and
@@ -65,10 +39,7 @@ impl History {
         &&& self@.sweeps_to(table, after@)
         &&& after.answer_on_release@ == self.answer_on_release@.intersect(table.records.dom())
         &&& after.relayed@ == self.relayed@.intersect(after.answer_on_release@)
-        &&& after.unsettled@ == naming(self.unsettled@, after.proposals@.dom())
-        &&& after.durable@ == naming(self.durable@, after.proposals@.dom())
-        &&& after.held_back@ == naming(self.held_back@, after.proposals@.dom())
-        &&& after.by_barrier@ == barriers_naming(self.by_barrier@, after.proposals@.dom())
+        &&& after.proposals@ == self.proposals@.sweep(table)
     }
 }
 
@@ -81,7 +52,7 @@ impl View for History {
             payloads: self.payloads@,
             served: self.served_payloads@,
             votes: self.votes@,
-            places: self.proposals@,
+            places: self.proposals@.held,
             bindings: self.bindings@,
         }
     }
