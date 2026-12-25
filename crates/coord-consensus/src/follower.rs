@@ -6544,14 +6544,15 @@ impl Follower {
             // from this replica for it (task-d07). An acknowledgement that
             // was lost on the way is published to the leader again, as it
             // was published the first time.
-            if self.kept_evidence(&command) {
+            if self.kept_adoption(&command) {
                 return self.reacknowledge(command, from);
             }
-            // Nothing kept to publish again: adopted before a restart --
-            // the evidence store is this boot's, so the acknowledgement,
+            // No adoption kept to publish again: adopted before a restart
+            // -- the evidence store is this boot's, so the acknowledgement,
             // if it was ever sent, went with it -- or kept past the
-            // store's bound. Without an answer the leader re-sent it for
-            // ever and, with a voter down, never learned it.
+            // store's bound, or dropped because a batch that it waited for
+            // failed. Without an answer the leader re-sent it for ever and,
+            // with a voter down, never learned it.
             //
             // A command decided here is answered from its durable record,
             // to the leader alone (below). One only accepted is taken as
@@ -6833,11 +6834,15 @@ impl Follower {
         self.rows().payload_row(command)
     }
 
-    /// Whether this boot kept what this replica acknowledged for `command`
-    /// in the current ballot.
-    fn kept_evidence(&self, command: &CommandId) -> bool {
+    /// Whether this boot kept the adoption that this replica acknowledged
+    /// for `command` in the current ballot, and nothing that it waits for
+    /// failed. Its fast acknowledgement alone is no answer to the leader,
+    /// which sends a proposal again for want of the adoption.
+    fn kept_adoption(&self, command: &CommandId) -> bool {
         let ballot = self.config.quorum.ballot();
-        self.replay.kept(command).iter().any(|e| e.ballot == ballot)
+        self.outbox
+            .as_ref()
+            .is_some_and(|o| self.replay.adoption(command, ballot, o).is_some())
     }
 
     /// Publish to `leader` again what this replica acknowledged for

@@ -1411,17 +1411,15 @@ impl Leader {
         {
             return None;
         }
-        self.replay.kept(&command).iter().find_map(|e| {
-            matches!(
-                ProtocolMessage::decode(&e.frame),
-                Ok(ProtocolMessage::SlowAck(ref ack)) if ack.replica == me
-            )
-            .then(|| PendingSend {
-                context: e.context,
-                requires: e.requires.clone(),
-                to,
-                frame: e.frame.clone(),
-            })
+        let ballot = self.config.quorum.ballot();
+        let e = self
+            .replay
+            .adoption(&command, ballot, self.outbox.as_ref()?)?;
+        Some(PendingSend {
+            context: e.context,
+            requires: e.requires.clone(),
+            to,
+            frame: e.frame.clone(),
         })
     }
 

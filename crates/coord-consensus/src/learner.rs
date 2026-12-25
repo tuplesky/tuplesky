@@ -270,7 +270,7 @@ impl Learner {
             forall|c: CommandId| #[trigger] final(table)@.committable(c)
                 ==> learned_as(old(self)@.mode, votes@, c) is None,
     ))]
-    pub fn commit_learned(
+    pub(crate) fn commit_learned(
         &mut self,
         table: &mut CommandTable,
         votes: &CommandMap<VoteSet>,
@@ -308,7 +308,7 @@ impl Learner {
                 ==> eligible.ensures((&c,), false)
                     || learned_as(old(self)@.mode, votes@, c) is None,
     ))]
-    pub fn commit_learned_where<E: Fn(&CommandId) -> bool>(
+    pub(crate) fn commit_learned_where<E: Fn(&CommandId) -> bool>(
         &mut self,
         table: &mut CommandTable,
         votes: &CommandMap<VoteSet>,

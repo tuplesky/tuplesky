@@ -12,8 +12,8 @@ use vstd::std_specs::cmp::OrdSpec;
 use super::*;
 use crate::commands::CommandRecord;
 use crate::summary::proof::{
-    Completion, completes, last_of, later, lemma_all_written, record_writes, removal_writes,
-    step_completes, step_writes, theorem_newest_completion_wins,
+    Completion, Writes, completes, last_of, later, lemma_all_written, record_writes,
+    removal_writes, step_completes, step_writes, theorem_newest_completion_wins,
 };
 
 verus! {
@@ -470,7 +470,9 @@ pub struct Landed {
 /// moment it left, as far as `x` goes. The premises, on the journal and on what
 /// is written since: the batches that write `x` are in the journal in the order
 /// of their barriers and after the row of `x` that was durable, none of those
-/// in flight removes `x`, and no batch queued since writes it.
+/// in flight removes `x`, and nothing written since writes it. A batch still
+/// open when the acknowledgement was published, as a frame's is, takes the rows
+/// of other commands after that ([`lands_as`]).
 pub open spec fn lands(
     here: Here,
     seen: Set<BarrierId>,
@@ -483,8 +485,11 @@ pub open spec fn lands(
     &&& run[0] == here.ledger
     &&& forall|b: BarrierId| #[trigger]
         here.ledger.outstanding(b) && seen.contains(b) ==> landed.at.contains_key(b) && 0
-            <= landed.at[b] < steps.len() && steps[landed.at[b]] == Some(
-            Completion { writes: here.ledger.writes(b), sequence: landed.sequence[b] },
+            <= landed.at[b] < steps.len() && lands_as(
+            steps[landed.at[b]],
+            here.ledger.writes(b),
+            landed.sequence[b],
+            x,
         )
     &&& forall|b: BarrierId| #[trigger]
         here.ledger.outstanding(b) ==> !here.ledger.removed(b).contains(x)
@@ -498,6 +503,19 @@ pub open spec fn lands(
         0 <= i < steps.len() && #[trigger] step_writes(steps, i, x) ==> exists|b: BarrierId|
          #[trigger]
             stages_it(here.ledger, b, x) && landed.at[b] == i
+}
+
+/// The step completes a batch at `sequence`, and what the batch makes of `x` is
+/// what `writes` did, whatever it writes of other commands.
+pub open spec fn lands_as(
+    step: Option<Completion>,
+    writes: Writes,
+    sequence: LocalJournalSeq,
+    x: CommandId,
+) -> bool {
+    &&& step is Some
+    &&& step->Some_0.sequence == sequence
+    &&& last_of(step->Some_0.writes, x) == last_of(writes, x)
 }
 
 pub open spec fn stages_it(ledger: Ledger, b: BarrierId, x: CommandId) -> bool {

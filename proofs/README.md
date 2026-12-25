@@ -911,10 +911,13 @@ when it leaves. The follower's side is in `follower/durability.rs`, the leader's
   those batches is durable (`prerequisites_hold`). For every command that was settled when it
   was published, the durable row is then the newest that was written, and the payload row is
   durable, unless the command is nothing and has none. As long as nothing is owed, that holds
-  for its command and all that comes before it by the rows
-  (`theorem_what_comes_before_is_settled`). The premises are on the journal: the batches that
-  write a command go into it in the order of their barriers, none in flight removes its row,
-  and none queued since writes it.
+  for its command and all that comes before it by the rows, each held here with its payload
+  or as a nothing (`theorem_what_comes_before_is_settled`). A chain ends at a command that
+  isn't, so of that one and what only it names, nothing is claimed. The premises are on the
+  journal: the batches that write a command go into it in the order of their barriers, none
+  in flight removes its row, and nothing written since writes it. A batch still open when the
+  acknowledgement was published, as a frame's is, may take other commands' rows after that
+  (`lands_as`).
 - **What a learning pass commits** (`commit_learned_where`). Only commands at ACCEPT that may
   commit and that the votes counted here have learned, each after its dependencies. When it
   stops, no such command is left. It says which the fast predicate learned.
@@ -929,11 +932,13 @@ when it leaves. The follower's side is in `follower/durability.rs`, the leader's
 Not covered:
 
 - **A batch that fails alone.** A failure can leave rows that name a command whose own rows
-  are gone, and `theorem_a_batch_leaves_nothing_owed` says nothing of that. `coordd` stops at
-  a failure, and its journal fails every batch behind the one that failed. Short of that, the
-  next vote that reaches the command writes its rows again, and `carry_stale` does it for a
-  decided one. What `carry_stale` writes is covered only as to which records it looks at
-  (`rows_due`).
+  are gone, and `theorem_a_batch_leaves_nothing_owed` says nothing of that. `coordd`'s journal
+  fails every batch behind the one that failed. The voter stops if an execution's was among
+  them, and goes on otherwise. The next vote that reaches the command then writes its rows
+  again, and `carry_stale` does it for a decided one. What `carry_stale` writes is covered
+  only as to which records it looks at (`rows_due`).
+- **A dependency without its payload here**, or not initialized. A vote names it and carries
+  no row of it. Its payload row is written once the payload comes.
 - **What `follower.rs` gives**: that the updates of a batch are the rows staged for it; that
   the rows a Sync's installation, a catch-up window and a rebinding write leave nothing owed;
   and that every command whose rows may be older than its record is among `unwritten`.
