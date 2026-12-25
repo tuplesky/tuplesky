@@ -590,6 +590,32 @@ pub proof fn theorem_a_report_holds_the_decision(parts: Parts, slow: SlowDecisio
     assert(parts.selection.contains_key(c) ==> !unlike(parts.selection[c]));
 }
 
+/// A decision that the voter's own selection has is reported whatever row lies
+/// under it. The row can be of an earlier ballot, while the one that installs
+/// the selection is in flight: then what is said is the selection's.
+pub proof fn theorem_a_selected_decision_is_reported(parts: Parts, slow: SlowDecision)
+    requires
+        ({
+            let c = slow.command;
+            let e = parts.selection[c];
+            let record = parts.record(c);
+            &&& parts.selection.contains_key(c) && committed(e.phase)
+            &&& e.deps@.to_set() == slow.deps
+            &&& e.admission == Some(slow.facts) || e.admission is None && record is Some
+                && record->0.payload == Some(
+                slow.facts,
+            )
+            // A follower installed it, and took no other decision since.
+            &&& parts.leads || !parts.pending.contains_key(c) && speaks(parts.voter.table, c, e)
+            &&& record is Some ==> rank(record->0.phase) <= rank(Phase::Commit)
+            &&& !parts.voter.table.is_forgotten(c)
+        }),
+    ensures
+        parts.says(slow.command) matches Some(said) && committed(said.phase) && said.deps.to_set()
+            == slow.deps && said.admission == Some(slow.facts),
+{
+}
+
 /// What a voter decided is not said otherwise by a selection it accepted
 /// before: only a follower installs one over what it decided.
 pub proof fn theorem_a_decision_stands(parts: Parts, slow: SlowDecision)
@@ -611,8 +637,8 @@ pub proof fn theorem_a_decision_stands(parts: Parts, slow: SlowDecision)
 }
 
 /// A report makes nothing up. What it says has a record or an accepted
-/// selection behind it, a payload said to be present is durable here under
-/// the facts named, and what is said to be committed was decided or executed.
+/// selection behind it, a payload said to be present is one of `served`, under
+/// the facts of the record, and what is said to be committed was decided or executed.
 pub proof fn theorem_nothing_is_made_up(parts: Parts, c: CommandId)
     ensures
         parts.says(c) matches Some(said) ==> {

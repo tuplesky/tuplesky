@@ -6611,6 +6611,107 @@ fn a_report_takes_a_committed_selection_over_an_installation_still_in_flight() {
     assert_eq!(entry.phase, Phase::Commit, "{entry:?}");
 }
 
+/// A report cut between a Sync and the installation of what it committed has
+/// the decision's dependencies, though the durable row has others (review of
+/// #457).
+///
+/// The promise asks for its cut before the Sync's row lands, so the cut waits
+/// for that row and not for the installation, which is queued after it. The
+/// command executes from memory meanwhile and stays in the table, so the report
+/// starts from the row of the ballot before. What it says is the selection's.
+#[test]
+fn a_command_executed_before_its_installation_lands_is_reported_as_selected() {
+    let (b1, b2) = (ballot(1, 2), ballot(2, 0));
+    let mut f = Follower::new(FollowerConfig {
+        identity: identity(1),
+        quorum: quorum(ballot(0, 0)),
+        genesis: ballot(0, 0),
+        frontend: FRONTEND,
+        capacity: 32,
+    });
+    f.step(boot_event(1));
+    // Both write one key, so x depends on y here.
+    let (y, admit_y) = admission(1, 1);
+    let (x, admit_x) = admission(2, 1);
+    settle_follower(&mut f, admit_y);
+    settle_follower(&mut f, admit_x);
+    let promise = |ballot: Ballot| {
+        peer_event(
+            ballot.leader,
+            ProtocolMessage::NewLeader {
+                ballot,
+                executed: ExecutionPosition::ZERO,
+                store: coord_types::ids::StoreInstanceId([0; 16]),
+            },
+        )
+    };
+    settle_follower(&mut f, promise(b1));
+    // b1 decided x without y, and proposes y again.
+    let decision = SyncDecision {
+        ballot: b1,
+        source_ballot: ballot(0, 0),
+        entries: BTreeMap::from([(
+            x,
+            coord_consensus::SyncEntry {
+                phase: Phase::Commit,
+                ..selected(x, &[])
+            },
+        )]),
+        reproposed: BTreeSet::from([y]),
+        counted: Default::default(),
+        nothing: Default::default(),
+    };
+    let marker = f.step(peer_event(r(2), ProtocolMessage::Sync(decision)));
+    let mut later = f.step(promise(b2));
+    let mut installs = Vec::new();
+    for e in durable_events(&marker) {
+        installs.extend(f.step(e));
+    }
+    assert_eq!(f.ballots().synced(), b1);
+    assert!(
+        installs.iter().any(|e| matches!(e, Effect::Persist(_))),
+        "x's installation was queued: {installs:?}"
+    );
+    assert_eq!(f.next_executable(), Some(x));
+    f.applied(
+        x,
+        &AppliedOutcome {
+            position: ExecutionPosition::ZERO.checked_next().unwrap(),
+            revision: None,
+            result_digest: Digest32(x.0.0),
+            response: x.0.0.to_vec(),
+        },
+    )
+    .unwrap();
+    assert!(f.table().record(&x).is_some(), "x is not retired yet");
+    assert_eq!(f.table().phase_of(&x), Some(Phase::Executed));
+    for e in durable_events(&later.clone()) {
+        later.extend(f.step(e));
+    }
+
+    let durable = f.ledger().record(&x).unwrap();
+    assert_eq!(
+        (durable.phase, durable.deps.clone()),
+        (Phase::PreAccept, vec![y])
+    );
+    let flying = f.ledger().in_flight_records();
+    assert_eq!(
+        (flying[&x].phase, flying[&x].deps.clone()),
+        (Phase::Commit, vec![])
+    );
+    let sent: Vec<coord_consensus::ReportEntry> = sent_to(&later, r(0))
+        .into_iter()
+        .filter_map(|m| match m {
+            ProtocolMessage::ReportPage(page) => Some(page.entries),
+            _ => None,
+        })
+        .flatten()
+        .collect();
+    let entry = sent.iter().find(|e| e.command == x).unwrap();
+    assert_eq!((entry.phase, entry.deps.clone()), (Phase::Commit, vec![]));
+    assert!(entry.payload_present);
+}
+
 /// task-d34 (found by the protocol simulator, row 10, three voters, seed
 /// 58): a selected entry whose payload arrives after the Sync row is
 /// reported while its installation becomes durable.

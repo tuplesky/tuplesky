@@ -658,19 +658,34 @@ campaign, below.
 - **A decision stands** (`theorem_a_decision_stands`). No selection changes the dependencies
   that a follower reports of a command it committed or executed, given that its row has them,
   and an executed one is reported as committed.
+- **A selected decision is reported whatever the row says**
+  (`theorem_a_selected_decision_is_reported`). The row can be of an earlier ballot, and the
+  one that installs the selection still in flight, or cut off from the report. An entry at
+  COMMIT of the selection that the voter is synchronized to goes over it, and its
+  dependencies and facts are what is said. A follower must not have decided the command
+  otherwise since.
 - **Nothing is made up** (`theorem_nothing_is_made_up`). Dependencies are those of the row or
-  of a selected entry. A payload said to be present has a durable row here, under the facts
-  named. What is said to be committed executed here, or its row or an entry says so.
+  of a selected entry. A payload said to be present is one of `served`, under the facts of
+  the row that the report starts from. What is said to be committed executed here, or its row
+  or an entry says so.
+
+The caller gives `served`. That such a payload is durable, and under the facts of that row,
+is a premise, also where the row is one in flight. What is proved of `served` and what isn't
+is with the submissions, below.
 
 Not covered:
 
-- **That the newest row of an executed command has the dependencies that it executed with.**
-  It is a premise above. The report reads the row in flight only of a command that is out
-  of the table. For one still in it, an older durable row would be reported. Read
-  through, the code gives no such case: the report waits for every batch submitted before
-  its cut, what is pulled after that is retired as it executes, and an installation's
-  commands are in the selection laid over the rows. A check of just this in every report
-  of the simulators and of the activation tests found none.
+- **That the row of an executed command has the dependencies that it executed with.** That is
+  a premise of two of the theorems above, on the row that the report starts from. It can be
+  false. The report reads the row in flight only of a command that is out of the table, and a
+  Sync's commit can execute before the row that installs it lands. A promise that asked for
+  its cut before the Sync landed doesn't wait for that row. The report then starts from the
+  row of the ballot before, and has the decision from the selection laid over it, as
+  `a_command_executed_before_its_installation_lands_is_reported_as_selected` checks. That is
+  the case of the theorem on a selected decision, which has no such premise. That nothing
+  else runs ahead of its row for a command still in the table is not proved. A check
+  of every report of the simulators and of the activation tests, before that test was
+  written, found no case.
 - **A leader's rows in flight.** Its report reads none. It waits for those submitted before
   the promise too, and the same check found nothing.
 - **How the machines call it**: that the selection given is the one of the ballot that the
