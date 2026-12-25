@@ -8283,6 +8283,13 @@ fn under_the_rule_an_acceptance_no_report_holds_a_payload_for_waits_the_bound_an
         Some(coord_consensus::NOTHING_ADMISSION)
     );
     assert!(decision.nothing.is_empty(), "an entry, not a re-proposal");
+
+    // Control: without the rule it waits on, past the bound too.
+    let rules = coord_consensus::SelectionRules::default();
+    let (mut f, _, _, _, _) = campaign_under(rules, false, Some(Phase::Accept), true);
+    f.end_report_wait();
+    assert!(f.take_rejections().is_empty());
+    assert!(f.campaign_state().is_some_and(|c| c.decision().is_none()));
 }
 
 /// The same payload shape with the runtime's report wait switched off
@@ -15307,4 +15314,133 @@ fn a_fast_decision_after_a_command_of_an_old_record_is_kept() {
     for i in 2..5 {
         assert_eq!(cluster.nodes[i].executed, [y, p, c, z], "r{i}");
     }
+}
+
+/// A replica casts no fast vote before it installed every entry of its Sync
+/// (task-d150).
+///
+/// - On ballot 0 nodes 0 and 4 accept `a`, which node 1 doesn't hear of: it holds
+///   `e` and then `t`. Node 3 wins ballot 1 from nodes 1 and 4: `a` is an entry,
+///   and so is `t`, after `e`, which is proposed again. So node 3's path log
+///   starts from `t`, and node 1 has the Sync.
+/// - Node 4 wins ballot 2 from node 0, which holds `a`, and node 2, which holds
+///   `t` alone. Its Sync names `t` and not `e`, so node 3 lets go of
+///   `e`, and holds `t` still.
+/// - Node 1 wins ballot 3 from nodes 0 and 2. Its selection is that of ballot 1
+///   again, and so its path log starts from `t` too. Node 3 follows it. It
+///   doesn't hold `e`, so the entry of `t` waits.
+/// - `f` and `c` come, and nodes 1, 2 and 3 order them alike: node 3's records
+///   had the leader's dependencies and its path, which decided both fast. Then
+///   a submission of `e` reaches node 3, which orders it after `c`.
+///
+/// Node 0 then campaigns, and reads the reports of nodes 3 and 4 and its own.
+/// `c`, `f`, `t`, `e` and `c` went round in a circle there, so both `c` and
+/// `f` were proposed again, `c` first.
+#[test]
+fn no_fast_vote_before_the_whole_sync_is_installed() {
+    // Identities in the order that the re-proposals would take.
+    let mut names = Cluster::with_voters(1, 32, 5);
+    let mut seqs: Vec<(CommandId, u64)> = (1..=5)
+        .map(|seq| (names.admit_at(seq, 1, &[]), seq))
+        .collect();
+    seqs.sort_unstable();
+    let [a, es, ts, cs, fs] = [seqs[0].1, seqs[1].1, seqs[2].1, seqs[3].1, seqs[4].1];
+
+    let mut cluster = Cluster::with_voters(1, 32, 5);
+    let all: Vec<(u8, u8)> = (0..5).flat_map(|a| (0..5).map(move |b| (a, b))).collect();
+    // Node `a` hears nodes `b` and `c`, and they hear it.
+    let only = |a: u8, b: u8, c: u8| -> Vec<(u8, u8)> {
+        let open = [(a, b), (b, a), (a, c), (c, a)];
+        all.iter().copied().filter(|p| !open.contains(p)).collect()
+    };
+    let sync_of = |cluster: &Cluster, i: usize, b: Ballot| {
+        assert!(matches!(cluster.nodes[i].role, Some(Role::Leader(_))));
+        let sync = sync_rows(&cluster.nodes[i].storage).pop().unwrap();
+        assert_eq!(sync.ballot, b);
+        sync
+    };
+    // Node 3 promises the ballot of `sync` late, and takes it.
+    let follow = |cluster: &mut Cluster, sync: &SyncDecision| {
+        let new_leader = ProtocolMessage::NewLeader {
+            ballot: sync.ballot,
+            executed: ExecutionPosition::ZERO,
+            store: coord_types::ids::StoreInstanceId([0; 16]),
+        };
+        for message in [new_leader, ProtocolMessage::Sync(sync.clone())] {
+            let effects = cluster.nodes[3].step(peer_event(sync.ballot.leader, message));
+            cluster.handle(3, effects);
+            cluster.convert_roles();
+        }
+        let quorum = cluster.nodes[3].follower().quorum();
+        assert_eq!(quorum.ballot(), sync.ballot);
+    };
+
+    // Ballot 0.
+    cluster.cut.clone_from(&all);
+    cluster.cut.retain(|p| *p != (0, 4) && *p != (4, 0));
+    let a = cluster.admit_at(a, 1, &[0, 4]);
+    cluster.settle();
+    let e = cluster.admit_at(es, 1, &[1]);
+    let t = cluster.admit_at(ts, 1, &[1]);
+    // Ballot 1.
+    cluster.cut = only(3, 1, 4);
+    cluster.drop_sync = vec![(3, 4)];
+    cluster.drop_proposals = all.clone();
+    cluster.campaign(3, ballot(1, 3));
+    cluster.settle();
+    let first = sync_of(&cluster, 3, ballot(1, 3));
+    assert_eq!(first.entries.get(&t).map(|x| x.deps.clone()), Some(vec![e]));
+    assert!(first.reproposed.contains(&e));
+    // Ballot 2.
+    cluster.cut = only(4, 0, 2);
+    cluster.no_fetch = vec![0, 1, 2, 3];
+    cluster.drop_sync = vec![(4, 0), (4, 2)];
+    cluster.admit_at(ts, 1, &[2]);
+    cluster.campaign(4, ballot(2, 4));
+    cluster.settle();
+    let second = sync_of(&cluster, 4, ballot(2, 4));
+    assert_eq!(second.entries.keys().copied().collect::<Vec<_>>(), [a]);
+    assert!(second.reproposed.contains(&t));
+    follow(&mut cluster, &second);
+    let table = cluster.nodes[3].follower().table();
+    assert_eq!(table.phase_of(&e), None);
+    assert_eq!(table.phase_of(&t), Some(Phase::PreAccept));
+    // Ballot 3.
+    cluster.cut = only(1, 0, 2);
+    cluster.no_fetch = vec![0, 3, 4];
+    cluster.drop_sync = vec![(1, 0)];
+    cluster.drop_proposals.retain(|p| *p != (1, 2));
+    cluster.campaign(1, ballot(3, 1));
+    cluster.settle();
+    let third = sync_of(&cluster, 1, ballot(3, 1));
+    assert_eq!(third.entries.get(&t).map(|x| x.deps.clone()), Some(vec![e]));
+    follow(&mut cluster, &third);
+    let f = cluster.admit_at(fs, 1, &[1, 2, 3]);
+    let c = cluster.admit_at(cs, 1, &[1, 2, 3]);
+    cluster.settle();
+    cluster.admit_at(es, 1, &[3]);
+
+    let record = |i: usize| {
+        let table = match cluster.nodes[i].role.as_ref().unwrap() {
+            Role::Follower(f) => f.table(),
+            Role::Leader(l) => l.table(),
+        };
+        let record = table.record(&c).unwrap();
+        (record.deps.clone(), record.path)
+    };
+    assert_eq!(record(1).0, [f]);
+    assert_eq!(record(2), record(1));
+    let decided = record(3) == record(1);
+    let next = ballot(4, 0);
+    let reports = [3, 4, 0].map(|i| match cluster.nodes[i].role.as_ref().unwrap() {
+        Role::Follower(f) => f.report(next),
+        Role::Leader(l) => l.report(next),
+    });
+    let decision = coord_consensus::select(&quorum_among(next, 5), &reports).unwrap();
+    assert!(
+        !decided || decision.entries.contains_key(&c),
+        "a command decided fast is proposed again: {:?}",
+        decision.reproposed
+    );
+    assert!(!decided, "a fast vote before the entry of t is installed");
 }

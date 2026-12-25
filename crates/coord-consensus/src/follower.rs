@@ -5294,6 +5294,19 @@ impl Follower {
             .fast_eligible(&self.config.identity.replica)
     }
 
+    /// Whether what this replica pre-accepts now is a fast vote.
+    ///
+    /// Not before every entry of its Sync is installed (task-d150). An entry
+    /// that waits can follow a command that this replica doesn't hold, and its
+    /// path log can equal the new leader's all the same, where an earlier
+    /// ballot anchored the same tail. Its vote for a fresh command then counts,
+    /// and once that missing command reaches it, its record of it follows the
+    /// fresh one. The next selection read a cycle there, and dropped a command
+    /// decided fast.
+    fn votes_fast(&self) -> bool {
+        self.in_fast_set() && self.may_vote() && self.sync_pending.is_empty()
+    }
+
     /// Publish an acknowledgement that waits for `barrier`, where its rows
     /// are staged, and for every other batch still outstanding
     /// ([`RowsHere::rests_on`]).
@@ -5696,7 +5709,8 @@ impl Follower {
         // before its ballot is active -- is reported under its synchronized
         // ballot like any record, and kept with its path it read as a
         // fast-set member's pre-acceptance in that ballot.
-        if !(self.in_fast_set() && self.may_vote()) {
+        let votes = self.votes_fast();
+        if !votes {
             self.table.demote(&command);
         }
         // Both entered the table and the history above.
@@ -5731,7 +5745,7 @@ impl Follower {
         // acknowledged: an acknowledgement in the ballot this replica
         // promised away is an acceptance the candidate's selection cannot
         // see (task-d12). Admission itself is fenced in `on_admitted`.
-        if self.in_fast_set() && self.may_vote() {
+        if votes {
             self.fast_counts.acks += 1;
             let ack = FastAck {
                 replica: self.config.identity.replica,

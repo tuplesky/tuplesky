@@ -1217,14 +1217,14 @@ fn fast_case(n: u8, member_d: MemberD) -> FastCase {
 }
 
 /// Voter `me` of [`fast_case`], booted from its durable state under
-/// `promise`: as set up, or restarted later, holding `decided` (a
-/// command, its payload and dependencies) at COMMIT besides.
+/// `promise`: as set up, or restarted later, holding `besides` (a
+/// command, its payload and record) as well.
 fn fast_case_voter(
     n: u8,
     me: u8,
     member_d: MemberD,
     promise: coord_consensus::PromiseRecordV1,
-    decided: Option<(CommandId, coord_consensus::PayloadRecordV1, Vec<CommandId>)>,
+    besides: Option<(CommandId, coord_consensus::PayloadRecordV1, CommandRecord)>,
 ) -> Follower {
     let b6 = ballot(6, 0);
     let b7 = ballot(7, 0);
@@ -1257,8 +1257,8 @@ fn fast_case_voter(
             payloads.push((d, pd));
         }
     }
-    if let Some((c, pc, deps)) = decided {
-        rows.push((c, held(Phase::Commit, deps, &pc)));
+    if let Some((c, pc, record)) = besides {
+        rows.push((c, record));
         payloads.push((c, pc));
     }
     let mut f = Follower::recover_with_syncs(
@@ -1280,10 +1280,14 @@ fn fast_case_voter(
     f
 }
 
-/// `C`, submitted to voter `me` in `b7`'s fast path: the dependencies of
-/// its durable vote. A member other than `r0` sends `r0` a fast
-/// acknowledgement under them; `r0`'s own pre-acceptance is its vote.
-fn fast_vote(f: &mut Follower, me: u8, submission: Event, c: CommandId) -> Vec<CommandId> {
+/// `C`, submitted to voter `me` in `b7`'s fast path: its durable
+/// pre-acceptance, and whether it sent `r0` a fast acknowledgement of it.
+fn pre_accepted(
+    f: &mut Follower,
+    me: u8,
+    submission: Event,
+    c: CommandId,
+) -> (CommandRecord, bool) {
     let out = f.step(submission);
     let mut sent = Vec::new();
     for e in durable_of(&out) {
@@ -1293,18 +1297,10 @@ fn fast_vote(f: &mut Follower, me: u8, submission: Event, c: CommandId) -> Vec<C
         panic!("voter {me} holds no C: {:?}", f.take_rejections());
     };
     assert_eq!(record.phase, Phase::PreAccept);
-    if me != 0 {
-        let acked = sent.into_iter().find_map(|(to, m)| match m {
-            ProtocolMessage::FastAck(ack) if to == r(0) && ack.command == c => Some(ack.deps),
-            _ => None,
-        });
-        assert_eq!(
-            acked.as_ref(),
-            Some(&record.deps),
-            "voter {me}'s fast acknowledgement"
-        );
-    }
-    record.deps
+    let voted = sent.into_iter().any(
+        |(to, m)| matches!(m, ProtocolMessage::FastAck(ack) if to == r(0) && ack.command == c),
+    );
+    (record, voted)
 }
 
 /// The rule on, as a domain that activated `decided-nothing` runs it.
@@ -1334,8 +1330,16 @@ fn campaign_among(voters: &mut [Follower], o: u8, b: Ballot, heard: &[u8]) {
     pump(&mut among, o, out);
 }
 
-/// Each fast-set member acknowledges `C` fast with `{X}`, a fast quorum,
-/// so `C` is decided at `b7`. No `Leader` is built and no acknowledgement
+/// Each fast-set member holds `C` as its fast vote with `{X}`, a fast
+/// quorum, so `C` is decided at `b7`.
+///
+/// No voter casts such a vote any more: `b7`'s Sync isn't installed whole at
+/// any of them, so what they pre-accept isn't one (task-d150). But a voter
+/// that ran a version from before that rule can hold one in its store, and a
+/// selection still reads it. So each restarts on the row that such a version
+/// wrote: the same, on one path.
+///
+/// No `Leader` is built and no acknowledgement
 /// is delivered: `r0` stands in for `b7`'s leader by its own fast vote,
 /// and the caller decides what it learned. Then `r0` is lost, and `o`,
 /// the first voter outside the fast set, campaigns for `b8` with the rule
@@ -1344,14 +1348,25 @@ fn campaign_among(voters: &mut [Follower], o: u8, b: Ballot, heard: &[u8]) {
 fn decide_fast_and_lose_r0(
     n: u8,
     voters: &mut [Follower],
+    member_d: MemberD,
     x: CommandId,
 ) -> (CommandId, coord_consensus::PayloadRecordV1, u8, Vec<u8>) {
     let fast = fast_set_of(n);
     let (submission, c) = admitted(1, 7);
     for v in &fast {
-        let i = v.0[0] as usize;
-        let deps = fast_vote(&mut voters[i], v.0[0], submission.clone(), c);
-        assert_eq!(deps, vec![x], "member {i} acknowledged C with {{X}}");
+        let i = v.0[0];
+        let f = &mut voters[usize::from(i)];
+        let (mut record, voted) = pre_accepted(f, i, submission.clone(), c);
+        assert_eq!(record.deps, vec![x], "member {i} holds C with {{X}}");
+        assert!(!voted, "member {i} voted before b7's Sync was installed");
+        record.path = Digest32([0x7c; 32]);
+        let payload = f.payload(&c).cloned().expect("it holds C's payload");
+        let b7 = ballot(7, 0);
+        let promise = coord_consensus::PromiseRecordV1 {
+            promised: b7,
+            synced: b7,
+        };
+        *f = fast_case_voter(n, i, member_d, promise, Some((c, payload, record)));
     }
     let c_payload = voters[0]
         .payload(&c)
@@ -1383,7 +1398,7 @@ fn the_fast_case_at(n: u8, r0_learned: bool) {
         mut voters, d, x, ..
     } = fast_case(n, MemberD::Absent);
     // The fast set decides C with `{X}`; `r0` is lost, and `o` campaigns.
-    let (c, c_payload, o, heard) = decide_fast_and_lose_r0(n, &mut voters, x);
+    let (c, c_payload, o, heard) = decide_fast_and_lose_r0(n, &mut voters, MemberD::Absent, x);
     let b8 = ballot(8, o);
     let candidate = &mut voters[usize::from(o)];
     // The order check drops C behind D, which no report holds and `o`
@@ -1432,7 +1447,11 @@ fn the_fast_case_at(n: u8, r0_learned: bool) {
                 promised: ballot(7, 0),
                 synced: ballot(7, 0),
             },
-            Some((c, c_payload, vec![x])),
+            Some((
+                c,
+                c_payload.clone(),
+                held(Phase::Commit, vec![x], &c_payload),
+            )),
         );
         ruled(&mut voters[0]);
     } else {
@@ -1512,14 +1531,14 @@ fn the_fast_case_at_five_voters_gives_up_and_leads_once_r0_is_back() {
 
 /// The fast case in the payload shape at `n` voters (the plan's
 /// acceptance, C5b): each fast-set member other than `r0` holds `D`'s
-/// record without its payload and acknowledges `C` fast with `{X}`. After
+/// record without its payload and voted for `C` with `{X}`. After
 /// `r0`, `D`'s only payload holder, is lost, `o`'s selection with the
 /// rule on keeps `C` as the same selection keeps it where a report
 /// supplies `D`'s payload, and `C`'s decided value, `{X}`, is unchanged.
 fn the_fast_case_in_the_payload_shape_at(n: u8) {
     let selected = |member_d| {
         let FastCase { mut voters, d, x } = fast_case(n, member_d);
-        let (c, _, o, _) = decide_fast_and_lose_r0(n, &mut voters, x);
+        let (c, _, o, _) = decide_fast_and_lose_r0(n, &mut voters, member_d, x);
         let candidate = &mut voters[usize::from(o)];
         let Some(won) = candidate.won().cloned() else {
             panic!("o did not lead: {:?}", candidate.take_rejections());
