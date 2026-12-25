@@ -286,7 +286,7 @@ for the bounds; Apalache 0.63.0). CI's runner has 4 cores too.
 | `deep`: task-d125 on, rule off, ballots 0-2, 14 steps | pr | holds (`Safety`, `Progress`) | 4.26M | 316 s |
 | `deep-rule`: as `deep`, rule on | weekly (pr until #424: it reaches exactly `deep`'s states, and the PR set outgrew its 45 min) | holds | 4.26M | 296 s |
 | `deep-tails`: as `deep`, with the code's anchors (`CodeTails`) | pr | holds | 4.51M | 346 s |
-| `storage`: `Env` {storage, early}, task-d125 on, a crash, ballots 0-2, 12 steps | pr | holds | 3.54M | 313 s |
+| `storage`: `Env` {storage, early}, task-d125 on, a crash, ballots 0-2, 12 steps | pr | holds | 3.87M | 1,012 s on CI (full run, Dec 25) |
 | `find-hold`: `storage` with task-d98's commit hold off | pr | violates `ExecutedDecided` (found unaided) | 0.01M when found | 2 s |
 | `bag`: `Env` {bag}, task-d125 on, ballots 0-2, 14 steps (a campaign takes a step for each promise and one to select) | pr | holds | 2.20M | 171 s |
 | Bag scripts: a selection reading a report older than its reporter (`stale-report`) or as sent where its reporter's live record differs (`saved-report`), a promise whose report it never reads (`lost-report`), a candidate's crash before its selection (`crashed-candidate`), also owing its own report, with the fast path, storage and reports owed (`crashed-candidate-owing`), a page its donor never served because a crash took the undurable execution (`stale-page`) and one it served after a durable execution and a crash (`durable-page`) | pr | holds | 4 to 10 | 1 to 2 s each |
@@ -313,23 +313,23 @@ for the bounds; Apalache 0.63.0). CI's runner has 4 cores too.
 | Calibration scripts: task-d77 (`d77-off`, `-on`), task-d80 pending (`d80-off`, `-on`, `-off-check`) and held (`d80-held-off`, `-on`, and with storage, a later Sync and a crash, `-row`), task-d33 (`d33-off`, `-on`) | pr | violates `NoReproposalOfDecided` / holds; violates `NoReproposalOfDecided` / holds / holds, refused; holds / holds / holds; violates `NoIncompatible` / holds | 14 to 27 | 1 to 2 s each |
 | `short`: task-d125 on, ballots 0-3, 12 steps | weekly | holds | 5.21M | 415 s |
 | `short-rule`: as `short`, rule on | weekly | holds | 5.21M | 860 s on CI (full run, Dec 22) |
-| `restarts`: a restart and catch-up, ballots 0-2, 14 steps | weekly | holds | 9.43M | 2,158 s on CI (full run, Dec 24) |
-| `three`: 3 commands, a restart and catch-up, ballots 0-2, 13 steps | weekly | holds | 17.85M | 7,497 s on CI (full run, Dec 24) |
-| `three-rule`: as `three`, rule on | weekly | holds | 17.85M | 8,612 s on CI (full run, Dec 24) |
-| `three-tails`: as `three`, with the code's anchors | weekly | holds | 18.47M | 5,883 s on CI (full run, Dec 24) |
-| `find-forgotten-anchor`: `three-tails`'s bound, for an acceptance naming two anchors at a voter that forgot one | weekly | violates `NoForgottenAnchor` (at the first successor past the 13-step bound, which TLC checks but does not expand) | 12.57M when found | 1,172 s on CI (full run, Dec 24) |
+| `restarts`: a restart and catch-up, ballots 0-2, 14 steps | weekly | holds | 13.20M | 3,643 s on CI (full run, Dec 25) |
+| `three`: 3 commands, a restart and catch-up, ballots 0-2, 13 steps | weekly | holds | 23.13M | 7,776 s on CI (full run, Dec 25) |
+| `three-rule`: as `three`, rule on | weekly | holds | 23.13M | 8,394 s on CI (full run, Dec 25) |
+| `three-tails`: as `three`, with the code's anchors | weekly | holds | 23.74M | 6,177 s on CI (full run, Dec 25) |
+| `find-forgotten-anchor`: `three-tails`'s bound, for an acceptance naming two anchors at a voter that forgot one | weekly | violates `NoForgottenAnchor` (at the first successor past the 13-step bound, which TLC checks but does not expand) | 23.58M when found | 1,796 s on CI (full run, Dec 25) |
 | `installer`: the installer-side rule alone (task-d125 off), 14 steps, with `InstallWaitServed` and `LeaderNeverWaits` | weekly | holds | 4.26M | 260 s |
-| `installer-catchup`: the rule as built (task-d147), with task-d125's check, a restart and catch-up, 14 steps | weekly | holds | 9.43M | 1,963 s on CI (full run, Dec 24) |
+| `installer-catchup`: the rule as built (task-d147), with task-d125's check, a restart and catch-up, 14 steps | weekly | holds | 13.20M | 2,358 s on CI (full run, Dec 25) |
 | `w`: W alone (task-d125 off), 14 steps | weekly | holds | 4.24M | 299 s |
-| `find-d33`: `deep` with catch-up, refused campaigns counted and task-d33's overlay off, with `NoIncompatible` | weekly | holds (6.08M with the overlay on) | 6.08M | 679 s on CI (full run, Dec 24) |
-| `storage-deep`: as `storage`, 13 steps | weekly | holds | 8.77M | 1,674 s on CI (full run, Dec 24) |
-| `storage-catchup`: as `storage`, with catch-up, 13 steps | weekly | holds | 11.48M (11.19M before task-d135 step 2; 18.44M before a page carried only the donor's durable prefix, #430) | 2,653 s on CI (full run, Dec 24) |
-| `storage-five`: `Env` {storage, early} at five voters (every follower gets early copies), ballots 0-1, a crash, 11 steps | weekly | holds | 3.88M | 1,594 s on CI (full run, Dec 24) |
-| `bag-storage`: `Env` {storage, bag}, with catch-up, a crash, ballots 0-2, 14 steps | weekly | holds | 7.92M (7.59M before task-d135 step 2; 13.62M before a page carried only the donor's durable prefix, #430) | 1,576 s on CI (full run, Dec 24) |
+| `find-d33`: `deep` with catch-up, refused campaigns counted and task-d33's overlay off, with `NoIncompatible` | weekly | holds (6.08M with the overlay on) | 6.08M | 542 s on CI (full run, Dec 25) |
+| `storage-deep`: as `storage`, 13 steps | weekly | holds | 9.76M | 1,602 s on CI (full run, Dec 25) |
+| `storage-catchup`: as `storage`, with catch-up, 13 steps | weekly | holds | 12.62M (11.19M before task-d135 step 2; 18.44M before a page carried only the donor's durable prefix, #430) | 3,445 s on CI (full run, Dec 25) |
+| `storage-five`: `Env` {storage, early} at five voters (every follower gets early copies), ballots 0-1, a crash, 11 steps | weekly | holds | 4.09M | 1,178 s on CI (full run, Dec 25) |
+| `bag-storage`: `Env` {storage, bag}, with catch-up, a crash, ballots 0-2, 14 steps | weekly | holds | 8.27M (7.59M before task-d135 step 2; 13.62M before a page carried only the donor's durable prefix, #430) | 1,442 s on CI (full run, Dec 25) |
 | `fast-deep`: as `fast`, 12 steps | weekly | holds | 1.73M | 437 s |
-| `fast-restarts`: as `fast`, with a restart | weekly | holds | 2.64M | 1,210 s on CI (full run, Dec 24) |
-| `fast-storage`: `Env` {fast, storage}, with catch-up and a crash | weekly | holds | 2.01M | 637 s |
-| `fast-payload`: `Env` {fast, payload} | weekly | holds | 7.00M | 3,274 s on CI (full run, Dec 24) |
+| `fast-restarts`: as `fast`, with a restart | weekly | holds | 2.67M | 1,167 s on CI (full run, Dec 25) |
+| `fast-storage`: `Env` {fast, storage}, with catch-up and a crash | weekly | holds | 2.04M | 1,211 s on CI (full run, Dec 25) |
+| `fast-payload`: `Env` {fast, payload} | weekly | holds | 7.00M | 2,015 s on CI (full run, Dec 25) |
 | `reads-deep`: as `reads`, 13 steps | weekly | holds | 6.72M | 789 s |
 
 The runs with task-d121's rule on reach exactly the states the runs with it
@@ -720,15 +720,19 @@ unless a report counted or sent since waited for it, or an acceptance
 went behind it in the journal (`WriteQueued`; `sync-commit-reported`,
 `takeover-reported`, `takeover-accepted`), and queues a Sync COMMIT entry again whose
 record came back below COMMIT (Astra on #445). Both ghosts stay empty in
-a bound with no restart (`RowGhosts`). RE-MEASURING: counts from the full
-CI run on this head.
+a bound with no restart (`RowGhosts`), and a run's last restart empties
+them, since nothing after it reads them. With restarts the bounds grew
+(full CI run, Dec 25): `restarts` and `installer-catchup` 9.43M to 13.20M,
+`three` 17.85M to 23.13M, `three-tails` 18.47M to 23.74M, `storage-catchup`
+11.48M to 12.62M, `storage-deep` 8.77M to 9.76M, `bag-storage` 7.92M to
+8.27M, `storage-five` 3.88M to 4.09M and `storage` 3.54M to 3.87M.
 
 It is a part of its own because it multiplies the fast path's
 interleavings: `fast` with it passed its 20 minutes, so `fast-payload`
 runs it weekly, and every trace check takes it. `fast`, `bag` and `deep`
 reach the states they did (742,643, 2,197,456 and 4,259,286), and
-`restarts` and `storage` the counts above: the other changes act only with
-`"fast"`'s restarts, catch-up or storage.
+`deep-tails` its 4,509,058: the other changes act only with restarts,
+catch-up or storage.
 
 ### Checking a simulator trace (task-d135)
 
