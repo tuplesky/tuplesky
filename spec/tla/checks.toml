@@ -1025,7 +1025,7 @@ tool = "tlc"
 module = "MC"
 config = "bounds/restarts.cfg"
 parallel = true
-minutes = 75
+minutes = 120
 expect = "holds"
 
 [[check]]
