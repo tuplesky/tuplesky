@@ -588,6 +588,30 @@ config = "witness/pending-row.cfg"
 expect = "violates:NotProposedAt1"
 
 [[check]]
+name = "fifo-later"
+set = "pr"
+tool = "tlc"
+module = "Fast"
+config = "witness/fifo-later.cfg"
+expect = "holds"
+
+[[check]]
+name = "fifo-first"
+set = "pr"
+tool = "tlc"
+module = "Fast"
+config = "witness/fifo-first.cfg"
+expect = "violates:NotThreeAt1"
+
+[[check]]
+name = "fifo-both"
+set = "pr"
+tool = "tlc"
+module = "Fast"
+config = "witness/fifo-both.cfg"
+expect = "violates:NotThreeAt1"
+
+[[check]]
 name = "proposal-guarded"
 set = "pr"
 tool = "tlc"

@@ -657,4 +657,33 @@ ProposedAt1 == Done /\ rec[1][3].ph = PRE /\ rec[1][3].bal = 1
 RowBeforeProposal == ProposedAt1 => rec[1][1].ph = COM
 NotProposedAt1 == ~ProposedAt1
 
+
+(***************************************************************************)
+(* Batches complete in the order the voter submitted them, not by         *)
+(* dependency (Astra on #456, round 4). ProposalDurable's first five      *)
+(* steps leave node 1 with 2 at PRE-ACCEPT durable. It proposes 3 over 2  *)
+(* at b1 (a PRE-ACCEPT batch, the guard failing), installs 1's entry and  *)
+(* accepts 2: a new batch, after 3's. 2's cannot be durable first          *)
+(* (`fifo-later` stops there). With 3's durable a crash keeps both at     *)
+(* PRE-ACCEPT (`fifo-first`); with both, 2 at ACCEPT and 3 still there    *)
+(* (`fifo-both`). A script's Propose names no leader, so each looks at the *)
+(* run where node 1 proposed 3 at b1.                                      *)
+(***************************************************************************)
+\* @type: Seq({a: Str, v: Int, w: Int, b: Int, c: Int, q: Set(Int)});
+FifoBase ==
+    SubSeq(ProposalDurable, 1, 5)
+    \o << St("Propose", 1, 1, 3),
+          St("InstallEntry", 1, 1, 1),
+          St("Accept", 1, 1, 2) >>
+\* @type: Seq({a: Str, v: Int, w: Int, b: Int, c: Int, q: Set(Int)});
+FifoLater == FifoBase \o << St("Acked", 1, 1, 2), St("Crash", 1, 0, 0) >>
+\* @type: Seq({a: Str, v: Int, w: Int, b: Int, c: Int, q: Set(Int)});
+FifoFirst == FifoBase \o << St("Acked", 1, 1, 3), St("Crash", 1, 0, 0) >>
+\* @type: Seq({a: Str, v: Int, w: Int, b: Int, c: Int, q: Set(Int)});
+FifoBoth == FifoBase \o << St("Acked", 1, 1, 3), St("Acked", 1, 1, 2), St("Crash", 1, 0, 0) >>
+ThreeAt1 == Done /\ 3 \in propd[1]
+NotThreeAt1 == ~ThreeAt1
+FifoFirstKept == ThreeAt1 => rec[1][2].ph = PRE /\ rec[1][3].ph = PRE
+FifoBothKept == ThreeAt1 => rec[1][2].ph = ACC /\ rec[1][3].ph = PRE
+
 ================================================================================
