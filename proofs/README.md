@@ -372,12 +372,10 @@ members vote always passes the check.
 Neither `in_order` nor the missing cycle among the carried entries is proved of
 every history: those are task-d139's and task-d142's. `tests/model.rs` asks both,
 and `recorded`, of task-d123's 16,192 selections, and of a second selection that
-follows each. It asks `in_order` of 14 more scenarios in which a fast decision
-was once lost or could have been, and compares `Board`, written again in Rust,
-with what the check kept in every selection of that file made by `select`. Over
-two keys `in_order` can fail
-(`known_gap_a_fast_decision_after_an_acceptance_another_key_re_based_is_reproposed`),
-which `CONSERVATIVE_KEY` rules out.
+follows each. It asks `in_order` of 16 more scenarios in which a fast decision
+was once lost or could have been, one of them over two keys, and compares
+`Board`, written again in Rust, with what the check kept in every selection of
+that file made by `select`.
 
 Not covered: `unordered_after`, `decided_without_a_payload` and what the check
 counts.

@@ -3750,31 +3750,22 @@ new = "        return without(kept, &dropped);\n"
 fails = ["recovery::order::possible_fast_decisions"]
 
 [[mutant]]
-name = "order-path-ignored"
-what = "a candidate whose path does not account for what its member held is kept"
-crate = "coord-consensus"
-file = "recovery/order.rs"
-old = "            if verdict.ordered && verdict.path && !verdict.cycle {"
-new = "            if verdict.ordered && !verdict.cycle {"
-fails = ["recovery::order::Orders::failing"]
-
-[[mutant]]
 name = "order-entries-ignored"
 what = "a candidate voted for in another order than the entries' is kept"
 crate = "coord-consensus"
 file = "recovery/order.rs"
-old = "            if verdict.ordered && verdict.path && !verdict.cycle {"
-new = "            if verdict.path && !verdict.cycle {"
-fails = ["recovery::order::Orders::failing"]
+old = "        ordered && !before.contains(c)\n"
+new = "        !before.contains(c)\n"
+fails = ["recovery::order::Orders::passes"]
 
 [[mutant]]
 name = "order-cycle-kept"
 what = "a candidate that waits on itself is kept"
 crate = "coord-consensus"
 file = "recovery/order.rs"
-old = "            if verdict.ordered && verdict.path && !verdict.cycle {"
-new = "            if verdict.ordered && verdict.path {"
-fails = ["recovery::order::Orders::failing"]
+old = "        ordered && !before.contains(c)\n"
+new = "        ordered\n"
+fails = ["recovery::order::Orders::passes"]
 
 [[mutant]]
 name = "order-drops-all-that-fail"
@@ -3811,24 +3802,6 @@ file = "recovery/order.rs"
 old = "                Some(own) => own.phase < Phase::Commit,"
 new = "                Some(_) => true,"
 fails = ["recovery::order::Orders::proposes_again"]
-
-[[mutant]]
-name = "order-unaccounted-passes"
-what = "a command that the member held before the candidate, and the selection leaves out, is passed over"
-crate = "coord-consensus"
-file = "recovery/order.rs"
-old = "                Some(own) if own.path != demoted_path() => return false,"
-new = "                Some(own) if own.path != demoted_path() => {}"
-fails = ["recovery::order::Orders::accounted_for"]
-
-[[mutant]]
-name = "order-demoted-is-unaccounted"
-what = "a record that a Sync demoted speaks against a candidate"
-crate = "coord-consensus"
-file = "recovery/order.rs"
-old = "                Some(own) if own.path != demoted_path() => return false,"
-new = "                Some(_) => return false,"
-fails = ["recovery::order::Orders::accounted_for"]
 
 [[mutant]]
 name = "order-what-follows-is-asked"
@@ -3937,24 +3910,6 @@ file = "recovery/order.rs"
 old = "            if let Some(next) = self.next(kept, through, &d, counts) {"
 new = "            if let Some(next) = None::<&Vec<CommandId>> {"
 fails = ["recovery::order::Orders::reached"]
-
-[[mutant]]
-name = "order-walk-past-a-commit"
-what = "the member's order is read on through what is committed"
-crate = "coord-consensus"
-file = "recovery/order.rs"
-old = "                    Some(entry) if entry.phase == Phase::Commit => None,\n"
-new = ""
-fails = ["recovery::order::Orders::next"]
-
-[[mutant]]
-name = "order-stale-record-read"
-what = "an acceptance on the member's own path is read by its older record"
-crate = "coord-consensus"
-file = "recovery/order.rs"
-old = "                    Some(entry) if entry.path == own.path => Some(&entry.deps),\n"
-new = ""
-fails = ["recovery::order::Orders::next"]
 
 [[mutant]]
 name = "order-executed-stops-at-undecided"
