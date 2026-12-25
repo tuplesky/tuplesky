@@ -732,6 +732,38 @@ config = "witness/report-after-window.cfg"
 expect = "violates:NotDone"
 
 [[check]]
+name = "window-sealed"
+set = "pr"
+tool = "tlc"
+module = "Fast"
+config = "witness/window-sealed.cfg"
+expect = "holds"
+
+[[check]]
+name = "lost-window-keeps-adoption"
+set = "pr"
+tool = "tlc"
+module = "Fast"
+config = "witness/lost-window-keeps-adoption.cfg"
+expect = "violates:NotDone"
+
+[[check]]
+name = "immediate-waits"
+set = "pr"
+tool = "tlc"
+module = "Fast"
+config = "witness/immediate-waits.cfg"
+expect = "holds"
+
+[[check]]
+name = "immediate-after-durable"
+set = "pr"
+tool = "tlc"
+module = "Fast"
+config = "witness/immediate-after-durable.cfg"
+expect = "violates:NotDone"
+
+[[check]]
 name = "proposal-guarded"
 set = "pr"
 tool = "tlc"

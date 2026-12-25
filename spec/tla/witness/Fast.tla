@@ -823,4 +823,51 @@ ReportAfterWindow ==
     SubSeq(FastCaughtLost, 1, 9) \o << St("Window", 2, 0, 0), Camp(1, 1, {1, 2}), St("Crash", 2, 0, 0) >>
 ReportedKeptRow == Done => rec[2][1].ph = COM
 
+
+(***************************************************************************)
+(* Astra on #456, round 7. A window's batch is fixed once anything is      *)
+(* submitted after it: node 2 catches 1 up and accepts 2, and catch-up     *)
+(* does not add 2 to that window (`window-sealed` stops there). An         *)
+(* acceptance under a lost window, submitted before a kept execution, is  *)
+(* durable (`lost-window-keeps-adoption`). With every batch written at     *)
+(* once unless something before it is pending (`Pends <- NoPends`, as a   *)
+(* trace check takes a voter that does not crash soon), node 0's          *)
+(* proposal of 2 after an execution not yet durable still waits for it:   *)
+(* no fast decision before (`immediate-waits` stops there; with the       *)
+(* execution durable first, `immediate-after-durable` decides).           *)
+(***************************************************************************)
+\* @type: Seq({a: Str, v: Int, w: Int, b: Int, c: Int, q: Set(Int)});
+WindowSealedRun ==
+    SubSeq(FastWindowShared, 1, 16) \o SubSeq(CaughtFifo, 12, 13)
+    \o << [a |-> "CatchUp", v |-> 2, w |-> 0, b |-> 0, c |-> 0, q |-> {}],
+          St("Accept", 2, 0, 2),
+          [a |-> "CatchUp", v |-> 2, w |-> 0, b |-> 0, c |-> 0, q |-> {}],
+          St("Crash", 2, 0, 0) >>
+\* @type: Seq({a: Str, v: Int, w: Int, b: Int, c: Int, q: Set(Int)});
+LostWindowKeepsAdoption ==
+    SubSeq(FastWindowShared, 1, 16) \o SubSeq(CaughtFifo, 12, 15)
+    \o << St("Acked", 2, 0, 1), St("Commit", 2, 0, 1), St("Execute", 2, 0, 1),
+          [a |-> "CatchUp", v |-> 2, w |-> 0, b |-> 0, c |-> 0, q |-> {}],
+          St("Crash", 2, 0, 1) >>
+\* @type: Seq({a: Str, v: Int, w: Int, b: Int, c: Int, q: Set(Int)});
+ImmediateBase ==
+    << St("Propose", 0, 0, 1),
+       St("PreAccept", 1, 0, 1),
+       St("Accept", 0, 0, 1),
+       St("FastCommit", 0, 0, 1),
+       St("Commit", 0, 0, 1),
+       St("Execute", 0, 0, 1) >>
+\* @type: Seq({a: Str, v: Int, w: Int, b: Int, c: Int, q: Set(Int)});
+ImmediateWaits ==
+    ImmediateBase
+    \o << St("Propose", 0, 0, 2), St("PreAccept", 1, 0, 2), St("Accept", 0, 0, 2),
+          St("FastCommit", 0, 0, 2) >>
+\* @type: Seq({a: Str, v: Int, w: Int, b: Int, c: Int, q: Set(Int)});
+ImmediateAfterDurable ==
+    ImmediateBase
+    \o << St("Durable", 0, 0, 0),
+          St("Propose", 0, 0, 2), St("PreAccept", 1, 0, 2), St("Accept", 0, 0, 2),
+          St("FastCommit", 0, 0, 2) >>
+SecondDecided == Done => 2 \in fastd[0]
+
 ================================================================================
