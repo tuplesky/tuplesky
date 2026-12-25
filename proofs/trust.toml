@@ -1073,6 +1073,31 @@ why = "`PeerStores` holds the rows in a private field, which begins as `StoreRow
 "StoreRows::settle" = "old(self).inv(), forall|b: &BarrierId| #[trigger] is_durable.requires((b,)), forall|b: &BarrierId| #[trigger] is_failed.requires((b,))"
 
 [[trust]]
+file = "crates/coord-storage/src/apply/flights.rs"
+kind = "precondition"
+why = "`Applier` holds the open group's batches and the groups handed off in private fields, which begin as `Batches::new` and `Flights::new` and which only these functions change; each of them keeps `inv`, as `new` establishes it. The sets of barriers that `lost` is asked of are `Batches::all`, and those that the applier builds of them"
+
+[trust.requires]
+"lost" = "btree_set_inv(barriers)"
+"Batches::submit" = "old(self).inv()"
+"Batches::all" = "self.inv()"
+"Batches::journaled" = "self.inv()"
+"Batches::note" = "old(self).inv()"
+"Flights<W>::hand_off" = "old(self).inv(), batches.inv()"
+"Flights<W>::lose" = "self.inv()"
+"Flights<W>::note" = "old(self).inv()"
+"Flights<W>::journaled" = "self.inv()"
+"Flights<W>::land" = "old(self).inv()"
+
+[[trust]]
+file = "crates/coord-daemon/src/node/owed.rs"
+kind = "precondition"
+why = "`Node::close_group` calls it only where `groups` isn't zero, in the arm after the one that asks"
+
+[trust.requires]
+"Owed<E>::follow" = "old(self)@.rest.len() > 0"
+
+[[trust]]
 file = "crates/coord-collector/src/outcome/trusted.rs"
 kind = "trusted"
 sha256 = { module = "859f34a4db84cd38ff10e1736a3f94f8b22c82b8cb426419b93de4fdc13919aa" }

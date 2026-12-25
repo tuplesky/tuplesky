@@ -11,7 +11,7 @@
 # reject every function in `fails`. A mutant that still verifies, or that
 # Verus cannot read, fails the job.
 crates = ["coord-types", "coord-core", "coord-store-api", "coord-consensus", "coord-journal-api", "coord-state", "coord-storage", "coord-transport", "coord-authn", "coord-sts", "coord-node-issuer", "coord-membership", "coord-storage-redb", "coord-checkpoint", "coord-collector", "coord-session", "coord-daemon"]
-without_proofs = ["coord-store-api", "coord-state", "coord-storage", "coord-transport", "coord-authn", "coord-sts", "coord-node-issuer", "coord-membership", "coord-storage-redb", "coord-checkpoint", "coord-session"]
+without_proofs = ["coord-store-api", "coord-state", "coord-transport", "coord-authn", "coord-sts", "coord-node-issuer", "coord-membership", "coord-storage-redb", "coord-checkpoint", "coord-session"]
 measured = [
     { file = "crates/coord-core/src/outbox.rs", unproved = ["BarrierAllocator", "TimerTable"] },
     { file = "crates/coord-core/src/outbox/proof.rs" },
@@ -111,6 +111,10 @@ measured = [
     { file = "crates/coord-daemon/src/reads/wait/proof.rs" },
     { file = "crates/coord-daemon/src/peer_store/rows.rs" },
     { file = "crates/coord-daemon/src/peer_store/rows/proof.rs" },
+    { file = "crates/coord-storage/src/apply/flights.rs" },
+    { file = "crates/coord-storage/src/apply/flights/proof.rs" },
+    { file = "crates/coord-daemon/src/node/owed.rs" },
+    { file = "crates/coord-daemon/src/node/owed/proof.rs" },
 ]
 
 # Durability: the floors answer as the set of completed barriers does.
@@ -6976,3 +6980,129 @@ file = "peer_store/rows.rs"
 old = "                self.unsettled.push_front((barrier, peer));\n"
 new = ""
 fails = ["peer_store::rows::StoreRows::settle"]
+
+[[mutant]]
+name = "group-submit-not-awaited"
+what = "a group's batch isn't awaited, so the group counts as journaled without it"
+crate = "coord-storage"
+file = "apply/flights.rs"
+old = "        self.unjournaled.insert(barrier);\n"
+new = ""
+fails = ["apply::flights::Batches::submit"]
+
+[[mutant]]
+name = "group-failure-counts-as-journaled"
+what = "a batch that failed is no longer awaited"
+crate = "coord-storage"
+file = "apply/flights.rs"
+old = "        if let StorageEvent::JournalDurable { barrier_id, .. } = event {"
+new = "        if let StorageEvent::JournalDurable { barrier_id, .. }\n        | StorageEvent::Failed { barrier_id, .. } = event\n        {"
+fails = ["apply::flights::Batches::note"]
+
+[[mutant]]
+name = "group-outcome-in-doubt-is-lost"
+what = "an outcome in doubt counts as a loss"
+crate = "coord-storage"
+file = "apply/flights.rs"
+old = "            error: StorageError::DefinitelyNotCommitted,\n        }"
+new = "            ..\n        }"
+fails = ["apply::flights::lost"]
+
+[[mutant]]
+name = "group-in-doubt-passes"
+what = "the groups behind one that isn't in the journal count too"
+crate = "coord-storage"
+file = "apply/flights.rs"
+old = "                break;\n            }\n            if !landed(through, position)"
+new = "            }\n            if !landed(through, position)"
+fails = ["apply::flights::Flights::<W>::journaled"]
+
+[[mutant]]
+name = "group-behind-the-first-counts-alone"
+what = "only the oldest group's batches are looked at"
+crate = "coord-storage"
+file = "apply/flights.rs"
+old = "!flight.batches.journaled()"
+new = "!self.flights[0].batches.journaled()"
+fails = ["apply::flights::Flights::<W>::journaled"]
+
+[[mutant]]
+name = "group-position-falls-back"
+what = "a group behind the projection takes the position back"
+crate = "coord-storage"
+file = "apply/flights.rs"
+old = "            if !landed(through, position) {\n"
+new = "            if !landed(None, position) {\n"
+fails = ["apply::flights::Flights::<W>::journaled"]
+
+[[mutant]]
+name = "group-lands-uncommitted"
+what = "a group is forgotten before the projection has committed it"
+crate = "coord-storage"
+file = "apply/flights.rs"
+old = "        if self.len() == 0 || self.flights[0].position.get() > through.get() {"
+new = "        if self.len() == 0 {"
+fails = ["apply::flights::Flights::<W>::land"]
+
+[[mutant]]
+name = "group-fact-for-the-first-alone"
+what = "a storage fact is noted of the oldest group only"
+crate = "coord-storage"
+file = "apply/flights.rs"
+old = "            i += 1;\n        }\n        #[cfg(verus_keep_ghost)]\n        proof! {\n            assert(self@ =~= noted"
+new = "            break;\n        }\n        #[cfg(verus_keep_ghost)]\n        proof! {\n            assert(self@ =~= noted"
+fails = ["apply::flights::Flights::<W>::note"]
+
+[[mutant]]
+name = "group-loss-unseen-behind-the-first"
+what = "only the oldest group is asked for a lost batch"
+crate = "coord-storage"
+file = "apply/flights.rs"
+old = "            i += 1;\n        }\n        false"
+new = "            break;\n        }\n        false"
+fails = ["apply::flights::Flights::<W>::lose"]
+
+[[mutant]]
+name = "owed-out-too-early"
+what = "what a group led to goes out whatever is journaled"
+crate = "coord-daemon"
+file = "node/owed.rs"
+old = "entries.len() > 0 && entries[0].0.get() <= through.get()"
+new = "entries.len() > 0"
+fails = ["node::owed::take"]
+
+[[mutant]]
+name = "owed-rest-with-the-journal"
+what = "what isn't a result goes out with the journal"
+crate = "coord-daemon"
+file = "node/owed.rs"
+old = "        take(&mut self.results, through, &mut out);\n"
+new = "        take(&mut self.results, through, &mut out);\n        take(&mut self.rest, through, &mut out);\n"
+fails = ["node::owed::Owed::<E>::journaled"]
+
+[[mutant]]
+name = "owed-late-results-go-now"
+what = "results of a group that submitted nothing overtake those before them"
+crate = "coord-daemon"
+file = "node/owed.rs"
+old = "            Some((at, mut last)) if at.get() == position.get() => {"
+new = "            Some((at, mut last)) if at.get() > position.get() => {"
+fails = ["node::owed::Owed::<E>::follow"]
+
+[[mutant]]
+name = "owed-late-rest-lost"
+what = "what a group that submitted nothing led to is lost"
+crate = "coord-daemon"
+file = "node/owed.rs"
+old = "        last_rest.append(&mut more);\n"
+new = ""
+fails = ["node::owed::Owed::<E>::follow"]
+
+[[mutant]]
+name = "owed-group-dropped"
+what = "what a group led to is taken off and not carried out"
+crate = "coord-daemon"
+file = "node/owed.rs"
+old = "            out.append(&mut led_to);\n"
+new = ""
+fails = ["node::owed::take"]

@@ -3294,6 +3294,12 @@ Another 1,266 lines in the same files, 19%, are not proved and don't need to be:
 - **A peer heard under one store is never heard under another**, across failed batches and any number of restarts.
 - **Size.** 596 lines of proof for 86 lines of code, 6.9 to one, half of it the history across restarts.
 
+**What `Node` counts as durable (Dec 25).** Which execution groups are in the journal is in `coord-storage`'s `apply/flights.rs`, and what groups led to and the node still holds is in the daemon's `node/owed.rs`.
+- **Every command executed at or below the position that the applier reports as journaled is in the journal**, and an outcome in doubt counts neither as journaled nor as lost.
+- **Nothing a group led to goes out before the group is in the journal**, or in the projection where it has to be, and none of it is lost, doubled or reordered.
+- **Left to the next part**: what `JournaledStore` reports of a batch, a live reconcile's finding included.
+- **Size.** 948 lines of proof for 188 lines of code, 5.0 to one.
+
 **Review boundary:** Ring 3. The in-house TCB (`coord-state`, the rest of storage and the daemon, checkpoint and membership) stays qualified by its tests.
 
 <a id="task-d141"></a>

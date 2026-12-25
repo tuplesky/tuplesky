@@ -12,6 +12,8 @@
 //! seals into an `EstablishedResult`: nothing is established before the
 //! application is irrevocable, and no watch event precedes it.
 
+mod flights;
+
 use coord_consensus::{AppliedOutcome, PayloadRecordV1};
 use coord_core::capability::{AdmissionFacts, AdmissionPurpose};
 use coord_core::outbox::BarrierAllocator;
@@ -25,14 +27,15 @@ use coord_types::ids::{KvRevision, NamespaceId};
 use coord_types::logical_v1::{CanonicalOperation, LogicalRequest};
 use coord_types::{CommandId, RetryKey};
 
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use coord_core::effect::BarrierId;
-use coord_core::event::{StorageError, StorageEvent};
+use coord_core::event::StorageEvent;
 use coord_state::KvEvent;
 use coord_store_api::engine::{CollectionId, OrderedRead, RowPage, ScanRequest, SnapshotSource};
 
+use self::flights::{Batches, Flights, lost};
 use crate::authorizations::{AuthorizationCache, AuthorizationCacheStats};
 use crate::cut::{CutOverlay, LayeredOverlay, RecoveryCut};
 use crate::lowering::ExecutionFrontier;
@@ -201,7 +204,7 @@ pub struct Applier<P: Persistence> {
     group: Option<Group<Snapshot<P>>>,
     /// Groups handed to a pipelined store and not yet known to have
     /// materialized (task-d52), oldest first.
-    inflight: VecDeque<InFlight>,
+    inflight: Flights<InFlight>,
     /// The authorization contexts commands executed under, kept until a
     /// landing writes a row they read ([`crate::authorizations`]). In a
     /// cell because a command reads it while its planning view borrows
@@ -221,21 +224,15 @@ pub struct Applier<P: Persistence> {
     lost: bool,
 }
 
-/// A group handed off to a pipelined store's materializer (task-d52).
+/// What a group handed off to a pipelined store's materializer (task-d52)
+/// leaves here, beside its position and its batches ([`flights::Flight`]).
+/// Their append may still be out when the group is handed off (task-d54),
+/// so a lowering that takes it back later checks it for a lost batch. Once
+/// all of them are reported `JournalDurable` (task-d63) the group's results
+/// may be released, before its projection commit.
 struct InFlight {
-    /// The position of the group's last command: the group has
-    /// materialized once the projection has committed through it.
-    position: coord_types::ids::ExecutionPosition,
     /// The rows the group's own batches write.
     own: Arc<CutOverlay>,
-    /// The barriers of the group's own batches. Their append may still be
-    /// out when the group is handed off (task-d54), so a lowering that
-    /// takes it back later checks it for a lost batch.
-    barriers: BTreeSet<BarrierId>,
-    /// Those of `barriers` not yet reported `JournalDurable` (task-d63).
-    /// Empty, the group's outcome is in the journal and its results may
-    /// be released, before its projection commit.
-    unjournaled: BTreeSet<BarrierId>,
     /// Watch publications owed once it has materialized, in order.
     publications: Vec<Publication>,
 }
@@ -251,11 +248,10 @@ struct Group<V> {
     /// Every row the group's own batches write, in order, a later write of
     /// a key winning (task-d52).
     own: Arc<CutOverlay>,
-    /// Barriers of the group's batches.
-    barriers: BTreeSet<BarrierId>,
-    /// Those of `barriers` not yet reported `JournalDurable` (task-d63):
-    /// a flush may journal a staged group before it is handed off.
-    unjournaled: BTreeSet<BarrierId>,
+    /// The group's batches, and those not yet reported `JournalDurable`
+    /// (task-d63): a flush may journal a staged group before it is handed
+    /// off.
+    batches: Batches,
     /// The application the group's last batch completes. The journal
     /// keeps the batches in order and the projection takes them in that
     /// order, so this one materialized means all of them did.
@@ -281,8 +277,7 @@ impl<V> Default for Group<V> {
         Group {
             below: Vec::new(),
             own: Arc::default(),
-            barriers: BTreeSet::new(),
-            unjournaled: BTreeSet::new(),
+            batches: Batches::new(),
             last: None,
             publications: Vec::new(),
             snapshot: std::cell::OnceCell::new(),
@@ -347,17 +342,6 @@ impl<V: OrderedRead> OrderedRead for PlanningSnapshot<'_, V> {
     }
 }
 
-/// Whether `event` says one of `barriers` will never be journaled.
-fn lost(event: &StorageEvent, barriers: &BTreeSet<BarrierId>) -> bool {
-    matches!(
-        event,
-        StorageEvent::Failed {
-            barrier_id,
-            error: StorageError::DefinitelyNotCommitted,
-        } if barriers.contains(barrier_id)
-    )
-}
-
 /// How many lowerings finishing a group may wait through (as
 /// `materialize::complete` waits for one application).
 const GROUP_LOWERINGS: usize = 64;
@@ -414,7 +398,7 @@ impl<P: Persistence> Applier<P> {
             foreign: Vec::new(),
             sharing: false,
             group: None,
-            inflight: VecDeque::new(),
+            inflight: Flights::new(),
             committed: None,
             opened,
             authorizations: std::cell::RefCell::default(),
@@ -492,7 +476,7 @@ impl<P: Persistence> Applier<P> {
         let group_lost = self
             .group
             .as_ref()
-            .is_some_and(|group| settled.events.iter().any(|e| lost(e, &group.barriers)));
+            .is_some_and(|group| settled.events.iter().any(|e| lost(e, group.batches.all())));
         if self.sharing {
             self.foreign.extend(settled.events);
         }
@@ -536,7 +520,7 @@ impl<P: Persistence> Applier<P> {
                 below: self
                     .inflight
                     .iter()
-                    .map(|flight| Arc::clone(&flight.own))
+                    .map(|flight| Arc::clone(&flight.work.own))
                     .collect(),
                 ..Group::default()
             });
@@ -551,7 +535,9 @@ impl<P: Persistence> Applier<P> {
 
     /// Batches applied in the open group and not lowered yet.
     pub fn grouped(&self) -> usize {
-        self.group.as_ref().map_or(0, |group| group.barriers.len())
+        self.group
+            .as_ref()
+            .map_or(0, |group| group.batches.all().len())
     }
 
     /// Lower the open group until every batch in it has materialized, then
@@ -578,7 +564,7 @@ impl<P: Persistence> Applier<P> {
                 }
                 let lowered = self.store.lower()?;
                 let produced = lowered.events.len();
-                let group_lost = lowered.events.iter().any(|e| lost(e, &group.barriers));
+                let group_lost = lowered.events.iter().any(|e| lost(e, group.batches.all()));
                 if self.sharing {
                     self.foreign.extend(lowered.events);
                 }
@@ -587,7 +573,7 @@ impl<P: Persistence> Applier<P> {
                 }
                 if lowered.indeterminate {
                     let settled = self.settle_store()?;
-                    let group_lost = settled.events.iter().any(|e| lost(e, &group.barriers));
+                    let group_lost = settled.events.iter().any(|e| lost(e, group.batches.all()));
                     if self.sharing {
                         self.foreign.extend(settled.events);
                     }
@@ -615,9 +601,9 @@ impl<P: Persistence> Applier<P> {
         // Groups handed off before this one have materialized with it
         // (a pipelined store's lowering takes its commits back first), and
         // their revisions go out before this group's (task-d52).
-        if !self.inflight.is_empty() {
+        if self.inflight.len() > 0 {
             let drained = self.store.drain()?;
-            self.take_lowered(drained, &group.barriers)?;
+            self.take_lowered(drained, group.batches.all())?;
             self.publish_materialized()?;
         }
         for publication in group.publications {
@@ -674,7 +660,7 @@ impl<P: Persistence> Applier<P> {
             group.snapshot.take();
             // Nothing of its own to materialize; what it publishes may
             // still name a revision a group in flight wrote.
-            if let Some(flight) = self.inflight.back_mut() {
+            if let Some((position, flight)) = self.inflight.last_mut() {
                 // Its events wait for that group's commit (task-d86).
                 if self.hub.open_watches() > 0
                     && group
@@ -685,7 +671,7 @@ impl<P: Persistence> Applier<P> {
                     self.store.request_projection_commit();
                 }
                 flight.publications.extend(group.publications);
-                return Ok(Some(flight.position));
+                return Ok(Some(position));
             }
             self.publish_now(group.publications)?;
             return Ok(None);
@@ -698,7 +684,7 @@ impl<P: Persistence> Applier<P> {
         // is noted on it (review of #163): taken first, it was in neither
         // place, kept every barrier unjournaled, and held every later
         // group's results to its own commit.
-        let own = open.barriers.clone();
+        let own = open.batches.all().clone();
         let mut attempts = self.store.queued() + 1;
         while self.store.queued() > 0 && attempts > 0 {
             let before = self.store.queued();
@@ -727,15 +713,16 @@ impl<P: Persistence> Applier<P> {
         {
             self.store.request_projection_commit();
         }
-        self.inflight.push_back(InFlight {
+        self.inflight.hand_off(
             position,
-            own: group.own,
-            barriers: group.barriers.clone(),
-            unjournaled: group.unjournaled,
-            publications: group.publications,
-        });
+            group.batches,
+            InFlight {
+                own: group.own,
+                publications: group.publications,
+            },
+        );
         let handed = self.store.hand_off()?;
-        self.take_lowered(handed, &group.barriers)?;
+        self.take_lowered(handed, &own)?;
         self.publish_materialized()?;
         Ok(Some(position))
     }
@@ -784,12 +771,12 @@ impl<P: Persistence> Applier<P> {
             }
         }
         let through = self.publish_materialized()?;
-        if let Some(flight) = self.inflight.front() {
+        if let Some(flight) = self.inflight.iter().next() {
             return Err(ApplyError::Engine(EngineError::new(
                 coord_store_api::engine::ErrorClass::Busy,
                 format!(
                     "a group handed off at position {:?} did not materialize while draining",
-                    flight.position
+                    flight.position()
                 ),
             )));
         }
@@ -806,25 +793,19 @@ impl<P: Persistence> Applier<P> {
     /// here on as if it had met the loss itself (#185, review 6861674000,
     /// item 2).
     pub fn note_journaled(&mut self, event: &StorageEvent) {
-        let own = |barriers: &BTreeSet<BarrierId>| lost(event, barriers);
         if self
             .group
             .as_ref()
-            .is_some_and(|group| own(&group.barriers))
-            || self.inflight.iter().any(|flight| own(&flight.barriers))
+            .is_some_and(|group| lost(event, group.batches.all()))
+            || self.inflight.lose(event)
         {
             self.mark_lost();
             return;
         }
-        let StorageEvent::JournalDurable { barrier_id, .. } = event else {
-            return;
-        };
         if let Some(group) = self.group.as_mut() {
-            group.unjournaled.remove(barrier_id);
+            group.batches.note(event);
         }
-        for flight in &mut self.inflight {
-            flight.unjournaled.remove(barrier_id);
-        }
+        self.inflight.note(event);
     }
 
     fn note_all(&mut self, events: &[StorageEvent]) {
@@ -853,14 +834,7 @@ impl<P: Persistence> Applier<P> {
     /// other effect, still wait for the commit. `None` when nothing has
     /// been seen committed or journaled.
     pub fn journaled_through(&self) -> Option<coord_types::ids::ExecutionPosition> {
-        let mut through = self.committed;
-        for flight in &self.inflight {
-            if !flight.unjournaled.is_empty() {
-                break;
-            }
-            through = Some(through.map_or(flight.position, |seen| seen.max(flight.position)));
-        }
-        through
+        self.inflight.journaled(self.committed).1
     }
 
     /// The view a read held at the barrier is planned against (#185,
@@ -897,17 +871,15 @@ impl<P: Persistence> Applier<P> {
         self.usable()?;
         let (view, meta, gate) = self.store.reader().snapshot()?.into_parts();
         let committed = meta.frontier.execution_position;
-        let mut through = committed;
+        let (journaled, through) = self.inflight.journaled(Some(committed));
         let mut overlay = LayeredOverlay::default();
-        for flight in self.inflight.iter().filter(|f| f.position > committed) {
-            if !flight.unjournaled.is_empty() {
-                break;
+        for flight in self.inflight.iter().take(journaled) {
+            if flight.position() > committed {
+                overlay.push(Arc::clone(&flight.work.own));
             }
-            overlay.push(Arc::clone(&flight.own));
-            through = flight.position;
         }
         let mut reaches = meta;
-        reaches.frontier.execution_position = through;
+        reaches.frontier.execution_position = through.unwrap_or(committed);
         let snapshot = GatedView::with_gate(view, meta, gate.clone());
         Ok(GatedView::with_gate(
             RecoveryCut::new(snapshot, overlay, meta.stamp.journal_seq()),
@@ -920,7 +892,7 @@ impl<P: Persistence> Applier<P> {
     fn in_flight_barriers(&self) -> BTreeSet<BarrierId> {
         self.inflight
             .iter()
-            .flat_map(|flight| flight.barriers.iter().copied())
+            .flat_map(|flight| flight.barriers().iter().copied())
             .collect()
     }
 
@@ -930,12 +902,7 @@ impl<P: Persistence> Applier<P> {
     fn publish_materialized(&mut self) -> Result<coord_types::ids::ExecutionPosition, ApplyError> {
         let through = self.store.materialized_through()?;
         self.committed = Some(self.committed.map_or(through, |seen| seen.max(through)));
-        while self
-            .inflight
-            .front()
-            .is_some_and(|flight| flight.position <= through)
-        {
-            let flight = self.inflight.pop_front().expect("checked above");
+        while let Some(flight) = self.inflight.land(through) {
             self.publish_now(flight.publications)?;
         }
         Ok(through)
@@ -1106,8 +1073,7 @@ impl<P: Persistence> Applier<P> {
                 Submitted::Accepted => {
                     let group = self.group.as_mut().expect("checked above");
                     Arc::make_mut(&mut group.own).extend(&updates);
-                    group.barriers.insert(barrier);
-                    group.unjournaled.insert(barrier);
+                    group.batches.submit(barrier);
                     group.last = Some(pending);
                     ApplyOutcome::Applied(Vec::new())
                 }
@@ -1169,7 +1135,7 @@ impl<P: Persistence> Applier<P> {
             return Ok(());
         }
         // Behind a group in flight, whose revisions come first (task-d52).
-        if let Some(flight) = self.inflight.back_mut() {
+        if let Some((_, flight)) = self.inflight.last_mut() {
             flight.publications.push(publication);
             return Ok(());
         }
@@ -1250,7 +1216,7 @@ impl<P: Persistence> Applier<P> {
         self.usable()?;
         // Outside a group a command is planned over the projection alone,
         // so whatever a pipelined store still has in flight lands first.
-        if self.group.is_none() && !self.inflight.is_empty() {
+        if self.group.is_none() && self.inflight.len() > 0 {
             self.drain()?;
         }
         let request: LogicalRequest =
@@ -1486,7 +1452,7 @@ impl<P: Persistence> Applier<P> {
     /// reads a request, a namespace or the state.
     pub fn apply_nothing(&mut self, command: CommandId) -> Result<AppliedOutcome, ApplyError> {
         self.usable()?;
-        if self.group.is_none() && !self.inflight.is_empty() {
+        if self.group.is_none() && self.inflight.len() > 0 {
             self.drain()?;
         }
         // No mutation, so no key is written under it.
@@ -1810,7 +1776,7 @@ impl<P: Persistence> Applier<P> {
             group.publications.push(Publication::Through(through));
             return Ok(());
         }
-        if let Some(flight) = self.inflight.back_mut() {
+        if let Some((_, flight)) = self.inflight.last_mut() {
             flight.publications.push(Publication::Through(through));
             return Ok(());
         }

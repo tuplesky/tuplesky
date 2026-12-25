@@ -1243,6 +1243,47 @@ Not covered:
 - **What a store says of itself.** That a voter names the store that it runs on, and that two
   stores never have the same name.
 
+## What is proved of what a node counts as journaled
+
+A node executes commands in groups, and reports each as applied before the group is in the
+journal. What it may do then rests on where the group is: its voter forgets only commands
+whose execution its journal holds, and a result goes out no earlier than that, except where
+the domain releases results at execution (S8 and part of S7 of
+[TIP-0002](../docs/tip-0002-verification.md)). `coord-storage`'s `apply/flights.rs` has the
+batches of each group and which of them were reported `JournalDurable`, and the daemon's
+`node/owed.rs` what the groups led to and the node still holds.
+
+- **What is said to be in the journal is there**
+  (`theorem_what_is_said_to_be_journaled_is`). Take any run of commands that are executed,
+  groups that are handed off, storage facts and commits of the projection. Every command that
+  was executed at or below the position that `Flights::journaled` gives is in the journal. A
+  read at the barrier is laid over the same groups, those that this position counts.
+- **An outcome in doubt changes nothing** (`Batches::note`, `lost`). Only the word that a batch
+  is durable counts it as journaled, and only the word that it was definitely not committed as
+  lost. A failure of any other class is neither, so the group waits for what a reconcile finds.
+- **Nothing goes out early** (`theorem_nothing_goes_out_early`). Over any run of groups that
+  close and positions that are reported: a result goes out only once its group was in the
+  journal, and everything else only once the projection committed it. What groups led to goes
+  out once and in their order, and none of it is lost. A group that submitted nothing goes with
+  the last one before it.
+
+Not covered:
+
+- **What the facts say.** That a batch reported `JournalDurable` is in the journal, that what
+  the projection has committed is there too, and that a reconcile finds out what became of a
+  group in doubt, are `JournaledStore`'s. The arithmetic of the last is `StreamHead::reconcile`,
+  proved of the journal's head.
+- **`Applier`**, which makes the run out of what it does: that commands execute at rising
+  positions, above all that the projection holds, that each goes into the open group with its
+  own batch, and that every storage fact of them is noted here.
+- **`Node`**, which hands `Owed` a group's position with what the group led to, tells it no
+  position but those that the applier gives, and tells its voter of the executions through a
+  result's position as that result goes out. That a result's position is not past its group's is
+  the applier's.
+- **Commands executed outside a group**, on a store that doesn't chain them: each is in the
+  projection before the node hears its outcome.
+- **That a group's results go out at all.**
+
 ## How the source is written
 
 The contracts are attributes that only Verus reads
