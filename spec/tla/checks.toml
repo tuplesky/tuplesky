@@ -660,6 +660,22 @@ config = "witness/caught-proposal.cfg"
 expect = "violates:NotDone"
 
 [[check]]
+name = "held-accept-kept"
+set = "pr"
+tool = "tlc"
+module = "Fast"
+config = "witness/held-accept-kept.cfg"
+expect = "violates:NotDone"
+
+[[check]]
+name = "caught-lagging"
+set = "pr"
+tool = "tlc"
+module = "Fast"
+config = "witness/caught-lagging.cfg"
+expect = "violates:NotDone"
+
+[[check]]
 name = "install-flushed"
 set = "pr"
 tool = "tlc"

@@ -14,9 +14,15 @@ from unittest import mock
 import check_traces as ct
 
 ROW = {"row": 22, "steps": 120, "pr": [1], "weekly": [1, 7], "fired": ["gate_crashes"]}
-# A file of the repository and a text that occurs in it once.
-MUTANT = {"name": "m", "what": "w", "file": "spec/tla/traces.toml", "old": "[[mutant]]", "new": "b",
-          "row": 22, "steps": 120, "seed": 1}
+MUTANT = {"name": "m", "what": "w", "file": "f.rs", "old": "a", "new": "b", "row": 22, "steps": 120, "seed": 1}
+
+
+def errors(table: dict) -> list[str]:
+    """table_errors over a fixture repository holding f.rs, whose text has
+    MUTANT's ``old`` once (Astra on #456, round 8: not the real table)."""
+    with tempfile.TemporaryDirectory() as root, mock.patch.object(ct, "ROOT", Path(root)):
+        (Path(root) / "f.rs").write_text("a\n", encoding="utf-8")
+        return ct.table_errors(table)
 
 
 class CounterTests(unittest.TestCase):
@@ -47,35 +53,35 @@ class TableTests(unittest.TestCase):
         self.assertEqual(ct.table_errors(tomllib.loads(ct.TABLE.read_text(encoding="utf-8"))), [])
 
     def test_a_sound_table(self):
-        self.assertEqual(ct.table_errors({"row": [ROW], "mutant": [MUTANT]}), [])
+        self.assertEqual(errors({"row": [ROW], "mutant": [MUTANT]}), [])
 
     def test_a_row_twice(self):
-        self.assertIn("row 22 is listed twice", ct.table_errors({"row": [ROW, ROW]}))
+        self.assertIn("row 22 is listed twice", errors({"row": [ROW, ROW]}))
 
     def test_a_pr_seed_must_run_weekly_too(self):
-        errors = ct.table_errors({"row": [{**ROW, "pr": [3]}]})
-        self.assertIn("row 22: every pr seed must be a weekly seed too", errors)
+        found = errors({"row": [{**ROW, "pr": [3]}]})
+        self.assertIn("row 22: every pr seed must be a weekly seed too", found)
 
     def test_a_row_must_name_its_counters(self):
-        self.assertIn("row 22: fired must name the counters that show its faults", ct.table_errors({"row": [{**ROW, "fired": []}]}))
+        self.assertIn("row 22: fired must name the counters that show its faults", errors({"row": [{**ROW, "fired": []}]}))
 
     def test_a_mutant_must_change_something(self):
-        self.assertIn("mutant m: old and new are the same", ct.table_errors({"row": [], "mutant": [{**MUTANT, "new": MUTANT["old"]}]}))
+        self.assertIn("mutant m: old and new are the same", errors({"row": [], "mutant": [{**MUTANT, "new": MUTANT["old"]}]}))
 
     def test_a_mutant_twice(self):
-        self.assertIn("mutant m is listed twice", ct.table_errors({"row": [], "mutant": [MUTANT, MUTANT]}))
+        self.assertIn("mutant m is listed twice", errors({"row": [], "mutant": [MUTANT, MUTANT]}))
 
     def test_a_mutant_needs_its_file(self):
-        self.assertIn("mutant m: no file no/such.rs", ct.table_errors({"row": [], "mutant": [{**MUTANT, "file": "no/such.rs"}]}))
+        self.assertIn("mutant m: no file no/such.rs", errors({"row": [], "mutant": [{**MUTANT, "file": "no/such.rs"}]}))
 
     def test_a_mutant_text_must_occur_once(self):
-        errors = ct.table_errors({"row": [], "mutant": [{**MUTANT, "old": "no such text anywhere"}]})
-        self.assertIn("mutant m: its text occurs 0 times in spec/tla/traces.toml, not once", errors)
+        found = errors({"row": [], "mutant": [{**MUTANT, "old": "no such text anywhere"}]})
+        self.assertIn("mutant m: its text occurs 0 times in f.rs, not once", found)
 
     def test_a_mutant_needs_its_row(self):
         broken = dict(MUTANT)
         del broken["row"]
-        self.assertIn("mutant m: no row", ct.table_errors({"row": [], "mutant": [broken]}))
+        self.assertIn("mutant m: no row", errors({"row": [], "mutant": [broken]}))
 
 
 class ShardTests(unittest.TestCase):

@@ -872,12 +872,20 @@ SecondDecided == Done => 2 \in fastd[0]
 
 
 (***************************************************************************)
-(* A catch-up window over the leader's held proposal is no acceptance     *)
-(* (Gemini on #456). Node 0 proposes 1 at b0 and holds it for its own     *)
-(* acceptance; nodes 1 and 2 take b1, adopt 1 there, commit and execute it,   *)
-(* and node 0 catches it up at COMMIT before accepting it. The proposal   *)
-(* batch completes without an acceptance, and a crash before the window  *)
-(* is durable takes 1 back to the proposal at PRE-ACCEPT.                  *)
+(* The leader's proposal batch carries its acceptance where the guard     *)
+(* passed: the leader accepts as it builds the batch (`leader.rs`; Astra  *)
+(* on #456, round 8). Node 0 proposes 1 at b0 and holds it; nodes 1 and 2 *)
+(* take b1, adopt 1 there, commit and execute it, and node 0 catches it   *)
+(* up at COMMIT before the model's acceptance step. The batch completes   *)
+(* with the acceptance, and a crash before the window is durable takes 1  *)
+(* back to ACCEPT (`caught-proposal`). FastWindowShared's first decision, *)
+(* then a proposal of 2 and an execution of 1 after it, kept by a crash:  *)
+(* 2's batch, before it, is durable with ACCEPT (`held-accept-kept`).      *)
+(* Where the guard failed, the batch is the proposal alone: node 1 leads  *)
+(* b1 and proposes 2 behind its pending entry of 1; node 2, which took    *)
+(* 2's payload, leads b2 with node 0 and executes 2; node 1 catches 2 up  *)
+(* over its proposal, which completes without an acceptance, and a crash *)
+(* takes 2 back to PRE-ACCEPT (`caught-lagging`; Gemini on #456).          *)
 (***************************************************************************)
 \* @type: Seq({a: Str, v: Int, w: Int, b: Int, c: Int, q: Set(Int)});
 CaughtProposal ==
@@ -895,7 +903,37 @@ CaughtProposal ==
        St("Acked", 0, 0, 1),
        St("Crash", 0, 0, 0) >>
 CaughtProposalEnd ==
-    Done => /\ 0 \notin accepted[0][1]
-            /\ rec[0][1] = [ph |-> PRE, deps |-> {}, bal |-> 0]
+    Done => /\ 0 \in accepted[0][1]
+            /\ rec[0][1] = [ph |-> ACC, deps |-> {}, bal |-> 0]
+\* @type: Seq({a: Str, v: Int, w: Int, b: Int, c: Int, q: Set(Int)});
+HeldAcceptKept ==
+    SubSeq(FastWindowShared, 1, 6)
+    \o << St("Propose", 0, 0, 2),
+          St("Execute", 0, 0, 1),
+          St("Crash", 0, 0, 1) >>
+HeldAcceptKeptEnd == Done => rec[0][2] = [ph |-> ACC, deps |-> {1}, bal |-> 0]
+\* @type: Seq({a: Str, v: Int, w: Int, b: Int, c: Int, q: Set(Int)});
+CaughtLagging ==
+    << St("PreAccept", 1, 0, 1),
+       Camp(1, 1, {1, 2}),
+       St("Install", 1, 1, 0),
+       St("Propose", 1, 1, 2),
+       St("PreAccept", 2, 0, 2),
+       Camp(2, 2, {0, 2}),
+       St("Install", 2, 2, 0),
+       St("Install", 0, 2, 0),
+       St("Accept", 2, 2, 2),
+       St("Acked", 2, 2, 2),
+       St("Accept", 0, 2, 2),
+       St("Acked", 0, 2, 2),
+       St("Commit", 2, 2, 2),
+       St("Execute", 2, 0, 2),
+       St("Durable", 2, 0, 0),
+       [a |-> "CatchUp", v |-> 1, w |-> 2, b |-> 0, c |-> 0, q |-> {}],
+       St("Acked", 1, 1, 2),
+       St("Crash", 1, 0, 0) >>
+CaughtLaggingEnd ==
+    Done => /\ 1 \notin accepted[1][2]
+            /\ rec[1][2] = [ph |-> PRE, deps |-> {1}, bal |-> 1]
 
 ================================================================================

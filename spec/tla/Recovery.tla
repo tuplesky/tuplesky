@@ -640,11 +640,13 @@ Propose(c) ==
                 IN
                 /\ rec' = [rec EXCEPT ![l][c] = [ph |-> PRE, deps |-> tail[b], bal |-> b]]
                 \* Held in memory until its batch is durable; with its guard
-                \* passed, until the leader's acceptance (`Accept`) too.
+                \* passed, until the leader's acceptance (`Accept`) too. That
+                \* batch carries the acceptance (`acc`): the leader accepts
+                \* as it builds it (`leader.rs`; Astra on #456, round 8).
                 /\ unack' = IF held
                             THEN [unack EXCEPT ![l][c] = [on |-> TRUE, b |-> b, r |-> NoRec, p |-> <<>>, lag |-> ~ok,
                                                                     after |-> PendingAt(l), win |-> FALSE,
-                                                                    aw |-> cwin[l].open, xpos |-> Len(exec[l]), acc |-> FALSE]]
+                                                                    aw |-> cwin[l].open, xpos |-> Len(exec[l]), acc |-> ok]]
                             ELSE unack
                 \* A batch durable at once holds the proposal at PRE-ACCEPT
                 \* when the guard failed.
@@ -834,8 +836,8 @@ Execute(v, c) ==
 AccRec(b, c) == [ph |-> ACC, deps |-> pdeps[b][c], bal |-> b]
 AccPath(b, c) == IF kind[b][c] = K_NONE THEN ppath[b][c] ELSE ReproposalPath(b, c)
 \* What v's pending batch of c writes: the acceptance, or the leader's
-\* proposal at PRE-ACCEPT alone (Gemini on #456: a window's COMMIT over
-\* the proposal is no acceptance).
+\* proposal at PRE-ACCEPT alone where its guard failed (Gemini on #456: a
+\* window's COMMIT over that proposal is no acceptance).
 DoneRec(v, c) ==
     IF unack[v][c].acc THEN AccRec(unack[v][c].b, c)
     ELSE [ph |-> PRE, deps |-> pdeps[unack[v][c].b][c], bal |-> unack[v][c].b]
@@ -856,10 +858,13 @@ AcceptDurable(v, b, c) ==
     /\ c \in propd[b]
     /\ v \notin accepted[b][c]
     /\ Unacked(v, c) /\ unack[v][c].b = b
-    \* The leader's proposal batch alone completes where its guard failed,
-    \* or where a catch-up window committed c over the held proposal
-    \* before the leader accepted it (no acceptance then; Gemini on #456).
-    /\ unack[v][c].acc \/ (v = LeaderOf(b) /\ (unack[v][c].lag \/ rec[v][c].ph >= ACC))
+    \* A batch with the acceptance completes once the model took the
+    \* acceptance step, or a catch-up window committed c over the held
+    \* proposal (the batch has the acceptance all the same); the leader's
+    \* proposal batch alone, where its guard failed, completes without one
+    \* (Gemini on #456; Astra on #456, round 8).
+    /\ IF unack[v][c].acc THEN rec[v][c].ph >= ACC
+       ELSE v = LeaderOf(b) /\ unack[v][c].lag
     \* The journal is FIFO: every batch v submitted before this one is
     \* durable first (Astra on #456, rounds 3 and 4).
     /\ \A d \in unack[v][c].after : ~Unacked(v, d)
@@ -1063,8 +1068,14 @@ RestartKeeping(v, k) ==
            \* execution group, is durable: the window goes back to it
            \* (Astra on #456, round 7).
            early(c) == Unacked(v, c) /\ unack[v][c].win /\ unack[v][c].xpos < k /\ prior[v][c] # Restored
+           \* The leader's proposal batch with its acceptance, before a kept
+           \* execution group, where the model has not taken the acceptance
+           \* step yet: the batch has ACCEPT (Astra on #456, round 8).
+           heldAcc(c) == /\ Unacked(v, c) /\ ~unack[v][c].win /\ unack[v][c].xpos < k
+                         /\ unack[v][c].acc /\ rec[v][c].ph = PRE
            r1 == [c \in Cmds |-> IF c \in back THEN IF early(c) THEN DoneRec(v, c) ELSE prior[v][c]
                                  ELSE IF Unacked(v, c) /\ ~unack[v][c].win /\ unack[v][c].xpos >= k THEN unack[v][c].r
+                                 ELSE IF heldAcc(c) THEN DoneRec(v, c)
                                  ELSE rec[v][c]]
            \* Caught-up rows whose window is durable stay at COMMIT, through
            \* any number of restarts until the execution is durable
@@ -1072,6 +1083,7 @@ RestartKeeping(v, k) ==
            rows == caught[v] \ back
            p1 == [c \in Cmds |-> IF c \in back THEN IF early(c) THEN DonePath(v, c) ELSE priorPath[v][c]
                                  ELSE IF Unacked(v, c) /\ ~unack[v][c].win /\ unack[v][c].xpos >= k THEN unack[v][c].p
+                                 ELSE IF heldAcc(c) THEN DonePath(v, c)
                                  ELSE rpath[v][c]]
            still == {c \in rows : \A i \in 1..k : exec[v][i] # c}
            \* The COMMIT record installing a Sync copy's COMMIT entry wrote
