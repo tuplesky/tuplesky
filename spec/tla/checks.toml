@@ -524,6 +524,14 @@ config = "witness/stale-report.cfg"
 expect = "holds"
 
 [[check]]
+name = "committed-carry"
+set = "pr"
+tool = "tlc"
+module = "Bag"
+config = "witness/committed-carry.cfg"
+expect = "holds"
+
+[[check]]
 name = "lost-report"
 set = "pr"
 tool = "tlc"

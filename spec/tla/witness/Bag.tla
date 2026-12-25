@@ -152,4 +152,20 @@ SavedReport ==
 SavedReportRead ==
     Done => /\ 1 \in bound /\ kind[1][1] = K_ACC
             /\ rec[2][1].ph = COM /\ 1 \notin ExecSet(1)
+
+\* A candidate that holds a command at COMMIT without executing it carries
+\* it as committed (task-d77; `OwnDecisions::executed` answers `With` for a
+\* record at COMMIT). 1 and 2 are decided at b0 by nodes 1 and 2; node 1
+\* executes both and forgets 1; b1 (nodes 0 and 1) binds 2 committed and
+\* node 0 installs it; node 2 promises b2 holding 1 and 2 at ACCEPT, learns
+\* that 1 committed, then selects from nodes 0 and 2. The link check passes
+\* on node 2's own commit, so the carry must give 1 as committed, not
+\* re-proposed. Found by the system proof's thread (task-d142).
+CommittedCarry == << St("Propose",0,0,1), St("Propose",0,0,2),
+  St("Accept",1,0,1), St("Accept",2,0,1), St("Accept",1,0,2), St("Accept",2,0,2),
+  St("Commit",1,0,1), St("Commit",1,0,2), St("Execute",1,0,1), St("Execute",1,0,2),
+  Pr(1,1,1), Pr(0,1,1), Sel(1,1,{0,1}), St("Install",0,1,0),
+  Pr(2,2,2), Pr(0,2,2), St("Commit",2,0,1), Sel(2,2,{0,2}) >>
+CommittedCarried == Done => 2 \in bound /\ kind[2][1] = K_COM
+
 ================================================================================

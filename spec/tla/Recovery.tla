@@ -17,9 +17,9 @@
 (*    records below COMMIT (`overlay_selected`), executed commands at     *)
 (*    COMMIT until forgotten, all labelled with its synchronized ballot;  *)
 (*  - selection by the source rule with the commit exception, carrying    *)
-(*    what the candidate executed (task-d77), the link check from each    *)
-(*    entry to a dependency it does not carry (task-d05, d33, d125), and  *)
-(*    task-d121's rule;                                                    *)
+(*    what the candidate executed or holds at COMMIT (task-d77), the      *)
+(*    link check from each entry to a dependency it does not carry        *)
+(*    (task-d05, d33, d125), and task-d121's rule;                        *)
 (*  - a Sync's installation: the voter's own copy with the commits it     *)
 (*    holds merged in (task-d80); the marker releases undecided records   *)
 (*    the voter reported that the copy does not name (task-d24) and       *)
@@ -1091,17 +1091,19 @@ AccSrc(s, Q, c) ==
 CandHas(cand, d) == rec[cand][d].ph = COM \/ d \in ExecSet(cand)
 
 SelKind0(s, Q, cand, c) ==
-    IF ComSrc(s, Q, c) # {} \/ (Fix("d77") /\ c \in ExecSet(cand) /\ Held(s, Q, c) # {})
+    IF ComSrc(s, Q, c) # {} \/ (Fix("d77") /\ CandHas(cand, c) /\ Held(s, Q, c) # {})
     THEN K_COM
     ELSE IF AccSrc(s, Q, c) # {} THEN K_ACC
     ELSE IF Held(s, Q, c) # {} THEN K_REPROP
     ELSE K_NONE
 
 \* An entry's dependencies: a commit's, the candidate's row for what it
-\* executed (task-d77), or the eligible acceptance's.
+\* executed or its record for what it holds at COMMIT (task-d77;
+\* `OwnDecisions::executed`), or the eligible acceptance's.
 EntryDeps0(s, Q, cand, c) ==
     IF ComSrc(s, Q, c) # {} THEN SDeps(s, CHOOSE v \in ComSrc(s, Q, c) : TRUE, c)
     ELSE IF Fix("d77") /\ c \in ExecSet(cand) THEN row[cand][c]
+    ELSE IF Fix("d77") /\ rec[cand][c].ph = COM THEN rec[cand][c].deps
     ELSE IF AccSrc(s, Q, c) # {} THEN SDeps(s, CHOOSE v \in AccSrc(s, Q, c) : TRUE, c)
     ELSE {}
 
@@ -1134,14 +1136,14 @@ E0(s, Q, cand) == {c \in Cmds : SelKind0(s, Q, cand, c) \in {K_ACC, K_COM}}
 \* @type: (Int, Set(Int), Int, Int) => Seq(Int);
 E0Path(s, Q, cand, c) ==
     IF ComSrc(s, Q, c) # {} THEN SPath(s, CHOOSE v \in ComSrc(s, Q, c) : TRUE, c)
-    ELSE IF Fix("d77") /\ c \in ExecSet(cand) THEN rpath[cand][c]
+    ELSE IF Fix("d77") /\ CandHas(cand, c) THEN rpath[cand][c]
     ELSE IF AccSrc(s, Q, c) # {} THEN SPath(s, CHOOSE v \in AccSrc(s, Q, c) : TRUE, c)
     ELSE <<>>
 
 \* What the rule reads, evaluated once a selection: the member m; the
 \* entries E (at COMMIT: EC), their dependencies and paths; the entries
 \* whose evidence is a report below the source or the candidate's own
-\* execution (task-d77), with no at-source copy (`from_below`); what the
+\* execution or commit (task-d77), with no at-source copy (`from_below`); what the
 \* reports hold undecided; the member's report; what the candidate
 \* decided; and its executed order.
 \* @typeAlias: pfctx = {m: Int, e: Set(Int), ec: Set(Int), ed: Int -> Set(Int), ep: Int -> Seq(Int), fb: Set(Int), hu: Set(Int), mph: Int -> Int, md: Int -> Set(Int), mp: Int -> Seq(Int), ch: Set(Int), x: Seq(Int)};
