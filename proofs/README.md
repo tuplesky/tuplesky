@@ -1280,8 +1280,9 @@ Not covered:
   position but those that the applier gives, and tells its voter of the executions through a
   result's position as that result goes out. That a result's position is not past its group's is
   the applier's.
-- **Commands executed outside a group**, on a store that doesn't chain them: each is in the
-  projection before the node hears its outcome.
+- **Commands executed outside a group**, on a store that doesn't chain them, and a group that
+  is finished rather than handed off, on any store (`finish_group`, which a floor asks for):
+  both are in the projection before the node hears their outcomes.
 - **That a group's results go out at all.**
 
 ## What is proved of what a restart attaches to
@@ -1301,8 +1302,9 @@ voter's records come back with.
   `theorem_what_a_replay_reaches_is_the_streams`). If the journal has a record after the ones
   a projection's stamp counts, and the replay takes it, then the projection was made of the
   journal's own records from the first one on, or two different records at one sequence have
-  the same digest. The same holds of a projection that a replay from the checkpoint's image
-  reaches with the digest that the projection has.
+  the same digest. The same holds of a projection whose digest is the one that a replay of
+  the journal's records reaches, whether that starts after a checkpoint's image or, where
+  there is none, at the first record.
 - **An append in doubt is settled by what the journal holds** (`doubt::settle`,
   `theorem_every_barrier_is_told`). While a node runs, a reconcile reads the journal's durable
   head. If it is the append's last record, each barrier that waits is told that it is durable,
@@ -1322,6 +1324,9 @@ Not covered:
   records that it counts, are the engines'.
 - **A state with nothing after it to compare.** Where image, projection and journal end at one
   record, only the image's digest and the projection's are compared.
+- **The incarnation that a stamp's record was written under**, which a stamp doesn't say. The
+  first record that a restart reads is compared with the one the stream serves alone, and each
+  later one with the record before it too, across the projection's stamp.
 - **What a record's digest covers.** It is derived over all of the record as it is sealed and
   decoded, and the theorems take it as part of the record's place.
 - **`JournaledStore::attach_with_image`**, which finds the three frontiers, runs the two

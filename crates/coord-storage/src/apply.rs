@@ -27,7 +27,6 @@ use coord_types::ids::{KvRevision, NamespaceId};
 use coord_types::logical_v1::{CanonicalOperation, LogicalRequest};
 use coord_types::{CommandId, RetryKey};
 
-use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use coord_core::effect::BarrierId;
@@ -406,13 +405,6 @@ impl<P: Persistence> Applier<P> {
         })
     }
 
-    /// [`ApplyError::GroupLost`], remembered: from here on the applier
-    /// refuses to be used ([`Applier::lost`]).
-    fn group_lost(&mut self) -> ApplyError {
-        self.mark_lost();
-        ApplyError::GroupLost
-    }
-
     /// Remember a lost group, met here or noted from a node's lowering.
     /// Every use after it is refused, and the authorization contexts are
     /// emptied: what the store took back may hold rows one was read over,
@@ -468,20 +460,26 @@ impl<P: Persistence> Applier<P> {
 
     /// Reconcile the store, keeping what it settles for other batches.
     ///
-    /// Within a group, a batch of the group found definitely not journaled
-    /// ends it: the commands it holds were already reported applied.
+    /// A batch of the open group or of one in flight found definitely not
+    /// journaled ends the applier: the commands it holds were already
+    /// reported applied.
     fn reconcile(&mut self) -> Result<(), ApplyError> {
         let settled = self.settle_store()?;
-        self.note_all(&settled.events);
-        let group_lost = self
-            .group
-            .as_ref()
-            .is_some_and(|group| settled.events.iter().any(|e| lost(e, group.batches.all())));
-        if self.sharing {
-            self.foreign.extend(settled.events);
+        self.take_events(settled.events)
+    }
+
+    /// Note the storage facts that a call of the store's gave, hand on
+    /// those about other batches, and refuse if a group was lost: the open
+    /// one, or any in flight.
+    fn take_events(&mut self, events: Vec<StorageEvent>) -> Result<(), ApplyError> {
+        for event in &events {
+            self.note_journaled(event);
         }
-        if group_lost {
-            return Err(self.group_lost());
+        if self.sharing {
+            self.foreign.extend(events);
+        }
+        if self.lost {
+            return Err(ApplyError::GroupLost);
         }
         Ok(())
     }
@@ -549,41 +547,51 @@ impl<P: Persistence> Applier<P> {
     /// is still owed is not a failure; lowering goes on.
     pub fn finish_group(&mut self) -> Result<(), ApplyError> {
         self.usable()?;
-        let Some(mut group) = self.group.take() else {
+        let Some(group) = self.group.as_mut() else {
             return Ok(());
         };
         // Nothing is planned over it any more, and the lowering below
         // moves the projection past it.
         group.snapshot.take();
-        if let Some(last) = group.last {
+        let last = group.last.as_ref().map(|last| last.position);
+        // It stays open meanwhile, so what the lowering reports of it is
+        // noted on it, as `hand_off_group` has it.
+        let lowered = self.lower_group(last);
+        let group = self.group.take().expect("open");
+        lowered?;
+        for publication in group.publications {
+            match publication {
+                Publication::Events {
+                    namespace,
+                    revision,
+                    events,
+                } => self.publish(namespace, revision, &events)?,
+                Publication::Through(revision) => self.publish_through(revision)?,
+            }
+        }
+        Ok(())
+    }
+
+    /// Lower the open group, whose last command is at `last`, and take back
+    /// every group in flight.
+    fn lower_group(
+        &mut self,
+        last: Option<coord_types::ids::ExecutionPosition>,
+    ) -> Result<(), ApplyError> {
+        if let Some(last) = last {
             let mut materialized = false;
             for _ in 0..GROUP_LOWERINGS {
-                if self.materialized_position()? >= last.position {
+                if self.materialized_position()? >= last {
                     materialized = true;
                     break;
                 }
                 let lowered = self.store.lower()?;
-                let produced = lowered.events.len();
-                let group_lost = lowered.events.iter().any(|e| lost(e, group.batches.all()));
-                if self.sharing {
-                    self.foreign.extend(lowered.events);
-                }
-                if group_lost {
-                    return Err(self.group_lost());
-                }
-                if lowered.indeterminate {
-                    let settled = self.settle_store()?;
-                    let group_lost = settled.events.iter().any(|e| lost(e, group.batches.all()));
-                    if self.sharing {
-                        self.foreign.extend(settled.events);
-                    }
-                    if group_lost {
-                        return Err(self.group_lost());
-                    }
-                } else if produced == 0
+                let quiet = !lowered.indeterminate && lowered.events.is_empty();
+                self.take_lowered(lowered)?;
+                if quiet
                     && self.store.queued() == 0
                     && self.store.unmaterialized() == 0
-                    && self.materialized_position()? < last.position
+                    && self.materialized_position()? < last
                 {
                     return Err(ApplyError::Engine(EngineError::new(
                         coord_store_api::engine::ErrorClass::Corrupt,
@@ -591,7 +599,7 @@ impl<P: Persistence> Applier<P> {
                     )));
                 }
             }
-            if !materialized && self.materialized_position()? < last.position {
+            if !materialized && self.materialized_position()? < last {
                 return Err(ApplyError::Engine(EngineError::new(
                     coord_store_api::engine::ErrorClass::Busy,
                     "a group did not materialize within its bound",
@@ -603,18 +611,8 @@ impl<P: Persistence> Applier<P> {
         // their revisions go out before this group's (task-d52).
         if self.inflight.len() > 0 {
             let drained = self.store.drain()?;
-            self.take_lowered(drained, group.batches.all())?;
+            self.take_lowered(drained)?;
             self.publish_materialized()?;
-        }
-        for publication in group.publications {
-            match publication {
-                Publication::Events {
-                    namespace,
-                    revision,
-                    events,
-                } => self.publish(namespace, revision, &events)?,
-                Publication::Through(revision) => self.publish_through(revision)?,
-            }
         }
         Ok(())
     }
@@ -684,15 +682,12 @@ impl<P: Persistence> Applier<P> {
         // is noted on it (review of #163): taken first, it was in neither
         // place, kept every barrier unjournaled, and held every later
         // group's results to its own commit.
-        let own = open.batches.all().clone();
         let mut attempts = self.store.queued() + 1;
         while self.store.queued() > 0 && attempts > 0 {
             let before = self.store.queued();
             let journaled = self.store.journal()?;
             // The append this takes back may be an earlier group's.
-            let mut barriers = self.in_flight_barriers();
-            barriers.extend(own.iter().copied());
-            self.take_lowered(journaled, &barriers)?;
+            self.take_lowered(journaled)?;
             if self.store.queued() >= before {
                 break;
             }
@@ -722,7 +717,7 @@ impl<P: Persistence> Applier<P> {
             },
         );
         let handed = self.store.hand_off()?;
-        self.take_lowered(handed, &own)?;
+        self.take_lowered(handed)?;
         self.publish_materialized()?;
         Ok(Some(position))
     }
@@ -737,7 +732,7 @@ impl<P: Persistence> Applier<P> {
         self.usable()?;
         if self.store.pipelined() {
             let handed = self.store.hand_off()?;
-            self.take_lowered(handed, &BTreeSet::new())?;
+            self.take_lowered(handed)?;
         }
         self.publish_materialized()
     }
@@ -752,22 +747,21 @@ impl<P: Persistence> Applier<P> {
                 // A drain waits for every group, so none is held for a
                 // larger commit (task-d86).
                 self.store.request_projection_commit();
-                let barriers = self.in_flight_barriers();
                 let drained = self.store.drain()?;
-                self.take_lowered(drained, &barriers)?;
+                self.take_lowered(drained)?;
                 // A group handed off while an append was out is still
                 // queued (task-d54): it is journaled before it can
                 // materialize.
                 if self.store.queued() > 0 {
                     let journaled = self.store.journal()?;
-                    self.take_lowered(journaled, &barriers)?;
+                    self.take_lowered(journaled)?;
                     continue;
                 }
                 if self.store.unmaterialized() == 0 {
                     break;
                 }
                 let handed = self.store.hand_off()?;
-                self.take_lowered(handed, &BTreeSet::new())?;
+                self.take_lowered(handed)?;
             }
         }
         let through = self.publish_materialized()?;
@@ -806,12 +800,6 @@ impl<P: Persistence> Applier<P> {
             group.batches.note(event);
         }
         self.inflight.note(event);
-    }
-
-    fn note_all(&mut self, events: &[StorageEvent]) {
-        for event in events {
-            self.note_journaled(event);
-        }
     }
 
     /// The execution position the committed projection is known to reach:
@@ -888,14 +876,6 @@ impl<P: Persistence> Applier<P> {
         ))
     }
 
-    /// The barriers of every group handed off and not yet materialized.
-    fn in_flight_barriers(&self) -> BTreeSet<BarrierId> {
-        self.inflight
-            .iter()
-            .flat_map(|flight| flight.barriers().iter().copied())
-            .collect()
-    }
-
     /// Publish the revisions of the groups in flight that the projection
     /// has now committed, oldest first, and forget those groups. Returns
     /// the position it has committed through.
@@ -908,31 +888,12 @@ impl<P: Persistence> Applier<P> {
         Ok(through)
     }
 
-    /// Hand the facts a lowering produced for other batches on, settle an
-    /// outcome in doubt, and refuse one that lost a batch of `barriers`.
-    fn take_lowered(
-        &mut self,
-        lowered: crate::persistence::Lowered,
-        barriers: &BTreeSet<BarrierId>,
-    ) -> Result<(), ApplyError> {
-        self.note_all(&lowered.events);
-        let group_lost = lowered.events.iter().any(|e| lost(e, barriers));
-        if self.sharing {
-            self.foreign.extend(lowered.events);
-        }
-        if group_lost {
-            return Err(self.group_lost());
-        }
+    /// Take what a lowering reports ([`Applier::take_events`]), and settle
+    /// an outcome in doubt.
+    fn take_lowered(&mut self, lowered: crate::persistence::Lowered) -> Result<(), ApplyError> {
+        self.take_events(lowered.events)?;
         if lowered.indeterminate {
-            let settled = self.settle_store()?;
-            self.note_all(&settled.events);
-            let group_lost = settled.events.iter().any(|e| lost(e, barriers));
-            if self.sharing {
-                self.foreign.extend(settled.events);
-            }
-            if group_lost {
-                return Err(self.group_lost());
-            }
+            self.reconcile()?;
         }
         Ok(())
     }

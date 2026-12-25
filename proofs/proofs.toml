@@ -7177,6 +7177,15 @@ new = "                    seq,"
 fails = ["replay::Replay::after"]
 
 [[mutant]]
+name = "replay-own-takes-an-older-incarnation"
+what = "a record of an earlier incarnation is taken after one of the stream's own"
+crate = "coord-journal-api"
+file = "replay.rs"
+old = "        replay.accepted = origin.incarnation;\n"
+new = ""
+fails = ["replay::Replay::after_own"]
+
+[[mutant]]
 name = "doubt-lost-told-as-durable"
 what = "an append that didn't land is told as durable"
 crate = "coord-storage"
@@ -7229,6 +7238,15 @@ file = "protocol/payloads.rs"
 old = "position.get() < below.get()"
 new = "position.get() <= below.get()"
 fails = ["protocol::payloads::trimmed"]
+
+[[mutant]]
+name = "payload-handed-over-below-the-window"
+what = "a command that executed below the window comes with its payload"
+crate = "coord-storage"
+file = "protocol/payloads.rs"
+old = "        if trimmed(position, below) {"
+new = "        if trimmed(position, below) && false {"
+fails = ["protocol::payloads::hand_over"]
 
 [[mutant]]
 name = "payload-row-read-as-pending"

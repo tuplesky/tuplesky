@@ -1081,7 +1081,7 @@ why = "`PeerStores` holds the rows in a private field, which begins as `StoreRow
 [[trust]]
 file = "crates/coord-storage/src/apply/flights.rs"
 kind = "precondition"
-why = "`Applier` holds the open group's batches and the groups handed off in private fields, which begin as `Batches::new` and `Flights::new` and which only these functions change; each of them keeps `inv`, as `new` establishes it. The sets of barriers that `lost` is asked of are `Batches::all`, and those that the applier builds of them"
+why = "`Applier` holds the open group's batches and the groups handed off in private fields, which begin as `Batches::new` and `Flights::new` and which only these functions change; each of them keeps `inv`, as `new` establishes it. The sets of barriers that `lost` is asked of are `Batches::all`"
 
 [trust.requires]
 "lost" = "btree_set_inv(barriers)"

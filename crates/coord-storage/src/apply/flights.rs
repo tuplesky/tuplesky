@@ -319,11 +319,6 @@ impl<W> Flight<W> {
     pub const fn position(&self) -> ExecutionPosition {
         self.position
     }
-
-    /// The barriers of its batches.
-    pub const fn barriers(&self) -> &BTreeSet<BarrierId> {
-        self.batches.all()
-    }
 }
 
 impl<W> Flights<W> {

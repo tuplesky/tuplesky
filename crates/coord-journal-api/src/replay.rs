@@ -108,6 +108,26 @@ impl Replay {
         }
     }
 
+    /// As [`Replay::after`], where the record at `seq` was written under the
+    /// incarnation that the stream serves now, and so every later one was.
+    #[cfg_attr(verus_keep_ghost, verus_spec(r =>
+        ensures
+            (r is Ok) == (seq@ < u64::MAX),
+            r matches Ok(replay) ==> replay@ == (Follows {
+                accepted: origin.incarnation@,
+                ..Follows::from(origin, seq@, digest)
+            }),
+    ))]
+    pub fn after_own(
+        origin: RecordOrigin,
+        seq: LocalJournalSeq,
+        digest: Digest32,
+    ) -> Result<Self, RecordError> {
+        let mut replay = Replay::after(origin, seq, digest)?;
+        replay.accepted = origin.incarnation;
+        Ok(replay)
+    }
+
     /// Take the record at `place` as the next one, if it is.
     ///
     /// A prefix written by an earlier incarnation of this same replica is

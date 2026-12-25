@@ -1699,7 +1699,7 @@ impl<J: JournalEngine, E: LocalEngine> JournaledStore<J, E> {
             meta.stamp.journal_seq().get(),
         )?;
         let started = Instant::now();
-        Self::replay_recovery(
+        let chain = Self::replay_recovery(
             self.journal.as_ref().expect(HELD),
             &mut state,
             image,
@@ -1710,6 +1710,7 @@ impl<J: JournalEngine, E: LocalEngine> JournaledStore<J, E> {
         Self::replay(
             self.journal.as_ref().expect(HELD),
             &mut state,
+            chain,
             self.limits,
             self.profile,
         )?;
@@ -1805,17 +1806,6 @@ impl<J: JournalEngine, E: LocalEngine> JournaledStore<J, E> {
         Ok(())
     }
 
-    /// Lower the records `(C, M]` into the recovery map and the index alone
-    /// (task-d117, step 2; design Section 17.17, boot step 5): `image` is
-    /// the map at `C`, and the projection holds the records' other rows
-    /// already. The map and the index start at `C` and end at `M`, where
-    /// the replay of `(M, J]` takes them on.
-    ///
-    /// The records are lowered over the projection at `M`. The assignment
-    /// reads it only for executed rows, at positions its executed part
-    /// names, which the replay brings from the image's frontier to the
-    /// projection's: so those rows are there, and a row the lowering would
-    /// write to it is dropped, not read back.
     /// Rebuild each key's tails in the recovery map from the projection's
     /// decided records (task-d116; design Section 17.18, point 2), unless
     /// the map's are kept past the projection's last stale record and the
@@ -1843,12 +1833,26 @@ impl<J: JournalEngine, E: LocalEngine> JournaledStore<J, E> {
         Ok(Some(rows))
     }
 
+    /// Lower the records `(C, M]` into the recovery map and the index alone
+    /// (task-d117, step 2; design Section 17.17, boot step 5): `image` is
+    /// the map at `C`, and the projection holds the records' other rows
+    /// already. The map and the index start at `C` and end at `M`, where
+    /// the replay of `(M, J]` takes them on.
+    ///
+    /// The records are lowered over the projection at `M`. The assignment
+    /// reads it only for executed rows, at positions its executed part
+    /// names, which the replay brings from the image's frontier to the
+    /// projection's: so those rows are there, and a row the lowering would
+    /// write to it is dropped, not read back.
+    ///
+    /// Returns the replay as it stands at `M`, for the records after it to go
+    /// on from, or nothing if there was no record to read.
     fn replay_recovery(
         journal: &J,
         domain: &mut Domain<E>,
         image: RecoveryImage,
         limits: JournalLimits,
-    ) -> Result<(), JournaledError> {
+    ) -> Result<Option<Replay>, JournaledError> {
         let target = domain.frontiers.materialized();
         let from = image.represented();
         domain.gate.install_recovery(image.map);
@@ -1864,7 +1868,7 @@ impl<J: JournalEngine, E: LocalEngine> JournaledStore<J, E> {
                 // (#376 review: one classification on both paths).
                 return Err(JournaledError::ProjectionInvalid(NOT_THE_JOURNALS_RECORD));
             }
-            return Ok(());
+            return Ok(None);
         }
         let mut chain = Replay::after(domain.origin, from, image.stamp.last_batch_digest())?;
         let snapshot = domain.reader.snapshot()?;
@@ -1910,24 +1914,31 @@ impl<J: JournalEngine, E: LocalEngine> JournaledStore<J, E> {
         {
             return Err(JournaledError::ProjectionInvalid(NOT_THE_JOURNALS_RECORD));
         }
-        Ok(())
+        Ok(Some(chain))
     }
 
-    /// Replay `(M, J]` into the projection, verifying the chain first. The
+    /// Replay `(M, J]` into the projection, verifying the chain first: where
+    /// `read` has read the records up to `M`, on from there, so that none may
+    /// go back to an incarnation before theirs (#461 review). The
     /// replayed records complete no barrier: they belong to whatever boot
     /// wrote them, and old send callbacks are never replayed.
     fn replay(
         journal: &J,
         domain: &mut Domain<E>,
+        read: Option<Replay>,
         limits: JournalLimits,
         profile: ProjectionProfile,
     ) -> Result<(), JournaledError> {
         let target = domain.frontiers.durable();
-        let Ok(mut chain) = Replay::after(
-            domain.origin,
-            domain.frontiers.materialized(),
-            domain.head_digest,
-        ) else {
+        let after = match read {
+            Some(chain) => Ok(chain),
+            None => Replay::after(
+                domain.origin,
+                domain.frontiers.materialized(),
+                domain.head_digest,
+            ),
+        };
+        let Ok(mut chain) = after else {
             return Ok(());
         };
         let mut first = true;
@@ -3851,8 +3862,10 @@ impl<J: JournalEngine, E: LocalEngine> JournaledStore<J, E> {
         let mut seq = snapshot.meta().stamp.journal_seq();
         let mut records = Vec::new();
         if seq < durable {
+            // The attach replayed what earlier incarnations wrote, so all
+            // that is left was written under the one the stream serves.
             let mut chain =
-                Replay::after(state.origin, seq, snapshot.meta().stamp.last_batch_digest())
+                Replay::after_own(state.origin, seq, snapshot.meta().stamp.last_batch_digest())
                     .map_err(|e| CutError::Journal(e.into()))?;
             // A journal lent to the appender cannot be read here; a cut
             // that needs the suffix is refused until it is back.

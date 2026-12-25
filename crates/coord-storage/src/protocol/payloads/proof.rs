@@ -116,7 +116,7 @@ pub open spec fn comes_whole<P, E, R, D>(
 }
 
 /// Each record comes with what it says, and each payload is of a record that
-/// says it is held.
+/// says it is held and is not below the window.
 #[verifier::prophetic]
 pub open spec fn backed<P, E, R, D>(
     records: Seq<Record>,
@@ -138,12 +138,19 @@ pub open spec fn backed<P, E, R, D>(
             row,
             payload,
         )
-    &&& forall|k: int| 0 <= k < payloads.len() ==> claimed(records, (#[trigger] payloads[k]).0)
+    &&& forall|k: int|
+        0 <= k < payloads.len() ==> claimed(records, executions, below, (#[trigger] payloads[k]).0)
 }
 
-/// A record says that the payload of `command` is held.
-pub open spec fn claimed(records: Seq<Record>, command: CommandId) -> bool {
-    exists|i: int|
+/// A record says that the payload of `command` is held, and it is not below
+/// the window.
+pub open spec fn claimed(
+    records: Seq<Record>,
+    executions: Map<CommandId, ExecutionPosition>,
+    below: Option<ExecutionPosition>,
+    command: CommandId,
+) -> bool {
+    !is_trimmed(ran_at(executions, command), below) && exists|i: int|
         0 <= i < records.len() && claims((#[trigger] records[i]).1) && records[i].0 == command
 }
 
@@ -184,6 +191,8 @@ pub proof fn lemma_none<P, E, R, D>(
     }
     assert forall|k: int| 0 <= k < payloads.len() implies claimed(
         all,
+        executions,
+        below,
         (#[trigger] payloads[k]).0,
     ) by {
         let i = choose|i: int|
@@ -210,6 +219,7 @@ pub proof fn lemma_one<P, E, R, D>(
     requires
         backed(records, executions, below, payloads, row, payload),
         claims(record.1),
+        !is_trimmed(ran_at(executions, record.0), below),
         read(record.0, ran_at(executions, record.0), held, row, payload),
     ensures
         backed(
@@ -250,7 +260,12 @@ pub proof fn lemma_one<P, E, R, D>(
             assert(more[payloads.len() as int] == (record.0, held));
         }
     }
-    assert forall|k: int| 0 <= k < more.len() implies claimed(all, (#[trigger] more[k]).0) by {
+    assert forall|k: int| 0 <= k < more.len() implies claimed(
+        all,
+        executions,
+        below,
+        (#[trigger] more[k]).0,
+    ) by {
         if k < payloads.len() {
             assert(more[k] == payloads[k]);
             let i = choose|i: int|

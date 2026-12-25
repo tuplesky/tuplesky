@@ -238,30 +238,28 @@ pub proof fn theorem_what_a_replay_continues_is_the_streams(
     assert(applied.take(n) =~= applied);
 }
 
-/// The other end: if a replay from a state of the stream's own records
-/// reaches a digest that another state has at the same sequence, that state
-/// is of the stream's own records too.
+/// The other end: if a replay of the stream's records after the first `from`
+/// reaches a digest that a state has at the same sequence, that state is of
+/// the stream's own records. Where the replay started doesn't matter: from a
+/// checkpoint's image, or from no record at all.
 pub proof fn theorem_what_a_replay_reaches_is_the_streams(
     stream: Seq<Place>,
     applied: Seq<Place>,
-    origin: RecordOrigin,
-    from: int,
+    start: Follows,
     places: Seq<Place>,
 )
     requires
         history(stream),
         history(applied),
-        0 < from < applied.len() <= stream.len(),
-        from < u64::MAX,
-        places == stream.subrange(from, applied.len() as int),
-        followed(Follows::from(origin, from as u64, stamp(stream, from)), places) is Some,
-        followed(Follows::from(origin, from as u64, stamp(stream, from)), places)->0.digest
-            == stamp(applied, applied.len() as int),
+        0 <= start.seq < applied.len() <= stream.len(),
+        places == stream.subrange(start.seq, applied.len() as int),
+        followed(start, places) is Some,
+        followed(start, places)->0.digest == stamp(applied, applied.len() as int),
     ensures
         applied == stream.take(applied.len() as int) || some_collide(applied, stream),
 {
     let n = applied.len() as int;
-    lemma_followed(Follows::from(origin, from as u64, stamp(stream, from)), places, 0);
+    lemma_followed(start, places, 0);
     assert(places.last() == stream[n - 1]);
     theorem_one_digest_one_history(applied, stream, n);
     assert(applied.take(n) =~= applied);
