@@ -29,7 +29,7 @@
 //! the trusted collector, timers and entropy to the runtime that owns
 //! real time and real randomness.
 
-use std::collections::VecDeque;
+mod owed;
 
 use coord_collector::frontend_frame;
 use coord_consensus::{AppliedOutcome, Follower, Leader, PayloadRecordV1, SyncDecision};
@@ -42,6 +42,7 @@ use coord_storage::{Applier, Persistence, Refused};
 use coord_types::CommandId;
 use coord_types::ids::{Ballot, ExecutionPosition};
 
+use self::owed::Owed;
 use crate::metrics::{Recorder, Stage};
 
 /// A voter's protocol machine in its current role.
@@ -989,16 +990,8 @@ pub struct Node<P: Persistence> {
     /// What the commands of a staged execution group led to, carried out
     /// once [`Node::finish`] has materialized the group (task-d47).
     staged: Vec<Effect>,
-    /// What groups handed to a pipelined store led to, each held until the
-    /// projection has committed through its position (task-d52), oldest
-    /// first. A group's results are not here but in `results`.
-    releases: VecDeque<(ExecutionPosition, Vec<Effect>)>,
-    /// The results and establishments of groups handed to a pipelined
-    /// store, each held until the group is in the journal (task-d63),
-    /// oldest first: the voter counts its executions durable then
-    /// (task-d90, point 2). Where the domain activated the release rule,
-    /// the results went out as each command executed instead (task-d90).
-    results: VecDeque<(ExecutionPosition, Vec<Effect>)>,
+    /// What groups handed to a pipelined store led to, until it may go out.
+    owed: Owed<Effect>,
     /// What this replica's re-sends did, over every ballot it led since
     /// boot (task-d49).
     resends: coord_consensus::ResendCounts,
@@ -1146,8 +1139,7 @@ impl<P: Persistence> Node<P> {
             grouped: false,
             flushing: false,
             staged: Vec::new(),
-            releases: VecDeque::new(),
-            results: VecDeque::new(),
+            owed: Owed::new(),
             resends: coord_consensus::ResendCounts::default(),
             table_full: 0,
             early_proposal: false,
@@ -3133,11 +3125,10 @@ impl<P: Persistence> Node<P> {
                 if !rest.is_empty() {
                     self.applier.store_mut().request_projection_commit();
                 }
-                self.releases.push_back((position, rest));
-                self.results.push_back((position, results));
+                self.owed.hand_off(position, results, rest);
                 Outbound::default()
             }
-            None if self.releases.is_empty() => self.carry_out(effects, ballot)?,
+            None if self.owed.groups() == 0 => self.carry_out(effects, ballot)?,
             // Nothing of its own in flight, but what it led to still comes
             // after what the groups before it led to. Its results wait
             // with that group's, or go now if that group's have gone.
@@ -3146,16 +3137,11 @@ impl<P: Persistence> Node<P> {
                 if !rest.is_empty() {
                     self.applier.store_mut().request_projection_commit();
                 }
-                let last = self.releases.back_mut().expect("checked above");
-                last.1.extend(rest);
-                let position = last.0;
-                match self.results.back_mut() {
-                    Some(held) if held.0 == position => {
-                        held.1.extend(results);
-                        Outbound::default()
-                    }
-                    _ if results.is_empty() => Outbound::default(),
-                    _ => self.carry_out(results, ballot)?,
+                let now = self.owed.follow(results, rest);
+                if now.is_empty() {
+                    Outbound::default()
+                } else {
+                    self.carry_out(now, ballot)?
                 }
             }
         };
@@ -3245,7 +3231,7 @@ impl<P: Persistence> Node<P> {
 
     /// Groups handed off whose results are still held (task-d52).
     pub fn awaiting_materialization(&self) -> usize {
-        self.releases.len()
+        self.owed.groups()
     }
 
     fn release_through_settled(&mut self, ballot: &Ballot) -> Result<Outbound, DriveError> {
@@ -3260,15 +3246,7 @@ impl<P: Persistence> Node<P> {
         let Some(through) = self.applier.journaled_through() else {
             return Ok(Outbound::default());
         };
-        let mut effects = Vec::new();
-        while self
-            .results
-            .front()
-            .is_some_and(|(position, _)| *position <= through)
-        {
-            let (_, results) = self.results.pop_front().expect("checked above");
-            effects.extend(results);
-        }
+        let effects = self.owed.journaled(through);
         if effects.is_empty() {
             return Ok(Outbound::default());
         }
@@ -3283,23 +3261,7 @@ impl<P: Persistence> Node<P> {
         through: ExecutionPosition,
         ballot: &Ballot,
     ) -> Result<Outbound, DriveError> {
-        let mut effects = Vec::new();
-        while self
-            .results
-            .front()
-            .is_some_and(|(position, _)| *position <= through)
-        {
-            let (_, results) = self.results.pop_front().expect("checked above");
-            effects.extend(results);
-        }
-        while self
-            .releases
-            .front()
-            .is_some_and(|(position, _)| *position <= through)
-        {
-            let (_, released) = self.releases.pop_front().expect("checked above");
-            effects.extend(released);
-        }
+        let effects = self.owed.committed(through);
         // Run even with nothing released: the materializer's facts about
         // the protocol's batches are this node's to deliver.
         self.carry_out(effects, ballot)
@@ -3336,7 +3298,7 @@ impl<P: Persistence> Node<P> {
         })
         .map_err(Self::group_error)?;
         let mut out = Outbound::default();
-        if !self.releases.is_empty() {
+        if self.owed.groups() > 0 {
             let through = self.applier.drain().map_err(Self::group_error)?;
             out.absorb(self.release_through(through, ballot)?);
         }

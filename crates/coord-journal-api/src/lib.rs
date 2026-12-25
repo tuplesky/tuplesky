@@ -59,6 +59,7 @@ pub mod group;
 mod harnesses;
 pub mod head;
 pub mod record;
+pub mod replay;
 pub mod stream;
 
 pub use engine::{JournalEngine, ReadBudget, RecordPage};
@@ -72,6 +73,7 @@ pub use record::{
     GroupOutcomeV1, JournalRecordV1, LifecycleRecordV1, RecordBody, RecordDraft, RecordError,
     RecordExpectation, RecordOrigin, TransitionContext,
 };
+pub use replay::{Place, Replay};
 pub use stream::{
     ShardId, StorageStreamId, StreamAllocator, StreamError, StreamHighWater, StreamKey,
     StreamMappingV1, StreamState,

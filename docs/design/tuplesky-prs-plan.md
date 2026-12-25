@@ -3294,6 +3294,21 @@ Another 1,266 lines in the same files, 19%, are not proved and don't need to be:
 - **A peer heard under one store is never heard under another**, across failed batches and any number of restarts.
 - **Size.** 596 lines of proof for 86 lines of code, 6.9 to one, half of it the history across restarts.
 
+**What `Node` counts as durable (Dec 25).** Which execution groups are in the journal is in `coord-storage`'s `apply/flights.rs`, and what groups led to and the node still holds is in the daemon's `node/owed.rs`.
+- **Every command executed at or below the position that the applier reports as journaled is in the journal**, and an outcome in doubt counts neither as journaled nor as lost.
+- **Nothing a group led to goes out before the group is in the journal**, or in the projection where it has to be, and none of it is lost, doubled or reordered.
+- **A lost group is met by whoever takes it back.** A group whose append was still out could be lost while the applier waited for another, finished one or drained, and that call went on as if it had not. It refuses now, as the call that closes a group did.
+- **Left to its tests**: what `JournaledStore` reports of a batch. A live reconcile's finding is proved, below.
+- **Size.** 948 lines of proof for 188 lines of code, 5.0 to one.
+
+**What a restart attaches to (Dec 25).** Three replays each compared a record with the one before in their own words. They now go through `coord-journal-api`'s `replay.rs`. What a reconcile makes of an append in doubt is in `coord-storage`'s `journaled/doubt.rs`, and what a restart reads with each record in `protocol/payloads.rs`.
+- **A projection is carried on only if it was made of the journal's own records**, or two different records at one sequence have the same digest.
+- **An append in doubt is told as durable or as lost by the journal's recovered head alone**, and a head that is neither end of it is told to nobody.
+- **A record that says its payload is held comes back with that payload, or the restart is refused.**
+- **No record goes back to an earlier incarnation**, not even the first one past the projection, which used to be compared with nothing.
+- **Left to task-d142**: that the bounded read of a restart gives the follower the full read gives, which the tests compare.
+- **Size.** 734 lines of proof for 189 lines of code, 3.9 to one.
+
 **Review boundary:** Ring 3. The in-house TCB (`coord-state`, the rest of storage and the daemon, checkpoint and membership) stays qualified by its tests.
 
 <a id="task-d141"></a>
