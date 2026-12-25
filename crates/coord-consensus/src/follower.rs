@@ -1472,6 +1472,17 @@ impl Follower {
         self.won.as_ref()
     }
 
+    /// What it knows of the commands it decided, as a selection asks.
+    #[doc(hidden)]
+    pub fn own_decisions(&self) -> impl crate::recovery::CandidateDecisions {
+        OwnDecisions {
+            table: &self.table,
+            ledger: &self.history.ledger,
+            rows: &self.executed_rows,
+            payloads: &self.history.payloads,
+        }
+    }
+
     /// The campaign in progress.
     pub const fn campaign_state(&self) -> Option<&Campaign> {
         self.campaign.as_ref()

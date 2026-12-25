@@ -784,7 +784,7 @@ proof fn lemma_no_circle(
 }
 
 /// What goes before something is before all that goes after it.
-proof fn lemma_before_on(b: Board, kept: Set<Cmd>, d: Cmd, e: Cmd, c: Cmd)
+pub proof fn lemma_before_on(b: Board, kept: Set<Cmd>, d: Cmd, e: Cmd, c: Cmd)
     requires
         b.before(kept, d, e),
         b.before(kept, e, c),

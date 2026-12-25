@@ -286,6 +286,24 @@ impl<'a> Board<'a> {
             ) && decided.contains(c) ==> !self.drops(kept, failing, c)
     }
 
+    /// ... of the passes that keep `kept`, and beside them only `others`.
+    #[verifier::prophetic]
+    pub open spec fn keeps_through<D: CandidateDecisions>(
+        self,
+        who: &D,
+        decided: Set<CommandId>,
+        kept: Set<CommandId>,
+        others: Set<CommandId>,
+    ) -> bool {
+        forall|now: Set<CommandId>, failing: Set<CommandId>, c: CommandId|
+            #![trigger self.fails(who, now, failing), decided.contains(c)]
+            kept.subset_of(now) && now.subset_of(kept.union(others)) && self.fails(
+                who,
+                now,
+                failing,
+            ) && decided.contains(c) ==> !self.drops(now, failing, c)
+    }
+
     /// `kept` is what the check leaves of the candidates: every command that
     /// no pass drops, and none that would wait on itself.
     #[verifier::prophetic]
@@ -319,6 +337,149 @@ impl<'a> Board<'a> {
         lemma_later(a, b);
         assert(self.waits_on(kept, x, a) && self.waits_on(kept, x, b));
         assert(!later_than(a, b) && !later_than(b, a));
+    }
+}
+
+/// The candidate answers one question in one way.
+#[verifier::prophetic]
+pub open spec fn one_word<D: CandidateDecisions>(who: &D) -> bool {
+    &&& forall|c: CommandId| #[trigger] call_ensures(D::decided, (who, &c), true) != denies(who, c)
+    &&& forall|a: CommandId, d: CommandId|
+        #![trigger executes_before(who, a, d, true)]
+        #![trigger executes_before(who, a, d, false)]
+        executes_before(who, a, d, true) == executes_before(who, a, d, false)
+    &&& forall|c: CommandId, x: Executed, y: Executed| #[trigger]
+        says(who, c, x) && #[trigger] says(who, c, y) ==> x == y
+}
+
+/// Then a pass finds one thing.
+pub(super) proof fn lemma_one_pass<D: CandidateDecisions>(
+    board: Board<'_>,
+    who: &D,
+    decided: Set<CommandId>,
+    kept: Set<CommandId>,
+    failing: Set<CommandId>,
+)
+    requires
+        one_word(who),
+        board.fails(who, kept, failing),
+        decided.subset_of(kept),
+    ensures
+        board.keeps_through(who, decided, kept, Set::empty()) == forall|c: CommandId| #[trigger]
+            decided.contains(c) ==> !board.drops(kept, failing, c),
+{
+    assert forall|c: CommandId| #[trigger] kept.contains(c) implies board.passes(who, kept, c, true)
+        == board.passes(who, kept, c, false) by {
+        assert forall|a: CommandId| #[trigger] board.entries.contains_key(a) implies board.agrees(
+            who,
+            kept,
+            a,
+            c,
+            true,
+        ) == board.agrees(who, kept, a, c, false) by {}
+    }
+    assert forall|now: Set<CommandId>, other: Set<CommandId>|
+        kept.subset_of(now) && now.subset_of(kept.union(Set::empty())) && #[trigger] board.fails(
+            who,
+            now,
+            other,
+        ) implies now == kept && other == failing by {
+        assert(now =~= kept);
+        assert forall|c: CommandId| other.contains(c) == failing.contains(c) by {
+            if kept.contains(c) {
+                assert(board.passes(who, kept, c, true) == board.passes(who, kept, c, false));
+            }
+        }
+        assert(other =~= failing);
+    }
+}
+
+/// The passes keep the first of `others`, or they don't.
+pub(super) proof fn lemma_one_other<D: CandidateDecisions>(
+    board: Board<'_>,
+    who: &D,
+    decided: Set<CommandId>,
+    kept: Set<CommandId>,
+    others: Seq<CommandId>,
+)
+    requires
+        others.len() > 0,
+    ensures
+        others.to_set().contains(others[0]),
+        others.drop_first().to_set().subset_of(others.to_set()),
+        board.keeps_through(who, decided, kept, others.to_set()) == (board.keeps_through(
+            who,
+            decided,
+            kept.insert(others[0]),
+            others.drop_first().to_set(),
+        ) && board.keeps_through(who, decided, kept, others.drop_first().to_set())),
+{
+    let (one, rest) = (others[0], others.drop_first());
+    assert(others =~= seq![one] + rest);
+    assert forall|c: CommandId| #[trigger]
+        others.to_set().contains(c) <==> c == one || rest.to_set().contains(c) by {
+        if others.contains(c) {
+            let i = choose|i: int| 0 <= i < others.len() && others[i] == c;
+            if i > 0 {
+                assert(rest[i - 1] == c);
+            }
+        }
+        if rest.contains(c) {
+            let i = choose|i: int| 0 <= i < rest.len() && rest[i] == c;
+            assert(others[i + 1] == c);
+        }
+    }
+    assert(others.contains(one));
+    let apart = board.keeps_through(who, decided, kept.insert(one), rest.to_set())
+        && board.keeps_through(who, decided, kept, rest.to_set());
+    if apart {
+        assert forall|now: Set<CommandId>, failing: Set<CommandId>, c: CommandId|
+            #![trigger board.fails(who, now, failing), decided.contains(c)]
+            kept.subset_of(now) && now.subset_of(kept.union(others.to_set())) && board.fails(
+                who,
+                now,
+                failing,
+            ) && decided.contains(c) implies !board.drops(now, failing, c) by {
+            if now.contains(one) {
+                assert(kept.insert(one).subset_of(now));
+                assert(now.subset_of(kept.insert(one).union(rest.to_set())));
+            } else {
+                assert(now.subset_of(kept.union(rest.to_set())));
+            }
+        }
+    }
+    if board.keeps_through(who, decided, kept, others.to_set()) {
+        assert forall|now: Set<CommandId>|
+            now.subset_of(kept.insert(one).union(rest.to_set())) implies #[trigger] now.subset_of(
+            kept.union(others.to_set()),
+        ) by {}
+        assert forall|now: Set<CommandId>|
+            now.subset_of(kept.union(rest.to_set())) implies #[trigger] now.subset_of(
+            kept.union(others.to_set()),
+        ) by {}
+    }
+}
+
+pub(super) proof fn lemma_push_fresh_set(s: Seq<CommandId>, c: CommandId)
+    ensures
+        s.push(c).to_set() == s.to_set().insert(c),
+{
+    lemma_push_contains(s, c);
+    assert(s.push(c).to_set() =~= s.to_set().insert(c));
+}
+
+/// All that is wanted is there if as many of it are.
+pub(super) proof fn lemma_all_wanted(all: Set<CommandId>, wanted: Set<CommandId>)
+    ensures
+        all.intersect(wanted).len() == wanted.len() <==> wanted.subset_of(all),
+        wanted.subset_of(all) ==> all.intersect(wanted) == wanted,
+{
+    let both = all.intersect(wanted);
+    if wanted.subset_of(all) {
+        assert(both =~= wanted);
+    } else if both.len() == wanted.len() {
+        assert(both.subset_of(wanted));
+        vstd::set_lib::lemma_subset_equality(both, wanted);
     }
 }
 
@@ -610,7 +771,7 @@ pub proof fn lemma_under_next(
 }
 
 impl<'a> Orders<'a> {
-    pub(super) open spec fn on(self) -> Board<'a> {
+    pub(crate) open(super) spec fn on(self) -> Board<'a> {
         board(self.entries@, self.from_below@, *self.fast, self.undecided@)
     }
 
@@ -663,7 +824,7 @@ impl<'a> Orders<'a> {
         }
     }
 
-    pub(super) open spec fn inv(self) -> bool {
+    pub(crate) open(super) spec fn inv(self) -> bool {
         &&& btree_map_inv(self.entries)
         &&& btree_set_inv(self.from_below)
         &&& is_read(*self.fast)

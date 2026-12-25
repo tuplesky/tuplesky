@@ -48,6 +48,9 @@ use order::proof::{board, is_read, records_of};
 
 #[cfg(verus_keep_ghost)]
 pub mod fast;
+/// The premises of a selection's proofs, for tests to check.
+#[doc(hidden)]
+pub mod premises;
 #[cfg(verus_keep_ghost)]
 use fast::*;
 #[cfg(verus_keep_ghost)]
@@ -907,6 +910,9 @@ pub(crate) trait Checks {
     /// that ([`SelectionCounts::unreported_undecided`]).
     fn dropped(&self, unreported: bool, undecided: bool);
 
+    /// The order check is done, and this is what it read.
+    fn ordered<D: CandidateDecisions>(&self, orders: &order::Orders<'_>, decided: &D);
+
     /// [`unordered_after`].
     fn unordered(
         &self,
@@ -950,6 +956,8 @@ impl Checks for SelectionCounts {
         add(&self.unreported, unreported);
         add(&self.unreported_undecided, undecided);
     }
+
+    fn ordered<D: CandidateDecisions>(&self, _: &order::Orders<'_>, _: &D) {}
 
     fn unordered(
         &self,
@@ -2910,6 +2918,10 @@ fn of_source(
             )
             &&& forall|c: CommandId| #[trigger] fast.candidates@.contains_key(c) ==> is_candidate(
                 decided, reports@, source_ballot, entries@, c, *fast.candidates@[c].0)
+            &&& found_voted(
+                reports@, source_ballot, source_config@, fast.reporters@,
+                records_of(fast.by_report@), fast.candidates@,
+            )
         },
         r is None ==> forall|r: RecoveryReport| #[trigger] reports@.contains(r)
             ==> !may_have_voted(source_config@, source_ballot, r),
@@ -2936,6 +2948,9 @@ fn fast_candidates<'a>(
         #[cfg(verus_keep_ghost)]
         proof! {
             assert(iter.seq()[iter.index()] == (i, r));
+            lemma_placed_next(
+                reports@, source_ballot, source_config@, iter.index(), reporters@,
+            );
         }
         if r.committed_ballot == source_ballot && source_config.fast_set().contains(&r.replica) {
             if r.replica == source_ballot.leader {
@@ -2979,6 +2994,10 @@ fn fast_candidates<'a>(
                 0 <= i < by_report@.len() ==> btree_map_inv(&by_report@[i]),
             forall|c: CommandId| #[trigger] candidates@.contains_key(c) ==> is_candidate(
                 decided, reports@, source_ballot, entries@, c, *candidates@[c].0),
+            found_voted(
+                reports@, source_ballot, source_config@, reporters@, records_of(by_report@),
+                candidates@,
+            ),
             iter.index() > 0 ==> finds_votes(
                 decided, reports@, source_ballot, source_config@, entries@,
                 entries_found(candidates@),
@@ -3008,6 +3027,10 @@ fn fast_candidates<'a>(
                     0 <= i < by_report@.len() ==> btree_map_inv(&by_report@[i]),
                 forall|c: CommandId| #[trigger] candidates@.contains_key(c) ==> is_candidate(
                     decided, reports@, source_ballot, entries@, c, *candidates@[c].0),
+                found_voted(
+                    reports@, source_ballot, source_config@, reporters@, records_of(by_report@),
+                    candidates@,
+                ),
                 index > 0 ==> finds_votes(
                     decided, reports@, source_ballot, source_config@, entries@,
                     entries_found(candidates@),
@@ -3054,6 +3077,13 @@ fn fast_candidates<'a>(
             };
             if members.len() >= needed && leader_agrees && members[0] == index {
                 candidates.insert(e.command, (e, index));
+                #[cfg(verus_keep_ghost)]
+                proof! {
+                    lemma_all_voted(
+                        reports@, source_ballot, source_config@, reporters@,
+                        records_of(by_report@), *e, members@.len() == reporters@.len(),
+                    );
+                }
             }
             #[cfg(verus_keep_ghost)]
             proof! {

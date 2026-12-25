@@ -110,11 +110,12 @@ use std::io::Write as _;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Once;
 
+use coord_consensus::recovery::premises::Decision;
 use coord_consensus::{
-    AppliedOutcome, BallotConfiguration, CommandRecord, ConfigurationIdentity, FastAck, Follower,
-    FollowerConfig, FollowerRejection, Leader, LeaderConfig, LearningMode, ProtocolMessage,
-    RecoveryError, ReplicaRole, SyncDecision, Vote, VoteSet, decode_dependency, decode_payload,
-    decode_promise, decode_sync,
+    AppliedOutcome, BallotConfiguration, CandidateDecisions, CommandRecord, ConfigurationIdentity,
+    ExecutedFacts, FastAck, Follower, FollowerConfig, FollowerRejection, Leader, LeaderConfig,
+    Learned, LearningMode, ProtocolMessage, RecoveryError, ReplicaRole, SyncDecision, SyncEntry,
+    Vote, VoteSet, decode_dependency, decode_payload, decode_promise, decode_sync,
 };
 use coord_core::capability::{AdmissionReceipt, AttestedAdmission, VerifierToken};
 use coord_core::effect::{BarrierId, BootId, Effect, PeerId};
@@ -946,6 +947,158 @@ struct Shadow {
     leader: Vec<FastAck>,
 }
 
+impl Shadow {
+    /// Count what node `from` sent, if it is evidence for `command` in `b`,
+    /// submitted under `submitted`.
+    fn count(
+        &mut self,
+        n: u8,
+        from: u8,
+        (b, command): (Ballot, CommandId),
+        submitted: Option<Digest32>,
+        message: ProtocolMessage,
+    ) -> &VoteSet {
+        let set = self
+            .set
+            .get_or_insert_with(|| VoteSet::new(quorum(b, n), command));
+        // A leader reply is compact: the collector counts it under the
+        // admission its entry was submitted under, never under whatever
+        // acknowledgement came first.
+        if self.admission.is_none() {
+            self.admission = submitted;
+        }
+        match message {
+            ProtocolMessage::FastAck(a) => {
+                let _ = set.add(Vote::Fast(a));
+            }
+            ProtocolMessage::SlowAck(a) => {
+                let _ = set.add(Vote::Slow(a));
+            }
+            ProtocolMessage::LeaderReply {
+                ballot: b,
+                command,
+                seqnum,
+                deps,
+                path,
+            } => self.leader.push(FastAck {
+                replica: r(from),
+                ballot: b,
+                command,
+                deps,
+                paths: Vec::new(),
+                path,
+                admission: Digest32([0; 32]),
+                seqnum: Some(seqnum),
+            }),
+            _ => {}
+        }
+        if let Some(admission) = self.admission {
+            for mut reply in core::mem::take(&mut self.leader) {
+                reply.admission = admission;
+                let _ = set.add(Vote::Fast(reply));
+            }
+        }
+        set
+    }
+
+    /// What the votes counted decided: on the fast path, on the slow one, or
+    /// on both.
+    fn decisions(&self, n: u8) -> Vec<Decision> {
+        let Some(set) = &self.set else {
+            return Vec::new();
+        };
+        let (Some(proposal), Some(facts)) = (set.proposal(), set.admission()) else {
+            return Vec::new();
+        };
+        let decision = |voted: BTreeSet<ReplicaId>, path| Decision {
+            command: proposal.command,
+            deps: proposal.deps.clone(),
+            facts,
+            ballot: proposal.ballot,
+            voted,
+            path,
+        };
+        let mut decisions = Vec::new();
+        if matches!(set.learned(), Some(Learned::Fast { .. })) {
+            let fast_set = quorum(proposal.ballot, n).fast_set().clone();
+            decisions.push(decision(fast_set, Some(proposal.path)));
+        }
+        if set.learned_slow().is_some() {
+            let adopted = set.voted().into_iter().filter(|v| set.adopted_by(v));
+            decisions.push(decision(adopted.collect(), None));
+        }
+        decisions
+    }
+}
+
+/// Whether all that a selection has fits in one order: each command after all
+/// that it depends on, and one of those directly before it. What the candidate
+/// `executed` comes first, and a command proposed again may go anywhere.
+/// The whole-system proof takes this from the order check (`in_line` in
+/// `src/system/model.rs`).
+fn in_one_order(d: &SyncDecision, executed: impl Fn(&CommandId) -> bool) -> bool {
+    let entries: Vec<&SyncEntry> = d.entries.values().collect();
+    let left: BTreeSet<usize> = (0..entries.len())
+        .filter(|e| !executed(&entries[*e].command))
+        .collect();
+    goes_on(d, &entries, &executed, left, None, BTreeSet::new())
+}
+
+/// Whether the entries `left` can go on from `last`, where the commands
+/// `placed` are before.
+fn goes_on(
+    d: &SyncDecision,
+    entries: &[&SyncEntry],
+    executed: &impl Fn(&CommandId) -> bool,
+    mut left: BTreeSet<usize>,
+    mut last: Option<CommandId>,
+    mut placed: BTreeSet<CommandId>,
+) -> bool {
+    loop {
+        // The entries that nothing left has to come before, by whether a
+        // command proposed again has to.
+        let (mut at_once, mut after_gap) = (Vec::new(), Vec::new());
+        for e in &left {
+            let on = &entries[*e].deps;
+            let missing: Vec<CommandId> = on
+                .iter()
+                .filter(|c| !placed.contains(c) && !executed(c))
+                .copied()
+                .collect();
+            if missing.is_empty() {
+                at_once.push(*e);
+            } else if missing.iter().all(|c| d.reproposed.contains(c)) {
+                after_gap.push((*e, missing));
+            }
+        }
+        // One that waits for nothing else has to be next.
+        if let Some(e) = at_once.first() {
+            let entry = entries[*e];
+            let follows = match last {
+                Some(last) => entry.deps.contains(&last),
+                None => true,
+            };
+            if at_once.len() > 1 || !follows {
+                return false;
+            }
+            left.remove(e);
+            last = Some(entry.command);
+            placed.insert(entry.command);
+            continue;
+        }
+        return left.is_empty()
+            || after_gap.into_iter().any(|(e, missing)| {
+                let mut left = left.clone();
+                left.remove(&e);
+                let mut placed = placed.clone();
+                placed.extend(missing);
+                let command = entries[e].command;
+                placed.insert(command);
+                goes_on(d, entries, executed, left, Some(command), placed)
+            });
+    }
+}
+
 /// A command's pending second presentation.
 struct Retry {
     at_step: u32,
@@ -1024,6 +1177,8 @@ struct Sim {
     owed_to_leader: Vec<(u32, u64, u8)>,
     highest_ballot: u64,
     shadow: BTreeMap<(u64, ReplicaId, CommandId), Shadow>,
+    /// The same, of all that the voters sent it, lost or not.
+    votes_cast: BTreeMap<(u64, ReplicaId, CommandId), Shadow>,
     /// Whether a follower's timer asks for the leader's executed history
     /// (task-d08's pacer). On unless `PROTOCOL_SIM_NO_CATCH_UP` is set.
     /// It was off while it reached the fast-path gap that #116's leader
@@ -1291,6 +1446,17 @@ struct Stats {
     /// Pre-acceptances a selection left out for want of a payload row at
     /// any reporter, each checked never to have been decided.
     left_out: usize,
+    /// How the reports of a selection remembered each decision made before
+    /// it: executed, committed, shown, left out.
+    remembered: [usize; 4],
+    /// Selections whose order check was held to its premises, and those of
+    /// them with too many candidates to try every set of.
+    orders_checked: usize,
+    /// Selections that fit in one order, and those of them with an entry
+    /// after a command proposed again.
+    in_one_order: usize,
+    across_a_gap: usize,
+    orders_too_wide: usize,
     /// Of those, the ones that were decided and pass only because a voter
     /// had executed them durably: they rest on catch-up and task-d77, not
     /// on the payload argument (#197 review).
@@ -1476,6 +1642,7 @@ impl Sim {
             owed_to_leader: Vec::new(),
             highest_ballot: 0,
             shadow: BTreeMap::new(),
+            votes_cast: BTreeMap::new(),
             submitted: BTreeMap::new(),
             catch_up: std::env::var_os("PROTOCOL_SIM_NO_CATCH_UP").is_none(),
             decided: BTreeMap::new(),
@@ -1789,6 +1956,9 @@ impl Sim {
                         }
                     }
                     if to == FRONTEND {
+                        if let Ok(m) = &message {
+                            self.cast(i, m);
+                        }
                         if !self.healing && self.chance("frontend-loss", self.knobs.frontend_loss) {
                             continue;
                         }
@@ -1888,6 +2058,105 @@ impl Sim {
         }
     }
 
+    /// Count what node `i` tells the frontend, whether or not it arrives:
+    /// what is decided is decided by the votes cast.
+    fn cast(&mut self, i: u8, message: &ProtocolMessage) {
+        let (b, command) = match message {
+            ProtocolMessage::FastAck(a) => (a.ballot, a.command),
+            ProtocolMessage::SlowAck(a) => (a.ballot, a.command),
+            ProtocolMessage::LeaderReply {
+                ballot: b, command, ..
+            } => (*b, *command),
+            _ => return,
+        };
+        // A leader accepts what it proposes at once, which the whole-system
+        // proof takes for granted (`propose` in `src/system/model.rs`).
+        if let Some(Role::Leader(l)) = &self.nodes[usize::from(i)].role
+            && l.proposal(&command).is_some_and(|p| !p.accepts)
+        {
+            self.fail(&format!(
+                "node {i} proposed {} and doesn't accept it",
+                short(&command)
+            ));
+        }
+        let submitted = self.submitted.get(&command).copied();
+        self.votes_cast
+            .entry((b.number, b.leader, command))
+            .or_default()
+            .count(self.n, i, (b, command), submitted, message.clone());
+    }
+
+    /// Hold the reports that node `i` selected from to the premises that the
+    /// proofs of a selection leave to the replicas: they remember each
+    /// decision that the votes cast in a lower ballot made, and no pass of the
+    /// order check could drop one decided fast (task-d142).
+    ///
+    /// Only a debug build keeps what a selection was made from.
+    #[cfg(debug_assertions)]
+    fn check_premises(&mut self, i: u8) {
+        let Some(Role::Follower(f)) = &self.nodes[usize::from(i)].role else {
+            return;
+        };
+        let Some(c) = f.campaign_state() else {
+            return;
+        };
+        let (Some(d), Some(asked)) = (c.decision(), c.asked()) else {
+            return;
+        };
+        let who = f.own_decisions();
+        let source = asked.source().expect("a selection has a source");
+        assert_eq!(source, d.source_ballot);
+        if !in_one_order(d, |c| !matches!(who.executed(c), ExecutedFacts::No)) {
+            self.fail(&format!(
+                "node {i}'s selection for {} fits in no one order: {:?}, again {}",
+                bn(&d.ballot),
+                d.entries
+                    .values()
+                    .map(|e| format!("{} after {}", short(&e.command), shorts(&e.deps)))
+                    .collect::<Vec<_>>(),
+                shorts(&d.reproposed.iter().copied().collect::<Vec<_>>())
+            ));
+        }
+        self.stats.in_one_order += 1;
+        self.stats.across_a_gap += usize::from(
+            d.entries
+                .values()
+                .any(|e| e.deps.iter().any(|on| d.reproposed.contains(on))),
+        );
+        let mut wanted: BTreeSet<CommandId> = BTreeSet::new();
+        for ((number, _, _), votes) in &self.votes_cast {
+            if *number >= d.ballot.number {
+                continue;
+            }
+            for decision in votes.decisions(self.n) {
+                let Some(how) = asked.recorded(&who, &decision) else {
+                    self.fail(&format!(
+                        "node {i}'s reports for {} don't remember {decision:?}: {:?}",
+                        bn(&d.ballot),
+                        asked.reports()
+                    ));
+                };
+                self.stats.remembered[how as usize] += 1;
+                if decision.path.is_some() && decision.ballot == source {
+                    wanted.insert(decision.command);
+                }
+            }
+        }
+        let Some(order) = asked.order(&who, &wanted, 8) else {
+            return;
+        };
+        self.stats.orders_checked += 1;
+        if !order.entries_have_one || order.never_drops == Some(false) {
+            self.fail(&format!(
+                "node {i}'s selection for {} reads {order:?} for {}: {:?}",
+                bn(&d.ballot),
+                shorts(&wanted.iter().copied().collect::<Vec<_>>()),
+                asked.reports()
+            ));
+        }
+        self.stats.orders_too_wide += usize::from(order.never_drops.is_none());
+    }
+
     /// The shadow collector: count what the frontend receives, as the
     /// collector does, and record what it learns.
     fn at_frontend(&mut self, from: u8, message: ProtocolMessage) {
@@ -1926,51 +2195,12 @@ impl Sim {
             }
             _ => return,
         };
-        let n = self.n;
-        let shadow = self
+        let submitted = self.submitted.get(&command).copied();
+        let set = self
             .shadow
             .entry((b.number, b.leader, command))
-            .or_default();
-        let set = shadow
-            .set
-            .get_or_insert_with(|| VoteSet::new(quorum(b, n), command));
-        // A leader reply is compact: the collector counts it under the
-        // admission its entry was submitted under, never under whatever
-        // acknowledgement came first.
-        if shadow.admission.is_none() {
-            shadow.admission = self.submitted.get(&command).copied();
-        }
-        match message {
-            ProtocolMessage::FastAck(a) => {
-                let _ = set.add(Vote::Fast(a));
-            }
-            ProtocolMessage::SlowAck(a) => {
-                let _ = set.add(Vote::Slow(a));
-            }
-            ProtocolMessage::LeaderReply {
-                ballot: b,
-                command,
-                seqnum,
-                deps,
-                path,
-            } => shadow.leader.push(FastAck {
-                replica: r(from),
-                ballot: b,
-                command,
-                deps,
-                paths: Vec::new(),
-                path,
-                admission: Digest32([0; 32]),
-                seqnum: Some(seqnum),
-            }),
-            _ => unreachable!(),
-        }
-        if let Some(admission) = shadow.admission {
-            for mut reply in core::mem::take(&mut shadow.leader) {
-                reply.admission = admission;
-                let _ = set.add(Vote::Fast(reply));
-            }
-        }
+            .or_default()
+            .count(self.n, from, (b, command), submitted, message);
         // The value is the one the counted votes accepted: an
         // acknowledgement under another admission is refused by the set
         // (`AdmissionConflict`), and says nothing of what was learned
@@ -2472,6 +2702,8 @@ impl Sim {
         }
         if !decided_before {
             self.check_left_out(i);
+            #[cfg(debug_assertions)]
+            self.check_premises(i);
         }
         self.handle(i, effects);
         self.convert(i);
@@ -5855,6 +6087,13 @@ fn run_row(row: u8) {
                         totals.gate_windows += s.gate_windows;
                         totals.gate_crashes += s.gate_crashes;
                         totals.left_out += s.left_out;
+                        for (all, one) in totals.remembered.iter_mut().zip(s.remembered) {
+                            *all += one;
+                        }
+                        totals.orders_checked += s.orders_checked;
+                        totals.in_one_order += s.in_one_order;
+                        totals.across_a_gap += s.across_a_gap;
+                        totals.orders_too_wide += s.orders_too_wide;
                         totals.early_sends += s.early_sends;
                         totals.window_crashes += s.window_crashes;
                         totals.window_deposes += s.window_deposes;
@@ -5900,6 +6139,17 @@ fn run_row(row: u8) {
         totals.executed > 0 && totals.campaigns > 0,
         "row {row} ran idle: {totals:?}"
     );
+    // The premises of the whole-system proof were asked of something: reports
+    // remembered a decision, and order checks and selections were read. No
+    // release build keeps what a selection was made from.
+    if cfg!(debug_assertions) {
+        assert!(
+            totals.remembered.iter().sum::<usize>() > 0
+                && totals.orders_checked > totals.orders_too_wide
+                && totals.in_one_order > 0,
+            "row {row} asked nothing of its selections: {totals:?}"
+        );
+    }
     // With the fence on (`Knobs::fence`) in some run, some promise refused
     // a batch queued under a ballot left behind: the fence was reached, not
     // only configured (#314 review). Fenced by seed, about half the runs
@@ -6859,6 +7109,15 @@ fn row_1_fails_when_reports_hide_counted_payloads() {
         found.as_deref().is_some_and(|f| f.contains("left out")),
         "no seed of row 1 failed the converse of oracle 9 with payloads hidden: {found:?}"
     );
+    // Nor do such reports remember what was decided fast (task-d142).
+    if cfg!(debug_assertions) {
+        let found = first_failure_with(3, knobs, "don't remember");
+        println!("row 1 with pre-acceptances' payloads hidden: {found:?}");
+        assert!(
+            found.is_some(),
+            "every report met `H(reports)` with payloads hidden"
+        );
+    }
 }
 
 /// The first seed at which `knobs` fail, at `n` voters, with the failure.
@@ -7578,4 +7837,43 @@ fn seeds_3509_and_10776_lead_under_the_rule_where_they_gave_up_as_behind() {
         assert!(off.behind_unexecuted > 0, "seed {seed}: {off:?}");
         assert_eq!(off.nothing_executed, 0, "seed {seed}: {off:?}");
     }
+}
+
+/// What `in_one_order` asks: a chain fits, with a command proposed again
+/// anywhere in it, and two entries that neither waits on the other don't.
+#[test]
+fn a_selection_fits_in_one_order_only_as_a_chain() {
+    let c = |i: u8| CommandId(Digest32([i; 32]));
+    let fits = |entries: &[(u8, &[u8])], again: &[u8], executed: &[u8]| {
+        let entry = |(i, deps): &(u8, &[u8])| SyncEntry {
+            command: c(*i),
+            phase: coord_consensus::Phase::Accept,
+            deps: deps.iter().map(|d| c(*d)).collect(),
+            path: Digest32([0; 32]),
+            paths: Vec::new(),
+            seqnum: 0,
+            admission: None,
+        };
+        let decision = SyncDecision {
+            ballot: ballot(2, 1),
+            source_ballot: ballot(1, 0),
+            entries: entries.iter().map(|e| (c(e.0), entry(e))).collect(),
+            reproposed: again.iter().map(|i| c(*i)).collect(),
+            counted: BTreeMap::new(),
+            nothing: BTreeSet::new(),
+        };
+        in_one_order(&decision, |d| executed.iter().any(|i| c(*i) == *d))
+    };
+    assert!(fits(&[], &[], &[]));
+    assert!(fits(&[(1, &[9]), (2, &[1]), (3, &[2])], &[], &[9]));
+    assert!(fits(&[(1, &[9]), (2, &[1, 5]), (3, &[2])], &[5], &[9]));
+    // After a gap, whichever is next has to follow it alone.
+    assert!(fits(&[(1, &[5]), (2, &[6])], &[5, 6], &[]));
+    assert!(!fits(&[(1, &[5]), (2, &[5])], &[5], &[]));
+    // Side by side, one after the other but not directly, and in a cycle.
+    assert!(!fits(&[(1, &[9]), (2, &[9])], &[], &[9]));
+    assert!(!fits(&[(1, &[9]), (2, &[1]), (3, &[1])], &[], &[9]));
+    assert!(!fits(&[(1, &[2]), (2, &[1])], &[], &[]));
+    // What is neither carried, executed nor proposed again leaves a gap.
+    assert!(!fits(&[(1, &[7])], &[], &[]));
 }

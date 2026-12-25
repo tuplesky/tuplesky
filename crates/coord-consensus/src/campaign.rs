@@ -30,6 +30,8 @@ mod picking;
 #[cfg(verus_keep_ghost)]
 mod proof;
 
+#[cfg(debug_assertions)]
+use crate::recovery::premises::Asked;
 use answers::Answers;
 use choice::Choice;
 use picking::{Picked, Terms};
@@ -91,6 +93,10 @@ pub struct Campaign {
     /// Selections condition 5 kept the rule off in, since last taken
     /// (task-d121).
     kept_by_drop: u64,
+    /// What its selection was made from, for a test to ask
+    /// (`recovery/premises.rs`).
+    #[cfg(debug_assertions)]
+    asked: Option<Asked>,
 }
 
 impl Campaign {
@@ -115,6 +121,8 @@ impl Campaign {
             selected_past_undecided: false,
             decided_nothing: 0,
             kept_by_drop: 0,
+            #[cfg(debug_assertions)]
+            asked: None,
         }
     }
 
@@ -650,7 +658,12 @@ impl Campaign {
         self.unreported_undecided += undecided.get();
         self.kept_by_drop += kept_by_drop.get();
         match picked {
-            Picked::Selected(decision, _) => {
+            Picked::Selected(decision, _held) => {
+                #[cfg(debug_assertions)]
+                {
+                    let (config, sources) = (&self.answers.config, &self.sources);
+                    self.asked = Some(Asked::new(config, sources, self.rules, &_held));
+                }
                 let counts = last.into_inner();
                 self.selected_past_unreported = counts.unreported.get() > 0;
                 self.selected_past_undecided = counts.unreported_undecided.get() > 0;
@@ -694,6 +707,13 @@ impl Campaign {
         executed: impl Fn(&CommandId) -> Option<(Vec<CommandId>, Digest32)>,
     ) {
         self.choice.commit_executed(executed);
+    }
+
+    /// What the selection was made from, once made.
+    #[cfg(debug_assertions)]
+    #[doc(hidden)]
+    pub const fn asked(&self) -> Option<&Asked> {
+        self.asked.as_ref()
     }
 
     /// The selection, once made.

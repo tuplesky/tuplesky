@@ -10,17 +10,18 @@ use std::path::PathBuf;
 
 mod witness;
 
+use coord_consensus::recovery::premises::{Asked, Order};
 use coord_consensus::{
     BallotConfiguration, CommandRecord, ExecutedFacts, FastAck, GuardViolation, Learned,
-    MissedFast, Phase, RecoveryError, RecoveryReport, ReportEntry, SlowAck, Vote, VoteError,
-    VoteSet, guard_accept, guard_commit,
+    MissedFast, Phase, RecoveryError, RecoveryReport, ReportEntry, SelectionRules, SlowAck, Vote,
+    VoteError, VoteSet, guard_accept, guard_commit,
 };
 use coord_types::identity::Digest32;
 use coord_types::ids::*;
 use coord_types::logical_v1::{CanonicalOperation, LogicalRequest, PutOp};
 use coord_types::{CommandId, RetryKey};
 use serde::Serialize;
-use witness::{ExecutedAs, Recorded, SlowDecision};
+use witness::{Decision, ExecutedAs, Recorded, recorded};
 
 fn r(i: u8) -> ReplicaId {
     ReplicaId([i; 16])
@@ -1259,13 +1260,7 @@ fn every_learned_decision_is_selected_by_every_recovering_majority() {
                         )
                     });
                     if matches!(learned, Learned::Fast { .. }) {
-                        assert_never_dropped(
-                            &cfg,
-                            &reports,
-                            &Executed(Vec::new()),
-                            &decision,
-                            &[x],
-                        );
+                        assert_never_dropped(&cfg, &reports, &Executed(Vec::new()), &[x]);
                     }
                     let kept = decision.entries.get(&x);
                     assert!(
@@ -1384,7 +1379,7 @@ fn a_fast_decision_survives_a_leader_that_crashed_before_its_accept_row() {
         report_for(1, ballot(1, 1), 0, vec![pre_accept_with(x, &[], 7)]),
     ];
     let decision = select(&cfg, &reports).unwrap();
-    assert_never_dropped(&cfg, &reports, &Executed(Vec::new()), &decision, &[x]);
+    assert_never_dropped(&cfg, &reports, &Executed(Vec::new()), &[x]);
     assert_eq!(
         decision.entries.get(&x).map(|e| (e.phase, e.deps.clone())),
         Some((Phase::Accept, vec![])),
@@ -1484,7 +1479,7 @@ fn a_candidate_whose_member_forgot_an_at_source_command_it_ordered_first_is_kept
         ),
     ];
     let decision = select(&cfg, &reports).unwrap();
-    assert_never_dropped(&cfg, &reports, &Executed(Vec::new()), &decision, &[x]);
+    assert_never_dropped(&cfg, &reports, &Executed(Vec::new()), &[x]);
     assert_eq!(
         decision.entries.get(&x).map(|e| e.deps.clone()),
         Some(vec![f]),
@@ -1633,7 +1628,7 @@ fn a_candidate_whose_member_forgot_an_earlier_ballots_decision_is_kept() {
         report_for(2, ballot(2, 2), 0, vec![entry(b, Phase::Commit, &[])]),
     ];
     let decision = select(&cfg, &reports).unwrap();
-    assert_never_dropped(&cfg, &reports, &Executed(Vec::new()), &decision, &[x]);
+    assert_never_dropped(&cfg, &reports, &Executed(Vec::new()), &[x]);
     assert_eq!(
         decision.entries.get(&x).map(|e| e.deps.clone()),
         Some(vec![a]),
@@ -1765,7 +1760,7 @@ fn a_candidate_is_kept_when_its_member_pre_accepted_an_ancestor_on_its_own_path(
         ),
     ];
     let decision = select(&cfg, &reports).unwrap();
-    assert_never_dropped(&cfg, &reports, &Executed(Vec::new()), &decision, &[x]);
+    assert_never_dropped(&cfg, &reports, &Executed(Vec::new()), &[x]);
     assert_eq!(
         decision.entries.get(&x).map(|e| e.deps.clone()),
         Some(vec![a]),
@@ -1819,7 +1814,7 @@ fn a_candidate_is_kept_when_a_held_command_precedes_one_its_member_retired() {
         ),
     ];
     let decision = select(&cfg, &reports).unwrap();
-    assert_never_dropped(&cfg, &reports, &Executed(Vec::new()), &decision, &[x]);
+    assert_never_dropped(&cfg, &reports, &Executed(Vec::new()), &[x]);
     assert_eq!(
         decision.entries.get(&x).map(|e| e.deps.clone()),
         Some(vec![f]),
@@ -1843,6 +1838,9 @@ fn a_candidate_is_kept_when_a_held_command_precedes_one_its_member_retired() {
     ];
     let decision = select(&cfg, &reports).unwrap();
     assert!(decision.reproposed.contains(&x));
+    // So x can't have been decided fast: `never_drops` is false of it.
+    let order = order_of(&cfg, &reports, &Executed(Vec::new()), &[x]).unwrap();
+    assert_eq!(order.never_drops, Some(false));
 }
 
 /// task-d33 (protocol_sim row 4, three voters, seed 85): the source
@@ -1870,7 +1868,7 @@ fn a_candidate_is_kept_over_a_dependency_a_sync_demoted() {
         report_for(2, ballot(2, 2), 0, vec![]),
     ];
     let decision = select(&cfg, &reports).unwrap();
-    assert_never_dropped(&cfg, &reports, &Executed(Vec::new()), &decision, &[x]);
+    assert_never_dropped(&cfg, &reports, &Executed(Vec::new()), &[x]);
     assert_eq!(
         decision.entries.get(&x).map(|e| e.deps.clone()),
         Some(vec![f]),
@@ -1933,7 +1931,7 @@ fn a_candidate_after_an_undecided_command_is_kept_over_the_members_stale_record(
             report_for(2, ballot(2, 2), 0, vec![entry(a, Phase::Commit, &[])]),
         ];
         let decision = select(&cfg, &reports).unwrap();
-        assert_never_dropped(&cfg, &reports, &Executed(Vec::new()), &decision, &[x]);
+        assert_never_dropped(&cfg, &reports, &Executed(Vec::new()), &[x]);
         assert_eq!(
             decision.entries.get(&x).map(|e| e.deps.clone()),
             Some(vec![d]),
@@ -2043,7 +2041,7 @@ fn a_candidate_is_kept_beside_an_adopted_command_that_waits_on_another_reproposa
             report_for(2, ballot(2, 2), 0, vec![]),
         ];
         let decision = select(&cfg, &reports).unwrap();
-        assert_never_dropped(&cfg, &reports, &Executed(Vec::new()), &decision, &[x]);
+        assert_never_dropped(&cfg, &reports, &Executed(Vec::new()), &[x]);
         assert!(decision.entries.contains_key(&a));
         assert_eq!(
             decision.entries.get(&x).map(|e| e.deps.clone()),
@@ -2093,361 +2091,44 @@ fn a_candidate_after_a_command_the_candidate_decided_is_not_ordered_by_its_repro
     );
 }
 
-/// A decision of the fast path, as `FastDecision` of `recovery/fast.rs` says
-/// it to Verus: `carried_on` by the later ballots, and voted for by `path`.
-struct FastDecision {
-    carried_on: SlowDecision,
-    path: Digest32,
-}
-
-impl FastDecision {
-    /// `FastDecision::recorded`, a premise of
-    /// `theorem_a_fast_decision_survives`, asked of real reports: `None` if
-    /// they don't meet it.
-    fn recorded(
-        &self,
-        who: &impl coord_consensus::CandidateDecisions,
-        reports: &[RecoveryReport],
-        source: Ballot,
-    ) -> Option<Recorded> {
-        let slow = &self.carried_on;
-        let set = |deps: &[CommandId]| deps.iter().copied().collect::<BTreeSet<_>>();
-        let is_vote = |e: &ReportEntry| {
-            e.phase == Phase::PreAccept
-                && e.payload_present
-                && e.path == self.path
-                && e.path != coord_consensus::graph::demoted_path()
-                && set(&e.deps) == set(&slow.deps)
-                && e.admission == Some(slow.facts)
-        };
-        let shown = reports.iter().all(|r| {
-            let of_it = || r.entries.iter().filter(|e| e.command == slow.command);
-            let paid = of_it().any(|e| e.payload_present && e.admission == Some(slow.facts));
-            let voted_in = of_it().all(|e| is_vote(e) || e.phase >= Phase::Accept);
-            (!slow.voted.contains(&r.replica) || paid && (slow.ballot != source || voted_in))
-                && (slow.ballot == source || r.committed_ballot != source || slow.held_in(r, false))
-        });
-        let recorded = slow.remembered(who, reports, shown)?;
-        let known = matches!(recorded, Recorded::Executed | Recorded::Committed);
-        (known || !who.decided(&slow.command)).then_some(recorded)
-    }
-}
-
-/// What the order check of the possible fast decisions reads, as `Board` of
-/// `recovery/order/proof.rs` says it to Verus, taken from the reports, the
-/// candidate and the selection made of them.
-struct Board<'a> {
-    entries: BTreeMap<CommandId, &'a coord_consensus::SyncEntry>,
-    from_below: BTreeSet<CommandId>,
-    records: Vec<BTreeMap<CommandId, &'a ReportEntry>>,
-    candidates: BTreeMap<CommandId, (&'a ReportEntry, usize)>,
-    undecided: BTreeSet<CommandId>,
-}
-
-type Kept = BTreeSet<CommandId>;
-
-impl<'a> Board<'a> {
-    /// The board of the selection `decision` from `reports`, whose source
-    /// ballot ran under its default configuration.
-    fn of(
-        config: &BallotConfiguration,
-        reports: &'a [RecoveryReport],
-        who: &impl coord_consensus::CandidateDecisions,
-        decision: &'a coord_consensus::SyncDecision,
-    ) -> Self {
-        let source = decision.source_ballot;
-        let voters = config.voters().clone();
-        let ran_under = BallotConfiguration::c2_default(config.epoch(), source, voters).unwrap();
-        let at_source = |r: &RecoveryReport| r.committed_ballot == source;
-        let taken = |c: &CommandId, below: bool| {
-            reports.iter().any(|r| {
-                (below || at_source(r))
-                    && r.entries.iter().any(|e| {
-                        e.command == *c
-                            && (e.phase >= Phase::Commit
-                                || at_source(r) && e.phase >= Phase::Accept)
-                    })
-            })
-        };
-        let executed = |c: &CommandId| who.executed(c) != ExecutedFacts::No;
-        let entries: BTreeMap<_, _> = decision
-            .entries
-            .iter()
-            .filter(|(c, _)| taken(c, true) || executed(c))
-            .map(|(c, e)| (*c, e))
-            .collect();
-        let from_below = entries
-            .keys()
-            .filter(|c| !taken(c, false))
-            .copied()
-            .collect();
-        let mut records = Vec::new();
-        for r in reports {
-            let mut first = BTreeMap::new();
-            for e in &r.entries {
-                first.entry(e.command).or_insert(e);
-            }
-            records.push(first);
-        }
-        let members: Vec<usize> = (0..reports.len())
-            .filter(|i| {
-                at_source(&reports[*i]) && ran_under.fast_set().contains(&reports[*i].replica)
-            })
-            .collect();
-        let deps = |e: &ReportEntry| e.deps.iter().copied().collect::<BTreeSet<_>>();
-        let mut candidates = BTreeMap::new();
-        if let Some(first) = members.first() {
-            for (c, e) in &records[*first] {
-                let votes = members.iter().all(|m| {
-                    records[*m].get(c).is_some_and(|o| {
-                        o.phase == Phase::PreAccept
-                            && o.payload_present
-                            && o.path == e.path
-                            && o.admission == e.admission
-                            && deps(o) == deps(e)
-                    })
-                });
-                if votes
-                    && e.path != coord_consensus::graph::demoted_path()
-                    && !entries.contains_key(c)
-                    && !who.decided(c)
-                {
-                    candidates.insert(*c, (*e, *first));
-                }
-            }
-        }
-        let undecided = records
-            .iter()
-            .flat_map(|records| records.keys())
-            .filter(|c| !who.decided(c))
-            .copied()
-            .collect();
-        Self {
-            entries,
-            from_below,
-            records,
-            candidates,
-            undecided,
-        }
-    }
-
-    fn held(&self, c: &CommandId) -> bool {
-        self.undecided.contains(c)
-            && self
-                .records
-                .iter()
-                .any(|records| records.get(c).is_some_and(|e| e.phase < Phase::Commit))
-    }
-
-    fn reproposes(&self, m: usize, c: &CommandId) -> bool {
-        self.undecided.contains(c)
-            && self.records[m]
-                .get(c)
-                .map_or_else(|| self.held(c), |e| e.phase < Phase::Commit)
-    }
-
-    fn selection(&self, kept: &Kept, c: &CommandId) -> Option<Vec<CommandId>> {
-        let entry = self.entries.get(c).map(|e| e.deps.clone());
-        entry.or_else(|| {
-            let (e, _) = self.candidates.get(c).filter(|_| kept.contains(c))?;
-            Some(e.deps.clone())
-        })
-    }
-
-    fn executed(&self, kept: &Kept, m: usize, c: &CommandId) -> Option<Vec<CommandId>> {
-        if let Some(e) = self.entries.get(c) {
-            return Some(e.deps.clone());
-        }
-        let own = self.records[m].get(c)?;
-        (own.phase >= Phase::Accept || kept.contains(c) || self.undecided.contains(c))
-            .then(|| own.deps.clone())
-    }
-
-    fn awaited(&self, kept: &Kept, m: usize, c: &CommandId) -> Option<Vec<CommandId>> {
-        self.selection(kept, c).or_else(|| {
-            let own = self.records[m].get(c)?;
-            self.reproposes(m, c).then(|| own.deps.clone())
-        })
-    }
-
-    /// What `from` reaches over `next`, found by adding until nothing is new.
-    fn reach(
-        from: &[CommandId],
-        next: impl Fn(&CommandId) -> Option<Vec<CommandId>>,
-    ) -> BTreeSet<CommandId> {
-        let mut reached: BTreeSet<CommandId> = from.iter().copied().collect();
-        loop {
-            let more: BTreeSet<CommandId> = reached.iter().filter_map(&next).flatten().collect();
-            if more.is_subset(&reached) {
-                return reached;
-            }
-            reached.extend(more);
-        }
-    }
-
-    /// What the selection orders before `x`.
-    fn before(&self, kept: &Kept, x: &CommandId) -> BTreeSet<CommandId> {
-        let from = self.selection(kept, x).unwrap_or_default();
-        Self::reach(&from, |c| self.selection(kept, c))
-    }
-
-    /// The last command proposed again that `x` waits on.
-    fn waits_last(&self, kept: &Kept, x: &CommandId) -> Option<CommandId> {
-        self.before(kept, x)
-            .into_iter()
-            .rfind(|d| self.selection(kept, d).is_none() && self.held(d))
-    }
-
-    /// `Board::passes`. Every key is the one key here, so no two commands are
-    /// without a conflict.
-    fn passes(
-        &self,
-        who: &impl coord_consensus::CandidateDecisions,
-        kept: &Kept,
-        c: &CommandId,
-    ) -> bool {
-        let (e, m) = self.candidates[c];
-        let before = self.before(kept, c);
-        let selected = |d: &CommandId| self.selection(kept, d).is_some();
-        let awaits: BTreeSet<CommandId> = Self::reach(&e.deps, |d| self.awaited(kept, m, d))
-            .into_iter()
-            .filter(|d| !selected(d) && self.reproposes(m, d))
-            .collect();
-        let order = Self::reach(&e.deps, |d| self.executed(kept, m, d));
-        let put_before = |a: &CommandId| {
-            order.iter().any(|d| {
-                d == a
-                    || who.executed_before(a, d)
-                    || !self.records[m].contains_key(d)
-                        && self.entries.contains_key(d)
-                        && self.before(kept, d).contains(a)
-            })
-        };
-        let agrees = |a: &CommandId| {
-            self.before(kept, a).contains(c)
-                || if awaits.is_empty() {
-                    self.from_below.contains(a) && !self.records[m].contains_key(a) || put_before(a)
-                } else {
-                    let last = self.waits_last(kept, a);
-                    before.contains(a) || last.is_none() || last != self.waits_last(kept, c)
-                }
-        };
-        !before.contains(c) && self.entries.keys().all(agrees)
-    }
-
-    /// `Board::drops`: what a pass over `kept` drops.
-    fn drops(&self, who: &impl coord_consensus::CandidateDecisions, kept: &Kept) -> Kept {
-        let failing: Kept = kept
-            .iter()
-            .filter(|c| !self.passes(who, kept, c))
-            .copied()
-            .collect();
-        let settled: Kept = failing
-            .iter()
-            .filter(|c| {
-                let before = self.before(kept, c);
-                !failing.iter().any(|x| x != *c && before.contains(x))
-            })
-            .copied()
-            .collect();
-        if settled.is_empty() { failing } else { settled }
-    }
-
-    /// `Board::never_drops`: no pass drops one of `decided` that keeps them
-    /// all, whatever other candidates it keeps.
-    fn never_drops(&self, who: &impl coord_consensus::CandidateDecisions, decided: &Kept) -> bool {
-        let others: Vec<CommandId> = self
-            .candidates
-            .keys()
-            .filter(|c| !decided.contains(c))
-            .copied()
-            .collect();
-        assert!(others.len() < 10, "{} other candidates", others.len());
-        decided.iter().all(|c| self.candidates.contains_key(c))
-            && (0..1u32 << others.len()).all(|mask| {
-                let with = (0..others.len()).filter(|i| mask & (1 << i) != 0);
-                let kept: Kept = decided
-                    .iter()
-                    .copied()
-                    .chain(with.map(|i| others[i]))
-                    .collect();
-                self.drops(who, &kept).is_disjoint(decided)
-            })
-    }
-
-    /// The premise of `theorem_a_selection_has_no_cycle`: the entries have an
-    /// order before the possible fast decisions.
-    fn has_order(&self) -> bool {
-        self.entries.keys().all(|c| {
-            !Self::reach(&self.entries[c].deps, |d| {
-                self.entries.get(d).map(|e| e.deps.clone())
-            })
-            .contains(c)
-        })
-    }
-}
-
-/// The board of a selection. Asserts the premise of
-/// `theorem_a_selection_has_no_cycle`, and that the board says what the check
-/// does: its passes, from every candidate, leave the ones the selection kept.
-fn board_of<'a>(
-    config: &BallotConfiguration,
-    reports: &'a [RecoveryReport],
-    who: &impl coord_consensus::CandidateDecisions,
-    decision: &'a coord_consensus::SyncDecision,
-) -> Board<'a> {
-    let board = Board::of(config, reports, who, decision);
-    assert!(board.has_order(), "{reports:?}");
-    let mut kept: Kept = board.candidates.keys().copied().collect();
-    loop {
-        let dropped = board.drops(who, &kept);
-        if dropped.is_empty() {
-            break;
-        }
-        kept.retain(|c| !dropped.contains(c));
-    }
-    let selected: Kept = decision.entries.keys().copied().collect();
-    let entries: Kept = board.entries.keys().copied().collect();
-    assert_eq!(
-        kept,
-        &selected - &entries,
-        "of {reports:?}, selected {decision:?}"
-    );
-    board
-}
-
-/// [`coord_consensus::select`], with the selection held against its board.
-/// The board reads every command as on the one key.
+/// [`coord_consensus::select`], with what its order check read held to the
+/// premise of `theorem_a_selection_has_no_cycle`.
 fn select(
     config: &BallotConfiguration,
     reports: &[RecoveryReport],
 ) -> Result<coord_consensus::SyncDecision, RecoveryError> {
     let decision = coord_consensus::select(config, reports)?;
-    board_of(config, reports, &Executed(Vec::new()), &decision);
+    order_of(config, reports, &Executed(Vec::new()), &[]);
     Ok(decision)
 }
 
-/// Asserts the premise `in_order` of `theorem_a_fast_decision_survives` of a
-/// selection from `reports`, where `decided` was decided fast at its source
-/// ballot and `who` is what the candidate knows: no pass of the order check
-/// would drop one of them.
+/// What the order check reads in a selection from `reports`, where `decided`
+/// was decided fast at the source ballot and `who` is what the candidate
+/// knows.
+fn order_of(
+    config: &BallotConfiguration,
+    reports: &[RecoveryReport],
+    who: &impl coord_consensus::CandidateDecisions,
+    decided: &[CommandId],
+) -> Option<Order> {
+    let asked = Asked::new(config, &[], SelectionRules::default(), reports);
+    let order = asked.order(who, &decided.iter().copied().collect(), 10)?;
+    assert!(order.entries_have_one, "{reports:?}");
+    Some(order)
+}
+
+/// Asserts the premise `in_order` of `theorem_a_fast_decision_survives`: no
+/// pass of the order check would drop one of `decided`.
 fn assert_never_dropped(
     config: &BallotConfiguration,
     reports: &[RecoveryReport],
     who: &impl coord_consensus::CandidateDecisions,
-    decision: &coord_consensus::SyncDecision,
     decided: &[CommandId],
 ) {
-    let board = board_of(config, reports, who, decision);
-    let voted = decided
-        .iter()
-        .filter(|c| !board.entries.contains_key(c))
-        .copied()
-        .collect();
-    assert!(
-        board.never_drops(who, &voted),
-        "{voted:?} of {reports:?}, selected {decision:?}"
-    );
+    // Without a check nothing is dropped.
+    if let Some(order) = order_of(config, reports, who, decided) {
+        assert_eq!(order.never_drops, Some(true), "{decided:?} of {reports:?}");
+    }
 }
 
 /// The candidate's own decisions, with the order it executed them in.
@@ -2660,7 +2341,7 @@ fn a_fast_decision_after_a_command_committed_past_its_members_record_is_kept() {
         ),
     ];
     let decision = select(&cfg, &reports).unwrap();
-    assert_never_dropped(&cfg, &reports, &Executed(Vec::new()), &decision, &[x]);
+    assert_never_dropped(&cfg, &reports, &Executed(Vec::new()), &[x]);
     assert_eq!(
         decision.entries.get(&f).map(|e| e.deps.clone()),
         Some(vec![b])
@@ -2718,7 +2399,7 @@ fn a_fast_decision_after_a_command_accepted_past_its_members_record_is_kept() {
         ),
     ];
     let decision = select(&cfg, &reports).unwrap();
-    assert_never_dropped(&cfg, &reports, &Executed(Vec::new()), &decision, &[x]);
+    assert_never_dropped(&cfg, &reports, &Executed(Vec::new()), &[x]);
     assert_eq!(
         decision.entries.get(&f).map(|e| (e.phase, e.deps.clone())),
         Some((Phase::Accept, vec![b]))
@@ -2734,7 +2415,7 @@ fn a_fast_decision_after_a_command_accepted_past_its_members_record_is_kept() {
     let mut other_path = reports;
     other_path[1].entries[1].path = Digest32([8; 32]);
     let decision = select(&cfg, &other_path).unwrap();
-    assert_never_dropped(&cfg, &other_path, &Executed(Vec::new()), &decision, &[x]);
+    assert_never_dropped(&cfg, &other_path, &Executed(Vec::new()), &[x]);
     assert_eq!(
         decision.entries.get(&f).map(|e| (e.phase, e.deps.clone())),
         Some((Phase::Accept, vec![b]))
@@ -2790,7 +2471,7 @@ fn a_fast_decision_after_an_acceptance_whose_record_names_a_demoted_command_is_k
         ),
     ];
     let decision = select(&cfg, &reports).unwrap();
-    assert_never_dropped(&cfg, &reports, &Executed(Vec::new()), &decision, &[x]);
+    assert_never_dropped(&cfg, &reports, &Executed(Vec::new()), &[x]);
     assert_eq!(
         decision.entries.get(&x).map(|e| (e.phase, e.deps.clone())),
         Some((Phase::Accept, vec![f])),
@@ -2842,7 +2523,7 @@ fn a_fast_decision_after_an_acceptance_whose_record_is_demoted_is_kept() {
             ),
         ];
         let decision = select(&cfg, &reports).unwrap();
-        assert_never_dropped(&cfg, &reports, &Executed(Vec::new()), &decision, &[x]);
+        assert_never_dropped(&cfg, &reports, &Executed(Vec::new()), &[x]);
         decision
     };
     for path in [demoted, Digest32([6; 32])] {
@@ -2936,7 +2617,7 @@ fn a_fast_decision_after_a_command_the_member_named_before_the_acceptance_is_kep
     };
     let kept_after_e = |reports: &[RecoveryReport], how: &str| {
         let decision = select(&cfg, reports).unwrap();
-        assert_never_dropped(&cfg, reports, &Executed(Vec::new()), &decision, &[x]);
+        assert_never_dropped(&cfg, reports, &Executed(Vec::new()), &[x]);
         assert_eq!(
             decision.entries.get(&x).map(|e| (e.phase, e.deps.clone())),
             Some((Phase::Accept, vec![e])),
@@ -3045,7 +2726,7 @@ fn a_fast_decision_after_an_acceptance_another_key_re_based_is_kept() {
         ),
     ];
     let decision = select(&cfg, &reports).unwrap();
-    assert_never_dropped(&cfg, &reports, &Executed(Vec::new()), &decision, &[x]);
+    assert_never_dropped(&cfg, &reports, &Executed(Vec::new()), &[x]);
     assert_eq!(
         decision.entries.get(&f).map(|e| (e.phase, e.deps.clone())),
         Some((Phase::Accept, vec![b]))
@@ -3091,7 +2772,7 @@ fn a_candidate_after_a_command_executed_after_an_adopted_one_is_kept() {
             .unwrap()
     };
     let decision = select_after(vec![a, d]);
-    assert_never_dropped(&cfg, &reports, &Executed(vec![a, d]), &decision, &[c]);
+    assert_never_dropped(&cfg, &reports, &Executed(vec![a, d]), &[c]);
     assert!(decision.entries.contains_key(&a));
     assert_eq!(
         decision.entries.get(&c).map(|e| e.deps.clone()),
@@ -3229,7 +2910,7 @@ fn a_candidate_after_a_command_its_member_retired_past_the_window_is_kept() {
         report_for(2, ballot(2, 2), 0, vec![]),
     ];
     let decision = select(&cfg, &reports).unwrap();
-    assert_never_dropped(&cfg, &reports, &Executed(Vec::new()), &decision, &[x]);
+    assert_never_dropped(&cfg, &reports, &Executed(Vec::new()), &[x]);
     assert_eq!(
         decision.entries.get(&x).map(|e| e.deps.clone()),
         Some(vec![f]),
@@ -3252,7 +2933,7 @@ fn a_candidate_after_a_command_its_member_retired_past_the_window_is_kept() {
 #[test]
 fn a_pre_acceptance_no_reporter_holds_a_payload_row_for_is_left_out() {
     let cfg = config(3, 2, &[2, 0], 2);
-    let rules = coord_consensus::SelectionRules {
+    let rules = SelectionRules {
         leave_out_unheld: true,
         decide_nothing: false,
     };
@@ -3328,8 +3009,8 @@ fn without_the_rule_a_pre_acceptance_no_reporter_holds_a_payload_for_is_repropos
         report_for(2, ballot(2, 2), 1, vec![]),
     ];
     assert_eq!(
-        coord_consensus::SelectionRules::default(),
-        coord_consensus::SelectionRules {
+        SelectionRules::default(),
+        SelectionRules {
             leave_out_unheld: false,
             decide_nothing: false,
         }
@@ -3342,7 +3023,7 @@ fn without_the_rule_a_pre_acceptance_no_reporter_holds_a_payload_for_is_repropos
         |_, _| false,
         |_| None,
         &|_: &CommandId| false,
-        coord_consensus::SelectionRules::default(),
+        SelectionRules::default(),
     )
     .unwrap();
     assert!(decision.reproposed.contains(&f), "{decision:?}");
@@ -3371,8 +3052,8 @@ fn a_commit_entrys_dependency_held_only_below_the_source_is_never_decided_again(
         report_for(2, ballot(2, 2), 1, vec![entry(y4, Phase::Commit, &[y3])]),
     ];
     let rules = [
-        coord_consensus::SelectionRules::default(),
-        coord_consensus::SelectionRules {
+        SelectionRules::default(),
+        SelectionRules {
             leave_out_unheld: true,
             decide_nothing: true,
         },
@@ -3428,12 +3109,13 @@ fn a_commit_is_carried_under_the_facts_that_a_copy_names() {
         payload_present,
         ..entry(x, Phase::Commit, &[])
     };
-    let decided = |facts| SlowDecision {
+    let decided = |facts| Decision {
         command: x,
         deps: vec![],
         facts,
         ballot: ballot(1, 0),
         voted: BTreeSet::from([r(0), r(1), r(2)]),
+        path: None,
     };
     // What a Sync left that named no facts, one that named them before the
     // payload arrived, and a copy with its payload.
@@ -3451,12 +3133,12 @@ fn a_commit_is_carried_under_the_facts_that_a_copy_names() {
         assert_eq!(decision.entries[&x].admission, carried, "{one:?}, {two:?}");
         let who = |_: &CommandId| false;
         assert_eq!(
-            decided(facts).recorded(&who, &reports),
+            recorded(&decided(facts), &who, &reports),
             Some(Recorded::Committed)
         );
         // Under other facts it is no decision that a copy names.
         assert_eq!(
-            decided(Digest32([8; 32])).recorded(&who, &reports),
+            recorded(&decided(Digest32([8; 32])), &who, &reports),
             carried.is_none().then_some(Recorded::Committed)
         );
     }
@@ -3646,13 +3328,7 @@ fn task_d123_every_decision_a_bounded_member_log_allows_is_kept() {
                     })
                     .map(|i| cmds[*i])
                     .collect();
-                assert_never_dropped(
-                    &cfg,
-                    &reports,
-                    &Executed(Vec::new()),
-                    &decision,
-                    &learned_fast,
-                );
+                assert_never_dropped(&cfg, &reports, &Executed(Vec::new()), &learned_fast);
                 // r2 leads b1, installs the selection and is all that r0 finds
                 // when it comes back and campaigns for b2.
                 let installed = decision
@@ -3678,20 +3354,18 @@ fn task_d123_every_decision_a_bounded_member_log_allows_is_kept() {
                 for c in &learned_fast {
                     let i = cmds.iter().position(|x| x == c).unwrap();
                     let (_, deps, _, path) = &proposed[&i];
-                    let decided = FastDecision {
-                        carried_on: SlowDecision {
-                            command: *c,
-                            deps: deps.clone(),
-                            facts: payload,
-                            ballot: b0,
-                            voted: BTreeSet::from([r(0), r(1)]),
-                        },
-                        path: *path,
+                    let decided = Decision {
+                        command: *c,
+                        deps: deps.clone(),
+                        facts: payload,
+                        ballot: b0,
+                        voted: BTreeSet::from([r(0), r(1)]),
+                        path: Some(*path),
                     };
                     let who = Executed(Vec::new());
                     for (reports, source) in [(&reports, b0), (&later, b1)] {
                         assert_eq!(
-                            decided.recorded(&who, reports, source),
+                            decided.recorded(&who, reports, &source),
                             Some(Recorded::Shown),
                             "{c:?} of {reports:?}"
                         );
@@ -3730,15 +3404,16 @@ fn task_d123_every_decision_a_bounded_member_log_allows_is_kept() {
                         if pos < adopted_at_r2 {
                             voted.insert(r(2));
                         }
-                        let decided = SlowDecision {
+                        let decided = Decision {
                             command: cmds[i],
                             deps: deps.clone(),
                             facts: payload,
                             ballot: b0,
                             voted,
+                            path: None,
                         };
                         assert_eq!(
-                            decided.recorded(&Executed(Vec::new()), &reports),
+                            recorded(&decided, &Executed(Vec::new()), &reports),
                             Some(Recorded::Shown),
                             "decided {i}: order {order:?}, r1 {schedule:?}, r2 {adopted_at_r2}"
                         );

@@ -494,6 +494,22 @@ why = "that the maps and sets are ones the standard library made, and that the r
 possible_fast_decisions = "btree_map_inv(entries), btree_set_inv(from_below), is_read(*fast), forall|c: CommandId| #[trigger] fast.candidates@.contains_key(c) ==> !entries@.contains_key(c)"
 
 [[trust]]
+file = "crates/coord-consensus/src/recovery/order.rs"
+kind = "precondition"
+why = "that the checks and the set asked for are as the order check made them, and that the candidate answers alike when asked again; only premises.rs calls it, for tests"
+
+[trust.requires]
+"Orders<'a>::never_drops" = "self.inv(), self.on().told_by(decided), one_word(decided), btree_set_inv(wanted)"
+
+[[trust]]
+file = "crates/coord-consensus/src/recovery/premises.rs"
+kind = "precondition"
+why = "that the voters are a set the standard library made, and that the candidate answers alike when asked again; only tests call it"
+
+[trust.requires]
+"Decision::recorded" = "btree_set_inv(&self.voted), one_word(who)"
+
+[[trust]]
 file = "crates/coord-consensus/src/recovery/proof.rs"
 kind = "external_type_specification"
 names = ["SyncEntry", "CountedStore", "SyncDecision", "ReportEntry", "RecoveryReport", "RecoveryError", "SelectionRules", "Selectable", "FastCandidates<'a>", "CommandRecord", "ExecutedFacts"]

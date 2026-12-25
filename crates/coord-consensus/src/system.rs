@@ -82,6 +82,7 @@ pub(crate) mod orders;
 pub(crate) mod reads;
 pub(crate) mod runs;
 pub(crate) mod select;
+pub(crate) mod shown;
 pub(crate) mod stored;
 pub(crate) mod takeover;
 pub(crate) mod witness;

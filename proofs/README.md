@@ -43,6 +43,8 @@ bounded checks beside them, with Kani, are in [kani.md](kani.md).
 | [`campaign/proof.rs`](../crates/coord-consensus/src/campaign/proof.rs) | Which reports a candidate counts, when it may decide a command as nothing, and that it decides once. |
 | [`follower/binding/proof.rs`](../crates/coord-consensus/src/follower/binding/proof.rs) | What a candidate refuses to bind, and that what it binds loses no slow decision. |
 | [`system.rs`](../crates/coord-consensus/src/system.rs) | All voters together, on both paths, with their journals: one decision for each command, one order that all execute, reads that miss nothing, and one history for clients. |
+| [`link.rs`](../crates/coord-consensus/src/link.rs) | That real reports which say what the model's do meet the premises above, and that what the code selects is a step of the model. |
+| [`recovery/premises.rs`](../crates/coord-consensus/src/recovery/premises.rs) | Those premises as functions that the tests and the simulator run on real reports. |
 | [`outcome/proof.rs`](../crates/coord-collector/src/outcome/proof.rs) | That all that settles a command at its collector says one outcome; [`trusted.rs`](../crates/coord-collector/src/outcome/trusted.rs) is what it assumes of the answer to a nothing. |
 | [`reads/rounds/proof.rs`](../crates/coord-daemon/src/reads/rounds/proof.rs), [`reads/wait/proof.rs`](../crates/coord-daemon/src/reads/wait/proof.rs) | That a read the leader answers was confirmed by a slow quorum after it arrived, and at what position it is answered. |
 
@@ -313,30 +315,39 @@ of the entries.
 The theorem assumes what the replicas leave in the reports
 (`SlowDecision::recorded`, `H(reports)` for one slow decision; design Section
 4.9). A majority of the same voters decided it. Each of them that reports is
-synchronized to the decision's ballot or a later one. Whoever holds the command
-at COMMIT, or at ACCEPT from that ballot on, holds this decision of it, and so
-does a candidate that executed it, which then never denies having decided it.
-And one of these holds:
+synchronized to the decision's ballot or a later one. What the selection takes
+of the command, a copy at COMMIT or one at ACCEPT from the source ballot, is this
+decision of it, and so is what a candidate has that executed it, which then never
+denies having decided it. And one of these holds:
 
 1. the candidate executed the command;
 2. a report has it at COMMIT;
-3. its voters among the reporters hold it accepted with its payload, and
-   so does, payload aside, every reporter synchronized to a later ballot;
+3. each of its voters among the reporters has its payload, and each reporter
+   at the source ballot holds it accepted, if that is a later ballot than the
+   decision's or the reporter is one of its voters;
 4. a report has a commit that waits on it, and no report at the source has it
    accepted or as a possible fast vote.
 
-`tests/witness` asks the same in Rust, so that each of the four is met by a
-history that the replicas' own code made. What one voter's report says, below, is
-proved. `tests/model.rs` asks it of task-d123's
-16,192 selections, which are all the third case. `tests/activation.rs` asks it of
-the run behind seed 507 (`review_507_the_reports_remember_what_was_decided`).
-With the installer-side rule on (task-d147), as voters run now, that run's nine
-decisions are the third case too, and the first for the voter that executed
-them. With the rule off, four are the second case, one is the fourth, and the
-four decided before that one are none of them: the theorem says nothing of
-those, and `selection_gap`'s refusal is all that keeps them from being decided
-again. Proving that every history meets the premise is task-d139's and
-task-d142's.
+[`premises.rs`](../crates/coord-consensus/src/recovery/premises.rs) asks the
+same of real reports, and says which of the four it is. Its functions are proved
+to say what the specifications do, both of a slow decision and of a fast one,
+below. They are run on what the replicas' own code made:
+
+- `tests/protocol_sim.rs` asks it at every selection of every run, of each
+  decision that the votes cast in a lower ballot made. With pre-acceptances'
+  payloads hidden from the reports, it fails.
+- `tests/model.rs` asks it of task-d123's 16,192 selections, which are all the
+  third case.
+- `tests/activation.rs` asks it of the run behind seed 507
+  (`review_507_the_reports_remember_what_was_decided`). With the installer-side
+  rule on (task-d147), as voters run now, that run's nine decisions are the third
+  case too, and the first for the voter that executed them. With the rule off,
+  four are the second case, one is the fourth, and the four decided before that
+  one are none of them: the theorem says nothing of those, and
+  `selection_gap`'s refusal is all that keeps them from being decided again.
+
+That the premise holds in every history is proved of the whole system's model
+(`theorem_a_slow_decision_is_recorded`), below.
 
 Not covered: that the Sync installed is the selection. Nor is anything assumed
 of two steps, so that the theorem holds whatever they answer: whether two
@@ -374,13 +385,16 @@ with the other fast decisions it was made among. So the proof says that the
 check loses no decision by the way it goes about it, not that the order in which
 members vote always passes the check.
 
-Neither `in_order` nor the missing cycle among the carried entries is proved of
-every history: those are task-d139's and task-d142's. `tests/model.rs` asks both,
-and `recorded`, of task-d123's 16,192 selections, and of a second selection that
-follows each. It asks `in_order` of 16 more scenarios in which a fast decision
-was once lost or could have been, one of them over two keys, and compares
-`Board`, written again in Rust, with what the check kept in every selection of
-that file made by `select`.
+`recorded` and `in_order` hold in every history of the whole system's model
+(`theorem_a_fast_decision_is_recorded` and `theorem_a_fast_decision_is_in_order`,
+below). [`premises.rs`](../crates/coord-consensus/src/recovery/premises.rs) asks
+both of real selections, and that the entries before any candidate have an order.
+Its answer for `in_order` is proved to be `Board::never_drops`
+(`Orders::never_drops`). `tests/protocol_sim.rs` asks them at every selection.
+`tests/model.rs` asks them of task-d123's 16,192 selections, of a second
+selection that follows each, and of 16 more scenarios in which a fast decision
+was once lost or could have been, one of them over two keys. A check that asks it
+of a command that is dropped says so.
 
 Not covered: `unordered_after`, `decided_without_a_payload` and what the check
 counts.
@@ -652,7 +666,7 @@ campaign, below.
 - **An acceptance is reported** (`theorem_an_acceptance_is_reported`). A voter that holds a
   decided command on a durable row at ACCEPT, with its payload's, says so with the
   payload and the decision's facts. That is what the third case above asks of a voter of the
-  decision (`SlowDecision::backed_by`). It asks that the voter hasn't forgotten the command
+  decision (`SlowDecision::paid_by` and `held_by`). It asks that the voter hasn't forgotten the command
   and that each selected entry of it is of the decision.
 - **What is reported of a decided command is the decision**
   (`theorem_a_report_holds_the_decision`), dependencies and facts, if the voter's row and its
@@ -1473,11 +1487,11 @@ command may have forgotten it, and then the candidate must know it.
 
 Not covered:
 
-- **That the code takes these steps.** The contracts above say what the parts
-  do, and nothing proves that a machine made of them does only what a step here
-  allows. For that the link is the simulator's traces, which task-d135 checks
-  against the TLA+ model, and that model's likeness to this one, which was
-  checked by reading.
+- **That the code takes these steps**, but for a selection, below. The contracts
+  above say what the parts do, and nothing proves that a machine made of them
+  does only what a step here allows. For that the link is the simulator's traces,
+  which task-d135 checks against the TLA+ model, and that model's likeness to this
+  one, which was checked by reading.
 - **What a queue takes for granted.** The journal takes a voter's steps in
   order, each whole, and keeps what it said is durable. Which records make one
   step, and what an append in doubt leaves, is for the link above. A peer hands
@@ -1488,7 +1502,8 @@ Not covered:
   premise of the model's step. What
   [`recovery/order.rs`](../crates/coord-consensus/src/recovery/order.rs) proves is
   that the check finds an order of what it keeps, which could leave two commands
-  that neither waits on the other.
+  that neither waits on the other. `tests/protocol_sim.rs` asks it at every
+  selection of every run (`in_one_order`), and found none that doesn't fit.
 - **What a path says.** Here a vote's path is a digest, whatever it is a digest
   of. The proof takes from it only that the votes which decide a command fast
   have one and the same, and the code's own check asks more: that it is the
@@ -1512,6 +1527,57 @@ Not covered:
 - **Floors, handoffs, and more than one key's order.** Every command
   conflicts with every other, as under `CONSERVATIVE_KEY`.
 - **A voter that comes back without its storage.** Section 5.4 rules it out.
+
+## What links a real selection to the whole system
+
+The theorems on a selection have premises on the reports, and the model has a
+step that selects. [`link.rs`](../crates/coord-consensus/src/link.rs) proves
+that the two go together. It is about a real candidate and real reports that say
+what the model's do: the same voters, ballots and commands under other names, the
+same phases, votes, dependencies, paths and facts (`Names::report`,
+`Names::knows`). Every vote is on one key, as every command of the model conflicts
+with every other.
+
+- **The reports remember what was decided**
+  (`theorem_a_slow_decision_is_recorded`, `theorem_a_fast_decision_is_recorded`).
+  `H(reports)` holds of every decision that a ballot of the model made, given that
+  whoever took part in it and hasn't forgotten the command reports its payload,
+  which the model leaves out.
+  [`shown.rs`](../crates/coord-consensus/src/system/shown.rs) proves it in the
+  model's terms.
+- **The order check never drops what was decided fast**
+  (`theorem_a_fast_decision_is_in_order` in
+  [`order.rs`](../crates/coord-consensus/src/link/order.rs)). Whatever a pass of
+  the code's check may find and drop, a pass of the model's may (`lemma_fails`,
+  `lemma_drops`), and `lemma_never_dropped` proved that no pass of that drops what
+  may have been decided fast. So the premise `in_order` holds.
+- **No fast decision is lost** (`theorem_a_selection_keeps_a_fast_decision`). That
+  is S2's theorem with these two put in: nothing is left to ask of the history
+  behind the reports, or of the order check.
+- **What the code selects is a step of the model**
+  (`theorem_a_selection_is_a_step` in
+  [`step.rs`](../crates/coord-consensus/src/link/step.rs)). A decision that meets
+  the contract of `select_counted`, and that the candidate doesn't refuse for a gap
+  (`selection_gap`), has the entries, re-proposals and nothings of a selection that
+  the model allows. So what is proved of every run of the model holds after it.
+- **So is committing what the candidate executed**
+  (`theorem_what_ran_is_committed_in_a_step`). Before it binds the selection, the
+  candidate marks the commands that it executed (`commit_executed`, above). What
+  it binds then is a step of the model too.
+
+Not covered:
+
+- **That real reports say what the model's do.** What is proved of
+  `reporting.rs`, above, is one voter's report of its own rows. That those rows are
+  what a voter of the model holds is the same question as whether the machines take
+  the model's steps.
+- **One order**, a premise here as in the model.
+- **An entry turned into a nothing** (task-d121). The model has no payloads, so
+  that a missing one can end a command is not a step of it. The last theorem is
+  about selections that turn none.
+- **Commands on several keys**, or on none in common. The check then lets a
+  command pass for more reasons than on one key.
+- **Fast decisions under C1**, which no voter runs.
 
 ## How the source is written
 

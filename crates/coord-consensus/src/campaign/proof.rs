@@ -12,6 +12,8 @@ use super::answers::Answers;
 use super::choice::{Choice, Ran};
 use super::picking::{Picked, Terms};
 use super::*;
+use crate::link::Names;
+use crate::link::step::commits_what_ran;
 use crate::phase::Phase;
 pub use crate::phase::proof::rank;
 pub use crate::quorum::proof::{Policy, is_majority, majority_of};
@@ -27,6 +29,7 @@ pub use crate::summary::pages::Transfer;
 pub use crate::summary::pages::proof::{
     admitted_pages, copies, holds_one_more, is_held, kept_from, lacks, same_transfers,
 };
+use crate::system::model::{Reading, runs};
 
 verus! {
 
@@ -1452,6 +1455,35 @@ pub proof fn lemma_reported_one(reports: Seq<RecoveryReport>, i: int)
             let k = choose|k: int| 0 <= k < after.len() && (#[trigger] after[k]).replica == r;
             assert(before[k] == after[k]);
         }
+    }
+}
+
+/// What a candidate commits before it binds is what the link to the model asks
+/// of it, if `executed` answers for no command but those it executed.
+pub proof fn lemma_commits_what_ran<E: Fn(&CommandId) -> Option<Ran>>(
+    n: Names,
+    r: Reading,
+    executed: E,
+    before: SyncDecision,
+    after: SyncDecision,
+)
+    requires
+        commits_executed(executed, before, after),
+        forall|c: CommandId, ran: Ran| #[trigger]
+            executed.ensures((&c,), Some(ran)) ==> runs(r.who.exec, (n.command)(c)),
+    ensures
+        commits_what_ran(n, r, before, after),
+{
+    assert forall|c: CommandId| #[trigger]
+        after.entries@.contains_key(c) && after.entries@[c] != before.entries@[c] implies runs(
+        r.who.exec,
+        (n.command)(c),
+    ) by {
+        let entry = before.entries@[c];
+        assert(is_chosen(executed, c, entry, true));
+        let answer = choose|answer: Option<Ran>| #[trigger]
+            says_so(executed, c, entry, answer, true);
+        assert(executed.ensures((&c,), Some(answer->Some_0)));
     }
 }
 
