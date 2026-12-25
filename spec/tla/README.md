@@ -818,6 +818,12 @@ where they stop:
   one-step install does not take.
 - No outcome within 8 min (3): rows 9 (seed 3), 10 (2) and 21 (2).
 
+Row 21's seed 1 joined them when the simulator's runs changed with
+task-d139's retry of a failed batch's adoption (#452, #454): voter 1
+restarts without a pre-acceptance it held in memory while a batch failed,
+which the model does not take back either. Row 21 now runs seed 4 on a
+pull request and seeds 4, 8 and 9 weekly.
+
 The two looked at closely (row 19 seed 2, row 23 seed 2) are gaps in
 the model or the checker; the others are not diagnosed yet, so any of
 them could still be a fault in the code.
