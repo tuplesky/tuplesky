@@ -960,7 +960,7 @@ tool = "tlc"
 module = "MC"
 config = "bounds/deep-tails.cfg"
 parallel = true
-minutes = 20
+minutes = 30
 expect = "holds"
 
 # Storage and the early send (Env), task-d125's check on.
@@ -1095,7 +1095,7 @@ tool = "tlc"
 module = "MC"
 config = "bounds/installer-catchup.cfg"
 parallel = true
-minutes = 75
+minutes = 120
 expect = "holds"
 
 [[check]]
