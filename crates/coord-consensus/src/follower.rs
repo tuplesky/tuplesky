@@ -85,11 +85,13 @@ use crate::vote::{
 };
 
 mod adoption;
+mod binding;
 mod durability;
 mod history;
 mod install;
 mod restart;
 use adoption::{Adoptions, Arrival, Taken};
+use binding::{CampaignRefusal, holds_nothing};
 use durability::{PayloadsInFlight, RowsHere};
 use history::{
     History, Waiting, adopted_as_nothing, awaits_named_facts, carries_nothing, proposes_nothing,
@@ -1102,11 +1104,6 @@ fn lacking<'a>(
         .collect()
 }
 
-/// Whether `table` holds `command` as nothing (task-d121).
-fn holds_nothing(table: &CommandTable, command: &CommandId) -> bool {
-    table.record(command).is_some_and(CommandRecord::is_nothing)
-}
-
 impl Follower {
     /// A follower from its configuration, the recovered promise row, the
     /// durable dependency rows of the epoch and the durable payload rows.
@@ -2061,13 +2058,13 @@ impl Follower {
                 };
                 // The gap, the conflicts, the order and what is missing.
                 self.campaign_selection_reads += 4;
-                if let Some(refusal) = Self::refusal(table, payloads, decision, true) {
+                if let Some(refusal) = binding::refusal(table, payloads, decision, true) {
                     return self.refuse_or_wait(refusal);
                 }
-                let missing = Self::selection_missing(table, payloads, decision).collect();
+                let missing = binding::lacking(table, payloads, decision);
                 campaign.await_payloads(missing);
             }
-            campaign.settle_awaited(None, |d, c| Self::still_awaited(table, payloads, d, c));
+            campaign.settle_awaited(None, |d, c| binding::is_lacking(table, payloads, d, c));
             let mut waiting = campaign.awaited().is_some_and(|a| !a.is_empty());
             if !waiting {
                 // Nothing left of what was missing at the check: read the
@@ -2078,12 +2075,11 @@ impl Follower {
                 };
                 // What is missing, the gap and the conflicts.
                 self.campaign_selection_reads += 3;
-                let missing: BTreeSet<CommandId> =
-                    Self::selection_missing(table, payloads, decision).collect();
+                let missing = binding::lacking(table, payloads, decision);
                 waiting = !missing.is_empty();
                 if waiting {
                     campaign.await_payloads(missing);
-                } else if let Some(refusal) = Self::refusal(table, payloads, decision, false) {
+                } else if let Some(refusal) = binding::refusal(table, payloads, decision, false) {
                     // What the check at selection found nothing in, read
                     // again against the state the binding rests on: the
                     // table moved while the payloads were fetched.
@@ -3735,130 +3731,6 @@ impl Follower {
         seen.len()
     }
 
-    /// The commands a selection names that this replica holds nothing
-    /// for: what it needs before the selection can be bound. Read lazily,
-    /// so a count that stops at its limit walks no further (audit item 5
-    /// on #98).
-    ///
-    /// A command the selection carries as nothing, or that this replica
-    /// holds as nothing where the selection names no facts, has no payload
-    /// to lack (task-d121).
-    fn selection_missing<'a>(
-        table: &'a CommandTable,
-        payloads: &'a BTreeMap<CommandId, PayloadRecordV1>,
-        decision: &'a SyncDecision,
-    ) -> impl Iterator<Item = CommandId> + 'a {
-        decision
-            .entries
-            .keys()
-            .chain(decision.reproposed.iter())
-            .filter(|c| table.phase_of(c).is_none() && !Self::wants_no_payload(table, decision, c))
-            .copied()
-            // Held by a record alone, not executed: its payload batch
-            // failed, or the replica crashed while writing it, and came
-            // back with the dependency row only. The new leader
-            // re-proposes every selected command it has not executed,
-            // committed ones included, and re-proposed so, its own vote
-            // rested on no payload row (task-d90, point 4; protocol_sim
-            // row 21, three voters, seeds 3 and 4, and five voters, seed
-            // 35): the payload is fetched first, from a reporter that
-            // holds it, and the proposal batch writes it.
-            .chain(
-                decision
-                    .entries
-                    .keys()
-                    .chain(decision.reproposed.iter())
-                    .copied()
-                    .filter(|c| {
-                        table.record(c).is_some_and(|r| r.phase < Phase::Executed)
-                            && !payloads.contains_key(c)
-                            && !Self::wants_no_payload(table, decision, c)
-                    }),
-            )
-            // Held below COMMIT under other facts than the selection
-            // names: the payload under the named ones is fetched and the
-            // record rebound before binding, so the re-proposal carries
-            // the facts a quorum accepted (task-d14).
-            .chain(decision.entries.values().filter_map(|e| {
-                let selected = e.admission.filter(|d| !is_nothing(d))?;
-                let r = table.record(&e.command)?;
-                (r.phase < Phase::Commit && r.payload.is_some_and(|p| p != selected))
-                    .then_some(e.command)
-            }))
-    }
-
-    /// Whether `decision` needs no payload of `command` (task-d121): it
-    /// carries the command as nothing, as an entry or a re-proposal, or
-    /// names no facts for it while this replica holds it as nothing.
-    fn wants_no_payload(
-        table: &CommandTable,
-        decision: &SyncDecision,
-        command: &CommandId,
-    ) -> bool {
-        let named = decision.entries.get(command).and_then(|e| e.admission);
-        named.as_ref().is_some_and(is_nothing)
-            || decision.nothing.contains(command)
-            || (named.is_none() && holds_nothing(table, command))
-    }
-
-    /// Whether `command`, which `decision` names, is still something the
-    /// selection lacks: [`Follower::selection_missing`] for one command.
-    fn still_awaited(
-        table: &CommandTable,
-        payloads: &BTreeMap<CommandId, PayloadRecordV1>,
-        decision: &SyncDecision,
-        command: &CommandId,
-    ) -> bool {
-        let Some(record) = table.record(command) else {
-            return table.phase_of(command).is_none();
-        };
-        if table.phase_of(command).is_none() {
-            return true;
-        }
-        if record.phase < Phase::Executed
-            && !payloads.contains_key(command)
-            && !Self::wants_no_payload(table, decision, command)
-        {
-            return true;
-        }
-        decision
-            .entries
-            .get(command)
-            .and_then(|e| e.admission)
-            .filter(|d| !is_nothing(d))
-            .is_some_and(|selected| {
-                record.phase < Phase::Commit && record.payload.is_some_and(|p| p != selected)
-            })
-    }
-
-    /// Why a selection cannot be bound, if it cannot: a dependency it
-    /// does not carry and this replica has not committed (task-d05), a
-    /// command decided here under other facts (task-d14), or, with
-    /// `order`, a dependency cycle among its entries (task-d21). The
-    /// order rests on the decision alone, so it is read once.
-    fn refusal(
-        table: &CommandTable,
-        payloads: &BTreeMap<CommandId, PayloadRecordV1>,
-        decision: &SyncDecision,
-        order: bool,
-    ) -> Option<CampaignRefusal> {
-        if let Some(missing) = Self::selection_gap(table, decision) {
-            return Some(CampaignRefusal::Behind(missing));
-        }
-        if let Some((command, held, selected)) = Self::admission_conflict(table, payloads, decision)
-        {
-            return Some(CampaignRefusal::Conflict {
-                command,
-                held,
-                selected,
-            });
-        }
-        if order && let Err(cycle) = crate::recovery::entry_order(decision) {
-            return Some(CampaignRefusal::Cycle(cycle));
-        }
-        None
-    }
-
     /// [`Follower::refuse_campaign`], except that a campaign refused as
     /// `Behind` while a voter's report is still unread waits for it
     /// first (task-d120).
@@ -3954,96 +3826,6 @@ impl Follower {
         Vec::new()
     }
 
-    /// A selected entry this replica committed or executed under other
-    /// facts than the selection names (task-d14): two decisions of one
-    /// command, as `(command, held, selected)`.
-    ///
-    /// A command executed and retired here has no record left; its
-    /// payload row, where it is still kept, is what it was executed under.
-    fn admission_conflict(
-        table: &CommandTable,
-        payloads: &BTreeMap<CommandId, PayloadRecordV1>,
-        decision: &SyncDecision,
-    ) -> Option<(CommandId, Digest32, Digest32)> {
-        decision.entries.values().find_map(|e| {
-            let selected = e.admission?;
-            let held = match table.record(&e.command) {
-                Some(r) if r.phase >= Phase::Commit => r.payload?,
-                Some(_) => return None,
-                None if table.phase_of(&e.command) == Some(Phase::Executed) => {
-                    payloads.get(&e.command)?.admission_digest()
-                }
-                None => return None,
-            };
-            (held != selected).then_some((e.command, held, selected))
-        })
-    }
-
-    /// A dependency of a selected entry that the selection does not carry
-    /// and this replica has not committed (task-d05).
-    ///
-    /// The premise: a reporter that adopted an entry held its
-    /// dependencies at ACCEPT or beyond, so a dependency no majority
-    /// report names is one every such reporter executed and forgot. A
-    /// replica without it committed cannot get it from this selection,
-    /// and cannot execute past it.
-    ///
-    /// A reporter can also hold an entry through a durable Sync it has
-    /// not finished installing, whose entry waits on a command that Sync
-    /// re-proposes and this reporter never received (task-d119's way
-    /// (2), seed 147). Its report names the entry and not the command, so
-    /// the premise breaks: the dependency may be one no voter executed.
-    /// The selection is refused all the same, and nothing is bound. That
-    /// is what keeps a fast decision chained behind such an entry from
-    /// being re-proposed under other dependencies (the known-gap test in
-    /// `recovery.rs`); its cost is a stall, since this replica does not
-    /// campaign again this boot and no catch-up brings a command no
-    /// voter executed.
-    ///
-    /// Where task-d121's rule is on, a selection made once task-d120's
-    /// wait has passed carries such a dependency of an entry below COMMIT
-    /// as a nothing re-proposal instead, and finds no gap here: design
-    /// Section 4.9 argues why no ballot decided it. It doesn't where the
-    /// order check dropped a possible-fast candidate it couldn't rule out
-    /// (condition 5), which is the case above, so the give-up still keeps
-    /// that decision. That argument does not hold for a dependency of a
-    /// COMMIT entry, which was decided with the entry: the rule never
-    /// decides one as nothing (`decide_nothing`, task-d125), so it reaches
-    /// this check and is refused here.
-    ///
-    /// Each link of an entry to a dependency `d` the selection does not
-    /// carry as an entry (task-d125):
-    /// - this replica committed or executed `d`: no gap, whatever the
-    ///   entry's phase. `d` keeps the dependencies it was decided with,
-    ///   and the leader does not propose it again;
-    /// - the entry is below COMMIT (an ACCEPT at or below the source):
-    ///   a re-proposal of `d` stands in for it (task-d33), since the
-    ///   entry is undecided too. Design Section 4.9 keeps one residual
-    ///   here: a `d` decided and forgotten by every reporter that held it
-    ///   committed, named only by such an uncommitted acceptance, is
-    ///   re-proposed and decided a second time;
-    /// - the entry is at COMMIT: a re-proposal does not stand in. The
-    ///   entry's dependencies were decided with it (`phase.rs`), so a `d`
-    ///   the selection only re-proposes was decided, and executed and
-    ///   forgotten by the reporters that held it: proposed again, it is
-    ///   decided a second time, under whatever dependencies this leader
-    ///   chains it after (seeds 19/3/507 and 19/3/2564). The selection is
-    ///   refused as `Behind` and counted
-    ///   ([`Follower::reproposed_commit_dependency_refusals`]); a voter
-    ///   that executed `d` carries it at COMMIT from its row.
-    fn selection_gap(table: &CommandTable, decision: &SyncDecision) -> Option<CommandId> {
-        decision
-            .entries
-            .values()
-            .flat_map(|e| e.deps.iter().map(move |d| (e.phase, d)))
-            .find(|(phase, d)| {
-                !decision.entries.contains_key(d)
-                    && (*phase >= Phase::Commit || !decision.reproposed.contains(d))
-                    && table.phase_of(d) < Some(Phase::Commit)
-            })
-            .map(|(_, d)| *d)
-    }
-
     /// Whether `missing` is a dependency of a COMMIT entry of `decision`
     /// that `decision` only re-proposes: the gap task-d125 adds.
     fn reproposed_commit_dependency(decision: &SyncDecision, missing: &CommandId) -> bool {
@@ -4081,14 +3863,16 @@ impl Follower {
             .into_iter()
             .flat_map(move |(a, d)| {
                 a.iter()
-                    .filter(move |c| Self::still_awaited(table, payloads, d, c))
+                    .filter(move |c| binding::is_lacking(table, payloads, d, c))
                     .copied()
             })
-            .chain(
-                whole
-                    .into_iter()
-                    .flat_map(move |d| Self::selection_missing(table, payloads, d)),
-            )
+            .chain(whole.into_iter().flat_map(move |d| {
+                d.entries
+                    .keys()
+                    .chain(d.reproposed.iter())
+                    .filter(move |c| binding::is_lacking(table, payloads, d, c))
+                    .copied()
+            }))
             .inspect(|_| {
                 #[cfg(test)]
                 self.selection_read.set(self.selection_read.get() + 1);
@@ -7715,7 +7499,7 @@ impl Follower {
                     c.supply_moved();
                     let (table, payloads) = (&self.table, &self.history.payloads);
                     c.settle_awaited(Some(&command), |d, x| {
-                        Self::still_awaited(table, payloads, d, x)
+                        binding::is_lacking(table, payloads, d, x)
                     });
                     out.extend(self.advance_campaign());
                 }
@@ -8119,22 +7903,6 @@ impl Follower {
     }
 }
 
-/// Why a candidate gives its campaign up at binding
-/// ([`Follower::refusal`]).
-enum CampaignRefusal {
-    /// A dependency the selection does not carry and this replica has
-    /// not committed (task-d05).
-    Behind(CommandId),
-    /// A command this replica decided under other facts (task-d14).
-    Conflict {
-        command: CommandId,
-        held: Digest32,
-        selected: Digest32,
-    },
-    /// A dependency cycle among the selected entries (task-d21).
-    Cycle(Vec<CommandId>),
-}
-
 /// A candidate's own decisions, from its table (task-d71), and what it
 /// executed them with: its records while it holds them, then its durable
 /// ledger, then the rows the runtime read (task-d77).
@@ -8474,7 +8242,7 @@ mod tests {
             nothing: Default::default(),
         };
         let refusal = |table: &CommandTable, phase: Phase| {
-            Follower::refusal(table, &BTreeMap::new(), &selection(phase), true)
+            binding::refusal(table, &BTreeMap::new(), &selection(phase), true)
         };
         for holding in [Some(Phase::PreAccept), Some(Phase::Accept), None] {
             assert!(

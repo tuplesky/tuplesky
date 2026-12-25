@@ -786,6 +786,17 @@ executed_here = "table.inv()"
 preaccepted_here = "table.inv()"
 
 [[trust]]
+file = "crates/coord-consensus/src/follower/binding.rs"
+kind = "precondition"
+why = "the invariant of the table, and that the ordered collections are ones the standard library made"
+
+[trust.requires]
+holds_nothing = "table.inv()"
+is_lacking = "table.inv(), btree_map_inv(payloads), btree_map_inv(&decision.entries), btree_set_inv(&decision.nothing)"
+lacking = "table.inv(), btree_map_inv(payloads), btree_map_inv(&decision.entries), btree_set_inv(&decision.reproposed), btree_set_inv(&decision.nothing)"
+refusal = "table.inv(), btree_map_inv(payloads), btree_map_inv(&decision.entries), btree_set_inv(&decision.reproposed)"
+
+[[trust]]
 file = "crates/coord-consensus/src/follower/install.rs"
 kind = "precondition"
 why = "the invariants of the table, the ledger and the history, that the ordered collections are ones the standard library made, and that the table holds fewer records than a u32 counts, which its capacity and the bound of a Sync give; beside them, the commands held are those that `carry_commits` returned, each once and committed here, and those released are what `released` returned"

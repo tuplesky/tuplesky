@@ -38,6 +38,7 @@ bounded checks beside them, with Kani, are in [kani.md](kani.md).
 | [`catch_up/proof.rs`](../crates/coord-consensus/src/catch_up/proof.rs) | What is pulled from a donor is bounded, compared, and runs in the donor's order. |
 | [`summary/pages/proof.rs`](../crates/coord-consensus/src/summary/pages/proof.rs) | A recovery report cut into pages and put together again is the report that was cut. |
 | [`campaign/proof.rs`](../crates/coord-consensus/src/campaign/proof.rs) | Which reports a candidate counts, when it may decide a command as nothing, and that it decides once. |
+| [`follower/binding/proof.rs`](../crates/coord-consensus/src/follower/binding/proof.rs) | What a candidate refuses to bind, and that what it binds loses no slow decision. |
 
 ## What is proved of the identifiers
 
@@ -299,8 +300,8 @@ of the entries.
   that the selection takes does, whether or not that copy has the payload: a
   Sync can name the facts before the payload arrives. Without an entry, the
   candidate executed the command, or a COMMIT entry waits on it and the
-  selection may propose it again, which is the case `Follower::selection_gap`
-  refuses as behind.
+  selection may propose it again. The candidate refuses to bind that one
+  (`theorem_a_slow_decision_is_bound`, below).
 
 The theorem assumes what the replicas leave in the reports
 (`SlowDecision::recorded`, `H(reports)` for one slow decision; design Section
@@ -329,11 +330,10 @@ those, and `selection_gap`'s refusal is all that keeps them from being decided
 again. Proving that every history meets the premise is task-d139's and
 task-d142's.
 
-Not covered: that `selection_gap` refuses the fourth case, and that the Sync
-installed is the selection. Nor is anything assumed of two steps, so that the
-theorem holds whatever they answer: whether two entries would follow one gap
-unordered, and what is counted. `supplied`, which the candidate also asks before
-a nothing, is not in the contract.
+Not covered: that the Sync installed is the selection. Nor is anything assumed
+of two steps, so that the theorem holds whatever they answer: whether two
+entries would follow one gap unordered, and what is counted. `supplied`, which
+the candidate also asks before a nothing, is not in the contract.
 
 ## What is proved of the possible fast decisions
 
@@ -674,15 +674,41 @@ them, binds the selection durably and publishes it. What it holds is in two stru
 Not covered:
 
 - **How `Campaign` and `Follower` put these together**: that `Campaign` hands the
-  reports it read to the selection, and tries again when one more could be whole; that
-  the follower binds a selection only once it holds every payload, submits the row
-  under the barrier it names, and publishes what it bound.
+  reports it read to the selection, and tries again when one more could be whole; and
+  that the follower submits the row under the barrier it names, and publishes what it
+  bound.
 - **One decision across a restart.** `Choice::resumed` starts from what was bound. That
   the row read is the one written, and that a replica doesn't start another campaign
   for a ballot it promised itself, is not said here.
 - **The cached reports.** A selection may use the reports that the count of answers
   read. They are of voters that promised, which is all that the contract asks.
 - **The digests**, and the counters of what a selection dropped.
+
+## What is proved of what a candidate binds
+
+Before a candidate binds its selection it reads it against its own table and payloads
+(`follower/binding.rs`).
+
+- **No slow decision is lost** (`theorem_a_slow_decision_is_bound`, S2). A selection
+  that it doesn't refuse carries the decision as it was made, or the candidate executed
+  the command or holds it decided. That closes the case that
+  `theorem_a_slow_decision_survives` leaves open: a decision that a COMMIT entry waits
+  on and that the selection would propose again. The premises are those of that theorem.
+- **Why one is refused** (`refuses`). A dependency of an entry is no entry and isn't
+  decided here, and proposing it again stands in for it only if the entry is below
+  COMMIT. Or an entry names other facts than its command was decided under here, as far
+  as they are still known. Or the entries wait on each other. A selection is refused for
+  one of these and for nothing else.
+- **What it binds it can propose** (`theorem_what_is_bound_can_be_proposed`). If it lacks
+  nothing (`lacks`), then each command of the selection executed here, or is a nothing, or
+  has its payload here and a record under the facts that the selection names.
+
+Not covered:
+
+- **How `Follower` puts these together**: that it asks all of this in the step in which
+  it binds, except for the order, which rests on the selection alone and is asked once;
+  and that a refused campaign binds nothing.
+- **That the payload held is of the record's facts**, which is proved with a submission.
 
 ## What is proved of a change of leader
 
@@ -756,7 +782,7 @@ A follower:
 Not covered:
 
 - **That a selection meets the premises.** These are the system proof's (task-d142):
-  what `selection_gap` refuses; that the entries of an acyclic selection of real reports
+  that the entries of an acyclic selection of real reports
   that follow the same re-proposed command last are in one order; that a COMMIT entry's
   dependencies are at COMMIT; and that a selection gives what a replica holds committed
   the dependencies and facts of that decision, and names them. `admission_conflict` compares
