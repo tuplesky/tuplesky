@@ -92,6 +92,8 @@ measured = [
     { file = "crates/coord-consensus/src/nothing/proof.rs" },
     { file = "crates/coord-consensus/src/leader/takeover.rs" },
     { file = "crates/coord-consensus/src/leader/takeover/proof.rs" },
+    { file = "crates/coord-consensus/src/follower/binding.rs" },
+    { file = "crates/coord-consensus/src/follower/binding/proof.rs" },
     { file = "crates/coord-consensus/src/follower/install.rs" },
     { file = "crates/coord-consensus/src/follower/install/proof.rs" },
     { file = "crates/coord-journal-api/src/frontier.rs", unproved = ["CheckpointPointerV1", "select_recovery_pointer", "AppliedFrontier"] },
@@ -6393,3 +6395,120 @@ file = "leader/release.rs"
 old = "                if !speculation.released(&c) {\n"
 new = "                if !speculation.released(&c) || seqnum == *from {\n"
 fails = ["leader::release::release_ready"]
+
+[[mutant]]
+name = "bind-past-a-reproposed-prerequisite"
+what = "a proposal of a command again stands in for a dependency of a COMMIT entry (task-d125)"
+crate = "coord-consensus"
+file = "follower/binding.rs"
+old = "(entry.phase >= Phase::Commit || !decision.reproposed.contains(d))"
+new = "!decision.reproposed.contains(d)"
+fails = ["follower::binding::selection_gap"]
+
+[[mutant]]
+name = "bind-behind-every-proposal-again"
+what = "an entry below COMMIT is a gap though its dependency is proposed again (task-d33)"
+crate = "coord-consensus"
+file = "follower/binding.rs"
+old = "(entry.phase >= Phase::Commit || !decision.reproposed.contains(d))"
+new = "true"
+fails = ["follower::binding::selection_gap"]
+
+[[mutant]]
+name = "bind-past-what-is-only-accepted"
+what = "a dependency that is accepted here, not committed, is no gap (task-d05)"
+crate = "coord-consensus"
+file = "follower/binding.rs"
+old = "&& !super::install::has_reached(table, d, Phase::Commit)"
+new = "&& !super::install::has_reached(table, d, Phase::Accept)"
+fails = ["follower::binding::selection_gap"]
+
+[[mutant]]
+name = "bind-behind-what-is-decided-here"
+what = "a dependency committed here and not yet executed is a gap"
+crate = "coord-consensus"
+file = "follower/binding.rs"
+old = "&& !super::install::has_reached(table, d, Phase::Commit)"
+new = "&& !super::install::has_reached(table, d, Phase::Executed)"
+fails = ["follower::binding::selection_gap"]
+
+[[mutant]]
+name = "bind-against-a-decision-here"
+what = "a selection that names other facts than a command was decided under here is bound (task-d14)"
+crate = "coord-consensus"
+file = "follower/binding.rs"
+old = "if held != selected {"
+new = "if held != selected && false {"
+fails = ["follower::binding::admission_conflict"]
+
+[[mutant]]
+name = "bind-conflicts-with-an-acceptance"
+what = "facts accepted here, not decided, refuse the selection for good"
+crate = "coord-consensus"
+file = "follower/binding.rs"
+old = "            if record.phase >= Phase::Commit {\n                record.payload"
+new = "            if record.phase >= Phase::Accept {\n                record.payload"
+fails = ["follower::binding::decided_facts"]
+
+[[mutant]]
+name = "bind-forgets-a-retired-decision"
+what = "the payload row of a retired command is not read for its facts"
+crate = "coord-consensus"
+file = "follower/binding.rs"
+old = "            table.phase_of(command)?;\n"
+new = "            table.record(command)?;\n"
+fails = ["follower::binding::decided_facts"]
+
+[[mutant]]
+name = "bind-a-cycle"
+what = "a selection whose entries wait on each other is bound (task-d21)"
+crate = "coord-consensus"
+file = "follower/binding.rs"
+old = "return Some(CampaignRefusal::Cycle(cycle));"
+new = "let _ = cycle;"
+fails = ["follower::binding::refusal"]
+
+[[mutant]]
+name = "bind-past-a-gap"
+what = "a gap is found and not told"
+crate = "coord-consensus"
+file = "follower/binding.rs"
+old = "return Some(CampaignRefusal::Behind(missing));"
+new = "let _ = missing;"
+fails = ["follower::binding::refusal"]
+
+[[mutant]]
+name = "bind-with-the-record-alone"
+what = "a record whose payload is lost lacks nothing, so the re-proposal rests on no payload row (task-d90)"
+crate = "coord-consensus"
+file = "follower/binding.rs"
+old = "        && !payloads.contains_key(command)\n"
+new = "        && !payloads.contains_key(command) && false\n"
+fails = ["follower::binding::is_lacking"]
+
+[[mutant]]
+name = "bind-under-the-facts-held-here"
+what = "a record held under other facts than the selection names is not rebound first (task-d14)"
+crate = "coord-consensus"
+file = "follower/binding.rs"
+old = "!is_nothing(&named) && held != named"
+new = "false"
+fails = ["follower::binding::is_lacking"]
+
+[[mutant]]
+name = "bind-waits-for-the-payload-of-a-nothing"
+what = "a command that the selection has as nothing is waited for (task-d121)"
+crate = "coord-consensus"
+file = "follower/binding.rs"
+old = "        Some(named) => is_nothing(&named),\n"
+new = "        Some(_) => false,\n"
+fails = ["follower::binding::needs_no_payload"]
+
+[[mutant]]
+name = "bind-without-what-is-proposed-again"
+what = "what the selection proposes again is not asked for"
+crate = "coord-consensus"
+file = "follower/binding.rs"
+old = "    for command in reproposed {\n        #[cfg(verus_keep_ghost)]\n        proof! {\n            lemma_take_one(again, iter.index());\n        }\n        if is_lacking(table, payloads, decision, command) {"
+new = "    for command in reproposed {\n        #[cfg(verus_keep_ghost)]\n        proof! {\n            lemma_take_one(again, iter.index());\n        }\n        if false {"
+fails = ["follower::binding::lacking"]

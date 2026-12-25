@@ -3248,6 +3248,12 @@ Another 1,266 lines in the same files, 19%, are not proved and don't need to be:
 - **Two stops stay, on purpose.** A row that doesn't fit its envelope can't be written and can't be left out. Twenty calls said that it fits, and now one function does. A test makes the largest rows there can be: a request of 2 MiB over 128 operations with everything an admission attests, and rows that name ten times as many commands as a report may hold. The other is a barrier taken while a proposal frame's batch is open, which would put batches in the journal out of order (#290's review).
 - **Not looked at.** Sums that overflow stop a release build too. And proved code keeps the few `.expect(` calls that its proofs show unreachable.
 
+**What a candidate binds (Dec 25).** What a candidate checks of its selection before it binds it is in `follower/binding.rs`. task-d138 left it to this task.
+- **No slow decision is lost.** A selection that is bound carries the decision as it was made, or the candidate executed the command or holds it decided. What `theorem_a_slow_decision_survives` leaves open, a decision that a COMMIT entry waits on and the selection would propose again, is refused.
+- **What is bound can be proposed**: of every command that hasn't executed and isn't a nothing, the payload is here and the record is under the facts that the selection names.
+- **One function where there were two.** What a selection lacks was computed for all of its commands in one place and for one command in another.
+- **Size.** 414 lines of proof for 163 lines of code, 2.5 to one.
+
 **Review boundary:** Ring 2. No change to messages or rows, nor to what the machines emit beyond the fixes above.
 
 <a id="task-d140"></a>
