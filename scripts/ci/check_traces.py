@@ -40,12 +40,17 @@ SETS = ("pr", "weekly")
 COMMANDS = 4
 
 
+def parse_stats(text: object) -> dict[str, int]:
+    """Every whole number in the simulator's `Stats` as Rust prints it."""
+    return {name: int(value) for name, value in re.findall(r"\b(\w+): (\d+)\b", str(text or ""))}
+
+
 def counters(end: dict) -> dict[str, int]:
     """The run's counters: the end line's own, and every whole number in its
-    ``stats`` (the simulator's `Stats` as Rust prints it)."""
+    ``stats``."""
     found = {k: int(v) for k, v in end.items() if isinstance(v, (int, bool))}
-    for name, value in re.findall(r"\b(\w+): (\d+)\b", str(end.get("stats", ""))):
-        found.setdefault(name, int(value))
+    for name, value in parse_stats(end.get("stats")).items():
+        found.setdefault(name, value)
     return found
 
 
@@ -53,13 +58,12 @@ def fault_counters(end: dict) -> dict[str, int]:
     """The counters as the faults stopped (``faults``, the same `Stats`):
     healing restarts every node, so a crash or a campaign counted at the end
     can be healing's alone (Astra on #456). None without that field."""
-    return {name: int(value) for name, value in re.findall(r"\b(\w+): (\d+)\b", str(end.get("faults", "")))}
+    return parse_stats(end.get("faults"))
 
 
-def quiet(row: dict, end: dict) -> list[str]:
-    """The counters of ``fired`` that were not above zero as the faults
-    stopped."""
-    seen = fault_counters(end)
+def quiet(row: dict, seen: dict[str, int]) -> list[str]:
+    """The counters of ``fired`` that were not above zero in ``seen``, the
+    counters as the faults stopped."""
     return [c for c in row["fired"] if seen.get(c, 0) <= 0]
 
 
@@ -141,7 +145,7 @@ def check_row(row: dict, seed: int, minutes: int, work: Path) -> bool:
     outcome, said = replay(out, minutes)
     trace = sim_trace.Trace(out)
     seen = fault_counters(trace.end or {})
-    silent = quiet(row, trace.end or {})
+    silent = quiet(row, seen)
     took = time.monotonic() - started
     shown = ", ".join(f"{c} {seen.get(c, 0)}" for c in row["fired"])
     if outcome != "behaviour":

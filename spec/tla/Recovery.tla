@@ -308,8 +308,18 @@ VARIABLES
     \* yet, the leader's own proposal from its pre-acceptance on: the
     \* ballot, and the record and path a crash goes back to (task-d135,
     \* protocol_sim's rows 18, 22 and 23).
-    \* @type: Int -> (Int -> {on: Bool, b: Int, r: {ph: Int, deps: Set(Int), bal: Int}, p: Seq(Int)});
+    \* With `lag`, the leader's own proposal whose guard failed when it was
+    \* built (a prerequisite below ACCEPT): its batch holds the record at
+    \* PRE-ACCEPT alone. One whose guard passed carries its acceptance, so
+    \* there is no durable PRE-ACCEPT in between (Astra on #456, round 2).
+    \* @type: Int -> (Int -> {on: Bool, b: Int, r: {ph: Int, deps: Set(Int), bal: Int}, p: Seq(Int), lag: Bool});
     unack,
+    \* With "fast" and storage, the commands whose proposal batch at b is
+    \* durable: the leader's sends of b's proposal wait for it, and early
+    \* readiness with it, whether or not the batch carried the leader's
+    \* acceptance (`Leader`'s proposal barrier; Astra on #456, round 2).
+    \* @type: Int -> Set(Int);
+    pdone,
     \* Env's "wipe" (part 6): each voter's store generation (a wipe makes
     \* a new store under the same identity); the peer store's rows, the
     \* store v recorded for w (-1: no row); and the stores a ballot's
@@ -346,7 +356,7 @@ VARIABLES
     rprop
 
 wipeVars == <<gen, peerRow, counted, comRow, rowDue>>
-fastVars == <<rpath, plog, ktail, ppath, pseq, facks, fastd, epath, priorPath, cwin, due, unack>>
+fastVars == <<rpath, plog, ktail, ppath, pseq, facks, fastd, epath, priorPath, cwin, due, unack, pdone>>
 envVars == <<dur, seen, deposed, sentEarly, ready, caught, prior, rep, fastVars, wipeVars, rd, rprop>>
 
 vars == <<rec, exec, row, prom, sync, copyKind, copyDeps, pending, propd, pdeps,
@@ -371,7 +381,7 @@ NoRec == [ph |-> NONE, deps |-> {}, bal |-> 0]
 \* its search small.
 Pends(v) == TRUE
 OwnBatch(v, b, c) == Fast /\ Storage /\ Pends(v)
-NoUnack == [on |-> FALSE, b |-> 0, r |-> NoRec, p |-> <<>>]
+NoUnack == [on |-> FALSE, b |-> 0, r |-> NoRec, p |-> <<>>, lag |-> FALSE]
 Unacked(v, c) == unack[v][c].on /\ rec[v][c].bal = unack[v][c].b
 \* A report waits until every batch v wrote before it is durable
 \* (`report_cut` names outstanding adoptions, and `deliver_due_report`
@@ -477,6 +487,7 @@ Init ==
     /\ cwin = [v \in Voters |-> NoWindow]
     /\ due = [v \in Voters |-> -1]
     /\ unack = [v \in Voters |-> [c \in Cmds |-> NoUnack]]
+    /\ pdone = [b \in Ballots |-> {}]
     /\ gen = [v \in Voters |-> 0]
     /\ peerRow = [v \in Voters |-> [w \in Voters |-> -1]]
     /\ counted = [b \in Ballots |-> [w \in Voters |-> -1]]
@@ -512,6 +523,9 @@ Reached(v, b, c) ==
     \/ v = LeaderOf(b) /\ b \notin deposed
     \/ /\ v # LeaderOf(b)
        /\ \/ LeaderOf(b) \in accepted[b][c]
+          \* With "fast": the leader's proposal batch durable, with its
+          \* acceptance or before it (Astra on #456, round 2).
+          \/ c \in pdone[b]
           \/ c \in sentEarly[b] /\ SendsEarlyTo(b, v)
 
 \* Whether a voter may learn that b's proposal of c committed. With
@@ -558,11 +572,25 @@ Propose(c) ==
         \* With "fast" the leader initializes c on its key log: its record
         \* at PRE-ACCEPT, and the path the proposal carries.
         /\ IF Fast
-           THEN LET h == KeyHead(l) \o <<c>> IN
+           THEN LET h == KeyHead(l) \o <<c>>
+                    \* guard_accept at the leader as the proposal is built:
+                    \* a prerequisite the leader proposed itself and is to
+                    \* accept with it (its guard passed) counts as accepted.
+                    ok == \A d \in tail[b] : \/ rec[l][d].ph >= ACC \/ d \in ExecSet(l)
+                                            \/ /\ Unacked(l, d) /\ ~unack[l][d].lag
+                                               /\ rec[l][d].ph = PRE /\ d \in propd[b]
+                    held == Fast /\ Storage /\ (OwnBatch(l, b, c) \/ ok)
+                IN
                 /\ rec' = [rec EXCEPT ![l][c] = [ph |-> PRE, deps |-> tail[b], bal |-> b]]
-                /\ unack' = IF OwnBatch(l, b, c)
-                            THEN [unack EXCEPT ![l][c] = [on |-> TRUE, b |-> b, r |-> NoRec, p |-> <<>>]]
+                \* Held in memory until its batch is durable; with its guard
+                \* passed, until the leader's acceptance (`Accept`) too.
+                /\ unack' = IF held
+                            THEN [unack EXCEPT ![l][c] = [on |-> TRUE, b |-> b, r |-> NoRec, p |-> <<>>, lag |-> ~ok]]
                             ELSE unack
+                \* A batch durable at once holds the proposal at PRE-ACCEPT
+                \* when the guard failed.
+                /\ pdone' = IF Fast /\ Storage /\ ~held THEN [pdone EXCEPT ![b] = @ \cup {c}] ELSE pdone
+                /\ ready' = IF Early /\ Fast /\ Storage /\ ~held THEN ready \cup {b} ELSE ready
                 /\ rpath' = [rpath EXCEPT ![l][c] = h]
                 /\ plog' = [plog EXCEPT ![l].pending = Append(@, c)]
                 /\ ktail' = [ktail EXCEPT ![l] = {c}]
@@ -575,11 +603,11 @@ Propose(c) ==
                                   /\ rec[w][c].ph = PRE /\ rec[w][c].bal = b
                                   /\ (rec[w][c].deps = tail[b] \/ ~Fix("d34"))
                                   /\ rpath[w][c] = h}]
-           ELSE UNCHANGED <<rec, rpath, plog, ktail, ppath, pseq, facks, unack>>
+           ELSE UNCHANGED <<rec, rpath, plog, ktail, ppath, pseq, facks, unack, pdone, ready>>
         /\ UNCHANGED <<exec, row, prom, sync, copyKind, copyDeps, pending, pnothing,
                        accepted, bound, kind, edeps, reporters, cut, restarts,
                        commitLinkRefusals, incompatible,
-                       dur, seen, deposed, ready, caught, prior, rep, fastd, epath, priorPath, cwin, due, wipeVars, rd>>
+                       dur, seen, deposed, caught, prior, rep, fastd, epath, priorPath, cwin, due, wipeVars, rd>>
 
 \* An entry of v's Sync over a commit it holds in memory, not executed
 \* there (`rowDue`): installing leaves the record as it is, and the
@@ -633,10 +661,15 @@ Accept(v, b, c) ==
     \* its batch is durable (`AcceptDurable`).
     /\ accepted' = IF OwnBatch(v, b, c) THEN accepted
                    ELSE [accepted EXCEPT ![b][c] = @ \cup {v}]
-    /\ unack' = IF OwnBatch(v, b, c) /\ ~Unacked(v, c)
-                THEN [unack EXCEPT ![v][c] = [on |-> TRUE, b |-> b, r |-> rec[v][c], p |-> rpath[v][c]]]
-                ELSE unack
+    /\ unack' = IF OwnBatch(v, b, c)
+                THEN IF Unacked(v, c) THEN unack
+                     ELSE [unack EXCEPT ![v][c] = [on |-> TRUE, b |-> b, r |-> rec[v][c], p |-> rpath[v][c], lag |-> FALSE]]
+                \* Durable at once: the leader's proposal, held for its
+                \* acceptance, with it.
+                ELSE [unack EXCEPT ![v][c] = NoUnack]
     /\ ready' = IF Early /\ v = LeaderOf(b) /\ ~OwnBatch(v, b, c) THEN ready \cup {b} ELSE ready
+    /\ pdone' = IF Fast /\ Storage /\ v = LeaderOf(b) /\ ~OwnBatch(v, b, c)
+                THEN [pdone EXCEPT ![b] = @ \cup {c}] ELSE pdone
     \* The record takes the leader's path, and the key log the leader's
     \* order (`CommandTable::adopt`, `PathLog::sync`).
     /\ IF Fast
@@ -672,7 +705,7 @@ Commit(v, b, c) ==
                    pnothing, accepted, bound, kind, edeps, reporters, cut, tail, submitted,
                    restarts, commitLinkRefusals, incompatible,
                    dur, seen, deposed, sentEarly, ready, caught, prior, rep,
-                   rpath, plog, ktail, ppath, pseq, facks, fastd, epath, priorPath, cwin, unack, due, wipeVars, rd, rprop>>
+                   rpath, plog, ktail, ppath, pseq, facks, fastd, epath, priorPath, cwin, unack, pdone, due, wipeVars, rd, rprop>>
 
 \* Env's "fast": a follower synchronized at b pre-accepts b's new command
 \* c when its payload arrives, on its own key log: depending on its key's
@@ -714,7 +747,7 @@ PreAccept(v, b, c) ==
                    pnothing, accepted, bound, kind, edeps, reporters, cut, tail, submitted,
                    restarts, commitLinkRefusals, incompatible,
                    dur, seen, deposed, sentEarly, ready, caught, prior, rep,
-                   ppath, pseq, fastd, epath, priorPath, cwin, unack, due, wipeVars, rd, rprop>>
+                   ppath, pseq, fastd, epath, priorPath, cwin, unack, pdone, due, wipeVars, rd, rprop>>
 
 \* b's leader, still leading b, learns c decided fast: the fast set's
 \* acknowledgements alike with its proposal, its own counted, make the
@@ -730,7 +763,7 @@ FastCommit(b, c) ==
                    pnothing, accepted, bound, kind, edeps, reporters, cut, tail, submitted,
                    restarts, commitLinkRefusals, incompatible,
                    dur, seen, deposed, sentEarly, ready, caught, prior, rep,
-                   rpath, plog, ktail, ppath, pseq, facks, epath, priorPath, cwin, unack, due, wipeVars, rd, rprop>>
+                   rpath, plog, ktail, ppath, pseq, facks, epath, priorPath, cwin, unack, pdone, due, wipeVars, rd, rprop>>
 
 \* The released order: v's executed order once it is longer than any
 \* before it (a re-execution after a crash re-releases what was seen).
@@ -761,20 +794,23 @@ Execute(v, c) ==
 \* With "fast" and storage: v's batch with its acceptance of c at b
 \* becomes durable, the leader's proposal batch while it still leads b,
 \* and the acceptance counts. The leader's proposal batch can be durable
-\* while its record is still at PRE-ACCEPT (a prerequisite lags): the
-\* record is then durable, and nothing counts yet (Astra on #456).
+\* while its record is still at PRE-ACCEPT, where the guard failed as the
+\* proposal was built (`lag`): the record is then durable, its sends go,
+\* and nothing counts yet (Astra on #456, rounds 1 and 2).
 AcceptDurable(v, b, c) ==
     /\ Fast /\ Storage
     /\ c \in propd[b]
     /\ v \notin accepted[b][c]
     /\ Unacked(v, c) /\ unack[v][c].b = b
-    /\ rec[v][c].ph >= ACC \/ (rec[v][c].ph = PRE /\ v = LeaderOf(b))
+    /\ rec[v][c].ph >= ACC \/ (rec[v][c].ph = PRE /\ v = LeaderOf(b) /\ unack[v][c].lag)
     /\ v = LeaderOf(b) => b \notin deposed
     /\ accepted' = IF rec[v][c].ph >= ACC THEN [accepted EXCEPT ![b][c] = @ \cup {v}]
                    ELSE accepted
     /\ unack' = [unack EXCEPT ![v][c] = NoUnack]
     \* A proposal batch of the leadership durable (`early_ready`).
-    /\ ready' = IF Early /\ v = LeaderOf(b) /\ rec[v][c].ph >= ACC THEN ready \cup {b} ELSE ready
+    /\ ready' = IF Early /\ v = LeaderOf(b) THEN ready \cup {b} ELSE ready
+    \* The leader's proposal batch: its sends go now (`Reached`).
+    /\ pdone' = IF v = LeaderOf(b) THEN [pdone EXCEPT ![b] = @ \cup {c}] ELSE pdone
     \* The Sync rows queued before it are written (FIFO; a row made ready
     \* since the acceptance is taken as written too: the model keeps no
     \* mark of when a row was queued).
@@ -867,7 +903,7 @@ CatchUpStep(v, w) ==
     /\ UNCHANGED <<prom, sync, copyKind, copyDeps, propd, pdeps, pnothing, accepted,
                    bound, kind, edeps, reporters, cut, tail, submitted, restarts,
                    commitLinkRefusals, incompatible, deposed, sentEarly, ready, rep,
-                   plog, ppath, pseq, facks, fastd, epath, due, wipeVars, rd, rprop>>
+                   plog, ppath, pseq, facks, fastd, epath, due, pdone, wipeVars, rd, rprop>>
 
 \* With "fast" and storage: v's catch-up window batch becomes durable, all
 \* its commands' dependency and payload rows at once (one `PersistBatch`
@@ -879,7 +915,7 @@ WindowDurable(v) ==
                    pnothing, accepted, bound, kind, edeps, reporters, cut, tail, submitted,
                    restarts, commitLinkRefusals, incompatible, dur, seen, deposed, sentEarly,
                    ready, caught, prior, rep, rpath, plog, ktail, ppath, pseq, facks, fastd,
-                   epath, priorPath, due, unack, wipeVars, rd, rprop>>
+                   epath, priorPath, due, unack, pdone, wipeVars, rd, rprop>>
 
 \* A phase a report names as undecided, which a Sync that does not name the
 \* command releases (task-d24): one rule for the live rows, the rows a
@@ -1032,7 +1068,7 @@ RestartKeeping(v, k) ==
     /\ UNCHANGED <<prom, sync, copyKind, copyDeps, propd, pdeps,
                    pnothing, accepted, bound, kind, edeps, reporters, tail, submitted,
                    commitLinkRefusals, incompatible, seen, sentEarly, ready,
-                   ppath, pseq, facks, fastd, epath, gen, peerRow, counted, rd, rprop>>
+                   ppath, pseq, facks, fastd, epath, pdone, gen, peerRow, counted, rd, rprop>>
 
 Restart(v) == \E k \in 0..K : RestartKeeping(v, k)
 
@@ -1612,7 +1648,7 @@ Promise(v, cand, b) ==
                    pnothing, accepted, bound, kind, edeps, reporters, tail, submitted,
                    restarts, commitLinkRefusals, incompatible,
                    dur, seen, deposed, sentEarly, ready, caught, prior,
-                   rpath, plog, ktail, ppath, pseq, facks, fastd, epath, priorPath, cwin, unack,
+                   rpath, plog, ktail, ppath, pseq, facks, fastd, epath, priorPath, cwin, unack, pdone,
                    gen, peerRow, counted, rd, rprop>>
 
 \* Env's "payload": v sends the report it owes for b once every batch
@@ -1645,7 +1681,7 @@ Report(v) ==
                    pnothing, accepted, bound, kind, edeps, reporters, tail, submitted,
                    restarts, commitLinkRefusals, incompatible, prom,
                    dur, seen, deposed, sentEarly, ready, caught, prior,
-                   rpath, plog, ktail, ppath, pseq, facks, fastd, epath, priorPath, cwin, unack,
+                   rpath, plog, ktail, ppath, pseq, facks, fastd, epath, priorPath, cwin, unack, pdone,
                    gen, peerRow, counted, rd, rprop>>
 
 \* The candidate selects from the reports of a majority it holds, its own
@@ -1669,7 +1705,7 @@ Select(cand, b, Q) ==
                    ELSE epath
     /\ UNCHANGED <<rec, exec, row, prom, sync, copyKind, copyDeps, pending, accepted, submitted,
                    restarts, dur, seen, deposed, sentEarly, ready, caught, prior,
-                   rpath, plog, ktail, ppath, pseq, facks, fastd, priorPath, cwin, unack, due, wipeVars, rd, rprop>>
+                   rpath, plog, ktail, ppath, pseq, facks, fastd, priorPath, cwin, unack, pdone, due, wipeVars, rd, rprop>>
 
 \* With "fast", a campaign's selection runs the possible-fast rule, and
 \* its entries carry their paths.
@@ -1697,7 +1733,7 @@ CampaignFast(cand, b, Q) ==
     /\ WriteQueued(Q)
     /\ UNCHANGED <<rec, exec, row, sync, copyKind, copyDeps, pending, accepted, submitted,
                    restarts, dur, seen, deposed, sentEarly, ready, caught, prior,
-                   rpath, plog, ktail, ppath, pseq, facks, fastd, priorPath, cwin, unack, due,
+                   rpath, plog, ktail, ppath, pseq, facks, fastd, priorPath, cwin, unack, pdone, due,
                    gen, peerRow, counted, rd, rprop>>
 
 Campaign(cand, b) == \E Q \in SUBSET Voters : CampaignFrom(cand, b, Q) \/ CampaignFast(cand, b, Q)
@@ -1887,7 +1923,7 @@ Install(v, b) ==
     /\ UNCHANGED <<exec, row, pnothing, accepted, bound, edeps,
                    reporters, cut, submitted, restarts, commitLinkRefusals, incompatible,
                    dur, seen, deposed, sentEarly, caught, prior, rep,
-                   ppath, pseq, facks, fastd, epath, priorPath, cwin, unack, due, gen, counted, comRow, rd>>
+                   ppath, pseq, facks, fastd, epath, priorPath, cwin, unack, pdone, due, gen, counted, comRow, rd>>
 
 \* A pending entry installs once its dependencies are at ACCEPT or
 \* executed here (task-d26). An ACCEPT entry's installation is this
@@ -1916,7 +1952,7 @@ InstallEntry(v, c) ==
                    bound, kind, edeps, reporters, cut, tail, submitted, restarts,
                    commitLinkRefusals, incompatible,
                    dur, seen, deposed, sentEarly, ready, caught, prior, rep,
-                   ppath, pseq, facks, fastd, epath, priorPath, cwin, unack, due, gen, peerRow, counted,
+                   ppath, pseq, facks, fastd, epath, priorPath, cwin, unack, pdone, due, gen, peerRow, counted,
                    rowDue, rd, rprop>>
 
 \* Env's "wipe": v's storage is lost and v starts again empty under its

@@ -564,17 +564,33 @@ ReportWaits == step = 6 => 1 \notin bound
 ReportedKept == Done => /\ kind[1][1] = K_ACC /\ rec[1][1].ph = ACC
 
 (***************************************************************************)
-(* The leader's proposal batch durable at PRE-ACCEPT (a prerequisite      *)
-(* lags; `leader.rs`'s proposal durability test): node 0 proposes 1, the  *)
-(* batch is durable before node 0 accepts, and a crash keeps the record   *)
-(* at PRE-ACCEPT, as it does when no batch is held in memory at all       *)
-(* (Astra on #456).                                                        *)
+(* The leader's proposal batch durable at PRE-ACCEPT, where a prerequisite *)
+(* lags (`leader.rs`'s paired proposal durability tests; Astra on #456,   *)
+(* rounds 1 and 2). Node 1 holds command 1's payload at PRE-ACCEPT from   *)
+(* b0, campaigns for b1, re-proposes 1 and proposes 2 over it: 2's guard  *)
+(* fails, so its batch holds it at PRE-ACCEPT alone. That batch is durable *)
+(* (its sends go) and node 1 crashes: 2 comes back at PRE-ACCEPT, and no  *)
+(* acceptance counts (`proposal-durable`). On an empty key the guard       *)
+(* passes and the batch carries the acceptance: there is no durable        *)
+(* PRE-ACCEPT to take (`proposal-guarded` stops there).                    *)
 (***************************************************************************)
 \* @type: Seq({a: Str, v: Int, w: Int, b: Int, c: Int, q: Set(Int)});
 ProposalDurable ==
+    << St("PreAccept", 1, 0, 1),
+       Camp(1, 1, {1, 2}),
+       St("Install", 1, 1, 0),
+       St("Propose", 1, 1, 2),
+       St("Acked", 1, 1, 2),
+       St("Crash", 1, 0, 0) >>
+ProposalKept ==
+    Done => /\ rec[1][2].ph = PRE /\ rec[1][2].bal = 1 /\ rec[1][2].deps = {1}
+            /\ accepted[1][2] = {} /\ 2 \in pdone[1]
+\* @type: Seq({a: Str, v: Int, w: Int, b: Int, c: Int, q: Set(Int)});
+ProposalGuarded ==
     << St("Propose", 0, 0, 1),
        St("Acked", 0, 0, 1),
        St("Crash", 0, 0, 0) >>
-ProposalKept == Done => rec[0][1].ph = PRE /\ 1 \notin accepted[0][1]
+GuardedHeld == step = 2 => /\ rec[0][1].ph = PRE /\ unack[0][1].on /\ ~unack[0][1].lag
+                           /\ accepted[0][1] = {} /\ 1 \notin pdone[0]
 
 ================================================================================

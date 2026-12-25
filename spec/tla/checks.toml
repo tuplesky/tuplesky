@@ -556,6 +556,14 @@ config = "witness/reported-acked.cfg"
 expect = "violates:NotDone"
 
 [[check]]
+name = "proposal-guarded"
+set = "pr"
+tool = "tlc"
+module = "Fast"
+config = "witness/proposal-guarded.cfg"
+expect = "holds"
+
+[[check]]
 name = "proposal-durable"
 set = "pr"
 tool = "tlc"

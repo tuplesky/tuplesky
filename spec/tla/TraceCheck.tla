@@ -175,7 +175,7 @@ TraceView ==
       pnothing, LiveAcc, bound, kind, edeps, reporters, LiveCut, tail, submitted,
       restarts, commitLinkRefusals, incompatible,
       <<dur, seen, deposed, sentEarly, ready, caught, prior, LiveRep,
-        <<rpath, plog, ktail, ppath, pseq, facks, LiveFastd, epath, priorPath, cwin, due, unack>>,
+        <<rpath, plog, ktail, ppath, pseq, facks, LiveFastd, epath, priorPath, cwin, due, unack, pdone>>,
         wipeVars, rd, rprop>>,
       ti, hs, rs>>
 

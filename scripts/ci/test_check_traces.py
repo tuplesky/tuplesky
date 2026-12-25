@@ -28,7 +28,7 @@ class CounterTests(unittest.TestCase):
     def test_faults_are_read_as_they_stopped(self):
         end = {"crashes": 9, "stats": "Stats { crashes: 9 }", "faults": "Stats { crashes: 2, gate_crashes: 1 }"}
         self.assertEqual(ct.fault_counters(end), {"crashes": 2, "gate_crashes": 1})
-        self.assertEqual(ct.quiet(ROW, end), [])
+        self.assertEqual(ct.quiet(ROW, ct.fault_counters(end)), [])
 
     def test_healing_alone_fires_nothing(self):
         # Healing restarts every node: crashes and campaigns at the end,
@@ -37,10 +37,10 @@ class CounterTests(unittest.TestCase):
         end = {"crashes": 3, "campaigns": 2, "healed": True,
                "stats": "Stats { crashes: 3, campaigns: 2, collector_restarts: 0 }",
                "faults": "Stats { crashes: 0, campaigns: 0, collector_restarts: 0 }"}
-        self.assertEqual(ct.quiet(row, end), ["crashes", "campaigns", "collector_restarts"])
+        self.assertEqual(ct.quiet(row, ct.fault_counters(end)), ["crashes", "campaigns", "collector_restarts"])
 
     def test_a_trace_without_its_faults_fires_nothing(self):
-        self.assertEqual(ct.quiet(ROW, {"stats": "Stats { gate_crashes: 1 }"}), ["gate_crashes"])
+        self.assertEqual(ct.quiet(ROW, ct.fault_counters({"stats": "Stats { gate_crashes: 1 }"})), ["gate_crashes"])
 
 
 class TableTests(unittest.TestCase):
