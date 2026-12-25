@@ -300,7 +300,8 @@ of the entries.
   that the selection takes does, whether or not that copy has the payload: a
   Sync can name the facts before the payload arrives. Without an entry, the
   candidate executed the command, or a COMMIT entry waits on it and the
-  selection may propose it again. The candidate refuses to bind that one
+  selection may propose it again. The candidate refuses to bind that one, unless
+  it holds the command at COMMIT or later itself
   (`theorem_a_slow_decision_is_bound`, below).
 
 The theorem assumes what the replicas leave in the reports
@@ -699,12 +700,16 @@ Before a candidate binds its selection it reads it against its own table and pay
   COMMIT. Or an entry names other facts than its command was decided under here, as far
   as they are still known. Or the entries wait on each other. A selection is refused for
   one of these and for nothing else.
-- **What it binds it can propose** (`theorem_what_is_bound_can_be_proposed`). If it lacks
-  nothing (`lacks`), then each command of the selection executed here, or is a nothing, or
-  has its payload here and a record under the facts that the selection names.
+- **What it binds it can propose** (`theorem_what_is_bound_can_be_proposed`). If the
+  selection isn't refused and the candidate lacks nothing (`lacks`), then each command of
+  the selection executed here, or is a nothing, or has its payload here and a record under
+  the facts that the selection names.
 
 Not covered:
 
+- **That what the candidate holds decided is the decision.** Where it binds because it
+  holds the command at COMMIT, the theorem says only that: that its record has the
+  decision's dependencies and facts is the system proof's (task-d142).
 - **How `Follower` puts these together**: that it asks all of this in the step in which
   it binds, except for the order, which rests on the selection alone and is asked once;
   and that a refused campaign binds nothing.

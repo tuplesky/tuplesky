@@ -480,13 +480,9 @@ fn selection_gap(table: &CommandTable, decision: &SyncDecision) -> Option<Comman
                     ==> !lacks_link(table@, *decision, *_command, #[trigger] entry.deps@[i]),
         ))]
         for d in &entry.deps {
-            let decided = match table.phase_of(d) {
-                Some(phase) => phase >= Phase::Commit,
-                None => false,
-            };
             if !decision.entries.contains_key(d)
                 && (entry.phase >= Phase::Commit || !decision.reproposed.contains(d))
-                && !decided
+                && !super::install::has_reached(table, d, Phase::Commit)
             {
                 #[cfg(verus_keep_ghost)]
                 proof! {

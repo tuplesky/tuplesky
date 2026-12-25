@@ -6419,8 +6419,8 @@ name = "bind-past-what-is-only-accepted"
 what = "a dependency that is accepted here, not committed, is no gap (task-d05)"
 crate = "coord-consensus"
 file = "follower/binding.rs"
-old = "Some(phase) => phase >= Phase::Commit,\n                None => false,\n            };\n            if !decision"
-new = "Some(phase) => phase >= Phase::Accept,\n                None => false,\n            };\n            if !decision"
+old = "&& !super::install::has_reached(table, d, Phase::Commit)"
+new = "&& !super::install::has_reached(table, d, Phase::Accept)"
 fails = ["follower::binding::selection_gap"]
 
 [[mutant]]
@@ -6428,8 +6428,8 @@ name = "bind-behind-what-is-decided-here"
 what = "a dependency committed here and not yet executed is a gap"
 crate = "coord-consensus"
 file = "follower/binding.rs"
-old = "Some(phase) => phase >= Phase::Commit,\n                None => false,\n            };\n            if !decision"
-new = "Some(phase) => phase >= Phase::Executed,\n                None => false,\n            };\n            if !decision"
+old = "&& !super::install::has_reached(table, d, Phase::Commit)"
+new = "&& !super::install::has_reached(table, d, Phase::Executed)"
 fails = ["follower::binding::selection_gap"]
 
 [[mutant]]
