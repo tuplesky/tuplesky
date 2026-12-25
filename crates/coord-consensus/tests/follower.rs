@@ -1576,6 +1576,61 @@ fn an_acknowledgement_waits_for_the_payload_row_of_what_it_depends_on() {
     }
 }
 
+/// A payload under other attested facts than the record's is no payload of
+/// it (task-d139): held beside the record, it was what this replica executed
+/// and answered peers with, and nobody accepted the command so. It is taken
+/// only in place of the record's facts, for a proposal that names its own.
+#[test]
+fn a_payload_under_other_facts_is_not_taken_for_a_record_that_lacks_one() {
+    let (c1, (rows, mut payloads)) = durable_admission();
+    let payload = payloads.remove(0).1;
+    let mut other = payload.clone();
+    other.ack_through += 1;
+    let sent = |payload: &PayloadRecordV1| {
+        peer(
+            0,
+            ProtocolMessage::PayloadResponse {
+                command: c1,
+                payload: payload.clone(),
+            },
+        )
+    };
+    let restored = || {
+        let mut g = Follower::recover(
+            config(2),
+            None,
+            rows.clone(),
+            Vec::new(),
+            ExecutionPosition::ZERO,
+        );
+        g.step(boot_event());
+        g
+    };
+    let mut g = restored();
+    let effects = g.step(sent(&other));
+    assert!(persisted(&effects).is_empty(), "written: {effects:?}");
+    assert_eq!(g.payload(&c1), None);
+    assert_eq!(persisted(&g.step(sent(&payload))).len(), 1);
+    assert_eq!(g.payload(&c1), Some(&payload));
+    // The leader proposed it under the other facts: the payload replaces the
+    // record's as it comes, and the proposal is adopted over it.
+    let mut g = restored();
+    let record = g.table().record(&c1).unwrap().clone();
+    let ProtocolMessage::Proposal(mut proposed) =
+        proposal(c1, vec![], 0, record.paths.clone(), record.path)
+    else {
+        panic!()
+    };
+    proposed.admission = other.admission_digest();
+    g.step(peer(0, ProtocolMessage::Proposal(proposed)));
+    assert_eq!(g.held().len(), 1);
+    g.step(sent(&other));
+    assert_eq!(g.payload(&c1), Some(&other));
+    let record = g.table().record(&c1).unwrap();
+    assert_eq!(record.payload, Some(other.admission_digest()));
+    assert_eq!(record.phase, Phase::Accept, "adopted");
+}
+
 /// A decided record is answered from its durable record when the leader
 /// proposes it again (task-d07), and only with its payload row durable
 /// here too (task-d90, point 4): without one the answer was a vote no
@@ -1698,16 +1753,18 @@ fn a_kept_fast_vote_does_not_stand_in_for_an_adoption_that_failed() {
         let payload = payloads.remove(0).1;
         let mut g = Follower::recover(config(1), None, rows, Vec::new(), ExecutionPosition::ZERO);
         g.step(boot_event());
-        let durable = |barrier, seq| {
+        let mut last = 0;
+        let mut durable = |barrier| {
+            last += 1;
             Event::Storage(StorageEvent::JournalDurable {
                 barrier_id: barrier,
-                journal_seq: LocalJournalSeq::new(seq).unwrap(),
+                journal_seq: LocalJournalSeq::new(last).unwrap(),
             })
         };
         let (e2, c2) = admitted(2, 1, 2);
         let own = persisted(&g.step(e2));
         assert_eq!(own.len(), 1);
-        let sent = sends(&g.step(durable(own[0].barrier, 1)));
+        let sent = sends(&g.step(durable(own[0].barrier)));
         assert!(
             sent.iter()
                 .any(|(to, m)| *to == r(0) && matches!(m, ProtocolMessage::FastAck(_))),
@@ -1738,7 +1795,7 @@ fn a_kept_fast_vote_does_not_stand_in_for_an_adoption_that_failed() {
                     error: StorageError::DefinitelyNotCommitted,
                 }));
             } else {
-                let effects = g.step(durable(batch.barrier, i as u64 + 1));
+                let effects = g.step(durable(batch.barrier));
                 assert!(sends(&effects).is_empty(), "{effects:?}");
                 written.extend(persisted(&effects));
             }
@@ -1748,8 +1805,8 @@ fn a_kept_fast_vote_does_not_stand_in_for_an_adoption_that_failed() {
             written.extend(persisted(&g.step(peer(0, p))));
         }
         let mut sent = Vec::new();
-        for (batch, seq) in written.iter().zip(4..) {
-            sent.extend(sends(&g.step(durable(batch.barrier, seq))));
+        for batch in &written {
+            sent.extend(sends(&g.step(durable(batch.barrier))));
         }
         for c in [c1, c2] {
             assert!(

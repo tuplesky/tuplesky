@@ -155,6 +155,7 @@ pub mod replay;
 pub mod role;
 pub mod rows;
 pub mod speculation;
+mod submission;
 pub mod summary;
 #[cfg(verus_keep_ghost)]
 pub mod trusted;

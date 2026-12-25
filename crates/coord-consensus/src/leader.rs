@@ -33,7 +33,7 @@ use coord_types::{CommandId, RetryKey};
 use serde::{Deserialize, Serialize};
 
 use crate::ballot::{BallotState, ConfigurationIdentity, PromiseRejection, ReplicaRole};
-use crate::commands::{CommandRecord, CommandTable, InitError, is_nothing};
+use crate::commands::{CommandRecord, CommandTable, RelayRoom, is_nothing};
 use crate::digest::{self, DigestMap};
 use crate::forgetting;
 use crate::learner::{AppliedOutcome, LearnError, Learner, LearningMode};
@@ -50,6 +50,7 @@ use crate::rows::{
     payload_update, proposal_update,
 };
 use crate::speculation::{Speculation, SpeculationRequest, TentativeOutcome};
+use crate::submission::{self, Entered, Presented, Submitted};
 use crate::summary::DurableLedger;
 use crate::vote::{FastAck, MissedFast, MissedLog, SlowAck, Vote, VoteError, VoteSet};
 
@@ -2562,109 +2563,84 @@ impl Leader {
             admission,
             ack_through,
         };
-        // A nothing (task-d121, #325). Decided, the submission is refused
-        // as `DecidedNothing`, which its collector takes as definite.
-        // Below COMMIT it is neither refused nor admitted: a later ballot
-        // can still recover the payload and commit the command. Its
-        // origin is remembered as a duplicate's is (task-d100), the
-        // answer is the command's release, and the payload isn't taken.
-        if self.table.decided_nothing(&command) {
-            self.rejections.push(Rejection::DecidedNothing(command));
-            return self.refuse(command, SubmissionRefusal::DecidedNothing);
-        }
-        if self.table.undecided_nothing(&command) {
-            self.rejections.push(Rejection::HeldOverNothing(command));
-            return Vec::new();
-        }
-        // Identity: one retry key binds one payload, first presentation
-        // wins. The same identity again is a duplicate only if the facts
-        // beside it -- the attested admission and the acknowledged floor
-        // -- are the ones this leader proposed it under; and a duplicate
-        // is answered rather than ignored, because the submitter
-        // presenting it may never have received this leader's reply.
-        match self.history.bindings.get(&retry_key) {
-            Some(bound) if *bound != command => {
-                let bound = *bound;
+        // The same identity again is answered rather than ignored, because
+        // the submitter presenting it may never have received this leader's
+        // reply (`submission::present`).
+        let facts = payload.admission_digest();
+        match submission::present(
+            &self.table,
+            &self.history.payloads,
+            &self.history.bindings,
+            &self.history.served_payloads,
+            &retry_key,
+            command,
+            &facts,
+        ) {
+            Presented::First => {}
+            Presented::DecidedNothing => {
+                self.rejections.push(Rejection::DecidedNothing(command));
+                return self.refuse(command, SubmissionRefusal::DecidedNothing);
+            }
+            // Its origin is remembered as a duplicate's is (task-d100), the
+            // answer is the command's release, and the payload isn't taken.
+            Presented::OverNothing => {
+                self.rejections.push(Rejection::HeldOverNothing(command));
+                return Vec::new();
+            }
+            Presented::OtherCommand { bound, durable } => {
                 self.rejections
                     .push(Rejection::RequestIdentityConflict { retry_key, bound });
-                // Said only once the binding is durable (task-d22).
-                if self.history.served_payloads.contains(&bound) {
+                if durable {
                     return self.refuse(command, SubmissionRefusal::OtherCommand { bound });
                 }
                 return Vec::new();
             }
-            Some(_) => {
-                let accepted = self
-                    .history
-                    .payloads
-                    .get(&command)
-                    .map(PayloadRecordV1::admission_digest);
-                return match accepted {
-                    Some(accepted) if accepted == payload.admission_digest() => {
-                        self.rejections.push(Rejection::Duplicate(command));
-                        self.repair_evidence(command, retry_key)
-                    }
-                    Some(accepted) => {
-                        self.rejections
-                            .push(Rejection::RequestFactsConflict { command, accepted });
-                        self.refuse(command, SubmissionRefusal::OtherFacts { accepted })
-                    }
-                    None => {
-                        self.rejections.push(Rejection::Forgotten(command));
-                        self.refuse(command, SubmissionRefusal::Forgotten)
-                    }
-                };
+            Presented::Again => {
+                self.rejections.push(Rejection::Duplicate(command));
+                return self.repair_evidence(command, retry_key);
             }
-            None => {}
-        }
-        // Executed and retired: forgotten, its binding with it (task-d26),
-        // or inside the window with its key left unbound by a restart that
-        // found two executed presentations under it (task-d33). The same
-        // answer as a bound command whose payload went to history; the
-        // table holds no record, so initializing would take it as new.
-        if self.table.retired(&command) {
-            self.rejections.push(Rejection::Forgotten(command));
-            return self.refuse(command, SubmissionRefusal::Forgotten);
+            Presented::OtherFacts { accepted } => {
+                self.rejections
+                    .push(Rejection::RequestFactsConflict { command, accepted });
+                return self.refuse(command, SubmissionRefusal::OtherFacts { accepted });
+            }
+            Presented::Gone => {
+                self.rejections.push(Rejection::Forgotten(command));
+                return self.refuse(command, SubmissionRefusal::Forgotten);
+            }
         }
         // Atomic initialization: admission binding, conservative
         // dependencies, path evidence and index publication in one
         // transition.
-        let init = match self.table.initialize(
-            command,
-            payload.admission_digest(),
+        let init = match submission::enter(
+            &mut self.table,
+            &mut self.history.payloads,
+            &mut self.history.bindings,
+            &mut self.history.ledger,
+            Submitted {
+                command,
+                payload,
+                facts,
+                room: RelayRoom::Admission,
+            },
             alloc::vec![CONSERVATIVE_KEY.to_vec()],
         ) {
-            Ok(i) => i,
-            Err(InitError::Backpressure) => {
+            Entered::Took(init) => init,
+            Entered::Full => {
                 self.rejections.push(Rejection::Backpressure);
                 return Vec::new();
             }
-            // The table compared the digest: `AlreadyInitialized` is an
-            // exact duplicate whose binding was not kept, and
-            // `PayloadConflict` is not a duplicate at all.
-            Err(InitError::AlreadyInitialized) => {
-                self.history.bindings.insert(retry_key, command);
-                if !self.history.payloads.contains_key(&command) {
-                    self.history.ledger.bound_bare(command, retry_key);
-                }
+            Entered::Again => {
                 self.rejections.push(Rejection::Duplicate(command));
                 return self.repair_evidence(command, retry_key);
             }
-            Err(InitError::PayloadConflict) => {
+            Entered::OtherFacts { accepted } => {
                 self.rejections.push(Rejection::PayloadConflict(command));
-                return match self.table.record(&command).and_then(|r| r.payload) {
-                    Some(accepted) => {
-                        self.refuse(command, SubmissionRefusal::OtherFacts { accepted })
-                    }
-                    None => Vec::new(),
-                };
+                return self.refuse(command, SubmissionRefusal::OtherFacts { accepted });
             }
         };
-        self.history.bindings.insert(retry_key, command);
-        // The row is encoded before the record moves into the map, which
-        // keeps the only copy.
-        let payload_row = payload_update(&command, &payload).expect("bounded");
-        self.history.payloads.insert(command, payload);
+        let payload_row =
+            payload_update(&command, &self.history.payloads[&command]).expect("bounded");
         let ballot = self.config.quorum.ballot();
         let epoch = self.config.identity.epoch;
         let seqnum = self.history.proposals.next();

@@ -31,6 +31,27 @@ pub assume_specification[ HashDomain::digest ](domain: HashDomain, parts: &[&[u8
         r == hash(domain, parts@.map_values(|part: &[u8]| part@)),
 ;
 
+/// The digest of the facts a command is submitted under: what the verifier
+/// attested, if it did, and the floor its client acknowledged.
+pub uninterp spec fn admitted_under(
+    admission: Option<AdmissionFacts>,
+    ack_through: u64,
+) -> Digest32;
+
+pub assume_specification[ coord_core::capability::admission_digest ](
+    facts: Option<&AdmissionFacts>,
+    ack_through: u64,
+) -> (r: Digest32)
+    ensures
+        r == admitted_under(
+            match facts {
+                Some(facts) => Some(*facts),
+                None => None,
+            },
+            ack_through,
+        ),
+;
+
 /// `listed` is `paths` in another order.
 pub open spec fn reordered<D>(paths: Seq<(Vec<u8>, D)>, listed: Seq<(Vec<u8>, D)>) -> bool {
     listed.to_multiset() == paths.to_multiset()
