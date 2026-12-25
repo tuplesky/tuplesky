@@ -19,8 +19,13 @@ command as it was decided.
   such a Sync as before, and one installed before the upgrade stays
   installed; task-d125's check still refuses what follows, so no command
   is decided twice either way.
-- **Entries not known to be decided too (task-d149).** The same holds for a
-  command that the Sync carries at ACCEPT after one it leaves out.
+- **Entries not known to be decided too (task-d149).** A voter of this
+  build also waits where the Sync carries a command at ACCEPT after one it
+  leaves out and doesn't propose again. A voter of an earlier build still
+  installs such a Sync, and upgrading leaves one installed before in place.
+  task-d125's check doesn't refuse what may follow there: it lets a new
+  leader propose again what only an entry at ACCEPT waits on. No run is
+  known in which such a command is decided twice.
 - **What it costs.** A follower behind installs nothing of a new ballot
   until catch-up brings it level with what the Sync depends on. A new
   leader whose followers are all behind waits for one of them to catch
