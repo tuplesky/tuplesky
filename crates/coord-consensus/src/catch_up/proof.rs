@@ -644,6 +644,15 @@ impl CatchUp {
             0 <= i < self.running@.len() && (#[trigger] self.running@[i]).entry.command == command
     }
 
+    /// The batch in flight that writes the rows of the window.
+    pub(crate) open spec fn window(self) -> Option<BarrierId> {
+        if self.durable {
+            None
+        } else {
+            self.batch
+        }
+    }
+
     pub(crate) open spec fn runs_with_payload(self, command: CommandId) -> bool {
         exists|i: int|
             0 <= i < self.running@.len() && #[trigger] has_payload(self.running@[i], command)

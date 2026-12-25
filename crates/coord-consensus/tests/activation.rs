@@ -13937,16 +13937,29 @@ fn a_duplicate_nothing_proposal_of_a_retired_adoption_stops() {
         })
         .expect("a retired command whose payload is kept");
     let facts = facts_of(&cluster.nodes[1], &d).expect("its payload");
+    let row = follower.ledger().record(&d).expect("its row").clone();
+    let mut again = |admission| {
+        cluster.nodes[1].step(peer_event(
+            r(0),
+            ProtocolMessage::Proposal(coord_consensus::FastAck {
+                replica: r(0),
+                ballot: ballot(0, 0),
+                command: d,
+                deps: row.deps.clone(),
+                paths: row.paths.clone(),
+                path: row.path,
+                admission,
+                seqnum: Some(1),
+            }),
+        ))
+    };
     // The leader's own proposal again is answered as it was.
-    propose(&mut cluster, ballot(0, 0), d, facts);
-    assert_eq!(cluster.nodes[1].follower_mut().take_rejections(), vec![]);
-    assert_eq!(cluster.nodes[1].follower().halted(), None);
-    propose(
-        &mut cluster,
-        ballot(0, 0),
-        d,
-        coord_consensus::NOTHING_ADMISSION,
-    );
+    let answered = sent_to(&again(facts), r(0));
+    let acknowledged = |m: &ProtocolMessage| matches!(m, ProtocolMessage::SlowAck(a) if a.command == d && a.admission == facts);
+    assert!(answered.iter().any(acknowledged), "{answered:?}");
+    // The other is not acknowledged.
+    let effects = again(coord_consensus::NOTHING_ADMISSION);
+    assert_eq!(sent_to(&effects, r(0)), vec![]);
     let rejections = cluster.nodes[1].follower_mut().take_rejections();
     assert!(
         rejections.iter().any(|r| matches!(

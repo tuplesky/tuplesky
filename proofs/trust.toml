@@ -347,9 +347,11 @@ why = "the learning mode, what the materializer reports, and why it is refused, 
 [[trust]]
 file = "crates/coord-consensus/src/learner.rs"
 kind = "precondition"
-why = "each asks that the set of commands learned fast is one the standard library made, which it is from `with_mode` on"
+why = "each asks that the set of commands learned fast is one the standard library made, which it is from `with_mode` on; to commit, the invariants of the table and of each vote set too, which `new` establishes and the private fields keep, and that the question whether a command may commit can be asked of any, which a closure that does not panic can answer"
 
 [trust.requires]
+"Learner::commit_learned" = "old(self).inv(), old(table).inv(), are_sets(votes@)"
+"Learner::commit_learned_where" = "old(self).inv(), old(table).inv(), are_sets(votes@), forall|c: CommandId| #[trigger] eligible.requires((&c,))"
 "Learner::set_mode" = "old(self).inv()"
 "Learner::learned_fast" = "self.inv()"
 
@@ -651,6 +653,7 @@ why = "each asks for the ledger's invariant, which `new` and `restore` establish
 "DurableLedger::swept" = "old(self).inv()"
 "DurableLedger::swept_at" = "self.inv()"
 "DurableLedger::stage_removal" = "old(self).inv()"
+"DurableLedger::is_outstanding" = "self.inv()"
 "DurableLedger::outstanding" = "self.inv()"
 "DurableLedger::report" = "self.inv()"
 
@@ -905,6 +908,15 @@ why = "the invariants of the proposals and of the table, and what the leader giv
 "Proposals::sweep" = "old(self).inv(), table.inv()"
 
 [[trust]]
+file = "crates/coord-consensus/src/leader/voting.rs"
+kind = "precondition"
+why = "the invariants of the learner, the table and each vote set, and that the sets of voters are ones the standard library made"
+
+[trust.requires]
+proposal_sends = "early.inv(), btree_set_inv(voters)"
+learn = "old(learner).inv(), old(table).inv(), crate::learner::proof::are_sets(votes@)"
+
+[[trust]]
 file = "crates/coord-consensus/src/leader/release.rs"
 kind = "precondition"
 why = "the invariants, that the learner can be asked about every command, and that the walks before stopped where this one starts, which the walk itself leaves so and `theorem_the_next_walk_may_start_there` keeps; before each walk a debug build checks that whatever it passes over was released"
@@ -942,6 +954,24 @@ awaits_rebind = "table.inv()"
 blocker = "table.inv(), btree_map_inv(payloads)"
 ready = "table.inv(), btree_map_inv(payloads), btree_map_inv(held), btree_set_inv(&moved), btree_set_inv(old(check)), sets_inv(old(waiters)), each_its_own(held@)"
 adopt = "old(table).inv(), old(table)@.has_room(), old(history).inv(), proposal.seqnum is Some"
+
+[[trust]]
+file = "crates/coord-consensus/src/follower/durability.rs"
+kind = "precondition"
+why = "the invariants of the payload rows in flight, the table, the ledger, the history and the outbox, and that the ordered sets are ones the standard library made; and that each command a batch carries is in the table, as every one that `unwritten` returns is"
+
+[trust.requires]
+"PayloadsInFlight::push" = "old(self).inv()"
+"PayloadsInFlight::remove" = "old(self).inv()"
+"PayloadsInFlight::writing" = "self.inv()"
+"RowsHere<'_>::is_behind" = "self.inv()"
+"RowsHere<'_>::is_current" = "self.inv()"
+"RowsHere<'_>::payload_row" = "self.inv()"
+"RowsHere<'_>::rests_on" = "self.inv()"
+"RowsHere<'_>::unwritten" = "self.inv()"
+land = "old(in_flight).inv(), old(history).inv()"
+rows_due = "table.inv(), ledger.inv(), btree_set_inv(old(unwritten))"
+stage = "table.inv(), old(ledger).inv(), old(in_flight).inv(), forall|i: int| 0 <= i < carried@.len() ==> table@.records.contains_key(#[trigger] carried@[i])"
 
 [[trust]]
 file = "crates/coord-consensus/src/follower/restart.rs"

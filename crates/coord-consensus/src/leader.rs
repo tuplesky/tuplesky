@@ -57,6 +57,7 @@ mod history;
 pub(crate) mod proposals;
 mod release;
 mod takeover;
+mod voting;
 use history::History;
 use takeover::{Reproposal, Takes};
 
@@ -1410,17 +1411,15 @@ impl Leader {
         {
             return None;
         }
-        self.replay.kept(&command).iter().find_map(|e| {
-            matches!(
-                ProtocolMessage::decode(&e.frame),
-                Ok(ProtocolMessage::SlowAck(ref ack)) if ack.replica == me
-            )
-            .then(|| PendingSend {
-                context: e.context,
-                requires: e.requires.clone(),
-                to,
-                frame: e.frame.clone(),
-            })
+        let ballot = self.config.quorum.ballot();
+        let e = self
+            .replay
+            .adoption(&command, ballot, self.outbox.as_ref()?)?;
+        Some(PendingSend {
+            context: e.context,
+            requires: e.requires.clone(),
+            to,
+            frame: e.frame.clone(),
         })
     }
 
@@ -1877,22 +1876,11 @@ impl Leader {
     }
 
     fn learn(&mut self) {
-        // A fresh proposal is ACCEPT here as soon as it is proposed when
-        // its guard passes (task-d89), but the leader's fast vote is the
-        // proposal itself: a follower that saw the submission first can
-        // acknowledge before the proposal batch is durable, and a fast
-        // quorum counted over a volatile proposal is one a restarted
-        // leader's report would deny. So nothing this leader proposed is
-        // committed until its batch is durable, as it was when the
-        // acceptance waited for that batch. The same holds for the
-        // adoptions an early proposal brings back before the batch is
-        // durable (task-d98): they are counted, and nothing is committed
-        // over them until the batch is.
-        let proposals = &self.history.proposals;
-        let committed = self.learner.commit_learned_where(
+        let committed = voting::learn(
+            &mut self.learner,
             &mut self.table,
-            |c| self.history.votes.get(c),
-            |c| proposals.get(c).is_none_or(|p| p.durable),
+            &self.history.votes,
+            &self.history.proposals,
         );
         if let Some(learned) = self.learned.as_mut() {
             learned.extend(committed);
@@ -2282,60 +2270,25 @@ impl Leader {
         self.early_holders = holders;
     }
 
-    /// Whether this leader's proposal may go to `voter` before its batch
-    /// is durable (design Sections 4.3 and 4.8).
-    ///
-    /// Only to a follower that cannot make a fast quorum from it: the
-    /// proposal is the leader's fast vote, and a follower counts it with
-    /// its own fast acknowledgement, if it is in the fast set, and nothing
-    /// else, since acknowledgements reach only the leader and the frontend
-    /// (task-d74). Where those two make a fast quorum -- the fast-set
-    /// follower at three voters under C2 -- an early proposal would let
-    /// that follower commit over a vote this leader may yet lose, so it
-    /// waits for the batch, as every copy did before. That is every
-    /// follower at five voters under C2, and every one under C1.
-    ///
-    /// And only once a proposal batch of this leadership is durable (see
-    /// `early_ready`).
-    fn sends_early_to(&self, voter: &ReplicaId) -> bool {
-        if !self.early || !self.early_ready || *voter == self.config.identity.replica {
-            return false;
-        }
-        if self
-            .early_holders
-            .as_ref()
-            .is_some_and(|holders| !holders.contains(voter))
-        {
-            return false;
-        }
-        let quorum = &self.config.quorum;
-        1 + usize::from(quorum.fast_eligible(voter)) < quorum.fast_size()
-    }
-
     /// Each other voter a proposal on `barrier` goes to, with what its
-    /// send waits on: nothing when it may leave early, the batch
-    /// otherwise.
+    /// send waits on ([`voting::proposal_sends`]).
     fn proposal_sends(&mut self, barrier: BarrierId) -> Vec<(ReplicaId, Vec<BarrierId>)> {
-        let me = self.config.identity.replica;
-        let voters: Vec<ReplicaId> = self
-            .config
-            .identity
-            .voters
-            .iter()
-            .copied()
-            .filter(|v| *v != me)
-            .collect();
-        voters
-            .into_iter()
-            .map(|voter| {
-                if self.sends_early_to(&voter) {
-                    self.counts.early += 1;
-                    (voter, Vec::new())
-                } else {
-                    (voter, alloc::vec![barrier])
-                }
-            })
-            .collect()
+        debug_assert_eq!(
+            self.config.quorum.leader(),
+            self.config.identity.replica,
+            "only the leader of the ballot proposes"
+        );
+        let sends = voting::proposal_sends(
+            &self.config.quorum,
+            &self.config.identity.voters,
+            voting::Early {
+                ready: self.early && self.early_ready,
+                holders: self.early_holders.as_ref(),
+            },
+            barrier,
+        );
+        self.counts.early += sends.iter().filter(|(_, waits)| waits.is_empty()).count() as u64;
+        sends
     }
 
     /// Whether this replica leads the promised ballot: it votes in this

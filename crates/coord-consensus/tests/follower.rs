@@ -1520,6 +1520,62 @@ fn an_adoption_waits_for_the_payload_row_not_only_its_digest() {
     assert!(reported(&g), "durable now, and reported present");
 }
 
+/// The same for a command that depends on it (task-d139): its
+/// acknowledgement claims the rows of what it names too, so it waits for
+/// the batch that writes the dependency's payload row alone.
+#[test]
+fn an_acknowledgement_waits_for_the_payload_row_of_what_it_depends_on() {
+    let (c1, (rows, mut payloads)) = durable_admission();
+    let payload = payloads.remove(0).1;
+    let mut g = Follower::recover(config(2), None, rows, Vec::new(), ExecutionPosition::ZERO);
+    g.step(boot_event());
+    let first = g.table().record(&c1).unwrap().clone();
+    g.step(peer(
+        0,
+        proposal(c1, vec![], 0, first.paths.clone(), first.path),
+    ));
+    let taken = persisted(&g.step(peer(
+        0,
+        ProtocolMessage::PayloadResponse {
+            command: c1,
+            payload,
+        },
+    )));
+    assert_eq!(taken.len(), 2, "the payload batch and the adoption");
+    let (e2, c2) = admitted(2, 1, 2);
+    let mut others = vec![taken[1].barrier];
+    others.extend(persisted(&g.step(e2)).iter().map(|b| b.barrier));
+    let second = g.table().record(&c2).unwrap().clone();
+    assert_eq!(second.deps, vec![c1]);
+    let adopted = persisted(&g.step(peer(
+        0,
+        proposal(c2, vec![c1], 1, second.paths.clone(), second.path),
+    )));
+    assert_eq!(adopted.len(), 1, "adopted");
+    others.push(adopted[0].barrier);
+    let mut durable = |barrier, seq| {
+        sends(&g.step(Event::Storage(StorageEvent::JournalDurable {
+            barrier_id: barrier,
+            journal_seq: LocalJournalSeq::new(seq).unwrap(),
+        })))
+    };
+    for (barrier, seq) in others.into_iter().zip(1..) {
+        let sent = durable(barrier, seq);
+        assert!(
+            sent.is_empty(),
+            "the payload row of what it depends on is still volatile: {sent:?}"
+        );
+    }
+    let sent = durable(taken[0].barrier, 4);
+    for c in [c1, c2] {
+        assert!(
+            sent.iter()
+                .any(|(_, m)| matches!(m, ProtocolMessage::SlowAck(a) if a.command == c)),
+            "{sent:?}"
+        );
+    }
+}
+
 /// A decided record is answered from its durable record when the leader
 /// proposes it again (task-d07), and only with its payload row durable
 /// here too (task-d90, point 4): without one the answer was a vote no
@@ -1627,6 +1683,82 @@ fn a_failed_payload_batch_is_written_again_by_the_next_adoption() {
             .any(|(to, m)| *to == r(0) && matches!(m, ProtocolMessage::SlowAck(_))),
         "{sent:?}"
     );
+}
+
+/// The same for a member of the fast set whose fast vote for a later
+/// command is durable and was sent, while its adoption of it waits for the
+/// payload row that fails (task-d139). The fast vote is no answer to a
+/// leader that learns from adoptions alone, so the next proposal is adopted
+/// again, whether the journal failed the payload row, everything behind it
+/// too, or the adoptions alone.
+#[test]
+fn a_kept_fast_vote_does_not_stand_in_for_an_adoption_that_failed() {
+    for failed in [0..1, 0..3, 1..3] {
+        let (c1, (rows, mut payloads)) = durable_admission();
+        let payload = payloads.remove(0).1;
+        let mut g = Follower::recover(config(1), None, rows, Vec::new(), ExecutionPosition::ZERO);
+        g.step(boot_event());
+        let durable = |barrier, seq| {
+            Event::Storage(StorageEvent::JournalDurable {
+                barrier_id: barrier,
+                journal_seq: LocalJournalSeq::new(seq).unwrap(),
+            })
+        };
+        let (e2, c2) = admitted(2, 1, 2);
+        let own = persisted(&g.step(e2));
+        assert_eq!(own.len(), 1);
+        let sent = sends(&g.step(durable(own[0].barrier, 1)));
+        assert!(
+            sent.iter()
+                .any(|(to, m)| *to == r(0) && matches!(m, ProtocolMessage::FastAck(_))),
+            "{sent:?}"
+        );
+        let first = g.table().record(&c1).unwrap().clone();
+        let second = g.table().record(&c2).unwrap().clone();
+        assert_eq!(second.deps, vec![c1]);
+        let proposals = [
+            proposal(c1, vec![], 0, first.paths.clone(), first.path),
+            proposal(c2, vec![c1], 1, second.paths.clone(), second.path),
+        ];
+        g.step(peer(0, proposals[0].clone()));
+        let mut volatile = persisted(&g.step(peer(
+            0,
+            ProtocolMessage::PayloadResponse {
+                command: c1,
+                payload,
+            },
+        )));
+        volatile.extend(persisted(&g.step(peer(0, proposals[1].clone()))));
+        assert_eq!(volatile.len(), 3, "the payload row and two adoptions");
+        let mut written = Vec::new();
+        for (i, batch) in volatile.iter().enumerate() {
+            if failed.contains(&i) {
+                g.step(Event::Storage(StorageEvent::Failed {
+                    barrier_id: batch.barrier,
+                    error: StorageError::DefinitelyNotCommitted,
+                }));
+            } else {
+                let effects = g.step(durable(batch.barrier, i as u64 + 1));
+                assert!(sends(&effects).is_empty(), "{effects:?}");
+                written.extend(persisted(&effects));
+            }
+        }
+        // The leader proposes both again, lacking this voter's adoptions.
+        for p in proposals {
+            written.extend(persisted(&g.step(peer(0, p))));
+        }
+        let mut sent = Vec::new();
+        for (batch, seq) in written.iter().zip(4..) {
+            sent.extend(sends(&g.step(durable(batch.barrier, seq))));
+        }
+        for c in [c1, c2] {
+            assert!(
+                sent.iter().any(|(to, m)| *to == r(0)
+                    && matches!(m, ProtocolMessage::SlowAck(a) if a.command == c)),
+                "{failed:?}: {sent:?}"
+            );
+        }
+    }
 }
 
 /// A submission's own batch, which writes its payload row and its

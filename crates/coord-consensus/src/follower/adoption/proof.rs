@@ -11,7 +11,7 @@ pub use super::super::install::proof::{Payloads, lemma_once};
 use super::*;
 use crate::commands::NOTHING_ADMISSION;
 use crate::commands::proof::accepting;
-pub use crate::commands::proof::{Step, Table, lemma_step_keeps, steps};
+pub use crate::commands::proof::{Step, Table, commits_all, commits_one, lemma_step_keeps, steps};
 pub use crate::commands::proof::{lemma_listed_push, same_paths};
 pub use crate::forgetting::proof::*;
 pub use crate::leader::proposals::proof::lemma_ascending;
@@ -129,28 +129,6 @@ impl Adopted {
 pub open spec fn lists_due(adopted: Adopted, through: u64, listed: Seq<(u64, CommandId)>) -> bool {
     forall|key: (u64, CommandId)| #[trigger]
         listed.contains(key) <==> adopted.ready.contains(key) && key.0 <= through
-}
-
-/// `gone` were committed from ACCEPT, one after the other.
-pub open spec fn commits_all(before: Table, after: Table, gone: Seq<CommandId>) -> bool
-    decreases gone.len(),
-{
-    if gone.len() == 0 {
-        after == before
-    } else {
-        exists|between: Table| #[trigger]
-            commits_one(between, after, gone.last()) && commits_all(
-                before,
-                between,
-                gone.drop_last(),
-            )
-    }
-}
-
-pub open spec fn commits_one(before: Table, after: Table, c: CommandId) -> bool {
-    &&& before.records.contains_key(c)
-    &&& before.records[c].phase == Phase::Accept
-    &&& steps(before, Step::Commit { c, result: Ok(()) }, after)
 }
 
 /// The table goes from `before` to `after` by commits of commands whose

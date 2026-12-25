@@ -31,7 +31,7 @@ use crate::effect::{BarrierId, BootId, Effect, EffectContext, PeerId};
 use crate::event::{StorageError, StorageEvent};
 
 #[cfg(verus_keep_ghost)]
-mod proof;
+pub mod proof;
 #[cfg(verus_keep_ghost)]
 use proof::*;
 #[cfg(verus_keep_ghost)]

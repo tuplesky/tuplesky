@@ -25,6 +25,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::commands::CommandTable;
 use crate::graph::ClosureProgress;
+use crate::index::CommandMap;
 use crate::phase::{GuardViolation, Phase, guard_execute};
 use crate::vote::{LearnedBy, VoteSet};
 #[cfg(verus_keep_ghost)]
@@ -246,19 +247,40 @@ impl Learner {
     }
 }
 
-/// What the learner does with the command table, which is Ring 2's to prove
-/// (task-d139).
+/// What the learner commits.
+#[cfg_attr(verus_keep_ghost, verus_verify)]
 impl Learner {
     /// Commit every accepted command whose learning predicate holds and
     /// whose dependencies are committed; repeat while progress is made.
     /// Returns the commands committed. Fast and slow learning yield the
     /// same dependencies (the leader's); only the evidence differs.
-    pub fn commit_learned<'a>(
+    #[cfg_attr(verus_keep_ghost, verus_spec(r =>
+        requires
+            old(self).inv(),
+            old(table).inv(),
+            are_sets(votes@),
+        ensures
+            final(self).inv(),
+            final(table).inv(),
+            commits_all(old(table)@, final(table)@, r@),
+            final(self)@ == (Learning { fast: final(self)@.fast, ..old(self)@ }),
+            notes_fast(old(self)@, votes@, r@, final(self)@.fast),
+            forall|i: int| 0 <= i < r@.len()
+                ==> learned_as(old(self)@.mode, votes@, #[trigger] r@[i]) is Some,
+            forall|c: CommandId| #[trigger] final(table)@.committable(c)
+                ==> learned_as(old(self)@.mode, votes@, c) is None,
+    ))]
+    pub(crate) fn commit_learned(
         &mut self,
         table: &mut CommandTable,
-        votes: impl Fn(&CommandId) -> Option<&'a VoteSet>,
+        votes: &CommandMap<VoteSet>,
     ) -> Vec<CommandId> {
-        self.commit_learned_where(table, votes, |_| true)
+        self.commit_learned_where(
+            table,
+            votes,
+            #[cfg_attr(verus_keep_ghost, verus_spec(r: bool => ensures r))]
+            |_c: &CommandId| true,
+        )
     }
 
     /// [`Learner::commit_learned`], over the accepted commands `eligible`
@@ -267,44 +289,137 @@ impl Learner {
     /// proposal (task-d89): a follower's acknowledgement can arrive
     /// before it, and a fast quorum counted over a volatile proposal is
     /// one a restarted leader's report would deny.
-    pub fn commit_learned_where<'a>(
+    #[cfg_attr(verus_keep_ghost, verus_spec(r =>
+        requires
+            old(self).inv(),
+            old(table).inv(),
+            are_sets(votes@),
+            forall|c: CommandId| #[trigger] eligible.requires((&c,)),
+        ensures
+            final(self).inv(),
+            final(table).inv(),
+            commits_all(old(table)@, final(table)@, r@),
+            final(self)@ == (Learning { fast: final(self)@.fast, ..old(self)@ }),
+            notes_fast(old(self)@, votes@, r@, final(self)@.fast),
+            forall|i: int| 0 <= i < r@.len()
+                ==> eligible.ensures((&#[trigger] r@[i],), true)
+                    && learned_as(old(self)@.mode, votes@, r@[i]) is Some,
+            forall|c: CommandId| #[trigger] final(table)@.committable(c)
+                ==> eligible.ensures((&c,), false)
+                    || learned_as(old(self)@.mode, votes@, c) is None,
+    ))]
+    pub(crate) fn commit_learned_where<E: Fn(&CommandId) -> bool>(
         &mut self,
         table: &mut CommandTable,
-        votes: impl Fn(&CommandId) -> Option<&'a VoteSet>,
-        eligible: impl Fn(&CommandId) -> bool,
+        votes: &CommandMap<VoteSet>,
+        eligible: E,
     ) -> Vec<CommandId> {
-        let mut committed = Vec::new();
+        let mut committed: Vec<CommandId> = Vec::new();
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            assert(commits_all(table@, table@, committed@));
+        }
+        #[cfg_attr(verus_keep_ghost, verus_spec(
+            invariant
+                old(self).inv(),
+                self.inv(),
+                table.inv(),
+                are_sets(votes@),
+                forall|c: CommandId| #[trigger] eligible.requires((&c,)),
+                commits_all(old(table)@, table@, committed@),
+                self@ == (Learning { fast: self@.fast, ..old(self)@ }),
+                notes_fast(old(self)@, votes@, committed@, self@.fast),
+                forall|i: int| 0 <= i < committed@.len()
+                    ==> eligible.ensures((&#[trigger] committed@[i],), true)
+                        && learned_as(old(self)@.mode, votes@, committed@[i]) is Some,
+            decreases accepted(table@).len(),
+        ))]
         loop {
             // The commands at ACCEPT, not every vote set held: executed
             // ones keep theirs until the history sweep, and a pass over
             // them costs the history rather than the change (task-d46).
             // The same commands as filtering the vote sets by phase, in
             // the same order.
-            let candidates: Vec<(CommandId, LearnedBy)> = table
-                .in_accept()
-                .into_iter()
-                .filter(|c| eligible(c))
-                .filter_map(|c| {
-                    let v = votes(&c)?;
-                    Some((c, learned_in_mode(self.mode, v)?))
-                })
-                .collect();
+            let candidates = table.in_accept();
+            #[cfg(verus_keep_ghost)]
+            proof_decl! {
+                let ghost began = table@;
+            }
             let mut progressed = false;
-            for (c, learned) in candidates {
-                if table.commit_accepted(c) {
-                    if learned == LearnedBy::Fast {
-                        self.fast.insert(c);
+            #[cfg_attr(verus_keep_ghost, verus_spec(iter =>
+                invariant
+                    iter.seq().unref() == candidates@,
+                    old(self).inv(),
+                    self.inv(),
+                    table.inv(),
+                    are_sets(votes@),
+                    forall|c: CommandId| #[trigger] eligible.requires((&c,)),
+                    commits_all(old(table)@, table@, committed@),
+                    self@ == (Learning { fast: self@.fast, ..old(self)@ }),
+                    notes_fast(old(self)@, votes@, committed@, self@.fast),
+                    forall|i: int| 0 <= i < committed@.len()
+                        ==> eligible.ensures((&#[trigger] committed@[i],), true)
+                            && learned_as(old(self)@.mode, votes@, committed@[i]) is Some,
+                    progressed ==> accepted(table@).len() < accepted(began).len(),
+                    !progressed ==> table@ == began,
+                    !progressed ==> forall|i: int| 0 <= i < iter.index()
+                        ==> !began.committable(#[trigger] candidates@[i])
+                            || eligible.ensures((&candidates@[i],), false)
+                            || learned_as(old(self)@.mode, votes@, candidates@[i]) is None,
+            ))]
+            for candidate in &candidates {
+                if !eligible(candidate) {
+                    continue;
+                }
+                let learned = match votes.get(candidate) {
+                    Some(set) => learned_in_mode(self.mode, set),
+                    None => None,
+                };
+                let by = match learned {
+                    Some(by) => by,
+                    None => continue,
+                };
+                #[cfg(verus_keep_ghost)]
+                proof_decl! {
+                    let ghost before = table@;
+                    let ghost held = self@.fast;
+                    let ghost done = committed@;
+                }
+                if table.commit_accepted(*candidate) {
+                    if matches!(by, LearnedBy::Fast) {
+                        self.fast.insert(*candidate);
                     }
-                    committed.push(c);
+                    committed.push(*candidate);
                     progressed = true;
+                    #[cfg(verus_keep_ghost)]
+                    proof! {
+                        lemma_commits_one_more(
+                            old(table)@, before, table@, done, *candidate,
+                        );
+                        lemma_notes_one_more(
+                            old(self)@, votes@, done, held, *candidate, self@.fast,
+                        );
+                    }
                 }
             }
             if !progressed {
+                #[cfg(verus_keep_ghost)]
+                proof! {
+                    assert forall|c: CommandId| #[trigger] table@.committable(c) implies
+                        eligible.ensures((&c,), false)
+                            || learned_as(old(self)@.mode, votes@, c) is None by {
+                        assert(candidates@.contains(c));
+                    }
+                }
                 return committed;
             }
         }
     }
+}
 
+/// What the learner does with the command table, which is Ring 2's to prove
+/// (task-d139).
+impl Learner {
     /// The next command to execute: committed, every dependency executed,
     /// lowest leader sequence number (then identity).
     pub fn next_executable(
