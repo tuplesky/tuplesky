@@ -1,12 +1,13 @@
-# The Verus proofs (task-d137 to task-d139)
+# The Verus proofs (task-d137 to task-d140)
 
 [Verus](https://github.com/verus-lang/verus) proves, for every input and
 every order of calls, that a function keeps the contract written on it. This
 directory says what is proved, what the proofs take on trust, and which
 changes they must reject. The plan entries are
 [task-d137](../docs/design/tuplesky-prs-plan.md#task-d137),
-[task-d138](../docs/design/tuplesky-prs-plan.md#task-d138) and
-[task-d139](../docs/design/tuplesky-prs-plan.md#task-d139); TIP-0002 has the
+[task-d138](../docs/design/tuplesky-prs-plan.md#task-d138),
+[task-d139](../docs/design/tuplesky-prs-plan.md#task-d139) and
+[task-d140](../docs/design/tuplesky-prs-plan.md#task-d140); TIP-0002 has the
 rest of the programme
 ([docs/tip-0002-verification.md](../docs/tip-0002-verification.md)). The
 bounded checks beside them, with Kani, are in [kani.md](kani.md).
@@ -40,6 +41,8 @@ bounded checks beside them, with Kani, are in [kani.md](kani.md).
 | [`reporting/proof.rs`](../crates/coord-consensus/src/reporting/proof.rs) | What a voter says of each command in its recovery report, and that it keeps what the voter accepted and decided. |
 | [`campaign/proof.rs`](../crates/coord-consensus/src/campaign/proof.rs) | Which reports a candidate counts, when it may decide a command as nothing, and that it decides once. |
 | [`follower/binding/proof.rs`](../crates/coord-consensus/src/follower/binding/proof.rs) | What a candidate refuses to bind, and that what it binds loses no slow decision. |
+| [`outcome/proof.rs`](../crates/coord-collector/src/outcome/proof.rs) | That all that settles a command at its collector says one outcome; [`trusted.rs`](../crates/coord-collector/src/outcome/trusted.rs) is what it assumes of the answer to a nothing. |
+| [`reads/rounds/proof.rs`](../crates/coord-daemon/src/reads/rounds/proof.rs), [`reads/wait/proof.rs`](../crates/coord-daemon/src/reads/wait/proof.rs) | That a read the leader answers was confirmed by a slow quorum after it arrived, and at what position it is answered. |
 
 ## What is proved of the identifiers
 
@@ -1111,6 +1114,134 @@ one step of those runs, or none. Not covered, and the journal's to give: that an
 append reported as failed for certain left nothing behind, and that the head
 `reconcile` is given is the one on disk. Nor are the stream allocator, the
 records and their digests, and `select_recovery_pointer`.
+
+## What is proved of a collector's answers
+
+A command ends at its collector in one of four ways: with the leader's release once the votes
+make it learned, with a final release alone, with this node's own record of its execution, or
+with a voter's word that it was decided as nothing. What each needs, and what becomes of a
+source that contradicts another, is in `outcome.rs` (S5 of
+[TIP-0002](../docs/tip-0002-verification.md)).
+
+- **What answers a command** (`Held::ruling`, `Held::rule_on_record`). A release answers it
+  once the votes counted here make it learned. Without the votes only a final one does: of a
+  command that was submitted to be answered so, under the admission it was submitted with, or
+  one that says that the command was decided as nothing. This node's record answers it if the
+  release held says the same, if the votes make it learned, or if a voter's refusal, a repeated
+  solicit or a change of ballot let the record speak alone.
+- **All sources say one outcome** (`theorem_one_outcome`). Take whatever a collector hears of a
+  command in one ballot, in any order: votes, releases, its record and voters' words for a
+  nothing. Of those it takes, any two that say for certain what was executed agree with each
+  other and with what was answered, in position, revision and digest. One that would not is not
+  taken (`Said::differs`). The node stops on it, with both sides reported, if it contradicts an
+  answer, or if it is this node's record against the release held, or a voter's word for a
+  nothing against a final one held. A second release that contradicts the one held for a
+  pending command is refused: the first stays held, and the node goes on.
+- **So a caller gets the command's outcome** (`theorem_the_answer_is_the_outcome`), if every
+  source that was taken says that outcome.
+
+Not covered:
+
+- **That each source says the outcome.** That a release does, a speculative one too, is what
+  Ring 2 and the release gate owe (S7), that a node's record does is the applier's, and that a
+  voter says "nothing" only of a command decided so is `Follower`'s and `Leader`'s. That there
+  is one outcome is the system's proof (task-d142).
+- **`Collector`**, which finds what a message is about and carries out what these functions
+  say: that it answers when `ruling` says so, that a retry gets the answer that was kept, the
+  window that answers are kept in, and what it still owes each voter.
+- **The bytes.** An answer too long to be delivered is an error that says so, and a late
+  release is compared with the answer that was given. That a digest is of the bytes sent with
+  it is not checked here.
+- **What isn't compared.** A change of ballot voids a release that was held. A record is not
+  read of a command that was answered. And a speculative release that is held doesn't stop a
+  voter's word for a nothing, though it contradicts it.
+- **That a command is answered at all.**
+
+## What is proved of the leader's reads
+
+A frontend sends a current read to the leader it follows, and a voter asks the leader how far
+its state is current. The leader answers either without ordering anything
+([Section 6.3](../docs/design/tuplesky-design.md)). Two parts of its
+`ReadBarrier` are proved: `reads/rounds.rs`, the rounds that ask the voters whether they still
+hold its ballot, and `reads/wait.rs`, what each read or ask waits for.
+
+- **A round confirms with a slow quorum, and only with one** (`Rounds::answered`). The leader
+  counts as one voter and its own answer as none, a voter counts once, and an answer counts
+  only at the round's ballot. Where the leader alone is a slow quorum the round confirms as it
+  starts (`Rounds::start`).
+- **What covers a read started after it arrived**
+  (`theorem_what_is_covered_was_confirmed_after_it_arrived`). Over any run of rounds that
+  start, are answered and are forgotten, at any ballots: if a round covers what arrived at some
+  moment, then that round started at a later one, at the read's ballot, and every voter of its
+  quorum but the leader answered it after it started.
+- **When it is answered, and at what position** (`Wait::advance`,
+  `theorem_an_answer_is_current`). A read is due at the first turn at which its round has
+  confirmed and everything the leader had proposed when it arrived has executed, and then at
+  what the leader had executed at that turn. The position does not move after that. It is
+  refused when its ballot is not the one led or it waited too long, whichever turn that is, and
+  otherwise it waits.
+- **A round starts unless one of the ballot is young** (`Rounds::may_start`), so rounds don't
+  hold each other back for longer than the spacing.
+
+With `theorem_a_read_waits_for_what_came_before` of a leader's proposals, a read that is due
+has every command that was learned in this ballot before it arrived below its position.
+
+Not covered:
+
+- **What a voter's answer says.** That a voter confirms only the ballot that it promised last,
+  with no other promise in flight, is one condition in `Voter`. That no later leader had
+  anything decided before the read arrived then is for the system's proof (task-d142).
+- **What earlier ballots decided.** It comes before this ballot's first proposal in the order
+  that commands execute in, which is the system's proof too. A leader that has proposed nothing
+  in its ballot refuses.
+- **`ReadBarrier` and `Voter`**, which make the turns of these theorems out of messages: that
+  the size they give is a slow quorum's and one and the same for all rounds, that those who
+  answer are voters of it, that a held read is given each turn, and that what they send is
+  what `advance` said.
+- **The store.** That the snapshot a read is planned over has reached its position is one
+  comparison in `evaluate`, and that it then has every command below that is the
+  materializer's.
+- **The negative control** `skip-read-confirmation`, which gives `start` a quorum of one.
+- **That a read is answered at all.**
+
+## What is proved of the store a peer speaks from
+
+A voter records the store that each peer voter first spoke from, under each incarnation, and
+refuses the promises and reports of a peer that names another one: it was wiped and
+initialized again, and must not count as the voter it was
+([task-d121](../docs/design/tuplesky-prs-plan.md#task-d121)). `peer_store/rows.rs` has the rows
+that were read or written since boot, and the batches that are still in the journal.
+
+- **What is let through** (`StoreRows::known`). A peer is heard under the store that its row
+  names, and once the row is durable. While the row is in the journal the message waits for
+  its batch, and a message that names another store is refused, durable or not.
+- **What waited goes on once its row is durable**
+  (`theorem_what_waited_is_heard`). When the batch is durable the peer is known under the
+  store it named. When the batch failed, the row is gone and the peer's next message is
+  recorded again. Batches are taken in the order they were written, up to the first of which
+  nothing is known (`StoreRows::settle`).
+- **A peer is heard from one store** (`theorem_a_peer_is_heard_from_one_store`). Take any run
+  of rows that are read and written, batches that become durable or fail, and restarts, each
+  of which finds the first of the batches in the journal on the disk, any number of them. If a
+  peer was heard under one store at one moment and under another at a later one, the two are
+  the same store.
+
+Not covered:
+
+- **The disk.** The theorem has a row written only where the disk has none, which `PeerStores`
+  reads by key just before, that a batch told as durable is on the disk and one told as failed
+  never gets there, and that a restart finds the batches in order. The last three are the
+  journal's.
+- **That the batches in the journal have barriers of their own**, which `BarrierAllocator` of
+  coord-core gives. A batch that lands is found by its barrier alone.
+- **`PeerStores` and `HeldFrames`**, which carry out what the rows say: that a message is given
+  to the machine only when it passed, the bounds on what is held, and that a held frame goes on
+  with its own batch.
+- **What records nothing.** A candidate's `NewLeader` and a Sync's leader are refused under
+  another store than the row's, and go on without a row. A Sync that counts another store for
+  some other voter is installed.
+- **What a store says of itself.** That a voter names the store that it runs on, and that two
+  stores never have the same name.
 
 ## How the source is written
 

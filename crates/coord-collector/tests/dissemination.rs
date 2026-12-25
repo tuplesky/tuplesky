@@ -688,6 +688,29 @@ fn a_voter_that_leaves_the_configuration_is_no_longer_a_destination() {
     assert!(c.due_offers(MonotonicMillis::new(u64::MAX), 16).is_empty());
 }
 
+/// What this node's record settles gives its capacity back too, though a
+/// voter never took the submission (task-d140).
+#[test]
+fn a_command_settled_from_the_record_gives_its_capacity_back() {
+    let mut c = collector(8, usize::MAX);
+    let (command, plan) = fan_out(&mut c, 1);
+    report_one(&mut c, 0, &plan, r(2), OfferOutcome::Unreachable);
+    assert!(c.undelivered_bytes() > 0);
+
+    // The votes are in, and the leader's release was lost.
+    adopt_as(&mut c, command, &[r(0), r(1)], PeerRole::Voter);
+    let settled = c.settle_from_record(
+        command,
+        Digest32([1; 32]),
+        ExecutionPosition::new(1).unwrap(),
+        None,
+        b"done",
+    );
+    assert!(matches!(settled, Ok(Progress::Released(_))));
+    assert_eq!(c.undelivered(), 0);
+    assert_eq!(c.undelivered_bytes(), 0);
+}
+
 /// Establish `command` over `voters` and release it, so the test can
 /// reach settlement without rebuilding the consensus stack.
 fn settle(c: &mut Collector, command: CommandId, voters: &[ReplicaId]) {

@@ -750,8 +750,22 @@ fn release_at(
     response: Vec<u8>,
     position: u64,
 ) -> Result<Progress, EvidenceError> {
+    c.on_release(
+        from(0),
+        final_release(command, digest, response, position, None),
+    )
+}
+
+/// The leader's final release of `command`, as these.
+fn final_release(
+    command: CommandId,
+    digest: Digest32,
+    response: Vec<u8>,
+    position: u64,
+    revision: Option<KvRevision>,
+) -> coord_core::capability::ReleasedResult {
     use coord_core::capability::{EstablishedResult, EstablishmentEvidence, ReleasedResult};
-    let released = ReleasedResult::from_gate(
+    ReleasedResult::from_gate(
         EstablishedResult::establish(EstablishmentEvidence {
             command,
             epoch: epoch(),
@@ -759,14 +773,13 @@ fn release_at(
             position: ExecutionPosition::new(position).unwrap(),
             closed_predecessors: vec![],
             result_digest: digest,
-            revision: None,
+            revision,
             fast_path: false,
         })
         .unwrap(),
         response,
         false,
-    );
-    c.on_release(from(0), released)
+    )
 }
 
 /// task-d121 (#325): a submission voters held while its command was a
@@ -825,6 +838,24 @@ fn a_decided_nothings_release_answers_an_entry_no_voter_voted_for() {
             matches!(held, Progress::Held(_)),
             "marked {marked}: {held:?}"
         );
+        // Both under a revision, which a nothing has none of, are held too,
+        // and a voter's `DecidedNothing` contradicts them (#460 review).
+        let written = submit(&mut c, 5);
+        let revision = KvRevision::new(2).ok();
+        let held = c
+            .on_release(
+                from(0),
+                final_release(written, digest, nothing.clone(), 1, revision),
+            )
+            .unwrap();
+        assert!(
+            matches!(held, Progress::Held(_)),
+            "marked {marked}: {held:?}"
+        );
+        assert!(matches!(
+            c.on_evidence(from(2), refused(written, SubmissionRefusal::DecidedNothing)),
+            Err(EvidenceError::AnsweredOtherwise(_))
+        ));
     }
 }
 
@@ -925,6 +956,44 @@ fn a_decided_nothing_against_a_held_release_of_facts_is_refused() {
         command_id: command,
     };
     assert!(matches!(c.resolve(&resolve), Resolution::Pending));
+}
+
+/// A speculative release that says the same doesn't take the place of the
+/// final one held, which a voter's `DecidedNothing` is compared with
+/// (task-d140). One that names another revision is refused.
+#[test]
+fn a_speculative_release_does_not_replace_the_final_one_held() {
+    use coord_core::capability::{EstablishedResult, EstablishmentEvidence, ReleasedResult};
+    let mut c = collector(4);
+    let command = submit(&mut c, 1);
+    let sent = |revision, speculative| {
+        let established = EstablishedResult::establish(EstablishmentEvidence {
+            command,
+            epoch: epoch(),
+            ballot: ballot(0, 0),
+            position: ExecutionPosition::new(4).unwrap(),
+            closed_predecessors: Vec::new(),
+            result_digest: Digest32([9; 32]),
+            revision: KvRevision::new(revision).ok(),
+            fast_path: false,
+        })
+        .unwrap();
+        ReleasedResult::from_gate(established, vec![0xaa], speculative)
+    };
+    for (revision, speculative) in [(3, false), (3, true)] {
+        assert!(matches!(
+            c.on_release(from(0), sent(revision, speculative)),
+            Ok(Progress::Held(HoldReason::AwaitingVotes))
+        ));
+    }
+    assert_eq!(
+        c.on_release(from(0), sent(2, false)),
+        Err(EvidenceError::ReleaseMismatch)
+    );
+    assert!(matches!(
+        c.on_evidence(from(2), refused(command, SubmissionRefusal::DecidedNothing)),
+        Err(EvidenceError::AnsweredOtherwise(_))
+    ));
 }
 
 /// A voter's `DecidedNothing` after this collector answered from a

@@ -3276,6 +3276,24 @@ Another 1,266 lines in the same files, 19%, are not proved and don't need to be:
 
 **Acceptance:** As task-d138's, per property. The collector's, daemon's and storage's suites pass unchanged.
 
+**How it is cut (Dec 25).** As task-d139 was: what a property rests on moves into small types and functions that are proved, and the machines around them stay as they are. Five parts, each its own change: the read barrier, the collector's outcomes, first contact in `peer_store.rs`, what `Node` counts as durable, and what a restart attaches to. Verus now compiles every crate below the daemon, without proofs in most of them, so that a proof there rests on the contracts of Ring 1 and Ring 2.
+
+**The read barrier (Dec 25).** The rounds of a leader's `ReadBarrier` are in `reads/rounds.rs`, and what a read or a freshness ask waits for is in `reads/wait.rs`, which the two had written twice.
+- **A read is answered only after a slow quorum said that it holds the leader's ballot**, asked by a round that started after the read arrived. It is answered at a position that the leader had executed through once everything proposed before the read had executed.
+- **Left to task-d142**: that such an answer from a quorum rules out a later leader's decisions before the read, and that what earlier ballots decided comes before this ballot's first proposal.
+- **Size.** 878 lines of proof for 241 lines of code, 3.6 to one.
+
+**The collector's outcomes (Dec 25).** What answers a command at its collector is in `outcome.rs`. The four ways to an `OutcomeV1::Ok` compared what they had in four places.
+- **All that settles a command says one outcome.** What contradicts an answer is reported and the node stops on it, as before. So is this node's record against the release held, or a voter's word for a nothing against a final one. A second release that contradicts the one held for a pending command is refused, also as before: the first stays held.
+- **One leak closed.** A command that this node's record settled kept its share of the budget for submissions still owed to a voter, if a voter had never taken it. With a voter down for long, the budget would have filled up until the collector refused new commands. A test has the case.
+- **Two comparisons made stricter.** A second release that names another revision is refused, as one with another position was. And a speculative release no longer takes the place of a final one that says the same, which a voter's word for a nothing is compared with.
+- **Left to task-d142**: that a release, a record and a voter's word each say what was decided.
+- **Size.** 520 lines of proof for 304 lines of code, 1.7 to one.
+
+**First contact (Dec 25).** The rows that say which store each peer spoke from are in `peer_store/rows.rs`, apart from the counts and the log lines.
+- **A peer heard under one store is never heard under another**, across failed batches and any number of restarts.
+- **Size.** 596 lines of proof for 86 lines of code, 6.9 to one, half of it the history across restarts.
+
 **Review boundary:** Ring 3. The in-house TCB (`coord-state`, the rest of storage and the daemon, checkpoint and membership) stays qualified by its tests.
 
 <a id="task-d141"></a>

@@ -10,8 +10,8 @@
 # occur once in `file` (under the crate's src/), becomes `new`, and Verus must
 # reject every function in `fails`. A mutant that still verifies, or that
 # Verus cannot read, fails the job.
-crates = ["coord-types", "coord-core", "coord-store-api", "coord-consensus", "coord-journal-api"]
-without_proofs = ["coord-store-api"]
+crates = ["coord-types", "coord-core", "coord-store-api", "coord-consensus", "coord-journal-api", "coord-state", "coord-storage", "coord-transport", "coord-authn", "coord-sts", "coord-node-issuer", "coord-membership", "coord-storage-redb", "coord-checkpoint", "coord-collector", "coord-session", "coord-daemon"]
+without_proofs = ["coord-store-api", "coord-state", "coord-storage", "coord-transport", "coord-authn", "coord-sts", "coord-node-issuer", "coord-membership", "coord-storage-redb", "coord-checkpoint", "coord-session"]
 measured = [
     { file = "crates/coord-core/src/outbox.rs", unproved = ["BarrierAllocator", "TimerTable"] },
     { file = "crates/coord-core/src/outbox/proof.rs" },
@@ -102,6 +102,15 @@ measured = [
     { file = "crates/coord-journal-api/src/frontier/proof.rs" },
     { file = "crates/coord-journal-api/src/head.rs", unproved = ["StreamPosition", "WrittenBytes"] },
     { file = "crates/coord-journal-api/src/head/proof.rs" },
+    { file = "crates/coord-collector/src/clock.rs" },
+    { file = "crates/coord-collector/src/outcome.rs" },
+    { file = "crates/coord-collector/src/outcome/proof.rs" },
+    { file = "crates/coord-daemon/src/reads/rounds.rs" },
+    { file = "crates/coord-daemon/src/reads/rounds/proof.rs" },
+    { file = "crates/coord-daemon/src/reads/wait.rs" },
+    { file = "crates/coord-daemon/src/reads/wait/proof.rs" },
+    { file = "crates/coord-daemon/src/peer_store/rows.rs" },
+    { file = "crates/coord-daemon/src/peer_store/rows/proof.rs" },
 ]
 
 # Durability: the floors answer as the set of completed barriers does.
@@ -6616,3 +6625,354 @@ file = "reporting.rs"
 old = "if entry.phase < Phase::Commit && is_executed(table, command) {"
 new = "if entry.phase < Phase::Commit {"
 fails = ["reporting::in_order"]
+
+[[mutant]]
+name = "round-one-voter-short"
+what = "a round confirms with a slow quorum but one"
+crate = "coord-daemon"
+file = "reads/rounds.rs"
+old = "if answered.confirmed_by.len() < slow_size.saturating_sub(1) {"
+new = "if answered.confirmed_by.len() < slow_size.saturating_sub(2) {"
+fails = ["reads::rounds::Rounds::answered"]
+
+[[mutant]]
+name = "round-one-voter-more"
+what = "a round waits for a voter more than a slow quorum"
+crate = "coord-daemon"
+file = "reads/rounds.rs"
+old = "if answered.confirmed_by.len() < slow_size.saturating_sub(1) {"
+new = "if answered.confirmed_by.len() < slow_size {"
+fails = ["reads::rounds::Rounds::answered"]
+
+[[mutant]]
+name = "round-counts-the-leader-twice"
+what = "the leader's own answer counts beside the leader"
+crate = "coord-daemon"
+file = "reads/rounds.rs"
+old = "if answered.ballot != ballot || from == ballot.leader {"
+new = "if answered.ballot != ballot {"
+fails = ["reads::rounds::Rounds::answered"]
+
+[[mutant]]
+name = "round-of-another-ballot"
+what = "an answer at one ballot counts for a round of another"
+crate = "coord-daemon"
+file = "reads/rounds.rs"
+old = "if answered.ballot != ballot || from == ballot.leader {"
+new = "if from == ballot.leader {"
+fails = ["reads::rounds::Rounds::answered"]
+
+[[mutant]]
+name = "round-confirms-as-it-starts"
+what = "a round confirms as it starts where the leader alone is no slow quorum"
+crate = "coord-daemon"
+file = "reads/rounds.rs"
+old = "let confirmed = slow_size <= 1;"
+new = "let confirmed = slow_size <= 2;"
+fails = ["reads::rounds::Rounds::start"]
+
+[[mutant]]
+name = "round-number-used-twice"
+what = "two rounds take one number, so an answer to the first counts for the second"
+crate = "coord-daemon"
+file = "reads/rounds.rs"
+old = "self.next = round.checked_add(1)?;"
+new = "self.next = round.checked_add(0)?;"
+fails = ["reads::rounds::Rounds::start"]
+
+[[mutant]]
+name = "round-covers-what-came-after-it"
+what = "a round covers a read that arrived just after it started"
+crate = "coord-daemon"
+file = "reads/rounds.rs"
+old = "Some((of, round)) => of == ballot && round >= after,"
+new = "Some((of, round)) => of == ballot && round.saturating_add(1) >= after,"
+fails = ["reads::rounds::Rounds::covers"]
+
+[[mutant]]
+name = "round-covers-another-ballot"
+what = "a round covers the reads of any ballot"
+crate = "coord-daemon"
+file = "reads/rounds.rs"
+old = "Some((of, round)) => of == ballot && round >= after,"
+new = "Some((_, round)) => round >= after,"
+fails = ["reads::rounds::Rounds::covers"]
+
+[[mutant]]
+name = "round-of-an-earlier-ballot-kept"
+what = "a round confirmed at an earlier ballot stands in the way of one at the ballot led now"
+crate = "coord-daemon"
+file = "reads/rounds.rs"
+old = "Some((of, at)) => of != ballot || at < round,"
+new = "Some((_, at)) => at < round.saturating_sub(1),"
+fails = ["reads::rounds::Rounds::answered"]
+
+[[mutant]]
+name = "round-spacing-ignored"
+what = "a round starts however young the last one is"
+crate = "coord-daemon"
+file = "reads/rounds.rs"
+old = "if self.started_within(ballot, now, spacing) {"
+new = "if self.started_within(ballot, now, 0) {"
+fails = ["reads::rounds::Rounds::start"]
+
+[[mutant]]
+name = "read-due-before-its-round"
+what = "a read is due with no round confirmed since it arrived"
+crate = "coord-daemon"
+file = "reads/wait.rs"
+old = "if self.confirmed_at.is_some() && executed_below(self.index) {"
+new = "if executed_below(self.index) {"
+fails = ["reads::wait::Wait::advance"]
+
+[[mutant]]
+name = "read-due-before-its-index"
+what = "a read is due with something it must see not executed"
+crate = "coord-daemon"
+file = "reads/wait.rs"
+old = "if self.confirmed_at.is_some() && executed_below(self.index) {"
+new = "if self.confirmed_at.is_some() {"
+fails = ["reads::wait::Wait::advance"]
+
+[[mutant]]
+name = "read-of-a-ballot-not-led"
+what = "a read is answered by a leader of another ballot"
+crate = "coord-daemon"
+file = "reads/wait.rs"
+old = "Some(ballot) => ballot == self.ballot,"
+new = "Some(_) => true,"
+fails = ["reads::wait::Wait::lapse"]
+
+[[mutant]]
+name = "read-position-moves"
+what = "a read that is due waits for what was executed after it"
+crate = "coord-daemon"
+file = "reads/wait.rs"
+old = "            return Standing::Due(at);"
+new = "            return Standing::Due(executed_through);"
+fails = ["reads::wait::Wait::advance"]
+
+[[mutant]]
+name = "read-shares-the-round-out"
+what = "a read takes the round that started before it arrived"
+crate = "coord-daemon"
+file = "reads/wait.rs"
+old = "after_round: rounds.next(),"
+new = "after_round: rounds.next().saturating_sub(1),"
+fails = ["reads::wait::Wait::new"]
+
+[[mutant]]
+name = "answer-without-the-votes"
+what = "a release answers a command that this collector didn't learn, though the voters send it their votes"
+crate = "coord-collector"
+file = "outcome.rs"
+old = "            || (self.marked\n"
+new = "            || (true\n"
+fails = ["outcome::Held::ruling"]
+
+[[mutant]]
+name = "answer-on-a-speculative-release"
+what = "a marked command is answered on a release that preceded its execution"
+crate = "coord-collector"
+file = "outcome.rs"
+old = "                && !released.speculative()\n"
+new = ""
+fails = ["outcome::Held::ruling"]
+
+[[mutant]]
+name = "answer-under-another-admission"
+what = "a marked command is answered on a release of the command as another caller presented it"
+crate = "coord-collector"
+file = "outcome.rs"
+old = "Some(named) => named == *admission,"
+new = "Some(_) => true,"
+fails = ["outcome::names_admission"]
+
+[[mutant]]
+name = "answer-waits-for-the-wrong-half"
+what = "a command that was learned is said to wait for its votes"
+crate = "coord-collector"
+file = "outcome.rs"
+old = "                _ => HoldReason::AwaitingRelease,"
+new = "                _ => HoldReason::AwaitingVotes,"
+fails = ["outcome::Held::ruling"]
+
+[[mutant]]
+name = "record-not-compared"
+what = "this node's record answers a command whose release says otherwise"
+crate = "coord-collector"
+file = "outcome.rs"
+old = "                return RecordRuling::Contradicted { release, differs };"
+new = "                return RecordRuling::Answer { by: Corroboration::Release, fast };"
+fails = ["outcome::Held::rule_on_record"]
+
+[[mutant]]
+name = "record-answers-alone"
+what = "this node's record answers a command that nothing speaks for"
+crate = "coord-collector"
+file = "outcome.rs"
+old = "        } else if self.from_record {"
+new = "        } else if true {"
+fails = ["outcome::Held::rule_on_record"]
+
+[[mutant]]
+name = "said-revision-not-compared"
+what = "two executions at different revisions are taken as one"
+crate = "coord-collector"
+file = "outcome.rs"
+old = "            revision: self.revision != other.revision,"
+new = "            revision: false,"
+fails = ["outcome::Said::differs"]
+
+[[mutant]]
+name = "nothing-with-a-revision"
+what = "a release under a nothing's digest and bytes that names a revision answers without votes"
+crate = "coord-collector"
+file = "outcome.rs"
+old = "        && released.established().revision().is_none()\n"
+new = ""
+fails = ["outcome::releases_a_nothing"]
+
+[[mutant]]
+name = "nothing-over-a-release"
+what = "a voter's word for a nothing ends a command whose final release says otherwise"
+crate = "coord-collector"
+file = "outcome.rs"
+old = "        if released.speculative() || releases_a_nothing(released) {"
+new = "        if released.speculative() || !releases_a_nothing(released) {"
+fails = ["outcome::Held::denies_nothing"]
+
+[[mutant]]
+name = "release-replaced-by-a-speculative-one"
+what = "a speculative release takes the place of the final one held"
+crate = "coord-collector"
+file = "outcome.rs"
+old = "            if released.speculative() && !held.speculative() {"
+new = "            if released.speculative() && held.speculative() {"
+fails = ["outcome::Held::hear"]
+
+[[mutant]]
+name = "release-not-compared-with-the-one-held"
+what = "a second release that says otherwise takes the place of the first"
+crate = "coord-collector"
+file = "outcome.rs"
+old = "                return false;\n"
+new = ""
+fails = ["outcome::Held::hear"]
+
+[[mutant]]
+name = "void-keeps-the-release"
+what = "a release of the old ballot is held into the new one"
+crate = "coord-collector"
+file = "outcome.rs"
+old = "        self.votes = VoteSet::new(quorum, command);\n        self.released = None;\n"
+new = "        self.votes = VoteSet::new(quorum, command);\n"
+fails = ["outcome::Held::void"]
+
+[[mutant]]
+name = "answered-nothing-never-placed"
+what = "a nothing that was answered agrees with final releases at any two positions"
+crate = "coord-collector"
+file = "outcome.rs"
+old = "        if is_final {\n            self.said = Some(own);\n        }\n"
+new = ""
+fails = ["outcome::Answered::hear"]
+
+[[mutant]]
+name = "answered-otherwise-unseen"
+what = "a late release that gives another answer than the one given is not reported"
+crate = "coord-collector"
+file = "outcome.rs"
+old = "        let differs = release.differs(&own, same);\n        if differs.any() {\n            return Some((own, differs));"
+new = "        let differs = release.differs(&own, true);\n        if differs.any() {\n            return Some((own, differs));"
+fails = ["outcome::Answered::hear"]
+
+[[mutant]]
+name = "row-of-another-store-passes"
+what = "a peer whose row names another store is let through"
+crate = "coord-daemon"
+file = "peer_store/rows.rs"
+old = "            Some((recorded, _)) if *recorded != store => Known::Other(*recorded),\n"
+new = ""
+fails = ["peer_store::rows::StoreRows::known"]
+
+[[mutant]]
+name = "row-in-flight-passes"
+what = "a peer is let through while its row is still in the journal"
+crate = "coord-daemon"
+file = "peer_store/rows.rs"
+old = "            Some((_, Some(barrier))) => Known::SameOnce(*barrier),\n            Some((_, None)) => Known::Same,"
+new = "            Some((_, _)) => Known::Same,"
+fails = ["peer_store::rows::StoreRows::known"]
+
+[[mutant]]
+name = "row-written-counts-as-durable"
+what = "a row counts as durable as it is written"
+crate = "coord-daemon"
+file = "peer_store/rows.rs"
+old = "self.rows.insert(peer, (store, Some(barrier)));"
+new = "self.rows.insert(peer, (store, None));"
+fails = ["peer_store::rows::StoreRows::write"]
+
+[[mutant]]
+name = "row-write-not-followed"
+what = "nothing tells when a row that was written is durable"
+crate = "coord-daemon"
+file = "peer_store/rows.rs"
+old = "        self.unsettled.push_back((barrier, peer));\n"
+new = ""
+fails = ["peer_store::rows::StoreRows::write"]
+
+[[mutant]]
+name = "row-read-not-kept"
+what = "a row read from the disk is forgotten"
+crate = "coord-daemon"
+file = "peer_store/rows.rs"
+old = "        self.rows.insert(peer, (store, None));\n    }\n"
+new = "    }\n"
+fails = ["peer_store::rows::StoreRows::read"]
+
+[[mutant]]
+name = "row-settles-unknown"
+what = "a batch of which nothing is known counts as durable"
+crate = "coord-daemon"
+file = "peer_store/rows.rs"
+old = "if !failed && !is_durable(&barrier) {"
+new = "if !failed && !is_durable(&barrier) && false {"
+fails = ["peer_store::rows::StoreRows::settle"]
+
+[[mutant]]
+name = "row-of-a-failed-batch-stays"
+what = "the row of a failed batch is kept, in no batch"
+crate = "coord-daemon"
+file = "peer_store/rows.rs"
+old = "                self.rows.remove(&peer);\n"
+new = ""
+fails = ["peer_store::rows::StoreRows::settle"]
+
+[[mutant]]
+name = "row-stays-in-flight"
+what = "a row stays in flight once its batch is durable"
+crate = "coord-daemon"
+file = "peer_store/rows.rs"
+old = "                    self.rows.insert(peer, (store, None));\n                }"
+new = "                    let _ = store;\n                }"
+fails = ["peer_store::rows::StoreRows::settle"]
+
+[[mutant]]
+name = "row-failure-told-as-durable"
+what = "what waited for a failed batch goes on"
+crate = "coord-daemon"
+file = "peer_store/rows.rs"
+old = "settled.failed.push(barrier);"
+new = "settled.durable.push(barrier);"
+fails = ["peer_store::rows::StoreRows::settle"]
+
+[[mutant]]
+name = "row-batch-left-out"
+what = "a batch waited for is taken off without its fate being taken"
+crate = "coord-daemon"
+file = "peer_store/rows.rs"
+old = "                self.unsettled.push_front((barrier, peer));\n"
+new = ""
+fails = ["peer_store::rows::StoreRows::settle"]

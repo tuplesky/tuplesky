@@ -190,6 +190,7 @@ pub use handoff::{
     SealCertificate, Stage, Stance, StanceError, StanceLedger, StanceRecord, TerminalCertificate,
     TerminalReport, TerminalReportError, Transition, cancel, resume, seal, select_terminal,
 };
+pub use index::{keep_in_map, same_key};
 pub use leader::{
     CONSERVATIVE_KEY, FenceReason, Leader, LeaderConfig, MAX_PROPOSAL_ATTEMPTS, Proposal,
     REPROPOSE_BATCH, RESEND_BACKOFF_CAP, RESEND_HANDOFF_CALLS, RESEND_INTERVAL_CAP,

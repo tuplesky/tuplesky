@@ -41,15 +41,12 @@ use std::collections::{BTreeMap, VecDeque};
 use std::sync::Arc;
 
 use coord_consensus::{
-    BallotConfiguration, FastAck, Learned, ProtocolMessage, SubmissionRefusal, Vote, VoteError,
-    VoteSet,
+    BallotConfiguration, FastAck, ProtocolMessage, SubmissionRefusal, Vote, VoteError,
 };
 use coord_core::capability::{ReleasedResult, admission_digest};
 use coord_core::event::{AdmittedRequest, PeerProvenance};
 use coord_types::identity::Digest32;
-use coord_types::ids::{
-    Ballot, ConfigurationEpoch, ExecutionPosition, KvRevision, ReplicaId, SessionId,
-};
+use coord_types::ids::{ExecutionPosition, KvRevision, ReplicaId, SessionId};
 use coord_types::wire_v1::{
     BoundedBytes, MessageV1, OutcomeV1, ResolveRequestV1, ResponseV1, decode_stream,
 };
@@ -57,6 +54,8 @@ use coord_types::{CommandId, RetryKey};
 
 use crate::clock::MonotonicMillis;
 use crate::codes;
+use crate::outcome::{Answered, Corroboration, Held, RecordRuling, Ruling};
+pub use crate::outcome::{Differs, HoldReason, ReleaseOrigin, Said};
 
 use crate::trace::{CollectorEvent, command_hex, replica_hex};
 use crate::wire::{SubmitV1, submit_frame, submit_frame_answer_on_release, submit_frame_relayed};
@@ -410,26 +409,6 @@ pub enum EvidenceError {
     AnsweredOtherwise(Box<Mismatch>),
 }
 
-/// What a release still waits for.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum HoldReason {
-    /// The learning predicate does not hold over counted votes.
-    AwaitingVotes,
-    /// The leader's release-gate result has not arrived.
-    AwaitingRelease,
-    /// A voter refused the submission in a way only the command's
-    /// durable record can answer: it holds the command under other
-    /// admission facts, or executed it long ago and forgot its payload
-    /// (task-d22). The entry is settled from this node's record.
-    AwaitingRecord,
-    /// A command answered on the release alone holds a release it may
-    /// not be answered on (task-d100, step A): a speculative one, or one
-    /// naming another admission than the one it was submitted under. It
-    /// is settled from this node's record against that release, or by a
-    /// voter's refusal, as one holding a release without learning is.
-    ReleaseNotAnswerable,
-}
-
 /// A released result for a caller.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Release {
@@ -547,124 +526,12 @@ pub enum MismatchCheck {
     DecidedNothingAgainstRelease,
 }
 
-/// What one side of a [`Mismatch`] says the command produced.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Said {
-    /// The release it came from; `None` for this node's own record of the
-    /// command, which nobody released.
-    pub release: Option<ReleaseOrigin>,
-    /// Execution position.
-    pub position: ExecutionPosition,
-    /// KV revision.
-    pub revision: Option<KvRevision>,
-    /// Result digest.
-    pub result_digest: Digest32,
-    /// Length in bytes of the response it carries.
-    pub response_len: usize,
-}
-
-/// Where a released result came from.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct ReleaseOrigin {
-    /// The replica that sent the release.
-    pub sender: ReplicaId,
-    /// Its configuration epoch.
-    pub epoch: ConfigurationEpoch,
-    /// Its ballot.
-    pub ballot: Ballot,
-    /// Whether it preceded materialization.
-    pub speculative: bool,
-}
-
-/// Which compared fields of a [`Mismatch`] differ. The release's sender,
-/// epoch, ballot and speculative flag are shown, not compared.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct Differs {
-    /// The execution positions.
-    pub position: bool,
-    /// The KV revisions.
-    pub revision: bool,
-    /// The result digests.
-    pub result_digest: bool,
-    /// The response bytes.
-    pub response: bool,
-}
-
-impl Differs {
-    /// Whether any compared field differs.
-    pub const fn any(&self) -> bool {
-        self.position || self.revision || self.result_digest || self.response
-    }
-
-    /// The names of the fields that differ, in a fixed order.
-    pub fn names(&self) -> Vec<&'static str> {
-        [
-            (self.position, "position"),
-            (self.revision, "revision"),
-            (self.result_digest, "result digest"),
-            (self.response, "response"),
-        ]
-        .into_iter()
-        .filter_map(|(differs, name)| differs.then_some(name))
-        .collect()
-    }
-}
-
-impl Said {
-    fn released(sender: ReplicaId, released: &ReleasedResult) -> Self {
-        let established = released.established();
-        Said {
-            release: Some(ReleaseOrigin {
-                sender,
-                epoch: established.epoch(),
-                ballot: established.ballot(),
-                speculative: released.speculative(),
-            }),
-            position: established.position(),
-            revision: established.revision(),
-            result_digest: established.result_digest(),
-            response_len: released.response().len(),
-        }
-    }
-
-    /// The canonical refusal of a decided nothing (task-d121) at
-    /// `position`: what a voter's `DecidedNothing` says, compared at the
-    /// position a release names, since the refusal names none.
-    fn decided_nothing(position: ExecutionPosition) -> Self {
-        Said {
-            release: None,
-            position,
-            revision: None,
-            result_digest: coord_storage::retry::decided_nothing_digest(),
-            response_len: coord_storage::retry::decided_nothing_response().len(),
-        }
-    }
-
-    /// The fields of `self` and `other` that differ, the response bytes
-    /// aside: `Said` carries only their length, and the caller compares
-    /// the bytes.
-    fn differs(&self, other: &Said) -> Differs {
-        Differs {
-            position: self.position != other.position,
-            revision: self.revision != other.revision,
-            result_digest: self.result_digest != other.result_digest,
-            response: false,
-        }
-    }
-}
-
 #[derive(Debug)]
 struct Pending {
     retry_key: RetryKey,
     session: SessionId,
-    /// Digest of the admission this collector submitted the command
-    /// with. Evidence counted for the command must agree with it: a
-    /// voter that acknowledged the same identity under other attested
-    /// facts did not acknowledge this request.
-    admission: coord_types::identity::Digest32,
-    votes: VoteSet,
-    /// The leader's release, with the replica it came from.
-    released: Option<(ReplicaId, ReleasedResult)>,
+    /// What it holds that may answer it.
+    held: Held,
     attached: bool,
     deadline: Option<MonotonicMillis>,
     timed_out: bool,
@@ -692,16 +559,6 @@ struct Pending {
     /// ([`SOLICIT_LEADER_AFTER_MILLIS`]); `None` for an unmarked entry
     /// and once it has been.
     solicit_leader_at: Option<MonotonicMillis>,
-    /// Whether this node's durable record of the command may settle it
-    /// with nothing of the collector's own to corroborate it: a voter
-    /// refused it in a way only the record answers, it was asked for
-    /// more than once, or a ballot change voided what it held (task-d22).
-    from_record: bool,
-    /// Whether it was submitted as answered on the leader's release
-    /// alone (task-d100, step A): the voters send this frontend no
-    /// evidence for it, so it is answered on a final release whose
-    /// admission is the one it was submitted under.
-    marked: bool,
     /// Whether it is still relayed to its ballot's leader alone
     /// (task-d102, task-d100's step B): `frame` is the relayed
     /// submission, and every voter but the leader is no destination.
@@ -734,10 +591,7 @@ pub struct Collector {
     /// and an answer over the deliverable bound is the same
     /// `RESULT_TOO_LARGE` whatever it replaced.
     ///
-    /// The execution is `None` for a decided nothing settled from one
-    /// voter's `DecidedNothing` (task-d121): its canonical refusal names
-    /// no position, and nothing here learned one.
-    resolved: BTreeMap<RetryKey, (CommandId, ResponseV1, Option<Said>)>,
+    resolved: BTreeMap<RetryKey, (CommandId, ResponseV1, Answered)>,
     resolved_order: VecDeque<RetryKey>,
     /// The golden event trace, kept only by a collector made with
     /// [`Collector::traced`]: it grows with every transition and nothing
@@ -815,7 +669,7 @@ impl Collector {
     /// The admission digest `command` was submitted under, while it is
     /// outstanding: what evidence for it has to agree with.
     pub fn admission(&self, command: &CommandId) -> Option<coord_types::identity::Digest32> {
-        self.pending.get(command).map(|p| p.admission)
+        self.pending.get(command).map(|p| p.held.admission())
     }
 
     /// Mark the commands submitted from now on as answered on the
@@ -1049,9 +903,12 @@ impl Collector {
             Pending {
                 retry_key: key,
                 session: admitted.receipt.session(),
-                admission: admission_digest(Some(&admitted.receipt.facts()), request.ack_through),
-                votes: VoteSet::new(self.config.quorum.clone(), command),
-                released: None,
+                held: Held::new(
+                    self.config.quorum.clone(),
+                    command,
+                    admission_digest(Some(&admitted.receipt.facts()), request.ack_through),
+                    marked,
+                ),
                 attached: true,
                 deadline: deadline(since, request.deadline_ms),
                 timed_out: false,
@@ -1062,8 +919,6 @@ impl Collector {
                 // falls back to fan-out instead.
                 solicit_leader_at: (marked && !relayed)
                     .then(|| now.plus(SOLICIT_LEADER_AFTER_MILLIS)),
-                from_record: false,
-                marked,
                 relayed,
                 relay_fallback_at: relayed.then(|| now.plus(RELAY_FALLBACK_MILLIS)),
                 relay_asked_leader: false,
@@ -1254,7 +1109,7 @@ impl Collector {
         let mut out = Vec::new();
         let mut spent = 0usize;
         for (command, entry) in &mut self.pending {
-            let waiting = entry.released.is_none() && entry.votes.learned().is_none();
+            let waiting = entry.held.waits_for_both();
             // A relayed entry its leader took and hasn't answered within
             // the bound is asked of that leader alone again, once: the
             // leader is the one voter that can publish a lost release
@@ -1338,7 +1193,7 @@ impl Collector {
             entry.solicit_at = now.plus(SOLICIT_AFTER_MILLIS);
             entry.solicited = entry.solicited.saturating_add(1);
             if entry.solicited >= 2 {
-                entry.from_record = true;
+                entry.held.ask_the_record();
             }
             // Still relayed: asked of the leader alone, as it was
             // submitted (task-d102).
@@ -1425,7 +1280,7 @@ impl Collector {
     pub fn next_solicit(&self) -> Option<MonotonicMillis> {
         self.pending
             .values()
-            .filter(|entry| entry.released.is_none() && entry.votes.learned().is_none())
+            .filter(|entry| entry.held.waits_for_both())
             .map(|entry| {
                 let at = entry
                     .solicit_leader_at
@@ -1487,7 +1342,7 @@ impl Collector {
                     admission: self
                         .pending
                         .get(&command)
-                        .map_or_else(|| admission_digest(None, 0), |p| p.admission),
+                        .map_or_else(|| admission_digest(None, 0), |p| p.held.admission()),
                     seqnum: Some(seqnum),
                 }),
             ),
@@ -1503,10 +1358,10 @@ impl Collector {
         let result = if claimed != sender {
             Err(EvidenceError::SenderMismatch { sender, claimed })
         } else if let Some(entry) = self.pending.get_mut(&command) {
-            if entry.marked {
+            if entry.held.marked() {
                 self.evidence_for_marked += 1;
             }
-            entry.votes.add(vote).map_err(EvidenceError::Vote)
+            entry.held.count(vote).map_err(EvidenceError::Vote)
         } else if self.is_resolved(&command) {
             record(&mut self.trace, || {
                 evidence_event(&command, &sender, kind, true, None)
@@ -1573,26 +1428,11 @@ impl Collector {
             // release would contradict the voter's answer in the other
             // order (Astra on #328).
             if matches!(refusal, SubmissionRefusal::DecidedNothing) {
-                let answered = self
-                    .resolved
-                    .values()
-                    .find(|(c, _, _)| *c == command)
-                    .and_then(|(_, _, own)| *own);
-                if let Some(answered) = answered {
-                    let own = Said {
-                        release: Some(self.refusal_origin(sender)),
-                        ..Said::decided_nothing(answered.position)
-                    };
-                    let differs = answered.differs(&own);
-                    if differs.any() {
-                        return Err(EvidenceError::AnsweredOtherwise(Box::new(Mismatch {
-                            command,
-                            check: MismatchCheck::DecidedNothingAgainstRelease,
-                            release: answered,
-                            own,
-                            differs,
-                        })));
-                    }
+                let denied = self
+                    .answered(&command)
+                    .and_then(|(_, answered)| answered.denies_nothing());
+                if let Some(denied) = denied {
+                    return Err(self.decided_otherwise(command, sender, denied));
                 }
             }
             return if self.is_resolved(&command) {
@@ -1626,30 +1466,12 @@ impl Collector {
             // says otherwise (#328 reviews): a divergence, not an answer.
             // The entry stays as it is, and the node stops on it as it
             // does when the release comes second.
-            let voter = sender;
-            if let Some((leader, released)) = self
+            let denied = self
                 .pending
                 .get(&command)
-                .and_then(|entry| entry.released.as_ref())
-                .filter(|(_, released)| !released.speculative() && !releases_a_nothing(released))
-            {
-                let release = Said::released(*leader, released);
-                let own = Said {
-                    release: Some(self.refusal_origin(voter)),
-                    ..Said::decided_nothing(release.position)
-                };
-                let differs = Differs {
-                    response: released.response()
-                        != coord_storage::retry::decided_nothing_response().as_slice(),
-                    ..release.differs(&own)
-                };
-                return Err(EvidenceError::AnsweredOtherwise(Box::new(Mismatch {
-                    command,
-                    check: MismatchCheck::DecidedNothingAgainstRelease,
-                    release,
-                    own,
-                    differs,
-                })));
+                .and_then(|entry| entry.held.denies_nothing());
+            if let Some(denied) = denied {
+                return Err(self.decided_otherwise(command, sender, denied));
             }
             return Ok(self.settle_decided_nothing(command));
         }
@@ -1666,7 +1488,7 @@ impl Collector {
             }
             return Ok(Progress::Held(HoldReason::AwaitingRelease));
         }
-        entry.from_record = true;
+        entry.held.ask_the_record();
         Ok(Progress::Held(HoldReason::AwaitingRecord))
     }
 
@@ -1681,7 +1503,7 @@ impl Collector {
             return Err(EvidenceError::NotAVoter { sender });
         }
         let command = released.established().command();
-        let result = self.check_release(sender, &released);
+        let result = self.check_release(sender, released);
         match result {
             Ok(settled) => {
                 record(&mut self.trace, || {
@@ -1705,7 +1527,7 @@ impl Collector {
     fn check_release(
         &mut self,
         sender: ReplicaId,
-        released: &ReleasedResult,
+        released: ReleasedResult,
     ) -> Result<bool, EvidenceError> {
         let quorum = &self.config.quorum;
         if sender != quorum.leader() {
@@ -1724,61 +1546,59 @@ impl Collector {
             // answer may have come from this node's own record, which
             // agrees with the leader's only if this node executed the
             // command where the leader did (task-d12).
-            let answered = self
-                .resolved
-                .values()
-                .find(|(c, _, _)| *c == command)
-                .map(|(_, response, own)| (response.clone(), *own));
-            return match answered {
-                Some((answered, own)) => {
-                    let response =
-                        self.answer_of(command, established.revision(), released.response());
-                    let release = Said::released(sender, released);
-                    // A decided nothing answered from one voter named no
-                    // position: the release is compared with the
-                    // canonical refusal at the position it names, and the
-                    // first final one that agrees fixes that position for
-                    // every later one (Astra on #328).
-                    let unplaced = own.is_none();
-                    let own = own.unwrap_or_else(|| Said::decided_nothing(established.position()));
-                    let differs = Differs {
-                        response: response != answered,
-                        ..release.differs(&own)
-                    };
-                    if differs.any() {
-                        Err(EvidenceError::AnsweredOtherwise(Box::new(Mismatch {
-                            command,
-                            check: MismatchCheck::LateReleaseAgainstAnswer,
-                            release,
-                            own,
-                            differs,
-                        })))
-                    } else {
-                        if unplaced
-                            && !released.speculative()
-                            && let Some((_, _, kept)) =
-                                self.resolved.values_mut().find(|(c, _, _)| *c == command)
-                        {
-                            *kept = Some(own);
-                        }
-                        Ok(true)
-                    }
-                }
-                None => Err(EvidenceError::UnknownCommand),
+            let Some((_, answer, answered)) =
+                self.resolved.values_mut().find(|(c, _, _)| *c == command)
+            else {
+                return Err(EvidenceError::UnknownCommand);
+            };
+            let response = answer_of(command, established.revision(), released.response());
+            let release = Said::released(sender, &released);
+            return match answered.hear(&release, !released.speculative(), response == *answer) {
+                None => Ok(true),
+                Some((own, differs)) => Err(EvidenceError::AnsweredOtherwise(Box::new(Mismatch {
+                    command,
+                    check: MismatchCheck::LateReleaseAgainstAnswer,
+                    release,
+                    own,
+                    differs,
+                }))),
             };
         };
-        if let Some((_, previous)) = &entry.released {
-            // A final release may follow a speculative one; anything else
-            // that differs is a mismatch.
-            if previous.established().result_digest() != established.result_digest()
-                || previous.established().position() != established.position()
-                || previous.response() != released.response()
-            {
-                return Err(EvidenceError::ReleaseMismatch);
-            }
+        // A final release may follow a speculative one; anything else
+        // that differs is a mismatch.
+        if entry.held.hear(sender, released) {
+            Ok(false)
+        } else {
+            Err(EvidenceError::ReleaseMismatch)
         }
-        entry.released = Some((sender, released.clone()));
-        Ok(false)
+    }
+
+    /// The answer kept for `command`, and what it was answered with.
+    fn answered(&self, command: &CommandId) -> Option<(&ResponseV1, &Answered)> {
+        self.resolved
+            .values()
+            .find(|(c, _, _)| c == command)
+            .map(|(_, response, answered)| (response, answered))
+    }
+
+    /// `voter` says that `command` was decided as nothing, which what this
+    /// collector holds or answered denies.
+    fn decided_otherwise(
+        &self,
+        command: CommandId,
+        voter: ReplicaId,
+        (release, own, differs): (Said, Said, Differs),
+    ) -> EvidenceError {
+        EvidenceError::AnsweredOtherwise(Box::new(Mismatch {
+            command,
+            check: MismatchCheck::DecidedNothingAgainstRelease,
+            release,
+            own: Said {
+                release: Some(self.refusal_origin(voter)),
+                ..own
+            },
+            differs,
+        }))
     }
 
     /// Where a voter's `DecidedNothing` came from, shown on its side of a
@@ -1794,74 +1614,41 @@ impl Collector {
     }
 
     fn is_resolved(&self, command: &CommandId) -> bool {
-        self.resolved.values().any(|(c, _, _)| c == command)
+        self.answered(command).is_some()
     }
 
-    /// The release rule: both the collector's learning predicate and the
-    /// leader's release must hold. For a marked entry (task-d100, step
-    /// A), the leader's release alone, once it is final and names the
-    /// admission the entry was submitted under: the leader released it
-    /// only after learning it over the same acknowledgements, and a
-    /// release under other facts, or a speculative one, is held as one
-    /// without learning is held.
+    /// The release rule ([`Held::ruling`]): answer `command` if what it
+    /// holds answers it.
     fn try_release(&mut self, command: CommandId) -> Progress {
         let Some(entry) = self.pending.get(&command) else {
             return Progress::Settled;
         };
-        // A decided nothing's final release (task-d121, #325): the answer
-        // to a submission voters held while the command was a nothing
-        // below COMMIT. They never voted for it, so no learning predicate
-        // holds, and the release names the marker rather than the
-        // admission it was submitted under. Its response is the canonical
-        // refusal, which no other execution produces: it is definite from
-        // the leader alone, as one voter's `DecidedNothing` is.
-        let nothing = entry
-            .released
-            .as_ref()
-            .is_some_and(|(_, released)| releases_a_nothing(released));
-        if (entry.marked || nothing) && entry.votes.learned().is_none() {
-            let Some((sender, released)) = entry.released.clone() else {
+        let (speculative, fast, learned) = match entry.held.ruling() {
+            Ruling::Answer {
+                speculative,
+                fast,
+                learned,
+            } => (speculative, fast, learned),
+            Ruling::Hold(reason) => {
                 record(&mut self.trace, || CollectorEvent::Held {
                     command: command_hex(&command),
-                    reason: "awaiting-release".into(),
+                    reason: match reason {
+                        HoldReason::AwaitingVotes => "awaiting-votes",
+                        HoldReason::AwaitingRelease => "awaiting-release",
+                        HoldReason::AwaitingRecord => "awaiting-record",
+                        HoldReason::ReleaseNotAnswerable => "release-not-answerable",
+                    }
+                    .into(),
                 });
-                return Progress::Held(HoldReason::AwaitingRelease);
-            };
-            if !nothing && (released.speculative() || released.admission() != Some(entry.admission))
-            {
-                record(&mut self.trace, || CollectorEvent::Held {
-                    command: command_hex(&command),
-                    reason: "release-not-answerable".into(),
-                });
-                return Progress::Held(HoldReason::ReleaseNotAnswerable);
+                return Progress::Held(reason);
             }
-            let entry = self.pending.remove(&command).expect("present");
-            self.undelivered_bytes = self
-                .undelivered_bytes
-                .saturating_sub(entry.dissemination.reserved);
-            let established = released.established();
-            let fast = established.fast_path();
-            let response = self.answer_of(command, established.revision(), released.response());
-            let executed = Said::released(sender, &released);
-            return self.finish(command, entry, (response, executed), false, fast);
-        }
-        let Some(learned) = entry.votes.learned() else {
-            record(&mut self.trace, || CollectorEvent::Held {
-                command: command_hex(&command),
-                reason: "awaiting-votes".into(),
-            });
-            return Progress::Held(HoldReason::AwaitingVotes);
         };
-        let Some((sender, released)) = entry.released.clone() else {
-            record(&mut self.trace, || CollectorEvent::Held {
-                command: command_hex(&command),
-                reason: "awaiting-release".into(),
-            });
-            return Progress::Held(HoldReason::AwaitingRelease);
-        };
-        let entry = self.pending.remove(&command).expect("present");
-        // Settled, so the dissemination obligation ends here. A command
-        // may legitimately be established by the quorum it needed
+        let (sender, released) = entry.held.release().expect("answered with it");
+        let revision = released.established().revision();
+        let response = answer_of(command, revision, released.response());
+        let executed = Said::released(*sender, released);
+        let entry = self.take(&command);
+        // A command may legitimately be established by the quorum it needed
         // before a saturated voter ever took its submission, and
         // holding this collector's capacity open for an unreachable
         // minority after the answer exists would be paying for a
@@ -1869,49 +1656,25 @@ impl Collector {
         // the replication and recovery path's to close, which is what
         // it is for; what is owed here is to say so rather than let it
         // pass unrecorded.
-        self.undelivered_bytes = self
-            .undelivered_bytes
-            .saturating_sub(entry.dissemination.reserved);
         let missed = entry.dissemination.missing();
-        if !missed.is_empty() {
+        if learned && !missed.is_empty() {
             record(&mut self.trace, || CollectorEvent::Undisseminated {
                 command: command_hex(&command),
                 missed: missed.iter().map(replica_hex).collect(),
             });
         }
-        let fast = matches!(learned, Learned::Fast { .. });
-        let established = released.established();
-        let response = self.answer_of(command, established.revision(), released.response());
-        let executed = Said::released(sender, &released);
-        self.finish(
-            command,
-            entry,
-            (response, executed),
-            released.speculative(),
-            fast,
-        )
+        self.finish(command, entry, (response, executed), speculative, fast)
     }
 
-    /// The response a caller is handed for a result, bounded by what
-    /// can be delivered.
-    ///
-    /// Bounded by the API frame class, not by the storage result bound:
-    /// a result between the two is real but undeliverable, and saying so
-    /// is an answer while silence is not.
-    fn answer_of(
-        &self,
-        command: CommandId,
-        revision: Option<KvRevision>,
-        result: &[u8],
-    ) -> ResponseV1 {
-        let deliverable = result.len() <= MAX_DELIVERABLE_RESULT_BYTES;
-        match BoundedBytes::new(result.to_vec()) {
-            Ok(result) if deliverable => ResponseV1 {
-                command_id: command,
-                outcome: OutcomeV1::Ok { revision, result },
-            },
-            _ => codes::error_response(command, codes::RESULT_TOO_LARGE, "result bound"),
-        }
+    /// Take `command` out of the pending ones, now that it has its answer.
+    /// The obligation to disseminate it ends here, and with it the bytes
+    /// reserved for that.
+    fn take(&mut self, command: &CommandId) -> Pending {
+        let entry = self.pending.remove(command).expect("present");
+        self.undelivered_bytes = self
+            .undelivered_bytes
+            .saturating_sub(entry.dissemination.reserved);
+        entry
     }
 
     /// Retire a pending entry with its answer: retain the outcome for
@@ -1928,12 +1691,17 @@ impl Collector {
             OutcomeV1::Ok { revision, .. } => revision.map(|r| r.get()),
             _ => None,
         };
-        self.retain(entry.retry_key, command, response.clone(), Some(executed));
+        self.retain(
+            entry.retry_key,
+            command,
+            response.clone(),
+            Answered::with(executed),
+        );
         record(&mut self.trace, || CollectorEvent::Released {
             command: command_hex(&command),
             speculative,
             fast,
-            voters: entry.votes.voted().iter().map(replica_hex).collect(),
+            voters: entry.held.votes().voted().iter().map(replica_hex).collect(),
             revision,
             delivered: entry.attached,
         });
@@ -1963,7 +1731,7 @@ impl Collector {
     pub fn half_established(&self) -> Vec<(CommandId, RetryKey)> {
         self.pending
             .iter()
-            .filter(|(_, e)| e.from_record || e.votes.learned().is_some() != e.released.is_some())
+            .filter(|(_, e)| e.held.may_settle_from_record())
             .map(|(c, e)| (*c, e.retry_key))
             .collect()
     }
@@ -2008,36 +1776,30 @@ impl Collector {
                 Err(SettleError::NotPending)
             };
         };
-        let learned = entry.votes.learned();
-        let fast = matches!(learned, Some(Learned::Fast { .. }));
-        let corroborated = match (&entry.released, learned.is_some()) {
-            (Some((sender, released)), _) => {
-                let release = Said::released(*sender, released);
-                let differs = Differs {
-                    response: released.response() != response,
-                    ..release.differs(&own)
-                };
-                if differs.any() {
-                    return Err(SettleError::Mismatch(Box::new(Mismatch {
-                        command,
-                        check: MismatchCheck::HeldReleaseAgainstRecord,
-                        release,
-                        own,
-                        differs,
-                    })));
-                }
-                "release"
+        let (by, fast) = match entry.held.rule_on_record(&own, response) {
+            RecordRuling::Answer { by, fast } => (by, fast),
+            RecordRuling::Uncorroborated => return Err(SettleError::Uncorroborated),
+            RecordRuling::Contradicted { release, differs } => {
+                return Err(SettleError::Mismatch(Box::new(Mismatch {
+                    command,
+                    check: MismatchCheck::HeldReleaseAgainstRecord,
+                    release,
+                    own,
+                    differs,
+                })));
             }
-            (None, true) => "votes",
-            (None, false) if entry.from_record => "record",
-            (None, false) => return Err(SettleError::Uncorroborated),
         };
-        let entry = self.pending.remove(&command).expect("present");
+        let entry = self.take(&command);
         record(&mut self.trace, || CollectorEvent::SettledFromRecord {
             command: command_hex(&command),
-            corroborated: corroborated.into(),
+            corroborated: match by {
+                Corroboration::Release => "release",
+                Corroboration::Votes => "votes",
+                Corroboration::Record => "record",
+            }
+            .into(),
         });
-        let response = self.answer_of(command, revision, response);
+        let response = answer_of(command, revision, response);
         Ok(self.finish(command, entry, (response, own), false, fast))
     }
 
@@ -2065,13 +1827,10 @@ impl Collector {
                 Err(SettleError::NotPending)
             };
         };
-        if bound == command || !entry.from_record {
+        if bound == command || !entry.held.asks_the_record() {
             return Err(SettleError::Uncorroborated);
         }
-        let entry = self.pending.remove(&command).expect("present");
-        self.undelivered_bytes = self
-            .undelivered_bytes
-            .saturating_sub(entry.dissemination.reserved);
+        let entry = self.take(&command);
         self.bindings.remove(&entry.retry_key);
         record(&mut self.trace, || CollectorEvent::SettledFromRecord {
             command: command_hex(&command),
@@ -2106,20 +1865,22 @@ impl Collector {
     /// position the release names, since nothing here says where it
     /// executed.
     fn settle_decided_nothing(&mut self, command: CommandId) -> Progress {
-        let entry = self.pending.remove(&command).expect("present");
-        self.undelivered_bytes = self
-            .undelivered_bytes
-            .saturating_sub(entry.dissemination.reserved);
+        let entry = self.take(&command);
         record(&mut self.trace, || CollectorEvent::SettledFromRecord {
             command: command_hex(&command),
             corroborated: "decided-nothing".into(),
         });
-        let response = self.answer_of(
+        let response = answer_of(
             command,
             None,
             &coord_storage::retry::decided_nothing_response(),
         );
-        self.retain(entry.retry_key, command, response.clone(), None);
+        self.retain(
+            entry.retry_key,
+            command,
+            response.clone(),
+            Answered::nothing(),
+        );
         Progress::Released(Release {
             retry_key: entry.retry_key,
             command,
@@ -2136,9 +1897,9 @@ impl Collector {
         key: RetryKey,
         command: CommandId,
         response: ResponseV1,
-        executed: Option<Said>,
+        answered: Answered,
     ) {
-        self.resolved.insert(key, (command, response, executed));
+        self.resolved.insert(key, (command, response, answered));
         self.resolved_order.push_back(key);
         while self.resolved_order.len() > self.config.max_resolved {
             let old = self.resolved_order.pop_front().expect("non-empty");
@@ -2219,15 +1980,13 @@ impl Collector {
         let voters: Vec<ReplicaId> = quorum.voters().iter().copied().collect();
         let mut released = 0usize;
         for (command, entry) in &mut self.pending {
-            entry.votes = VoteSet::new(quorum.clone(), *command);
-            entry.released = None;
+            entry.held.void(quorum.clone(), *command);
             // What it held is void and nothing sends it again by itself:
             // a command that executed under the old ballot produces no
             // evidence under the new one. So every entry is asked for
             // again at once, and may be settled from this node's record
             // (task-d22).
             entry.solicit_at = MonotonicMillis::ZERO;
-            entry.from_record = true;
             // Delivery follows the committed configuration, the same as
             // evidence does. A replica that is no longer a voter is no
             // longer a destination and stops being owed anything; one
@@ -2380,11 +2139,19 @@ fn evidence_event(
     }
 }
 
-/// Whether `released` is a decided nothing's final release (task-d121):
-/// the canonical refusal's bytes under its digest, which no other
-/// execution's result reaches.
-fn releases_a_nothing(released: &ReleasedResult) -> bool {
-    !released.speculative()
-        && released.established().result_digest() == coord_storage::retry::decided_nothing_digest()
-        && released.response() == coord_storage::retry::decided_nothing_response().as_slice()
+/// The response a caller is handed for a result, bounded by what
+/// can be delivered.
+///
+/// Bounded by the API frame class, not by the storage result bound:
+/// a result between the two is real but undeliverable, and saying so
+/// is an answer while silence is not.
+fn answer_of(command: CommandId, revision: Option<KvRevision>, result: &[u8]) -> ResponseV1 {
+    let deliverable = result.len() <= MAX_DELIVERABLE_RESULT_BYTES;
+    match BoundedBytes::new(result.to_vec()) {
+        Ok(result) if deliverable => ResponseV1 {
+            command_id: command,
+            outcome: OutcomeV1::Ok { revision, result },
+        },
+        _ => codes::error_response(command, codes::RESULT_TOO_LARGE, "result bound"),
+    }
 }
