@@ -1753,16 +1753,18 @@ fn a_kept_fast_vote_does_not_stand_in_for_an_adoption_that_failed() {
         let payload = payloads.remove(0).1;
         let mut g = Follower::recover(config(1), None, rows, Vec::new(), ExecutionPosition::ZERO);
         g.step(boot_event());
-        let durable = |barrier, seq| {
+        let mut last = 0;
+        let mut durable = |barrier| {
+            last += 1;
             Event::Storage(StorageEvent::JournalDurable {
                 barrier_id: barrier,
-                journal_seq: LocalJournalSeq::new(seq).unwrap(),
+                journal_seq: LocalJournalSeq::new(last).unwrap(),
             })
         };
         let (e2, c2) = admitted(2, 1, 2);
         let own = persisted(&g.step(e2));
         assert_eq!(own.len(), 1);
-        let sent = sends(&g.step(durable(own[0].barrier, 1)));
+        let sent = sends(&g.step(durable(own[0].barrier)));
         assert!(
             sent.iter()
                 .any(|(to, m)| *to == r(0) && matches!(m, ProtocolMessage::FastAck(_))),
@@ -1793,7 +1795,7 @@ fn a_kept_fast_vote_does_not_stand_in_for_an_adoption_that_failed() {
                     error: StorageError::DefinitelyNotCommitted,
                 }));
             } else {
-                let effects = g.step(durable(batch.barrier, i as u64 + 1));
+                let effects = g.step(durable(batch.barrier));
                 assert!(sends(&effects).is_empty(), "{effects:?}");
                 written.extend(persisted(&effects));
             }
@@ -1803,8 +1805,8 @@ fn a_kept_fast_vote_does_not_stand_in_for_an_adoption_that_failed() {
             written.extend(persisted(&g.step(peer(0, p))));
         }
         let mut sent = Vec::new();
-        for (batch, seq) in written.iter().zip(4..) {
-            sent.extend(sends(&g.step(durable(batch.barrier, seq))));
+        for batch in &written {
+            sent.extend(sends(&g.step(durable(batch.barrier))));
         }
         for c in [c1, c2] {
             assert!(
