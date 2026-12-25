@@ -779,7 +779,7 @@ tool = "tlc"
 module = "MC"
 config = "bounds/three.cfg"
 parallel = true
-minutes = 180
+minutes = 240
 expect = "holds"
 
 [[check]]
@@ -789,7 +789,7 @@ tool = "tlc"
 module = "MC"
 config = "bounds/three-rule.cfg"
 parallel = true
-minutes = 180
+minutes = 240
 expect = "holds"
 
 [[check]]
@@ -799,7 +799,7 @@ tool = "tlc"
 module = "MC"
 config = "bounds/three-tails.cfg"
 parallel = true
-minutes = 180
+minutes = 240
 expect = "holds"
 
 [[check]]

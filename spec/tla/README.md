@@ -27,7 +27,7 @@ python3 scripts/ci/install_tools.py --models   # apalache-mc and tlc into ~/.car
 cargo xtask check-tools --models
 python3 scripts/ci/check_model.py               # the PR set: typecheck, witnesses, short bound
 python3 scripts/ci/check_model.py --set weekly  # the deeper bounds
-python3 scripts/ci/check_model.py --set all --shard 2/4  # one of the weekly run's four jobs
+python3 scripts/ci/check_model.py --set all --shard 2/6  # one of the weekly run's six jobs
 ```
 
 `check_model.py` first checks `calibration.toml` against the kept seeds,
