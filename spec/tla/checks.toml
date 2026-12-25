@@ -556,6 +556,38 @@ config = "witness/reported-acked.cfg"
 expect = "violates:NotDone"
 
 [[check]]
+name = "batch-order"
+set = "pr"
+tool = "tlc"
+module = "Fast"
+config = "witness/batch-order.cfg"
+expect = "holds"
+
+[[check]]
+name = "batch-order-acked"
+set = "pr"
+tool = "tlc"
+module = "Fast"
+config = "witness/batch-order-acked.cfg"
+expect = "violates:NotDone"
+
+[[check]]
+name = "immediate-row"
+set = "pr"
+tool = "tlc"
+module = "Fast"
+config = "witness/immediate-row.cfg"
+expect = "violates:NotProposedAt1"
+
+[[check]]
+name = "pending-row"
+set = "pr"
+tool = "tlc"
+module = "Fast"
+config = "witness/pending-row.cfg"
+expect = "violates:NotProposedAt1"
+
+[[check]]
 name = "proposal-guarded"
 set = "pr"
 tool = "tlc"

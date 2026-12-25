@@ -544,6 +544,38 @@ LeadsAt(l, b) ==
     /\ sync[l] = b /\ prom[l] = b
     /\ (Storage \/ Fast) => b \notin deposed
 
+\* An entry of v's Sync over a commit it holds in memory, not executed
+\* there (`rowDue`): installing leaves the record as it is, and the
+\* entry's row is written once it is ready (`Follower::advance_sync`
+\* persists the committed record; Astra on #445, rounds 5 and 6). A
+\* restart finds each such row written or not, unless a write that had
+\* to follow it was durable (`WriteQueued`).
+RowReady(v) ==
+    {c \in rowDue[v] : /\ rec[v][c].ph = COM
+                      /\ \A d \in copyDeps[v][c] : rec[v][d].ph >= ACC \/ d \in ExecSet(v)}
+
+\* `comRow` and `rowDue` tell restart outcomes apart, and nothing else
+\* reads them: once no restart is left, they stay empty (Astra on #445,
+\* round 7, for bounds with none).
+RowGhosts == restarts < MaxRestarts
+
+\* A report waits for every batch queued before its cut to be durable
+\* (`report_cut`'s barrier; `deliver_due_report`), so once a report of the
+\* voters in S is counted, or sent, each Sync row they had queued, one
+\* ready to write, is written: no later crash takes it back (Astra on
+\* #445, round 7). So does a late report, and an acceptance, whose row
+\* the model takes as durable when it is made (round 8). Other records
+\* the model keeps from the step that makes them (a pre-acceptance, an
+\* entry's install) leave the row's outcome open: more crash outcomes
+\* than the code has, none fewer.
+WriteQueued(S) ==
+    /\ comRow' = IF RowGhosts
+                 THEN [w \in Voters |-> IF w \in S THEN comRow[w] \cup RowReady(w) ELSE comRow[w]]
+                 ELSE comRow
+    /\ rowDue' = IF RowGhosts
+                 THEN [w \in Voters |-> IF w \in S THEN rowDue[w] \ RowReady(w) ELSE rowDue[w]]
+                 ELSE rowDue
+
 \* The leader of a bound ballot it is synchronized at proposes a new
 \* command after the last one it ordered (one conflict key: a chain).
 Propose(c) ==
@@ -591,6 +623,10 @@ Propose(c) ==
                 \* when the guard failed.
                 /\ pdone' = IF Fast /\ Storage /\ ~held THEN [pdone EXCEPT ![b] = @ \cup {c}] ELSE pdone
                 /\ ready' = IF Early /\ Fast /\ Storage /\ ~held THEN ready \cup {b} ELSE ready
+                \* That batch is behind the Sync rows queued before it, as
+                \* when it completes later (`AcceptDurable`; Astra on #456,
+                \* round 3).
+                /\ IF Fast /\ Storage /\ ~held THEN WriteQueued({l}) ELSE UNCHANGED <<comRow, rowDue>>
                 /\ rpath' = [rpath EXCEPT ![l][c] = h]
                 /\ plog' = [plog EXCEPT ![l].pending = Append(@, c)]
                 /\ ktail' = [ktail EXCEPT ![l] = {c}]
@@ -603,43 +639,12 @@ Propose(c) ==
                                   /\ rec[w][c].ph = PRE /\ rec[w][c].bal = b
                                   /\ (rec[w][c].deps = tail[b] \/ ~Fix("d34"))
                                   /\ rpath[w][c] = h}]
-           ELSE UNCHANGED <<rec, rpath, plog, ktail, ppath, pseq, facks, unack, pdone, ready>>
+           ELSE UNCHANGED <<rec, rpath, plog, ktail, ppath, pseq, facks, unack, pdone, ready, comRow, rowDue>>
         /\ UNCHANGED <<exec, row, prom, sync, copyKind, copyDeps, pending, pnothing,
                        accepted, bound, kind, edeps, reporters, cut, restarts,
                        commitLinkRefusals, incompatible,
-                       dur, seen, deposed, caught, prior, rep, fastd, epath, priorPath, cwin, due, wipeVars, rd>>
-
-\* An entry of v's Sync over a commit it holds in memory, not executed
-\* there (`rowDue`): installing leaves the record as it is, and the
-\* entry's row is written once it is ready (`Follower::advance_sync`
-\* persists the committed record; Astra on #445, rounds 5 and 6). A
-\* restart finds each such row written or not, unless a write that had
-\* to follow it was durable (`WriteQueued`).
-RowReady(v) ==
-    {c \in rowDue[v] : /\ rec[v][c].ph = COM
-                      /\ \A d \in copyDeps[v][c] : rec[v][d].ph >= ACC \/ d \in ExecSet(v)}
-
-\* `comRow` and `rowDue` tell restart outcomes apart, and nothing else
-\* reads them: once no restart is left, they stay empty (Astra on #445,
-\* round 7, for bounds with none).
-RowGhosts == restarts < MaxRestarts
-
-\* A report waits for every batch queued before its cut to be durable
-\* (`report_cut`'s barrier; `deliver_due_report`), so once a report of the
-\* voters in S is counted, or sent, each Sync row they had queued, one
-\* ready to write, is written: no later crash takes it back (Astra on
-\* #445, round 7). So does a late report, and an acceptance, whose row
-\* the model takes as durable when it is made (round 8). Other records
-\* the model keeps from the step that makes them (a pre-acceptance, an
-\* entry's install) leave the row's outcome open: more crash outcomes
-\* than the code has, none fewer.
-WriteQueued(S) ==
-    /\ comRow' = IF RowGhosts
-                 THEN [w \in Voters |-> IF w \in S THEN comRow[w] \cup RowReady(w) ELSE comRow[w]]
-                 ELSE comRow
-    /\ rowDue' = IF RowGhosts
-                 THEN [w \in Voters |-> IF w \in S THEN rowDue[w] \ RowReady(w) ELSE rowDue[w]]
-                 ELSE rowDue
+                       dur, seen, deposed, caught, prior, rep, fastd, epath, priorPath, cwin, due,
+                       gen, peerRow, counted, rd>>
 
 \* A voter synchronized at b adopts b's proposal of a new command or a
 \* re-proposal (the slow path's acknowledgement), under guard_accept:
@@ -803,6 +808,10 @@ AcceptDurable(v, b, c) ==
     /\ v \notin accepted[b][c]
     /\ Unacked(v, c) /\ unack[v][c].b = b
     /\ rec[v][c].ph >= ACC \/ (rec[v][c].ph = PRE /\ v = LeaderOf(b) /\ unack[v][c].lag)
+    \* The journal is FIFO: the batch of a dependency v wrote before this
+    \* one is durable first (the leader submits 1's acceptance before 2's;
+    \* Astra on #456, round 3).
+    /\ \A d \in rec[v][c].deps : ~Unacked(v, d)
     /\ v = LeaderOf(b) => b \notin deposed
     /\ accepted' = IF rec[v][c].ph >= ACC THEN [accepted EXCEPT ![b][c] = @ \cup {v}]
                    ELSE accepted

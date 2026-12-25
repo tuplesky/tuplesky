@@ -593,4 +593,68 @@ ProposalGuarded ==
 GuardedHeld == step = 2 => /\ rec[0][1].ph = PRE /\ unack[0][1].on /\ ~unack[0][1].lag
                            /\ accepted[0][1] = {} /\ 1 \notin pdone[0]
 
+
+(***************************************************************************)
+(* The journal is FIFO (Astra on #456, round 3). Node 0 proposes and      *)
+(* accepts 1, then 2 over it, both guards passing. 2's batch cannot be    *)
+(* durable before 1's (`batch-order` stops there); once both are, a crash *)
+(* keeps both acceptances (`batch-order-acked`).                           *)
+(***************************************************************************)
+\* @type: Seq({a: Str, v: Int, w: Int, b: Int, c: Int, q: Set(Int)});
+BatchOrder ==
+    << St("Propose", 0, 0, 1),
+       St("Accept", 0, 0, 1),
+       St("Propose", 0, 0, 2),
+       St("Accept", 0, 0, 2),
+       St("Acked", 0, 0, 2),
+       St("Crash", 0, 0, 0) >>
+\* @type: Seq({a: Str, v: Int, w: Int, b: Int, c: Int, q: Set(Int)});
+BatchOrderAcked ==
+    SubSeq(BatchOrder, 1, 4) \o << St("Acked", 0, 0, 1) >> \o SubSeq(BatchOrder, 5, 6)
+BatchWaits == step = 5 => rec[0][1].ph = ACC /\ rec[0][2].ph = ACC /\ accepted[0][2] = {}
+BatchKept == Done => rec[0][1].ph = ACC /\ rec[0][2].ph = ACC
+
+(***************************************************************************)
+(* A proposal batch durable at PRE-ACCEPT is behind the Sync rows queued  *)
+(* before it, whether it completes later or at once (Astra on #456, round *)
+(* 3). Command 1 is committed at nodes 1 and 2 at b0; node 1 holds 2's    *)
+(* payload at PRE-ACCEPT, campaigns for b1 and installs its Sync, whose   *)
+(* COMMIT entry for 1 over its own unexecuted commit waits to be written. *)
+(* It proposes 3 over the re-proposed 2, so 3's guard fails, and 3's batch *)
+(* is durable at PRE-ACCEPT: 1's row is written before it, and node 1's   *)
+(* crash keeps 1 at COMMIT. `immediate-row` takes every batch as durable  *)
+(* at once (no voter holds one in memory, as a trace check does for a     *)
+(* voter that does not crash soon); `pending-row` completes each one.     *)
+(***************************************************************************)
+NoPends(v) == FALSE
+\* @type: Seq({a: Str, v: Int, w: Int, b: Int, c: Int, q: Set(Int)});
+ImmediateRow ==
+    << St("Propose", 0, 0, 1),
+       St("PreAccept", 1, 0, 1),
+       St("PreAccept", 2, 0, 1),
+       St("Accept", 0, 0, 1),
+       St("Accept", 1, 0, 1),
+       St("Accept", 2, 0, 1),
+       St("Commit", 1, 0, 1),
+       St("Commit", 2, 0, 1),
+       St("PreAccept", 1, 0, 2),
+       Camp(1, 1, {1, 2}),
+       St("Install", 1, 1, 0),
+       St("Propose", 1, 1, 3),
+       St("Crash", 1, 0, 0) >>
+\* @type: Seq({a: Str, v: Int, w: Int, b: Int, c: Int, q: Set(Int)});
+PendingRow ==
+    SubSeq(SyncCommitRequeued, 1, 11)
+    \o << St("PreAccept", 1, 0, 2),
+          Camp(1, 1, {1, 2}),
+          St("Install", 1, 1, 0),
+          St("Propose", 1, 1, 3),
+          St("Acked", 1, 1, 3),
+          St("Crash", 1, 0, 0) >>
+\* A script's Propose names no leader: node 0 may propose 3 at b0 instead,
+\* so both look at the run where node 1 proposed it at b1.
+ProposedAt1 == Done /\ rec[1][3].ph = PRE /\ rec[1][3].bal = 1
+RowBeforeProposal == ProposedAt1 => rec[1][1].ph = COM
+NotProposedAt1 == ~ProposedAt1
+
 ================================================================================
