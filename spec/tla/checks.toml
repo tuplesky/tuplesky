@@ -668,6 +668,70 @@ config = "witness/fast-own-durable.cfg"
 expect = "violates:NotDone"
 
 [[check]]
+name = "exec-durable-waits"
+set = "pr"
+tool = "tlc"
+module = "Fast"
+config = "witness/exec-durable-waits.cfg"
+expect = "holds"
+
+[[check]]
+name = "exec-keeps-adoption"
+set = "pr"
+tool = "tlc"
+module = "Fast"
+config = "witness/exec-keeps-adoption.cfg"
+expect = "violates:NotDone"
+
+[[check]]
+name = "exec-then-adoption"
+set = "pr"
+tool = "tlc"
+module = "Fast"
+config = "witness/exec-then-adoption.cfg"
+expect = "violates:NotDone"
+
+[[check]]
+name = "window-waits-other"
+set = "pr"
+tool = "tlc"
+module = "Fast"
+config = "witness/window-waits-other.cfg"
+expect = "holds"
+
+[[check]]
+name = "adoption-waits-window"
+set = "pr"
+tool = "tlc"
+module = "Fast"
+config = "witness/adoption-waits-window.cfg"
+expect = "holds"
+
+[[check]]
+name = "adoption-after-window"
+set = "pr"
+tool = "tlc"
+module = "Fast"
+config = "witness/adoption-after-window.cfg"
+expect = "violates:NotDone"
+
+[[check]]
+name = "report-waits-window"
+set = "pr"
+tool = "tlc"
+module = "Fast"
+config = "witness/report-waits-window.cfg"
+expect = "holds"
+
+[[check]]
+name = "report-after-window"
+set = "pr"
+tool = "tlc"
+module = "Fast"
+config = "witness/report-after-window.cfg"
+expect = "violates:NotDone"
+
+[[check]]
 name = "proposal-guarded"
 set = "pr"
 tool = "tlc"

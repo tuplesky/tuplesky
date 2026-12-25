@@ -3,8 +3,13 @@ takes and how it splits the work. The traces themselves are checked by the
 trace job."""
 from __future__ import annotations
 
+import contextlib
+import io
+import tempfile
 import tomllib
 import unittest
+from pathlib import Path
+from unittest import mock
 
 import check_traces as ct
 
@@ -84,6 +89,32 @@ class ShardTests(unittest.TestCase):
     def test_a_shard_out_of_range(self):
         with self.assertRaises(ValueError):
             ct.shard_of([1, 2], "3/2")
+
+
+
+class VerdictTests(unittest.TestCase):
+    """Only a search that ended refuses a trace (Astra on #456, round 6)."""
+
+    def verdict(self, outcome: str) -> str:
+        out = io.StringIO()
+        with tempfile.TemporaryDirectory() as work, \
+                mock.patch.object(ct, "simulate", return_value=None), \
+                mock.patch.object(ct, "replay", return_value=(outcome, "")), \
+                mock.patch.object(ct.sim_trace, "Trace", return_value=mock.Mock(end={})), \
+                contextlib.redirect_stdout(out):
+            self.assertFalse(ct.check_row(ROW, 1, 1, Path(work)))
+        return out.getvalue()
+
+    def test_a_timeout_is_inconclusive(self):
+        said = self.verdict("timeout")
+        self.assertIn("timeout, inconclusive", said)
+        self.assertNotIn("not a behaviour", said)
+
+    def test_a_refusal_is_not_a_behaviour(self):
+        self.assertIn("refused, not a behaviour of the model", self.verdict("refused"))
+
+    def test_an_error_is_inconclusive(self):
+        self.assertIn("error, inconclusive", self.verdict("error"))
 
 
 if __name__ == "__main__":

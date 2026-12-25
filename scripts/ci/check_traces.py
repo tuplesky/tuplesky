@@ -149,7 +149,13 @@ def check_row(row: dict, seed: int, minutes: int, work: Path) -> bool:
     took = time.monotonic() - started
     shown = ", ".join(f"{c} {seen.get(c, 0)}" for c in row["fired"])
     if outcome != "behaviour":
-        print(f"FAIL: {name}: {outcome}, not a behaviour of the model ({took:.0f} s)\n{said}", flush=True)
+        # Only a search that ended without the trace refuses it; a timeout
+        # or a TLC error settles nothing (Astra on #456, round 6).
+        verdict = {
+            "refused": "refused, not a behaviour of the model",
+            "timeout": "timeout, inconclusive",
+        }.get(outcome, f"{outcome}, inconclusive")
+        print(f"FAIL: {name}: {verdict} ({took:.0f} s)\n{said}", flush=True)
         return False
     if not (trace.end or {}).get("healed"):
         print(f"FAIL: {name}: a behaviour, but the run did not heal ({took:.0f} s)", flush=True)

@@ -351,6 +351,7 @@ FastWindowShared ==
        St("FastCommit", 0, 0, 1),
        St("Commit", 0, 0, 1),
        St("Execute", 0, 0, 1),
+       St("Durable", 0, 0, 0),
        St("Propose", 0, 0, 2),
        St("PreAccept", 1, 0, 2),
        St("Accept", 0, 0, 2),
@@ -358,7 +359,6 @@ FastWindowShared ==
        St("FastCommit", 0, 0, 2),
        St("Commit", 0, 0, 2),
        St("Execute", 0, 0, 2),
-       St("Durable", 0, 0, 0),
        St("Durable", 0, 0, 0),
        [a |-> "CatchUp", v |-> 2, w |-> 0, b |-> 0, c |-> 0, q |-> {}],
        [a |-> "CatchUp", v |-> 2, w |-> 0, b |-> 0, c |-> 0, q |-> {}],
@@ -766,5 +766,58 @@ FastOwnDurable ==
        St("Acked", 0, 0, 1),
        St("FastCommit", 0, 0, 1) >>
 FastOwnDecided == Done => 1 \in fastd[0]
+
+
+(***************************************************************************)
+(* One journal for acceptances, catch-up windows and execution groups     *)
+(* (Astra on #456, round 6), from CaughtFifo's run (node 2 accepts 1 and  *)
+(* 2). An execution group node 2 submits after both acceptances is        *)
+(* durable only after them (`exec-durable-waits` stops there), and a      *)
+(* crash keeping it keeps 2's acceptance (`exec-keeps-adoption`); one     *)
+(* accepted after the group is lost with it (`exec-then-adoption`). The   *)
+(* window waits for 2's acceptance submitted before it                    *)
+(* (`window-waits-other` stops there), and an acceptance submitted after  *)
+(* the window waits for it (`adoption-waits-window` stops there;          *)
+(* `adoption-after-window` lands the window first). A report waits for an *)
+(* open window (`report-waits-window` stops there); with the window       *)
+(* durable the report and the restored row agree (`report-after-window`). *)
+(***************************************************************************)
+\* @type: Seq({a: Str, v: Int, w: Int, b: Int, c: Int, q: Set(Int)});
+ExecDurableWaits ==
+    SubSeq(CaughtFifo, 1, 15)
+    \o << St("Acked", 2, 0, 1), St("Commit", 2, 0, 1), St("Execute", 2, 0, 1),
+          St("Durable", 2, 0, 0), St("Crash", 2, 0, 1) >>
+\* @type: Seq({a: Str, v: Int, w: Int, b: Int, c: Int, q: Set(Int)});
+ExecKeepsAdoption ==
+    SubSeq(CaughtFifo, 1, 15)
+    \o << St("Acked", 2, 0, 1), St("Commit", 2, 0, 1), St("Execute", 2, 0, 1),
+          St("Crash", 2, 0, 1) >>
+\* @type: Seq({a: Str, v: Int, w: Int, b: Int, c: Int, q: Set(Int)});
+ExecThenAdoption ==
+    SubSeq(CaughtFifo, 1, 14)
+    \o << St("Acked", 2, 0, 1), St("Commit", 2, 0, 1), St("Execute", 2, 0, 1),
+          St("Accept", 2, 0, 2), St("Crash", 2, 0, 1) >>
+AdoptionKept == Done => rec[2][2].ph = ACC
+AdoptionLost == Done => rec[2][2].ph = PRE
+\* @type: Seq({a: Str, v: Int, w: Int, b: Int, c: Int, q: Set(Int)});
+WindowWaitsOther == CaughtFifo \o << St("Acked", 2, 0, 1), St("Window", 2, 0, 0), St("Crash", 2, 0, 0) >>
+\* @type: Seq({a: Str, v: Int, w: Int, b: Int, c: Int, q: Set(Int)});
+AdoptionWaitsWindow ==
+    SubSeq(CaughtFifo, 1, 13)
+    \o << [a |-> "CatchUp", v |-> 2, w |-> 0, b |-> 0, c |-> 0, q |-> {}],
+          St("Accept", 2, 0, 2), St("Acked", 2, 0, 2), St("Crash", 2, 0, 0) >>
+\* @type: Seq({a: Str, v: Int, w: Int, b: Int, c: Int, q: Set(Int)});
+AdoptionAfterWindow ==
+    SubSeq(CaughtFifo, 1, 13)
+    \o << [a |-> "CatchUp", v |-> 2, w |-> 0, b |-> 0, c |-> 0, q |-> {}],
+          St("Window", 2, 0, 0),
+          St("Accept", 2, 0, 2), St("Acked", 2, 0, 2), St("Crash", 2, 0, 0) >>
+AfterWindowKept == Done => rec[2][1].ph = COM /\ rec[2][2].ph = ACC
+\* @type: Seq({a: Str, v: Int, w: Int, b: Int, c: Int, q: Set(Int)});
+ReportWaitsWindow == SubSeq(FastCaughtLost, 1, 9) \o << Camp(1, 1, {1, 2}), St("Crash", 2, 0, 0) >>
+\* @type: Seq({a: Str, v: Int, w: Int, b: Int, c: Int, q: Set(Int)});
+ReportAfterWindow ==
+    SubSeq(FastCaughtLost, 1, 9) \o << St("Window", 2, 0, 0), Camp(1, 1, {1, 2}), St("Crash", 2, 0, 0) >>
+ReportedKeptRow == Done => rec[2][1].ph = COM
 
 ================================================================================
