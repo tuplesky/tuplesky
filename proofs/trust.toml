@@ -845,7 +845,6 @@ forget_shared = "old(ledger).inv(), btree_map_inv(old(payloads)), btree_set_inv(
 sweep_shared = "old(ledger).inv(), btree_map_inv(old(payloads)), btree_set_inv(old(served)), btree_map_inv(old(bindings)), table.inv()"
 note = "btree_set_inv(old(index))"
 sweep_due = "old(ledger).inv(), table.inv()"
-leave_out_forgotten = "table.inv()"
 executions_durable_through = "old(table).inv()"
 
 [[trust]]
@@ -1011,6 +1010,15 @@ entries_to_install = "old(table).inv(), btree_map_inv(&decision.entries), old(ta
 restore_executions = "old(table).inv(), old(history).inv(), btree_map_inv(old(sync_pending)), btree_map_inv(held), btree_map_inv(kept), btree_map_inv(named_facts)"
 restore_nothings = "old(table).inv(), old(history).inv(), btree_map_inv(sync_pending), btree_map_inv(held), btree_map_inv(kept), btree_map_inv(named_facts)"
 restore_payloads = "old(history).inv(), waiting.inv()"
+
+[[trust]]
+file = "crates/coord-consensus/src/reporting.rs"
+kind = "precondition"
+why = "the invariants of the ledger, the table and the set of payloads served, that the ordered collections are ones the standard library made, and that the rows given are what the ledger reports, which `DurableLedger::report` ensures and is called for one line before"
+
+[trust.requires]
+follower_report = "kept.inv(), reports_rows(kept.ledger@.rows, rows.entries@), btree_map_inv(pending), selection matches Some(entries) ==> btree_map_inv(entries)"
+leader_report = "kept.inv(), reports_rows(kept.ledger@.rows, rows.entries@), selection matches Some(entries) ==> btree_map_inv(entries)"
 
 [[trust]]
 file = "crates/coord-journal-api/src/frontier/proof.rs"

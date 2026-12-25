@@ -60,6 +60,7 @@ use crate::messages::{
 use crate::phase::Phase;
 use crate::quorum::BallotConfiguration;
 use crate::recovery::{RecoveryReport, SyncDecision};
+use crate::reporting::{Kept, leader_report};
 use crate::role::{RecoveredState, publish_all};
 use crate::rows::{
     PayloadRecordV1, PromiseRecordV1, ProposalRecordV1, dependency_update, fitting, nothing_purge,
@@ -1759,35 +1760,26 @@ impl Leader {
         self.history.bindings.len()
     }
 
-    /// The recovery report for `ballot` from durable state at this cut.
+    /// The recovery report for `ballot` from durable state at this cut
+    /// ([`leader_report`]).
     ///
     /// History this replica keeps nothing else about is left out, as a
     /// follower leaves it out (task-d05).
     pub fn report(&self, ballot: Ballot) -> RecoveryReport {
-        let mut report =
-            self.history
-                .ledger
-                .report(self.config.identity.replica, ballot, self.ballots.synced());
-        crate::follower::report_durable_payloads(&mut report, &self.history.served_payloads);
-        // The report is labelled with the ballot this leader synchronized
-        // to, and its selection is that ballot's state, whether or not its
-        // re-proposal batches are durable yet, or were made at all for an
-        // entry whose payload it lacks (task-d34). Reported from the rows
-        // alone, a command it selected at ACCEPT read as this replica's
-        // older PRE-ACCEPT, or as never accepted, at the source ballot,
-        // and the next selection re-proposed a command another voter had
-        // executed.
-        if let Some(selection) = self
+        let synced = self.ballots.synced();
+        let selection = self
             .selection
             .as_ref()
-            .filter(|d| d.ballot == self.ballots.synced())
-        {
-            crate::follower::overlay_selected(&mut report, selection.entries.iter());
-        }
-        report.entries = forgetting::leave_out_forgotten(report.entries, &self.table);
-        crate::follower::report_executed_as_committed(&mut report, &self.table);
-        report.entries.sort_by_key(|e| e.command);
-        report
+            .filter(|d| d.ballot == synced)
+            .map(|d| &d.entries);
+        let ledger = &self.history.ledger;
+        let kept = Kept {
+            ledger,
+            table: &self.table,
+            served: &self.history.served_payloads,
+        };
+        let rows = ledger.report(self.config.identity.replica, ballot, synced);
+        leader_report(rows, kept, selection)
     }
 
     /// The next command to execute through the materializer, if any.

@@ -21,7 +21,6 @@ use crate::index::{CommandMap, keep_in_map, keep_in_set};
 use crate::learner::Learner;
 #[cfg(debug_assertions)]
 use crate::phase::Phase;
-use crate::recovery::ReportEntry;
 use crate::rows::PayloadRecordV1;
 use crate::summary::DurableLedger;
 use crate::vote::VoteSet;
@@ -641,39 +640,6 @@ pub fn unfound(
             ledger.bare_key(c) != Some(*key) && payloads.get(c).is_none_or(|p| p.retry_key != **key)
         })
         .map(|(key, c)| (*key, *c))
-}
-
-/// `entries` without those of the commands `table` has forgotten: a
-/// report says nothing of them (task-d05).
-#[cfg_attr(verus_keep_ghost, verus_spec(r =>
-    requires table.inv(),
-    ensures r@ == entries@.filter(|e: ReportEntry| !table@.is_forgotten(e.command)),
-))]
-pub fn leave_out_forgotten(entries: Vec<ReportEntry>, table: &CommandTable) -> Vec<ReportEntry> {
-    let mut kept = Vec::with_capacity(entries.len());
-    #[cfg_attr(verus_keep_ghost, verus_spec(iter =>
-        invariant
-            table.inv(),
-            iter.seq() == entries@,
-            kept@ == entries@.take(iter.index()).filter(
-                |e: ReportEntry| !table@.is_forgotten(e.command)),
-    ))]
-    for entry in entries {
-        #[cfg(verus_keep_ghost)]
-        proof! {
-            let read = entries@.take(iter.index() + 1);
-            assert(read.drop_last() =~= entries@.take(iter.index()));
-            reveal(Seq::filter);
-        }
-        if !table.forgotten(&entry.command) {
-            kept.push(entry);
-        }
-    }
-    #[cfg(verus_keep_ghost)]
-    proof! {
-        assert(entries@.take(entries@.len() as int) =~= entries@);
-    }
-    kept
 }
 
 /// The journal holds the executions through `position` (task-d90): the

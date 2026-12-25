@@ -15,7 +15,7 @@ use crate::commands::NOTHING_ADMISSION;
 pub use crate::commands::proof::{Table, lemma_listed_push, same_record};
 pub use crate::forgetting::proof::*;
 pub use crate::summary::proof::{
-    Batch, held, last_write, newest_staged, stages_newest, walks_keys,
+    Batch, held, last_write, lemma_staged_one, newest_staged, stages_newest, walks_keys,
 };
 
 pub mod leaving;
@@ -455,36 +455,6 @@ pub proof fn lemma_newest_is_one(ledger: Ledger, c: CommandId, newest: Option<Co
         } else {
             lemma_staged_one(staged, c, other, newest);
         }
-    }
-}
-
-proof fn lemma_staged_one(
-    staged: Map<BarrierId, Batch>,
-    c: CommandId,
-    one: Option<CommandRecord>,
-    other: Option<CommandRecord>,
-)
-    requires
-        newest_staged(staged, c, one),
-        newest_staged(staged, c, other),
-    ensures
-        one == other,
-{
-    if one is Some && other is Some {
-        let a = choose|b: BarrierId| #[trigger] stages_newest(staged, c, b, one->Some_0);
-        let b = choose|b: BarrierId| #[trigger] stages_newest(staged, c, b, other->Some_0);
-        assert(staged.contains_key(a) && staged.contains_key(b));
-        assert(a == b || a.cmp_spec(&b) is Less);
-        assert(a == b || b.cmp_spec(&a) is Less);
-        assert(vstd::laws_cmp::obeys_cmp::<BarrierId>());
-        reveal(vstd::laws_cmp::obeys_cmp_ord);
-        reveal(vstd::laws_cmp::obeys_partial_cmp_spec_properties);
-    } else if one is Some {
-        let a = choose|b: BarrierId| #[trigger] stages_newest(staged, c, b, one->Some_0);
-        assert(staged.contains_key(a));
-    } else if other is Some {
-        let b = choose|b: BarrierId| #[trigger] stages_newest(staged, c, b, other->Some_0);
-        assert(staged.contains_key(b));
     }
 }
 
