@@ -4,6 +4,8 @@
 //! table, the bound Sync selections, the payloads and the execution
 //! frontier all come from durable state, never from a message.
 
+mod payloads;
+
 use std::ops::Bound;
 
 use coord_consensus::rows::{
@@ -17,6 +19,7 @@ use coord_types::ids::{Ballot, ConfigurationEpoch, ExecutionPosition};
 use coord_types::logical_v1::LogicalRequest;
 use coord_types::{CommandId, RetryKey};
 
+use self::payloads::{Broken, Handed};
 use crate::codecs::{self, ExecutedRecordV1, ExecutionRecordV1, position_key};
 use crate::intake::ProtocolKey;
 use crate::view::GatedView;
@@ -594,55 +597,40 @@ fn finish<V: OrderedRead>(
         pending.insert(command, value.to_vec());
         Ok(())
     })?;
-    let mut payloads = Vec::with_capacity(records.len());
-    let mut executed = Vec::new();
-    for (command, record) in &records {
-        let position = executions.get(command).copied();
-        if let (Some(position), Some(below)) = (position, below)
-            && position < below
-        {
-            executed.push((*command, position));
-            continue;
-        }
-        if record.is_nothing() {
-            // A decided nothing (task-d121) has no payload by decision: a
-            // payload row beside it is two values of one command.
-            let row = match position {
-                Some(position) => view.get(Collection::PayloadV1.id(), &position_key(position))?,
-                None => pending.get(command).cloned(),
-            };
-            if row.is_some() {
-                return Err(corrupt("a decided nothing recovered with a payload row"));
+    let Handed {
+        payloads,
+        mut executed,
+    } = payloads::hand_over(
+        &records,
+        executions,
+        below,
+        |command, position| match position {
+            Some(position) => view.get(Collection::PayloadV1.id(), &position_key(position)),
+            None => Ok(pending.get(command).cloned()),
+        },
+        |command, bytes| {
+            let payload = decode_payload(bytes)?;
+            // The row is only this command's payload if it rehashes
+            // to this identity. A well-formed payload under the
+            // wrong key would otherwise be bound to a retry key and
+            // served to peers, and the mismatch would surface only
+            // when the command executed.
+            let request: LogicalRequest = postcard::from_bytes(&payload.logical)
+                .map_err(|_| corrupt("recovered payload is not a canonical request"))?;
+            let derived = CommandId::derive(&payload.retry_key, &request)
+                .map_err(|_| corrupt("recovered payload has no derivable identity"))?;
+            if derived != *command {
+                return Err(corrupt("recovered payload does not match its command key"));
             }
-        } else if record.payload.is_some() {
-            let bytes = match position {
-                Some(position) => view.get(Collection::PayloadV1.id(), &position_key(position))?,
-                None => pending.get(command).cloned(),
-            };
-            match bytes {
-                Some(bytes) => {
-                    let payload = decode_payload(&bytes)?;
-                    // The row is only this command's payload if it rehashes
-                    // to this identity. A well-formed payload under the
-                    // wrong key would otherwise be bound to a retry key and
-                    // served to peers, and the mismatch would surface only
-                    // when the command executed.
-                    let request: LogicalRequest = postcard::from_bytes(&payload.logical)
-                        .map_err(|_| corrupt("recovered payload is not a canonical request"))?;
-                    let derived = CommandId::derive(&payload.retry_key, &request)
-                        .map_err(|_| corrupt("recovered payload has no derivable identity"))?;
-                    if derived != *command {
-                        return Err(corrupt("recovered payload does not match its command key"));
-                    }
-                    payloads.push((*command, payload));
-                }
-                None => return Err(corrupt("recovered command without its payload row")),
-            }
-        }
-        if let Some(position) = position {
-            executed.push((*command, position));
-        }
-    }
+            Ok(payload)
+        },
+        |broken| {
+            corrupt(match broken {
+                Broken::NothingWithRow => "a decided nothing recovered with a payload row",
+                Broken::NoRow => "recovered command without its payload row",
+            })
+        },
+    )?;
     executed.sort_by_key(|(_, p)| *p);
     // Every executed identity without a dependency row among `records`
     // (task-d05), in the order executed, not key order (task-d12): a

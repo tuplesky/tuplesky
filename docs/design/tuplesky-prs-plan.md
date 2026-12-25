@@ -3300,6 +3300,13 @@ Another 1,266 lines in the same files, 19%, are not proved and don't need to be:
 - **Left to the next part**: what `JournaledStore` reports of a batch, a live reconcile's finding included.
 - **Size.** 948 lines of proof for 188 lines of code, 5.0 to one.
 
+**What a restart attaches to (Dec 25).** Three replays each compared a record with the one before in their own words. They now go through `coord-journal-api`'s `replay.rs`. What a reconcile makes of an append in doubt is in `coord-storage`'s `journaled/doubt.rs`, and what a restart reads with each record in `protocol/payloads.rs`.
+- **A projection is carried on only if it was made of the journal's own records**, or two different records at one sequence have the same digest.
+- **An append in doubt is told as durable or as lost by the journal's recovered head alone**, and a head that is neither end of it is told to nobody.
+- **A record that says its payload is held comes back with that payload, or the restart is refused.**
+- **Left to task-d142**: that the bounded read of a restart gives the follower the full read gives, which the tests compare.
+- **Size.** 715 lines of proof for 180 lines of code, 4.0 to one.
+
 **Review boundary:** Ring 3. The in-house TCB (`coord-state`, the rest of storage and the daemon, checkpoint and membership) stays qualified by its tests.
 
 <a id="task-d141"></a>

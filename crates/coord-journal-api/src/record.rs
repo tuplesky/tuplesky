@@ -29,6 +29,7 @@ use coord_types::ids::{
 use serde::{Deserialize, Serialize};
 
 use crate::frontier::{CheckpointPointerV1, LOCAL_CHECKPOINT_FORMAT_V1, OLDEST_POINTER_FORMAT};
+use crate::replay::{Place, Replay};
 use crate::stream::StorageStreamId;
 
 /// Durable record format version. Bumped only by a reviewed schema change;
@@ -728,32 +729,32 @@ impl JournalRecordV1 {
     /// (#98). Debug builds still derive the digest again here, and stop
     /// on a difference.
     pub fn verify(&self, expect: &RecordExpectation) -> Result<(), RecordError> {
+        self.sound()?;
+        expect.met_by(&self.place())
+    }
+
+    /// Check a record that a replay read next as [`JournalRecordV1::verify`]
+    /// does, and take it into `replay`.
+    pub fn follow(&self, replay: &mut Replay) -> Result<(), RecordError> {
+        self.sound()?;
+        replay.take(&self.place())
+    }
+
+    /// Where the record stands in its stream.
+    pub const fn place(&self) -> Place {
+        Place {
+            origin: self.origin,
+            seq: self.seq,
+            predecessor: self.predecessor,
+            digest: self.digest,
+        }
+    }
+
+    /// Whether this build reads the record's format. A debug build derives
+    /// its digest again, and stops on a difference.
+    fn sound(&self) -> Result<(), RecordError> {
         if !readable(self.format) {
             return Err(RecordError::UnsupportedFormat { found: self.format });
-        }
-        if self.origin.cluster != expect.origin.cluster {
-            return Err(RecordError::ClusterMismatch);
-        }
-        if self.origin.domain != expect.origin.domain {
-            return Err(RecordError::DomainMismatch);
-        }
-        if self.origin.replica != expect.origin.replica {
-            return Err(RecordError::ReplicaMismatch);
-        }
-        if self.origin.incarnation != expect.origin.incarnation {
-            return Err(RecordError::IncarnationMismatch);
-        }
-        if self.origin.stream != expect.origin.stream {
-            return Err(RecordError::StreamMismatch);
-        }
-        if self.seq != expect.seq {
-            return Err(RecordError::IndexMismatch {
-                expected: expect.seq,
-                found: self.seq,
-            });
-        }
-        if self.predecessor != expect.predecessor {
-            return Err(RecordError::PredecessorMismatch);
         }
         #[cfg(debug_assertions)]
         assert_eq!(
