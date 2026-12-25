@@ -6825,6 +6825,15 @@ new = "            revision: false,"
 fails = ["outcome::Said::differs"]
 
 [[mutant]]
+name = "nothing-with-a-revision"
+what = "a release under a nothing's digest and bytes that names a revision answers without votes"
+crate = "coord-collector"
+file = "outcome.rs"
+old = "        && released.established().revision().is_none()\n"
+new = ""
+fails = ["outcome::releases_a_nothing"]
+
+[[mutant]]
 name = "nothing-over-a-release"
 what = "a voter's word for a nothing ends a command whose final release says otherwise"
 crate = "coord-collector"

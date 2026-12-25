@@ -43,7 +43,7 @@ pub open spec fn nothing_at(position: ExecutionPosition) -> Produced {
 /// A final release of a command that was decided as nothing.
 pub open spec fn is_nothing(release: Release) -> bool {
     &&& !release.speculative
-    &&& release.established@.result_digest == nothing_digest()
+    &&& released_as(release) == nothing_at(release.established@.position)
     &&& release.response == nothing_response()
 }
 

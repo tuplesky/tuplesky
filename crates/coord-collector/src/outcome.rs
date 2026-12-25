@@ -617,11 +617,13 @@ impl Answered {
 
 /// Whether `released` is a decided nothing's final release (task-d121):
 /// the canonical refusal's bytes under its digest, which no other
-/// execution's result reaches.
+/// execution's result reaches, and no revision, since it writes nothing. So
+/// it says what a voter's `DecidedNothing` does ([`Said::decided_nothing`]).
 #[cfg_attr(verus_keep_ghost, verus_spec(r => ensures r == is_nothing(released@)))]
 fn releases_a_nothing(released: &ReleasedResult) -> bool {
     !released.speculative()
         && released.established().result_digest() == decided_nothing_digest()
+        && released.established().revision().is_none()
         && same_bytes(released.response(), &decided_nothing_response())
 }
 

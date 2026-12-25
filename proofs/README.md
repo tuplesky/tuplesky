@@ -1133,7 +1133,10 @@ source that contradicts another, is in `outcome.rs` (S5 of
   command in one ballot, in any order: votes, releases, its record and voters' words for a
   nothing. Of those it takes, any two that say for certain what was executed agree with each
   other and with what was answered, in position, revision and digest. One that would not is not
-  taken, but reported with both sides (`Said::differs`), and the node stops on it.
+  taken (`Said::differs`). The node stops on it, with both sides reported, if it contradicts an
+  answer, or if it is this node's record against the release held, or a voter's word for a
+  nothing against a final one held. A second release that contradicts the one held for a
+  pending command is refused: the first stays held, and the node goes on.
 - **So a caller gets the command's outcome** (`theorem_the_answer_is_the_outcome`), if every
   source that was taken says that outcome.
 
@@ -1229,6 +1232,8 @@ Not covered:
   reads by key just before, that a batch told as durable is on the disk and one told as failed
   never gets there, and that a restart finds the batches in order. The last three are the
   journal's.
+- **That the batches in the journal have barriers of their own**, which `BarrierAllocator` of
+  coord-core gives. A batch that lands is found by its barrier alone.
 - **`PeerStores` and `HeldFrames`**, which carry out what the rows say: that a message is given
   to the machine only when it passed, the bounds on what is held, and that a held frame goes on
   with its own batch.

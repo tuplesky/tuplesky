@@ -750,8 +750,22 @@ fn release_at(
     response: Vec<u8>,
     position: u64,
 ) -> Result<Progress, EvidenceError> {
+    c.on_release(
+        from(0),
+        final_release(command, digest, response, position, None),
+    )
+}
+
+/// The leader's final release of `command`, as these.
+fn final_release(
+    command: CommandId,
+    digest: Digest32,
+    response: Vec<u8>,
+    position: u64,
+    revision: Option<KvRevision>,
+) -> coord_core::capability::ReleasedResult {
     use coord_core::capability::{EstablishedResult, EstablishmentEvidence, ReleasedResult};
-    let released = ReleasedResult::from_gate(
+    ReleasedResult::from_gate(
         EstablishedResult::establish(EstablishmentEvidence {
             command,
             epoch: epoch(),
@@ -759,14 +773,13 @@ fn release_at(
             position: ExecutionPosition::new(position).unwrap(),
             closed_predecessors: vec![],
             result_digest: digest,
-            revision: None,
+            revision,
             fast_path: false,
         })
         .unwrap(),
         response,
         false,
-    );
-    c.on_release(from(0), released)
+    )
 }
 
 /// task-d121 (#325): a submission voters held while its command was a
@@ -825,6 +838,24 @@ fn a_decided_nothings_release_answers_an_entry_no_voter_voted_for() {
             matches!(held, Progress::Held(_)),
             "marked {marked}: {held:?}"
         );
+        // Both under a revision, which a nothing has none of, are held too,
+        // and a voter's `DecidedNothing` contradicts them (#460 review).
+        let written = submit(&mut c, 5);
+        let revision = KvRevision::new(2).ok();
+        let held = c
+            .on_release(
+                from(0),
+                final_release(written, digest, nothing.clone(), 1, revision),
+            )
+            .unwrap();
+        assert!(
+            matches!(held, Progress::Held(_)),
+            "marked {marked}: {held:?}"
+        );
+        assert!(matches!(
+            c.on_evidence(from(2), refused(written, SubmissionRefusal::DecidedNothing)),
+            Err(EvidenceError::AnsweredOtherwise(_))
+        ));
     }
 }
 
