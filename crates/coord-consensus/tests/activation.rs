@@ -6494,14 +6494,14 @@ fn a_sync_demotes_an_acceptance_it_carries_with_other_dependencies() {
         },
     ));
     cluster.handle(1, effects);
-    // x is selected after a command r1 has never seen, so its
-    // installation waits.
+    // x is selected after a command r1 has never seen, which is proposed
+    // again, so its installation waits.
     let unseen = CommandId(Digest32([0x5c; 32]));
     let decision = SyncDecision {
         ballot: b1,
         source_ballot: ballot(0, 0),
         entries: BTreeMap::from([(x, selected(x, &[unseen]))]),
-        reproposed: BTreeSet::new(),
+        reproposed: BTreeSet::from([unseen]),
         counted: Default::default(),
         nothing: Default::default(),
     };
@@ -6977,7 +6977,7 @@ fn a_report_names_the_selected_facts_and_no_payload_held_under_others() {
         ballot: b1,
         source_ballot: ballot(0, 0),
         entries: BTreeMap::from([(x, entry)]),
-        reproposed: BTreeSet::new(),
+        reproposed: BTreeSet::from([a]),
         counted: Default::default(),
         nothing: Default::default(),
     };
@@ -7704,7 +7704,8 @@ fn a_follower_sent_a_sync_past_its_row_refuses_it_by_name() {
         source_ballot: ballot(0, 0),
         entries: (0..16_000u32)
             .map(|n| {
-                let mut e = selected(id(n), &[id(n + 20_000)]);
+                let after: Vec<CommandId> = n.checked_sub(1).map(id).into_iter().collect();
+                let mut e = selected(id(n), &after);
                 e.admission = Some(Digest32([0xee; 32]));
                 (id(n), e)
             })
@@ -12241,6 +12242,32 @@ fn a_sync_over_an_unexecuted_omitted_dependency_waits_for_catch_up() {
         b4,
         "b4 not installed after x executed"
     );
+
+    // task-d149: the same where y is at ACCEPT. Its candidate executed and
+    // forgot x too, and y reached it from a voter that still waits for x.
+    // Where the Sync proposes x again, y waits for that, and the Sync is
+    // installed.
+    let mut accepted = sync;
+    accepted.entries.get_mut(&y).unwrap().phase = Phase::Accept;
+    let mut f = boot();
+    settle_collecting(
+        &mut f,
+        peer_event(r(0), ProtocolMessage::Sync(accepted.clone())),
+    );
+    assert_eq!(f.ballots().synced(), b2, "y installed over an unexecuted x");
+    assert_eq!(f.sync_execution_wait(), Some((b3, x)));
+    settle_collecting(&mut f, peer_event(r(0), page));
+    let effects = f.applied(x, &x_outcome).unwrap();
+    for e in durable_events(&effects) {
+        settle_collecting(&mut f, e);
+    }
+    assert_eq!(f.ballots().synced(), b3);
+
+    accepted.reproposed.insert(x);
+    let mut f = boot();
+    settle_collecting(&mut f, peer_event(r(0), ProtocolMessage::Sync(accepted)));
+    assert_eq!(f.sync_execution_wait(), None);
+    assert_eq!(f.ballots().synced(), b3);
 }
 
 /// task-d109 review: a command pending a Sync's installation, which this

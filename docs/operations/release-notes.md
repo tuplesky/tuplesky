@@ -19,6 +19,8 @@ command as it was decided.
   such a Sync as before, and one installed before the upgrade stays
   installed; task-d125's check still refuses what follows, so no command
   is decided twice either way.
+- **Entries not known to be decided too (task-d149).** The same holds for a
+  command that the Sync carries at ACCEPT after one it leaves out.
 - **What it costs.** A follower behind installs nothing of a new ballot
   until catch-up brings it level with what the Sync depends on. A new
   leader whose followers are all behind waits for one of them to catch

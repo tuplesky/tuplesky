@@ -92,18 +92,25 @@ pub proof fn lemma_stuck_has_no_order(entries: Entries, stuck: Seq<CommandId>)
     }
 }
 
-/// The COMMIT entry of `c` depends on `d`, which the selection leaves out and
-/// which hasn't executed here.
-pub open spec fn waits_so(entries: Entries, table: Table, c: CommandId, d: CommandId) -> bool {
+/// The entry of `c` depends on `d`, which the selection leaves out and which
+/// hasn't executed here. One at ACCEPT may depend on what the selection
+/// proposes again.
+pub open spec fn waits_so(
+    decision: SyncDecision,
+    table: Table,
+    c: CommandId,
+    d: CommandId,
+) -> bool {
+    let entries = decision.entries@;
     &&& entries.contains_key(c)
-    &&& entries[c].phase == Phase::Commit
     &&& entries[c].deps@.contains(d)
     &&& !entries.contains_key(d)
+    &&& crate::recovery::selection::committed(entries[c].phase) || !decision.reproposed@.contains(d)
     &&& !table.executed(d)
 }
 
-pub open spec fn waits_for_execution(entries: Entries, table: Table, d: CommandId) -> bool {
-    exists|c: CommandId| #[trigger] waits_so(entries, table, c, d)
+pub open spec fn waits_for_execution(decision: SyncDecision, table: Table, d: CommandId) -> bool {
+    exists|c: CommandId| #[trigger] waits_so(decision, table, c, d)
 }
 
 // ---- What this replica holds committed ----

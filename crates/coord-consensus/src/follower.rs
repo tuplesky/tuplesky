@@ -2529,7 +2529,8 @@ impl Follower {
         // that bound the ballot did (the model's `InstallWaitServed`).
         // A candidate's own Sync is never held: what it leaves out it
         // executed, or the order it carries came from a reporter that
-        // did (`LeaderNeverWaits`).
+        // did (`LeaderNeverWaits`). An entry at ACCEPT is held for the
+        // same (task-d149).
         if self.installer_rule
             && from != self.config.identity.replica
             && let Some(wait) = install::execution_wait(&decision, &self.table)

@@ -170,17 +170,24 @@ pub(super) fn standing(
     }
 }
 
-/// The first dependency of a COMMIT entry that `decision` leaves out and
-/// that this replica has not executed (task-d147).
+/// The first dependency of an entry that `decision` leaves out and that this
+/// replica has not executed (task-d147). An entry at ACCEPT may depend on a
+/// command that `decision` proposes again: that one is not left out. One at
+/// COMMIT never does (`selection_gap`), and waits if it did.
+///
+/// Until task-d149 only entries at COMMIT were read. What their dependencies
+/// name was executed by the candidate, and so was what an entry at ACCEPT
+/// depends on and the Sync leaves out.
 #[cfg_attr(verus_keep_ghost, verus_spec(r =>
     requires
         btree_map_inv(&decision.entries),
+        btree_set_inv(&decision.reproposed),
         table.inv(),
     ensures
         match r {
-            Some(d) => waits_for_execution(decision.entries@, table@, d),
+            Some(d) => waits_for_execution(*decision, table@, d),
             None => forall|d: CommandId| !#[trigger] waits_for_execution(
-                decision.entries@, table@, d,
+                *decision, table@, d,
             ),
         },
 ))]
@@ -200,40 +207,38 @@ pub(super) fn execution_wait(decision: &SyncDecision, table: &CommandTable) -> O
             iter.seq() == all,
             listing(decision.entries@, all),
             btree_map_inv(&decision.entries),
+            btree_set_inv(&decision.reproposed),
             table.inv(),
             forall|c: CommandId, d: CommandId| read_of(all, iter.index()).contains(c)
-                ==> !#[trigger] waits_so(decision.entries@, table@, c, d),
+                ==> !#[trigger] waits_so(*decision, table@, c, d),
     ))]
     for (_command, entry) in listed {
         #[cfg(verus_keep_ghost)]
         proof! {
             lemma_read_next(decision.entries@, all, iter.index());
         }
-        if entry.phase == Phase::Commit {
-            #[cfg_attr(verus_keep_ghost, verus_spec(iter =>
-                invariant
-                    iter.seq().unref() == entry.deps@,
-                    btree_map_inv(&decision.entries),
-                    table.inv(),
-                    entry.phase == Phase::Commit,
-                    decision.entries@.contains_key(*_command),
-                    decision.entries@[*_command] == *entry,
-                    forall|i: int| 0 <= i < iter.index()
-                        ==> !waits_so(decision.entries@, table@, *_command, #[trigger] entry.deps@[i]),
-            ))]
-            for d in &entry.deps {
-                let executed = match table.phase_of(d) {
-                    Some(phase) => phase == Phase::Executed,
-                    None => false,
-                };
-                if !decision.entries.contains_key(d) && !executed {
-                    #[cfg(verus_keep_ghost)]
-                    proof! {
-                        assert(entry.deps@.contains(*d));
-                        assert(waits_so(decision.entries@, table@, *_command, *d));
-                    }
-                    return Some(*d);
+        #[cfg_attr(verus_keep_ghost, verus_spec(iter =>
+            invariant
+                iter.seq().unref() == entry.deps@,
+                btree_map_inv(&decision.entries),
+                btree_set_inv(&decision.reproposed),
+                table.inv(),
+                decision.entries@.contains_key(*_command),
+                decision.entries@[*_command] == *entry,
+                forall|i: int| 0 <= i < iter.index()
+                    ==> !waits_so(*decision, table@, *_command, #[trigger] entry.deps@[i]),
+        ))]
+        for d in &entry.deps {
+            if !decision.entries.contains_key(d)
+                && (entry.phase >= Phase::Commit || !decision.reproposed.contains(d))
+                && !has_reached(table, d, Phase::Executed)
+            {
+                #[cfg(verus_keep_ghost)]
+                proof! {
+                    assert(entry.deps@.contains(*d));
+                    assert(waits_so(*decision, table@, *_command, *d));
                 }
+                return Some(*d);
             }
         }
     }

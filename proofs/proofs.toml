@@ -2656,11 +2656,20 @@ fails = ["follower::install::standing"]
 
 [[mutant]]
 name = "committed-over-an-unexecuted"
-what = "a COMMIT entry is installed over a command left out and not executed here"
+what = "an entry is installed over a command left out that is only committed here"
 crate = "coord-consensus"
 file = "follower/install.rs"
-old = "                if !decision.entries.contains_key(d) && !executed {"
-new = "                if !decision.entries.contains_key(d) && !executed && table.phase_of(d).is_none() {"
+old = "                && !has_reached(table, d, Phase::Executed)\n"
+new = "                && !has_reached(table, d, Phase::Commit)\n"
+fails = ["follower::install::execution_wait"]
+
+[[mutant]]
+name = "accepted-over-an-unexecuted"
+what = "an entry at ACCEPT is installed over a command left out and not executed here (task-d149)"
+crate = "coord-consensus"
+file = "follower/install.rs"
+old = "                && (entry.phase >= Phase::Commit || !decision.reproposed.contains(d))\n                && !has_reached(table, d, Phase::Executed)\n"
+new = "                && entry.phase >= Phase::Commit\n                && !has_reached(table, d, Phase::Executed)\n"
 fails = ["follower::install::execution_wait"]
 
 [[mutant]]
