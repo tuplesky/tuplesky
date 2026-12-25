@@ -109,6 +109,8 @@ measured = [
     { file = "crates/coord-daemon/src/reads/rounds/proof.rs" },
     { file = "crates/coord-daemon/src/reads/wait.rs" },
     { file = "crates/coord-daemon/src/reads/wait/proof.rs" },
+    { file = "crates/coord-daemon/src/peer_store/rows.rs" },
+    { file = "crates/coord-daemon/src/peer_store/rows/proof.rs" },
 ]
 
 # Durability: the floors answer as the set of completed barriers does.
@@ -6875,3 +6877,93 @@ file = "outcome.rs"
 old = "        let differs = release.differs(&own, same);\n        if differs.any() {\n            return Some((own, differs));"
 new = "        let differs = release.differs(&own, true);\n        if differs.any() {\n            return Some((own, differs));"
 fails = ["outcome::Answered::hear"]
+
+[[mutant]]
+name = "row-of-another-store-passes"
+what = "a peer whose row names another store is let through"
+crate = "coord-daemon"
+file = "peer_store/rows.rs"
+old = "            Some((recorded, _)) if *recorded != store => Known::Other(*recorded),\n"
+new = ""
+fails = ["peer_store::rows::StoreRows::known"]
+
+[[mutant]]
+name = "row-in-flight-passes"
+what = "a peer is let through while its row is still in the journal"
+crate = "coord-daemon"
+file = "peer_store/rows.rs"
+old = "            Some((_, Some(barrier))) => Known::SameOnce(*barrier),\n            Some((_, None)) => Known::Same,"
+new = "            Some((_, _)) => Known::Same,"
+fails = ["peer_store::rows::StoreRows::known"]
+
+[[mutant]]
+name = "row-written-counts-as-durable"
+what = "a row counts as durable as it is written"
+crate = "coord-daemon"
+file = "peer_store/rows.rs"
+old = "self.rows.insert(peer, (store, Some(barrier)));"
+new = "self.rows.insert(peer, (store, None));"
+fails = ["peer_store::rows::StoreRows::write"]
+
+[[mutant]]
+name = "row-write-not-followed"
+what = "nothing tells when a row that was written is durable"
+crate = "coord-daemon"
+file = "peer_store/rows.rs"
+old = "        self.unsettled.push_back((barrier, peer));\n"
+new = ""
+fails = ["peer_store::rows::StoreRows::write"]
+
+[[mutant]]
+name = "row-read-not-kept"
+what = "a row read from the disk is forgotten"
+crate = "coord-daemon"
+file = "peer_store/rows.rs"
+old = "        self.rows.insert(peer, (store, None));\n    }\n"
+new = "    }\n"
+fails = ["peer_store::rows::StoreRows::read"]
+
+[[mutant]]
+name = "row-settles-unknown"
+what = "a batch of which nothing is known counts as durable"
+crate = "coord-daemon"
+file = "peer_store/rows.rs"
+old = "if !failed && !is_durable(&barrier) {"
+new = "if !failed && !is_durable(&barrier) && false {"
+fails = ["peer_store::rows::StoreRows::settle"]
+
+[[mutant]]
+name = "row-of-a-failed-batch-stays"
+what = "the row of a failed batch is kept, in no batch"
+crate = "coord-daemon"
+file = "peer_store/rows.rs"
+old = "                self.rows.remove(&peer);\n"
+new = ""
+fails = ["peer_store::rows::StoreRows::settle"]
+
+[[mutant]]
+name = "row-stays-in-flight"
+what = "a row stays in flight once its batch is durable"
+crate = "coord-daemon"
+file = "peer_store/rows.rs"
+old = "                    self.rows.insert(peer, (store, None));\n                }"
+new = "                    let _ = store;\n                }"
+fails = ["peer_store::rows::StoreRows::settle"]
+
+[[mutant]]
+name = "row-failure-told-as-durable"
+what = "what waited for a failed batch goes on"
+crate = "coord-daemon"
+file = "peer_store/rows.rs"
+old = "settled.failed.push(barrier);"
+new = "settled.durable.push(barrier);"
+fails = ["peer_store::rows::StoreRows::settle"]
+
+[[mutant]]
+name = "row-batch-left-out"
+what = "a batch waited for is taken off without its fate being taken"
+crate = "coord-daemon"
+file = "peer_store/rows.rs"
+old = "                self.unsettled.push_front((barrier, peer));\n"
+new = ""
+fails = ["peer_store::rows::StoreRows::settle"]

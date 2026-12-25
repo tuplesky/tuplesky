@@ -1061,6 +1061,18 @@ why = "that the question can be asked of the read's index, which `Leader::execut
 "Wait::advance" = "executed_below.requires((old(self)@.index,))"
 
 [[trust]]
+file = "crates/coord-daemon/src/peer_store/rows.rs"
+kind = "precondition"
+why = "`PeerStores` holds the rows in a private field, which begins as `StoreRows::new` and which only these functions change; each of them keeps `inv`, as `new` establishes it. `known` keeps a row it read, and `journal` writes one, only where `store` or `known` had just found none. What `settle` asks of a barrier can be asked of any"
+
+[trust.requires]
+"StoreRows::store" = "self.inv()"
+"StoreRows::known" = "self.inv()"
+"StoreRows::read" = "old(self).inv(), old(self)@.store_of(peer) is None"
+"StoreRows::write" = "old(self).inv(), old(self)@.store_of(peer) is None"
+"StoreRows::settle" = "old(self).inv(), forall|b: &BarrierId| #[trigger] is_durable.requires((b,)), forall|b: &BarrierId| #[trigger] is_failed.requires((b,))"
+
+[[trust]]
 file = "crates/coord-collector/src/outcome/trusted.rs"
 kind = "trusted"
 sha256 = { module = "859f34a4db84cd38ff10e1736a3f94f8b22c82b8cb426419b93de4fdc13919aa" }

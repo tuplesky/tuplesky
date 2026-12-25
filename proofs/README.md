@@ -1201,6 +1201,43 @@ Not covered:
 - **The negative control** `skip-read-confirmation`, which gives `start` a quorum of one.
 - **That a read is answered at all.**
 
+## What is proved of the store a peer speaks from
+
+A voter records the store that each peer voter first spoke from, under each incarnation, and
+refuses the promises and reports of a peer that names another one: it was wiped and
+initialized again, and must not count as the voter it was
+([task-d121](../docs/design/tuplesky-prs-plan.md#task-d121)). `peer_store/rows.rs` has the rows
+that were read or written since boot, and the batches that are still in the journal.
+
+- **What is let through** (`StoreRows::known`). A peer is heard under the store that its row
+  names, and once the row is durable. While the row is in the journal the message waits for
+  its batch, and a message that names another store is refused, durable or not.
+- **What waited goes on once its row is durable**
+  (`theorem_what_waited_is_heard`). When the batch is durable the peer is known under the
+  store it named. When the batch failed, the row is gone and the peer's next message is
+  recorded again. Batches are taken in the order they were written, up to the first of which
+  nothing is known (`StoreRows::settle`).
+- **A peer is heard from one store** (`theorem_a_peer_is_heard_from_one_store`). Take any run
+  of rows that are read and written, batches that become durable or fail, and restarts, each
+  of which finds the first of the batches in the journal on the disk, any number of them. If a
+  peer was heard under one store at one moment and under another at a later one, the two are
+  the same store.
+
+Not covered:
+
+- **The disk.** The theorem has a row written only where the disk has none, which `PeerStores`
+  reads by key just before, that a batch told as durable is on the disk and one told as failed
+  never gets there, and that a restart finds the batches in order. The last three are the
+  journal's.
+- **`PeerStores` and `HeldFrames`**, which carry out what the rows say: that a message is given
+  to the machine only when it passed, the bounds on what is held, and that a held frame goes on
+  with its own batch.
+- **What records nothing.** A candidate's `NewLeader` and a Sync's leader are refused under
+  another store than the row's, and go on without a row. A Sync that counts another store for
+  some other voter is installed.
+- **What a store says of itself.** That a voter names the store that it runs on, and that two
+  stores never have the same name.
+
 ## How the source is written
 
 The contracts are attributes that only Verus reads

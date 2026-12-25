@@ -3288,7 +3288,11 @@ Another 1,266 lines in the same files, 19%, are not proved and don't need to be:
 - **One leak closed.** A command that this node's record settled kept its share of the budget for submissions still owed to a voter, if a voter had never taken it. With a voter down for long, the budget would have filled up until the collector refused new commands. A test has the case.
 - **Two comparisons made stricter.** A second release that names another revision is refused, as one with another position was. And a speculative release no longer takes the place of a final one that says the same, which a voter's word for a nothing is compared with.
 - **Left to task-d142**: that a release, a record and a voter's word each say what was decided.
-- **Size.** 524 lines of proof for 307 lines of code, 1.7 to one.
+- **Size.** 520 lines of proof for 304 lines of code, 1.7 to one.
+
+**First contact (Dec 25).** The rows that say which store each peer spoke from are in `peer_store/rows.rs`, apart from the counts and the log lines.
+- **A peer heard under one store is never heard under another**, across failed batches and any number of restarts.
+- **Size.** 596 lines of proof for 86 lines of code, 6.9 to one, half of it the history across restarts.
 
 **Review boundary:** Ring 3. The in-house TCB (`coord-state`, the rest of storage and the daemon, checkpoint and membership) stays qualified by its tests.
 
