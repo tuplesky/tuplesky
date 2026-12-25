@@ -870,4 +870,32 @@ ImmediateAfterDurable ==
           St("FastCommit", 0, 0, 2) >>
 SecondDecided == Done => 2 \in fastd[0]
 
+
+(***************************************************************************)
+(* A catch-up window over the leader's held proposal is no acceptance     *)
+(* (Gemini on #456). Node 0 proposes 1 at b0 and holds it for its own     *)
+(* acceptance; nodes 1 and 2 take b1, adopt 1 there, commit and execute it,   *)
+(* and node 0 catches it up at COMMIT before accepting it. The proposal   *)
+(* batch completes without an acceptance, and a crash before the window  *)
+(* is durable takes 1 back to the proposal at PRE-ACCEPT.                  *)
+(***************************************************************************)
+\* @type: Seq({a: Str, v: Int, w: Int, b: Int, c: Int, q: Set(Int)});
+CaughtProposal ==
+    << St("Propose", 0, 0, 1),
+       St("PreAccept", 1, 0, 1),
+       Camp(1, 1, {1, 2}),
+       St("Install", 1, 1, 0),
+       St("Install", 2, 1, 0),
+       St("InstallEntry", 1, 0, 1),
+       St("InstallEntry", 2, 0, 1),
+       St("Commit", 1, 1, 1),
+       St("Execute", 1, 1, 1),
+       St("Durable", 1, 0, 0),
+       [a |-> "CatchUp", v |-> 0, w |-> 1, b |-> 0, c |-> 0, q |-> {}],
+       St("Acked", 0, 0, 1),
+       St("Crash", 0, 0, 0) >>
+CaughtProposalEnd ==
+    Done => /\ 0 \notin accepted[0][1]
+            /\ rec[0][1] = [ph |-> PRE, deps |-> {}, bal |-> 0]
+
 ================================================================================

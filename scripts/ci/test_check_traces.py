@@ -14,21 +14,15 @@ from unittest import mock
 import check_traces as ct
 
 ROW = {"row": 22, "steps": 120, "pr": [1], "weekly": [1, 7], "fired": ["gate_crashes"]}
-MUTANT = {"name": "m", "what": "w", "file": "f.rs", "old": "a", "new": "b", "row": 22, "steps": 120, "seed": 1}
+# A file of the repository and a text that occurs in it once.
+MUTANT = {"name": "m", "what": "w", "file": "spec/tla/traces.toml", "old": "[[mutant]]", "new": "b",
+          "row": 22, "steps": 120, "seed": 1}
 
 
 class CounterTests(unittest.TestCase):
     def test_the_stats_counters_are_read(self):
-        end = {"crashes": 4, "healed": True, "stats": "Stats { executed: 12, gate_crashes: 1, probe_rounds: None, gone_on_nothing: false }"}
-        found = ct.counters(end)
-        self.assertEqual(found["crashes"], 4)
-        self.assertEqual(found["gate_crashes"], 1)
-        self.assertEqual(found["executed"], 12)
-        self.assertNotIn("probe_rounds", found)
-
-    def test_the_end_line_wins_over_the_stats(self):
-        self.assertEqual(ct.counters({"crashes": 4, "stats": "Stats { crashes: 9 }"})["crashes"], 4)
-
+        found = ct.parse_stats("Stats { executed: 12, gate_crashes: 1, probe_rounds: None, gone_on_nothing: false }")
+        self.assertEqual(found, {"executed": 12, "gate_crashes": 1})
 
     def test_faults_are_read_as_they_stopped(self):
         end = {"crashes": 9, "stats": "Stats { crashes: 9 }", "faults": "Stats { crashes: 2, gate_crashes: 1 }"}
@@ -66,7 +60,17 @@ class TableTests(unittest.TestCase):
         self.assertIn("row 22: fired must name the counters that show its faults", ct.table_errors({"row": [{**ROW, "fired": []}]}))
 
     def test_a_mutant_must_change_something(self):
-        self.assertIn("mutant m: old and new are the same", ct.table_errors({"row": [], "mutant": [{**MUTANT, "new": "a"}]}))
+        self.assertIn("mutant m: old and new are the same", ct.table_errors({"row": [], "mutant": [{**MUTANT, "new": MUTANT["old"]}]}))
+
+    def test_a_mutant_twice(self):
+        self.assertIn("mutant m is listed twice", ct.table_errors({"row": [], "mutant": [MUTANT, MUTANT]}))
+
+    def test_a_mutant_needs_its_file(self):
+        self.assertIn("mutant m: no file no/such.rs", ct.table_errors({"row": [], "mutant": [{**MUTANT, "file": "no/such.rs"}]}))
+
+    def test_a_mutant_text_must_occur_once(self):
+        errors = ct.table_errors({"row": [], "mutant": [{**MUTANT, "old": "no such text anywhere"}]})
+        self.assertIn("mutant m: its text occurs 0 times in spec/tla/traces.toml, not once", errors)
 
     def test_a_mutant_needs_its_row(self):
         broken = dict(MUTANT)
@@ -90,20 +94,41 @@ class ShardTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             ct.shard_of([1, 2], "3/2")
 
+    def test_a_shard_is_read_as_numbers(self):
+        self.assertEqual(ct.parse_shard("02/2"), (2, 2))
+
 
 
 class VerdictTests(unittest.TestCase):
     """Only a search that ended refuses a trace (Astra on #456, round 6)."""
 
-    def verdict(self, outcome: str) -> str:
+    HEALED = {"healed": True, "faults": "Stats { gate_crashes: 1 }"}
+
+    def verdict(self, outcome: str, end: dict | None = None) -> str:
         out = io.StringIO()
+        replay = mock.Mock(return_value=(outcome, ""))
         with tempfile.TemporaryDirectory() as work, \
                 mock.patch.object(ct, "simulate", return_value=None), \
-                mock.patch.object(ct, "replay", return_value=(outcome, "")), \
-                mock.patch.object(ct.sim_trace, "Trace", return_value=mock.Mock(end={})), \
+                mock.patch.object(ct, "replay", replay), \
+                mock.patch.object(ct.sim_trace, "Trace", return_value=mock.Mock(end=self.HEALED if end is None else end)), \
                 contextlib.redirect_stdout(out):
-            self.assertFalse(ct.check_row(ROW, 1, 1, Path(work)))
+            ok = ct.check_row(ROW, 1, 1, Path(work))
+        self.replayed = replay.called
+        self.assertEqual(ok, outcome == "behaviour" and end is None)
         return out.getvalue()
+
+    def test_a_behaviour_passes(self):
+        self.assertIn("ok: row 22 seed 1: a behaviour of the model, healed, gate_crashes 1", self.verdict("behaviour"))
+
+    def test_a_run_that_did_not_heal_fails_before_the_search(self):
+        said = self.verdict("behaviour", {"faults": "Stats { gate_crashes: 1 }"})
+        self.assertIn("the run did not heal", said)
+        self.assertFalse(self.replayed)
+
+    def test_a_quiet_run_fails_before_the_search(self):
+        said = self.verdict("behaviour", {"healed": True, "faults": "Stats { gate_crashes: 0 }"})
+        self.assertIn("its faults did not fire (gate_crashes 0)", said)
+        self.assertFalse(self.replayed)
 
     def test_a_timeout_is_inconclusive(self):
         said = self.verdict("timeout")

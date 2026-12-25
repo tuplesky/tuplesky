@@ -226,7 +226,8 @@ def steps(trace: Trace, hidden: int) -> list[str]:
 def write_run(trace: Trace, work: Path, hidden: int) -> None:
     body = ",\n    ".join(tla_obs(o) for o in trace.obs)
     zero = tla_counts((0,) * trace.n)
-    moves = ",\n    ".join(steps(trace, hidden)) or f"[v |-> {{}}, c |-> {{}}, b |-> {{}}, h |-> 0, r |-> {zero}]"
+    moves = ",\n    ".join(steps(trace, hidden)) or (
+        f"[v |-> {{}}, c |-> {{}}, b |-> {{}}, h |-> 0, r |-> {zero}, d |-> {{}}, s |-> {zero}, k |-> {{}}]")
     (work / "TraceRun.tla").write_text(
         "------------------------------- MODULE TraceRun -------------------------------\n"
         "EXTENDS TraceCheck\n\n"

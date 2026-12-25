@@ -177,4 +177,24 @@ CommittedAtSourceEnd ==
     Done => /\ 1 \in bound /\ kind[1][1] = K_ACC
             /\ rec[1][1].ph >= COM \/ 1 \in ExecSet(1)
 
+
+(***************************************************************************)
+(* A Sync installs behind every batch written before it (Gemini on #456). *)
+(* Node 0 proposes 1 at b0 and holds the proposal for its acceptance;     *)
+(* with "payload" it promises b1 all the same, and nodes 1 and 2 bind b1  *)
+(* from their reports. Node 0 installs b1 only once nothing is pending:   *)
+(* not now (`install-flushed`).                                            *)
+(***************************************************************************)
+\* @type: Seq({a: Str, v: Int, w: Int, b: Int, c: Int, q: Set(Int)});
+InstallFlushed ==
+    << St("Propose", 0, 0, 1),
+       Pr(0, 1, 1),
+       Pr(1, 1, 1),
+       Pr(2, 1, 1),
+       St("Due", 1, 0, 0),
+       St("Due", 2, 0, 0),
+       Sel(1, 1, {1, 2}) >>
+InstallWaitsFlush == Done => /\ 1 \in bound /\ prom[0] = 1 /\ ~Flushed(0)
+                             /\ ~ENABLED Install(0, 1)
+
 ================================================================================

@@ -236,7 +236,7 @@ jobs:
         working-directory: scripts/ci
         run: python3 -m unittest -v test_check_traces
       - name: Build protocol_sim
-        run: cargo test -q -p coord-consensus --test protocol_sim --no-run
+        run: cargo test -q --locked -p coord-consensus --test protocol_sim --no-run
       - name: Check the traces
         run: >-
           python3 scripts/ci/check_traces.py --set ${{ inputs.full && 'weekly' || 'pr' }}

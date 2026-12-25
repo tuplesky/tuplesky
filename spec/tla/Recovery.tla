@@ -312,7 +312,7 @@ VARIABLES
     \* built (a prerequisite below ACCEPT): its batch holds the record at
     \* PRE-ACCEPT alone. One whose guard passed carries its acceptance, so
     \* there is no durable PRE-ACCEPT in between (Astra on #456, round 2).
-    \* @type: Int -> (Int -> {on: Bool, b: Int, r: {ph: Int, deps: Set(Int), bal: Int}, p: Seq(Int), lag: Bool, after: Set(Int), win: Bool, aw: Bool, xpos: Int});
+    \* @type: Int -> (Int -> {on: Bool, b: Int, r: {ph: Int, deps: Set(Int), bal: Int}, p: Seq(Int), lag: Bool, after: Set(Int), win: Bool, aw: Bool, xpos: Int, acc: Bool});
     unack,
     \* With "fast" and storage, the commands whose proposal batch at b is
     \* durable: the leader's sends of b's proposal wait for it, and early
@@ -380,7 +380,7 @@ NoRec == [ph |-> NONE, deps |-> {}, bal |-> 0]
 \* any other's as durable at once (TraceCheck's `TracePends`), which keeps
 \* its search small.
 Pends(v) == TRUE
-NoUnack == [on |-> FALSE, b |-> 0, r |-> NoRec, p |-> <<>>, lag |-> FALSE, after |-> {}, win |-> FALSE, aw |-> FALSE, xpos |-> 0]
+NoUnack == [on |-> FALSE, b |-> 0, r |-> NoRec, p |-> <<>>, lag |-> FALSE, after |-> {}, win |-> FALSE, aw |-> FALSE, xpos |-> 0, acc |-> FALSE]
 \* An acceptance pending under a catch-up window keeps its place in the
 \* journal (`win`): the window's batch comes after it (Astra on #456,
 \* round 5).
@@ -644,7 +644,7 @@ Propose(c) ==
                 /\ unack' = IF held
                             THEN [unack EXCEPT ![l][c] = [on |-> TRUE, b |-> b, r |-> NoRec, p |-> <<>>, lag |-> ~ok,
                                                                     after |-> PendingAt(l), win |-> FALSE,
-                                                                    aw |-> cwin[l].open, xpos |-> Len(exec[l])]]
+                                                                    aw |-> cwin[l].open, xpos |-> Len(exec[l]), acc |-> FALSE]]
                             ELSE unack
                 \* A batch durable at once holds the proposal at PRE-ACCEPT
                 \* when the guard failed.
@@ -700,10 +700,10 @@ Accept(v, b, c) ==
     /\ unack' = IF OwnBatch(v, b, c)
                 \* The leader's proposal batch carries its acceptance where
                 \* the guard passed.
-                THEN IF Unacked(v, c) THEN unack
+                THEN IF Unacked(v, c) /\ unack[v][c].b = b THEN [unack EXCEPT ![v][c].acc = TRUE]
                      ELSE [unack EXCEPT ![v][c] = [on |-> TRUE, b |-> b, r |-> rec[v][c], p |-> rpath[v][c], lag |-> FALSE,
                                                    after |-> PendingAt(v), win |-> FALSE,
-                                                   aw |-> cwin[v].open, xpos |-> Len(exec[v])]]
+                                                   aw |-> cwin[v].open, xpos |-> Len(exec[v]), acc |-> TRUE]]
                 \* Durable at once: the leader's proposal, held for its
                 \* acceptance, with it.
                 ELSE UnackDone(v, c)
@@ -833,6 +833,13 @@ Execute(v, c) ==
 \* What b's acceptance of c writes: the record and the path (`Accept`).
 AccRec(b, c) == [ph |-> ACC, deps |-> pdeps[b][c], bal |-> b]
 AccPath(b, c) == IF kind[b][c] = K_NONE THEN ppath[b][c] ELSE ReproposalPath(b, c)
+\* What v's pending batch of c writes: the acceptance, or the leader's
+\* proposal at PRE-ACCEPT alone (Gemini on #456: a window's COMMIT over
+\* the proposal is no acceptance).
+DoneRec(v, c) ==
+    IF unack[v][c].acc THEN AccRec(unack[v][c].b, c)
+    ELSE [ph |-> PRE, deps |-> pdeps[unack[v][c].b][c], bal |-> unack[v][c].b]
+DonePath(v, c) == IF unack[v][c].acc THEN AccPath(unack[v][c].b, c) ELSE ppath[unack[v][c].b][c]
 
 \* Storage: the journal batch carrying v's next execution group becomes
 \* durable (D moves on; a live `Indeterminate` that `reconcile` finds
@@ -849,7 +856,10 @@ AcceptDurable(v, b, c) ==
     /\ c \in propd[b]
     /\ v \notin accepted[b][c]
     /\ Unacked(v, c) /\ unack[v][c].b = b
-    /\ rec[v][c].ph >= ACC \/ (rec[v][c].ph = PRE /\ v = LeaderOf(b) /\ unack[v][c].lag)
+    \* The leader's proposal batch alone completes where its guard failed,
+    \* or where a catch-up window committed c over the held proposal
+    \* before the leader accepted it (no acceptance then; Gemini on #456).
+    /\ unack[v][c].acc \/ (v = LeaderOf(b) /\ (unack[v][c].lag \/ rec[v][c].ph >= ACC))
     \* The journal is FIFO: every batch v submitted before this one is
     \* durable first (Astra on #456, rounds 3 and 4).
     /\ \A d \in unack[v][c].after : ~Unacked(v, d)
@@ -858,14 +868,14 @@ AcceptDurable(v, b, c) ==
     /\ ~unack[v][c].aw
     /\ dur[v] >= unack[v][c].xpos
     /\ v = LeaderOf(b) => b \notin deposed
-    /\ accepted' = IF rec[v][c].ph >= ACC THEN [accepted EXCEPT ![b][c] = @ \cup {v}]
+    /\ accepted' = IF unack[v][c].acc THEN [accepted EXCEPT ![b][c] = @ \cup {v}]
                    ELSE accepted
     /\ unack' = UnackDone(v, c)
     \* Under an open catch-up window, a lost window now goes back to this
     \* acceptance (Astra on #456, round 5).
     /\ IF unack[v][c].win /\ prior[v][c] # Restored
-       THEN /\ prior' = [prior EXCEPT ![v][c] = AccRec(b, c)]
-            /\ priorPath' = [priorPath EXCEPT ![v][c] = AccPath(b, c)]
+       THEN /\ prior' = [prior EXCEPT ![v][c] = DoneRec(v, c)]
+            /\ priorPath' = [priorPath EXCEPT ![v][c] = DonePath(v, c)]
        ELSE UNCHANGED <<prior, priorPath>>
     \* A proposal batch of the leadership durable (`early_ready`).
     /\ ready' = IF Early /\ v = LeaderOf(b) THEN ready \cup {b} ELSE ready
@@ -1053,14 +1063,14 @@ RestartKeeping(v, k) ==
            \* execution group, is durable: the window goes back to it
            \* (Astra on #456, round 7).
            early(c) == Unacked(v, c) /\ unack[v][c].win /\ unack[v][c].xpos < k /\ prior[v][c] # Restored
-           r1 == [c \in Cmds |-> IF c \in back THEN IF early(c) THEN AccRec(unack[v][c].b, c) ELSE prior[v][c]
+           r1 == [c \in Cmds |-> IF c \in back THEN IF early(c) THEN DoneRec(v, c) ELSE prior[v][c]
                                  ELSE IF Unacked(v, c) /\ ~unack[v][c].win /\ unack[v][c].xpos >= k THEN unack[v][c].r
                                  ELSE rec[v][c]]
            \* Caught-up rows whose window is durable stay at COMMIT, through
            \* any number of restarts until the execution is durable
            \* (Astra on #441, round 2).
            rows == caught[v] \ back
-           p1 == [c \in Cmds |-> IF c \in back THEN IF early(c) THEN AccPath(unack[v][c].b, c) ELSE priorPath[v][c]
+           p1 == [c \in Cmds |-> IF c \in back THEN IF early(c) THEN DonePath(v, c) ELSE priorPath[v][c]
                                  ELSE IF Unacked(v, c) /\ ~unack[v][c].win /\ unack[v][c].xpos >= k THEN unack[v][c].p
                                  ELSE rpath[v][c]]
            still == {c \in rows : \A i \in 1..k : exec[v][i] # c}
@@ -1869,6 +1879,10 @@ Install(v, b) ==
     /\ b \in bound
     /\ prom[v] = b
     /\ sync[v] < b
+    \* The Sync marker row is behind every batch v submitted before it
+    \* (`Follower::activate`; Gemini on #456): with "payload" a promise
+    \* does not wait for them.
+    /\ Flushed(v)
     /\ InstallerRule => ~OmitsUnexecuted(v, b)
     \* The peer store: a Sync whose leader this voter recorded under
     \* another store than the one the Sync counted for it is refused (C4);

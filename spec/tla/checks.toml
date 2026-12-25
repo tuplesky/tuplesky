@@ -652,6 +652,22 @@ config = "witness/caught-fifo-kept.cfg"
 expect = "violates:NotDone"
 
 [[check]]
+name = "caught-proposal"
+set = "pr"
+tool = "tlc"
+module = "Fast"
+config = "witness/caught-proposal.cfg"
+expect = "violates:NotDone"
+
+[[check]]
+name = "install-flushed"
+set = "pr"
+tool = "tlc"
+module = "Bag"
+config = "witness/install-flushed.cfg"
+expect = "holds"
+
+[[check]]
 name = "fast-own-held"
 set = "pr"
 tool = "tlc"

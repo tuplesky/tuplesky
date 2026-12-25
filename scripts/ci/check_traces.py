@@ -45,15 +45,6 @@ def parse_stats(text: object) -> dict[str, int]:
     return {name: int(value) for name, value in re.findall(r"\b(\w+): (\d+)\b", str(text or ""))}
 
 
-def counters(end: dict) -> dict[str, int]:
-    """The run's counters: the end line's own, and every whole number in its
-    ``stats``."""
-    found = {k: int(v) for k, v in end.items() if isinstance(v, (int, bool))}
-    for name, value in parse_stats(end.get("stats")).items():
-        found.setdefault(name, value)
-    return found
-
-
 def fault_counters(end: dict) -> dict[str, int]:
     """The counters as the faults stopped (``faults``, the same `Stats`):
     healing restarts every node, so a crash or a campaign counted at the end
@@ -91,6 +82,21 @@ def table_errors(table: dict) -> list[str]:
                 errors.append(f"mutant {m.get('name', '?')}: no {key}")
         if m.get("old") == m.get("new"):
             errors.append(f"mutant {m.get('name', '?')}: old and new are the same")
+    # A mutant's edit is checked here, in a second, rather than at the end
+    # of the last shard (Gemini on #456).
+    names = [m.get("name") for m in table.get("mutant", [])]
+    for name in sorted({n for n in names if names.count(n) > 1}, key=str):
+        errors.append(f"mutant {name} is listed twice")
+    for m in table.get("mutant", []):
+        if not isinstance(m.get("file"), str) or not isinstance(m.get("old"), str):
+            continue
+        path = ROOT / m["file"]
+        if not path.is_file():
+            errors.append(f"mutant {m.get('name', '?')}: no file {m['file']}")
+            continue
+        count = path.read_text(encoding="utf-8").count(m["old"])
+        if count != 1:
+            errors.append(f"mutant {m.get('name', '?')}: its text occurs {count} times in {m['file']}, not once")
     return errors
 
 
@@ -99,11 +105,17 @@ def units(table: dict, which: str, only: list[int] | None) -> list[tuple[dict, i
     return [(row, seed) for row in table["row"] if not only or row["row"] in only for seed in row[which]]
 
 
-def shard_of(items: list, shard: str) -> list:
-    """Shard K of N (``K/N``): every N-th item from the K-th on."""
+def parse_shard(shard: str) -> tuple[int, int]:
+    """``K/N`` as the numbers K and N, with 1 <= K <= N."""
     k, n = (int(x) for x in shard.split("/"))
     if not 1 <= k <= n:
         raise ValueError(f"--shard {shard}: K must be 1 to N")
+    return k, n
+
+
+def shard_of(items: list, shard: str) -> list:
+    """Shard K of N (``K/N``): every N-th item from the K-th on."""
+    k, n = parse_shard(shard)
     return items[k - 1::n]
 
 
@@ -117,7 +129,7 @@ def simulate(row: int, seed: int, steps: int, out: Path) -> str | None:
         "PROTOCOL_SIM_MODEL_TRACE": str(out),
     })
     run = subprocess.run(
-        ["cargo", "test", "-q", "-p", "coord-consensus", "--test", "protocol_sim", "one_seed_from_the_environment"],
+        ["cargo", "test", "-q", "--locked", "-p", "coord-consensus", "--test", "protocol_sim", "one_seed_from_the_environment"],
         cwd=ROOT, env=env, capture_output=True, text=True,
     )
     if run.returncode != 0:
@@ -142,12 +154,20 @@ def check_row(row: dict, seed: int, minutes: int, work: Path) -> bool:
     if failed:
         print(f"FAIL: {name}: the simulator failed\n{failed}", flush=True)
         return False
-    outcome, said = replay(out, minutes)
-    trace = sim_trace.Trace(out)
-    seen = fault_counters(trace.end or {})
+    # A run that did not heal, or whose faults did not fire, fails before
+    # the search, in seconds (Gemini on #456).
+    end = sim_trace.Trace(out).end or {}
+    seen = fault_counters(end)
     silent = quiet(row, seen)
-    took = time.monotonic() - started
     shown = ", ".join(f"{c} {seen.get(c, 0)}" for c in row["fired"])
+    if not end.get("healed"):
+        print(f"FAIL: {name}: the run did not heal ({time.monotonic() - started:.0f} s)", flush=True)
+        return False
+    if silent:
+        print(f"FAIL: {name}: its faults did not fire ({shown}) ({time.monotonic() - started:.0f} s)", flush=True)
+        return False
+    outcome, said = replay(out, minutes)
+    took = time.monotonic() - started
     if outcome != "behaviour":
         # Only a search that ended without the trace refuses it; a timeout
         # or a TLC error settles nothing (Astra on #456, round 6).
@@ -156,12 +176,6 @@ def check_row(row: dict, seed: int, minutes: int, work: Path) -> bool:
             "timeout": "timeout, inconclusive",
         }.get(outcome, f"{outcome}, inconclusive")
         print(f"FAIL: {name}: {verdict} ({took:.0f} s)\n{said}", flush=True)
-        return False
-    if not (trace.end or {}).get("healed"):
-        print(f"FAIL: {name}: a behaviour, but the run did not heal ({took:.0f} s)", flush=True)
-        return False
-    if silent:
-        print(f"FAIL: {name}: a behaviour, but its faults did not fire ({shown}) ({took:.0f} s)", flush=True)
         return False
     print(f"ok: {name}: a behaviour of the model, healed, {shown} ({took:.0f} s)", flush=True)
     return True
@@ -211,13 +225,13 @@ def main() -> int:
         print(f"FAIL: traces.toml: {e}")
     if errors:
         return 1
+    k, n = parse_shard(args.shard)
     ok = True
     with tempfile.TemporaryDirectory(prefix="sim-traces-") as tmp:
         work = Path(tmp)
         for row, seed in shard_of(units(table, args.set, args.only), args.shard):
             ok &= check_row(row, seed, args.minutes, work)
-        last = args.shard.split("/")[0] == args.shard.split("/")[1]
-        if not args.only and not args.no_mutants and last:
+        if not args.only and not args.no_mutants and k == n:
             for mutant in table.get("mutant", []):
                 ok &= check_mutant(mutant, args.minutes, work)
     return 0 if ok else 1
