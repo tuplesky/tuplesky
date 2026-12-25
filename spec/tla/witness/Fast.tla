@@ -394,4 +394,138 @@ FastWindowLive ==
     \o SubSeq(FastWindowShared, 6, 17)
     \o << St("Crash", 2, 0, 0) >>
 
+(***************************************************************************)
+(* A Sync COMMIT entry installed, then a crash before it runs (Astra on   *)
+(* #445), without catch-up. Command 1 is accepted at b0 by nodes 0 and 1, *)
+(* and node 1 commits it. Node 1 binds b1 from nodes 1 and 2: 1 is a      *)
+(* COMMIT entry. Node 2, which never had it, installs b1 and the entry,   *)
+(* writing its COMMIT record, and crashes. The record comes back at       *)
+(* COMMIT, and node 2's next report names 1 at COMMIT.                     *)
+(***************************************************************************)
+\* @type: Seq({a: Str, v: Int, w: Int, b: Int, c: Int, q: Set(Int)});
+SyncCommitKept ==
+    << St("Propose", 0, 0, 1),
+       St("PreAccept", 1, 0, 1),
+       St("Accept", 0, 0, 1),
+       St("Accept", 1, 0, 1),
+       St("Commit", 1, 0, 1),
+       Camp(1, 1, {1, 2}),
+       St("Install", 2, 1, 0),
+       St("InstallEntry", 2, 0, 1),
+       St("Crash", 2, 0, 0) >>
+SyncCommitKeptEnd ==
+    Done => /\ kind[1][1] = K_COM
+            /\ exec[2] = <<>> /\ rec[2][1].ph = COM /\ RepPh(2, 1) = COM
+
+\* With a second Sync between (Astra on #445, round 2): node 2 binds b2
+\* and installs it, which leaves its COMMIT record at b1 as it is; the
+\* record still comes back at COMMIT.
+\* @type: Seq({a: Str, v: Int, w: Int, b: Int, c: Int, q: Set(Int)});
+SyncCommitKeptTwice ==
+    SubSeq(SyncCommitKept, 1, Len(SyncCommitKept) - 1)
+    \o << Camp(2, 2, {1, 2}),
+          St("Install", 2, 2, 0),
+          St("Crash", 2, 0, 0) >>
+SyncCommitKeptTwiceEnd ==
+    Done => /\ sync[2] = 2 /\ rec[2][1].bal = 1
+            /\ exec[2] = <<>> /\ rec[2][1].ph = COM /\ RepPh(2, 1) = COM
+
+(***************************************************************************)
+(* The same entry where node 2's record is its own commit at b0: it       *)
+(* executed 1 before the Sync, so installing b1 had nothing to write, and *)
+(* the crash loses the execution. The record comes back below COMMIT; the *)
+(* entry is pending again (`Follower::resume_sync` queues every entry     *)
+(* below COMMIT), so node 2's next report names 1 at COMMIT.               *)
+(***************************************************************************)
+\* @type: Seq({a: Str, v: Int, w: Int, b: Int, c: Int, q: Set(Int)});
+SyncCommitRequeued ==
+    << St("Propose", 0, 0, 1),
+       St("PreAccept", 1, 0, 1),
+       St("PreAccept", 2, 0, 1),
+       St("Accept", 0, 0, 1),
+       St("Accept", 1, 0, 1),
+       St("Accept", 2, 0, 1),
+       St("Commit", 1, 0, 1),
+       St("Commit", 2, 0, 1),
+       St("Execute", 2, 0, 1),
+       Camp(1, 1, {1, 2}),
+       St("Install", 2, 1, 0),
+       St("Crash", 2, 0, 0) >>
+SyncCommitRequeuedEnd ==
+    Done => /\ kind[1][1] = K_COM
+            /\ exec[2] = <<>> /\ rec[2][1].ph # COM
+            /\ 1 \in pending[2] /\ RepPh(2, 1) = COM
+
+(***************************************************************************)
+(* A Sync COMMIT entry over a commit node 2 holds in memory, unexecuted   *)
+(* (Astra on #445, round 5): installing b1 keeps the record, and the      *)
+(* entry's row is written once it is ready (`RowReady`), which the crash  *)
+(* finds written or not. Written, the record comes back at COMMIT, not    *)
+(* pending; not, below COMMIT and pending again, reported at COMMIT.       *)
+(* `SyncCommitEither` holds; each outcome is reached (checked to fail).    *)
+(***************************************************************************)
+\* @type: Seq({a: Str, v: Int, w: Int, b: Int, c: Int, q: Set(Int)});
+SyncCommitInMemory ==
+    SubSeq(SyncCommitRequeued, 1, 8)
+    \o << St("Execute", 1, 0, 1),
+          Camp(1, 1, {1, 2}),
+          St("Install", 2, 1, 0),
+          St("Crash", 2, 0, 0) >>
+Written == exec[2] = <<>> /\ rec[2][1].ph = COM /\ 1 \notin pending[2]
+Unwritten == /\ exec[2] = <<>> /\ rec[2][1].ph = ACC /\ 1 \in pending[2]
+             /\ RepPh(2, 1) = COM
+SyncCommitEither == Done => Written \/ Unwritten
+NotWritten == ~(Done /\ Written)
+NotUnwritten == ~(Done /\ Unwritten)
+
+\* Node 2 executes 1 after installing b1 and the crash loses the execution
+\* (Astra on #445, round 6): the row may have landed before, and the
+\* record then comes back at COMMIT (`NotWritten` checked to fail).
+\* @type: Seq({a: Str, v: Int, w: Int, b: Int, c: Int, q: Set(Int)});
+SyncCommitExecuted ==
+    SubSeq(SyncCommitInMemory, 1, Len(SyncCommitInMemory) - 1)
+    \o << St("Execute", 2, 0, 1), St("Crash", 2, 0, 0) >>
+
+\* Node 2's b1 entry row is ready at once (no dependencies), and the b2
+\* campaign counts node 2's report, which waits for every batch queued
+\* before its cut (Astra on #445, round 7): the row is written, and the
+\* crash after installing b2 brings the record back at COMMIT. Crashed
+\* before the b2 campaign, the row may or may not be written
+\* (`sync-commit-written`, `sync-commit-unwritten`).
+\* @type: Seq({a: Str, v: Int, w: Int, b: Int, c: Int, q: Set(Int)});
+SyncCommitReported ==
+    SubSeq(SyncCommitRequeued, 1, 8)
+    \o << Camp(1, 1, {1, 2}),
+          St("Install", 1, 1, 0),
+          St("Install", 2, 1, 0),
+          Camp(2, 2, {1, 2}),
+          St("Install", 2, 2, 0),
+          St("Crash", 2, 0, 0) >>
+SyncCommitReportedEnd == Done => sync[2] = 2 /\ Written
+
+(***************************************************************************)
+(* The first re-proposal's anchor (Astra on #445), on the selections      *)
+(* themselves, as `D71Cases`: the model reaches neither in its bounds      *)
+(* (an acceptance needs its dependencies accepted where it is taken), and *)
+(* the code met the shape in the simulator (task-d34). Node 1 leads with  *)
+(* nothing executed.                                                       *)
+(* - One ACCEPT entry 2 depending on re-proposed 1, and nothing else: 2   *)
+(*   awaits 1, so it is no anchor; the latest known was 2, and 1 then     *)
+(*   depended on 2, which waited for 1.                                    *)
+(* - `reproposals_go_on_after_the_entries_that_follow_them`               *)
+(*   (activation.rs): entries a = 1 and x = 3 (x depending on r = 2),      *)
+(*   re-proposed r and y = 4. The order is a, r, x, y: r after a, y after  *)
+(*   x.                                                                    *)
+(***************************************************************************)
+\* @type: Int -> Set(Int);
+EdOne == [d \in 1..4 |-> IF d = 2 THEN {1} ELSE {}]
+\* @type: Int -> Set(Int);
+EdFour == [d \in 1..4 |-> IF d = 3 THEN {2} ELSE {}]
+AnchorCases ==
+    /\ LatestKnown(1, {2}, EdOne) = {2}
+    /\ FirstLatest(1, {2}, EdOne, {1}) = {0}
+    /\ FirstLatest(1, {1, 3}, EdFour, {2, 4}) = {1}
+    /\ ChainDeps({1}, {2, 4}, {1, 3}, EdFour, {2, 4}, 2) = {1}
+    /\ ChainDeps({1}, {2, 4}, {1, 3}, EdFour, {2, 4}, 4) = {3}
+
 ================================================================================

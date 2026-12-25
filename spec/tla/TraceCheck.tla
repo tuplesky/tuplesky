@@ -71,7 +71,9 @@ Toward(i) ==
              \/ \E v \in V1, b \in B1, c \in C1 : \/ Accept(v, b, c)
                                                 \/ Commit(v, b, c)
                                                 \/ PreAccept(v, b, c)
-             \/ \E v \in V1, c \in C1 : Execute(v, c) \/ InstallEntry(v, c)
+             \/ \E v \in V1, c \in C1 : Execute(v, c)
+             \* An entry installed over a record alike shows in no view.
+             \/ \E v \in Voters, c \in Cmds : InstallEntry(v, c)
              \/ \E v \in V1 : ExecDurable(v)
              \* A window batch's durability shows in no view.
              \/ \E v \in Voters : WindowDurable(v)
@@ -82,6 +84,8 @@ Toward(i) ==
              \/ \E v, w \in Voters : CatchUpStep(v, w)
              \/ \E v \in Voters, b \in B1 : Campaign(v, b)
              \/ \E v \in V1, w \in Voters, b \in B1 : Promise(v, w, b)
+             \* A report sent shows in no view.
+             \/ \E v \in Voters : Report(v)
              \/ \E v \in Voters, b \in B1, Q \in SUBSET Voters : Select(v, b, Q)
              \/ \E v \in V1, b \in B1 : LateReport(v, b) \/ Install(v, b)
              \/ \E b \in B1, c \in C1 : FastCommit(b, c)

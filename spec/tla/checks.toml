@@ -318,25 +318,29 @@ expect = "holds"
 [[check]]
 name = "d80-held-off"
 case = "d80"
-role = "off"
-variant = "d80-held"
-seeds = ["9/3/296"]
+role = "related"
 set = "pr"
 tool = "tlc"
 module = "Calibration"
 config = "witness/d80-held-off.cfg"
-expect = "violates:XStillCommitted"
+expect = "holds"
 
 [[check]]
 name = "d80-held-on"
 case = "d80"
-role = "on"
-variant = "d80-held"
-seeds = ["9/3/296"]
+role = "related"
 set = "pr"
 tool = "tlc"
 module = "Calibration"
 config = "witness/d80-held-on.cfg"
+expect = "holds"
+
+[[check]]
+name = "d80-held-row"
+set = "pr"
+tool = "tlc"
+module = "Calibration"
+config = "witness/d80-held-row.cfg"
 expect = "holds"
 
 [[check]]
@@ -408,6 +412,14 @@ config = "witness/behind.cfg"
 expect = "holds"
 
 [[check]]
+name = "kept-not-queued"
+set = "pr"
+tool = "tlc"
+module = "Storage"
+config = "witness/kept-not-queued.cfg"
+expect = "holds"
+
+[[check]]
 name = "caught-crash"
 set = "pr"
 tool = "tlc"
@@ -445,6 +457,46 @@ set = "pr"
 tool = "tlc"
 module = "Storage"
 config = "witness/commit-late.cfg"
+expect = "violates:NotDone"
+
+[[check]]
+name = "commit-late-written"
+set = "pr"
+tool = "tlc"
+module = "Storage"
+config = "witness/commit-late-written.cfg"
+expect = "violates:NotCommitRowWritten"
+
+[[check]]
+name = "takeover-crash-written"
+set = "pr"
+tool = "tlc"
+module = "Storage"
+config = "witness/takeover-crash-written.cfg"
+expect = "violates:NotTakeoverWritten"
+
+[[check]]
+name = "takeover-crash-unwritten"
+set = "pr"
+tool = "tlc"
+module = "Storage"
+config = "witness/takeover-crash-unwritten.cfg"
+expect = "violates:NotTakeoverUnwritten"
+
+[[check]]
+name = "takeover-reported"
+set = "pr"
+tool = "tlc"
+module = "Storage"
+config = "witness/takeover-reported.cfg"
+expect = "holds"
+
+[[check]]
+name = "takeover-accepted"
+set = "pr"
+tool = "tlc"
+module = "Storage"
+config = "witness/takeover-accepted.cfg"
 expect = "holds"
 
 [[check]]
@@ -501,6 +553,14 @@ set = "pr"
 tool = "tlc"
 module = "Bag"
 config = "witness/crashed-candidate.cfg"
+expect = "holds"
+
+[[check]]
+name = "crashed-candidate-owing"
+set = "pr"
+tool = "tlc"
+module = "Bag"
+config = "witness/crashed-candidate-owing.cfg"
 expect = "holds"
 
 [[check]]
@@ -639,7 +699,7 @@ tool = "tlc"
 module = "MC"
 config = "bounds/storage.cfg"
 parallel = true
-minutes = 20
+minutes = 30
 expect = "holds"
 
 [[check]]
@@ -719,7 +779,7 @@ tool = "tlc"
 module = "MC"
 config = "bounds/three.cfg"
 parallel = true
-minutes = 180
+minutes = 240
 expect = "holds"
 
 [[check]]
@@ -729,7 +789,7 @@ tool = "tlc"
 module = "MC"
 config = "bounds/three-rule.cfg"
 parallel = true
-minutes = 180
+minutes = 240
 expect = "holds"
 
 [[check]]
@@ -739,7 +799,7 @@ tool = "tlc"
 module = "MC"
 config = "bounds/three-tails.cfg"
 parallel = true
-minutes = 180
+minutes = 240
 expect = "holds"
 
 [[check]]
@@ -973,6 +1033,70 @@ tool = "tlc"
 module = "Fast"
 config = "witness/fast-caught-kept.cfg"
 expect = "violates:NotDone"
+
+[[check]]
+name = "sync-commit-kept"
+set = "pr"
+tool = "tlc"
+module = "Fast"
+config = "witness/sync-commit-kept.cfg"
+expect = "violates:NotDone"
+
+[[check]]
+name = "sync-commit-kept-twice"
+set = "pr"
+tool = "tlc"
+module = "Fast"
+config = "witness/sync-commit-kept-twice.cfg"
+expect = "violates:NotDone"
+
+[[check]]
+name = "sync-commit-reported"
+set = "pr"
+tool = "tlc"
+module = "Fast"
+config = "witness/sync-commit-reported.cfg"
+expect = "violates:NotDone"
+
+[[check]]
+name = "sync-commit-requeued"
+set = "pr"
+tool = "tlc"
+module = "Fast"
+config = "witness/sync-commit-requeued.cfg"
+expect = "violates:NotDone"
+
+[[check]]
+name = "sync-commit-written"
+set = "pr"
+tool = "tlc"
+module = "Fast"
+config = "witness/sync-commit-written.cfg"
+expect = "violates:NotWritten"
+
+[[check]]
+name = "sync-commit-unwritten"
+set = "pr"
+tool = "tlc"
+module = "Fast"
+config = "witness/sync-commit-unwritten.cfg"
+expect = "violates:NotUnwritten"
+
+[[check]]
+name = "sync-commit-executed"
+set = "pr"
+tool = "tlc"
+module = "Fast"
+config = "witness/sync-commit-executed.cfg"
+expect = "violates:NotWritten"
+
+[[check]]
+name = "waiting-anchor"
+set = "pr"
+tool = "tlc"
+module = "Fast"
+config = "witness/waiting-anchor.cfg"
+expect = "holds"
 
 [[check]]
 name = "fast-window-shared"

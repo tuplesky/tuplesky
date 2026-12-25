@@ -590,7 +590,7 @@ model = "represented"
 why = "slow path: commits known only from the Sync a voter is synchronized to (task-d80's merge)"
 witnesses = ["d80-off", "d80-on", "d80-off-check", "d80-held-off", "d80-held-on"]
 checker = "model and replay"
-result = "pending case: fix off, `d80-off` violates NoReproposalOfDecided (with task-d125 on, `d80-off-check`, the campaign is refused instead); fix on, `d80-on` holds. Held case: fix off, `d80-held-off` loses the commit at a restart; fix on, `d80-held-on` keeps it. The seed's second command, lost and re-proposed, is Rust-only"
+result = "pending case: fix off, `d80-off` violates NoReproposalOfDecided (with task-d125 on, `d80-off-check`, the campaign is refused instead); fix on, `d80-on` holds. Held case: since the restart keeps the COMMIT record a Sync's install wrote (`Follower` writes it as a row; Astra on #445), the commit is kept with the fix off too (`d80-held-off` holds) and with it on (`d80-held-on`). The seed's second command, lost and re-proposed, is Rust-only"
 case = "d80"
 
 [[seed]]

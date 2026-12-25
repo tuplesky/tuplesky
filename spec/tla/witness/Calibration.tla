@@ -98,9 +98,10 @@ D77Carried == Done => 2 \in bound /\ kind[2][X] = K_COM /\ edeps[2][X] = {}
 (* task-d80's held case: as `D80`, but node 0 installs x's COMMIT entry   *)
 (* at b1, so it holds x as a committed record, not a pending entry. b4's  *)
 (* Sync leaves x out; the merge carries the record into node 0's copy, so *)
-(* a restart, which keeps a commit only where the copy names it (a commit *)
-(* is not written as a row), keeps x committed. Without the merge the     *)
-(* restart turns x back into an acceptance. The seed's second command,    *)
+(* a restart keeps x committed. The install also wrote x's COMMIT record  *)
+(* as a row, which a restart keeps whatever the copy names (Astra on      *)
+(* #445), so without the merge x stays committed too; this model once     *)
+(* kept a commit only where the copy named it. The seed's second command, *)
 (* lost this way and then re-proposed, is left to the Rust replay         *)
 (* (`activation.rs`).                                                      *)
 (***************************************************************************)
@@ -115,6 +116,28 @@ D80Held ==
 D80HeldRestart ==
     D80Held \o << [a |-> "Restart", v |-> 0, w |-> 0, b |-> 0, c |-> 0, q |-> {}] >>
 
+\* With storage (Astra on #445, round 3): node 1's executions are durable,
+\* so it forgets x; node 0 installs x's COMMIT entry from the commit its
+\* copy merged in, which b4's selection left out, then binds b6 from nodes
+\* 0 and 2, installs it and crashes. b6's selection takes x at COMMIT from
+\* node 0's report, but the record's ballot is 4, not the Sync's 6, and
+\* b4's selection does not name x committed: the record stays COMMIT as
+\* the row node 0 wrote installing it.
+\* @type: Seq({a: Str, v: Int, w: Int, b: Int, c: Int, q: Set(Int)});
+D80HeldRow ==
+    SubSeq(D80, 1, 13)
+    \o << [a |-> "Durable", v |-> 1, w |-> 0, b |-> 0, c |-> 0, q |-> {}],
+          [a |-> "Durable", v |-> 1, w |-> 0, b |-> 0, c |-> 0, q |-> {}] >>
+    \o SubSeq(D80, 14, 16)
+    \o << [a |-> "InstallEntry", v |-> 0, w |-> 0, b |-> 0, c |-> X, q |-> {}],
+          [a |-> "Campaign", v |-> 0, w |-> 0, b |-> 6, c |-> 0, q |-> {0, 2}],
+          [a |-> "Install", v |-> 0, w |-> 0, b |-> 6, c |-> 0, q |-> {}],
+          [a |-> "Crash", v |-> 0, w |-> 0, b |-> 0, c |-> 0, q |-> {}] >>
+HeldRowNotNamed ==
+    step = Len(D80HeldRow) => /\ rec[0][X].ph = COM /\ rec[0][X].bal = 4
+                              /\ kind[4][X] = K_NONE /\ sync[0] = 6
+                              /\ kind[6][X] = K_COM
+
 \* Before b4's install node 0 holds x as a committed record, not pending,
 \* and b4's Sync leaves x out.
 HeldNotPending ==
@@ -123,7 +146,7 @@ HeldNotPending ==
 \* With the merge, node 0's copy names x committed, so a restart has nothing
 \* to lose (Restart is enabled only where a commit would be lost).
 HeldKept == Done => copyKind[0][X] = K_COM /\ ~ENABLED Restart(0)
-\* With it off, the restart leaves x an acceptance (checked to fail).
+\* With it off, the restart keeps x committed too, by its row.
 XStillCommitted == Done => rec[0][X].ph = COM
 (***************************************************************************)
 (* task-d33's shape (protocol_sim row 5, three voters, seed 39; Astra on   *)
