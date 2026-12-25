@@ -3254,6 +3254,13 @@ Another 1,266 lines in the same files, 19%, are not proved and don't need to be:
 - **One function where there were two.** What a selection lacks was computed for all of its commands in one place and for one command in another.
 - **Size.** 414 lines of proof for 163 lines of code, 2.5 to one.
 
+**What a voter reports (Dec 25).** What a voter says of its commands in a recovery report was made in `follower.rs` and `leader.rs`, by four passes over the report's entries. It is now in `reporting.rs`, for both.
+- **What is proved.** What a report says of each command, from the rows, the row in flight and the selections. With that, that a report shows a durable acceptance as `SlowDecision::backed_by` asks, says nothing of a decided command but the decision, and claims no payload that isn't durable here.
+- **What a report costs.** The entry of a command was looked for from the start of the report for each command of the selection. The entries are now kept by identity.
+- **Size.** 892 lines of proof for 204 lines of code, 4.4 to one.
+
+**What task-d139 leaves to task-d142.** The machines themselves have no proof, only the parts that they are made of. "Not covered" in `proofs/README.md` lists, part by part, what a machine does between two of them. That every history leaves in the reports what `H(reports)` asks is a property of all voters together, and so are the premises of a fast decision (`in_order`) and of an acyclic selection.
+
 **Review boundary:** Ring 2. No change to messages or rows, nor to what the machines emit beyond the fixes above.
 
 <a id="task-d140"></a>

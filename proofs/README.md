@@ -37,6 +37,7 @@ bounded checks beside them, with Kani, are in [kani.md](kani.md).
 | [`follower/restart/proof.rs`](../crates/coord-consensus/src/follower/restart/proof.rs) | What a follower rebuilds from its rows is what they say. |
 | [`catch_up/proof.rs`](../crates/coord-consensus/src/catch_up/proof.rs) | What is pulled from a donor is bounded, compared, and runs in the donor's order. |
 | [`summary/pages/proof.rs`](../crates/coord-consensus/src/summary/pages/proof.rs) | A recovery report cut into pages and put together again is the report that was cut. |
+| [`reporting/proof.rs`](../crates/coord-consensus/src/reporting/proof.rs) | What a voter says of each command in its recovery report, and that it keeps what the voter accepted and decided. |
 | [`campaign/proof.rs`](../crates/coord-consensus/src/campaign/proof.rs) | Which reports a candidate counts, when it may decide a command as nothing, and that it decides once. |
 | [`follower/binding/proof.rs`](../crates/coord-consensus/src/follower/binding/proof.rs) | What a candidate refuses to bind, and that what it binds loses no slow decision. |
 
@@ -320,7 +321,8 @@ And one of these holds:
    accepted or as a possible fast vote.
 
 `tests/witness` asks the same in Rust, so that each of the four is met by a
-history that the replicas' own code made. `tests/model.rs` asks it of task-d123's
+history that the replicas' own code made. What one voter's report says, below, is
+proved. `tests/model.rs` asks it of task-d123's
 16,192 selections, which are all the third case. `tests/activation.rs` asks it of
 the run behind seed 507 (`review_507_the_reports_remember_what_was_decided`).
 With the installer-side rule on (task-d147), as voters run now, that run's nine
@@ -629,6 +631,52 @@ Not covered:
   both.
 - **The donor's side**, which reads its rows and cuts the page.
 - **The counters** of the paths that asks and pages took.
+
+## What is proved of a recovery report
+
+A voter's report is made of its durable rows and of what lies over them
+(`reporting.rs`, for a follower and a leader). The pages it is cut into are with the
+campaign, below.
+
+- **What is said of every command** (`follower_says`, `leader_says`). The durable row is
+  the start, or the row in flight if the command executed and was retired before that row
+  was durable (task-d90). A selected entry goes over it. A record with the entry's
+  dependencies and a later phase stays. For a follower the entries are those of the Sync it
+  is installing and then those of the selection it is synchronized to, and none goes over
+  another decision taken here since. For a leader they are the ones it leads from. A
+  forgotten command is left out, and an executed one is said to be committed. Each command
+  is there once, by identity.
+- **An acceptance is reported** (`theorem_an_acceptance_is_reported`). A voter that holds a
+  decided command on a durable row at ACCEPT, with its payload's, says so with the
+  payload and the decision's facts. That is what the third case above asks of a voter of the
+  decision (`SlowDecision::backed_by`). It asks that the voter hasn't forgotten the command
+  and that each selected entry of it is of the decision.
+- **What is reported of a decided command is the decision**
+  (`theorem_a_report_holds_the_decision`), dependencies and facts, if the voter's row and its
+  selected entries are. Where an entry names no facts, the row's have to be the decision's.
+  A row counts from ACCEPT on, and at any phase once the command executed.
+- **A decision stands** (`theorem_a_decision_stands`). No selection changes the dependencies
+  that a follower reports of a command it committed or executed, given that its row has them,
+  and an executed one is reported as committed.
+- **Nothing is made up** (`theorem_nothing_is_made_up`). Dependencies are those of the row or
+  of a selected entry. A payload said to be present has a durable row here, under the facts
+  named. What is said to be committed executed here, or its row or an entry says so.
+
+Not covered:
+
+- **That the newest row of an executed command has the dependencies that it executed with.**
+  It is a premise above. The report reads the row in flight only of a command that is out
+  of the table. For one still in it, an older durable row would be reported. Read
+  through, the code gives no such case: the report waits for every batch submitted before
+  its cut, what is pulled after that is retired as it executes, and an installation's
+  commands are in the selection laid over the rows. A check of just this in every report
+  of the simulators and of the activation tests found none.
+- **A leader's rows in flight.** Its report reads none. It waits for those submitted before
+  the promise too, and the same check found nothing.
+- **How the machines call it**: that the selection given is the one of the ballot that the
+  report names, and when a report is due.
+- **All reports together.** `H(reports)` also says which voters report and what those
+  synchronized to later ballots hold, which is task-d142's.
 
 ## What is proved of a campaign
 

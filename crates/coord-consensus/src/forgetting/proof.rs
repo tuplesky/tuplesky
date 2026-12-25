@@ -12,7 +12,8 @@ pub use vstd::std_specs::iter::IteratorSpec;
 
 use super::*;
 pub use crate::commands::proof::{Table, last_of};
-pub use crate::recovery::proof::lemma_push_contains;
+use crate::recovery::proof::names;
+pub use crate::recovery::proof::{lemma_increasing, lemma_push_contains, listing};
 pub use crate::summary::proof::{Ledger, Rows, passed, recorded};
 
 verus! {
@@ -413,6 +414,61 @@ pub proof fn lemma_took_all<T>(all: Seq<T>)
         forall|x: T| #[trigger] all.to_set().contains(x) <==> all.contains(x),
 {
     assert(all.take(all.len() as int) =~= all);
+}
+
+/// The commands of the first `count` listed.
+pub open spec fn read_of<V>(all: Seq<(&CommandId, &V)>, count: int) -> Set<CommandId> {
+    names(all.take(count)).to_set()
+}
+
+pub proof fn lemma_read_next<V>(map: Map<CommandId, V>, all: Seq<(&CommandId, &V)>, i: int)
+    requires
+        listing(map, all),
+        0 <= i < all.len(),
+    ensures
+        read_of(all, i + 1) == read_of(all, i).insert(*all[i].0),
+        !read_of(all, i).contains(*all[i].0),
+        map.contains_key(*all[i].0),
+        map[*all[i].0] == *all[i].1,
+        read_of(all, i).subset_of(map.dom()),
+        read_of(all, 0) == Set::<CommandId>::empty(),
+{
+    let order = names(all);
+    assert(names(all.take(i)) =~= order.take(i));
+    assert(names(all.take(i + 1)) =~= order.take(i + 1));
+    assert(names(all.take(0)) =~= Seq::empty());
+    assert(order[i] == *all[i].0);
+    assert(order.no_duplicates()) by {
+        lemma_increasing(order);
+    }
+    lemma_take_one(order, i);
+    assert(order.contains(order[i]));
+    assert(order.to_set().contains(order[i]));
+    assert forall|c: CommandId| #[trigger] read_of(all, i).contains(c) implies map.contains_key(
+        c,
+    ) by {
+        let k = choose|k: int| 0 <= k < i && order.take(i)[k] == c;
+        assert(order[k] == c);
+        assert(order.to_set().contains(c));
+    }
+    assert(read_of(all, 0) =~= Set::empty());
+}
+
+pub proof fn lemma_read_all<V>(map: Map<CommandId, V>, all: Seq<(&CommandId, &V)>)
+    requires
+        listing(map, all),
+    ensures
+        read_of(all, all.len() as int) == map.dom(),
+{
+    assert(all.take(all.len() as int) =~= all);
+}
+
+pub proof fn lemma_read_none<V>(all: Seq<(&CommandId, &V)>)
+    ensures
+        read_of(all, 0) == Set::<CommandId>::empty(),
+{
+    assert(names(all.take(0)) =~= Seq::empty());
+    assert(read_of(all, 0) =~= Set::empty());
 }
 
 /// Without its first, what is left of a list.

@@ -152,6 +152,7 @@ pub mod publication;
 pub mod quorum;
 pub mod recovery;
 pub mod replay;
+mod reporting;
 pub mod role;
 pub mod rows;
 pub mod speculation;

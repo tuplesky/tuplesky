@@ -176,6 +176,39 @@ pub open spec fn newest_staged(
     }
 }
 
+/// A command has one newest record in flight, or none.
+pub proof fn lemma_staged_one(
+    staged: Map<BarrierId, Batch>,
+    c: CommandId,
+    one: Option<CommandRecord>,
+    other: Option<CommandRecord>,
+)
+    requires
+        newest_staged(staged, c, one),
+        newest_staged(staged, c, other),
+    ensures
+        one == other,
+{
+    broadcast use laws;
+
+    if one is Some && other is Some {
+        let a = choose|b: BarrierId| #[trigger] stages_newest(staged, c, b, one->Some_0);
+        let b = choose|b: BarrierId| #[trigger] stages_newest(staged, c, b, other->Some_0);
+        assert(staged.contains_key(a) && staged.contains_key(b));
+        assert(a == b || a.cmp_spec(&b) is Less);
+        assert(a == b || b.cmp_spec(&a) is Less);
+        assert(vstd::laws_cmp::obeys_cmp::<BarrierId>());
+        reveal(vstd::laws_cmp::obeys_cmp_ord);
+        reveal(vstd::laws_cmp::obeys_partial_cmp_spec_properties);
+    } else if one is Some {
+        let a = choose|b: BarrierId| #[trigger] stages_newest(staged, c, b, one->Some_0);
+        assert(staged.contains_key(a));
+    } else if other is Some {
+        let b = choose|b: BarrierId| #[trigger] stages_newest(staged, c, b, other->Some_0);
+        assert(staged.contains_key(b));
+    }
+}
+
 /// What the ledger holds, and the batches in flight that will change it.
 pub struct Ledger {
     pub rows: Rows,

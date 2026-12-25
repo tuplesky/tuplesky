@@ -94,6 +94,8 @@ measured = [
     { file = "crates/coord-consensus/src/leader/takeover/proof.rs" },
     { file = "crates/coord-consensus/src/follower/binding.rs" },
     { file = "crates/coord-consensus/src/follower/binding/proof.rs" },
+    { file = "crates/coord-consensus/src/reporting.rs" },
+    { file = "crates/coord-consensus/src/reporting/proof.rs" },
     { file = "crates/coord-consensus/src/follower/install.rs" },
     { file = "crates/coord-consensus/src/follower/install/proof.rs" },
     { file = "crates/coord-journal-api/src/frontier.rs", unproved = ["CheckpointPointerV1", "select_recovery_pointer", "AppliedFrontier"] },
@@ -5130,15 +5132,6 @@ new = "        set.insert(*c);"
 fails = ["forgetting::add_held"]
 
 [[mutant]]
-name = "history-reports-the-forgotten"
-what = "a report names a command that the table has forgotten"
-crate = "coord-consensus"
-file = "forgetting.rs"
-old = "        if !table.forgotten(&entry.command) {"
-new = "        if !table.forgotten(&entry.command) || entry.payload_present {"
-fails = ["forgetting::leave_out_forgotten"]
-
-[[mutant]]
 name = "follower-forget-keeps-the-adoption"
 what = "a forgotten command stays adopted"
 crate = "coord-consensus"
@@ -6512,3 +6505,150 @@ file = "follower/binding.rs"
 old = "    for command in reproposed {\n        #[cfg(verus_keep_ghost)]\n        proof! {\n            lemma_take_one(again, iter.index());\n        }\n        if is_lacking(table, payloads, decision, command) {"
 new = "    for command in reproposed {\n        #[cfg(verus_keep_ghost)]\n        proof! {\n            lemma_take_one(again, iter.index());\n        }\n        if false {"
 fails = ["follower::binding::lacking"]
+
+[[mutant]]
+name = "report-claims-every-payload"
+what = "a payload with no durable row here is reported present"
+crate = "coord-consensus"
+file = "reporting.rs"
+old = "let payload_present = entry.payload_present && served.contains(&command);"
+new = "let payload_present = entry.payload_present;"
+fails = ["reporting::of_rows"]
+
+[[mutant]]
+name = "report-from-the-older-row"
+what = "an executed command is reported from an older row while its newest is in flight"
+crate = "coord-consensus"
+file = "reporting.rs"
+old = "if retired && record.payload.is_some() && is_executed(kept.table, command) {"
+new = "if false && retired && record.payload.is_some() && is_executed(kept.table, command) {"
+fails = ["reporting::add_executed_in_flight"]
+
+[[mutant]]
+name = "report-an-undecided-row-in-flight"
+what = "a row in flight is reported before the command executed"
+crate = "coord-consensus"
+file = "reporting.rs"
+old = "if retired && record.payload.is_some() && is_executed(kept.table, command) {"
+new = "if retired && record.payload.is_some() {"
+fails = ["reporting::add_executed_in_flight"]
+
+[[mutant]]
+name = "report-a-row-in-flight-as-served"
+what = "a row in flight is reported with its payload, which is not durable here"
+crate = "coord-consensus"
+file = "reporting.rs"
+old = "let present = kept.served.contains(command);"
+new = "let present = true;"
+fails = ["reporting::add_executed_in_flight"]
+
+[[mutant]]
+name = "report-without-the-pending"
+what = "a follower leaves out the Sync that it is still installing"
+crate = "coord-consensus"
+file = "reporting.rs"
+old = """
+    overlay_selected(&mut out, pending, undecided);
+"""
+new = ""
+fails = ["reporting::follower_report"]
+
+[[mutant]]
+name = "report-without-the-selection"
+what = "a leader leaves out the selection that it leads from"
+crate = "coord-consensus"
+file = "reporting.rs"
+old = """
+        overlay_selected(&mut out, entries, None);
+"""
+new = ""
+fails = ["reporting::leader_report"]
+
+[[mutant]]
+name = "report-a-selection-over-a-decision"
+what = "an accepted selection is reported in place of another decision taken since (task-d33)"
+crate = "coord-consensus"
+file = "reporting.rs"
+old = """
+    if !decided {
+        return true;
+    }
+    match table.record(command) {
+        Some(record) => same_set(&record.deps, &entry.deps),
+        None => false,
+    }"""
+new = """
+    if !decided {
+        return true;
+    }
+    table.record(command).is_some()"""
+fails = ["reporting::speaks_for"]
+
+[[mutant]]
+name = "report-an-old-record-over-a-selection"
+what = "a selected command decided here is reported from its older record (task-d33)"
+crate = "coord-consensus"
+file = "reporting.rs"
+old = """
+    if !decided {
+        return true;
+    }"""
+new = """
+    if decided {
+        return false;
+    }"""
+fails = ["reporting::speaks_for"]
+
+[[mutant]]
+name = "report-another-order-for-a-later-phase"
+what = "a record of another order is kept because its phase is later"
+crate = "coord-consensus"
+file = "reporting.rs"
+old = "if held.phase > entry.phase && same_set(&held.deps, &entry.deps) {"
+new = "if held.phase > entry.phase {"
+fails = ["reporting::selected_over"]
+
+[[mutant]]
+name = "report-the-payload-of-other-facts"
+what = "a payload held under other facts is reported present (task-d14)"
+crate = "coord-consensus"
+file = "reporting.rs"
+old = "(Some(named), held.payload_present && same)"
+new = "(Some(named), held.payload_present)"
+fails = ["reporting::selected_over"]
+
+[[mutant]]
+name = "report-a-selected-payload-as-held"
+what = "a selected command with no record here is reported with its payload"
+crate = "coord-consensus"
+file = "reporting.rs"
+old = "            payload_present: false,"
+new = "            payload_present: true,"
+fails = ["reporting::selected_over"]
+
+[[mutant]]
+name = "report-names-the-forgotten"
+what = "a report names a command that the table has forgotten"
+crate = "coord-consensus"
+file = "reporting.rs"
+old = "if !table.forgotten(command) {"
+new = "if !table.forgotten(command) || entry.payload_present {"
+fails = ["reporting::in_order"]
+
+[[mutant]]
+name = "report-an-execution-as-accepted"
+what = "an executed command is reported at the phase of its row (task-d05)"
+crate = "coord-consensus"
+file = "reporting.rs"
+old = "if entry.phase < Phase::Commit && is_executed(table, command) {"
+new = "if false {"
+fails = ["reporting::in_order"]
+
+[[mutant]]
+name = "report-everything-as-committed"
+what = "a command that has not executed is reported committed"
+crate = "coord-consensus"
+file = "reporting.rs"
+old = "if entry.phase < Phase::Commit && is_executed(table, command) {"
+new = "if entry.phase < Phase::Commit {"
+fails = ["reporting::in_order"]
