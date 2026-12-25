@@ -766,6 +766,9 @@ FastOwnDurable ==
        St("Acked", 0, 0, 1),
        St("FastCommit", 0, 0, 1) >>
 FastOwnDecided == Done => 1 \in fastd[0]
+\* Accepted in memory, the batch pending: no decision yet (`tests/leader.rs`'s
+\* early-quorum regression; Astra on #456).
+FastOwnWaits == step = 4 => ~ENABLED FastCommit(0, 1)
 
 
 (***************************************************************************)
