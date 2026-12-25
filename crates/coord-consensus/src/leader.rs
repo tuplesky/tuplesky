@@ -17,6 +17,22 @@
 //!
 //! Follower acknowledgements are collected per command and nothing more:
 //! learning is not decided here.
+//!
+//! Nothing here panics on a lookup (task-d139). One that a contract says
+//! succeeds returns early where it doesn't, before its caller writes or
+//! sends anything that rests on it, and so does one that needs a booted
+//! replica. A row that doesn't fit its envelope stops the replica
+//! ([`fitting`]).
+
+#![cfg_attr(
+    not(test),
+    deny(
+        clippy::expect_used,
+        clippy::panic,
+        clippy::unreachable,
+        clippy::unwrap_used
+    )
+)]
 
 use alloc::collections::{BTreeMap, BTreeSet, VecDeque};
 use alloc::vec::Vec;
@@ -46,7 +62,7 @@ use crate::quorum::BallotConfiguration;
 use crate::recovery::{RecoveryReport, SyncDecision};
 use crate::role::RecoveredState;
 use crate::rows::{
-    PayloadRecordV1, PromiseRecordV1, ProposalRecordV1, dependency_update, nothing_purge,
+    PayloadRecordV1, PromiseRecordV1, ProposalRecordV1, dependency_update, fitting, nothing_purge,
     payload_update, proposal_update,
 };
 use crate::speculation::{Speculation, SpeculationRequest, TentativeOutcome};
@@ -1040,11 +1056,15 @@ impl Leader {
         let ballot = self.config.quorum.ballot();
         let epoch = self.config.identity.epoch;
         let seqnum = self.history.proposals.next();
-        let record = self.table.record(&command).expect("known").clone();
-        let barrier = self.alloc.as_mut().expect("booted").allocate();
+        let (Some(record), Some(alloc)) =
+            (self.table.record(&command).cloned(), self.alloc.as_mut())
+        else {
+            return Vec::new();
+        };
+        let barrier = alloc.allocate();
         let mut updates = alloc::vec![
-            dependency_update(epoch, &command, &record).expect("bounded"),
-            proposal_update(
+            fitting(dependency_update(epoch, &command, &record)),
+            fitting(proposal_update(
                 epoch,
                 &command,
                 &ProposalRecordV1 {
@@ -1053,8 +1073,7 @@ impl Leader {
                     deps: deps.clone(),
                     path: record.path,
                 },
-            )
-            .expect("bounded"),
+            )),
         ];
         // A record this voter took as nothing while it followed, whose
         // batch failed before it won (task-d121, #327 review A1): the
@@ -1073,7 +1092,7 @@ impl Leader {
                 .get(&command)
                 .filter(|p| Some(p.admission_digest()) == record.payload)
         {
-            updates.push(payload_update(&command, payload).expect("bounded"));
+            updates.push(fitting(payload_update(&command, payload)));
         }
         self.history.ledger.stage(barrier, command, record.clone());
         let proposal = FastAck {
@@ -1086,11 +1105,10 @@ impl Leader {
             admission: record.payload.unwrap_or_else(|| admission_digest(None, 0)),
             seqnum: Some(seqnum),
         };
-        if publish {
+        // Encoded once for every voter it goes to (task-d61).
+        let frame = publish.then(|| self.proposal_message(proposal.clone()).encode());
+        if let (Some(frame), Some(outbox)) = (frame, self.outbox.as_mut()) {
             let context = self.ballots.context(boot, ballot, LocalJournalSeq::ZERO);
-            // Encoded once for every voter it goes to (task-d61).
-            let frame = self.proposal_message(proposal.clone()).encode();
-            let outbox = self.outbox.as_mut().expect("booted");
             for voter in &self.config.identity.voters {
                 if *voter == self.config.identity.replica {
                     continue;
@@ -1115,7 +1133,9 @@ impl Leader {
         // vote refused here, and the nothing's votes count (task-d121,
         // C4).
         let mut set = VoteSet::new(self.config.quorum.clone(), command);
-        set.add(Vote::Fast(proposal)).expect("leader proposal");
+        if let Err(e) = set.add(Vote::Fast(proposal)) {
+            self.rejections.push(Rejection::Vote(e));
+        }
         self.history.votes.insert(command, set);
         self.adopt_early_votes(command);
         self.history.proposals.put(Proposal {
@@ -1311,7 +1331,9 @@ impl Leader {
                     }
                 }
             }
-            let p = self.history.proposals.get(&command).expect("in the order");
+            let Some(p) = self.history.proposals.get(&command) else {
+                continue;
+            };
             let frame = self.proposal_frame(p);
             let to = PeerId {
                 replica: voter,
@@ -1352,10 +1374,7 @@ impl Leader {
         if sends.is_empty() {
             return Vec::new();
         }
-        let outbox = self.outbox.as_mut().expect("booted");
-        for send in sends {
-            outbox.publish(send);
-        }
+        self.publish_all(sends);
         self.release()
     }
 
@@ -1384,8 +1403,7 @@ impl Leader {
             return Vec::new();
         };
         let context = self.ballots.context(boot, ballot, LocalJournalSeq::ZERO);
-        let outbox = self.outbox.as_mut().expect("booted");
-        outbox.publish(PendingSend {
+        self.publish_all([PendingSend {
             context,
             requires: Vec::new(),
             to: PeerId {
@@ -1393,7 +1411,7 @@ impl Leader {
                 incarnation: ReplicaIncarnation::ZERO,
             },
             frame: ProtocolMessage::Sync(decision).encode(),
-        });
+        }]);
         self.release()
     }
 
@@ -1478,10 +1496,7 @@ impl Leader {
         if sends.is_empty() {
             return Vec::new();
         }
-        let outbox = self.outbox.as_mut().expect("booted");
-        for send in sends {
-            outbox.publish(send);
-        }
+        self.publish_all(sends);
         self.release()
     }
 
@@ -1595,7 +1610,9 @@ impl Leader {
         let ballot = self.config.quorum.ballot();
         let context = self.ballots.context(boot, ballot, LocalJournalSeq::ZERO);
         let frame = ProtocolMessage::Committed { ballot, through }.encode();
-        let outbox = self.outbox.as_mut().expect("booted");
+        let Some(outbox) = self.outbox.as_mut() else {
+            return Vec::new();
+        };
         for voter in &self.config.identity.voters {
             if *voter == me {
                 continue;
@@ -1644,15 +1661,12 @@ impl Leader {
         }
         let to = served.to;
         let context = self.ballots.context(boot, ballot, LocalJournalSeq::ZERO);
-        let outbox = self.outbox.as_mut().expect("booted");
-        for page in pages {
-            outbox.publish(PendingSend {
-                context,
-                requires: Vec::new(),
-                to,
-                frame: ProtocolMessage::ReportPage(page).encode(),
-            });
-        }
+        self.publish_all(pages.into_iter().map(|page| PendingSend {
+            context,
+            requires: Vec::new(),
+            to,
+            frame: ProtocolMessage::ReportPage(page).encode(),
+        }));
         self.release()
     }
 
@@ -1695,19 +1709,16 @@ impl Leader {
         let context = self
             .ballots
             .context(boot, due.ballot, LocalJournalSeq::ZERO);
-        let outbox = self.outbox.as_mut().expect("booted");
         // The pages are kept: one that is lost is asked for again, and
         // answered from this version, never a regenerated one (task-d28).
         let served =
             crate::summary::ServedReport::new(due.to, &report, self.ballots.identity().store);
-        for page in &served.pages {
-            outbox.publish(PendingSend {
-                context,
-                requires: Vec::new(),
-                to: due.to,
-                frame: ProtocolMessage::ReportPage(page.clone()).encode(),
-            });
-        }
+        self.publish_all(served.pages.iter().map(|page| PendingSend {
+            context,
+            requires: Vec::new(),
+            to: due.to,
+            frame: ProtocolMessage::ReportPage(page.clone()).encode(),
+        }));
         self.served_report = Some(served);
         self.release()
     }
@@ -2108,10 +2119,12 @@ impl Leader {
     ) {
         // A frame is of one ballot and one context: a change between two
         // proposals sends what was queued under the first.
-        if let Some(queued) = self.frames.get(&voter)
-            && (queued.context != context || queued.ballot != ballot)
+        if self
+            .frames
+            .get(&voter)
+            .is_some_and(|q| q.context != context || q.ballot != ballot)
+            && let Some(queued) = self.frames.remove(&voter)
         {
-            let queued = self.frames.remove(&voter).expect("present");
             self.publish_frame(voter, queued);
         }
         let queued = self.frames.entry(voter).or_insert_with(|| QueuedFrame {
@@ -2166,8 +2179,8 @@ impl Leader {
         mut chunk: Vec<FramedProposal>,
     ) {
         let count = chunk.len() as u64;
-        let message = if chunk.len() == 1 {
-            let entry = chunk.pop().expect("one");
+        let alone = if chunk.len() == 1 { chunk.pop() } else { None };
+        let message = if let Some(entry) = alone {
             let (vote, payload) = entry.into_vote(self.config.identity.replica, ballot);
             match payload {
                 Some(payload) => ProtocolMessage::RelayedProposal { vote, payload },
@@ -2639,8 +2652,11 @@ impl Leader {
                 return self.refuse(command, SubmissionRefusal::OtherFacts { accepted });
             }
         };
-        let payload_row =
-            payload_update(&command, &self.history.payloads[&command]).expect("bounded");
+        // The payload entered the history above.
+        let Some(payload) = self.history.payloads.get(&command) else {
+            return Vec::new();
+        };
+        let payload_row = fitting(payload_update(&command, payload));
         let ballot = self.config.quorum.ballot();
         let epoch = self.config.identity.epoch;
         let seqnum = self.history.proposals.next();
@@ -2661,19 +2677,19 @@ impl Leader {
         // is PRE-ACCEPT, and the acceptance is written once the guard
         // passes (see `advance_pending`).
         let accepts = self.table.accept(command, init.deps.clone()).is_ok();
-        let record = self
-            .table
-            .record(&command)
-            .expect("just initialized")
-            .clone();
-        let barrier = self.alloc.as_mut().expect("booted").allocate();
+        let (Some(record), Some(alloc)) =
+            (self.table.record(&command).cloned(), self.alloc.as_mut())
+        else {
+            return Vec::new();
+        };
+        let barrier = alloc.allocate();
         // A submission over a nothing is refused or held before this
         // (task-d121), so the record holds the submitted facts.
         debug_assert!(!record.is_nothing(), "a proposal of facts over a nothing");
         let updates: Vec<StoreUpdate> = alloc::vec![
             payload_row,
-            dependency_update(epoch, &command, &record).expect("bounded"),
-            proposal_update(
+            fitting(dependency_update(epoch, &command, &record)),
+            fitting(proposal_update(
                 epoch,
                 &command,
                 &ProposalRecordV1 {
@@ -2682,8 +2698,7 @@ impl Leader {
                     deps: init.deps.clone(),
                     path: init.path,
                 },
-            )
-            .expect("bounded"),
+            )),
         ];
         let persist = Effect::Persist(PersistBatch {
             barrier,
@@ -2716,15 +2731,15 @@ impl Leader {
                 ProtocolMessage::RelayedProposal { payload, .. } => Some(payload),
                 _ => None,
             };
-            let entry = FramedProposal::of(proposal.clone(), payload).expect("a proposal");
-            for (voter, requires) in sends {
-                self.queue_frame(voter, context, ballot, requires, entry.clone());
+            if let Some(entry) = FramedProposal::of(proposal.clone(), payload) {
+                for (voter, requires) in sends {
+                    self.queue_frame(voter, context, ballot, requires, entry.clone());
+                }
             }
-        } else {
+        } else if let Some(outbox) = self.outbox.as_mut() {
             // Encoded once for every voter it goes to (task-d61).
             let payload_bytes = message_payload_bytes(&message);
             let frame = message.encode();
-            let outbox = self.outbox.as_mut().expect("booted");
             for (voter, requires) in sends {
                 self.sent_bytes.proposals += 1;
                 self.sent_bytes.proposal_bytes += (frame.len() - payload_bytes) as u64;
@@ -2740,10 +2755,11 @@ impl Leader {
                 });
             }
         }
-        let outbox = self.outbox.as_mut().expect("booted");
         // A command its collector answers on the release alone gets no
         // reply: nothing at the collector counts it (task-d100, step A).
-        if !self.history.answer_on_release.contains(&command) {
+        if !self.history.answer_on_release.contains(&command)
+            && let Some(outbox) = self.outbox.as_mut()
+        {
             let reply = ProtocolMessage::LeaderReply {
                 ballot,
                 command,
@@ -2774,7 +2790,9 @@ impl Leader {
         }
         // The leader's own acknowledgement counts toward learning later.
         let mut set = VoteSet::new(self.config.quorum.clone(), command);
-        set.add(Vote::Fast(proposal)).expect("leader proposal");
+        if let Err(e) = set.add(Vote::Fast(proposal)) {
+            self.rejections.push(Rejection::Vote(e));
+        }
         self.history.votes.insert(command, set);
         self.adopt_early_votes(command);
         self.history.proposals.put(Proposal {
@@ -2993,7 +3011,9 @@ impl Leader {
             window.out.insert(command);
             self.counts.topped_up += 1;
             self.history.proposals.sent(command, call);
-            let p = self.history.proposals.get(&command).expect("held back");
+            let Some(p) = self.history.proposals.get(&command) else {
+                continue;
+            };
             sends.push(PendingSend {
                 context,
                 requires: alloc::vec![p.barrier],
@@ -3021,10 +3041,7 @@ impl Leader {
         if sends.is_empty() {
             return Vec::new();
         }
-        let outbox = self.outbox.as_mut().expect("booted");
-        for send in sends {
-            outbox.publish(send);
-        }
+        self.publish_all(sends);
         self.release()
     }
 
@@ -3063,7 +3080,9 @@ impl Leader {
         // a new leader's first batch has had its first send now, and its
         // re-sends are timed from its batch (task-d49).
         self.history.proposals.retried(command, barrier);
-        let proposal = self.history.proposals.get(&command).expect("checked above");
+        let Some(proposal) = self.history.proposals.get(&command) else {
+            return Vec::new();
+        };
         let batch = PersistBatch {
             barrier,
             base: None,
@@ -3080,7 +3099,9 @@ impl Leader {
         // Under the same rule as its first send (Section 4.8's third
         // condition).
         let sends = self.proposal_sends(barrier);
-        let outbox = self.outbox.as_mut().expect("booted");
+        let Some(outbox) = self.outbox.as_mut() else {
+            return Vec::new();
+        };
         for (voter, requires) in sends {
             outbox.publish(PendingSend {
                 context,
@@ -3266,8 +3287,9 @@ impl Leader {
                     // restore an accepted command whose prerequisite never
                     // was accepted.
                     let epoch = self.config.identity.epoch;
-                    let record = self.table.record(&command).expect("accepted").clone();
-                    let Some(alloc) = self.alloc.as_mut() else {
+                    let (Some(record), Some(alloc)) =
+                        (self.table.record(&command).cloned(), self.alloc.as_mut())
+                    else {
                         continue;
                     };
                     let barrier = alloc.allocate();
@@ -3277,9 +3299,9 @@ impl Leader {
                         base: None,
                         // As every batch writing a nothing's row (task-d121,
                         // #327 review A1).
-                        updates: core::iter::once(
-                            dependency_update(epoch, &command, &record).expect("bounded"),
-                        )
+                        updates: core::iter::once(fitting(dependency_update(
+                            epoch, &command, &record,
+                        )))
                         .chain(nothing_purge(&command, &record))
                         .collect(),
                     }));
@@ -3288,6 +3310,15 @@ impl Leader {
             }
             if !progressed {
                 return effects;
+            }
+        }
+    }
+
+    /// Publish `sends`, in order. A leader that has not booted has none.
+    fn publish_all(&mut self, sends: impl IntoIterator<Item = PendingSend>) {
+        if let Some(outbox) = self.outbox.as_mut() {
+            for send in sends {
+                outbox.publish(send);
             }
         }
     }
@@ -3881,7 +3912,9 @@ impl Leader {
         let mut sorted: Vec<u64> = samples.iter().copied().collect();
         sorted.sort_unstable();
         let at = (sorted.len() * 99).div_ceil(100).saturating_sub(1);
-        sorted[at].clamp(1, RESEND_INTERVAL_CAP)
+        sorted
+            .get(at)
+            .map_or(1, |took| (*took).clamp(1, RESEND_INTERVAL_CAP))
     }
 
     /// What the re-sends did since [`Leader::take_resend_counts`] was

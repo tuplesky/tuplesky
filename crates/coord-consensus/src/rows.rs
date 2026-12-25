@@ -57,6 +57,22 @@ pub struct PromiseRecordV1 {
     pub synced: Ballot,
 }
 
+/// The update that writes a row, which fits its envelope.
+///
+/// A row that doesn't is refused as it is encoded. No machine makes one:
+/// a payload is at most the largest request with its admission, a
+/// dependency or a proposal row names no more commands than a table and a
+/// selection hold, and a promise is of one size
+/// (`the_largest_rows_fit_their_envelopes`). Were one made all the same,
+/// the replica could neither write it nor go on without it, so it stops.
+///
+/// # Panics
+///
+/// If the row doesn't fit.
+pub(crate) fn fitting(update: Result<StoreUpdate, EngineError>) -> StoreUpdate {
+    update.expect("a row over its bound")
+}
+
 /// `protocol_v1` key of the epoch's promise row.
 pub fn promise_key(epoch: ConfigurationEpoch) -> Vec<u8> {
     let mut out = Vec::with_capacity(9);
@@ -621,9 +637,15 @@ pub fn sync_update(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::recovery::MAX_REPORT_ENTRIES;
+    use coord_core::capability::{AttestedAdmission, AttestedEstablishment, CredentialDeadline};
     use coord_store_api::envelope::MAX_ENVELOPE_PAYLOAD;
     use coord_types::ids::{
-        ClientInstanceId, ClusterId, DomainId, ReplicaId, RequestSequence, SessionId,
+        ClientInstanceId, ClusterId, DomainId, KvRevision, LeaseId, NamespaceId, PrincipalId,
+        ReplicaId, RequestSequence, SessionId, TrustRuleId,
+    };
+    use coord_types::logical_v1::{
+        BranchOp, CanonicalOperation, KeyRange, LogicalRequest, PutOp, RangeOp, TxnOp, limits,
     };
 
     fn retry_key(seq: u64) -> RetryKey {
@@ -773,5 +795,121 @@ mod tests {
             .encode()
             .is_err()
         );
+    }
+
+    /// A transaction of as many operations as one may have, whose keys,
+    /// values and range ends come to exactly the most a request may carry.
+    fn largest_requests() -> [LogicalRequest; 2] {
+        const WORK: usize = limits::MAX_TXN_WORK;
+        const EACH: usize = limits::MAX_REQUEST_BYTES / WORK;
+        let key = |at: usize, len: usize, last: u8| {
+            let mut key = alloc::vec![0xff; len];
+            key[0] = at as u8;
+            key[len - 1] = last;
+            key
+        };
+        let puts = (0..WORK).map(|at| {
+            BranchOp::Put(PutOp {
+                key: key(at, 200, 0),
+                value: alloc::vec![7; EACH - 200],
+                lease: Some(LeaseId([9; 16])),
+                prev_kv: true,
+            })
+        });
+        let ranges = (0..WORK).map(|at| {
+            BranchOp::Range(RangeOp {
+                range: KeyRange::interval(key(at, EACH / 2, 0), key(at, EACH / 2, 1)),
+                revision: Some(KvRevision::new(u64::MAX >> 1).unwrap()),
+                limit: limits::MAX_PAGE_LIMIT,
+                keys_only: true,
+                count_only: true,
+            })
+        });
+        [puts.collect(), ranges.collect()].map(|success| {
+            let txn = TxnOp {
+                compares: Vec::new(),
+                success,
+                failure: Vec::new(),
+            };
+            LogicalRequest::new(NamespaceId([5; 16]), CanonicalOperation::Txn(txn))
+        })
+    }
+
+    /// What [`fitting`] rests on. A payload row holds the largest request
+    /// there is, under every fact an admission can attest. The rows that
+    /// name commands hold ten times as many as a selection may carry, and
+    /// so more than a table and a selection hold together.
+    #[test]
+    fn the_largest_rows_fit_their_envelopes() {
+        let epoch = ConfigurationEpoch::new(1).unwrap();
+        let command = CommandId::from_canonical(&retry_key(1), &[1]);
+        let admission = AdmissionFacts {
+            attested: AttestedAdmission {
+                cluster: ClusterId([1; 16]),
+                domain: DomainId([2; 16]),
+                session: SessionId([3; 16]),
+                rule_generation: u64::MAX,
+                scope_ceiling: u32::MAX,
+                receipt_id: Digest32([4; 32]),
+                admitted_at_ticks: u64::MAX,
+            },
+            establishing: Some(AttestedEstablishment {
+                principal: PrincipalId([5; 16]),
+                trust_rule: TrustRuleId([6; 16]),
+                credential_valid_until: CredentialDeadline(u64::MAX),
+            }),
+        };
+        for request in largest_requests() {
+            assert_eq!(request.cost(), Ok(limits::MAX_REQUEST_BYTES));
+            let record = PayloadRecordV1 {
+                retry_key: retry_key(u64::MAX >> 1),
+                logical: request.canonical_bytes().unwrap(),
+                admission: Some(admission),
+                ack_through: u64::MAX,
+            };
+            fitting(payload_update(&command, &record));
+        }
+
+        let deps: Vec<CommandId> = (0..10 * MAX_REPORT_ENTRIES)
+            .map(|i| CommandId::from_canonical(&retry_key(i as u64 + 1), &[]))
+            .collect();
+        let ballot = Ballot {
+            epoch,
+            number: u64::MAX,
+            leader: ReplicaId([7; 16]),
+        };
+        let path = Digest32([8; 32]);
+        let key = crate::leader::CONSERVATIVE_KEY.to_vec();
+        let record = CommandRecord {
+            phase: crate::phase::Phase::Executed,
+            deps: deps.clone(),
+            keys: alloc::vec![key.clone()],
+            payload: Some(path),
+            paths: alloc::vec![(key, path)],
+            synced_seq: Some(u64::MAX),
+            path,
+        };
+        fitting(dependency_update(epoch, &command, &record));
+        let proposal = ProposalRecordV1 {
+            ballot,
+            seqnum: u64::MAX,
+            deps,
+            path,
+        };
+        fitting(proposal_update(epoch, &command, &proposal));
+        let promise = PromiseRecordV1 {
+            promised: ballot,
+            synced: ballot,
+        };
+        fitting(promise_update(epoch, &promise));
+    }
+
+    /// A payload past the bound is not written cut short: the update isn't
+    /// made at all.
+    #[test]
+    #[should_panic(expected = "a row over its bound")]
+    fn a_row_that_does_not_fit_stops_the_replica() {
+        let command = CommandId::from_canonical(&retry_key(1), &[1]);
+        fitting(payload_update(&command, &payload(MAX_ENVELOPE_PAYLOAD)));
     }
 }
