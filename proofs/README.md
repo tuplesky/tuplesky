@@ -956,15 +956,21 @@ presentation has its own admission. What the leader and the followers make of on
 - **What it is here** (`present`, `presented`): new, a duplicate, one under other facts, one
   whose retry key another command has, one whose command was executed and retired, or one of a
   command held or decided as nothing.
-- **What is said of it is so** (`theorem_what_an_answer_says`). It is answered as a duplicate
-  only under the very facts of the payload held. Refused for its facts, its command is held
-  under those that the refusal names. Refused as decided as nothing, the table has it decided
-  so. The caller hears that another command has the key only once that command's payload row
-  is durable.
-- **What taking it does** (`enter`, `entering`). The record, the payload and the key's binding
-  are there together, or nothing of the submission is. A table with no room takes none of it.
-- **A command is taken here once** (`theorem_a_command_is_taken_once`), whatever submissions,
-  copies of its proposal and payloads come for it, unless a Sync released it in between.
+- **What `present` says of it is so** (`theorem_what_an_answer_says`). It is a duplicate only
+  under the very facts of the payload held. Refused for its facts, its command is held under
+  those that the refusal names. Refused as decided as nothing, the table has it decided so.
+  The caller hears that another command has the key only once that command's payload row is
+  durable, by the set of durable payload rows that the replica gives.
+- **What taking it does** (`enter`, `entering`). Taken (`Took`), its record, payload and key
+  binding are there together. With no room for it (`Full`) nothing of it is, nor if its record
+  is of other facts (`OtherFacts`). A replica that started again can hold the record without
+  the payload and the binding. A submission under the record's facts is a duplicate then too
+  (`Again`), found by the record alone. It binds the key, noted in the ledger as bound without
+  a payload, and the payload is still to come.
+- **A command is initialized here once** (`theorem_a_command_is_taken_once`), whatever
+  submissions, copies of its proposal and payloads come for it, unless a Sync released it in
+  between. Its facts can still change below COMMIT, for a proposal or a selection that names
+  others. They are fixed once it is decided.
 - **A payload held is of its command's facts** (`theorem_a_payload_is_of_its_facts`): those of
   its record, and those it was decided under, once it is decided here and ever after
   (`theorem_what_is_decided_keeps_its_facts`). So no command is executed here, or given to a
@@ -988,6 +994,7 @@ Not covered:
 - **What `Leader` and `Follower` do with the answer**: the refusal that is sent, the evidence
   published again for a duplicate, the proposal or the acknowledgement of a new command, and
   that a turn of theirs is one of those of the theorems.
+- **Which payload rows are durable** (`served`), which `Leader` and `Follower` give `present`.
 - **What a payload is sought for** (`Follower::sought`), and the room that a command may take
   (`turn_has_come`).
 - **A relayed payload kept for want of room**: its bound, and that it goes with its held

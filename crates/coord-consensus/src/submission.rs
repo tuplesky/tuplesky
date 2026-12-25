@@ -36,7 +36,9 @@ broadcast use {
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Presented {
-    /// Nothing is known of either: the command is to be initialized.
+    /// The key is bound to nothing and the command isn't retired: it is to be
+    /// initialized. [`enter`] finds a record that is here without its payload,
+    /// as a restart can leave one.
     First,
     /// The command was decided as nothing (task-d121, #325). It is refused
     /// so, which its collector takes as definite.

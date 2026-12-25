@@ -3239,7 +3239,7 @@ Another 1,266 lines in the same files, 19%, are not proved and don't need to be:
 
 **A submission (Dec 24).** What a submission is to a leader or a follower, first, again or under other facts, and what becomes of a payload sent for a command, are in `submission.rs`. The two roles had the same decisions written twice.
 - **What a replica says of a submission is so**: that it is a duplicate, that its command is held under other facts, that another command has its key.
-- **A command is taken here once**, and the payload held is always of the facts that the command was taken under, and decided under once it is decided.
+- **A command is initialized here once**, unless a Sync released it. The payload held is always of the facts of its record, which can change below COMMIT, and of those it was decided under once it is decided.
 - **One fix.** A follower that started again with a command's record and no payload row took any payload sent for that command, also one of a presentation under other facts, and would have executed the command so. It now takes only the payload of the record's facts, or one that replaces them for a selection or a proposal that names it. No way is known for `coordd` to leave such a record. A test has the case.
 - **Size.** 899 lines of proof for 235 lines of code, 3.8 to one.
 

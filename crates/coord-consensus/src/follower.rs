@@ -6012,7 +6012,7 @@ impl Follower {
             &mut self.history.ledger,
             Submitted {
                 command,
-                payload: payload.clone(),
+                payload,
                 facts: digest,
                 room,
             },
@@ -6071,7 +6071,8 @@ impl Follower {
         // The row first (task-d121), as a rebind writes them.
         let mut updates = alloc::vec![
             row,
-            payload_write(&self.table, &command, &payload).expect("bounded")
+            payload_write(&self.table, &command, &self.history.payloads[&command])
+                .expect("bounded")
         ];
         let carried = self.unwritten(command, &record.deps, &mut updates);
         let mut effects = alloc::vec![Effect::Persist(PersistBatch {

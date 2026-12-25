@@ -507,7 +507,7 @@ pub(crate) proof fn theorem_what_is_decided_keeps_its_facts(
     assert(run[j].holds_for(c));
 }
 
-/// `c` is taken by `turn` as a command that is new here.
+/// `turn` initializes `c`, a command that is new here.
 pub(crate) open spec fn takes(turn: Turn, c: CommandId) -> bool {
     match turn {
         Turn::Enters { submitted, entered, .. } => submitted.command == c && entered is Took,
@@ -540,9 +540,11 @@ proof fn lemma_stays_taken(run: Seq<Known>, taken: Seq<Turn>, i: int, j: int, c:
     }
 }
 
-/// A command is taken here once, whatever submissions, copies of its proposal
-/// and payloads come for it, unless a Sync released it in between: it is not
-/// given another place in the order, or other facts.
+/// A command is initialized here once, whatever submissions, copies of its
+/// proposal and payloads come for it, unless a Sync released it in between: no
+/// second submission or relayed payload is taken as that of a new command. Its
+/// facts can still change below COMMIT ([`Turn::Rebinds`]). From when it is
+/// decided they are fixed ([`theorem_what_is_decided_keeps_its_facts`]).
 pub(crate) proof fn theorem_a_command_is_taken_once(
     run: Seq<Known>,
     taken: Seq<Turn>,
@@ -579,11 +581,14 @@ proof fn lemma_takes_the_new(before: Kept, turn: Turn, after: Kept, c: CommandId
 {
 }
 
-/// What is said of a submission is so. It is a duplicate only under the very
+/// What [`presented`] says of a submission is so, if `served` are commands
+/// whose payload rows are durable, which is the caller's to give. It is a duplicate only under the very
 /// facts of the payload held, and refused for its facts only where its command
 /// is held under those that the refusal names. It is refused for its key only
 /// where another command has it, and the caller is told so only if that
-/// command's payload row is durable. It is new only if nothing is known of it.
+/// command's payload row is durable. It is to be initialized only if its key is
+/// bound to nothing and its command isn't retired: there may be a record of it
+/// all the same, which [`enter`] finds.
 pub(crate) proof fn theorem_what_an_answer_says(
     known: Known,
     served: Set<CommandId>,
