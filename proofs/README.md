@@ -1243,6 +1243,101 @@ Not covered:
 - **What a store says of itself.** That a voter names the store that it runs on, and that two
   stores never have the same name.
 
+## What is proved of what a node counts as journaled
+
+A node executes commands in groups, and reports each as applied before the group is in the
+journal. What it may do then rests on where the group is: its voter forgets only commands
+whose execution its journal holds, and a result goes out no earlier than that, except where
+the domain releases results at execution (S8 and part of S7 of
+[TIP-0002](../docs/tip-0002-verification.md)). `coord-storage`'s `apply/flights.rs` has the
+batches of each group and which of them were reported `JournalDurable`, and the daemon's
+`node/owed.rs` what the groups led to and the node still holds.
+
+- **What is said to be in the journal is there**
+  (`theorem_what_is_said_to_be_journaled_is`). Take any run of commands that are executed,
+  groups that are handed off, storage facts and commits of the projection. Every command that
+  was executed at or below the position that `Flights::journaled` gives is in the journal. A
+  read at the barrier is laid over the same groups, those that this position counts.
+- **An outcome in doubt changes nothing** (`Batches::note`, `lost`). Only the word that a batch
+  is durable counts it as journaled, and only the word that it was definitely not committed as
+  lost. A failure of any other class is neither, so the group waits for what a reconcile finds.
+- **Nothing goes out early** (`theorem_nothing_goes_out_early`). Over any run of groups that
+  close and positions that are reported: a result goes out only once its group was in the
+  journal, and everything else only once the projection committed it. What groups led to goes
+  out once and in their order, and none of it is lost. A group that submitted nothing goes with
+  the last one before it.
+
+Not covered:
+
+- **What the facts say.** That a batch reported `JournalDurable` is in the journal, that what
+  the projection has committed is there too, and that a reconcile finds out what became of a
+  group in doubt, are `JournaledStore`'s. The arithmetic of the last is `StreamHead::reconcile`,
+  proved of the journal's head.
+- **`Applier`**, which makes the run out of what it does: that commands execute at rising
+  positions, above all that the projection holds, that each goes into the open group with its
+  own batch, and that every storage fact of them is noted here.
+- **`Node`**, which hands `Owed` a group's position with what the group led to, tells it no
+  position but those that the applier gives, and tells its voter of the executions through a
+  result's position as that result goes out. That a result's position is not past its group's is
+  the applier's.
+- **Commands executed outside a group**, on a store that doesn't chain them, and a group that
+  is finished rather than handed off, on any store (`finish_group`, which a floor asks for):
+  both are in the projection before the node hears their outcomes.
+- **That a group's results go out at all.**
+
+## What is proved of what a restart attaches to
+
+A node that starts again has a projection, perhaps the image of a checkpoint, and a journal,
+and takes its voter's state out of them. `coord-journal-api`'s `replay.rs` follows the
+journal's records one after another, and `coord-storage`'s `journaled/doubt.rs` and
+`protocol/payloads.rs` have what becomes of an append whose outcome was unknown, and what the
+voter's records come back with.
+
+- **A replay takes a stream's own records, each once and in order**
+  (`theorem_a_replay_takes_each_record_once`): all of one cluster, domain, replica and
+  stream, none of an incarnation later than the stream serves, and none of an earlier one
+  than the record before it.
+- **A state is only carried on if it was made of the journal's records**
+  (`theorem_what_a_replay_continues_is_the_streams`,
+  `theorem_what_a_replay_reaches_is_the_streams`). If the journal has a record after the ones
+  a projection's stamp counts, and the replay takes it, then the projection was made of the
+  journal's own records from the first one on, or two different records at one sequence have
+  the same digest. The same holds of a projection whose digest is the one that a replay of
+  the journal's records reaches, whether that starts after a checkpoint's image or, where
+  there is none, at the first record.
+- **An append in doubt is settled by what the journal holds** (`doubt::settle`,
+  `theorem_every_barrier_is_told`). While a node runs, a reconcile reads the journal's durable
+  head. If it is the append's last record, each barrier that waits is told that it is durable,
+  and if it is where the append began, that it never will be. If it is anything else, nobody
+  is told anything and the domain is quarantined.
+- **A record that says its payload is held comes back with the payload** (`hand_over`, part of
+  S9): the row of its command, which holds that command's payload, or the restart is refused.
+  A command decided as nothing comes back only without a row. One that executed below the
+  window comes without its payload, and the follower keeps none for it.
+
+With `Frontiers::recovered`, a restart goes on only with `C <= M <= J`.
+
+Not covered:
+
+- **The bytes on the disk.** That the journal gives back what was synced, that its durable head
+  is its last whole record, and that a stamp is written in one transaction with the rows of the
+  records that it counts, are the engines'.
+- **A state with nothing after it to compare.** Where image, projection and journal end at one
+  record, only the image's digest and the projection's are compared.
+- **The incarnation that a stamp's record was written under**, which a stamp doesn't say. The
+  first record that a restart reads is compared with the one the stream serves alone, and each
+  later one with the record before it too, across the projection's stamp.
+- **What a record's digest covers.** It is derived over all of the record as it is sealed and
+  decoded, and the theorems take it as part of the record's place.
+- **`JournaledStore::attach_with_image`**, which finds the three frontiers, runs the two
+  replays and refuses what they refuse, and what lowering a record does to the projection and to
+  the recovery map.
+- **`read_protocol_kept`**, which reads only the recent window of the executed commands and
+  each key's tails below it: that the follower it builds is the one that the full read builds
+  is tested, and not proved. Nor is it proved here that every row of the epoch is read.
+- **What the rows say.** That a voter writes the payload's row no later than the record that
+  claims it is proved of the follower and the leader, above.
+
 ## How the source is written
 
 The contracts are attributes that only Verus reads

@@ -11,7 +11,7 @@
 # reject every function in `fails`. A mutant that still verifies, or that
 # Verus cannot read, fails the job.
 crates = ["coord-types", "coord-core", "coord-store-api", "coord-consensus", "coord-journal-api", "coord-state", "coord-storage", "coord-transport", "coord-authn", "coord-sts", "coord-node-issuer", "coord-membership", "coord-storage-redb", "coord-checkpoint", "coord-collector", "coord-session", "coord-daemon"]
-without_proofs = ["coord-store-api", "coord-state", "coord-storage", "coord-transport", "coord-authn", "coord-sts", "coord-node-issuer", "coord-membership", "coord-storage-redb", "coord-checkpoint", "coord-session"]
+without_proofs = ["coord-store-api", "coord-state", "coord-transport", "coord-authn", "coord-sts", "coord-node-issuer", "coord-membership", "coord-storage-redb", "coord-checkpoint", "coord-session"]
 measured = [
     { file = "crates/coord-core/src/outbox.rs", unproved = ["BarrierAllocator", "TimerTable"] },
     { file = "crates/coord-core/src/outbox/proof.rs" },
@@ -111,6 +111,16 @@ measured = [
     { file = "crates/coord-daemon/src/reads/wait/proof.rs" },
     { file = "crates/coord-daemon/src/peer_store/rows.rs" },
     { file = "crates/coord-daemon/src/peer_store/rows/proof.rs" },
+    { file = "crates/coord-storage/src/apply/flights.rs" },
+    { file = "crates/coord-storage/src/apply/flights/proof.rs" },
+    { file = "crates/coord-daemon/src/node/owed.rs" },
+    { file = "crates/coord-daemon/src/node/owed/proof.rs" },
+    { file = "crates/coord-journal-api/src/replay.rs" },
+    { file = "crates/coord-journal-api/src/replay/proof.rs" },
+    { file = "crates/coord-storage/src/journaled/doubt.rs" },
+    { file = "crates/coord-storage/src/journaled/doubt/proof.rs" },
+    { file = "crates/coord-storage/src/protocol/payloads.rs" },
+    { file = "crates/coord-storage/src/protocol/payloads/proof.rs" },
 ]
 
 # Durability: the floors answer as the set of completed barriers does.
@@ -6976,3 +6986,282 @@ file = "peer_store/rows.rs"
 old = "                self.unsettled.push_front((barrier, peer));\n"
 new = ""
 fails = ["peer_store::rows::StoreRows::settle"]
+
+[[mutant]]
+name = "group-submit-not-awaited"
+what = "a group's batch isn't awaited, so the group counts as journaled without it"
+crate = "coord-storage"
+file = "apply/flights.rs"
+old = "        self.unjournaled.insert(barrier);\n"
+new = ""
+fails = ["apply::flights::Batches::submit"]
+
+[[mutant]]
+name = "group-failure-counts-as-journaled"
+what = "a batch that failed is no longer awaited"
+crate = "coord-storage"
+file = "apply/flights.rs"
+old = "        if let StorageEvent::JournalDurable { barrier_id, .. } = event {"
+new = "        if let StorageEvent::JournalDurable { barrier_id, .. }\n        | StorageEvent::Failed { barrier_id, .. } = event\n        {"
+fails = ["apply::flights::Batches::note"]
+
+[[mutant]]
+name = "group-outcome-in-doubt-is-lost"
+what = "an outcome in doubt counts as a loss"
+crate = "coord-storage"
+file = "apply/flights.rs"
+old = "            error: StorageError::DefinitelyNotCommitted,\n        }"
+new = "            ..\n        }"
+fails = ["apply::flights::lost"]
+
+[[mutant]]
+name = "group-in-doubt-passes"
+what = "the groups behind one that isn't in the journal count too"
+crate = "coord-storage"
+file = "apply/flights.rs"
+old = "                break;\n            }\n            if !landed(through, position)"
+new = "            }\n            if !landed(through, position)"
+fails = ["apply::flights::Flights::<W>::journaled"]
+
+[[mutant]]
+name = "group-behind-the-first-counts-alone"
+what = "only the oldest group's batches are looked at"
+crate = "coord-storage"
+file = "apply/flights.rs"
+old = "!flight.batches.journaled()"
+new = "!self.flights[0].batches.journaled()"
+fails = ["apply::flights::Flights::<W>::journaled"]
+
+[[mutant]]
+name = "group-position-falls-back"
+what = "a group behind the projection takes the position back"
+crate = "coord-storage"
+file = "apply/flights.rs"
+old = "            if !landed(through, position) {\n"
+new = "            if !landed(None, position) {\n"
+fails = ["apply::flights::Flights::<W>::journaled"]
+
+[[mutant]]
+name = "group-lands-uncommitted"
+what = "a group is forgotten before the projection has committed it"
+crate = "coord-storage"
+file = "apply/flights.rs"
+old = "        if self.len() == 0 || self.flights[0].position.get() > through.get() {"
+new = "        if self.len() == 0 {"
+fails = ["apply::flights::Flights::<W>::land"]
+
+[[mutant]]
+name = "group-fact-for-the-first-alone"
+what = "a storage fact is noted of the oldest group only"
+crate = "coord-storage"
+file = "apply/flights.rs"
+old = "            i += 1;\n        }\n        #[cfg(verus_keep_ghost)]\n        proof! {\n            assert(self@ =~= noted"
+new = "            break;\n        }\n        #[cfg(verus_keep_ghost)]\n        proof! {\n            assert(self@ =~= noted"
+fails = ["apply::flights::Flights::<W>::note"]
+
+[[mutant]]
+name = "group-loss-unseen-behind-the-first"
+what = "only the oldest group is asked for a lost batch"
+crate = "coord-storage"
+file = "apply/flights.rs"
+old = "            i += 1;\n        }\n        false"
+new = "            break;\n        }\n        false"
+fails = ["apply::flights::Flights::<W>::lose"]
+
+[[mutant]]
+name = "owed-out-too-early"
+what = "what a group led to goes out whatever is journaled"
+crate = "coord-daemon"
+file = "node/owed.rs"
+old = "entries.len() > 0 && entries[0].0.get() <= through.get()"
+new = "entries.len() > 0"
+fails = ["node::owed::take"]
+
+[[mutant]]
+name = "owed-rest-with-the-journal"
+what = "what isn't a result goes out with the journal"
+crate = "coord-daemon"
+file = "node/owed.rs"
+old = "        take(&mut self.results, through, &mut out);\n"
+new = "        take(&mut self.results, through, &mut out);\n        take(&mut self.rest, through, &mut out);\n"
+fails = ["node::owed::Owed::<E>::journaled"]
+
+[[mutant]]
+name = "owed-late-results-go-now"
+what = "results of a group that submitted nothing overtake those before them"
+crate = "coord-daemon"
+file = "node/owed.rs"
+old = "            Some((at, mut last)) if at.get() == position.get() => {"
+new = "            Some((at, mut last)) if at.get() > position.get() => {"
+fails = ["node::owed::Owed::<E>::follow"]
+
+[[mutant]]
+name = "owed-late-rest-lost"
+what = "what a group that submitted nothing led to is lost"
+crate = "coord-daemon"
+file = "node/owed.rs"
+old = "        last_rest.append(&mut more);\n"
+new = ""
+fails = ["node::owed::Owed::<E>::follow"]
+
+[[mutant]]
+name = "owed-group-dropped"
+what = "what a group led to is taken off and not carried out"
+crate = "coord-daemon"
+file = "node/owed.rs"
+old = "            out.append(&mut led_to);\n"
+new = ""
+fails = ["node::owed::take"]
+
+[[mutant]]
+name = "replay-another-replicas-record"
+what = "a record of another replica's stream is taken"
+crate = "coord-journal-api"
+file = "replay.rs"
+old = "        if place.origin.replica != self.origin.replica {\n            return Err(RecordError::ReplicaMismatch);\n        }\n"
+new = ""
+fails = ["replay::<impl record::RecordExpectation>::met_by"]
+
+[[mutant]]
+name = "replay-over-a-gap"
+what = "a record is taken over a missing one"
+crate = "coord-journal-api"
+file = "replay.rs"
+old = "        if place.seq != self.seq {"
+new = "        if place.seq < self.seq {"
+fails = ["replay::<impl record::RecordExpectation>::met_by"]
+
+[[mutant]]
+name = "replay-off-the-chain"
+what = "a record that names another one before it is taken"
+crate = "coord-journal-api"
+file = "replay.rs"
+old = "        if place.predecessor != self.predecessor {\n            return Err(RecordError::PredecessorMismatch);\n        }\n"
+new = ""
+fails = ["replay::<impl record::RecordExpectation>::met_by"]
+
+[[mutant]]
+name = "replay-a-later-incarnation"
+what = "a record of a later incarnation than the stream serves is taken"
+crate = "coord-journal-api"
+file = "replay.rs"
+old = "        } else if written_at.get() > self.serves.get() {\n            self.serves\n"
+new = ""
+fails = ["replay::Replay::take"]
+
+[[mutant]]
+name = "replay-an-incarnation-back"
+what = "a record that a fenced incarnation wrote after its replacement is taken"
+crate = "coord-journal-api"
+file = "replay.rs"
+old = "        self.accepted = written_at;\n"
+new = ""
+fails = ["replay::Replay::take"]
+
+[[mutant]]
+name = "replay-chain-not-moved"
+what = "the next record is compared with the one before the last"
+crate = "coord-journal-api"
+file = "replay.rs"
+old = "        expect.predecessor = place.digest;\n"
+new = ""
+fails = ["replay::Replay::take"]
+
+[[mutant]]
+name = "replay-starts-at-the-stamp"
+what = "a replay takes the record that a state holds already"
+crate = "coord-journal-api"
+file = "replay.rs"
+old = "                    seq: next,"
+new = "                    seq,"
+fails = ["replay::Replay::after"]
+
+[[mutant]]
+name = "replay-own-takes-an-older-incarnation"
+what = "a record of an earlier incarnation is taken after one of the stream's own"
+crate = "coord-journal-api"
+file = "replay.rs"
+old = "        replay.accepted = origin.incarnation;\n"
+new = ""
+fails = ["replay::Replay::after_own"]
+
+[[mutant]]
+name = "doubt-lost-told-as-durable"
+what = "an append that didn't land is told as durable"
+crate = "coord-storage"
+file = "journaled/doubt.rs"
+old = "        Reconciled::Absent(_) => false,"
+new = "        Reconciled::Absent(_) => true,"
+fails = ["journaled::doubt::settle"]
+
+[[mutant]]
+name = "doubt-stays-in-doubt"
+what = "a barrier of an append that didn't land is told that nothing is known"
+crate = "coord-storage"
+file = "journaled/doubt.rs"
+old = "                    error: StorageError::DefinitelyNotCommitted,"
+new = "                    error: StorageError::Indeterminate,"
+fails = ["journaled::doubt::settle"]
+
+[[mutant]]
+name = "doubt-barrier-not-told"
+what = "only the first record's barrier is told"
+crate = "coord-storage"
+file = "journaled/doubt.rs"
+old = "    while i < written.len() {"
+new = "    while i < written.len() && i < 1 {"
+fails = ["journaled::doubt::settle"]
+
+[[mutant]]
+name = "payload-row-missing-passes"
+what = "a record whose payload row is missing comes back without it"
+crate = "coord-storage"
+file = "protocol/payloads.rs"
+old = "                return Err(broken(Broken::NoRow));"
+new = "                continue;"
+fails = ["protocol::payloads::hand_over"]
+
+[[mutant]]
+name = "payload-of-a-nothing-passes"
+what = "a command decided as nothing comes back beside a payload row"
+crate = "coord-storage"
+file = "protocol/payloads.rs"
+old = "            if row(command, position)?.is_some() {"
+new = "            if row(command, position)?.is_some() && false {"
+fails = ["protocol::payloads::hand_over"]
+
+[[mutant]]
+name = "payload-left-out-above-the-window"
+what = "a command that executed in the window comes without its payload"
+crate = "coord-storage"
+file = "protocol/payloads.rs"
+old = "position.get() < below.get()"
+new = "position.get() <= below.get()"
+fails = ["protocol::payloads::trimmed"]
+
+[[mutant]]
+name = "payload-handed-over-below-the-window"
+what = "a command that executed below the window comes with its payload"
+crate = "coord-storage"
+file = "protocol/payloads.rs"
+old = "        if trimmed(position, below) {"
+new = "        if trimmed(position, below) && false {"
+fails = ["protocol::payloads::hand_over"]
+
+[[mutant]]
+name = "payload-row-read-as-pending"
+what = "an executed command's payload is looked for among those not executed"
+crate = "coord-storage"
+file = "protocol/payloads.rs"
+old = "            let Some(bytes) = row(command, position)? else {"
+new = "            let Some(bytes) = row(command, None)? else {"
+fails = ["protocol::payloads::hand_over"]
+
+[[mutant]]
+name = "payload-kept-not-handed"
+what = "a payload is read and not handed over"
+crate = "coord-storage"
+file = "protocol/payloads.rs"
+old = "            payloads.push((*command, held));\n"
+new = ""
+fails = ["protocol::payloads::hand_over"]

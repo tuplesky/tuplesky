@@ -2198,13 +2198,19 @@ fn a_replaced_node_replays_the_suffix_its_previous_generation_wrote() {
 /// The journal catches that within a page, where each page seeds from
 /// its first record; across a page boundary it is the store's to refuse,
 /// so the same suffix is replayed one record per page as well.
-fn a_carried_stream_that_goes_back_a_generation_is_refused(limits: JournalLimits) {
+/// The two may stand on either side of what the projection holds: with
+/// `materialized`, the newer one is in the projection, read for the
+/// recovery map alone, and the older one is the first to replay into it.
+fn a_carried_stream_that_goes_back_a_generation_is_refused(
+    limits: JournalLimits,
+    materialized: bool,
+) {
     let world = World::new();
     let (journal, mut engines) = world.store.into_parts();
     let engine = engines.pop().expect("one domain").1;
 
     // The node's key was replaced and the replacement wrote a suffix,
-    // durable and deliberately not materialized.
+    // durable and not materialized unless the case asks for it.
     let replaced = ReplicaIncarnation::new(inc().get() + 1).unwrap();
     let boot = BootId([0x89; 16]);
     let mut next = JournaledStore::open(journal, CLUSTER, REPLICA, replaced, boot, limits).unwrap();
@@ -2226,10 +2232,14 @@ fn a_carried_stream_that_goes_back_a_generation_is_refused(limits: JournalLimits
     })
     .unwrap();
     next.append_pending().unwrap();
+    if materialized {
+        next.materialize().unwrap();
+    }
     let frontiers = next.frontiers(A).unwrap();
-    assert!(
-        frontiers.materialized() < frontiers.durable(),
-        "nothing was owed, so this test would prove nothing"
+    assert_eq!(
+        frontiers.materialized() == frontiers.durable(),
+        materialized,
+        "the suffix is on the wrong side, so this test would prove nothing"
     );
 
     // Then a record at the replaced generation, chained onto the newer
@@ -2278,15 +2288,23 @@ fn a_carried_stream_that_goes_back_a_generation_is_refused(limits: JournalLimits
 
 #[test]
 fn a_carried_stream_that_goes_back_a_generation_is_refused_within_a_page() {
-    a_carried_stream_that_goes_back_a_generation_is_refused(JournalLimits::default());
+    a_carried_stream_that_goes_back_a_generation_is_refused(JournalLimits::default(), false);
 }
 
 #[test]
 fn a_carried_stream_that_goes_back_a_generation_is_refused_across_pages() {
-    a_carried_stream_that_goes_back_a_generation_is_refused(JournalLimits {
-        read: ReadBudget::new(1, 1024 * 1024),
-        ..JournalLimits::default()
-    });
+    a_carried_stream_that_goes_back_a_generation_is_refused(
+        JournalLimits {
+            read: ReadBudget::new(1, 1024 * 1024),
+            ..JournalLimits::default()
+        },
+        false,
+    );
+}
+
+#[test]
+fn a_carried_stream_that_goes_back_a_generation_is_refused_past_the_projection() {
+    a_carried_stream_that_goes_back_a_generation_is_refused(JournalLimits::default(), true);
 }
 
 /// An entry of several records whose append ended uncertain is settled
