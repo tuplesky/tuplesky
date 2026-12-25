@@ -3243,6 +3243,11 @@ Another 1,266 lines in the same files, 19%, are not proved and don't need to be:
 - **One fix.** A follower that started again with a command's record and no payload row took any payload sent for that command, also one of a presentation under other facts, and would have executed the command so. It now takes only the payload of the record's facts, or one that replaces them for a selection or a proposal that names it. No way is known for `coordd` to leave such a record. A test has the case.
 - **Size.** 899 lines of proof for 235 lines of code, 3.8 to one.
 
+**The panic sites (Dec 25).** By then the leader and the follower had 94 such calls, and two lookups by index into a map. All are rewritten, and clippy refuses new ones in both files, and in those below them.
+- **A lookup that can't fail returns early where it does.** Most follow a contract that says the command is there. The machines themselves are not proved, so none of this is shown of their callers. The early return comes before anything that rests on the lookup is written or sent.
+- **Two stops stay, on purpose.** A row that doesn't fit its envelope can't be written and can't be left out. Twenty calls said that it fits, and now one function does. A test makes the largest rows there can be: a request of 2 MiB over 128 operations with everything an admission attests, and rows that name ten times as many commands as a report may hold. The other is a barrier taken while a proposal frame's batch is open, which would put batches in the journal out of order (#290's review).
+- **Not looked at.** Sums that overflow stop a release build too. And proved code keeps the few `.expect(` calls that its proofs show unreachable.
+
 **Review boundary:** Ring 2. No change to messages or rows, nor to what the machines emit beyond the fixes above.
 
 <a id="task-d140"></a>
