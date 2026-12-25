@@ -803,7 +803,8 @@ why = "the invariants of the table, the ledger and the history, that the ordered
 
 [trust.requires]
 standing = "btree_map_inv(&decision.entries)"
-execution_wait = "btree_map_inv(&decision.entries), table.inv()"
+left_out = "btree_map_inv(&decision.entries), btree_set_inv(&decision.reproposed), table.inv()"
+execution_wait = "btree_map_inv(&decision.entries), btree_set_inv(&decision.reproposed), table.inv()"
 carry_commits = "btree_map_inv(&decision.entries), btree_map_inv(sync_pending), table.inv()"
 durable_commit = "ledger.inv()"
 leave_out = "ledger.inv(), table.inv(), btree_map_inv(old(entries)), held@.no_duplicates(), forall|c: CommandId| #[trigger] held@.contains(c) ==> table@.committed(c)"

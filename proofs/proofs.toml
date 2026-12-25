@@ -2656,12 +2656,21 @@ fails = ["follower::install::standing"]
 
 [[mutant]]
 name = "committed-over-an-unexecuted"
-what = "a COMMIT entry is installed over a command left out and not executed here"
+what = "an entry is installed over a command left out that is only committed here"
 crate = "coord-consensus"
 file = "follower/install.rs"
-old = "                if !decision.entries.contains_key(d) && !executed {"
-new = "                if !decision.entries.contains_key(d) && !executed && table.phase_of(d).is_none() {"
+old = "    left_out(decision, table, Phase::Executed)\n"
+new = "    left_out(decision, table, Phase::Commit)\n"
 fails = ["follower::install::execution_wait"]
+
+[[mutant]]
+name = "accepted-over-an-unexecuted"
+what = "an entry at ACCEPT is installed over a command left out and not executed here (task-d149)"
+crate = "coord-consensus"
+file = "follower/install.rs"
+old = "                && (entry.phase >= Phase::Commit || !decision.reproposed.contains(d))\n                && !has_reached(table, d, phase)\n"
+new = "                && entry.phase >= Phase::Commit\n                && !has_reached(table, d, phase)\n"
+fails = ["follower::install::left_out"]
 
 [[mutant]]
 name = "pending-commit-dropped"
@@ -6348,27 +6357,27 @@ fails = ["leader::release::release_ready"]
 name = "bind-past-a-reproposed-prerequisite"
 what = "a proposal of a command again stands in for a dependency of a COMMIT entry (task-d125)"
 crate = "coord-consensus"
-file = "follower/binding.rs"
+file = "follower/install.rs"
 old = "(entry.phase >= Phase::Commit || !decision.reproposed.contains(d))"
 new = "!decision.reproposed.contains(d)"
-fails = ["follower::binding::selection_gap"]
+fails = ["follower::install::left_out"]
 
 [[mutant]]
 name = "bind-behind-every-proposal-again"
 what = "an entry below COMMIT is a gap though its dependency is proposed again (task-d33)"
 crate = "coord-consensus"
-file = "follower/binding.rs"
+file = "follower/install.rs"
 old = "(entry.phase >= Phase::Commit || !decision.reproposed.contains(d))"
 new = "true"
-fails = ["follower::binding::selection_gap"]
+fails = ["follower::install::left_out"]
 
 [[mutant]]
 name = "bind-past-what-is-only-accepted"
 what = "a dependency that is accepted here, not committed, is no gap (task-d05)"
 crate = "coord-consensus"
 file = "follower/binding.rs"
-old = "&& !super::install::has_reached(table, d, Phase::Commit)"
-new = "&& !super::install::has_reached(table, d, Phase::Accept)"
+old = "left_out(decision, table, Phase::Commit)"
+new = "left_out(decision, table, Phase::Accept)"
 fails = ["follower::binding::selection_gap"]
 
 [[mutant]]
@@ -6376,8 +6385,8 @@ name = "bind-behind-what-is-decided-here"
 what = "a dependency committed here and not yet executed is a gap"
 crate = "coord-consensus"
 file = "follower/binding.rs"
-old = "&& !super::install::has_reached(table, d, Phase::Commit)"
-new = "&& !super::install::has_reached(table, d, Phase::Executed)"
+old = "left_out(decision, table, Phase::Commit)"
+new = "left_out(decision, table, Phase::Executed)"
 fails = ["follower::binding::selection_gap"]
 
 [[mutant]]

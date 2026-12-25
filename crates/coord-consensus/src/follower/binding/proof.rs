@@ -6,6 +6,7 @@ use coord_types::CommandId;
 use coord_types::ids::ReplicaId;
 use vstd::prelude::*;
 
+pub use super::super::install::proof::{is_left_out, names_left_out};
 pub use super::super::restart::proof::*;
 use super::*;
 pub use crate::commands::proof::Table;
@@ -81,24 +82,10 @@ pub open spec fn lacks(
 }
 
 // ---- Why it is refused ----
-/// The entry of `c` depends on `d`, which the selection does not carry and
-/// which is not decided here. A proposal of `d` again does not stand in for it
-/// if `c` is decided, since `d` was decided before `c`.
-pub open spec fn lacks_link(
-    table: Table,
-    decision: SyncDecision,
-    c: CommandId,
-    d: CommandId,
-) -> bool {
-    &&& decision.entries@.contains_key(c)
-    &&& decision.entries@[c].deps@.contains(d)
-    &&& !decision.entries@.contains_key(d)
-    &&& committed(decision.entries@[c].phase) || !decision.reproposed@.contains(d)
-    &&& !table.has_reached(d, Phase::Commit)
-}
-
+/// An entry depends on `d`, which the selection does not carry and which is not
+/// decided here.
 pub open spec fn is_gap(table: Table, decision: SyncDecision, d: CommandId) -> bool {
-    exists|c: CommandId| #[trigger] lacks_link(table, decision, c, d)
+    is_left_out(decision, table, Phase::Commit, d)
 }
 
 /// The facts this replica decided `c` under, if it still knows them.
@@ -192,7 +179,7 @@ pub(in crate::follower) proof fn theorem_a_slow_decision_is_bound<D: CandidateDe
     if !entries.contains_key(c) && !slow.executed_by(who) && !table.has_reached(c, Phase::Commit) {
         let waiting = choose|w: CommandId| #[trigger]
             entries.contains_key(w) && committed(entries[w].phase) && entries[w].deps@.contains(c);
-        assert(lacks_link(table, decision, waiting, c));
+        assert(names_left_out(decision, table, Phase::Commit, waiting, c));
         assert(is_gap(table, decision, c));
     }
 }
