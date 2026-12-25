@@ -21,6 +21,23 @@
 //! Acknowledgements from peers are collected; learning is not decided
 //! here (task-24), and equal direct dependencies prove nothing by
 //! themselves.
+//!
+//! Nothing here panics on a lookup (task-d139). One that a contract says
+//! succeeds returns early where it doesn't, before its caller writes or
+//! sends anything that rests on it, and so does one that needs a booted
+//! replica. A row that doesn't fit its envelope stops the replica
+//! ([`fitting`]), and so does a barrier out of order
+//! ([`Follower::allocate`]).
+
+#![cfg_attr(
+    not(test),
+    deny(
+        clippy::expect_used,
+        clippy::panic,
+        clippy::unreachable,
+        clippy::unwrap_used
+    )
+)]
 
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::vec::Vec;
@@ -54,10 +71,10 @@ use crate::phase::Phase;
 use crate::quorum::BallotConfiguration;
 use crate::recovery::{RecoveryError, SyncDecision, SyncEntry};
 use crate::recovery::{RecoveryReport, ReportEntry};
-use crate::role::RecoveredState;
+use crate::role::{RecoveredState, publish_all};
 use crate::rows::promise_update;
 use crate::rows::{
-    PayloadRecordV1, PromiseRecordV1, dependency_delete, dependency_update, nothing_purge,
+    PayloadRecordV1, PromiseRecordV1, dependency_delete, dependency_update, fitting, nothing_purge,
     payload_update,
 };
 use crate::submission::{self, Entered, Presented, Sought, Submitted, Transferred};
@@ -561,12 +578,12 @@ fn payload_write(
     table: &CommandTable,
     command: &CommandId,
     payload: &PayloadRecordV1,
-) -> Result<StoreUpdate, coord_store_api::engine::EngineError> {
+) -> StoreUpdate {
     debug_assert!(
         !table.record(command).is_some_and(CommandRecord::is_nothing),
         "a payload row under a nothing: {command:?}"
     );
-    payload_update(command, payload)
+    fitting(payload_update(command, payload))
 }
 
 /// A vote this replica produced whose supporting batch is not durable
@@ -592,13 +609,15 @@ pub const FRAME_BATCH_BYTES: usize = COMMIT_ROWS_BATCH_BYTES;
 pub const FRAME_BATCH_UPDATES: usize = COMMIT_ROWS_BATCH_UPDATES;
 
 /// The batch a proposal frame's adoptions are being written in (step 2b):
-/// its barrier, whose `pending` entry names the adoptions, and its rows.
+/// its barrier, its rows and its adoptions, which are `pending` under the
+/// barrier once the batch is written.
 #[derive(Debug)]
 struct FrameBatch {
     barrier: BarrierId,
     updates: Vec<StoreUpdate>,
     /// The encoded rows' keys and values, as task-d106 counts them.
     bytes: usize,
+    adoptions: Vec<DeferredVote>,
 }
 
 /// The bytes task-d106's bounds count for a row: its key and its value.
@@ -1670,7 +1689,9 @@ impl Follower {
             return Vec::new();
         };
         let outstanding: Vec<BarrierId> = self.outstanding_for_cut();
-        let alloc = self.alloc.as_mut().expect("booted");
+        let (Some(alloc), Some(outbox)) = (self.alloc.as_mut(), self.outbox.as_mut()) else {
+            return Vec::new();
+        };
         // A replica campaigning for itself: its own authenticated identity.
         let me = PeerId {
             replica: self.config.identity.replica,
@@ -1686,8 +1707,9 @@ impl Follower {
                 return Vec::new();
             }
         };
+        // What a promise asks for is always a batch (`PromiseEffects`).
         let Effect::Persist(batch) = &effects.persist else {
-            unreachable!("promise persists")
+            return Vec::new();
         };
         let promise_barrier = batch.barrier;
         self.report_due = Some(ReportDue {
@@ -1700,7 +1722,6 @@ impl Follower {
             candidate: None,
         });
         let context = self.ballots.context(boot, ballot, LocalJournalSeq::ZERO);
-        let outbox = self.outbox.as_mut().expect("booted");
         for voter in &self.config.identity.voters {
             if *voter == self.config.identity.replica {
                 continue;
@@ -1756,7 +1777,9 @@ impl Follower {
         let context = self.ballots.context(boot, ballot, LocalJournalSeq::ZERO);
         let executed = self.learner.executed_through();
         let store = self.ballots.identity().store;
-        let outbox = self.outbox.as_mut().expect("booted");
+        let Some(outbox) = self.outbox.as_mut() else {
+            return Vec::new();
+        };
         for voter in unpromised {
             outbox.publish(PendingSend {
                 context,
@@ -1844,15 +1867,15 @@ impl Follower {
         }
         let to = served.to;
         let context = self.ballots.context(boot, ballot, LocalJournalSeq::ZERO);
-        let outbox = self.outbox.as_mut().expect("booted");
-        for page in pages {
-            outbox.publish(PendingSend {
+        publish_all(
+            self.outbox.as_mut(),
+            pages.into_iter().map(|page| PendingSend {
                 context,
                 requires: Vec::new(),
                 to,
                 frame: ProtocolMessage::ReportPage(page).encode(),
-            });
-        }
+            }),
+        );
         self.release()
     }
 
@@ -1910,19 +1933,19 @@ impl Follower {
         let context = self
             .ballots
             .context(boot, due.ballot, LocalJournalSeq::ZERO);
-        let outbox = self.outbox.as_mut().expect("booted");
         // The pages are kept: one that is lost is asked for again, and
         // answered from this version, never a regenerated one (task-d28).
         let served =
             crate::summary::ServedReport::new(due.to, &report, self.ballots.identity().store);
-        for page in &served.pages {
-            outbox.publish(PendingSend {
+        publish_all(
+            self.outbox.as_mut(),
+            served.pages.iter().map(|page| PendingSend {
                 context,
                 requires: Vec::new(),
                 to: due.to,
                 frame: ProtocolMessage::ReportPage(page.clone()).encode(),
-            });
-        }
+            }),
+        );
         self.served_report = Some(served);
         self.release()
     }
@@ -2033,7 +2056,9 @@ impl Follower {
             // ran this whole section over the selection again, about 15 ms
             // of its domain thread a missing command.
             if campaign.awaited().is_none() {
-                let decision = campaign.decision().expect("selected");
+                let Some(decision) = campaign.decision() else {
+                    return Vec::new();
+                };
                 // The gap, the conflicts, the order and what is missing.
                 self.campaign_selection_reads += 4;
                 if let Some(refusal) = Self::refusal(table, payloads, decision, true) {
@@ -2048,7 +2073,9 @@ impl Follower {
                 // Nothing left of what was missing at the check: read the
                 // selection once more before binding, since a record can
                 // move by more than a payload's arrival.
-                let decision = campaign.decision().expect("selected");
+                let Some(decision) = campaign.decision() else {
+                    return Vec::new();
+                };
                 // What is missing, the gap and the conflicts.
                 self.campaign_selection_reads += 3;
                 let missing: BTreeSet<CommandId> =
@@ -2081,11 +2108,10 @@ impl Follower {
                 // than wait out the bound (#335 review).
                 if campaign.rules().ruled() && !campaign.report_wait_passed() {
                     if self.report_wait && !campaign.all_reported() {
-                        if campaign.report_wait().is_none() {
-                            let first = campaign
-                                .awaited()
-                                .and_then(|a| a.iter().next().copied())
-                                .expect("waiting on a payload");
+                        if campaign.report_wait().is_none()
+                            && let Some(first) =
+                                campaign.awaited().and_then(|a| a.iter().next().copied())
+                        {
                             let started = !campaign.waited();
                             campaign.wait_for_payload_holders(first);
                             self.report_waits =
@@ -2112,7 +2138,9 @@ impl Follower {
                 Some(Phase::Executed) => Some(table.record(c).map(|r| r.deps.clone())),
                 _ => None,
             });
-            let decision = campaign.decision().expect("selected").clone();
+            let Some(decision) = campaign.decision().cloned() else {
+                return Vec::new();
+            };
             // A selection whose Sync does not fit its row or its frame
             // refuses the campaign, named, rather than ending the process
             // at the write (task-d20).
@@ -2130,7 +2158,10 @@ impl Follower {
                 self.frame_batch.is_none(),
                 "a barrier allocated while a proposal frame's batch is open"
             );
-            let barrier = self.alloc.as_mut().expect("booted").allocate();
+            let Some(alloc) = self.alloc.as_mut() else {
+                return Vec::new();
+            };
+            let barrier = alloc.allocate();
             campaign.bound(barrier);
             self.nothing_decided += campaign.decided_nothing();
             if campaign.selected_past_undecided() {
@@ -2145,12 +2176,15 @@ impl Follower {
             })];
         }
         if campaign.is_durable() && !campaign.is_published() {
-            let decision = campaign.decision().expect("selected").clone();
+            let (Some(decision), Some(outbox)) =
+                (campaign.decision().cloned(), self.outbox.as_mut())
+            else {
+                return Vec::new();
+            };
             campaign.mark_published();
             let context = self
                 .ballots
                 .context(boot, decision.ballot, LocalJournalSeq::ZERO);
-            let outbox = self.outbox.as_mut().expect("booted");
             for voter in &self.config.identity.voters {
                 if *voter == self.config.identity.replica {
                     continue;
@@ -2259,6 +2293,8 @@ impl Follower {
     fn close_frame_batch(&mut self) -> Option<Effect> {
         let batch = self.frame_batch.take()?;
         self.frame_batches = self.frame_batches.saturating_add(1);
+        self.pending
+            .insert(batch.barrier, Pending::Adoptions(batch.adoptions));
         Some(Effect::Persist(PersistBatch {
             barrier: batch.barrier,
             base: None,
@@ -2271,8 +2307,12 @@ impl Follower {
     /// [`FRAME_BATCH_BYTES`] or [`FRAME_BATCH_UPDATES`], in which case
     /// that batch is written first, to `effects`, and a new one opened.
     /// An adoption past either bound alone opens a batch the next
-    /// adoption closes, so it goes alone.
-    fn frame_barrier(&mut self, updates: &[StoreUpdate], effects: &mut Vec<Effect>) -> BarrierId {
+    /// adoption closes, so it goes alone. None before boot.
+    fn frame_barrier(
+        &mut self,
+        updates: &[StoreUpdate],
+        effects: &mut Vec<Effect>,
+    ) -> Option<BarrierId> {
         let bytes: usize = updates.iter().map(row_bytes).sum();
         if self.frame_batch.as_ref().is_some_and(|batch| {
             batch.bytes + bytes > FRAME_BATCH_BYTES
@@ -2281,16 +2321,16 @@ impl Follower {
             effects.extend(self.close_frame_batch());
         }
         if let Some(batch) = &self.frame_batch {
-            return batch.barrier;
+            return Some(batch.barrier);
         }
-        let barrier = self.alloc.as_mut().expect("booted").allocate();
+        let barrier = self.alloc.as_mut()?.allocate();
         self.frame_batch = Some(FrameBatch {
             barrier,
             updates: Vec::new(),
             bytes: 0,
+            adoptions: Vec::new(),
         });
-        self.pending.insert(barrier, Pending::Adoptions(Vec::new()));
-        barrier
+        Some(barrier)
     }
 
     /// A barrier for a batch of its own, outside the frame's: the frame's
@@ -2302,10 +2342,10 @@ impl Follower {
     }
 
     /// A barrier for a batch of its own, where no proposal frame's batch
-    /// is open (step 2b). One allocated while a frame's batch is open
-    /// would have a newer barrier than that batch yet be written ahead of
-    /// it, at the frame's end; a path a frame can reach takes
-    /// [`Follower::barrier_outside_frame`] instead.
+    /// is open (step 2b), and none before boot. One allocated while a
+    /// frame's batch is open would have a newer barrier than that batch yet
+    /// be written ahead of it, at the frame's end; a path a frame can reach
+    /// takes [`Follower::barrier_outside_frame`] instead.
     ///
     /// The check holds in a release build too (#290's review): a crash
     /// keeping a prefix of a frame's batches, and the ledger's view of the
@@ -2313,12 +2353,12 @@ impl Follower {
     /// barriers' order. A miss stops the voter, as a refused batch does
     /// (#280), rather than reorder its journal unseen. It costs one
     /// `is_none()` a batch.
-    fn allocate(&mut self) -> BarrierId {
+    fn allocate(&mut self) -> Option<BarrierId> {
         assert!(
             self.frame_batch.is_none(),
             "a barrier allocated while a proposal frame's batch is open"
         );
-        self.alloc.as_mut().expect("booted").allocate()
+        self.alloc.as_mut().map(BarrierAllocator::allocate)
     }
 
     /// Take a step of storage events in order, each as
@@ -2534,17 +2574,20 @@ impl Follower {
         let Some((_, held, wait)) = &self.sync_behind_execution else {
             return Vec::new();
         };
-        if held.ballot != self.ballots.promised() {
-            let (_, held, _) = self.sync_behind_execution.take().expect("held");
+        let ballot = held.ballot;
+        if ballot != self.ballots.promised() {
+            self.sync_behind_execution = None;
             self.rejections
-                .push(FollowerRejection::SyncSuperseded(held.ballot));
+                .push(FollowerRejection::SyncSuperseded(ballot));
             return Vec::new();
         }
         if self.table.phase_of(wait) != Some(Phase::Executed) {
             return Vec::new();
         }
-        let (from, decision, _) = self.sync_behind_execution.take().expect("held");
-        self.on_sync(from, decision)
+        match self.sync_behind_execution.take() {
+            Some((from, decision, _)) => self.on_sync(from, decision),
+            None => Vec::new(),
+        }
     }
 
     /// Adopt a Sync: only for the ballot this replica promised and from
@@ -2702,7 +2745,9 @@ impl Follower {
         // while rows ahead of it are written and then taken again,
         // carried nothing (#213 review).
         self.sync_carried += sync_work(&decision).saturating_sub(given);
-        let barrier = self.allocate();
+        let Some(barrier) = self.allocate() else {
+            return Vec::new();
+        };
         // The selection goes down with the marker, in the one batch.
         // A marker without it would let this replica restart claiming
         // it had synchronized ballot B while its command ledger still
@@ -2712,7 +2757,7 @@ impl Follower {
         // and a restart resumes the installation from the row.
         let mut updates = alloc::vec![
             sync_row,
-            promise_update(self.config.identity.epoch, &record).expect("bounded"),
+            fitting(promise_update(self.config.identity.epoch, &record)),
         ];
         // What the selection leaves out goes in the same batch, so a
         // restart cannot bring an acceptance back beside the new
@@ -2756,7 +2801,7 @@ impl Follower {
             if self.payload_row(command).is_none()
                 && let Some(payload) = self.history.payloads.get(command)
             {
-                updates.push(payload_write(&self.table, command, payload).expect("bounded"));
+                updates.push(payload_write(&self.table, command, payload));
                 self.durable_payloads.push(barrier, *command);
             }
             self.history
@@ -2778,6 +2823,18 @@ impl Follower {
     /// synchronized-ballot row is durable.
     fn activate(&mut self, decision: SyncDecision) -> Vec<Effect> {
         let mut effects = Vec::new();
+        // The ballot this replica promised, so one of a voter of its epoch.
+        let Ok(quorum) = BallotConfiguration::c2_default(
+            self.config.identity.epoch,
+            decision.ballot,
+            self.config.identity.voters.clone(),
+        ) else {
+            self.rejections.push(FollowerRejection::SyncRejected {
+                ballot: decision.ballot,
+                promised: self.ballots.promised(),
+            });
+            return effects;
+        };
         // A Sync installed releases what it leaves out, an acceptance no
         // payload backed among them (task-d79).
         self.unbacked = None;
@@ -2786,12 +2843,7 @@ impl Follower {
         if decision.ballot.leader == self.config.identity.replica && self.campaign.is_some() {
             self.won = Some(decision.clone());
         }
-        self.config.quorum = BallotConfiguration::c2_default(
-            self.config.identity.epoch,
-            decision.ballot,
-            self.config.identity.voters.clone(),
-        )
-        .expect("valid ballot");
+        self.config.quorum = quorum;
         self.history.votes.clear();
         self.held.clear();
         self.kept.clear();
@@ -2924,7 +2976,9 @@ impl Follower {
         let mut effects = Vec::new();
         let mut batch = CommitRowsBatch::default();
         for command in commands {
-            let record = self.table.record(command).expect("held").clone();
+            let Some(record) = self.table.record(command).cloned() else {
+                continue;
+            };
             let dependencies = self.dependency_row(command, &record);
             // The dependency row first: a store refuses a payload put while
             // the command's latest row is a nothing (task-d121). A nothing
@@ -2934,15 +2988,18 @@ impl Follower {
             let payload =
                 record.facts().is_some() && !self.history.served_payloads.contains(command);
             if payload {
-                let held = self.history.payloads.get(command).expect("writable");
-                rows.push(payload_write(&self.table, command, held).expect("bounded"));
+                // Written with its payload, or not at all.
+                let Some(held) = self.history.payloads.get(command) else {
+                    continue;
+                };
+                rows.push(payload_write(&self.table, command, held));
             }
             let bytes: usize = rows.iter().map(row_bytes).sum();
             if !batch.updates.is_empty()
                 && (batch.bytes + bytes > COMMIT_ROWS_BATCH_BYTES
                     || batch.updates.len() + rows.len() > COMMIT_ROWS_BATCH_UPDATES)
             {
-                effects.push(self.persist_commit_rows(core::mem::take(&mut batch)));
+                effects.extend(self.persist_commit_rows(core::mem::take(&mut batch)));
             }
             batch.bytes += bytes;
             batch.updates.extend(rows);
@@ -2952,22 +3009,22 @@ impl Follower {
             batch.staged.push((*command, record));
         }
         if !batch.updates.is_empty() {
-            effects.push(self.persist_commit_rows(batch));
+            effects.extend(self.persist_commit_rows(batch));
         }
         effects
     }
 
     /// Persist one batch of COMMIT rows (task-d106), staging its records
-    /// and payloads under its barrier.
-    fn persist_commit_rows(&mut self, batch: CommitRowsBatch) -> Effect {
+    /// and payloads under its barrier. None for one of no records.
+    fn persist_commit_rows(&mut self, batch: CommitRowsBatch) -> Option<Effect> {
         let CommitRowsBatch {
             updates,
             staged,
             payloads,
             ..
         } = batch;
-        let barrier = self.allocate();
-        let first = staged.first().map(|(c, _)| *c).expect("one");
+        let first = staged.first().map(|(c, _)| *c)?;
+        let barrier = self.allocate()?;
         for (c, r) in staged {
             self.history.ledger.stage(barrier, c, r);
         }
@@ -2975,11 +3032,11 @@ impl Follower {
             self.durable_payloads.push(barrier, c);
         }
         self.pending.insert(barrier, Pending::CommitRows(first));
-        Effect::Persist(PersistBatch {
+        Some(Effect::Persist(PersistBatch {
             barrier,
             base: None,
             updates,
-        })
+        }))
     }
 
     /// Hold `decision`'s entries for installation, in place of whatever an
@@ -3058,7 +3115,9 @@ impl Follower {
                 return effects;
             }
             for command in ready {
-                let entry = self.sync_pending.remove(&command).expect("ready");
+                let Some(entry) = self.sync_pending.remove(&command) else {
+                    continue;
+                };
                 self.note_sync(command);
                 let installed = install::install(
                     &mut self.table,
@@ -3093,18 +3152,25 @@ impl Follower {
                     }
                 };
                 if let Some(held) = held {
-                    self.rejections
-                        .push(FollowerRejection::IncompatibleAdmission {
+                    // Only an entry that names an admission differs from
+                    // what is held.
+                    self.rejections.extend(entry.admission.map(|selected| {
+                        FollowerRejection::IncompatibleAdmission {
                             command,
                             held,
-                            selected: entry.admission.expect("compared"),
-                        });
+                            selected,
+                        }
+                    }));
                     self.halted = Some(command);
                     continue;
                 }
-                let record = self.table.record(&command).expect("installed").clone();
+                let Some(record) = self.table.record(&command).cloned() else {
+                    continue;
+                };
                 let row = self.dependency_row(&command, &record);
-                let barrier = self.allocate();
+                let Some(barrier) = self.allocate() else {
+                    return effects;
+                };
                 let mut updates = alloc::vec![row];
                 // The payload row of the record the nothing replaced goes
                 // in the same batch as the nothing's row, as a release's
@@ -3132,7 +3198,9 @@ impl Follower {
                 {
                     self.payload_unwritten.insert(command);
                 }
-                let carried = self.unwritten(command, &record.deps, &mut updates);
+                let Some(carried) = self.unwritten(command, &record.deps, &mut updates) else {
+                    return effects;
+                };
                 effects.push(Effect::Persist(PersistBatch {
                     barrier,
                     base: None,
@@ -3290,18 +3358,24 @@ impl Follower {
         let Some(first) = due.first().or(payloads_due.first()).copied() else {
             return Vec::new();
         };
-        let barrier = self.allocate();
+        let Some(barrier) = self.allocate() else {
+            return Vec::new();
+        };
         let mut updates = Vec::new();
         for c in payloads_due {
+            let Some(payload) = self.payload_as_row(&c) else {
+                continue;
+            };
             updates.extend(self.row_over_nothing(barrier, &c));
-            let payload = self.history.payloads.get(&c).expect("held");
-            updates.push(payload_write(&self.table, &c, payload).expect("bounded"));
+            updates.push(payload);
             self.durable_payloads.push(barrier, c);
             self.payload_unwritten.remove(&c);
         }
         for c in due {
             self.unwritten.remove(&c);
-            let record = self.table.record(&c).expect("retained").clone();
+            let Some(record) = self.table.record(&c).cloned() else {
+                continue;
+            };
             // The row before the payload (task-d121): a store refuses a
             // payload put while the command's latest row is a nothing.
             updates.push(self.dependency_row(&c, &record));
@@ -3309,7 +3383,7 @@ impl Follower {
             if record.payload.is_some()
                 && let Some(payload) = self.history.payloads.get(&c)
             {
-                updates.push(payload_write(&self.table, &c, payload).expect("bounded"));
+                updates.push(payload_write(&self.table, &c, payload));
                 self.durable_payloads.push(barrier, c);
             }
             self.history.ledger.stage(barrier, c, record);
@@ -3529,7 +3603,9 @@ impl Follower {
             self.sync_waiters.examine_all();
             effects.extend(self.advance_sync());
             for command in ready {
-                let (from, proposal) = self.retired_proposals.remove(&command).expect("held");
+                let Some((from, proposal)) = self.retired_proposals.remove(&command) else {
+                    continue;
+                };
                 if proposal.ballot == self.config.quorum.ballot()
                     && from == self.config.quorum.leader()
                 {
@@ -4782,16 +4858,10 @@ impl Follower {
             }
             bytes = more;
         }
-        let Some((barrier, updates)) = batch else {
+        let first = self.catch_up.running.front().map(|p| p.entry.command);
+        let (Some((barrier, updates)), Some(first)) = (batch, first) else {
             return Vec::new();
         };
-        let first = self
-            .catch_up
-            .running
-            .front()
-            .expect("installed")
-            .entry
-            .command;
         self.pending.insert(barrier, Pending::Adoption(first));
         alloc::vec![Effect::Persist(PersistBatch {
             barrier,
@@ -4807,37 +4877,28 @@ impl Follower {
     /// the installation checked is in the table already, and a ballot
     /// activated since changes none of it.
     fn rewrite_window(&mut self) -> Vec<Effect> {
-        if self.catch_up.running.is_empty() || self.diverged.is_some() {
+        let first = self.catch_up.running.front().map(|p| p.entry.command);
+        let (Some(first), None) = (first, self.diverged.as_ref()) else {
             return Vec::new();
-        }
-        assert!(
-            self.frame_batch.is_none(),
-            "a barrier allocated while a proposal frame's batch is open"
-        );
-        let barrier = self.alloc.as_mut().expect("booted").allocate();
+        };
         let mut updates = Vec::new();
         let mut staged = Vec::new();
         for running in &self.catch_up.running {
             let command = running.entry.command;
-            let record = self
-                .table
-                .record(&command)
-                .expect("committed until executed")
-                .clone();
+            // Committed here until it executes, which ends the window.
+            let Some(record) = self.table.record(&command).cloned() else {
+                return Vec::new();
+            };
             self.pulled_rows(running, &record, &mut updates);
             staged.push((command, record));
         }
+        let Some(barrier) = self.allocate() else {
+            return Vec::new();
+        };
         for (command, record) in staged {
             self.history.ledger.stage(barrier, command, record);
         }
         self.catch_up.write_again(barrier);
-        let first = self
-            .catch_up
-            .running
-            .front()
-            .expect("in hand")
-            .entry
-            .command;
         self.pending.insert(barrier, Pending::Adoption(first));
         alloc::vec![Effect::Persist(PersistBatch {
             barrier,
@@ -4861,7 +4922,7 @@ impl Follower {
         updates.push(self.dependency_row(&command, record));
         updates.extend(nothing_purge(&command, record));
         if let Some(payload) = &pulled.entry.payload {
-            updates.push(payload_write(&self.table, &command, payload).expect("bounded"));
+            updates.push(payload_write(&self.table, &command, payload));
         }
     }
 
@@ -4875,7 +4936,10 @@ impl Follower {
     ) -> bool {
         let command = pulled.entry.command;
         // A nothing (task-d121) has no payload: its decided record says it.
-        let digest = pulled.entry.admission().expect("whole");
+        // One that is neither is no page's (`CatchUp`).
+        let Some(digest) = pulled.entry.admission() else {
+            return false;
+        };
         let at = self.catch_up_ballot();
         let executed = self.learner.executed_through();
         match self
@@ -4892,6 +4956,9 @@ impl Follower {
                 return false;
             }
         }
+        let Some(decided) = pulled.entry.decided.as_ref() else {
+            return false;
+        };
         let held = self.table.record(&command).and_then(|r| r.payload);
         if is_nothing(&digest) {
             // Decided as nothing: it replaces what is held below COMMIT
@@ -4906,7 +4973,6 @@ impl Follower {
         } else if held.is_some_and(|held| held != digest) {
             self.history.served_payloads.remove(&command);
         }
-        let decided = pulled.entry.decided.as_ref().expect("judged");
         let keys = alloc::vec![crate::leader::CONSERVATIVE_KEY.to_vec()];
         install_decided(&mut self.table, command, digest, decided, keys);
         // Decided here now: nothing the leader or a Sync offers for it is
@@ -4922,14 +4988,15 @@ impl Follower {
             self.history.payloads.insert(command, payload.clone());
         }
         self.note_lacking(command);
-        assert!(
-            self.frame_batch.is_none(),
-            "a barrier allocated while a proposal frame's batch is open"
-        );
-        let (barrier, updates) = batch
-            .get_or_insert_with(|| (self.alloc.as_mut().expect("booted").allocate(), Vec::new()));
+        if batch.is_none() {
+            *batch = self.allocate().map(|barrier| (barrier, Vec::new()));
+        }
+        let (Some((barrier, updates)), Some(record)) =
+            (batch.as_mut(), self.table.record(&command).cloned())
+        else {
+            return false;
+        };
         let barrier = *barrier;
-        let record = self.table.record(&command).expect("installed").clone();
         self.pulled_rows(&pulled, &record, updates);
         self.history.ledger.stage(barrier, command, record);
         self.catch_up.join(pulled, barrier);
@@ -5013,18 +5080,14 @@ impl Follower {
         history.forget(executed, &waiting, capacity);
     }
 
-    /// The votes counted for `command`, starting with none.
-    fn votes_of(&mut self, command: CommandId) -> &mut VoteSet {
+    /// Count the votes for `command`, starting with none.
+    fn start_votes(&mut self, command: CommandId) {
         if !self.history.votes.contains_key(&command) {
             let quorum = self.config.quorum.clone();
             self.history
                 .votes
                 .insert(command, VoteSet::new(quorum, command));
         }
-        self.history
-            .votes
-            .get_mut(&command)
-            .expect("inserted above")
     }
 
     /// Re-read whether `command` is adopted or held here with no
@@ -5679,7 +5742,9 @@ impl Follower {
         );
         let frame = message.encode();
         let leader = self.config.quorum.leader();
-        let outbox = self.outbox.as_mut().expect("booted");
+        let Some(outbox) = self.outbox.as_mut() else {
+            return;
+        };
         // The leader counts it; no other voter does (task-d74). A
         // follower learns from the leader's commit frontier, which the
         // leader announces in the step that moves it, so a copy to every
@@ -6061,20 +6126,22 @@ impl Follower {
         if !(self.in_fast_set() && self.may_vote()) {
             self.table.demote(&command);
         }
-        let record = self
-            .table
-            .record(&command)
-            .expect("just initialized")
-            .clone();
+        // Both entered the table and the history above.
+        let (Some(record), Some(payload_row)) = (
+            self.table.record(&command).cloned(),
+            self.payload_as_row(&command),
+        ) else {
+            return Vec::new();
+        };
         let row = self.dependency_row(&command, &record);
-        let barrier = self.allocate();
+        let Some(barrier) = self.allocate() else {
+            return Vec::new();
+        };
         // The row first (task-d121), as a rebind writes them.
-        let mut updates = alloc::vec![
-            row,
-            payload_write(&self.table, &command, &self.history.payloads[&command])
-                .expect("bounded")
-        ];
-        let carried = self.unwritten(command, &record.deps, &mut updates);
+        let mut updates = alloc::vec![row, payload_row];
+        let Some(carried) = self.unwritten(command, &record.deps, &mut updates) else {
+            return Vec::new();
+        };
         let mut effects = alloc::vec![Effect::Persist(PersistBatch {
             barrier,
             base: None,
@@ -6084,7 +6151,7 @@ impl Follower {
         self.stage(barrier, (command, record, true), &carried);
         // Own vote joins whatever evidence (a held proposal) already
         // arrived for this command; it never replaces it.
-        self.votes_of(command);
+        self.start_votes(command);
         // A payload can still arrive after a higher promise: fetched for a
         // held proposal or for a campaign's selection. It is recorded, so
         // the command can be installed or executed later, and it is not
@@ -6379,8 +6446,10 @@ impl Follower {
         }
         let mut took = false;
         while let Some(&(seqnum, command)) = self.kept_order.first() {
-            let (_, payload) = self.kept.remove(&command).expect("kept in order");
             self.kept_order.remove(&(seqnum, command));
+            let Some((_, payload)) = self.kept.remove(&command) else {
+                continue;
+            };
             self.kept_bytes -= kept_relayed_size(&payload);
             let Some(proposal) = self.held.get(&command).map(|h| h.proposal.clone()) else {
                 continue;
@@ -6677,6 +6746,9 @@ impl Follower {
             (true, _) => Vec::new(),
             (false, Some(requires)) => requires,
             (false, None) => {
+                let Some(payload) = self.payload_as_row(&proposal.command) else {
+                    return effects;
+                };
                 let Some(barrier) = self.barrier_outside_frame(&mut effects) else {
                     return effects;
                 };
@@ -6684,9 +6756,7 @@ impl Follower {
                     .row_over_nothing(barrier, &proposal.command)
                     .into_iter()
                     .collect();
-                let payload = &self.history.payloads[&proposal.command];
-                updates
-                    .push(payload_write(&self.table, &proposal.command, payload).expect("bounded"));
+                updates.push(payload);
                 effects.push(Effect::Persist(PersistBatch {
                     barrier,
                     base: None,
@@ -6723,24 +6793,25 @@ impl Follower {
     /// The commands whose rows a batch of `command`, which depends on
     /// `deps`, writes too ([`RowsHere::unwritten`]), with those rows
     /// appended to `updates`. They are staged once the batch's barrier is
-    /// chosen ([`Follower::stage`]).
+    /// chosen ([`Follower::stage`]). None if one of them had no record: the
+    /// batch would write a command without what it names.
     fn unwritten(
         &self,
         command: CommandId,
         deps: &[CommandId],
         updates: &mut Vec<StoreUpdate>,
-    ) -> Vec<CommandId> {
+    ) -> Option<Vec<CommandId>> {
         let carried = self.rows().unwritten(command, deps);
         for d in &carried {
-            let record = self.table.record(d).expect("held");
+            let record = self.table.record(d)?;
             // The row before the payload (task-d121).
             updates.push(self.dependency_row(d, record));
             updates.extend(nothing_purge(d, record));
             if let Some(payload) = self.history.payloads.get(d) {
-                updates.push(payload_write(&self.table, d, payload).expect("bounded"));
+                updates.push(payload_write(&self.table, d, payload));
             }
         }
-        carried
+        Some(carried)
     }
 
     /// Stage under `barrier` the rows of a vote's batch
@@ -6761,11 +6832,6 @@ impl Follower {
         );
     }
 
-    /// The dependency row of `command` as `record` holds it. Every row of
-    /// a record's dependencies this follower writes is made here: a Sync's
-    /// installation and its demotions, a carried commit's rows, a stale
-    /// record's, a vote's and an adoption's, the rows a batch carries for
-    /// what it names, a window's, a submission's and a rebinding's.
     /// The dependency row a payload row of `command` goes after in the
     /// batch at `barrier`, staged there: the record the table holds, where
     /// a row written of it here, durable or in flight, is a decided
@@ -6798,8 +6864,23 @@ impl Follower {
         Some(row)
     }
 
+    /// The dependency row of `command` as `record` holds it. Every row of
+    /// a record's dependencies this follower writes is made here: a Sync's
+    /// installation and its demotions, a carried commit's rows, a stale
+    /// record's, a vote's and an adoption's, the rows a batch carries for
+    /// what it names, a window's, a submission's and a rebinding's.
     fn dependency_row(&self, command: &CommandId, record: &CommandRecord) -> StoreUpdate {
-        dependency_update(self.config.identity.epoch, command, record).expect("bounded")
+        fitting(dependency_update(
+            self.config.identity.epoch,
+            command,
+            record,
+        ))
+    }
+
+    /// The payload row of `command`, where its payload is held here.
+    fn payload_as_row(&self, command: &CommandId) -> Option<StoreUpdate> {
+        let payload = self.history.payloads.get(command)?;
+        Some(payload_write(&self.table, command, payload))
     }
 
     /// What a vote for `command` waits on for its payload row here
@@ -6846,12 +6927,7 @@ impl Follower {
         if sends.is_empty() {
             return Vec::new();
         }
-        let Some(outbox) = self.outbox.as_mut() else {
-            return Vec::new();
-        };
-        for send in sends {
-            outbox.publish(send);
-        }
+        publish_all(self.outbox.as_mut(), sends);
         self.release()
     }
 
@@ -6909,9 +6985,16 @@ impl Follower {
                 return effects;
             }
             for command in ready {
-                let held = self.held.remove(&command).expect("ready");
+                let held = self.held.remove(&command);
                 self.unkeep(&command);
                 self.note_lacking(command);
+                // Ready, so held; and only a numbered proposal is held.
+                let Some((held, seqnum)) = held.and_then(|h| {
+                    let seqnum = h.proposal.seqnum?;
+                    Some((h, seqnum))
+                }) else {
+                    continue;
+                };
                 match adoption::adopt(
                     &mut self.table,
                     &mut self.history,
@@ -6936,7 +7019,9 @@ impl Follower {
                 // marker's batch demotes, and its own row follows that
                 // batch, so the table must not be demoted under it.
                 self.sync_demoted.retain(|c| *c != command);
-                let record = self.table.record(&command).expect("adopted").clone();
+                let Some(record) = self.table.record(&command).cloned() else {
+                    continue;
+                };
                 let admission = record.payload.unwrap_or_else(|| admission_digest(None, 0));
                 let mut updates = alloc::vec![self.dependency_row(&command, &record)];
                 updates.extend(nothing_purge(&command, &record));
@@ -6948,10 +7033,12 @@ impl Follower {
                 if self.payload_row(&command).is_none()
                     && let Some(payload) = self.history.payloads.get(&command)
                 {
-                    updates.push(payload_write(&self.table, &command, payload).expect("bounded"));
+                    updates.push(payload_write(&self.table, &command, payload));
                     payload_written = true;
                 }
-                let carried = self.unwritten(command, &record.deps, &mut updates);
+                let Some(carried) = self.unwritten(command, &record.deps, &mut updates) else {
+                    return effects;
+                };
                 // Within a frame, the frame's batch, sized by the rows just
                 // gathered (step 2b); otherwise a batch of its own.
                 let barrier = if self.taking_frame {
@@ -6959,11 +7046,10 @@ impl Follower {
                 } else {
                     self.allocate()
                 };
-                self.history.adopted.take(
-                    command,
-                    held.proposal.seqnum.expect("numbered, or not held"),
-                    barrier,
-                );
+                let Some(barrier) = barrier else {
+                    return effects;
+                };
+                self.history.adopted.take(command, seqnum, barrier);
                 self.touch_learning(command);
                 self.note_lacking(command);
                 self.stage(barrier, (command, record, payload_written), &carried);
@@ -6979,23 +7065,27 @@ impl Follower {
                     command,
                     vote: Vote::Slow(ack.clone()),
                 };
-                if self.taking_frame {
-                    let batch = self.frame_batch.as_mut().expect("opened");
-                    batch.bytes += updates.iter().map(row_bytes).sum::<usize>();
-                    batch.updates.extend(updates);
-                    match self.pending.get_mut(&barrier) {
-                        Some(Pending::Adoptions(adoptions)) => adoptions.push(deferred),
-                        _ => unreachable!("a frame's batch is pending as its adoptions"),
+                // Within a frame, `frame_barrier` left the batch of this
+                // barrier open, and closing it writes these rows. A batch of
+                // its own is written here only for a barrier that no open
+                // batch has, so none is written twice.
+                let open = self.frame_batch.as_mut();
+                match open.filter(|batch| batch.barrier == barrier) {
+                    Some(batch) => {
+                        batch.bytes += updates.iter().map(row_bytes).sum::<usize>();
+                        batch.updates.extend(updates);
+                        batch.adoptions.push(deferred);
+                        self.frame_adoptions = self.frame_adoptions.saturating_add(1);
                     }
-                    self.frame_adoptions = self.frame_adoptions.saturating_add(1);
-                } else {
-                    effects.push(Effect::Persist(PersistBatch {
-                        barrier,
-                        base: None,
-                        updates,
-                    }));
-                    self.pending.insert(barrier, Pending::Adoption(command));
-                    self.deferred.insert(barrier, deferred);
+                    None => {
+                        effects.push(Effect::Persist(PersistBatch {
+                            barrier,
+                            base: None,
+                            updates,
+                        }));
+                        self.pending.insert(barrier, Pending::Adoption(command));
+                        self.deferred.insert(barrier, deferred);
+                    }
                 }
                 self.publish_to_leader_and_frontend(
                     command,
@@ -7023,8 +7113,9 @@ impl Follower {
             if matches!(event, StorageEvent::Failed { .. }) {
                 held.failed = true;
             }
-            if held.barriers.is_empty() {
-                let held = self.sync_behind_rows.take().expect("held");
+            if held.barriers.is_empty()
+                && let Some(held) = self.sync_behind_rows.take()
+            {
                 if held.failed {
                     self.rejections
                         .push(FollowerRejection::CommitRowsNotDurable(
@@ -7057,8 +7148,8 @@ impl Follower {
                 .promises_in_flight()
                 .iter()
                 .any(|p| p.ballot.compare_same_epoch(&ballot) == Some(core::cmp::Ordering::Greater))
+                && let Some((leader, decision)) = self.sync_behind_promise.take()
             {
-                let (leader, decision) = self.sync_behind_promise.take().expect("held");
                 out.extend(self.on_sync(leader, decision));
             }
         }
@@ -7161,12 +7252,8 @@ impl Follower {
         // one of the pending vote or adoption batches: the new ballot
         // becomes this replica's only when that row is a fact.
         if let Some(barrier) = event.barrier()
-            && self
-                .sync_barrier
-                .as_ref()
-                .is_some_and(|(b, _)| *b == barrier)
+            && let Some((_, decision)) = self.sync_barrier.take_if(|(b, _)| *b == barrier)
         {
-            let (_, decision) = self.sync_barrier.take().expect("checked");
             let mut out = match event {
                 StorageEvent::JournalDurable { journal_seq, .. } => {
                     // The demotions are durable with the marker, whether or
@@ -7797,13 +7884,15 @@ impl Follower {
             payload.clone(),
         );
         self.note_lacking(command);
-        let barrier = self.allocate();
+        let Some(barrier) = self.allocate() else {
+            return Vec::new();
+        };
         self.durable_payloads.push(barrier, command);
         let mut updates: Vec<StoreUpdate> = self
             .row_over_nothing(barrier, &command)
             .into_iter()
             .collect();
-        updates.push(payload_write(&self.table, &command, &payload).expect("bounded"));
+        updates.push(payload_write(&self.table, &command, &payload));
         let mut effects = alloc::vec![Effect::Persist(PersistBatch {
             barrier,
             base: None,
@@ -7856,17 +7945,20 @@ impl Follower {
             let _ = set.add(Vote::Fast(held.proposal.clone()));
             self.history.votes.insert(command, set);
         }
-        let record = self.table.record(&command).expect("rebound").clone();
+        let Some(record) = self.table.record(&command).cloned() else {
+            return Vec::new();
+        };
         let row = self.dependency_row(&command, &record);
-        let barrier = self.allocate();
+        let Some(barrier) = self.allocate() else {
+            return Vec::new();
+        };
         // The row first: a store refuses a payload put while the record
         // it holds is a decided nothing (task-d121), and a rebind may be
         // over one.
-        let mut updates = alloc::vec![
-            row,
-            payload_write(&self.table, &command, &payload).expect("bounded")
-        ];
-        let carried = self.unwritten(command, &record.deps, &mut updates);
+        let mut updates = alloc::vec![row, payload_write(&self.table, &command, &payload)];
+        let Some(carried) = self.unwritten(command, &record.deps, &mut updates) else {
+            return Vec::new();
+        };
         let mut effects = alloc::vec![Effect::Persist(PersistBatch {
             barrier,
             base: None,
@@ -7903,7 +7995,9 @@ impl Follower {
         if self.table.forgotten(&command) {
             return Vec::new();
         }
-        if let Err(e) = self.votes_of(command).add(vote) {
+        self.start_votes(command);
+        let added = self.history.votes.get_mut(&command).map(|v| v.add(vote));
+        if let Some(Err(e)) = added {
             // Nothing was counted, so there is nothing new to learn: a
             // refusal costs the lookup that found it (task-d49).
             self.rejections.push(FollowerRejection::Vote(e));
