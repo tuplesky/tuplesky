@@ -33,19 +33,18 @@ broadcast use laws;
 /// One is adopted, with its member's order, when that
 /// order is consistent with everything the
 /// leader is known to have ordered: every adopted command conflicting
-/// with `c` precedes it in the member's dependency closure with the
-/// leader's path (a learned command the leader ordered after `c` would
-/// have carried `c` as an accepted dependency, so `c` would not be a
-/// candidate), and every unadopted command in that closure is itself a
-/// candidate. Anything else proves the member's path differs from the
-/// leader's, so no fast decision was possible and the command is
-/// re-proposed.
+/// with `c` precedes it in the member's order (a learned command the leader
+/// ordered after `c` would have carried `c` as an accepted dependency, so
+/// `c` would not be a candidate), and `c` does not follow itself. Anything
+/// else proves that the member's order was not the leader's, so no fast
+/// decision was possible and the command is re-proposed.
 ///
-/// A command no ballot decided that `c`'s own dependencies reach is the
-/// exception (task-d33): the selection re-proposes it, after the recovered
-/// order, and `c` after it, so it may stand in `c`'s closure, and `c` is
-/// ordered after every adopted command that waits on no re-proposal. So is
-/// a command the member no longer holds, which it executed and retired.
+/// A command no ballot decided that `c`'s own dependencies reach says
+/// nothing against `c` (task-d33): the selection re-proposes it, after the
+/// recovered order, and `c` after it. Nor does what the member's records
+/// name behind a command the selection holds: such a record can be of an
+/// earlier proposal of that command, released since or taken again from a
+/// client's retry, and the leader never ordered by it (task-d148).
 ///
 /// Each pass judges every candidate against the same set, and drops
 /// first the failing ones that follow no other failing candidate. A
@@ -92,7 +91,7 @@ pub(super) fn possible_fast_decisions(
         decreases kept@.len(),
     ))]
     loop {
-        let (failing, path_only) = orders.failing(&kept, decided, counts);
+        let failing = orders.failing(&kept, decided, counts);
         if failing.is_empty() {
             #[cfg(verus_keep_ghost)]
             proof! {
@@ -101,7 +100,7 @@ pub(super) fn possible_fast_decisions(
             return kept;
         }
         let dropped = orders.dropped_first(&kept, &failing, counts);
-        orders.count_dropped(&kept, &dropped, &path_only, decided, counts);
+        orders.count_dropped(&kept, &dropped, decided, counts);
         #[cfg(verus_keep_ghost)]
         proof! {
             lemma_fewer(kept@, dropped@);
@@ -463,71 +462,6 @@ enum Through {
     Selection,
     /// The commands of the selection that depend on it.
     Dependents,
-    /// The member's own record: its order, which a path digests.
-    ///
-    /// The walk stops at a command the selection holds decided (task-d78).
-    /// The member's record of such a command can be its own pre-acceptance,
-    /// which a leader synchronization since re-based its log past: the
-    /// record keeps the dependencies it was pre-accepted with, while the
-    /// decision ordered the command after others. What the record names
-    /// behind it was never in the leader's order before the candidate, so it
-    /// says nothing of the member's path for that. Walked through, it reached
-    /// a command no ballot decided and dropped a fast decision, which was
-    /// re-proposed under other dependencies (protocol_sim row 4, three
-    /// voters, seed 720, with half the acknowledgements to followers lost
-    /// and catch-up on). [`Through::Executed`] reads the same record the same
-    /// way for the order check (task-d71).
-    ///
-    /// Through a command the selection holds at ACCEPT, the walk follows
-    /// the acceptance's dependencies where the member's record of the
-    /// command carries the acceptance's path (task-d123). The walk reads
-    /// the member's records as evidence of the chain the candidate's path
-    /// digests, not of their dependency sets: a path digests a key's
-    /// synchronized digest chained with command identities, never
-    /// dependencies, and a member can hold the leader's path for a command
-    /// under dependencies of its own (task-d34). The acceptance is the
-    /// leader's order, since a ballot proposes a command once (Section 4.8,
-    /// condition 3). With the same path, the member's chain through the
-    /// command is the leader's, and what its record adds names the key's
-    /// latest command as the member then held it, kept on a command set
-    /// aside or never appended. The leader orders such a command after this
-    /// one or never (Section 4.7), and where before the candidate, the
-    /// candidate's own dependencies reach it through the selection
-    /// ([`Through::Awaited`]). Walked through, the record reached a
-    /// candidate the order check dropped, and dropped the one after it,
-    /// which a fast quorum had learned: it was re-proposed under other
-    /// dependencies (protocol_sim row 5, three voters, seed 771, with every
-    /// acknowledgement to followers lost; row 21, three voters, seed 469,
-    /// with three in four lost, catch-up off; both found with task-d121's
-    /// rule on, and both selections the same with it off). A record under
-    /// another path is the member's own order there, and is still walked.
-    ///
-    /// This rests on one conflict key per domain, which every machine
-    /// runs (`CONSERVATIVE_KEY`). Under a finer conflict predicate a
-    /// record's path can differ on a key the candidate does not share, and
-    /// the check must be re-derived per key (`known_gap_` in
-    /// `tests/model.rs`).
-    ///
-    /// A record a Sync demoted is walked like any other: the path check
-    /// passes the demoted command itself, and reads what its record
-    /// names behind it. The selection can also hold that command at ACCEPT
-    /// under the demoted path, where a plain acceptance kept the path of
-    /// the demoted record it was taken over. The walk then follows the
-    /// acceptance's dependencies, not the record's, and that is the
-    /// intended reading:
-    /// - A demoted record is "a pre-acceptance of an earlier ballot, and no
-    ///   order the source ballot's leader gave" ([`Through::Behind`]), which
-    ///   is why that walk does not go through it.
-    /// - An acceptance's dependencies are an order a ballot's leader gave,
-    ///   whatever path it kept, since a ballot proposes a command once
-    ///   (Section 4.8, condition 3).
-    /// - Read through the acceptance, the walk can only keep more. A wrong
-    ///   keep is caught by the order and cycle checks the candidate still
-    ///   passes; a wrong drop is not.
-    ///
-    /// Pinned by
-    /// `an_acceptance_and_a_record_both_demoted_are_read_through_the_acceptance`.
-    Member(usize),
     /// The member's own record, but through what the selection holds, the
     /// dependencies the selection gives it. It is what the member's order
     /// says the selection executes before a command. The member's record
@@ -536,8 +470,7 @@ enum Through {
     /// the order it gives never executes (task-d33, protocol_sim row 10,
     /// five voters, seed 67): read through it, an adopted command passed as
     /// ordered before the candidate while the selection ordered both after
-    /// the same command. The member's own order stays the evidence of its
-    /// path ([`Through::Member`]).
+    /// the same command.
     ///
     /// Past the selection's entries, a member's record is followed only
     /// where it is an order the selection executes: one at ACCEPT or
@@ -559,21 +492,8 @@ enum Through {
     /// ballot, and no order the source ballot's leader gave. A fast decision
     /// at the source counted the leader's record of the candidate, and the
     /// leader ordered the demoted command by its own re-proposal of it, so
-    /// what the demoted record names was never part of that decision. The
-    /// path check passes the demoted command itself, while
-    /// [`Through::Member`] still walks what its record names behind it.
+    /// what the demoted record names was never part of that decision.
     Behind(usize),
-}
-
-/// What [`Orders::judge`] says of a candidate.
-#[cfg_attr(verus_keep_ghost, verus_verify)]
-struct Verdict {
-    /// Every entry goes with the member's order of the candidate.
-    ordered: bool,
-    /// Everything the member's path digests may have been decided.
-    path: bool,
-    /// The selection would order the candidate after itself.
-    cycle: bool,
 }
 
 /// What the order checks read.
@@ -595,8 +515,7 @@ struct Orders<'a> {
 
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 impl<'a> Orders<'a> {
-    /// The candidates of `kept` that fail a check, and those of them that
-    /// fail the path check alone (task-d123's counts).
+    /// The candidates of `kept` that fail a check.
     #[cfg_attr(verus_keep_ghost, verus_spec(r =>
         requires
             self.inv(),
@@ -604,18 +523,16 @@ impl<'a> Orders<'a> {
             btree_set_inv(kept),
             kept@.subset_of(self.on().candidates.dom()),
         ensures
-            btree_set_inv(&r.0),
-            btree_set_inv(&r.1),
-            self.on().fails(decided, kept@, r.0@),
+            btree_set_inv(&r),
+            self.on().fails(decided, kept@, r@),
     ))]
     fn failing(
         &self,
         kept: &BTreeSet<CommandId>,
         decided: &impl CandidateDecisions,
         counts: &impl Checks,
-    ) -> (BTreeSet<CommandId>, BTreeSet<CommandId>) {
+    ) -> BTreeSet<CommandId> {
         let mut failing: BTreeSet<CommandId> = BTreeSet::new();
-        let mut path_only: BTreeSet<CommandId> = BTreeSet::new();
         // The last re-proposal each waits on, found once a pass.
         let mut last: Option<BTreeMap<CommandId, CommandId>> = None;
         let listed = self.fast.candidates.iter();
@@ -630,7 +547,6 @@ impl<'a> Orders<'a> {
                 self.on().told_by(decided),
                 btree_set_inv(kept),
                 btree_set_inv(&failing),
-                btree_set_inv(&path_only),
                 self.found_last(kept@, last),
                 failing@.subset_of(kept@),
                 forall|c: CommandId| #[trigger]
@@ -651,16 +567,11 @@ impl<'a> Orders<'a> {
                 continue;
             }
             let member = self.fast.reporters[*at];
-            let verdict = self.judge(kept, c, e, member, &mut last, decided, counts);
-            if verdict.ordered && verdict.path && !verdict.cycle {
-                continue;
-            }
-            failing.insert(*c);
-            if verdict.ordered && !verdict.cycle {
-                path_only.insert(*c);
+            if !self.passes(kept, c, e, member, &mut last, decided, counts) {
+                failing.insert(*c);
             }
         }
-        (failing, path_only)
+        failing
     }
 
     /// The failing candidates to drop first: those that follow no other, or
@@ -762,13 +673,11 @@ impl<'a> Orders<'a> {
         requires
             self.inv(),
             btree_set_inv(kept),
-            btree_set_inv(path_only),
     ))]
     fn count_dropped(
         &self,
         kept: &BTreeSet<CommandId>,
         dropped: &[CommandId],
-        path_only: &BTreeSet<CommandId>,
         decided: &impl CandidateDecisions,
         counts: &impl Checks,
     ) {
@@ -776,7 +685,6 @@ impl<'a> Orders<'a> {
             invariant
                 self.inv(),
                 btree_set_inv(kept),
-                btree_set_inv(path_only),
         ))]
         for c in dropped {
             let Some((e, at)) = self.fast.candidates.get(c) else {
@@ -804,39 +712,7 @@ impl<'a> Orders<'a> {
                 }
             }
             counts.dropped(unreported, undecided);
-            if path_only.contains(c) {
-                counts.dropped_on_its_path(self.reads_another_path(member, e, counts));
-            }
         }
-    }
-
-    /// Whether the member's order of the candidate `e` reads its own record
-    /// of a command the selection holds at ACCEPT under another path: the
-    /// record it still walks by the member's dependencies.
-    #[cfg_attr(verus_keep_ghost, verus_spec(
-        requires
-            self.inv(),
-            member < self.on().records.len(),
-    ))]
-    fn reads_another_path(&self, member: usize, e: &ReportEntry, counts: &impl Checks) -> bool {
-        let none = BTreeSet::new();
-        let walked = self.reached(&none, Through::Member(member), &e.deps, counts);
-        #[cfg_attr(verus_keep_ghost, verus_spec(iter =>
-            invariant
-                self.inv(),
-                member < self.on().records.len(),
-        ))]
-        for d in walked.iter() {
-            if let Some(selected) = self.entries.get(d) {
-                match self.record(member, d, counts) {
-                    Some(own) if selected.phase != Phase::Commit && selected.path != own.path => {
-                        return true;
-                    }
-                    _ => {}
-                }
-            }
-        }
-        false
     }
 
     /// Whether some report has a record of `c`.
@@ -862,8 +738,8 @@ impl<'a> Orders<'a> {
         false
     }
 
-    /// Checks the candidate `c`, which the member of the report `member`
-    /// holds as `e`, against the selection with `kept`.
+    /// Whether the candidate `c`, which the member of the report `member`
+    /// holds as `e`, passes against the selection with `kept`.
     #[expect(
         clippy::too_many_arguments,
         reason = "the candidate, what it is checked against, and what is counted"
@@ -880,11 +756,11 @@ impl<'a> Orders<'a> {
             member < self.on().records.len(),
         ensures
             self.found_last(kept@, *final(last)),
-            self.on().before(kept@, *c, *c) ==> r.cycle,
-            self.on().passes(decided, kept@, *c, true) ==> r.ordered && r.path && !r.cycle,
-            r.ordered && r.path && !r.cycle ==> self.on().passes(decided, kept@, *c, false),
+            self.on().before(kept@, *c, *c) ==> !r,
+            self.on().passes(decided, kept@, *c, true) ==> r,
+            r ==> self.on().passes(decided, kept@, *c, false),
     ))]
-    fn judge(
+    fn passes(
         &self,
         kept: &BTreeSet<CommandId>,
         c: &CommandId,
@@ -893,7 +769,7 @@ impl<'a> Orders<'a> {
         last: &mut Option<BTreeMap<CommandId, CommandId>>,
         decided: &impl CandidateDecisions,
         counts: &impl Checks,
-    ) -> Verdict {
+    ) -> bool {
         // What `c`'s own dependencies reach through what the selection
         // keeps. A command the selection orders after `c` that is also
         // before it is a cycle no decision holds, so `c` was not decided
@@ -917,17 +793,12 @@ impl<'a> Orders<'a> {
                 assert(awaited@ =~= Set::empty());
             }
         }
-        let path = self.accounted_for(kept, member, e, &awaited, counts);
         let ordered = if awaited.is_empty() {
             self.after_the_entries(kept, c, e, member, decided, counts)
         } else {
             self.beside_the_reproposals(kept, c, e, &before, last, counts)
         };
-        Verdict {
-            ordered,
-            path,
-            cycle: before.contains(c),
-        }
+        ordered && !before.contains(c)
     }
 
     /// The commands no ballot decided that the candidate `e` follows, which
@@ -980,83 +851,6 @@ impl<'a> Orders<'a> {
             }
         }
         awaited
-    }
-
-    /// Whether everything the member's path for the candidate `e` digests may
-    /// have been decided.
-    ///
-    /// Nor does a dependency no ballot decided say otherwise (task-d33). The
-    /// leader proposes the candidate with the dependencies it knows, decided
-    /// or not, and a fast quorum decides it with them: a command
-    /// the source leader re-proposed and a Sync demoted, or one
-    /// only the leader accepted, can be named by a fast decision
-    /// while it is still undecided. This selection re-proposes it
-    /// and, when the candidate's dependencies reach it (`awaited`), orders
-    /// the candidate after it (task-d34). Requiring its whole closure to be
-    /// decided dropped such a candidate, and re-proposed it under other
-    /// dependencies than the ones it was learned with.
-    ///
-    /// Nor one the member no longer holds (task-d33, row 12,
-    /// three voters, seed 9). A member at the source ballot has
-    /// released nothing -- only a later Sync releases -- and a
-    /// pre-acceptance names only commands it held with a payload,
-    /// so the member executed it and retired it past the window
-    /// its report names. What it executed precedes the candidate.
-    #[cfg_attr(verus_keep_ghost, verus_spec(r =>
-        requires
-            self.inv(),
-            btree_set_inv(kept),
-            member < self.on().records.len(),
-            btree_set_inv(awaited),
-            forall|d: CommandId| #[trigger] awaited@.contains(d) <==> self.on().awaited_by(kept@, member as int, e.deps@, d),
-        ensures
-            r <==> forall|d: CommandId| #[trigger]
-                reachable(self.on().member(member as int), e.deps@, d)
-                    ==> self.on().accounts_for(kept@, member as int, e.deps@, d),
-    ))]
-    fn accounted_for(
-        &self,
-        kept: &BTreeSet<CommandId>,
-        member: usize,
-        e: &ReportEntry,
-        awaited: &BTreeSet<CommandId>,
-        counts: &impl Checks,
-    ) -> bool {
-        let walked = self.reached(kept, Through::Member(member), &e.deps, counts);
-        #[cfg_attr(verus_keep_ghost, verus_spec(iter =>
-            invariant
-                iter.seq().unref().to_set() == walked@,
-                self.inv(),
-                btree_set_inv(kept),
-                btree_set_inv(awaited),
-                member < self.on().records.len(),
-                forall|d: CommandId|
-                    #![trigger walked@.contains(d)]
-                    #![trigger reachable(self.on().member(member as int), e.deps@, d)]
-                    walked@.contains(d)
-                        <==> reachable(self.on().member(member as int), e.deps@, d),
-                forall|d: CommandId| #[trigger] awaited@.contains(d)
-                    <==> self.on().awaited_by(kept@, member as int, e.deps@, d),
-                forall|d: CommandId| #[trigger]
-                    iter.seq().unref().take(iter.index()).to_set().contains(d)
-                        ==> self.on().accounts_for(kept@, member as int, e.deps@, d),
-                iter.index() == iter.seq().len()
-                    ==> iter.seq().unref().take(iter.index()).to_set() == walked@,
-        ))]
-        for d in walked.iter() {
-            #[cfg(verus_keep_ghost)]
-            proof! {
-                lemma_read_next(iter.seq().unref(), iter.index());
-            }
-            if self.selects(kept, d) || awaited.contains(d) {
-                continue;
-            }
-            match self.record(member, d, counts) {
-                Some(own) if own.path != demoted_path() => return false,
-                _ => {}
-            }
-        }
-        true
     }
 
     /// Whether the member's order put every entry before the candidate `c`
@@ -1687,14 +1481,6 @@ impl<'a> Orders<'a> {
                     None
                 }
             }
-            Through::Member(member) => match self.record(member, c, counts) {
-                None => None,
-                Some(own) => match self.entries.get(c) {
-                    Some(entry) if entry.phase == Phase::Commit => None,
-                    Some(entry) if entry.path == own.path => Some(&entry.deps),
-                    _ => Some(&own.deps),
-                },
-            },
             Through::Executed(member) => match self.entries.get(c) {
                 Some(entry) => Some(&entry.deps),
                 None => match self.record(member, c, counts) {

@@ -14994,10 +14994,9 @@ fn task_d147_with_the_executor_gone_the_survivors_lead() {
 /// With node 0 lost, nodes 1 and 2 report the model test's shape
 /// (`a_fast_decision_after_a_command_accepted_past_its_members_record_is_kept`),
 /// and node 2's selection keeps `x` after `f`, with `f` at ACCEPT after
-/// `b`, and re-proposes `e`, with task-d121's rule on or off. Without
-/// task-d123's arm in the path check's walk, the walk reads node 1's
-/// record of `f` through to `e`, which the order check drops, and
-/// node 2's selection re-proposes `x`.
+/// `b`, and re-proposes `e`, with task-d121's rule on or off. Read through
+/// node 1's own record of `f`, which names `e`, that selection re-proposed
+/// `x`.
 #[test]
 fn task_d123_a_fast_decision_after_an_acceptance_past_the_members_record_is_kept() {
     for rules in RULES {
@@ -15139,5 +15138,138 @@ fn task_d123_a_fast_decision_after_an_acceptance_past_the_members_record_is_kept
         let pure = select(&quorum(b1), &reports).unwrap();
         assert_eq!(pure.entries[&x].deps, vec![f]);
         assert!(pure.reproposed.contains(&e));
+    }
+}
+
+/// task-d148, found by task-d142's model of the whole system, on five voters.
+/// Commands `y`, `p`, `z` and `c` share a key, and their identities sort so.
+/// - Ballot 0's leader proposes `y`, then `p`, to node 2 alone. Node 2 adopts
+///   `y`, and gets no payload for `p`. The leader is lost.
+/// - Node 1 wins ballot 1 from nodes 3 and 4, which hold neither. Node 2 takes
+///   `p`'s payload after its promise, so it pre-accepts `p` after `y`. The
+///   Sync, which names neither, releases `y` and demotes `p`. Node 2's log of
+///   the key still digests `y` (design Section 4.4).
+/// - The clients present `y` and `p` again, and node 1 decides both with nodes
+///   3 and 4. It proposes `c` after `p`, and node 2, whose log is `y`, `p`
+///   again, acknowledges `c` with the leader's path and dependencies: `c` is
+///   decided fast. Node 2's record of `p` is still the demoted one, after
+///   `y`.
+/// - `z` and then `y` reach node 2 again, so it holds `y` after `z`.
+///
+/// Node 4 then campaigns, and reads node 2's report. `p` is an entry, held at
+/// ACCEPT by nodes 3 and 4. Read through node 2's stale record of it, `c`
+/// followed `y` and, through that, `z`, which no ballot decided: `c` was
+/// proposed again, after `z`, while node 1 had executed `y`, `p`, `c`.
+#[test]
+fn a_fast_decision_after_a_command_its_voter_took_twice_is_kept() {
+    // Identities in the order that the re-proposals would take.
+    let mut names = Cluster::with_voters(1, 32, 5);
+    let mut seqs: Vec<(CommandId, u64)> = (1..=4)
+        .map(|seq| (names.admit_at(seq, 1, &[]), seq))
+        .collect();
+    seqs.sort_unstable();
+    let [ys, ps, zs, cs] = [seqs[0].1, seqs[1].1, seqs[2].1, seqs[3].1];
+
+    let mut cluster = Cluster::with_voters(1, 32, 5);
+    let all: Vec<(u8, u8)> = (0..5).flat_map(|a| (0..5).map(move |b| (a, b))).collect();
+    cluster.no_fetch = (0..5).collect();
+    // Ballot 0: only r2 hears r0's proposal of y, and r0 is lost.
+    cluster.cut = all.iter().copied().filter(|p| *p != (0, 2)).collect();
+    let y = cluster.admit_at(ys, 1, &[2, 0]);
+    cluster.settle();
+    // ... and that of p, without its payload.
+    let p = cluster.admit_at(ps, 1, &[0]);
+    cluster.settle();
+    let payload = match cluster.nodes[0].role.as_ref().unwrap() {
+        Role::Leader(l) => l.payload(&p).unwrap().clone(),
+        Role::Follower(_) => unreachable!(),
+    };
+    assert_eq!(
+        cluster.nodes[2].follower().table().phase_of(&y),
+        Some(Phase::Accept)
+    );
+    cluster.crash(0);
+
+    // Ballot 1: r1 wins it from r3 and r4, which hold nothing.
+    let apart = |a: u8| all.iter().copied().filter(move |(f, t)| *f == a || *t == a);
+    cluster.cut = apart(2).collect();
+    let b1 = ballot(1, 1);
+    cluster.campaign(1, b1);
+    cluster.settle();
+    assert!(matches!(cluster.nodes[1].role, Some(Role::Leader(_))));
+    // r2 promises it, takes a submission of p, and then its Sync.
+    let effects = cluster.nodes[2].step(peer_event(
+        r(1),
+        ProtocolMessage::NewLeader {
+            ballot: b1,
+            executed: ExecutionPosition::ZERO,
+            store: coord_types::ids::StoreInstanceId([0; 16]),
+        },
+    ));
+    cluster.handle(2, effects);
+    let effects = cluster.nodes[2].step(peer_event(
+        r(0),
+        ProtocolMessage::PayloadResponse {
+            command: p,
+            payload,
+        },
+    ));
+    cluster.handle(2, effects);
+    let sync = sync_rows(&cluster.nodes[3].storage).pop().unwrap();
+    assert_eq!((sync.ballot, sync.entries.len()), (b1, 0));
+    let effects = cluster.nodes[2].step(peer_event(r(1), ProtocolMessage::Sync(sync)));
+    cluster.handle(2, effects);
+    assert_eq!(cluster.nodes[2].follower().quorum().ballot(), b1);
+    assert_eq!(cluster.nodes[2].follower().table().phase_of(&y), None);
+    assert_eq!(
+        cluster.nodes[2].follower().table().phase_of(&p),
+        Some(Phase::PreAccept)
+    );
+
+    // The clients present y and p again, and r1, r3 and r4 decide them.
+    // r3 and r4 don't hear that they did.
+    cluster.drop_committed = vec![(1, 3), (1, 4)];
+    for seq in [ys, ps] {
+        cluster.admit_at(seq, 1, &[1, 3, 4]);
+        cluster.settle();
+    }
+    // c is decided fast by r1, r2 and r3.
+    cluster.cut = vec![(1, 2)];
+    cluster.drop_proposals = vec![(1, 3), (1, 4)];
+    let c = cluster.admit_at(cs, 1, &[1, 2, 3]);
+    cluster.settle();
+    assert_eq!(cluster.nodes[1].executed, [y, p, c]);
+    // z and y reach r2.
+    let z = cluster.admit_at(zs, 1, &[2]);
+    cluster.admit_at(ys, 1, &[2]);
+    cluster.crash(1);
+
+    let next = ballot(2, 4);
+    for reporters in [[2, 3, 4], [3, 2, 4], [4, 3, 2]] {
+        let reports: Vec<_> = reporters
+            .iter()
+            .map(|i| cluster.nodes[*i].follower().report(next))
+            .collect();
+        let held = |c: &CommandId| {
+            let report = reports.iter().find(|report| report.replica == r(2))?;
+            report.entries.iter().find(|e| e.command == *c)
+        };
+        assert_eq!(held(&p).map(|e| e.deps.clone()), Some(vec![y]));
+        assert_eq!(held(&y).map(|e| e.deps.clone()), Some(vec![z]));
+        let decision = coord_consensus::select(&quorum_among(next, 5), &reports).unwrap();
+        assert_eq!(
+            decision.entries.get(&c).map(|e| (e.phase, e.deps.clone())),
+            Some((Phase::Accept, vec![p])),
+            "reproposed {:?}",
+            decision.reproposed
+        );
+    }
+    cluster.cut = Vec::new();
+    cluster.drop_proposals = Vec::new();
+    cluster.no_fetch = Vec::new();
+    cluster.campaign(4, next);
+    cluster.settle_resending(3);
+    for i in 2..5 {
+        assert_eq!(cluster.nodes[i].executed, [y, p, c, z], "r{i}");
     }
 }

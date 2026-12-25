@@ -4130,12 +4130,11 @@ fn kept_payloads_are_taken_when_a_promise_row_fails_with_nothing_left_to_execute
     assert_eq!(f.kept_relayed(), (0, 0));
 }
 
-/// The possible-fast rule's path check rests on one conflict key per
-/// domain (design Section 4.9, task-d123): requests on different logical
-/// keys still conflict, under `CONSERVATIVE_KEY` alone. A machine that
-/// derived finer keys would make the check unsound (the `known_gap_`
-/// model test in `tests/model.rs`), so this fails first, and the check
-/// must be re-derived per key before it is changed.
+/// The possible-fast rule is argued for one conflict key per domain
+/// (design Section 4.9): requests on different logical keys still
+/// conflict, under `CONSERVATIVE_KEY` alone. A machine that derived finer
+/// keys fails here first, and the rule must be argued per key before that
+/// changes.
 #[test]
 fn every_command_a_follower_initializes_conflicts_under_the_one_conservative_key() {
     let mut f = booted(1);

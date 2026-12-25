@@ -762,9 +762,11 @@ fn possible_fast_decisions_are_recovered_from_the_fixed_fast_set() {
         &summarize(&decision)
     );
 
-    // An adopted command the member ordered after a candidate, or reached
-    // through a different path, proves the member's order is not the
-    // leader's: no fast decision was possible, both are re-proposed.
+    // What the member's own record of an adopted command names behind it
+    // is not what the leader ordered before the candidate after it: c3,
+    // which c1, adopted and conflicting, does not follow, is re-proposed,
+    // and c2, which may have been decided fast after c1, is kept
+    // (task-d148).
     let inconsistent = vec![
         report_for(
             1,
@@ -783,10 +785,11 @@ fn possible_fast_decisions_are_recovered_from_the_fixed_fast_set() {
     let decision = select(&cfg, &inconsistent).unwrap();
     assert_eq!(
         decision.entries.keys().copied().collect::<Vec<_>>(),
-        vec![c1]
+        vec![c1, c2]
     );
     assert_eq!(decision.entries[&c1].deps, vec![]);
-    assert_eq!(decision.reproposed, BTreeSet::from([c2, c3]));
+    assert_eq!(decision.entries[&c2].deps, vec![c1]);
+    assert_eq!(decision.reproposed, BTreeSet::from([c3]));
     assert_eq!(
         inconsistent_scenario.outcome.as_ref().unwrap(),
         &summarize(&decision)
@@ -2251,15 +2254,6 @@ impl<'a> Board<'a> {
         })
     }
 
-    fn member(&self, m: usize, c: &CommandId) -> Option<Vec<CommandId>> {
-        let own = self.records[m].get(c)?;
-        match self.entries.get(c) {
-            Some(e) if e.phase == Phase::Commit => None,
-            Some(e) if e.path == own.path => Some(e.deps.clone()),
-            _ => Some(own.deps.clone()),
-        }
-    }
-
     fn executed(&self, kept: &Kept, m: usize, c: &CommandId) -> Option<Vec<CommandId>> {
         if let Some(e) = self.entries.get(c) {
             return Some(e.deps.clone());
@@ -2338,18 +2332,7 @@ impl<'a> Board<'a> {
                     before.contains(a) || last.is_none() || last != self.waits_last(kept, c)
                 }
         };
-        let accounted_for = |d: &CommandId| {
-            selected(d)
-                || awaits.contains(d)
-                || self.records[m]
-                    .get(d)
-                    .is_none_or(|own| own.path == coord_consensus::graph::demoted_path())
-        };
-        !before.contains(c)
-            && self.entries.keys().all(agrees)
-            && Self::reach(&e.deps, |d| self.member(m, d))
-                .iter()
-                .all(accounted_for)
+        !before.contains(c) && self.entries.keys().all(agrees)
     }
 
     /// `Board::drops`: what a pass over `kept` drops.
@@ -2661,10 +2644,11 @@ fn a_fast_decision_after_a_command_committed_past_its_members_record_is_kept() {
 /// candidate the order check drops, since f, adopted and conflicting, is
 /// not before it. The member's closure of x went through r1's record of
 /// f to e, so x was dropped after it and re-proposed under other
-/// dependencies than the ones it was learned with. r1's record of f
-/// carries the path the leader accepted f under, and its dependencies are
-/// its own: the walk follows the acceptance's. Under another path, r1's
-/// record is its own order of f, and x is re-proposed as before.
+/// dependencies than the ones it was learned with. What r1's record of f
+/// names behind it is r1's own, and no evidence of what the leader ordered
+/// before x: x is kept, whichever path that record carries. A record under
+/// another path can be of an earlier proposal of f, by a leader before
+/// this one, and x decided fast after f all the same (task-d148).
 #[test]
 fn a_fast_decision_after_a_command_accepted_past_its_members_record_is_kept() {
     let cfg = config(3, 2, &[2, 0], 1);
@@ -2712,14 +2696,16 @@ fn a_fast_decision_after_a_command_accepted_past_its_members_record_is_kept() {
     let mut other_path = reports;
     other_path[1].entries[1].path = Digest32([8; 32]);
     let decision = select(&cfg, &other_path).unwrap();
+    assert_never_dropped(&cfg, &other_path, &Executed(Vec::new()), &decision, &[x]);
     assert_eq!(
         decision.entries.get(&f).map(|e| (e.phase, e.deps.clone())),
         Some((Phase::Accept, vec![b]))
     );
-    assert!(
-        decision.reproposed.contains(&x),
-        "kept {:?}",
-        decision.entries.get(&x)
+    assert_eq!(
+        decision.entries.get(&x).map(|e| e.deps.clone()),
+        Some(vec![f]),
+        "reproposed {:?}",
+        decision.reproposed
     );
 }
 
@@ -2727,9 +2713,9 @@ fn a_fast_decision_after_a_command_accepted_past_its_members_record_is_kept() {
 /// record of f carries the path the leader accepted f under, with its
 /// own dependency z, a record a Sync demoted, which names u, a
 /// pre-acceptance no ballot decided. The order check drops u, which f,
-/// adopted and conflicting, is not before. Walked through r1's record
-/// of f, x's path check reached u through z and dropped x, which the
-/// leader decided fast after f. Through the acceptance, it reaches b.
+/// adopted and conflicting, is not before. Reading r1's record of f, the
+/// selection reached u through z and dropped x, which the leader decided
+/// fast after f.
 #[test]
 fn a_fast_decision_after_an_acceptance_whose_record_names_a_demoted_command_is_kept() {
     let cfg = config(3, 2, &[2, 0], 1);
@@ -2777,14 +2763,12 @@ fn a_fast_decision_after_an_acceptance_whose_record_names_a_demoted_command_is_k
 }
 
 /// task-d123 review: an acceptance and the member's record of it that
-/// both carry the demoted path. The walk follows the acceptance's
-/// dependencies, an order a ballot's leader gave (see `closure` in
-/// `recovery.rs`), and x is kept; e, which only the
-/// member's demoted record names, is re-proposed. With the acceptance
-/// under a path of its own, the member's record is walked, reaches e,
-/// and x is re-proposed after it.
+/// both carry the demoted path. x, after the acceptance, is kept; e, which
+/// only the member's demoted record names, is re-proposed. So it is with
+/// the acceptance under a path of its own (task-d148): that a Sync demoted
+/// the record says that it is of an earlier ballot.
 #[test]
-fn an_acceptance_and_a_record_both_demoted_are_read_through_the_acceptance() {
+fn a_fast_decision_after_an_acceptance_whose_record_is_demoted_is_kept() {
     let cfg = config(3, 2, &[2, 0], 1);
     let (b, e, f, x) = (cmd(1), cmd(2), cmd(3), cmd(4));
     let demoted = coord_consensus::demoted_path();
@@ -2819,22 +2803,24 @@ fn an_acceptance_and_a_record_both_demoted_are_read_through_the_acceptance() {
                 ],
             ),
         ];
-        select(&cfg, &reports).unwrap()
+        let decision = select(&cfg, &reports).unwrap();
+        assert_never_dropped(&cfg, &reports, &Executed(Vec::new()), &decision, &[x]);
+        decision
     };
-    let both = run(demoted);
-    assert_eq!(
-        both.entries.get(&x).map(|e| (e.phase, e.deps.clone())),
-        Some((Phase::Accept, vec![f])),
-        "reproposed {:?}",
-        both.reproposed
-    );
-    assert!(both.reproposed.contains(&e), "{:?}", both.reproposed);
-    let other = run(Digest32([6; 32]));
-    assert!(
-        other.reproposed.contains(&x),
-        "entries {:?}",
-        other.entries.get(&x)
-    );
+    for path in [demoted, Digest32([6; 32])] {
+        let decision = run(path);
+        assert_eq!(
+            decision.entries.get(&x).map(|e| (e.phase, e.deps.clone())),
+            Some((Phase::Accept, vec![f])),
+            "reproposed {:?}",
+            decision.reproposed
+        );
+        assert!(
+            decision.reproposed.contains(&e),
+            "{:?}",
+            decision.reproposed
+        );
+    }
 }
 
 /// task-d123's still-drops control (#312 verdict, test 2): the seed 771
@@ -2842,7 +2828,7 @@ fn an_acceptance_and_a_record_both_demoted_are_read_through_the_acceptance() {
 /// that r1 never held and x's dependencies don't reach. The leader
 /// would have ordered g before x had g come first, and g names nothing
 /// of x, so no fast quorum decided x with these dependencies: the order
-/// check drops it, whatever the path check reads through f.
+/// check drops it.
 #[test]
 fn a_candidate_behind_an_adopted_command_it_does_not_follow_is_still_reproposed() {
     let cfg = config(3, 2, &[2, 0], 1);
@@ -2886,10 +2872,8 @@ fn a_candidate_behind_an_adopted_command_it_does_not_follow_is_still_reproposed(
 /// task-d123, the question-1 shape (#312 verdict, test 3): r1's record of
 /// f, under the path the leader accepted f with, names e, its own
 /// dependency, and the leader ordered e between f and x: x was decided
-/// fast after e. Following the acceptance, x's path check no longer
-/// reads e through f, and reaches it through x's own dependencies, as an
-/// entry the selection holds, a candidate it keeps, or a re-proposal x
-/// waits on. x is kept after e in each.
+/// fast after e. e is an entry the selection holds, a candidate it keeps,
+/// or a re-proposal x waits on. x is kept after e in each.
 #[test]
 fn a_fast_decision_after_a_command_the_member_named_before_the_acceptance_is_kept() {
     let cfg = config(3, 2, &[2, 0], 1);
@@ -2976,20 +2960,15 @@ fn a_fast_decision_after_a_command_the_member_named_before_the_acceptance_is_kep
     assert!(decision.reproposed.contains(&e));
 }
 
-/// task-d123's premise, one conflict key per domain (#312 verdict, test
-/// 7): a known gap, kept as it stands. Under a finer conflict predicate,
-/// x writes key a alone, and f both a and k. r1 pre-accepted o, on k
-/// alone, before f, so its record of f names o and carries a path that
-/// differs from the acceptance's on k, while its chain on a, the only
-/// key x's path digests, is the leader's: the leader decided x fast
-/// after f. The path check walks r1's record of f, under another path,
-/// to o, which the order check drops, and drops x after it. Every
-/// machine today runs one key (`CONSERVATIVE_KEY`), where a record under
-/// another path is the member's own order; with more keys the check
-/// must be re-derived per key. When it is, x is kept and this test
-/// changes with it.
+/// Two conflict keys (#312 verdict, test 7): x writes key a alone, and f
+/// both a and k. r1 pre-accepted o, on k alone, before f, so its record of
+/// f names o and carries a path that differs from the acceptance's on k,
+/// while its chain on a, the only key x's path digests, is the leader's:
+/// the leader decided x fast after f. The selection read r1's record of f
+/// to o, which the order check drops, and dropped x after it, until it
+/// stopped asking what such a record names (task-d148).
 #[test]
-fn known_gap_a_fast_decision_after_an_acceptance_another_key_re_based_is_reproposed() {
+fn a_fast_decision_after_an_acceptance_another_key_re_based_is_kept() {
     let cfg = config(3, 2, &[2, 0], 1);
     let (b, o, f, x) = (cmd(1), cmd(2), cmd(3), cmd(4));
     let keyed =
@@ -3028,16 +3007,17 @@ fn known_gap_a_fast_decision_after_an_acceptance_another_key_re_based_is_repropo
         ),
     ];
     let decision = select(&cfg, &reports).unwrap();
+    assert_never_dropped(&cfg, &reports, &Executed(Vec::new()), &decision, &[x]);
     assert_eq!(
         decision.entries.get(&f).map(|e| (e.phase, e.deps.clone())),
         Some((Phase::Accept, vec![b]))
     );
     assert!(decision.reproposed.contains(&o));
-    // The gap: x, decided fast, is re-proposed.
-    assert!(
-        decision.reproposed.contains(&x),
-        "kept {:?}",
-        decision.entries.get(&x)
+    assert_eq!(
+        decision.entries.get(&x).map(|e| (e.phase, e.deps.clone())),
+        Some((Phase::Accept, vec![f])),
+        "reproposed {:?}",
+        decision.reproposed
     );
 }
 
@@ -3501,8 +3481,8 @@ fn arrangements<T: Clone>(items: &[T]) -> Vec<Vec<T>> {
 /// adoption at r1 or r2. Every selection made from such reports keeps
 /// every decided command with r0's dependencies. Some of these states are
 /// task-d123's: a fast decision kept through a command r2 holds accepted
-/// whose record at r1 has r0's path and other dependencies. Without
-/// task-d123's arm in the path check's walk, the first such state fails:
+/// whose record at r1 has r0's path and other dependencies. Read through
+/// r1's own record of such a command, the first of them failed:
 /// r0 orders c0, c1, c2; r1 takes c2's proposal, relayed, then c0's and
 /// c1's payloads, so it pre-accepts c0 after c2 under r0's path, and c1
 /// after c0, which r0 learns fast; r2 adopts c0. c1 is re-proposed.
