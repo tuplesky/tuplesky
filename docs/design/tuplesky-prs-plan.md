@@ -3102,7 +3102,7 @@ The bounded harness also checks `is_durable` against the set of `JournalDurable`
 - **A failed release kept its marks.** A walk that failed at a later result dropped the earlier ones and left them marked, so no retry released them and the leader held back their final results. It now marks only what it returns, and the leader walks again from where it was. Found in review (#435).
 - **Left to the leader, for Ring 2.** That the proposals a release walks are its unexecuted ones in order, and that it calls committed only what is (`theorem_released_with_its_prefix`).
 - **Size.** 1,460 lines of proof for 609 lines of code, 2.4 to 1. 243 lines beside them are left for Ring 2.
-- **What the source paid.** `ReleaseGate::release`, `EvidenceStore` and `Learner::established` each hand their decision to a function of its own.
+- **What the source paid.** `ReleaseGate::release` (`release_prefix` now), `EvidenceStore` and `Learner::established` each hand their decision to a function of its own.
 
 **V2d, floors, handoffs and the journal's frontiers (Dec 22).**
 - **S6.** Of any number of voters: one floor is certified at a position, a majority's answers reach the highest one, a transition is sealed or cancelled and not both, and a configuration has one terminal state. The floor's bounded test checks three to five voters.
@@ -3163,7 +3163,7 @@ Another 1,266 lines in the same files, 19%, are not proved and don't need to be:
 **Prerequisites:** task-d45, task-d128, task-d138.  
 **Design:** None.
 
-**Implement:** From TIP-0002 V3a (#382). Ring 2 is `commands.rs`, `leader.rs` and `follower.rs`: 10,342 lines at 04260e0. `commands.rs` goes first (decided at task-d138's re-plan gate); then the parts of the leader and the follower that a frame decision keeps: forgetting, restart, catch-up and campaigns, each its own PR (the owner's choice, Dec 23). The change of leader goes next, which a frame leaves alone too (the owner's choice, Dec 24). The rest of both, proposing and voting, waits for what those measure, the owner's word, and task-d115's step-4 decision or a choice not to wait for it. If the batching rule's step 5 goes ahead, the frames' flagged suffix gets its own refinement proof, with Section 11.7's mixed-version takeover tests.
+**Implement:** From TIP-0002 V3a (#382). Ring 2 is `commands.rs`, `leader.rs` and `follower.rs`: 10,342 lines at 04260e0. `commands.rs` goes first (decided at task-d138's re-plan gate); then the parts of the leader and the follower that a frame decision keeps: forgetting, restart, catch-up and campaigns, each its own PR (the owner's choice, Dec 23). The change of leader goes next, which a frame leaves alone too (the owner's choice, Dec 24). The rest of both, proposing and voting, goes next without waiting for task-d115's step-4 decision (the owner's choice, Dec 24), in four parts: the leader's proposals and its commit frontier; a follower's adoption; the rows and batches that an acknowledgement rests on; and what becomes of a submission. If a frame is chosen later, its part needs a proof of its own. If the batching rule's step 5 goes ahead, the frames' flagged suffix gets its own refinement proof, with Section 11.7's mixed-version takeover tests.
 - **On slabs.** The tables proved are task-d128's `CommandSlab` and `LedgerSlab`.
 - **What it proves.** `CommandTable` keeps `CONSERVATIVE_KEY`'s chains across `reclaim`. The leader and the follower establish the facts about a replica that `H(reports)` needs. S8: a command is forgotten only once its execution group is durable (`position <= D`). S8 is stated against task-d27's trim of history and of the execution ordinals (task-d131 is folded into it), as it stands when this starts.
 - **The panic sites.** Ring 2's 88 `.unwrap()` and `.expect(` calls, and `follower.rs`'s two `unreachable!(`, are proved unreachable or rewritten.
@@ -3214,6 +3214,34 @@ Another 1,266 lines in the same files, 19%, are not proved and don't need to be:
 - **A released command could take another's retry key along.** If two commands came under one retry key, dropping the one that was presented first unbound the key from the other. It now stays bound.
 - **The plan takes one pass over the entries**, where it took one for each command proposed again: 4 ms instead of 240 ms for a selection of 1,600 entries. On 200,000 random selections it is the plan that it was.
 - **Size.** 5,591 lines of proof for 916 lines of code, 6.1 to one.
+
+**The leader's proposals (Dec 24).** What a leader proposed, with the indexes over it, is in `leader/proposals.rs`, and the walk that releases results is in `leader/release.rs`.
+- **One number is one proposal**, in a ballot, whatever is retried or forgotten in between.
+- **The commit frontier** covers only commands that are decided here, and every proposal of them that is still kept is durable. It never goes back. A read that waits for the proposals before it sees all of them.
+- **A released result follows only decided proposals**, and the walk that releases them never has to start over.
+- **One fix.** A batch that the store rejected is presented again under the same number. Its facts came from the command's record, and a command that a new leader took over at COMMIT can execute and be retired while its batch is in flight. The proposal then went out again naming no facts. They now come from the proposal, and a test has the case.
+- **Size.** 1,771 lines of proof for 307 lines of code, 5.8 to one. 73 more lines of the files have no proof.
+
+**A follower's adoption (Dec 24).** What a follower holds of its leader's proposals, when it adopts one and what it commits up to the leader's frontier are in `follower/adoption.rs`.
+- **What it commits, the leader had committed**, after the dependencies and by the facts that the leader proposed. This holds over a whole ballot, whatever order the messages come in.
+- **No held proposal is overlooked**, if the table notes each change that one waits for. A proposal is held only where it can be adopted later.
+- **One fix.** An adoption counted as durable once any batch with an adoption of the same command was. A batch of the ballot before could still be in flight when the command was adopted again, and the frontier then committed it here before its own row was on disk. The leader had committed it, so nothing was decided wrongly. Only the adoption's own batch counts now.
+- **A seed moved.** The pinned seed 2135 of task-d121 no longer reaches its moment with that fix. Seed 5156 reaches it with and without, and the two tests use it now.
+- **A second fix, from the review.** A voter that decided a command stops when its leader proposes the opposite: nothing instead of facts, or facts instead of nothing. Once the command had executed and the table had retired it, a duplicate proposal was answered like the first one as long as the adoption was still kept. It stops now, and a test has the case.
+- **Size.** 1,530 lines of proof for 317 lines of code, 4.8 to one. 25 more lines of the file have no proof.
+
+**What an acknowledgement rests on (Dec 24).** Which rows a vote claims and which batches it waits for are in `follower/durability.rs`, whom a proposal reaches before its batch is durable and what a leader commits are in `leader/voting.rs`, and the learning pass in `learner.rs` has a contract too.
+- **Every row that an acknowledgement claims is durable when it leaves**: its command's, and those of all that comes before it by the rows here, up to a command whose payload this replica lacks. That needs a journal that takes batches in order and fails what is behind a failure, as `coordd`'s does.
+- **A leader commits nothing over a proposal that isn't durable**, and a proposal that leaves early decides nothing where it arrives.
+- **One gap closed.** A payload that comes for a command already initialized is written in a batch of its own. An acknowledgement of a later command that depends on it didn't wait for that batch. It does now, and a test has the case. The journal takes batches in order, so `coordd` could not lose the one and keep the other. If such a batch fails, every acknowledgement that waited for it is forgotten here, and the leader's next proposal is answered afresh.
+- **Another beside it.** A follower of the fast set whose adoption failed answered the leader's next proposals with its kept fast vote alone, or not at all, so a leader that learns from adoptions waited for ever. `coordd` goes on after a failed append that held no execution, so it could be met. The proposal is adopted again now, unless this boot kept the adoption and nothing that it waits for failed.
+- **Size.** 2,399 lines of proof for 474 lines of code, 5.1 to one. 41 more lines of the learner have no proof.
+
+**A submission (Dec 24).** What a submission is to a leader or a follower, first, again or under other facts, and what becomes of a payload sent for a command, are in `submission.rs`. The two roles had the same decisions written twice.
+- **What a replica says of a submission is so**: that it is a duplicate, that its command is held under other facts, that another command has its key.
+- **A command is initialized here once**, unless a Sync released it. The payload held is always of the facts of its record, which can change below COMMIT, and of those it was decided under once it is decided.
+- **One fix.** A follower that started again with a command's record and no payload row took any payload sent for that command, also one of a presentation under other facts, and would have executed the command so. It now takes only the payload of the record's facts, or one that replaces them for a selection or a proposal that names it. No way is known for `coordd` to leave such a record. A test has the case.
+- **Size.** 899 lines of proof for 235 lines of code, 3.8 to one.
 
 **Review boundary:** Ring 2. No change to messages or rows, nor to what the machines emit beyond the fixes above.
 

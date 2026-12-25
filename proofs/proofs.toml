@@ -38,7 +38,7 @@ measured = [
     { file = "crates/coord-consensus/src/feature/proof.rs" },
     { file = "crates/coord-consensus/src/replay.rs", unproved = ["EvidenceStore"] },
     { file = "crates/coord-consensus/src/replay/proof.rs" },
-    { file = "crates/coord-consensus/src/speculation.rs", unproved = ["ReleaseGate"] },
+    { file = "crates/coord-consensus/src/speculation.rs" },
     { file = "crates/coord-consensus/src/speculation/proof.rs" },
     { file = "crates/coord-consensus/src/learner.rs" },
     { file = "crates/coord-consensus/src/learner/proof.rs" },
@@ -69,8 +69,23 @@ measured = [
     { file = "crates/coord-consensus/src/forgetting/proof.rs" },
     { file = "crates/coord-consensus/src/leader/history.rs", unproved = [] },
     { file = "crates/coord-consensus/src/leader/history/proof.rs" },
+    { file = "crates/coord-consensus/src/leader/proposals.rs" },
+    { file = "crates/coord-consensus/src/leader/proposals/proof.rs" },
+    { file = "crates/coord-consensus/src/submission.rs" },
+    { file = "crates/coord-consensus/src/submission/proof.rs" },
+    { file = "crates/coord-consensus/src/submission/proof/facts.rs" },
+    { file = "crates/coord-consensus/src/leader/voting.rs" },
+    { file = "crates/coord-consensus/src/leader/voting/proof.rs" },
+    { file = "crates/coord-consensus/src/leader/release.rs" },
+    { file = "crates/coord-consensus/src/leader/release/proof.rs" },
     { file = "crates/coord-consensus/src/follower/history.rs", unproved = [] },
     { file = "crates/coord-consensus/src/follower/history/proof.rs" },
+    { file = "crates/coord-consensus/src/follower/adoption.rs" },
+    { file = "crates/coord-consensus/src/follower/adoption/proof.rs" },
+    { file = "crates/coord-consensus/src/follower/adoption/proof/ballot.rs" },
+    { file = "crates/coord-consensus/src/follower/durability.rs" },
+    { file = "crates/coord-consensus/src/follower/durability/proof.rs" },
+    { file = "crates/coord-consensus/src/follower/durability/proof/leaving.rs" },
     { file = "crates/coord-consensus/src/follower/restart.rs", unproved = [] },
     { file = "crates/coord-consensus/src/follower/restart/proof.rs" },
     { file = "crates/coord-consensus/src/nothing.rs" },
@@ -1176,7 +1191,7 @@ old = """
         }
 """
 new = ""
-fails = ["speculation::release"]
+fails = ["speculation::release_prefix"]
 
 [[mutant]]
 name = "speculation-released-past-a-gap"
@@ -1193,7 +1208,7 @@ new = """
             continue;
         }
 """
-fails = ["speculation::release"]
+fails = ["speculation::release_prefix"]
 
 [[mutant]]
 name = "speculation-failure-keeps-marks"
@@ -1202,7 +1217,7 @@ crate = "coord-consensus"
 file = "speculation.rs"
 old = "                unmark(speculation, &out);\n"
 new = ""
-fails = ["speculation::release"]
+fails = ["speculation::release_prefix"]
 
 [[mutant]]
 name = "speculation-released-as-final"
@@ -1211,7 +1226,7 @@ crate = "coord-consensus"
 file = "speculation.rs"
 old = "ReleasedResult::from_gate(established, response, true)"
 new = "ReleasedResult::from_gate(established, response, false)"
-fails = ["speculation::release"]
+fails = ["speculation::release_prefix"]
 
 [[mutant]]
 name = "speculation-released-past-no-outcome"
@@ -1228,7 +1243,7 @@ new = """
             continue;
         };
 """
-fails = ["speculation::release"]
+fails = ["speculation::release_prefix"]
 
 [[mutant]]
 name = "speculation-release-stops-early"
@@ -1245,7 +1260,7 @@ new = """
             return Ok(out);
         }
 """
-fails = ["speculation::release"]
+fails = ["speculation::release_prefix"]
 
 [[mutant]]
 name = "speculation-released-twice"
@@ -1258,7 +1273,7 @@ old = """
         }
 """
 new = ""
-fails = ["speculation::release"]
+fails = ["speculation::release_prefix"]
 
 [[mutant]]
 name = "speculation-released-twice-at-once"
@@ -1281,7 +1296,7 @@ new = """
         })?;
         out.push(ReleasedResult::from_gate(again, t.response.clone(), true));
 """
-fails = ["speculation::release"]
+fails = ["speculation::release_prefix"]
 
 [[mutant]]
 name = "speculation-released-outcome-replaced"
@@ -1303,7 +1318,7 @@ crate = "coord-consensus"
 file = "speculation.rs"
 old = "        speculation.released.insert(c);\n"
 new = ""
-fails = ["speculation::release"]
+fails = ["speculation::release_prefix"]
 
 [[mutant]]
 name = "speculation-digest-not-compared"
@@ -2802,14 +2817,7 @@ name = "released-keeps-its-adoption"
 what = "a released command stays adopted"
 crate = "coord-consensus"
 file = "follower/install.rs"
-old = """
-    drop_adoption(
-        &mut history.adopted,
-        &mut history.adopted_lacking,
-        &mut history.frontier_ready,
-        command,
-    );
-"""
+old = "    drop_adoption(&mut history.adopted, &mut history.adopted_lacking, command);\n"
 new = ""
 fails = ["follower::install::drop_undecided"]
 
@@ -5133,14 +5141,7 @@ name = "follower-forget-keeps-the-adoption"
 what = "a forgotten command stays adopted"
 crate = "coord-consensus"
 file = "follower/history.rs"
-old = """
-        drop_adoption(
-            &mut self.adopted,
-            &mut self.adopted_lacking,
-            &mut self.frontier_ready,
-            command,
-        );
-"""
+old = "        drop_adoption(&mut self.adopted, &mut self.adopted_lacking, command);\n"
 new = ""
 fails = ["follower::history::History::forget_one"]
 
@@ -5148,10 +5149,10 @@ fails = ["follower::history::History::forget_one"]
 name = "follower-forget-keeps-the-frontier"
 what = "a forgotten adoption stays in the index of what may commit"
 crate = "coord-consensus"
-file = "follower/history.rs"
-old = "        ready.remove(&(seqnum, command));\n"
+file = "follower/adoption.rs"
+old = "                self.ready.remove(&(seqnum, *command));\n"
 new = ""
-fails = ["follower::history::drop_adoption"]
+fails = ["follower::adoption::Adoptions::forget"]
 
 [[mutant]]
 name = "follower-forget-no-second-look"
@@ -5245,10 +5246,10 @@ fails = ["follower::history::History::forget"]
 name = "follower-sweep-keeps-adoptions"
 what = "a sweep keeps the adoptions of forgotten commands"
 crate = "coord-consensus"
-file = "follower/history.rs"
-old = "        keep_unforgotten_indexed(&mut self.adopted, table);\n"
+file = "follower/adoption.rs"
+old = "        keep_unforgotten_indexed(&mut self.by_command, table);\n"
 new = ""
-fails = ["follower::history::History::sweep"]
+fails = ["follower::adoption::Adoptions::sweep"]
 
 [[mutant]]
 name = "follower-nothing-lacks-a-payload"
@@ -5371,12 +5372,686 @@ new = "        paths: Vec::new(),"
 fails = ["follower::restart::copied_entry"]
 
 [[mutant]]
+name = "adoption-durable-by-another-batch"
+what = "an adoption counts as durable once an earlier one of the same command is"
+crate = "coord-consensus"
+file = "follower/adoption.rs"
+old = "                Some(waits) => *waits == barrier,\n"
+new = "                Some(_) => true,\n"
+fails = ["follower::adoption::Adoptions::written"]
+
+[[mutant]]
+name = "adoption-durable-and-not-offered"
+what = "the frontier never sees an adoption that became durable"
+crate = "coord-consensus"
+file = "follower/adoption.rs"
+old = "            self.ready.insert((seqnum, command));\n"
+new = ""
+fails = ["follower::adoption::Adoptions::written"]
+
+[[mutant]]
+name = "adoption-again-keeps-the-old-number"
+what = "a command adopted again is still offered to the frontier under its old number"
+crate = "coord-consensus"
+file = "follower/adoption.rs"
+old = """
+        self.forget(&command);
+        self.by_command.insert(command, adoption);
+"""
+new = "        self.by_command.insert(command, adoption);\n"
+fails = ["follower::adoption::Adoptions::enter"]
+
+[[mutant]]
+name = "adoption-sweep-keeps-the-index"
+what = "a sweep leaves forgotten commands offered to the frontier"
+crate = "coord-consensus"
+file = "follower/adoption.rs"
+old = "        keep_naming(&mut self.ready, &self.by_command);\n"
+new = ""
+fails = ["follower::adoption::Adoptions::sweep"]
+
+[[mutant]]
+name = "adoption-due-before-durable"
+what = "an adoption counts as due before its batch is durable"
+crate = "coord-consensus"
+file = "follower/adoption.rs"
+old = "                Some(seqnum) => adoption.waits.is_none() && seqnum <= through,\n"
+new = "                Some(seqnum) => seqnum <= through,\n"
+fails = ["follower::adoption::Adoptions::is_due"]
+
+[[mutant]]
+name = "frontier-commits-one-past"
+what = "the frontier commits the adoption just past it"
+crate = "coord-consensus"
+file = "follower/adoption.rs"
+old = "            if key.0 > through {\n"
+new = "            if key.0 > through && key.0 - through > 1 {\n"
+fails = ["follower::adoption::Adoptions::due"]
+
+[[mutant]]
+name = "frontier-commits-one-less"
+what = "the frontier leaves out the adoption it ends at"
+crate = "coord-consensus"
+file = "follower/adoption.rs"
+old = "            if key.0 > through {\n"
+new = "            if key.0 >= through {\n"
+fails = ["follower::adoption::Adoptions::due"]
+
+[[mutant]]
+name = "frontier-drops-the-uncommitted"
+what = "an adoption that cannot commit yet is not looked at again"
+crate = "coord-consensus"
+file = "follower/adoption.rs"
+old = """
+            if passed {
+                self.ready"""
+new = """
+            if passed || progressed {
+                self.ready"""
+fails = ["follower::adoption::Adoptions::commit_through"]
+
+[[mutant]]
+name = "frontier-commit-goes-unsaid"
+what = "a commit from the frontier is not reported, so nothing executes it"
+crate = "coord-consensus"
+file = "follower/adoption.rs"
+old = "                    progressed = true;\n"
+new = ""
+fails = ["follower::adoption::Adoptions::commit_through"]
+
+[[mutant]]
+name = "nothing-awaits-a-rebind"
+what = "the proposal of a nothing waits for facts to replace"
+crate = "coord-consensus"
+file = "follower/adoption.rs"
+old = """
+    if is_nothing(&proposal.admission) {
+        return false;
+    }
+"""
+new = ""
+fails = ["follower::adoption::awaits_rebind"]
+
+[[mutant]]
+name = "rebind-of-the-decided"
+what = "a proposal under other facts waits to replace those of a decided command"
+crate = "coord-consensus"
+file = "follower/adoption.rs"
+old = "        Some(record) if record.phase < Phase::Commit => match"
+new = "        Some(record) if record.phase <= Phase::Commit => match"
+fails = ["follower::adoption::awaits_rebind"]
+
+[[mutant]]
+name = "adopted-without-its-payload"
+what = "a proposal is adopted with the admission digest alone (task-d90)"
+crate = "coord-consensus"
+file = "follower/adoption.rs"
+old = """
+            || awaits_rebind(table, proposal)
+            || !payloads.contains_key(&command)
+"""
+new = "            || awaits_rebind(table, proposal)\n"
+fails = ["follower::adoption::blocker"]
+
+[[mutant]]
+name = "adopted-over-the-unaccepted"
+what = "a proposal is adopted over a dependency that is not accepted here"
+crate = "coord-consensus"
+file = "follower/adoption.rs"
+old = "        if !has_reached(table, d, Phase::Accept) {"
+new = "        if !has_reached(table, d, Phase::PreAccept) {"
+fails = ["follower::adoption::blocker"]
+
+[[mutant]]
+name = "held-waits-on-nothing"
+what = "a held proposal that cannot be adopted is not looked at again"
+crate = "coord-consensus"
+file = "follower/adoption.rs"
+old = "                Some(on) => waiting.wait(on, *command),\n"
+new = "                Some(_) => {}\n"
+fails = ["follower::adoption::ready"]
+
+[[mutant]]
+name = "held-check-dropped"
+what = "a proposal held since the last look is not looked at"
+crate = "coord-consensus"
+file = "follower/adoption.rs"
+old = "    add_all(check, &mut looked);\n"
+new = ""
+fails = ["follower::adoption::ready"]
+
+[[mutant]]
+name = "adopted-under-other-facts"
+what = "a proposal is adopted over facts that this replica acknowledged"
+crate = "coord-consensus"
+file = "follower/adoption.rs"
+old = """
+            if accepted != proposal.admission {
+                return Taken"""
+new = """
+            if accepted != proposal.admission && replaced {
+                return Taken"""
+fails = ["follower::adoption::adopt"]
+
+[[mutant]]
+name = "adopted-off-the-leaders-log"
+what = "an adopted command does not take the leader's place in the order of its keys (task-d34)"
+crate = "coord-consensus"
+file = "follower/adoption.rs"
+old = "        table.record_leader_path(command, number, Some(proposal.ballot), &proposal.paths);\n"
+new = ""
+fails = ["follower::adoption::adopt"]
+
+[[mutant]]
+name = "nothing-replaces-and-is-not-adopted"
+what = "a nothing replaces what is held, and its order is then refused"
+crate = "coord-consensus"
+file = "follower/adoption.rs"
+old = """
+    if !table.accepts(&command, &proposal.deps) {
+        return Taken::Waits;
+    }
+    let mut replaced"""
+new = "    let mut replaced"
+fails = ["follower::adoption::adopt"]
+
+[[mutant]]
+name = "adopted-again-once-decided"
+what = "a proposal takes a decided command back to ACCEPT"
+crate = "coord-consensus"
+file = "follower/adoption.rs"
+old = """
+    if !has_reached(table, &command, Phase::Commit) {
+        let deps"""
+new = """
+    if !has_reached(table, &command, Phase::Executed) {
+        let deps"""
+fails = ["follower::adoption::adopt"]
+
+[[mutant]]
+name = "arrival-replays-a-contradiction"
+what = "facts proposed for a command decided as nothing do not stop the replica"
+crate = "coord-consensus"
+file = "follower/adoption.rs"
+old = "            && (nothing || is_nothing(&accepted))\n"
+new = "            && nothing\n"
+fails = ["follower::adoption::arrive"]
+
+[[mutant]]
+name = "arrival-replays-a-retired-contradiction"
+what = "a duplicate proposal of nothing is answered as adopted, where the command was executed under facts and retired (Astra on #451)"
+crate = "coord-consensus"
+file = "follower/adoption.rs"
+old = "                if held != proposal.admission && (nothing || is_nothing(&held)) =>\n            {\n                Arrival::Contradicts(held)"
+new = "                if !known && held != proposal.admission && (nothing || is_nothing(&held)) =>\n            {\n                Arrival::Contradicts(held)"
+fails = ["follower::adoption::arrive"]
+
+[[mutant]]
+name = "arrival-replaces-an-acceptance"
+what = "facts that this replica acknowledged are replaced, where no Sync names the others"
+crate = "coord-consensus"
+file = "follower/adoption.rs"
+old = "                Some(Phase::Accept) => named,\n"
+new = "                Some(Phase::Accept) => true,\n"
+fails = ["follower::adoption::arrive"]
+
+[[mutant]]
+name = "arrival-refuses-another-presentation"
+what = "a proposal is refused where this replica took another presentation first"
+crate = "coord-consensus"
+file = "follower/adoption.rs"
+old = "                Some(Phase::PreAccept) => true,\n"
+new = "                Some(Phase::PreAccept) => named,\n"
+fails = ["follower::adoption::arrive"]
+
+[[mutant]]
+name = "arrival-answers-unread"
+what = "a proposal of a retired command is answered before the row it was executed under is read"
+crate = "coord-consensus"
+file = "follower/adoption.rs"
+old = "            RetiredFacts::Unread => Arrival::Unread,\n"
+new = "            RetiredFacts::Unread => Arrival::Decided,\n"
+fails = ["follower::adoption::arrive"]
+
+[[mutant]]
+name = "retired-with-a-record"
+what = "an executed command that still has its record counts as retired"
+crate = "coord-consensus"
+file = "follower/adoption.rs"
+old = "    table.record(command).is_none() && matches!"
+new = "    matches!"
+fails = ["follower::adoption::is_retired"]
+
+[[mutant]]
+name = "payload-row-unlisted"
+what = "a second batch that writes a payload row isn't listed for the command"
+crate = "coord-consensus"
+file = "follower/durability.rs"
+old = "                    barriers.push(barrier);\n"
+new = ""
+fails = ["follower::durability::PayloadsInFlight::push"]
+
+[[mutant]]
+name = "payload-row-still-in-flight"
+what = "a batch that landed stays listed as writing its commands' payload rows"
+crate = "coord-consensus"
+file = "follower/durability.rs"
+old = "                    drop_from(barriers, barrier);\n"
+new = ""
+fails = ["follower::durability::PayloadsInFlight::remove"]
+
+[[mutant]]
+name = "payload-served-too-early"
+what = "a payload row is served while a batch in flight writes it again"
+crate = "coord-consensus"
+file = "follower/durability.rs"
+old = "history.payloads.contains_key(command) && again.is_empty()"
+new = "history.payloads.contains_key(command)"
+fails = ["follower::durability::land"]
+
+[[mutant]]
+name = "payload-served-after-a-failure"
+what = "a payload row whose batch failed is served"
+crate = "coord-consensus"
+file = "follower/durability.rs"
+old = "    if durable {\n"
+new = "    if true {\n"
+fails = ["follower::durability::land"]
+
+[[mutant]]
+name = "payload-row-of-a-failed-batch"
+what = "a vote waits for a payload row in a batch that failed (task-d90)"
+crate = "coord-consensus"
+file = "follower/durability.rs"
+old = "            if !self.is_failed(barrier) {\n"
+new = "            if true {\n"
+fails = ["follower::durability::RowsHere::payload_row"]
+
+[[mutant]]
+name = "payload-row-of-nothing"
+what = "a nothing has no payload row, so no vote for it can leave (task-d121)"
+crate = "coord-consensus"
+file = "follower/durability.rs"
+old = "contains(command) || self.is_nothing(command) {"
+new = "contains(command) {"
+fails = ["follower::durability::RowsHere::payload_row"]
+
+[[mutant]]
+name = "row-current-under-other-facts"
+what = "a row of other facts counts as the record's"
+crate = "coord-consensus"
+file = "follower/durability.rs"
+old = "row.payload == record.payload && same_set"
+new = "same_set"
+fails = ["follower::durability::row_current"]
+
+[[mutant]]
+name = "carries-no-lost-payload"
+what = "a vote names a command whose payload row's batch failed, and doesn't write it again (seed 378)"
+crate = "coord-consensus"
+file = "follower/durability.rs"
+old = "\n            && self.payload_row(command).is_some()"
+new = ""
+fails = ["follower::durability::RowsHere::is_settled"]
+
+[[mutant]]
+name = "carries-no-lost-row"
+what = "a vote names a command whose row's batch failed, and doesn't write it again (seed 608)"
+crate = "coord-consensus"
+file = "follower/durability.rs"
+old = "\n            && !self.is_behind(command)"
+new = ""
+fails = ["follower::durability::RowsHere::is_settled"]
+
+[[mutant]]
+name = "carries-one-step"
+what = "what a carried command depends on isn't looked at"
+crate = "coord-consensus"
+file = "follower/durability.rs"
+old = "                stack.extend_from_slice(&record.deps);\n"
+new = ""
+fails = ["follower::durability::RowsHere::unwritten"]
+
+[[mutant]]
+name = "carries-what-it-has"
+what = "every command that a vote names is written again"
+crate = "coord-consensus"
+file = "follower/durability.rs"
+old = "if self.is_settled(&next) || !self.is_writable(&next) {"
+new = "if !self.is_writable(&next) {"
+fails = ["follower::durability::RowsHere::unwritten"]
+
+[[mutant]]
+name = "rests-on-no-payload-batch"
+what = "an acknowledgement leaves before a batch that writes payload rows alone"
+crate = "coord-consensus"
+file = "follower/durability.rs"
+old = "            if !ledger.is_outstanding(barrier) {\n                waits.push(*barrier);\n            }\n"
+new = ""
+fails = ["follower::durability::RowsHere::rests_on"]
+
+[[mutant]]
+name = "rests-on-no-window"
+what = "an acknowledgement leaves before the batch of a catch-up window"
+crate = "coord-consensus"
+file = "follower/durability.rs"
+old = "                waits.push(batch);\n"
+new = ""
+fails = ["follower::durability::RowsHere::rests_on"]
+
+[[mutant]]
+name = "stages-no-carried-row"
+what = "the rows a vote's batch carries aren't noted in the ledger"
+crate = "coord-consensus"
+file = "follower/durability.rs"
+old = "            ledger.stage(barrier, *named, copy);\n"
+new = ""
+fails = ["follower::durability::stage"]
+
+[[mutant]]
+name = "stages-no-carried-payload"
+what = "the payload rows a vote's batch carries aren't noted as in flight"
+crate = "coord-consensus"
+file = "follower/durability.rs"
+old = "        in_flight.push(barrier, *named);\n"
+new = ""
+fails = ["follower::durability::stage"]
+
+[[mutant]]
+name = "rows-due-undecided"
+what = "a record accepted only is written again apart from the vote that names it"
+crate = "coord-consensus"
+file = "follower/durability.rs"
+old = "phase >= Phase::Commit"
+new = "phase >= Phase::Accept"
+fails = ["follower::durability::rows_due"]
+
+[[mutant]]
+name = "window-durable-still-waits"
+what = "the batch of a window counts as in flight once it is durable"
+crate = "coord-consensus"
+file = "catch_up.rs"
+old = "if self.durable { None } else { self.batch }"
+new = "self.batch"
+fails = ["catch_up::CatchUp::writing"]
+
+[[mutant]]
+name = "outstanding-forgets-removals"
+what = "a batch that only removes rows counts as landed"
+crate = "coord-consensus"
+file = "summary.rs"
+old = "self.staged.contains_key(barrier) || self.removals.contains_key(barrier)"
+new = "self.staged.contains_key(barrier)"
+fails = ["summary::DurableLedger::is_outstanding"]
+
+[[mutant]]
+name = "learner-commits-the-ineligible"
+what = "a command that may not commit yet is committed"
+crate = "coord-consensus"
+file = "learner.rs"
+old = "                if !eligible(candidate) {\n                    continue;\n                }\n"
+new = ""
+fails = ["learner::Learner::commit_learned_where"]
+
+[[mutant]]
+name = "learner-says-fast"
+what = "what the slow predicate learned is noted as learned fast"
+crate = "coord-consensus"
+file = "learner.rs"
+old = "                    if matches!(by, LearnedBy::Fast) {\n"
+new = "                    if true {\n"
+fails = ["learner::Learner::commit_learned_where"]
+
+[[mutant]]
+name = "learner-stops-after-one-pass"
+what = "a command that a commit unblocked is left for the next pass"
+crate = "coord-consensus"
+file = "learner.rs"
+old = "            if !progressed {\n"
+new = "            if true {\n"
+fails = ["learner::Learner::commit_learned_where"]
+
+[[mutant]]
+name = "leader-commits-over-a-volatile-proposal"
+what = "a leader counts its own vote before the proposal's batch is durable (task-d89)"
+crate = "coord-consensus"
+file = "leader/voting.rs"
+old = "Some(proposal) => proposal.durable,"
+new = "Some(_proposal) => true,"
+fails = ["leader::voting::learn"]
+
+[[mutant]]
+name = "early-to-a-fast-quorum"
+what = "a proposal goes early to a follower that makes a fast quorum with the leader (task-d98)"
+crate = "coord-consensus"
+file = "leader/voting.rs"
+old = "1 + own < quorum.fast_size()"
+new = "own < quorum.fast_size()"
+fails = ["leader::voting::sends_early_to"]
+
+[[mutant]]
+name = "early-before-a-batch-is-durable"
+what = "a proposal goes early before any batch of the leadership is durable"
+crate = "coord-consensus"
+file = "leader/voting.rs"
+old = "    early.ready && holds"
+new = "    holds"
+fails = ["leader::voting::sends_early_to"]
+
+[[mutant]]
+name = "proposal-waits-for-nothing"
+what = "a proposal that may not go early doesn't wait for its batch"
+crate = "coord-consensus"
+file = "leader/voting.rs"
+old = "                alloc::vec![barrier]\n"
+new = "                Vec::new()\n"
+fails = ["leader::voting::proposal_sends"]
+
+[[mutant]]
+name = "submission-taken-over-a-nothing"
+what = "a submission of a command held as nothing is taken for a new one or a duplicate, not held back (task-d121)"
+crate = "coord-consensus"
+file = "submission.rs"
+old = "    if table.undecided_nothing(&command) {\n        return Presented::OverNothing;\n    }\n"
+new = ""
+fails = ["submission::present"]
+
+[[mutant]]
+name = "submission-of-a-decided-nothing-waits"
+what = "a submission of a command decided as nothing is not refused so"
+crate = "coord-consensus"
+file = "submission.rs"
+old = "    if table.decided_nothing(&command) {\n        return Presented::DecidedNothing;\n    }\n"
+new = ""
+fails = ["submission::present"]
+
+[[mutant]]
+name = "submission-tells-of-a-volatile-key"
+what = "the caller hears that another command has its key before that is durable (task-d22)"
+crate = "coord-consensus"
+file = "submission.rs"
+old = "durable: served.contains(bound),"
+new = "durable: true,"
+fails = ["submission::present"]
+
+[[mutant]]
+name = "submission-again-under-other-facts"
+what = "a submission under other facts is answered as a duplicate"
+crate = "coord-consensus"
+file = "submission.rs"
+old = "                if accepted == *facts {\n"
+new = "                if accepted == *facts || true {\n"
+fails = ["submission::present"]
+
+[[mutant]]
+name = "submission-of-a-retired-command-is-new"
+what = "a retired command whose key is unbound is taken again (task-d33)"
+crate = "coord-consensus"
+file = "submission.rs"
+old = "        None if table.retired(&command) => Presented::Gone,\n"
+new = ""
+fails = ["submission::present"]
+
+[[mutant]]
+name = "submission-of-a-lost-payload-is-again"
+what = "a submission is called a duplicate with no payload to compare its facts with"
+crate = "coord-consensus"
+file = "submission.rs"
+old = "            None => Presented::Gone,\n        },\n        None if"
+new = "            None => Presented::Again,\n        },\n        None if"
+fails = ["submission::present"]
+
+[[mutant]]
+name = "enter-ignores-the-reserve"
+what = "a command whose turn has come is held to the room for new admission (task-d71)"
+crate = "coord-consensus"
+file = "submission.rs"
+old = "RelayRoom::Reserve => table.initialize_in_reserve(command, facts, keys)"
+new = "RelayRoom::Reserve => table.initialize(command, facts, keys)"
+fails = ["submission::enter"]
+
+[[mutant]]
+name = "enter-leaves-the-payload"
+what = "a command is initialized and its payload is not held"
+crate = "coord-consensus"
+file = "submission.rs"
+old = "            bind(payloads, bindings, command, payload);\n            Entered::Took(made)"
+new = "            Entered::Took(made)"
+fails = ["submission::enter"]
+
+[[mutant]]
+name = "enter-again-leaves-the-key"
+what = "the key of a command initialized without its payload row stays unbound"
+crate = "coord-consensus"
+file = "submission.rs"
+old = "            bindings.insert(payload.retry_key, command);\n            if !payloads"
+new = "            if !payloads"
+fails = ["submission::enter"]
+
+[[mutant]]
+name = "enter-again-forgets-the-bare-key"
+what = "a key bound with no payload is not noted, and outlives its command"
+crate = "coord-consensus"
+file = "submission.rs"
+old = "                ledger.bound_bare(command, payload.retry_key);\n"
+new = ""
+fails = ["submission::enter"]
+
+[[mutant]]
+name = "bind-leaves-the-key"
+what = "a payload is held and its retry key is not bound"
+crate = "coord-consensus"
+file = "submission.rs"
+old = "    bindings.insert(payload.retry_key, command);\n    payloads.insert(command, payload);"
+new = "    payloads.insert(command, payload);"
+fails = ["submission::bind"]
+
+[[mutant]]
+name = "relayed-keeps-its-path"
+what = "a command that came with its proposal is evidence of a path it was never pre-accepted on (task-d102)"
+crate = "coord-consensus"
+file = "submission.rs"
+old = "    let _done = table.demote(&command);\n"
+new = ""
+fails = ["submission::enter_relayed"]
+
+[[mutant]]
+name = "relayed-leaves-the-payload"
+what = "a command that came with its proposal is initialized and its payload is not held"
+crate = "coord-consensus"
+file = "submission.rs"
+old = "    let _done = table.demote(&command);\n    bind(payloads, bindings, command, payload);\n"
+new = "    let _done = table.demote(&command);\n"
+fails = ["submission::enter_relayed"]
+
+[[mutant]]
+name = "payload-against-the-selection"
+what = "a payload under other facts than a selection names is taken (task-d14)"
+crate = "coord-consensus"
+file = "submission.rs"
+old = "            if *named != *facts {\n                return Transferred::Unwanted;\n            }\n            true\n"
+new = "            *named == *facts\n"
+fails = ["submission::transfer"]
+
+[[mutant]]
+name = "payload-of-a-released-command"
+what = "a payload is taken for a command that the Sync being written releases (task-d24)"
+crate = "coord-consensus"
+file = "submission.rs"
+old = "    if sought.releasing {\n        return Transferred::Unwanted;\n    }\n"
+new = ""
+fails = ["submission::transfer"]
+
+[[mutant]]
+name = "payload-under-other-facts-bound"
+what = "a payload is held beside a record of other facts (task-d139)"
+crate = "coord-consensus"
+file = "submission.rs"
+old = "    if *held == *facts {\n        return if sought"
+new = "    if *held == *facts || !payloads.contains_key(&command) {\n        return if sought"
+fails = ["submission::transfer"]
+
+[[mutant]]
+name = "payload-replaces-unasked"
+what = "a payload replaces the facts of a record that nothing names others for"
+crate = "coord-consensus"
+file = "submission.rs"
+old = "    if (named || proposed) && record"
+new = "    if record"
+fails = ["submission::transfer"]
+
+[[mutant]]
+name = "payload-replaces-a-decision"
+what = "a payload replaces the facts that a command was decided under"
+crate = "coord-consensus"
+file = "submission.rs"
+old = "&& record.phase < Phase::Commit {\n        Transferred::Rebinds"
+new = "{\n        Transferred::Rebinds"
+fails = ["submission::transfer"]
+
+[[mutant]]
+name = "payload-frees-a-key-unasked"
+what = "a payload that nothing orders takes the key from the presentation held (task-d33)"
+crate = "coord-consensus"
+file = "submission.rs"
+old = "Some(bound) => sought.ordered && *bound != command,"
+new = "Some(bound) => *bound != command,"
+fails = ["submission::transfer"]
+
+[[mutant]]
+name = "payload-under-a-nothing"
+what = "a payload is taken for a command that a proposal carries as nothing (task-d121)"
+crate = "coord-consensus"
+file = "submission.rs"
+old = "            if sought.as_nothing || payloads.contains_key(&command) {\n                return Transferred::Unwanted;\n            }\n            let frees"
+new = "            if payloads.contains_key(&command) {\n                return Transferred::Unwanted;\n            }\n            let frees"
+fails = ["submission::transfer"]
+
+[[mutant]]
+name = "rebind-serves-the-old-row"
+what = "a payload row of the facts that were replaced still counts as durable"
+crate = "coord-consensus"
+file = "submission.rs"
+old = "    served.remove(&command);\n    true\n"
+new = "    true\n"
+fails = ["submission::rebind"]
+
+[[mutant]]
+name = "rebind-keeps-the-old-payload"
+what = "the payload held is not replaced with the facts"
+crate = "coord-consensus"
+file = "submission.rs"
+old = "        return false;\n    }\n    bind(payloads, bindings, command, payload);\n"
+new = "        return false;\n    }\n"
+fails = ["submission::rebind"]
+
+[[mutant]]
 name = "restart-adopts-history"
 what = "a command with no record left is adopted, so its payload is asked for and never comes (#420)"
 crate = "coord-consensus"
 file = "follower/restart.rs"
-old = "        if table.record(command).is_some() && !adopted.contains_key(command) {"
-new = "        if !adopted.contains_key(command) {"
+old = "        if table.record(command).is_some() && !adopted.contains(command) {"
+new = "        if !adopted.contains(command) {"
 fails = ["follower::restart::mark_executed"]
 
 [[mutant]]
@@ -5384,7 +6059,7 @@ name = "restart-readopts"
 what = "what was adopted loses its sequence number when its execution is read"
 crate = "coord-consensus"
 file = "follower/restart.rs"
-old = "        if table.record(command).is_some() && !adopted.contains_key(command) {"
+old = "        if table.record(command).is_some() && !adopted.contains(command) {"
 new = "        if table.record(command).is_some() {"
 fails = ["follower::restart::mark_executed"]
 
@@ -5483,35 +6158,6 @@ new = "take_forgotten(&mut self.ledger, table, 1, threshold)"
 fails = ["leader::history::History::forget_in_order"]
 
 [[mutant]]
-name = "leader-forget-keeps-the-barrier"
-what = "a forgotten proposal is still found by its barrier"
-crate = "coord-consensus"
-file = "leader/history.rs"
-old = "            unbind(&mut self.by_barrier, proposal.barrier, command);\n"
-new = ""
-fails = ["leader::history::History::forget_one"]
-
-[[mutant]]
-name = "leader-forget-keeps-held-back"
-what = "a forgotten proposal stays held back"
-crate = "coord-consensus"
-file = "leader/history.rs"
-old = """
-            self.held_back.remove(&(proposal.seqnum, command));
-        """
-new = "        "
-fails = ["leader::history::History::forget_one"]
-
-[[mutant]]
-name = "leader-sweep-keeps-unsettled"
-what = "a sweep keeps forgotten proposals among the unsettled"
-crate = "coord-consensus"
-file = "leader/history.rs"
-old = "        keep_naming(&mut self.unsettled, &self.proposals);\n"
-new = ""
-fails = ["leader::history::History::sweep"]
-
-[[mutant]]
 name = "leader-forgets-the-table-s"
 what = "a sweep of the leader's relays looks at the wrong set"
 crate = "coord-consensus"
@@ -5519,3 +6165,231 @@ file = "leader/history.rs"
 old = "        keep_among(&mut self.relayed, &self.answer_on_release);\n"
 new = "        keep_recorded(&mut self.relayed, table);\n"
 fails = ["leader::history::History::sweep"]
+
+[[mutant]]
+name = "proposal-number-used-twice"
+what = "a leader gives the number of a proposal to the next one too"
+crate = "coord-consensus"
+file = "leader/proposals.rs"
+old = "        self.next = proposal.seqnum + 1;\n"
+new = "        self.next = proposal.seqnum;\n"
+fails = ["leader::proposals::Proposals::put"]
+
+[[mutant]]
+name = "proposal-number-skipped"
+what = "a leader leaves a number out, which its frontier then passes with nothing proposed under it"
+crate = "coord-consensus"
+file = "leader/proposals.rs"
+old = "        self.next = proposal.seqnum + 1;\n"
+new = "        self.next = (proposal.seqnum + 1).saturating_add(1);\n"
+fails = ["leader::proposals::Proposals::put"]
+
+[[mutant]]
+name = "proposal-not-open"
+what = "a new proposal is not looked at by the frontier"
+crate = "coord-consensus"
+file = "leader/proposals.rs"
+old = """
+        self.unsettled.insert(key);
+        if !proposal.published {
+"""
+new = "        if !proposal.published {\n"
+fails = ["leader::proposals::Proposals::put"]
+
+[[mutant]]
+name = "proposal-settled-when-durable"
+what = "a proposal counts as settled once its batch is durable, committed or not"
+crate = "coord-consensus"
+file = "leader/proposals.rs"
+old = """
+        self.durable.insert(key);
+        if executed {
+"""
+new = """
+        self.durable.insert(key);
+        if executed || self.next > 0 {
+"""
+fails = ["leader::proposals::Proposals::written"]
+
+[[mutant]]
+name = "proposal-settled-when-executed"
+what = "a proposal counts as settled once it executed, durable or not"
+crate = "coord-consensus"
+file = "leader/proposals.rs"
+old = """
+        p.executed = true;
+        if p.durable {
+"""
+new = """
+        p.executed = true;
+        if p.durable || p.published {
+"""
+fails = ["leader::proposals::Proposals::executed"]
+
+[[mutant]]
+name = "frontier-over-a-volatile-batch"
+what = "the commit frontier passes a proposal whose batch is not durable"
+crate = "coord-consensus"
+file = "leader/proposals.rs"
+old = "            if !(p.durable && (p.executed || !undecided_here(table, c))) {\n"
+new = "            if !(p.executed || !undecided_here(table, c)) {\n"
+fails = ["leader::proposals::Proposals::frontier"]
+
+[[mutant]]
+name = "frontier-over-an-uncommitted-command"
+what = "the commit frontier passes a durable proposal that is not committed"
+crate = "coord-consensus"
+file = "leader/proposals.rs"
+old = "            if !(p.durable && (p.executed || !undecided_here(table, c))) {\n"
+new = "            if !p.durable {\n"
+fails = ["leader::proposals::Proposals::frontier"]
+
+[[mutant]]
+name = "frontier-covers-the-open-one"
+what = "the commit frontier covers the first proposal that is not committed"
+crate = "coord-consensus"
+file = "leader/proposals.rs"
+old = "                return seqnum.checked_sub(1);\n"
+new = "                return Some(*seqnum);\n"
+fails = ["leader::proposals::Proposals::frontier"]
+
+[[mutant]]
+name = "frontier-stops-short"
+what = "the commit frontier leaves out the last proposal"
+crate = "coord-consensus"
+file = "leader/proposals.rs"
+old = "        self.next.checked_sub(1)\n"
+new = "        self.next.checked_sub(2)\n"
+fails = ["leader::proposals::Proposals::frontier"]
+
+[[mutant]]
+name = "read-waits-for-nothing"
+what = "a read does not wait for the proposal just before it"
+crate = "coord-consensus"
+file = "leader/proposals.rs"
+old = "            if *seqnum >= index {\n"
+new = "            if *seqnum >= index || index - *seqnum == 1 {\n"
+fails = ["leader::proposals::Proposals::executed_below"]
+
+[[mutant]]
+name = "retry-found-by-the-old-batch"
+what = "a proposal sent again is found by the batch that was rejected"
+crate = "coord-consensus"
+file = "leader/proposals.rs"
+old = "        self.by_barrier.remove(&before);\n"
+new = ""
+fails = ["leader::proposals::Proposals::retried"]
+
+[[mutant]]
+name = "retry-stays-held-back"
+what = "a proposal sent again to every voter stays held back"
+crate = "coord-consensus"
+file = "leader/proposals.rs"
+old = """
+        p.published = true;
+        let key = (p.seqnum, command);
+        self.held_back.remove(&key);
+"""
+new = "        p.published = true;\n"
+fails = ["leader::proposals::Proposals::retried"]
+
+[[mutant]]
+name = "held-back-let-go-too-far"
+what = "a proposal past what every voter was sent is held back no longer"
+crate = "coord-consensus"
+file = "leader/proposals.rs"
+old = "            if first.0 > through {\n"
+new = "            if first.0 > through && first.0 - through > 1 {\n"
+fails = ["leader::proposals::Proposals::sent_to_all"]
+
+[[mutant]]
+name = "forget-keeps-the-barrier"
+what = "a forgotten proposal is still found by its barrier"
+crate = "coord-consensus"
+file = "leader/proposals.rs"
+old = "            unbind(&mut self.by_barrier, proposal.barrier, command);\n"
+new = ""
+fails = ["leader::proposals::Proposals::forget"]
+
+[[mutant]]
+name = "forget-keeps-held-back"
+what = "a forgotten proposal stays held back"
+crate = "coord-consensus"
+file = "leader/proposals.rs"
+old = """
+            self.held_back.remove(&key);
+            unbind("""
+new = "            unbind("
+fails = ["leader::proposals::Proposals::forget"]
+
+[[mutant]]
+name = "sweep-keeps-unsettled"
+what = "a sweep keeps forgotten proposals among the unsettled"
+crate = "coord-consensus"
+file = "leader/proposals.rs"
+old = "        keep_naming(&mut self.unsettled, &self.by_command);\n"
+new = ""
+fails = ["leader::proposals::Proposals::sweep"]
+
+[[mutant]]
+name = "unwritten-leaves-one-out"
+what = "a recovery cut does not wait for the batch of a proposal that was sent again"
+crate = "coord-consensus"
+file = "leader/proposals.rs"
+old = "            if !p.durable {\n"
+new = "            if !p.durable && p.attempts == 1 {\n"
+fails = ["leader::proposals::Proposals::unwritten"]
+
+[[mutant]]
+name = "unaccepted-before-durable"
+what = "a leader accepts a proposal whose batch is not durable"
+crate = "coord-consensus"
+file = "leader/proposals.rs"
+old = "            if p.durable && preaccepted_here(table, c) {\n"
+new = "            if preaccepted_here(table, c) {\n"
+fails = ["leader::proposals::Proposals::unaccepted"]
+
+[[mutant]]
+name = "unexecuted-reads-the-flag-alone"
+what = "a command that executed and is not marked yet is speculated over"
+crate = "coord-consensus"
+file = "leader/proposals.rs"
+old = "            if !p.executed && !executed_here(table, c) {\n"
+new = "            if !p.executed {\n"
+fails = ["leader::proposals::Proposals::unexecuted"]
+
+[[mutant]]
+name = "walk-skips-one"
+what = "the walk that releases results passes over a proposal"
+crate = "coord-consensus"
+file = "leader/release.rs"
+old = "        self.from = seqnum + 1;\n"
+new = "        self.from = (seqnum + 1).saturating_add(1);\n"
+fails = ["<leader::release::Unexecuted as core::iter::Iterator>::next"]
+
+[[mutant]]
+name = "release-of-the-undecided"
+what = "a speculative result leaves before its command is committed"
+crate = "coord-consensus"
+file = "leader/release.rs"
+old = "!undecided_here(table, c) });"
+new = "true });"
+fails = ["leader::release::release_ready"]
+
+[[mutant]]
+name = "next-walk-past-the-unreleased"
+what = "the next walk starts past a proposal whose result has not left"
+crate = "coord-consensus"
+file = "leader/release.rs"
+old = "                    at = seqnum;\n"
+new = "                    at = seqnum + 1;\n"
+fails = ["leader::release::release_ready"]
+
+[[mutant]]
+name = "next-walk-starts-over"
+what = "the next walk starts at a proposal whose result has left"
+crate = "coord-consensus"
+file = "leader/release.rs"
+old = "                if !speculation.released(&c) {\n"
+new = "                if !speculation.released(&c) || seqnum == *from {\n"
+fails = ["leader::release::release_ready"]

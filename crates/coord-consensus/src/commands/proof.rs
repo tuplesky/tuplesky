@@ -249,6 +249,13 @@ impl Table {
         forall|d: CommandId| #[trigger] deps.contains(d) ==> self.has_reached(d, phase)
     }
 
+    /// Accepted here, after what is all committed.
+    pub open spec fn committable(self, c: CommandId) -> bool {
+        &&& self.initialized(c)
+        &&& self.records[c].phase == Phase::Accept
+        &&& self.all_reached(self.records[c].deps@, Phase::Commit)
+    }
+
     /// Decided here and not executed.
     pub open spec fn committed(self, c: CommandId) -> bool {
         self.phase_of(c) == Some(Phase::Commit)
@@ -1563,7 +1570,21 @@ proof fn lemma_some_slots(slab: CommandSlab, at: int)
     if at > 0 {
         lemma_some_slots(slab, at - 1);
         lemma_slot_read(slab, at - 1);
-        assert(slab.index@.contains_key(slab.slots@[at - 1].0));
+        let (c, record) = slab.slots@[at - 1];
+        let read = rows_held(slab.slots@.take(at - 1));
+        assert(slab.index@.contains_key(c));
+        assert(slab@.contains_key(c) && slab@[c] == record);
+        assert(slab.slots@.take(at - 1 + 1) == slab.slots@.take(at));
+        assert(rows_held(slab.slots@.take(at)) == read.insert(c, record));
+        assert forall|d: CommandId| #[trigger]
+            read.insert(c, record).contains_key(d) implies slab@.contains_key(d) && slab@[d]
+            == read.insert(c, record)[d] by {
+            if d != c {
+                assert(read.contains_key(d));
+            }
+        }
+    } else {
+        assert(rows_held(slab.slots@.take(0)) == Map::<CommandId, CommandRecord>::empty());
     }
 }
 
@@ -3212,6 +3233,28 @@ pub open spec fn steps(before: Table, step: Step, after: Table) -> bool {
         Step::Anchor { key, tails } => anchoring(before, after, key, tails),
         Step::Note { durable, nothings } => after == (Table { durable, nothings, ..before }),
     }
+}
+
+/// `gone` were committed from ACCEPT, one after the other.
+pub open spec fn commits_all(before: Table, after: Table, gone: Seq<CommandId>) -> bool
+    decreases gone.len(),
+{
+    if gone.len() == 0 {
+        after == before
+    } else {
+        exists|between: Table| #[trigger]
+            commits_one(between, after, gone.last()) && commits_all(
+                before,
+                between,
+                gone.drop_last(),
+            )
+    }
+}
+
+pub open spec fn commits_one(before: Table, after: Table, c: CommandId) -> bool {
+    &&& before.records.contains_key(c)
+    &&& before.records[c].phase == Phase::Accept
+    &&& steps(before, Step::Commit { c, result: Ok(()) }, after)
 }
 
 pub open spec fn stepped_at(run: Seq<Table>, taken: Seq<Step>, i: int) -> bool {

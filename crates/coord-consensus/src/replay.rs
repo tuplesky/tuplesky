@@ -36,6 +36,7 @@ use coord_types::CommandId;
 use coord_types::ids::Ballot;
 
 use crate::commands::CommandTable;
+use crate::messages::ProtocolMessage;
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
 
@@ -162,17 +163,15 @@ impl EvidenceStore {
         }
     }
 
-    /// Drop what was kept for `command` that required `failed`, a batch
-    /// that will never be durable (task-d90): its send was dropped, and
-    /// published again it would be dropped again, so the next proposal
-    /// is answered afresh instead.
-    pub fn drop_requiring(&mut self, command: &CommandId, failed: &BarrierId) {
-        if let Some(kept) = self.own.get_mut(command) {
+    /// Drop what was kept that required `failed`, a batch that will never
+    /// be durable (task-d90): its send was dropped, and published again it
+    /// would be dropped again, so the next proposal is answered afresh
+    /// instead. Costs a walk of what is kept, at a failure alone.
+    pub fn drop_requiring(&mut self, failed: &BarrierId) {
+        self.own.retain(|_, kept| {
             kept.retain(|e| !e.requires.contains(failed));
-            if kept.is_empty() {
-                self.own.remove(command);
-            }
-        }
+            !kept.is_empty()
+        });
     }
 
     /// Count one more publication of a marked command's release again
@@ -245,6 +244,25 @@ impl EvidenceStore {
     /// What this replica published for `command`, as it was published.
     pub fn kept(&self, command: &CommandId) -> &[RetainedEvidence] {
         self.own.get(command).map_or(&[], Vec::as_slice)
+    }
+
+    /// The adoption this replica acknowledged for `command` under `ballot`,
+    /// as it was published. None if a batch that it waits for failed: its
+    /// send was dropped, and so would every repeat be.
+    pub fn adoption(
+        &self,
+        command: &CommandId,
+        ballot: Ballot,
+        outbox: &Outbox,
+    ) -> Option<&RetainedEvidence> {
+        self.kept(command).iter().find(|e| {
+            e.ballot == ballot
+                && !e.requires.iter().any(|b| outbox.is_failed(b))
+                && matches!(
+                    ProtocolMessage::decode(&e.frame),
+                    Ok(ProtocolMessage::SlowAck(_))
+                )
+        })
     }
 
     /// How often `command`'s evidence has been published again this boot.

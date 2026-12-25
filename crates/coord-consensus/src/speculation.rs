@@ -7,7 +7,7 @@
 //! companion in common storage builds it; this module only tracks the
 //! outcomes). A tentative result is exactly the final one whenever the
 //! leader's order of the whole prefix is learned unchanged, which is the
-//! only case the [`ReleaseGate`] releases it: the command and every
+//! only case [`release_prefix`] releases it: the command and every
 //! earlier proposal are committed by the learning predicate (fast or
 //! slow), so command, closed predecessor order, authorization (the view
 //! the plan was authorized on, unchanged by the prefix) and the exact
@@ -317,46 +317,18 @@ impl Speculation {
     }
 }
 
-/// The release gate: what the learner must show before a tentative
-/// result leaves the replica.
-pub struct ReleaseGate<'a> {
-    /// Epoch.
-    pub epoch: ConfigurationEpoch,
-    /// Ballot the evidence belongs to.
-    pub ballot: Ballot,
-    /// Whether a command is committed by the learning predicate.
-    pub committed: &'a dyn Fn(&CommandId) -> bool,
-    /// Whether a command was learned by the fast predicate (measurement).
-    pub fast: &'a dyn Fn(&CommandId) -> bool,
-}
-
-impl ReleaseGate<'_> {
-    /// Release every tentative result whose command and whole prefix are
-    /// committed, along the leader's order (`proposals`: unexecuted
-    /// proposals in sequence order). Stops at the first proposal that is
-    /// not committed or has no outcome: a later command's tentative result
-    /// depends on the whole prefix.
-    ///
-    /// `proposals` is walked lazily, so a caller that passes an iterator
-    /// pays for the proposals up to where the walk stops, not for all of
-    /// them (task-d111's cut (e)).
-    pub fn release(
-        &self,
-        speculation: &mut Speculation,
-        proposals: impl IntoIterator<Item = CommandId>,
-    ) -> Result<Vec<ReleasedResult>, EstablishError> {
-        release(
-            speculation,
-            (self.epoch, self.ballot),
-            proposals.into_iter(),
-            self.committed,
-            self.fast,
-        )
-    }
-}
-
-/// [`ReleaseGate::release`]'s walk. A walk that fails releases nothing: what
-/// it had marked is unmarked, since its caller never gets those results.
+/// The release gate: release every tentative result whose command and whole
+/// prefix are `committed` by the learning predicate, along the leader's
+/// order (`proposals`: unexecuted proposals in sequence order). Stops at the
+/// first proposal that is not committed or has no outcome: a later command's
+/// tentative result depends on the whole prefix. Each result carries the
+/// `ballot` the evidence belongs to, and whether the `fast` predicate
+/// learned its command.
+///
+/// `proposals` is walked lazily, so a caller pays for the proposals up to
+/// where the walk stops, not for all of them (task-d111's cut (e)). A walk
+/// that fails releases nothing: what it had marked is unmarked, since its
+/// caller never gets those results.
 // Verus wants to see a `for` loop's iterator end, and no contract of this one
 // says that it does.
 #[allow(clippy::while_let_loop, clippy::while_let_on_iterator)]
@@ -380,7 +352,7 @@ impl ReleaseGate<'_> {
         r is Ok ==> marked(old(speculation)@, final(speculation)@, r->Ok_0@),
         r is Ok ==> each_once(r->Ok_0@),
 ))]
-fn release<C: Fn(&CommandId) -> bool, F: Fn(&CommandId) -> bool>(
+pub fn release_prefix<C: Fn(&CommandId) -> bool, F: Fn(&CommandId) -> bool>(
     speculation: &mut Speculation,
     ballot: (ConfigurationEpoch, Ballot),
     proposals: impl Iterator<Item = CommandId>,

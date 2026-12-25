@@ -1407,6 +1407,15 @@ impl DurableLedger {
         }
     }
 
+    /// Whether a batch under `barrier` is in flight.
+    #[cfg_attr(verus_keep_ghost, verus_spec(r =>
+        requires self.inv(),
+        ensures r == self@.outstanding(*barrier),
+    ))]
+    pub fn is_outstanding(&self, barrier: &BarrierId) -> bool {
+        self.staged.contains_key(barrier) || self.removals.contains_key(barrier)
+    }
+
     /// Barriers still outstanding (the cut must wait for them).
     #[cfg_attr(verus_keep_ghost, verus_spec(r =>
         requires self.inv(),

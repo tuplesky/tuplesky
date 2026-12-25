@@ -10,14 +10,15 @@ use coord_types::{CommandId, RetryKey};
 use vstd::prelude::*;
 
 use super::HeldProposal;
+use super::adoption::Adoptions;
 use crate::commands::{CommandRecord, CommandTable, is_nothing};
 #[cfg(debug_assertions)]
 use crate::forgetting::{FORGET_CHECK_EVERY, stray, unfound};
 use crate::forgetting::{
-    FORGET_PER_EXECUTION, HISTORY_SWEEP, forget_shared, keep_recorded, keep_unforgotten_indexed,
-    keep_waiting, note, sweep_due, sweep_shared, take_forgotten, wake_held,
+    FORGET_PER_EXECUTION, HISTORY_SWEEP, forget_shared, keep_recorded, keep_waiting, note,
+    sweep_due, sweep_shared, take_forgotten, wake_held,
 };
-use crate::index::{CommandMap, keep_in_set};
+use crate::index::CommandMap;
 use crate::phase::Phase;
 use crate::recovery::SyncEntry;
 use crate::rows::PayloadRecordV1;
@@ -44,8 +45,8 @@ pub(super) struct History {
     pub(super) payloads: BTreeMap<CommandId, PayloadRecordV1>,
     pub(super) served_payloads: BTreeSet<CommandId>,
     pub(super) votes: CommandMap<VoteSet>,
-    /// Adopted commands: leader sequence number and whether durable.
-    pub(super) adopted: CommandMap<(u64, bool)>,
+    /// The adopted commands.
+    pub(super) adopted: Adoptions,
     /// The adopted commands with no payload here (task-d46): the part of
     /// `Follower::missing_payloads` that `adopted` contributes, kept as
     /// the two maps change. `adopted` keeps executed commands until the
@@ -88,16 +89,6 @@ pub(super) struct History {
     /// submission of one is stepped: this replica's acknowledgements of
     /// them go to the leader only, and it keeps nothing to repair.
     pub(super) answer_on_release: BTreeSet<CommandId>,
-    /// Durable adoptions with a sequence number of their ballot, by that
-    /// number: what `Follower::commit_through_leader` reads instead of
-    /// every accepted command (lever 2, step 1). An entry names its
-    /// command's adoption as `adopted` holds it: it goes when the frontier
-    /// passes its command committed, and with the adoption, wherever
-    /// `adopted` drops or replaces it (forgetting, the sweep, a release, a
-    /// proposal taken again), whether or not a frontier comes (Codex on
-    /// #269). One whose command is below ACCEPT stays. So it is never
-    /// larger than `adopted`, which forgetting bounds.
-    pub(super) frontier_ready: BTreeSet<(u64, CommandId)>,
     /// Entries the history sweep looked at, for the test that measures
     /// it (audit on #98, item 1).
     #[cfg(test)]
@@ -167,22 +158,6 @@ pub(super) fn carries_nothing(
     }
 }
 
-/// Whether `adopted` holds `command`'s durable adoption under `seqnum`:
-/// what an entry of the commit frontier's index names (Codex on #269).
-#[cfg_attr(verus_keep_ghost, verus_spec(r =>
-    ensures r == adoption_named(adopted@, (seqnum, *command)),
-))]
-pub(super) fn names_adoption(
-    adopted: &CommandMap<(u64, bool)>,
-    seqnum: u64,
-    command: &CommandId,
-) -> bool {
-    match adopted.get(command) {
-        Some((adopted_at, durable)) => *durable && *adopted_at == seqnum,
-        None => false,
-    }
-}
-
 /// Whether `table` holds `command` below COMMIT under other facts than
 /// the last Sync installed named (task-d14, task-d109): the part of
 /// `Follower::awaits_selected_facts` a selection the campaign has not
@@ -238,57 +213,28 @@ fn lack_held<H, K>(
     }
 }
 
-/// Drop `command`'s adoption, with what the indexes over the adoptions
-/// hold of it.
+/// Drop `command`'s adoption, and that it lacks a payload with it.
 #[cfg_attr(verus_keep_ghost, verus_spec(
     requires
+        old(adopted).inv(),
         btree_set_inv(old(lacking)),
-        btree_set_inv(old(ready)),
     ensures
+        final(adopted).inv(),
         btree_set_inv(final(lacking)),
-        btree_set_inv(final(ready)),
-        final(adopted)@ == old(adopted)@.remove(command),
-        final(lacking)@ == (if old(adopted)@.contains_key(command) {
+        final(adopted)@ == old(adopted)@.forget(command),
+        final(lacking)@ == (if old(adopted)@.held.contains_key(command) {
             old(lacking)@.remove(command)
         } else {
             old(lacking)@
         }),
-        final(ready)@ == (if old(adopted)@.contains_key(command) {
-            old(ready)@.remove((old(adopted)@[command].0, command))
-        } else {
-            old(ready)@
-        }),
 ))]
 pub(super) fn drop_adoption(
-    adopted: &mut CommandMap<(u64, bool)>,
+    adopted: &mut Adoptions,
     lacking: &mut BTreeSet<CommandId>,
-    ready: &mut BTreeSet<(u64, CommandId)>,
     command: CommandId,
 ) {
-    if let Some((seqnum, _)) = adopted.remove(&command) {
+    if adopted.forget(&command) {
         lacking.remove(&command);
-        ready.remove(&(seqnum, command));
-    }
-}
-
-/// Keep of the commit frontier's index what names an adoption that
-/// `adopted` holds.
-#[cfg_attr(verus_keep_ghost, verus_spec(
-    requires
-        btree_set_inv(old(ready)),
-    ensures
-        btree_set_inv(final(ready)),
-        final(ready)@ == adoptions_named(adopted@, old(ready)@),
-))]
-fn keep_adopted(ready: &mut BTreeSet<(u64, CommandId)>, adopted: &CommandMap<(u64, bool)>) {
-    keep_in_set(
-        ready,
-        specified!((r: bool => ensures r == adoption_named(adopted@, *named))
-            |named: &(u64, CommandId)| -> bool { names_adoption(adopted, named.0, &named.1) }),
-    );
-    #[cfg(verus_keep_ghost)]
-    proof! {
-        assert(ready@ =~= adoptions_named(adopted@, old(ready)@));
     }
 }
 
@@ -471,12 +417,7 @@ impl History {
             command,
         );
         self.answer_on_release.remove(&command);
-        drop_adoption(
-            &mut self.adopted,
-            &mut self.adopted_lacking,
-            &mut self.frontier_ready,
-            command,
-        );
+        drop_adoption(&mut self.adopted, &mut self.adopted_lacking, command);
         self.look_again(command, had_payload, waiting);
     }
 
@@ -538,8 +479,7 @@ impl History {
         // The adoption order of a forgotten command decides nothing more,
         // and kept without its payload it would read as a payload still
         // missing.
-        keep_unforgotten_indexed(&mut self.adopted, table);
-        keep_adopted(&mut self.frontier_ready, &self.adopted);
+        self.adopted.sweep(table);
         self.adopted_lacking = self.adopted_without_payload(waiting.table);
         self.held_lacking = self.held_without_payload(waiting);
         self.note_sync_all(waiting);
@@ -565,7 +505,7 @@ impl History {
                 table.inv(),
                 btree_set_inv(&lacking),
                 iter.seq().unref() == adopted@,
-                adopted@.to_set() == self.adopted@.dom(),
+                adopted@.to_set() == self.adopted@.held.dom(),
                 forall|c: CommandId| #[trigger] lacking@.contains(c)
                     <==> self.adopted_lacks(table@, c) && adopted@.take(iter.index()).contains(c),
         ))]
@@ -751,7 +691,7 @@ impl History {
             r.bindings@ == Map::<RetryKey, CommandId>::empty(),
             r.payloads@ == Map::<CommandId, PayloadRecordV1>::empty(),
             r.served_payloads@ == Set::<CommandId>::empty(),
-            r.adopted@ == Map::<CommandId, (u64, bool)>::empty(),
+            r.adopted@ == Adopted::none(),
             r.adopted_lacking@ == Set::<CommandId>::empty(),
     ))]
     pub(super) fn new() -> Self {
@@ -761,7 +701,7 @@ impl History {
             payloads: BTreeMap::new(),
             served_payloads: BTreeSet::new(),
             votes: CommandMap::new(),
-            adopted: CommandMap::new(),
+            adopted: Adoptions::new(),
             adopted_lacking: BTreeSet::new(),
             held_lacking: BTreeSet::new(),
             sync_lacking: BTreeSet::new(),
@@ -769,7 +709,6 @@ impl History {
             held_check: BTreeSet::new(),
             held_waiters: BTreeMap::new(),
             answer_on_release: BTreeSet::new(),
-            frontier_ready: BTreeSet::new(),
             #[cfg(test)]
             swept: Cell::new(0),
         }
@@ -822,11 +761,14 @@ impl History {
         requires
             old(self).inv(),
             table.inv(),
-            old(self).adopted@ == Map::<CommandId, (u64, bool)>::empty(),
+            old(self).adopted@ == Adopted::none(),
         ensures
             final(self).inv(),
             *final(self) == (History { adopted: final(self).adopted, ..*old(self) }),
-            final(self).adopted@ == accepted_adoptions(table@),
+            final(self).adopted@ == (Adopted {
+                held: accepted_adoptions(table@),
+                ready: Set::empty(),
+            }),
     ))]
     pub(super) fn adopt_accepted(&mut self, table: &CommandTable) {
         let accepted = table.commands_where(specified!(
@@ -841,21 +783,22 @@ impl History {
                 iter.seq().unref() == accepted@,
                 self.inv(),
                 *self == (History { adopted: self.adopted, ..*old(self) }),
-                self.adopted@.dom() == accepted@.take(iter.index()).to_set(),
-                forall|c: CommandId| #[trigger] self.adopted@.contains_key(c)
-                    ==> self.adopted@[c] == (u64::MAX, true),
+                self.adopted@.held.dom() == accepted@.take(iter.index()).to_set(),
+                self.adopted@.ready == Set::<(u64, CommandId)>::empty(),
+                forall|c: CommandId| #[trigger] self.adopted@.held.contains_key(c)
+                    ==> self.adopted@.held[c] == restored(),
         ))]
         for command in &accepted {
             #[cfg(verus_keep_ghost)]
             proof! {
                 lemma_take_one(accepted@, iter.index());
             }
-            self.adopted.insert(*command, (u64::MAX, true));
+            self.adopted.restore(*command);
         }
         #[cfg(verus_keep_ghost)]
         proof! {
             lemma_took_all(accepted@);
-            assert(self.adopted@ =~= accepted_adoptions(table@));
+            assert(self.adopted@.held =~= accepted_adoptions(table@));
         }
     }
 
@@ -874,7 +817,7 @@ impl History {
     pub(super) fn note_lacking(&mut self, command: CommandId, waiting: &Waiting) {
         let lacks = !self.payloads.contains_key(&command);
         let adopted = lacks
-            && self.adopted.contains_key(&command)
+            && self.adopted.contains(&command)
             && !adopted_as_nothing(waiting.table, &command);
         note(&mut self.adopted_lacking, command, adopted);
         let held = lacks
@@ -899,7 +842,7 @@ impl History {
             &self.payloads,
             &self.served_payloads,
             &self.votes,
-            &self.adopted,
+            self.adopted.by_command(),
             &self.bindings,
             table,
         );
@@ -912,16 +855,9 @@ impl History {
             unfound.is_none(),
             "a binding names a command that names another key: {unfound:?}"
         );
-        // The commit frontier's index names only adoptions `adopted`
-        // holds, so forgetting bounds it as it bounds `adopted` (Codex on
-        // #269).
-        let unnamed = self
-            .frontier_ready
-            .iter()
-            .find(|(seqnum, c)| !names_adoption(&self.adopted, *seqnum, c));
         debug_assert!(
-            unnamed.is_none(),
-            "the commit frontier's index names an adoption not held: {unnamed:?}"
+            self.adopted.index_agrees(),
+            "the commit frontier's index names an adoption not held"
         );
     }
 }

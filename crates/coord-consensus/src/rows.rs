@@ -12,6 +12,8 @@ use coord_store_api::registry::Collection;
 use coord_types::identity::Digest32;
 use coord_types::ids::{Ballot, ConfigurationEpoch};
 use coord_types::{CommandId, RetryKey};
+#[cfg(verus_keep_ghost)]
+use vstd::prelude::*;
 
 use crate::commands::CommandRecord;
 use crate::recovery::SyncDecision;
@@ -201,6 +203,7 @@ pub struct PayloadRecordV1 {
     pub ack_through: u64,
 }
 
+#[cfg_attr(verus_keep_ghost, verus_verify)]
 impl PayloadRecordV1 {
     /// The digest that binds this command's admission into what the
     /// command is.
@@ -210,6 +213,9 @@ impl PayloadRecordV1 {
     /// a credential rotation does not change it. This is what replicas
     /// compare to be sure they accepted the *same* command, and it is
     /// what a payload transfer is checked against.
+    #[cfg_attr(verus_keep_ghost, verus_spec(r =>
+        ensures r == crate::trusted::admitted_under(self.admission, self.ack_through),
+    ))]
     pub fn admission_digest(&self) -> Digest32 {
         admission_digest(self.admission.as_ref(), self.ack_through)
     }

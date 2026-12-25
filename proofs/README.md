@@ -32,6 +32,8 @@ bounded checks beside them, with Kani, are in [kani.md](kani.md).
 | [`commands/proof.rs`](../crates/coord-consensus/src/commands/proof.rs) | What the command table is, what each operation makes of it, and what holds over a run of them; [`index.rs`](../crates/coord-consensus/src/index.rs) is what they assume of its maps. |
 | [`summary/proof.rs`](../crates/coord-consensus/src/summary/proof.rs) | What the ledger of durable records says, the batches in flight included, and which record of a command wins. |
 | [`forgetting/proof.rs`](../crates/coord-consensus/src/forgetting/proof.rs) | What a machine may drop of a command's history, and when. The leader's and the follower's own parts are in [`leader/history/proof.rs`](../crates/coord-consensus/src/leader/history/proof.rs) and [`follower/history/proof.rs`](../crates/coord-consensus/src/follower/history/proof.rs). |
+| [`follower/durability/proof.rs`](../crates/coord-consensus/src/follower/durability/proof.rs) | Which rows an acknowledgement claims, and that they are durable when it leaves. |
+| [`submission/proof.rs`](../crates/coord-consensus/src/submission/proof.rs) | What a submission is to a replica, and that a payload held is of its command's facts. |
 | [`follower/restart/proof.rs`](../crates/coord-consensus/src/follower/restart/proof.rs) | What a follower rebuilds from its rows is what they say. |
 | [`catch_up/proof.rs`](../crates/coord-consensus/src/catch_up/proof.rs) | What is pulled from a donor is bounded, compared, and runs in the donor's order. |
 | [`summary/pages/proof.rs`](../crates/coord-consensus/src/summary/pages/proof.rs) | A recovery report cut into pages and put together again is the report that was cut. |
@@ -197,12 +199,14 @@ functions take them as closures, and `seal`, `on_new_leader`, `refusal` and
   only with its whole prefix committed (`theorem_released_with_its_prefix`), as
   long as the leader keeps its side: the proposals are its unexecuted ones in
   order, from an iterator that keeps the iterator laws, and it calls committed
-  only what is. Not covered: that side, that the leader begins its next walk
-  past released proposals alone (`release_from`), and that the prefix an outcome
-  was computed on is the one it executes after. All three are Ring 2's.
+  only what is. That side is proved below, with the leader's proposals. Not
+  covered: that the prefix an outcome was computed on is the one it executes
+  after, which is Ring 2's.
 - **Learning.** A forced slow path never takes the fast predicate. Results are
   sealed at one position after another, and each says which path learned it.
-  The scan of the command table is Ring 2's.
+  What a pass over the command table commits is proved below, with what an
+  acknowledgement rests on. Which command executes next, and that a result is
+  sealed after all it depends on, are not covered.
 - **Catch-up.** `SinceBoot` keeps what a replica executed since it booted only
   if it was restored, and says that something is still to be compared as long as
   it holds anything. Not covered: that a donor confirmed what it lets go. The
@@ -766,6 +770,237 @@ Not covered:
 - **What a retired command was executed under**, which `Follower::retired_facts` reads,
   and `retired_otherwise` compares.
 - **The rows' sizes**: when a Sync fits its row, and how COMMIT rows are put in batches.
+
+## What is proved of a leader's proposals
+
+What a leader proposed in its ballot, and the indexes over it, are in one struct,
+`Proposals` (`leader/proposals.rs`). Every operation's contract says what becomes of
+each proposal, of the next number, and of what is held back.
+
+- **One number, one proposal** (`theorem_one_number_is_one_proposal`). Two proposals of a
+  ballot under one number, at any two times, are of the same command, after the same
+  dependencies and by the same facts. A rejected batch that is presented again changes
+  nothing of that. Numbers go up by one from 0, and none is skipped
+  (`theorem_no_number_is_skipped`).
+- **The commit frontier** (`frontier`) is as far as every proposal kept is durable and its
+  command committed or executed, and no less far. What the leader ever proposed below it is
+  committed or executed here, whether or not the proposal is still kept
+  (`theorem_the_frontier_is_decided`), and the frontier never goes back
+  (`theorem_the_frontier_never_goes_back`).
+- **Only a forgotten command's proposal is dropped.** Every other one stays, with its
+  number.
+- **A read waits for what came before it.** One that waits until every proposal below
+  the next number of its arrival has executed sees every command proposed by then
+  (`theorem_a_read_waits_for_what_came_before`).
+- **What each list has.** The unexecuted proposals and those that wait at PRE-ACCEPT are
+  all of them, in the leader's order, and the batches awaited are those of all
+  proposals that aren't durable.
+
+These theorems are over a run from the start of the ballot, in which each step is one
+operation on the proposals or one on the command table.
+
+**The release of results** (`leader/release.rs`) keeps the leader's side of the
+speculation above:
+
+- **The walk is over every unexecuted proposal** from where the last one stopped, in the
+  leader's order.
+- **What is released follows only decided proposals** (`follows_decided`): its own and
+  every proposal before it that is kept is committed or executed here.
+- **The next walk may start where this one stopped.** Every proposal passed over has
+  executed or has had its result released (`starts_at`). That stays so whatever the
+  leader does with its proposals and its table in between
+  (`theorem_the_next_walk_may_start_there`), if a mark goes only once its command has
+  executed. The walk stops at the first proposal that has neither, so nothing that can be
+  released is passed over.
+
+Not covered:
+
+- **What `leader.rs` gives.** That a proposal has the number that `next` gave, a command
+  with none yet and a batch with a barrier of its own, which a debug build checks; that
+  the batch reported as durable is the one its proposal waits on; that a leader
+  proposes fewer than 2^64 times; and that it lets a mark go only when it executes
+  the command (`reconcile`). A debug build checks before each walk that whatever it
+  passes over was released.
+- **What is sent.** That the frames, the rows and the answers to a follower that asks are
+  made of the proposal kept.
+- **When a proposal is sent again**: the pace of `resend_unvoted` and `top_up`, and the
+  walks under them (`iter`, `to_resend`, `durable_below`, `held_back_past`), which have no
+  contract.
+
+## What is proved of a follower's adoptions
+
+A follower holds each proposal of its leader until it can take the proposal's order as its
+own, and commits what it adopted once the leader's frontier covers it. Those decisions are
+in `follower/adoption.rs`.
+
+- **What a proposal meets when it arrives** (`arrive`). It is held only where it can be
+  adopted later (`theorem_what_is_held_can_be_adopted`): its command isn't retired, and
+  what is held under other facts isn't decided. Where this replica decided the command under
+  other facts, or acknowledged it under others and the Sync doesn't name the proposal's, the
+  proposal is refused (`theorem_other_facts_are_refused`), unless the command is adopted: a
+  proposal of that is answered as the adoption was. If one of the two facts is a nothing and
+  the command is decided, the replica stops, adopted or not, and retired or not
+  (`theorem_a_second_decision_stops`). Where what a retired command was executed under is
+  still to be read, the proposal waits for that.
+- **When its adoption is tried** (`may_adopt`). A payload of the command is here, the record
+  isn't below COMMIT under other facts, and every dependency is accepted here. A nothing
+  needs only the dependencies.
+- **No proposal is overlooked** (`ready`). Every held proposal that can be adopted now is
+  returned, and each other one waits under a command that it needs. The premise is that
+  each one is among those to look at, or waits under what it needs or under something that
+  the table noted a change of (`attended`), which `ready` leaves so for the next time.
+- **What an adoption does** (`adopts_it`). The record has the proposal's facts, dependencies
+  and path at ACCEPT, and its place in the order of its keys. A decided command keeps its
+  phase and its dependencies. A nothing replaces what was held under facts, and only where
+  the adoption then takes. No other record changes, but that executed ones may be retired. A
+  proposal that is refused, or that isn't ready, changes nothing.
+- **What the frontier commits** (`commit_through`). It commits only commands adopted
+  under a number up to the frontier, once the batch of that very adoption is durable, and
+  each after what it depends on. When it stops, no command that it covers can commit.
+- **The leader had committed it**
+  (`theorem_the_frontier_commits_what_the_leader_did`). Over a whole ballot, whatever a
+  follower commits up to a frontier that its leader gave, the leader had committed or
+  executed when it gave that. The follower commits it after the dependencies and by the
+  facts that the leader proposed. This holds in whatever order the proposal, a repeat of it
+  and the frontier arrive, and after a restart, which restores adoptions without a number.
+
+The theorem is over a run of the follower's adoptions and command table, and a run of the
+leader's proposals and table. Its premises are these. Every proposal adopted is one that the
+leader made, with the same number, dependencies and facts, and the frontier is the
+leader's. Catch-up installs a command as a whole, in one turn that leaves it committed. No
+other step of the follower takes an adopted command that isn't decided back from ACCEPT, to
+other facts or to other dependencies (`unsettles`).
+
+Not covered:
+
+- **How `Follower` puts these together**: that it refuses a proposal from another
+  replica, of another ballot or without a number; that it votes in no ballot it promised
+  away; that it installs, catches up and learns without breaking the last premise; and
+  that the Sync names what `named` says.
+- **What the table notes** (`take_moved`): that every change that a held proposal waits for
+  is among the commands it returns. A debug build checks after each pass that no held
+  proposal could be adopted.
+- **That the leader committed after the dependencies it proposed.** The theorem says that it
+  had committed the command, not under which record.
+
+## What is proved of what an acknowledgement rests on
+
+An acknowledgement claims rows: its command's, and those of everything that they name. A
+vote that a crash can take back is no vote, so none of those rows may still be volatile
+when it leaves. The follower's side is in `follower/durability.rs`, the leader's in
+`leader/voting.rs`, and what a learning pass commits in `learner.rs`.
+
+- **What a vote's batch writes** (`RowsHere::unwritten`, `carries`). Beside its own rows, it
+  carries the rows of every command that its dependencies reach, each held here with its
+  payload and without a current row, durable or in flight. It carries nothing else. The walk
+  goes on through what it carries and stops at a command whose rows are settled or that has
+  none to write.
+- **What it leaves** (`theorem_a_batch_settles_what_it_names`). The rows of its command and
+  of all it carries are settled: the newest dependency row is of the record's dependencies
+  and facts, and the payload row is durable or in flight. What was settled before still is.
+  If nothing was owed of what the rows here name, nothing is
+  (`theorem_a_batch_leaves_nothing_owed`). The premises: the batch's barrier is the newest
+  given, and the batch writes the command's payload row, unless one is durable or in flight.
+- **What the acknowledgement waits for** (`rests_on`). Every batch in flight: those that write
+  or remove dependency rows, those that write payload rows alone, and that of a catch-up
+  window.
+- **What is durable when it leaves**
+  (`theorem_an_acknowledgement_leaves_over_durable_rows`). The outbox lets it go once each of
+  those batches is durable (`prerequisites_hold`). For every command that was settled when it
+  was published, the durable row is then the newest that was written, and the payload row is
+  durable, unless the command is nothing and has none. As long as nothing is owed, that holds
+  for its command and all that comes before it by the rows, each held here with its payload
+  or as a nothing (`theorem_what_comes_before_is_settled`). A chain ends at a command that
+  isn't, so of that one and what only it names, nothing is claimed. The premises are on the
+  journal: the batches that write a command go into it in the order of their barriers, none
+  in flight removes its row, and nothing written since writes it. A batch still open when the
+  acknowledgement was published, as a frame's is, may take other commands' rows after that
+  (`lands_as`).
+- **What a learning pass commits** (`commit_learned_where`). Only commands at ACCEPT that may
+  commit and that the votes counted here have learned, each after its dependencies. When it
+  stops, no such command is left. It says which the fast predicate learned.
+- **A leader commits nothing over a volatile proposal** (`learn`). Its proposal is its fast
+  vote, so what it proposed commits only once the proposal's batch is durable.
+- **Which proposals leave early** (`proposal_sends`). A proposal goes to each other voter once
+  and waits for its batch, unless early proposals are on, a batch of this leadership was
+  durable, the voter holds the activation, and the two make no fast quorum. From such a
+  proposal a follower learns nothing by itself: not from it with its own acknowledgement or
+  its own adoption (`theorem_an_early_proposal_decides_nothing`).
+
+Not covered:
+
+- **A batch that fails alone.** A failure can leave rows that name a command whose own rows
+  are gone, and `theorem_a_batch_leaves_nothing_owed` says nothing of that. `coordd`'s journal
+  fails every batch behind the one that failed. The voter stops if an execution's was among
+  them, and goes on otherwise. The next vote that reaches the command then writes its rows
+  again, and `carry_stale` does it for a decided one. What `carry_stale` writes is covered
+  only as to which records it looks at (`rows_due`).
+- **A dependency without its payload here**, or not initialized. A vote names it and carries
+  no row of it. Its payload row is written once the payload comes.
+- **What `follower.rs` gives**: that the updates of a batch are the rows staged for it; that
+  the rows a Sync's installation, a catch-up window and a rebinding write leave nothing owed;
+  and that every command whose rows may be older than its record is among `unwritten`.
+- **When a vote is counted.** That a follower counts its own vote only once its batch is
+  durable, and that it hears no other voter's fast acknowledgement.
+- **What is sent again**: a kept acknowledgement goes out under the batches it first waited
+  for, and one of a decided command waits for the payload row alone, since its record is
+  durable.
+- **What a frame of proposals waits for**: every batch of the proposals in it.
+
+## What is proved of a submission
+
+A collector sends a submission to every voter, or again when it hears nothing, and each
+presentation has its own admission. What the leader and the followers make of one is in
+`submission.rs`, with what they make of a payload sent for a command.
+
+- **What it is here** (`present`, `presented`): new, a duplicate, one under other facts, one
+  whose retry key another command has, one whose command was executed and retired, or one of a
+  command held or decided as nothing.
+- **What `present` says of it is so** (`theorem_what_an_answer_says`). It is a duplicate only
+  under the very facts of the payload held. Refused for its facts, its command is held under
+  those that the refusal names. Refused as decided as nothing, the table has it decided so.
+  The caller hears that another command has the key only once that command's payload row is
+  durable, by the set of durable payload rows that the replica gives.
+- **What taking it does** (`enter`, `entering`). Taken (`Took`), its record, payload and key
+  binding are there together. With no room for it (`Full`) nothing of it is, nor if its record
+  is of other facts (`OtherFacts`). A replica that started again can hold the record without
+  the payload and the binding. A submission under the record's facts is a duplicate then too
+  (`Again`), found by the record alone. It binds the key, noted in the ledger as bound without
+  a payload, and the payload is still to come.
+- **A command is initialized here once** (`theorem_a_command_is_taken_once`), whatever
+  submissions, copies of its proposal and payloads come for it, unless a Sync released it in
+  between. Its facts can still change below COMMIT, for a proposal or a selection that names
+  others. They are fixed once it is decided.
+- **A payload held is of its command's facts** (`theorem_a_payload_is_of_its_facts`): those of
+  its record, and those it was decided under, once it is decided here and ever after
+  (`theorem_what_is_decided_keeps_its_facts`). So no command is executed here, or given to a
+  peer, as a presentation that nobody accepted. The theorem is over every turn that changes a
+  record or a payload: submissions, relayed payloads, a payload that comes later or replaces
+  another, a command carried as nothing, one that catch-up installs, a release and what is
+  forgotten.
+- **What becomes of a payload sent for a command** (`transfer`,
+  `theorem_a_payload_sent_is_taken_as_sought`). It is held beside a record only under that
+  record's facts. It replaces others only below COMMIT, for a selection or a proposal that
+  names its facts, and nothing is taken that a selection rules out.
+
+Two premises are on digests: that the digest of a command's facts depends on nothing else
+(`trusted.rs`), and that a payload's identity is its command's, which `follower.rs` checks
+before it asks.
+
+Not covered:
+
+- **After a restart**, that a payload row read is of the facts of the record read with it. One
+  batch writes both, or the payload's comes after the record's.
+- **What `Leader` and `Follower` do with the answer**: the refusal that is sent, the evidence
+  published again for a duplicate, the proposal or the acknowledgement of a new command, and
+  that a turn of theirs is one of those of the theorems.
+- **Which payload rows are durable** (`served`), which `Leader` and `Follower` give `present`.
+- **What a payload is sought for** (`Follower::sought`), and the room that a command may take
+  (`turn_has_come`).
+- **A relayed payload kept for want of room**: its bound, and that it goes with its held
+  proposal.
+- **That a submission is answered at all.** One dropped for a full table, a fence or a seal is
+  the collector's to send again.
 
 ## What is proved of the journal's frontiers
 

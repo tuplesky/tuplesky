@@ -2637,6 +2637,32 @@ async fn a_cut_off_follower_answers_a_retry_only_past_a_cut() {
     }
 }
 
+/// Open watch `watch_id` on `key` from revision `start`, on a stream of its
+/// own, and return that stream.
+async fn open_watch(
+    connection: &quinn::Connection,
+    watch_id: u64,
+    key: &[u8],
+    start: u64,
+    progress_notify: bool,
+) -> quinn::RecvStream {
+    let open = coord_types::wire_v1::MessageV1::WatchOpen(coord_types::wire_v1::WatchOpenV1 {
+        watch_id,
+        namespace: coord_types::ids::NamespaceId(REQUEST_NAMESPACE),
+        key: coord_types::wire_v1::BoundedBytes::new(key.to_vec()).expect("bounded"),
+        range_end: None,
+        start_revision: Some(coord_types::ids::KvRevision::new(start).expect("nonzero")),
+        prev_kv: false,
+        progress_notify,
+    })
+    .encode()
+    .expect("bounded");
+    let (mut send, recv) = connection.open_bi().await.expect("a stream for the watch");
+    send.write_all(&open).await.expect("the open is written");
+    send.finish().expect("the open is complete");
+    recv
+}
+
 /// A watch opened on a cut-off follower replays nothing of its history
 /// until a cut (#312 finding 1, task-d145).
 ///
@@ -2672,24 +2698,7 @@ async fn a_cut_off_follower_replays_a_watch_only_past_a_cut() {
     // The follower may answer a write before it has applied it, and a
     // watch from a revision it hasn't applied is live, not history. So
     // wait for it to deliver the second write, on a watch of its own.
-    let open = coord_types::wire_v1::MessageV1::WatchOpen(coord_types::wire_v1::WatchOpenV1 {
-        watch_id: 8,
-        namespace: coord_types::ids::NamespaceId(REQUEST_NAMESPACE),
-        key: coord_types::wire_v1::BoundedBytes::new(b"x".to_vec()).expect("bounded"),
-        range_end: None,
-        start_revision: Some(coord_types::ids::KvRevision::new(2).expect("nonzero")),
-        prev_kv: false,
-        progress_notify: false,
-    })
-    .encode()
-    .expect("bounded");
-    let (mut send, mut recv) = caller
-        .connection
-        .open_bi()
-        .await
-        .expect("a stream for the watch");
-    send.write_all(&open).await.expect("the open is written");
-    send.finish().expect("the open is complete");
+    let mut recv = open_watch(&caller.connection, 8, b"x", 2, false).await;
     let delivered = tokio::time::timeout(Duration::from_secs(30), async {
         let mut reader = coord_types::wire_v1::FrameReader::new();
         let mut buf = [0u8; 4096];
@@ -2738,21 +2747,8 @@ async fn a_cut_off_follower_replays_a_watch_only_past_a_cut() {
     ];
     let watches = cases.map(|(watch_id, key, start, progress, resume)| {
         let connection = caller.connection.clone();
-        let open = coord_types::wire_v1::MessageV1::WatchOpen(coord_types::wire_v1::WatchOpenV1 {
-            watch_id,
-            namespace: coord_types::ids::NamespaceId(REQUEST_NAMESPACE),
-            key: coord_types::wire_v1::BoundedBytes::new(key.to_vec()).expect("bounded"),
-            range_end: None,
-            start_revision: Some(coord_types::ids::KvRevision::new(start).expect("nonzero")),
-            prev_kv: false,
-            progress_notify: progress,
-        })
-        .encode()
-        .expect("bounded");
         async move {
-            let (mut send, mut recv) = connection.open_bi().await.expect("a stream for the watch");
-            send.write_all(&open).await.expect("the open is written");
-            send.finish().expect("the open is complete");
+            let mut recv = open_watch(&connection, watch_id, key, start, progress).await;
             // Everything the stream carries until the follower ends it,
             // within the allowance and then some.
             let mut reader = coord_types::wire_v1::FrameReader::new();
@@ -2776,24 +2772,7 @@ async fn a_cut_off_follower_replays_a_watch_only_past_a_cut() {
     // answered `Cancelled` on its own stream, and the watch's stream
     // ends with nothing on it, not a source-lost close for a
     // subscription the caller already ended (Astra on #418).
-    let (mut send, mut recv) = caller
-        .connection
-        .open_bi()
-        .await
-        .expect("a stream for the watch");
-    let open = coord_types::wire_v1::MessageV1::WatchOpen(coord_types::wire_v1::WatchOpenV1 {
-        watch_id: 13,
-        namespace: coord_types::ids::NamespaceId(REQUEST_NAMESPACE),
-        key: coord_types::wire_v1::BoundedBytes::new(b"w".to_vec()).expect("bounded"),
-        range_end: None,
-        start_revision: Some(coord_types::ids::KvRevision::new(1).expect("nonzero")),
-        prev_kv: false,
-        progress_notify: false,
-    })
-    .encode()
-    .expect("bounded");
-    send.write_all(&open).await.expect("the open is written");
-    send.finish().expect("the open is complete");
+    let mut recv = open_watch(&caller.connection, 13, b"w", 1, false).await;
     tokio::time::sleep(Duration::from_millis(500)).await;
     let cancel = coord_types::wire_v1::MessageV1::WatchClose(coord_types::wire_v1::WatchCloseV1 {
         watch_id: 13,
