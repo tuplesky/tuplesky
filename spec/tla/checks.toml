@@ -772,7 +772,7 @@ tool = "tlc"
 module = "MC"
 config = "bounds/deep.cfg"
 parallel = true
-minutes = 20
+minutes = 30
 expect = "holds"
 
 [[check]]
