@@ -157,12 +157,37 @@ CrashKeptAcceptance ==
 PromiseOnly == step = 8 => prom[2] = 1 /\ dur[2] = 0 /\ exec[2] = <<>>
 BehindEnd == Done => exec[0] = <<1>> /\ dur[0] = 1 /\ seen[0] = <<1>>
 (***************************************************************************)
+(* A COMMIT record kept at a restart is no ACCEPT entry to install again  *)
+(* (Astra on #445, round 4). Five voters. Command 1 is accepted at b0 by  *)
+(* nodes 0, 1 and 2, and node 0 commits it. Node 1 binds b1 from nodes 0, *)
+(* 1 and 3 (1 at COMMIT), installs it and the entry, writing its COMMIT   *)
+(* row. Node 2 binds b2 from nodes 2, 3 and 4: only node 2's acceptance,  *)
+(* so 1 is an ACCEPT entry. Node 1 reports late, installs b2, keeping its *)
+(* COMMIT record at b1, executes 1 and crashes losing the execution. The  *)
+(* record comes back COMMIT and is not queued for b2's ACCEPT entry,      *)
+(* whose installation would turn it into an acceptance and count it at   *)
+(* b2 (`Follower::resume_sync` queues only what is below COMMIT).          *)
+(***************************************************************************)
+\* @type: Seq({a: Str, v: Int, w: Int, b: Int, c: Int, q: Set(Int)});
+KeptNotQueued ==
+    << St("Propose", 0, 0, 1),
+       St("Accept", 0, 0, 1), St("Accept", 1, 0, 1), St("Accept", 2, 0, 1),
+       St("Commit", 0, 0, 1),
+       Camp(1, 1, {0, 1, 3}), St("Install", 1, 1, 0), St("InstallEntry", 1, 0, 1),
+       Camp(2, 2, {2, 3, 4}), St("Install", 2, 2, 0),
+       St("Report", 1, 2, 0), St("Install", 1, 2, 0),
+       St("Execute", 1, 0, 1), St("Crash", 1, 0, 0) >>
+KeptNotQueuedEnd ==
+    Done => /\ kind[2][1] = K_ACC /\ sync[1] = 2
+            /\ rec[1][1].ph = COM /\ 1 \notin pending[1]
+
+(***************************************************************************)
 (* A crash that loses an execution catch-up made, where the voter's Sync  *)
 (* row commits the command (found by `storage-catchup`). Node 2 pulls x   *)
 (* from node 0 by catch-up (a page carries what node 0 made durable),    *)
 (* holding no record of it, then installs b1,                             *)
 (* whose Sync carries x at COMMIT. It crashes keeping none of its         *)
-(* executions: the Sync row's commit stands, so its campaign for b2 reads *)
+(* executions: the Sync row's commit stands in its report, so b2 reads   *)
 (* x at COMMIT and does not re-propose it. (Going back to the record      *)
 (* catch-up replaced, nothing, re-proposed x, decided at b0.)              *)
 (***************************************************************************)
@@ -180,7 +205,9 @@ CaughtCrash ==
        St("Crash", 2, 0, 0),
        Camp(2, 2, {1, 2}) >>
 
-CaughtKept == Done => rec[2][1].ph = COM /\ exec[2] = <<>> /\ kind[2][1] = K_COM
+\* b2's selection takes x at COMMIT, whatever node 2's record comes back
+\* as (its row, under the Sync row's commit; task-d135's traces).
+CaughtKept == Done => exec[2] = <<>> /\ kind[2][1] = K_COM
 
 (***************************************************************************)
 (* Two crashes after catch-up, without the fast path (Astra on #441, round *)
@@ -267,6 +294,42 @@ Takeover ==
        St("Propose", 1, 1, 2),
        St("Accept", 0, 1, 2) >>
 
+\* Node 0 crashes after installing b1, with the COMMIT entry over its
+\* in-memory commit unexecuted (Astra on #445, round 7): the Sync row may be
+\* durable before the entry's batch, so the record comes back at COMMIT,
+\* not pending (`TakeoverWritten`), or at ACCEPT with the entry pending
+\* again (`TakeoverUnwritten`); each outcome is reached (checked to fail).
+\* @type: Seq({a: Str, v: Int, w: Int, b: Int, c: Int, q: Set(Int)});
+TakeoverCrash ==
+    SubSeq(Takeover, 1, 4) \o SubSeq(Takeover, 6, 8) \o << St("Crash", 0, 0, 0) >>
+TakeoverWritten == exec[0] = <<>> /\ rec[0][1].ph = COM /\ 1 \notin pending[0]
+TakeoverUnwritten == exec[0] = <<>> /\ rec[0][1].ph = ACC /\ 1 \in pending[0]
+TakeoverEither == Done => TakeoverWritten \/ TakeoverUnwritten
+NotTakeoverWritten == ~(Done /\ TakeoverWritten)
+NotTakeoverUnwritten == ~(Done /\ TakeoverUnwritten)
+
+\* The b1 row is ready before node 0's next durable write (Astra on #445,
+\* round 8): a late report for b2, which waits for it
+\* (`TakeoverReported`), or its acceptance of command 2 at b1, behind it
+\* in the FIFO journal (`TakeoverAccepted`). A crash then, losing the
+\* execution or not, brings 1 back at COMMIT, not pending: checked on
+\* every outcome, with the script never stuck.
+\* @type: Seq({a: Str, v: Int, w: Int, b: Int, c: Int, q: Set(Int)});
+TakeoverReported ==
+    SubSeq(TakeoverCrash, 1, Len(TakeoverCrash) - 1)
+    \o << St("InstallEntry", 1, 0, 1),
+          Camp(2, 2, {1, 2}), St("Install", 2, 2, 0),
+          St("Report", 0, 2, 0), St("Install", 0, 2, 0),
+          St("Execute", 0, 0, 1), St("Crash", 0, 0, 0) >>
+\* @type: Seq({a: Str, v: Int, w: Int, b: Int, c: Int, q: Set(Int)});
+TakeoverAccepted ==
+    SubSeq(TakeoverCrash, 1, Len(TakeoverCrash) - 1)
+    \o << St("InstallEntry", 1, 0, 1),
+          St("Propose", 1, 1, 2), St("Accept", 1, 1, 2),
+          St("Accept", 0, 1, 2), St("Execute", 0, 0, 1),
+          St("Crash", 0, 0, 0) >>
+TakeoverRowKept == Done => rec[0][1].ph = COM /\ 1 \notin pending[0]
+
 TakeoverEarly ==
     Done => /\ kind[1][1] = K_COM /\ 1 \in ready
             /\ 0 \in accepted[1][2] /\ 1 \notin accepted[1][2]
@@ -298,6 +361,19 @@ TakeoverWaits ==
 \* @type: Seq({a: Str, v: Int, w: Int, b: Int, c: Int, q: Set(Int)});
 CommitLate == SubSeq(BehindLate, 1, 4) \o SubSeq(BehindLate, 6, Len(BehindLate))
 
-RePendedCommit == step = 11 => rec[0][1].bal = 0 /\ 1 \in pending[0]
+\* The crash finds b1's ACCEPT entry's row over node 0's in-memory commit
+\* written or not (Astra on #445, round 6): written, the record comes back
+\* at COMMIT and nothing is pending, and the script, which goes on from
+\* the other outcome, stops there. Only the unwritten outcome reaches the
+\* script's end, re-installing and executing the entry: `commit-late`
+\* checks it does (`NotDone`; Astra on #445, round 7).
+CommitRowWritten == rec[0][1].ph = COM /\ 1 \notin pending[0]
+RePendedCommit == step = 11 => \/ CommitRowWritten
+                                \/ (rec[0][1].bal = 0 /\ 1 \in pending[0])
+StuckOnlyWritten == Stuck => step = 11 /\ CommitRowWritten
+\* That outcome is reached (checked to fail).
+\* @type: Seq({a: Str, v: Int, w: Int, b: Int, c: Int, q: Set(Int)});
+CommitLateCrash == SubSeq(CommitLate, 1, 10)
+NotCommitRowWritten == ~(Done /\ CommitRowWritten)
 
 =============================================================================

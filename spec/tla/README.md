@@ -27,7 +27,7 @@ python3 scripts/ci/install_tools.py --models   # apalache-mc and tlc into ~/.car
 cargo xtask check-tools --models
 python3 scripts/ci/check_model.py               # the PR set: typecheck, witnesses, short bound
 python3 scripts/ci/check_model.py --set weekly  # the deeper bounds
-python3 scripts/ci/check_model.py --set all --shard 2/4  # one of the weekly run's four jobs
+python3 scripts/ci/check_model.py --set all --shard 2/6  # one of the weekly run's six jobs
 ```
 
 `check_model.py` first checks `calibration.toml` against the kept seeds,
@@ -68,10 +68,11 @@ its history fails too.
   (task-d134 step 2). The anchors and the re-proposals are taken when the
   candidate installs its own Sync, as the code's leader is built at
   activation, so an execution between binding and installing moves them
-  (`late-anchor`, Astra on #423). Left out: the order's tail skips an
-  entry waiting on a re-proposed command (`awaits`), and the tails move on
-  after the entries ready behind each re-proposal (`ready_tails`); an
-  activation test builds that selection directly.
+  (`late-anchor`, Astra on #423). An entry waiting on a re-proposed
+  command (`awaits`) is no anchor, and the tails move on after the entries
+  ready behind each re-proposal (`ready_tails`; task-d135 step 2, below).
+  The bounded searches do not reach such a selection; `waiting-anchor`
+  checks the operators on it, with `activation.rs`'s four commands.
 - A Sync's installation, at the candidate and at followers alike: the
   voter's own copy with the commits it holds merged in (task-d80); the
   marker releases undecided records the voter's report named and the copy
@@ -285,14 +286,15 @@ for the bounds; Apalache 0.63.0). CI's runner has 4 cores too.
 | `deep`: task-d125 on, rule off, ballots 0-2, 14 steps | pr | holds (`Safety`, `Progress`) | 4.26M | 316 s |
 | `deep-rule`: as `deep`, rule on | weekly (pr until #424: it reaches exactly `deep`'s states, and the PR set outgrew its 45 min) | holds | 4.26M | 296 s |
 | `deep-tails`: as `deep`, with the code's anchors (`CodeTails`) | pr | holds | 4.51M | 346 s |
-| `storage`: `Env` {storage, early}, task-d125 on, a crash, ballots 0-2, 12 steps | pr | holds | 3.53M | 313 s |
+| `storage`: `Env` {storage, early}, task-d125 on, a crash, ballots 0-2, 12 steps | pr | holds | 3.87M | 1,012 s on CI (full run, Dec 25) |
 | `find-hold`: `storage` with task-d98's commit hold off | pr | violates `ExecutedDecided` (found unaided) | 0.01M when found | 2 s |
 | `bag`: `Env` {bag}, task-d125 on, ballots 0-2, 14 steps (a campaign takes a step for each promise and one to select) | pr | holds | 2.20M | 171 s |
-| Bag scripts: a selection reading a report older than its reporter (`stale-report`) or as sent where its reporter's live record differs (`saved-report`), a promise whose report it never reads (`lost-report`), a candidate's crash before its selection (`crashed-candidate`), a page its donor never served because a crash took the undurable execution (`stale-page`) and one it served after a durable execution and a crash (`durable-page`) | pr | holds | 4 to 10 | 1 to 2 s each |
+| Bag scripts: a selection reading a report older than its reporter (`stale-report`) or as sent where its reporter's live record differs (`saved-report`), a promise whose report it never reads (`lost-report`), a candidate's crash before its selection (`crashed-candidate`), also owing its own report, with the fast path, storage and reports owed (`crashed-candidate-owing`), a page its donor never served because a crash took the undurable execution (`stale-page`) and one it served after a durable execution and a crash (`durable-page`) | pr | holds | 4 to 10 | 1 to 2 s each |
 | `fast`: `Env` {fast}, task-d125 on, 2 commands, ballots 0-2, 11 steps | pr | holds (`Safety`, `Progress`) | 0.74M | 196 s |
 | `fast-bag`: `Env` {fast, bag}, task-d125 on, 2 commands, ballots 0-2, 12 steps | pr | holds | 0.78M | 175 s |
 | `fast-catchup`: as `fast`, with catch-up | pr | holds | 0.83M | 242 s |
-| Fast-path scripts for task-d135: a fast decision recovered from reports as sent (`fast-bag-kept`), a follower's and the leader's restart after it (`fast-restarted`), a voter that never saw it catching it up (`fast-caught-up`), and that catch-up crashed before its window batch was durable (`fast-caught-lost`) or after, with its execution lost twice (`fast-caught-kept`), and a window of two commands durable as one batch (`fast-window-shared`), with no second window before the first has run (`fast-window-split`), and with a COMMIT held in memory (`fast-window-live`) | pr | run to their end | 6 to 22 | 1 s each |
+| Fast-path scripts for task-d135: a fast decision recovered from reports as sent (`fast-bag-kept`), a follower's and the leader's restart after it (`fast-restarted`), a voter that never saw it catching it up (`fast-caught-up`), and that catch-up crashed before its window batch was durable (`fast-caught-lost`) or after, with its execution lost twice (`fast-caught-kept`), and a window of two commands durable as one batch (`fast-window-shared`), with no second window before the first has run (`fast-window-split`), and with a COMMIT held in memory (`fast-window-live`); a Sync COMMIT entry installed and a crash before it runs (`sync-commit-kept`), with a second Sync between (`sync-commit-kept-twice`), and one over the voter's own commit whose execution a crash lost (`sync-commit-requeued`), and one over a commit held in memory, its row written before a crash (`sync-commit-written`) or not (`sync-commit-unwritten`), and executed after the install, the execution lost (`sync-commit-executed`), and written because a later campaign counted the voter's report (`sync-commit-reported`) | pr | run to their end | 6 to 22 | 1 s each |
+| A new leader's first re-proposal and an entry waiting for it, on the selections themselves: one entry alone, and `activation.rs`'s four commands (`waiting-anchor`) | pr | holds | 0 | 1 s |
 | `find-pf`: `fast`'s bound with the possible-fast rule off (`FixesOff` {"pf"}) | pr | violates `Safety` (a fast decision re-proposed, found unaided) | 599 when found | 1 s |
 | Fast-path scripts: a fast decision kept (`fast-kept`) and lost without the rule (`fast-lost`), two pre-acceptances out of order adopted in the member's order (`fast-reordered`); Astra's round 1 on #432: a kept pre-acceptance demoted (`pre-demoted`), an empty takeover (`empty-takeover`), a fast decision committed only where adopted (`fast-commit-adopted`), a duplicate synchronization (`duplicate-sync`) | pr | violates `Safety` for `fast-lost`; the others run to their end | 5 to 10 | 1 s each |
 | `find-d71`: `fast`'s bound with task-d71's two exceptions to the order check off (`FixesOff` {"d71"}) | weekly | holds | 742,643 | 192 s |
@@ -306,28 +308,28 @@ for the bounds; Apalache 0.63.0). CI's runner has 4 cores too.
 | `reads`: `Env` {reads}, task-d125 on, 2 commands, ballots 0-2, 11 steps | pr | holds (`Safety` with `ReadsSeeAnswered`, `Progress`) | 1.18M | 148 s |
 | `find-index`: `deep`'s bound with `Env` {reads} and the read barrier's wait for its index off (`FixesOff` {"index"}) | pr | violates `Safety` (a leader answers before executing a command a follower executed, found unaided in 9 steps) | 0.04M when found | 7 s |
 | Read scripts: a read at a deposed leader, with the confirmation round (`stale-read-on`, never confirmed) and without it (`stale-read-off`), and at the current leader (`current-read`); Astra's round 1 on #436: no index before the leader proposes (`read-index`), a confirming voter synchronized (`confirm-synced`), no answer after the ballot is lost (`answer-deposed`); round 2: a re-proposal's index (`read-reproposed`) | pr | holds; violates `Safety`; holds otherwise | 6 to 20 | 1 s each |
-| Storage scripts: the early send at three voters (`early-three`) and five with the leader's crash after the third adoption (`early-five`), the hold off and on (`hold-off`, `hold-on`), an execution lost ahead of its durability (`behind`), a crash losing a caught-up execution under a Sync row's commit (`caught-crash`), and a reloaded caught-up row crashed again (`caught-twice`) or pulled again first (`caught-repulled`), a crash after installing a Sync (`behind-late`, `commit-late`), a takeover's re-proposal (`takeover-early`, `takeover-executed`) | pr | holds; violates `ExecutedDecidedAtEnd` / holds; holds otherwise | 10 to 16 | 1 s each |
+| Storage scripts: the early send at three voters (`early-three`) and five with the leader's crash after the third adoption (`early-five`), the hold off and on (`hold-off`, `hold-on`), an execution lost ahead of its durability (`behind`), a crash losing a caught-up execution under a Sync row's commit (`caught-crash`), and a reloaded caught-up row crashed again (`caught-twice`) or pulled again first (`caught-repulled`), a crash after installing a Sync (`behind-late`, `commit-late`, and the ACCEPT entry's row over the in-memory commit written first, `commit-late-written`), a takeover's re-proposal (`takeover-early`, `takeover-executed`) and a crash before its COMMIT entry runs, the entry's row written or not (`takeover-crash-written`, `takeover-crash-unwritten`) or written because a late report or an acceptance followed it (`takeover-reported`, `takeover-accepted`), a COMMIT record a restart keeps not queued for a later ACCEPT entry (`kept-not-queued`, five voters) | pr | holds; violates `ExecutedDecidedAtEnd` / holds; `commit-late` runs to its end; each `takeover-crash` outcome is reached; `takeover-reported` and `takeover-accepted` hold on every outcome; holds otherwise | 10 to 16 | 1 s each |
 | `find-d77`: `deep` with task-d77's carry off | pr | violates `NoReproposalOfDecided` (task-d77's shape, found unaided) | 0.91M when found | 21 s |
-| Calibration scripts: task-d77 (`d77-off`, `-on`), task-d80 pending (`d80-off`, `-on`, `-off-check`) and held (`d80-held-off`, `-on`), task-d33 (`d33-off`, `-on`) | pr | violates `NoReproposalOfDecided` / holds; violates `NoReproposalOfDecided` / holds / holds, refused; violates `XStillCommitted` / holds; violates `NoIncompatible` / holds | 14 to 27 | 1 to 2 s each |
+| Calibration scripts: task-d77 (`d77-off`, `-on`), task-d80 pending (`d80-off`, `-on`, `-off-check`) and held (`d80-held-off`, `-on`, and with storage, a later Sync and a crash, `-row`), task-d33 (`d33-off`, `-on`) | pr | violates `NoReproposalOfDecided` / holds; violates `NoReproposalOfDecided` / holds / holds, refused; holds / holds / holds; violates `NoIncompatible` / holds | 14 to 27 | 1 to 2 s each |
 | `short`: task-d125 on, ballots 0-3, 12 steps | weekly | holds | 5.21M | 415 s |
 | `short-rule`: as `short`, rule on | weekly | holds | 5.21M | 860 s on CI (full run, Dec 22) |
-| `restarts`: a restart and catch-up, ballots 0-2, 14 steps | weekly | holds | 9.41M | 2,108 s on CI (weekly run, Dec 21) |
-| `three`: 3 commands, a restart and catch-up, ballots 0-2, 13 steps | weekly | holds | 17.83M | 3,896 s on CI (full run, Dec 22) |
-| `three-rule`: as `three`, rule on | weekly | holds | 17.83M | 5,261 s on CI (full run, Dec 22) |
-| `three-tails`: as `three`, with the code's anchors | weekly | holds | 18.45M | 5,162 s on CI (full run, Dec 22) |
-| `find-forgotten-anchor`: `three-tails`'s bound, for an acceptance naming two anchors at a voter that forgot one | weekly | violates `NoForgottenAnchor` (at the first successor past the 13-step bound, which TLC checks but does not expand) | 18.31M when found | 1,216 s on CI (full run, Dec 22) |
+| `restarts`: a restart and catch-up, ballots 0-2, 14 steps | weekly | holds | 13.20M | 3,643 s on CI (full run, Dec 25) |
+| `three`: 3 commands, a restart and catch-up, ballots 0-2, 13 steps | weekly | holds | 23.13M | 7,776 s on CI (full run, Dec 25) |
+| `three-rule`: as `three`, rule on | weekly | holds | 23.13M | 8,394 s on CI (full run, Dec 25) |
+| `three-tails`: as `three`, with the code's anchors | weekly | holds | 23.74M | 6,177 s on CI (full run, Dec 25) |
+| `find-forgotten-anchor`: `three-tails`'s bound, for an acceptance naming two anchors at a voter that forgot one | weekly | violates `NoForgottenAnchor` (at the first successor past the 13-step bound, which TLC checks but does not expand) | 23.58M when found | 1,796 s on CI (full run, Dec 25) |
 | `installer`: the installer-side rule alone (task-d125 off), 14 steps, with `InstallWaitServed` and `LeaderNeverWaits` | weekly | holds | 4.26M | 260 s |
-| `installer-catchup`: the rule as built (task-d147), with task-d125's check, a restart and catch-up, 14 steps | weekly | holds | 9.41M | 1,278 s on CI (full run, Dec 22) |
+| `installer-catchup`: the rule as built (task-d147), with task-d125's check, a restart and catch-up, 14 steps | weekly | holds | 13.20M | 2,358 s on CI (full run, Dec 25) |
 | `w`: W alone (task-d125 off), 14 steps | weekly | holds | 4.24M | 299 s |
-| `find-d33`: `deep` with catch-up, refused campaigns counted and task-d33's overlay off, with `NoIncompatible` | weekly | holds (6.08M with the overlay on) | 6.03M | 330 s (3 workers) |
-| `storage-deep`: as `storage`, 13 steps | weekly | holds | 8.74M | 771 s |
-| `storage-catchup`: as `storage`, with catch-up, 13 steps | weekly | holds | 11.19M (18.44M before a page carried only the donor's durable prefix, #430) | 1,841 s locally |
-| `storage-five`: `Env` {storage, early} at five voters (every follower gets early copies), ballots 0-1, a crash, 11 steps | weekly | holds | 3.87M | 1,408 s on CI (weekly run, Dec 21) |
-| `bag-storage`: `Env` {storage, bag}, with catch-up, a crash, ballots 0-2, 14 steps | weekly | holds | 7.59M (13.62M before a page carried only the donor's durable prefix, #430) | 736 s locally |
+| `find-d33`: `deep` with catch-up, refused campaigns counted and task-d33's overlay off, with `NoIncompatible` | weekly | holds (6.08M with the overlay on) | 6.08M | 542 s on CI (full run, Dec 25) |
+| `storage-deep`: as `storage`, 13 steps | weekly | holds | 9.76M | 1,602 s on CI (full run, Dec 25) |
+| `storage-catchup`: as `storage`, with catch-up, 13 steps | weekly | holds | 12.62M (11.19M before task-d135 step 2; 18.44M before a page carried only the donor's durable prefix, #430) | 3,445 s on CI (full run, Dec 25) |
+| `storage-five`: `Env` {storage, early} at five voters (every follower gets early copies), ballots 0-1, a crash, 11 steps | weekly | holds | 4.09M | 1,178 s on CI (full run, Dec 25) |
+| `bag-storage`: `Env` {storage, bag}, with catch-up, a crash, ballots 0-2, 14 steps | weekly | holds | 8.27M (7.59M before task-d135 step 2; 13.62M before a page carried only the donor's durable prefix, #430) | 1,442 s on CI (full run, Dec 25) |
 | `fast-deep`: as `fast`, 12 steps | weekly | holds | 1.73M | 437 s |
-| `fast-restarts`: as `fast`, with a restart | weekly | holds | 2.64M | 793 s |
-| `fast-storage`: `Env` {fast, storage}, with catch-up and a crash | weekly | holds | 2.01M | 637 s |
-| `fast-payload`: `Env` {fast, payload} | weekly | holds | measuring | |
+| `fast-restarts`: as `fast`, with a restart | weekly | holds | 2.67M | 1,167 s on CI (full run, Dec 25) |
+| `fast-storage`: `Env` {fast, storage}, with catch-up and a crash | weekly | holds | 2.04M | 1,211 s on CI (full run, Dec 25) |
+| `fast-payload`: `Env` {fast, payload} | weekly | holds | 7.00M | 2,015 s on CI (full run, Dec 25) |
 | `reads-deep`: as `reads`, 13 steps | weekly | holds | 6.72M | 789 s |
 
 The runs with task-d121's rule on reach exactly the states the runs with it
@@ -377,9 +379,11 @@ What the model does not reach is left to the Rust replay, as each entry's
     Sync's pending entry; b4's Sync leaves x out. `d80-off` (task-d125's
     check off, as then) re-proposes x; `d80-off-check` (on) refuses the
     campaign instead, since the COMMIT entry it would carry names x;
-    `d80-on` holds. Held case: node 0 installed x's commit; without the
-    merge a restart turns it back into an acceptance (`d80-held-off`), with
-    it the copy keeps it (`d80-held-on`). The seed's second command, lost
+    `d80-on` holds. Held case: node 0 installed x's commit, which wrote its
+    COMMIT record as a row, so a restart keeps it with the merge
+    (`d80-held-on`) and, since task-d135 step 2, without it
+    (`d80-held-off` holds; Astra on #445: this model kept a commit only
+    where the copy named it before). The seed's second command, lost
     and then re-proposed, is Rust-only. `deep`'s bound with the merge off
     reaches nothing (4,259,286 states).
   - 19/3/507 twice and 19/3/2564, task-d125: the seed witnesses and
@@ -394,8 +398,9 @@ What the model does not reach is left to the Rust replay, as each entry's
     overlaid, as the code once did: a command the voter executed, or
     committed under the copy's dependencies, stays COMMIT, and the
     dependencies are the copy's. `find-d33` (`deep`'s bound with catch-up,
-    weekly) does not reach it: the script reaches ballot 4 in 26 steps,
-    beyond that bound (6,028,088 states, 6,075,504 with the fix on).
+    weekly, the fix off) does not reach it: the script reaches ballot 4 in
+    26 steps, beyond that bound (6,075,504 states on the full CI run of
+    Dec 24).
   - 2/3/6, task-d34's part 2: a fast-set member's acknowledgement carries
     the leader's path under dependencies of its own. With the fix off
     (`"d34"`) it counts toward the fast quorum: `d34-off` learns command 2
@@ -526,7 +531,14 @@ voter installs b1's Sync: its acceptance at b0 matches the entry's
 dependencies but is not the entry's acceptance at b1, so the entry is
 pending again and the voter commits it at b1 (Astra on #425; stuck
 before). `commit-late` is the same with the commit held in memory and
-never executed (Astra's round 2). `takeover-early` has b1's new leader re-propose a COMMIT entry it
+never executed (Astra's round 2); it ends only where the entry's row was
+not written, re-installing and executing the entry (`NotDone`, Astra on
+#445). `takeover-crash-written` and `takeover-crash-unwritten` crash
+node 0 after it installs b1's COMMIT entry over its own commit held in
+memory, unexecuted, and reach both outcomes of the entry's row (Astra on
+#445, round 7); `takeover-reported` and `takeover-accepted` crash it
+after a late report for b2, or an acceptance of command 2, followed the
+row, and the row is written (round 8). `takeover-early` has b1's new leader re-propose a COMMIT entry it
 has not executed: that batch makes the leadership ready, and the next
 command reaches node 0 before the leader accepts it; `takeover-executed`
 re-proposes nothing, since the leader executed the COMMIT, and the next
@@ -677,13 +689,50 @@ and what the first traces showed it lacked.
   re-proposes, after the selection's re-proposals and chained in identity
   order, what it pre-accepted after its own report and no entry or
   re-proposal names (`Follower::into_recovered`'s `arrived`).
+- **A report as it is sent** (with `"payload"`). A voter sends the
+  report it owes once every batch written before its promise is durable
+  (`deliver_due_report`), and the report is its durable ledger then: a
+  payload that reached it after the promise is named if its rows are
+  durable by then. `Promise` owes the report (`due`) and `Report` sends
+  it, naming any part of what was pre-accepted since. Such a record has
+  no acknowledgement (its voter promised past its Sync), so a report that
+  leaves it out hides no decision. Until the report goes, a Sync releases
+  nothing at the voter (`report_cut` is empty).
+- **Entries that wait on re-proposals** (with `CodeTails`). An entry
+  whose selected dependencies reach, through other entries, a command the
+  selection re-proposes is proposed right after the last such command,
+  and the re-proposal chain goes on after the tails of what that placed
+  (`Leader::from_recovered`'s `awaits` and `ready_tails`; task-d33,
+  task-d34). Before, the model chained every re-proposal after the one
+  before it.
+- **A leader after its restart.** It comes back a follower at its ballot
+  (`deposed`), and a payload that reaches it there is pre-accepted as at
+  any follower.
+
+With these (task-d135 step 2), a restart restores a record as its durable row,
+COMMIT included, and an entry installed over a record alike is a step;
+the restart keeps the COMMIT record a Sync entry's install wrote, through
+later Syncs too (a ghost `comRow` names such records, since neither the
+latest Sync nor the ballot's selection need name the command: task-d80's
+merge carries it), and the row a Sync entry writes over a commit held in
+memory, which a restart finds written or not (`rowDue`, `RowReady`)
+unless a report counted or sent since waited for it, or an acceptance
+went behind it in the journal (`WriteQueued`; `sync-commit-reported`,
+`takeover-reported`, `takeover-accepted`), and queues a Sync COMMIT entry again whose
+record came back below COMMIT (Astra on #445). Both ghosts stay empty in
+a bound with no restart (`RowGhosts`), and a run's last restart empties
+them, since nothing after it reads them. With restarts the bounds grew
+(full CI run, Dec 25): `restarts` and `installer-catchup` 9.43M to 13.20M,
+`three` 17.85M to 23.13M, `three-tails` 18.47M to 23.74M, `storage-catchup`
+11.48M to 12.62M, `storage-deep` 8.77M to 9.76M, `bag-storage` 7.92M to
+8.27M, `storage-five` 3.88M to 4.09M and `storage` 3.54M to 3.87M.
 
 It is a part of its own because it multiplies the fast path's
 interleavings: `fast` with it passed its 20 minutes, so `fast-payload`
-runs it weekly, and every trace check takes it. `fast`, `bag`, `restarts`,
-`storage` and `deep` reach the states they did (742,643, 2,197,456,
-9,408,724, 3,529,292 and 4,259,286): the other changes act only with
-`"fast"`'s restarts, catch-up or storage.
+runs it weekly, and every trace check takes it. `fast`, `bag` and `deep`
+reach the states they did (742,643, 2,197,456 and 4,259,286), and
+`deep-tails` its 4,509,058: the other changes act only with restarts,
+catch-up or storage.
 
 ### Checking a simulator trace (task-d135)
 
@@ -714,7 +763,11 @@ check at about 40 states a second), so the checks take shortened runs
 dependencies are unrolled for four commands (`KBound`), so the checker
 takes a trace of at most four, and only one that ends with its counters
 line: a file cut short is not a run (`--prefix` checks one anyway, to
-debug). Each refusal so far was a gap in the model, closed above.
+debug). A follower applies a Sync (its releases, demotions and entries)
+once the Sync's row is durable, where the model installs it in one step,
+so a trace shows a follower's synchronized ballot only from then
+(`synced_selection`). Each refusal so far was a gap in the model, closed
+above.
 
 ### A wipe and the peer store (task-d134 step 2, part 6)
 

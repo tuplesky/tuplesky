@@ -301,6 +301,11 @@ VARIABLES
     \* to 3).
     \* @type: Int -> {cmds: Set(Int), open: Bool};
     cwin,
+    \* With "payload", the ballot whose report v owes its candidate, or -1
+    \* (task-d135): the report goes once what came before the promise is
+    \* durable, and names what is durable then.
+    \* @type: Int -> Int;
+    due,
     \* Env's "wipe" (part 6): each voter's store generation (a wipe makes
     \* a new store under the same identity); the peer store's rows, the
     \* store v recorded for w (-1: no row); and the stores a ballot's
@@ -311,6 +316,18 @@ VARIABLES
     peerRow,
     \* @type: Int -> (Int -> Int);
     counted,
+    \* The commands whose COMMIT record v wrote as a row installing its
+    \* Sync copy's COMMIT entry (`Follower` writes the row as it installs;
+    \* Astra on #445), or over the commit it held in memory (`RowReady`): a
+    \* restart keeps such a record whatever Syncs came since, where it
+    \* demotes a commit held only in memory.
+    \* @type: Int -> Set(Int);
+    comRow,
+    \* The entries of v's Sync it found committed in memory and not
+    \* executed as it installed: their rows are written once ready
+    \* (`RowReady`).
+    \* @type: Int -> Set(Int);
+    rowDue,
     \* Env's "reads" (part 7): one current read at the leader read barrier
     \* (`reads.rs`, task-d50): its stage, ballot and leader, its index (the
     \* commands of its ballot it waits for), the commands some voter had
@@ -324,8 +341,8 @@ VARIABLES
     \* @type: Int -> Set(Int);
     rprop
 
-wipeVars == <<gen, peerRow, counted>>
-fastVars == <<rpath, plog, ktail, ppath, pseq, facks, fastd, epath, priorPath, cwin>>
+wipeVars == <<gen, peerRow, counted, comRow, rowDue>>
+fastVars == <<rpath, plog, ktail, ppath, pseq, facks, fastd, epath, priorPath, cwin, due>>
 envVars == <<dur, seen, deposed, sentEarly, ready, caught, prior, rep, fastVars, wipeVars, rd, rprop>>
 
 vars == <<rec, exec, row, prom, sync, copyKind, copyDeps, pending, propd, pdeps,
@@ -434,9 +451,12 @@ Init ==
     /\ epath = [b \in Ballots |-> [c \in Cmds |-> <<>>]]
     /\ priorPath = [v \in Voters |-> [c \in Cmds |-> <<>>]]
     /\ cwin = [v \in Voters |-> NoWindow]
+    /\ due = [v \in Voters |-> -1]
     /\ gen = [v \in Voters |-> 0]
     /\ peerRow = [v \in Voters |-> [w \in Voters |-> -1]]
     /\ counted = [b \in Ballots |-> [w \in Voters |-> -1]]
+    /\ comRow = [v \in Voters |-> {}]
+    /\ rowDue = [v \in Voters |-> {}]
     /\ rd = NoRead
     /\ rprop = [b \in Ballots |-> {}]
 
@@ -524,7 +544,39 @@ Propose(c) ==
         /\ UNCHANGED <<exec, row, prom, sync, copyKind, copyDeps, pending, pnothing,
                        accepted, bound, kind, edeps, reporters, cut, restarts,
                        commitLinkRefusals, incompatible,
-                       dur, seen, deposed, ready, caught, prior, rep, fastd, epath, priorPath, cwin, wipeVars, rd>>
+                       dur, seen, deposed, ready, caught, prior, rep, fastd, epath, priorPath, cwin, due, wipeVars, rd>>
+
+\* An entry of v's Sync over a commit it holds in memory, not executed
+\* there (`rowDue`): installing leaves the record as it is, and the
+\* entry's row is written once it is ready (`Follower::advance_sync`
+\* persists the committed record; Astra on #445, rounds 5 and 6). A
+\* restart finds each such row written or not, unless a write that had
+\* to follow it was durable (`WriteQueued`).
+RowReady(v) ==
+    {c \in rowDue[v] : /\ rec[v][c].ph = COM
+                      /\ \A d \in copyDeps[v][c] : rec[v][d].ph >= ACC \/ d \in ExecSet(v)}
+
+\* `comRow` and `rowDue` tell restart outcomes apart, and nothing else
+\* reads them: once no restart is left, they stay empty (Astra on #445,
+\* round 7, for bounds with none).
+RowGhosts == restarts < MaxRestarts
+
+\* A report waits for every batch queued before its cut to be durable
+\* (`report_cut`'s barrier; `deliver_due_report`), so once a report of the
+\* voters in S is counted, or sent, each Sync row they had queued, one
+\* ready to write, is written: no later crash takes it back (Astra on
+\* #445, round 7). So does a late report, and an acceptance, whose row
+\* the model takes as durable when it is made (round 8). Other records
+\* the model keeps from the step that makes them (a pre-acceptance, an
+\* entry's install) leave the row's outcome open: more crash outcomes
+\* than the code has, none fewer.
+WriteQueued(S) ==
+    /\ comRow' = IF RowGhosts
+                 THEN [w \in Voters |-> IF w \in S THEN comRow[w] \cup RowReady(w) ELSE comRow[w]]
+                 ELSE comRow
+    /\ rowDue' = IF RowGhosts
+                 THEN [w \in Voters |-> IF w \in S THEN rowDue[w] \ RowReady(w) ELSE rowDue[w]]
+                 ELSE rowDue
 
 \* A voter synchronized at b adopts b's proposal of a new command or a
 \* re-proposal (the slow path's acknowledgement), under guard_accept:
@@ -555,7 +607,12 @@ Accept(v, b, c) ==
                    pnothing, bound, kind, edeps, reporters, cut, tail, submitted, restarts,
                    commitLinkRefusals, incompatible,
                    dur, seen, deposed, sentEarly, caught, prior, rep,
-                   ktail, ppath, pseq, facks, fastd, epath, priorPath, cwin, wipeVars, rd, rprop>>
+                   ktail, ppath, pseq, facks, fastd, epath, priorPath, cwin, due,
+                   gen, peerRow, counted, rd, rprop>>
+    \* The acceptance's row is durable at once here, and the journal is
+    \* FIFO: every Sync row v had queued before it is written too (Astra on
+    \* #445, round 8).
+    /\ WriteQueued({v})
 
 \* A voter that accepted b's proposal learns that it was decided. (One
 \* that holds it below ACCEPT learns the decision through catch-up here:
@@ -574,7 +631,7 @@ Commit(v, b, c) ==
                    pnothing, accepted, bound, kind, edeps, reporters, cut, tail, submitted,
                    restarts, commitLinkRefusals, incompatible,
                    dur, seen, deposed, sentEarly, ready, caught, prior, rep,
-                   rpath, plog, ktail, ppath, pseq, facks, fastd, epath, priorPath, cwin, wipeVars, rd, rprop>>
+                   rpath, plog, ktail, ppath, pseq, facks, fastd, epath, priorPath, cwin, due, wipeVars, rd, rprop>>
 
 \* Env's "fast": a follower synchronized at b pre-accepts b's new command
 \* c when its payload arrives, on its own key log: depending on its key's
@@ -592,7 +649,9 @@ PreAccept(v, b, c) ==
     \* synchronized at. Without it, the payload follows the proposal.
     /\ IF Payload THEN TRUE
        ELSE c \in propd[b] /\ kind[b][c] = K_NONE /\ prom[v] = b
-    /\ v # LeaderOf(b)
+    \* A leader proposes; one deposed by its restart came back a follower
+    \* at its ballot, and pre-accepts as one (task-d135's traces).
+    /\ IF v = LeaderOf(b) THEN b \in deposed ELSE TRUE
     /\ sync[v] = b
     /\ rec[v][c].ph = NONE /\ c \notin ExecSet(v)
     /\ LET d == ktail[v] \ {c}
@@ -614,7 +673,7 @@ PreAccept(v, b, c) ==
                    pnothing, accepted, bound, kind, edeps, reporters, cut, tail, submitted,
                    restarts, commitLinkRefusals, incompatible,
                    dur, seen, deposed, sentEarly, ready, caught, prior, rep,
-                   ppath, pseq, fastd, epath, priorPath, cwin, wipeVars, rd, rprop>>
+                   ppath, pseq, fastd, epath, priorPath, cwin, due, wipeVars, rd, rprop>>
 
 \* b's leader, still leading b, learns c decided fast: the fast set's
 \* acknowledgements alike with its proposal, its own counted, make the
@@ -630,7 +689,7 @@ FastCommit(b, c) ==
                    pnothing, accepted, bound, kind, edeps, reporters, cut, tail, submitted,
                    restarts, commitLinkRefusals, incompatible,
                    dur, seen, deposed, sentEarly, ready, caught, prior, rep,
-                   rpath, plog, ktail, ppath, pseq, facks, epath, priorPath, cwin, wipeVars, rd, rprop>>
+                   rpath, plog, ktail, ppath, pseq, facks, epath, priorPath, cwin, due, wipeVars, rd, rprop>>
 
 \* The released order: v's executed order once it is longer than any
 \* before it (a re-execution after a crash re-releases what was seen).
@@ -730,7 +789,7 @@ CatchUpStep(v, w) ==
     /\ UNCHANGED <<prom, sync, copyKind, copyDeps, propd, pdeps, pnothing, accepted,
                    bound, kind, edeps, reporters, cut, tail, submitted, restarts,
                    commitLinkRefusals, incompatible, deposed, sentEarly, ready, rep,
-                   plog, ppath, pseq, facks, fastd, epath, wipeVars, rd, rprop>>
+                   plog, ppath, pseq, facks, fastd, epath, due, wipeVars, rd, rprop>>
 
 \* With "fast" and storage: v's catch-up window batch becomes durable, all
 \* its commands' dependency and payload rows at once (one `PersistBatch`
@@ -742,7 +801,7 @@ WindowDurable(v) ==
                    pnothing, accepted, bound, kind, edeps, reporters, cut, tail, submitted,
                    restarts, commitLinkRefusals, incompatible, dur, seen, deposed, sentEarly,
                    ready, caught, prior, rep, rpath, plog, ktail, ppath, pseq, facks, fastd,
-                   epath, priorPath, wipeVars, rd, rprop>>
+                   epath, priorPath, due, wipeVars, rd, rprop>>
 
 \* A phase a report names as undecided, which a Sync that does not name the
 \* command releases (task-d24): one rule for the live rows, the rows a
@@ -757,7 +816,8 @@ IsUndecided(ph) == ph \in {PRE, ACC}
 \* With "storage", the crash keeps the executions durable through D and
 \* any prefix of those after it (a group's batch may have reached the disk
 \* unacknowledged); an execution it loses goes back to the record it
-\* executed from: the acceptance or the Sync row's commit. A record
+\* executed from, as its row says: the acceptance, even under the Sync
+\* row's commit, which a report still overlays (task-d135's traces). A record
 \* catch-up installed is a row at COMMIT once its window batch is durable
 \* (`install_pulled`), and comes back as it is; before, the crash takes
 \* it back to the record catch-up replaced, with its path. With "fast"
@@ -777,17 +837,25 @@ RestartKeeping(v, k) ==
        \* A candidate holding its own report for its unbound ballot, which
        \* the crash takes back (Astra on #430, round 2).
        \/ Bag /\ prom[v] \notin bound /\ LeaderOf(prom[v]) = v /\ rep[prom[v]][v].has
+       \* An entry's row over a commit held in memory, not executed and
+       \* not yet written, ready or not: the Sync row may be durable
+       \* before the entry's batch (Astra on #445, round 7).
+       \/ \E c \in rowDue[v] : rec[v][c].ph = COM /\ c \notin ExecSet(v)
        \* With the fast path a restart rebuilds the key log from the records,
        \* and a leader comes back as a follower.
        \/ Fast
     /\ k >= dur[v] /\ k <= Len(exec[v])
     /\ ~Storage => k = Len(exec[v])
     /\ LET lost0 == {exec[v][i] : i \in {j \in DOMAIN exec[v] : j > k}} IN
+       \* A lost window under the Sync row's commit keeps that commit.
        \E back \in IF Fast THEN {{c \in (IF cwin[v].open THEN cwin[v].cmds ELSE {}) : copyKind[v][c] # K_COM}}
                    ELSE SUBSET {c \in lost0 \cap caught[v] : copyKind[v][c] # K_COM /\ prior[v][c] # Restored} :
+       \E wrote \in SUBSET RowReady(v) :
        LET kept == SubSeq(exec[v], 1, k)
            lost == lost0
-           \* A lost execution under the Sync row's commit keeps it.
+           \* A record comes back as its row: the Sync row's commit
+           \* does not make it one (task-d135's traces; the report
+           \* still overlays it, `Overlaid`).
            r1 == [c \in Cmds |-> IF c \in back THEN prior[v][c] ELSE rec[v][c]]
            \* Caught-up rows whose window is durable stay at COMMIT, through
            \* any number of restarts until the execution is durable
@@ -795,14 +863,24 @@ RestartKeeping(v, k) ==
            rows == caught[v] \ back
            p1 == [c \in Cmds |-> IF c \in back THEN priorPath[v][c] ELSE rpath[v][c]]
            still == {c \in rows : \A i \in 1..k : exec[v][i] # c}
+           keptSet == {kept[i] : i \in DOMAIN kept}
+           \* The COMMIT record installing a Sync copy's COMMIT entry wrote
+           \* stays, through later Syncs too (`comRow`; Astra on #445).
+           synced(c) == c \in comRow[v] \cup wrote /\ r1[c].ph = COM
            r3 == [c \in Cmds |->
                     IF /\ r1[c].ph = COM
                        /\ (c \in lost \/ c \notin ExecSet(v))
-                       /\ copyKind[v][c] # K_COM
                        /\ c \notin rows
+                       /\ ~synced(c)
                     THEN [r1[c] EXCEPT !.ph = ACC]
                     ELSE r1[c]]
        IN /\ rec' = [rec EXCEPT ![v] = r3]
+          /\ comRow' = IF restarts + 1 < MaxRestarts
+                       THEN [comRow EXCEPT ![v] = @ \cup wrote]
+                       ELSE [w \in Voters |-> {}]
+          /\ rowDue' = IF restarts + 1 < MaxRestarts
+                       THEN [rowDue EXCEPT ![v] = {}]
+                       ELSE [w \in Voters |-> {}]
           /\ exec' = [exec EXCEPT ![v] = kept]
           /\ row' = [row EXCEPT ![v] = [c \in Cmds |-> IF c \in lost THEN {} ELSE row[v][c]]]
           /\ dur' = [dur EXCEPT ![v] = k]
@@ -813,12 +891,23 @@ RestartKeeping(v, k) ==
           \* dependencies is not: the restored voter could not commit it
           \* at its ballot; `Follower::resume_sync` queues every entry
           \* below COMMIT; Astra on #425, rounds 1 and 2).
+          \* So is a COMMIT entry restored below COMMIT and not executed
+          \* (an execution the crash lost, of a command whose record was
+          \* not the entry's): the report overlays it at COMMIT again
+          \* (Astra on #445).
           /\ pending' = [pending EXCEPT ![v] =
                            @ \cup {c \in lost \cup {d \in Cmds : LostCommit(v, d)} :
                                                /\ copyKind[v][c] = K_ACC
+                                               \* Not a COMMIT record kept (`resume_sync`
+                                               \* queues only what is below COMMIT;
+                                               \* Astra on #445, round 4).
+                                               /\ r3[c].ph # COM
                                                /\ ~(/\ r3[c].ph >= ACC
                                                     /\ r3[c].deps = copyDeps[v][c]
-                                                    /\ r3[c].bal = sync[v])}]
+                                                    /\ r3[c].bal = sync[v])}
+                             \cup {c \in Cmds : /\ copyKind[v][c] = K_COM
+                                                /\ r3[c].ph # COM
+                                                /\ c \notin keptSet}]
           /\ cut' = IF prom[v] # sync[v]
                     THEN [cut EXCEPT ![v][prom[v]] = {c \in Cmds : IsUndecided(r3[c].ph)}]
                     ELSE cut
@@ -851,11 +940,14 @@ RestartKeeping(v, k) ==
                       IF LeaderOf(b) = v /\ b \notin bound
                       THEN [rep[b] EXCEPT ![v].has = FALSE] ELSE rep[b]]
               ELSE rep
+    \* Nor a report it owed (`Follower::restore` restores no report due;
+    \* Astra on #445): its own, for its own campaign, is gone with it.
+    /\ due' = [due EXCEPT ![v] = -1]
     /\ restarts' = restarts + 1
     /\ UNCHANGED <<prom, sync, copyKind, copyDeps, propd, pdeps,
                    pnothing, accepted, bound, kind, edeps, reporters, tail, submitted,
                    commitLinkRefusals, incompatible, seen, sentEarly, ready,
-                   ppath, pseq, facks, fastd, epath, wipeVars, rd, rprop>>
+                   ppath, pseq, facks, fastd, epath, gen, peerRow, counted, rd, rprop>>
 
 Restart(v) == \E k \in 0..K : RestartKeeping(v, k)
 
@@ -1253,6 +1345,41 @@ LatestKnown(cand, entries, ed) ==
 
 Before(repr, c) == {r \in repr : r < c}
 
+\* The selected dependencies of entry e followed through entries only, as
+\* `Leader::from_recovered` walks its `dependents`, K - 1 steps unrolled.
+\* @type: (Set(Int), Int -> Set(Int), Int) => Set(Int);
+EntryReach(entries, ed, e) ==
+    LET R1 == ed[e]
+        R2 == R1 \cup UNION {ed[x] : x \in R1 \cap entries}
+    IN R2 \cup UNION {ed[x] : x \in R2 \cap entries}
+
+\* A new leader's re-proposals, from its selection's entries `ents` (their
+\* dependencies `ed`) and the re-proposed commands it has not committed
+\* (`open`). An entry awaits the open re-proposals it reaches.
+\* @type: (Set(Int), Int -> Set(Int), Set(Int), Int) => Set(Int);
+Awaits(ents, ed, open, e) == EntryReach(ents, ed, e) \cap open
+\* The latest the leader knows of what awaits nothing: an entry waiting
+\* for a re-proposal is no anchor of it (`last` skips what awaits; Astra
+\* on #445).
+\* @type: (Int, Set(Int), Int -> Set(Int), Set(Int)) => Set(Int);
+FirstLatest(cand, ents, ed, open) ==
+    LatestKnown(cand, {e \in ents : Awaits(ents, ed, open, e) = {}}, ed)
+\* The entries placed after re-proposal r, the last they await, and the
+\* tails of r with them (`ready_tails`).
+\* @type: (Set(Int), Int -> Set(Int), Set(Int), Int) => Set(Int);
+TailsAfter(ents, ed, open, r) ==
+    LET placed == {e \in ents : /\ r \in Awaits(ents, ed, open, e)
+                              /\ \A q \in Awaits(ents, ed, open, e) : q <= r}
+        S == {r} \cup placed
+    IN {c \in S : c \notin UNION {ed[x] : x \in S \cap ents}}
+\* A re-proposal's dependencies: the anchors for the first, else the tails
+\* after the one before it.
+\* @type: (Set(Int), Set(Int), Set(Int), Int -> Set(Int), Set(Int), Int) => Set(Int);
+ChainDeps(anc, repr, ents, ed, open, c) ==
+    LET before == {r \in repr : r < c} IN
+    IF before = {} THEN anc
+    ELSE TailsAfter(ents, ed, open, Max(before))
+
 \* A re-proposal's dependency: the re-proposal before it, or the anchors.
 \* @type: (Set(Int), Set(Int), Int) => Set(Int);
 ReproposalDeps(repr, anchors, c) ==
@@ -1348,6 +1475,7 @@ CampaignFrom(cand, b, Q) ==
     /\ peerRow' = IF PeerStore THEN Record(peerRow, cand, Q \ {cand}) ELSE peerRow
     /\ counted' = IF PeerStore THEN [counted EXCEPT ![b] = [w \in Voters |-> IF w \in Q THEN gen[w] ELSE -1]]
                   ELSE counted
+    /\ WriteQueued(Q)
     /\ UNCHANGED <<rec, exec, row, sync, copyKind, copyDeps, pending, accepted, submitted,
                    restarts, dur, seen, deposed, sentEarly, ready, caught, prior, fastVars, gen, rd, rprop>>
 
@@ -1363,18 +1491,58 @@ View(v) == [ph |-> [c \in Cmds |-> RepPh(v, c)], deps |-> [c \in Cmds |-> RepDep
             path |-> [c \in Cmds |-> IF Fast THEN RepPath(v, c) ELSE <<>>],
             sync |-> sync[v], has |-> TRUE]
 
+\* With Env's "payload" the report is owed (`due`) and goes later
+\* (`Report`): `rep` keeps, unsent, what v held when it promised, and the
+\* Sync releases nothing at v until the report goes (`report_cut`).
 Promise(v, cand, b) ==
     /\ Bag
     /\ b \in Ballots \ bound
     /\ LeaderOf(b) = cand
     /\ Promises(v, cand, b)
     /\ prom' = [prom EXCEPT ![v] = b]
-    /\ rep' = [rep EXCEPT ![b][v] = View(v)]
-    /\ cut' = [cut EXCEPT ![v][b] = Undecided(v)]
+    /\ rep' = [rep EXCEPT ![b][v] = IF Payload THEN [View(v) EXCEPT !.has = FALSE] ELSE View(v)]
+    /\ cut' = [cut EXCEPT ![v][b] = IF Payload THEN {} ELSE Undecided(v)]
+    /\ due' = IF Payload THEN [due EXCEPT ![v] = b] ELSE due
+    \* Without "payload" the report goes now; with it, when it is owed.
+    /\ IF Payload THEN UNCHANGED <<comRow, rowDue>> ELSE WriteQueued({v})
     /\ UNCHANGED <<rec, exec, row, sync, copyKind, copyDeps, pending, propd, pdeps,
                    pnothing, accepted, bound, kind, edeps, reporters, tail, submitted,
                    restarts, commitLinkRefusals, incompatible,
-                   dur, seen, deposed, sentEarly, ready, caught, prior, fastVars, wipeVars, rd, rprop>>
+                   dur, seen, deposed, sentEarly, ready, caught, prior,
+                   rpath, plog, ktail, ppath, pseq, facks, fastd, epath, priorPath, cwin,
+                   gen, peerRow, counted, rd, rprop>>
+
+\* Env's "payload": v sends the report it owes for b once every batch
+\* written before its promise is durable (`deliver_due_report`), from its
+\* durable ledger then (`Ledger::report`). A record v took in since the
+\* promise is named if its rows are durable by then, and left out if not:
+\* it is pre-accepted without an acknowledgement (v promised past its
+\* Sync), so leaving it out hides no decision. What the report names is
+\* the cut its Sync releases against (`report_cut`), and, at the
+\* candidate, what `arrived` leaves out.
+\* @type: (Int, Int) => Set(Int);
+Later(v, b) == {c \in Cmds : /\ rec[v][c].ph = PRE /\ rep[b][v].ph[c] = NONE
+                             /\ \A x \in Ballots : v \notin facks[x][c]}
+Report(v) ==
+    /\ due[v] # -1
+    /\ LET b == due[v] IN
+       /\ prom[v] = b
+       /\ b \notin bound
+       /\ \E gone \in SUBSET Later(v, b) :
+            /\ rep' = [rep EXCEPT ![b][v] =
+                          [View(v) EXCEPT !.ph = [c \in Cmds |-> IF c \in gone THEN NONE ELSE RepPh(v, c)]]]
+            /\ cut' = [cut EXCEPT ![v][b] = Undecided(v) \ gone]
+    /\ due' = [due EXCEPT ![v] = -1]
+    \* The rows queued before the promise. One a page made ready since is
+    \* taken as written too: the model keeps no mark of when a row was
+    \* queued.
+    /\ WriteQueued({v})
+    /\ UNCHANGED <<rec, exec, row, sync, copyKind, copyDeps, pending, propd, pdeps,
+                   pnothing, accepted, bound, kind, edeps, reporters, tail, submitted,
+                   restarts, commitLinkRefusals, incompatible, prom,
+                   dur, seen, deposed, sentEarly, ready, caught, prior,
+                   rpath, plog, ktail, ppath, pseq, facks, fastd, epath, priorPath, cwin,
+                   gen, peerRow, counted, rd, rprop>>
 
 \* The candidate selects from the reports of a majority it holds, its own
 \* among them, while its own promise of b stands. Each report is the
@@ -1397,7 +1565,7 @@ Select(cand, b, Q) ==
                    ELSE epath
     /\ UNCHANGED <<rec, exec, row, prom, sync, copyKind, copyDeps, pending, accepted, submitted,
                    restarts, dur, seen, deposed, sentEarly, ready, caught, prior,
-                   rpath, plog, ktail, ppath, pseq, facks, fastd, priorPath, cwin, wipeVars, rd, rprop>>
+                   rpath, plog, ktail, ppath, pseq, facks, fastd, priorPath, cwin, due, wipeVars, rd, rprop>>
 
 \* With "fast", a campaign's selection runs the possible-fast rule, and
 \* its entries carry their paths.
@@ -1421,9 +1589,11 @@ CampaignFast(cand, b, Q) ==
        /\ epath' = IF Binds(LIVE, Q, cand, P)
                    THEN [epath EXCEPT ![b] = [c \in Cmds |-> EntryPath(LIVE, Q, cand, P, c)]]
                    ELSE epath
+    /\ WriteQueued(Q)
     /\ UNCHANGED <<rec, exec, row, sync, copyKind, copyDeps, pending, accepted, submitted,
                    restarts, dur, seen, deposed, sentEarly, ready, caught, prior,
-                   rpath, plog, ktail, ppath, pseq, facks, fastd, priorPath, cwin, wipeVars, rd, rprop>>
+                   rpath, plog, ktail, ppath, pseq, facks, fastd, priorPath, cwin, due,
+                   gen, peerRow, counted, rd, rprop>>
 
 Campaign(cand, b) == \E Q \in SUBSET Voters : CampaignFrom(cand, b, Q) \/ CampaignFast(cand, b, Q)
 
@@ -1444,6 +1614,9 @@ LateReport(v, b) ==
     /\ prom' = [prom EXCEPT ![v] = b]
     /\ cut' = [cut EXCEPT ![v][b] = Undecided(v)]
     /\ peerRow' = IF PeerStore THEN Record(peerRow, LeaderOf(b), {v}) ELSE peerRow
+    \* Sent once the batches before its cut are durable, even where the
+    \* leader already has its majority (round 8).
+    /\ WriteQueued({v})
     /\ UNCHANGED <<rec, exec, row, sync, copyKind, copyDeps, pending, propd, pdeps,
                    pnothing, accepted, bound, kind, edeps, reporters, tail, submitted,
                    restarts, commitLinkRefusals, incompatible,
@@ -1494,18 +1667,29 @@ Install(v, b) ==
     \* (`arrived`) follows, chained in identity order and re-proposed
     \* (`Follower::into_recovered`): no ballot decided it, and no selection
     \* of this campaign names it (task-d33; task-d135's traces).
+    \* An entry that follows re-proposed commands (`awaits`, over the
+    \* entries' selected dependencies) is proposed right after the last of
+    \* them, and the chain goes on after the tails of what that placed
+    \* (`ready_tails`; task-d33, task-d34; task-d135's traces). Such an
+    \* entry is no anchor of the first re-proposal either (`last` skips
+    \* what awaits; Astra on #445).
     /\ IF CodeTails /\ v = LeaderOf(b) /\ b \notin deposed
-       THEN \E t0 \in LatestKnown(v, {c \in Cmds : IsEntry(kind[b][c])}, edeps[b]) :
-              LET repr == {c \in Cmds : kind[b][c] \in {K_REPROP, K_NOTHING}}
-                  anc == Anchors(v, kind[b], edeps[b], t0)
+       THEN LET ents == {c \in Cmds : IsEntry(kind[b][c])}
+                ed == edeps[b]
+                repr == {c \in Cmds : kind[b][c] \in {K_REPROP, K_NOTHING}}
+                open == {r \in repr : rec[v][r].ph # COM /\ r \notin ExecSet(v)}
+            IN
+            \E t0 \in FirstLatest(v, ents, ed, open) :
+              LET anc == Anchors(v, kind[b], edeps[b], t0)
                   arrived == IF Fast
                              THEN {c \in Cmds : /\ rec[v][c].ph = PRE /\ c \notin cut[v][b]
                                                 /\ kind[b][c] = K_NONE}
                              ELSE {}
-                  after == IF repr # {} THEN {Max(repr)} ELSE anc
+                  Chain(c) == ChainDeps(anc, repr, ents, ed, open, c)
+                  after == IF repr # {} THEN TailsAfter(ents, ed, open, Max(repr)) ELSE anc
               IN /\ propd' = [propd EXCEPT ![b] = @ \cup repr \cup arrived]
                  /\ pdeps' = [pdeps EXCEPT ![b] =
-                                [c \in Cmds |-> IF c \in repr THEN ReproposalDeps(repr, anc, c)
+                                [c \in Cmds |-> IF c \in repr THEN Chain(c)
                                                 ELSE IF c \in arrived
                                                 THEN ReproposalDeps(arrived, after, c)
                                                 ELSE pdeps[b][c]]]
@@ -1538,6 +1722,9 @@ Install(v, b) ==
                     ELSE IF c \in demoted THEN [rec[v][c] EXCEPT !.ph = PRE]
                     ELSE rec[v][c]]
        IN /\ rec' = [rec EXCEPT ![v] = r2]
+          /\ rowDue' = IF ~RowGhosts THEN rowDue ELSE [rowDue EXCEPT ![v] =
+                          @ \cup {c \in Cmds : /\ nk[c] \in {K_ACC, K_COM} /\ r2[c].ph = COM
+                                             /\ c \notin ExecSet(v) /\ c \notin comRow[v]}]
           /\ copyKind' = [copyKind EXCEPT ![v] = nk]
           /\ copyDeps' = [copyDeps EXCEPT ![v] = nd]
           /\ pending' = [pending EXCEPT ![v] =
@@ -1594,7 +1781,7 @@ Install(v, b) ==
     /\ UNCHANGED <<exec, row, pnothing, accepted, bound, edeps,
                    reporters, cut, submitted, restarts, commitLinkRefusals, incompatible,
                    dur, seen, deposed, sentEarly, caught, prior, rep,
-                   ppath, pseq, facks, fastd, epath, priorPath, cwin, gen, counted, rd>>
+                   ppath, pseq, facks, fastd, epath, priorPath, cwin, due, gen, counted, comRow, rd>>
 
 \* A pending entry installs once its dependencies are at ACCEPT or
 \* executed here (task-d26). An ACCEPT entry's installation is this
@@ -1609,6 +1796,8 @@ InstallEntry(v, c) ==
                    THEN [accepted EXCEPT ![sync[v]][c] = @ \cup {v}]
                    ELSE accepted
     /\ pending' = [pending EXCEPT ![v] = @ \ {c}]
+    /\ comRow' = IF RowGhosts /\ copyKind[v][c] = K_COM
+                THEN [comRow EXCEPT ![v] = @ \cup {c}] ELSE comRow
     \* With "fast" the record takes the entry's path, and the key log the
     \* entry, at no proposal position (`PathLog::sync`); a command new
     \* here is initialized as the key's latest.
@@ -1621,7 +1810,8 @@ InstallEntry(v, c) ==
                    bound, kind, edeps, reporters, cut, tail, submitted, restarts,
                    commitLinkRefusals, incompatible,
                    dur, seen, deposed, sentEarly, ready, caught, prior, rep,
-                   ppath, pseq, facks, fastd, epath, priorPath, cwin, wipeVars, rd, rprop>>
+                   ppath, pseq, facks, fastd, epath, priorPath, cwin, due, gen, peerRow, counted,
+                   rowDue, rd, rprop>>
 
 \* Env's "wipe": v's storage is lost and v starts again empty under its
 \* own identity, from a new store, which Section 5.4 rules out. Its
@@ -1642,6 +1832,8 @@ WipeVoter(v) ==
     /\ cut' = [cut EXCEPT ![v] = [b \in Ballots |-> {}]]
     /\ gen' = [gen EXCEPT ![v] = @ + 1]
     /\ peerRow' = [peerRow EXCEPT ![v] = [w \in Voters |-> -1]]
+    /\ comRow' = [comRow EXCEPT ![v] = {}]
+    /\ rowDue' = [rowDue EXCEPT ![v] = {}]
     /\ dur' = [dur EXCEPT ![v] = 0]
     \* The genesis leader comes back to b0 with a new, empty table (no key
     \* tail); b0's proposals and votes so far stay (Astra on #434).
@@ -1722,6 +1914,7 @@ Next ==
     \/ \E v \in Voters : Restart(v)
     \/ \E v \in Voters, b \in Ballots : Campaign(v, b)
     \/ \E v, w \in Voters, b \in Ballots : Promise(v, w, b)
+    \/ \E v \in Voters : Report(v)
     \/ \E v \in Voters, b \in Ballots, c \in Cmds : PreAccept(v, b, c)
     \/ \E b \in Ballots, c \in Cmds : FastCommit(b, c)
     \/ \E v \in Voters, b \in Ballots, Q \in SUBSET Voters : Select(v, b, Q)
