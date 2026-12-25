@@ -15150,8 +15150,8 @@ fn task_d123_a_fast_decision_after_an_acceptance_past_the_members_record_is_kept
 ///   Sync, which names neither, releases `y` and demotes `p`. Node 2's log of
 ///   the key still digests `y` (design Section 4.4).
 /// - The clients present `y` and `p` again, and node 1 decides both with nodes
-///   3 and 4. It proposes `c` after `p`, and node 2, whose log is `y`, `p`
-///   again, acknowledges `c` with the leader's path and dependencies: `c` is
+///   3 and 4. It proposes `c` after `p`, and node 2, whose log is still `y`,
+///   `p`, acknowledges `c` with the leader's path and dependencies: `c` is
 ///   decided fast. Node 2's record of `p` is still the demoted one, after
 ///   `y`.
 /// - `z` and then `y` reach node 2 again, so it holds `y` after `z`.
@@ -15161,7 +15161,7 @@ fn task_d123_a_fast_decision_after_an_acceptance_past_the_members_record_is_kept
 /// followed `y` and, through that, `z`, which no ballot decided: `c` was
 /// proposed again, after `z`, while node 1 had executed `y`, `p`, `c`.
 #[test]
-fn a_fast_decision_after_a_command_its_voter_took_twice_is_kept() {
+fn a_fast_decision_after_a_command_of_an_old_record_is_kept() {
     // Identities in the order that the re-proposals would take.
     let mut names = Cluster::with_voters(1, 32, 5);
     let mut seqs: Vec<(CommandId, u64)> = (1..=4)
@@ -15245,7 +15245,15 @@ fn a_fast_decision_after_a_command_its_voter_took_twice_is_kept() {
     cluster.crash(1);
 
     let next = ballot(2, 4);
-    for reporters in [[2, 3, 4], [3, 2, 4], [4, 3, 2]] {
+    let orders = [
+        [2, 3, 4],
+        [2, 4, 3],
+        [3, 2, 4],
+        [3, 4, 2],
+        [4, 2, 3],
+        [4, 3, 2],
+    ];
+    for reporters in orders {
         let reports: Vec<_> = reporters
             .iter()
             .map(|i| cluster.nodes[*i].follower().report(next))
