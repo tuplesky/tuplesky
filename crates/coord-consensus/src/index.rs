@@ -137,7 +137,8 @@ pub fn first_from(index: &BTreeSet<(u64, CommandId)>, from: u64) -> Option<&(u64
     index.range((from, CommandId(Digest32([0; 32])))..).next()
 }
 
-/// Whether two conflict keys are the same.
+/// Whether two byte strings, two conflict keys or two responses, are the
+/// same.
 #[cfg_attr(verus_keep_ghost, verifier::external_body, verus_spec(r => ensures r == (a@ == b@)))]
 pub fn same_key(a: &[u8], b: &[u8]) -> bool {
     a == b

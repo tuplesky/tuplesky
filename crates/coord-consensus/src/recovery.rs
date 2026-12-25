@@ -881,15 +881,6 @@ pub(crate) struct SelectionCounts {
     /// because the order check counted a drop in `unreported_undecided`
     /// (task-d121's condition 5).
     pub(crate) kept_by_drop: Cell<u64>,
-    /// Possible-fast candidates the order check dropped on the path check
-    /// alone (`prefix_decided`), ordered after every adopted command and
-    /// closing no cycle (task-d123): those whose member's walk read its own
-    /// record of a command the selection holds at ACCEPT under another
-    /// path, and the rest. The first is what the one-key premise leaves
-    /// to the member's order.
-    pub(crate) prefix_other_path: Cell<u64>,
-    /// The rest of those: the walk read no such record.
-    pub(crate) prefix_same_path: Cell<u64>,
 }
 
 /// What a selection does beside selecting, and the two order checks its
@@ -913,11 +904,6 @@ pub(crate) trait Checks {
     /// a command no report holds, and one the candidate decided no more than
     /// that ([`SelectionCounts::unreported_undecided`]).
     fn dropped(&self, unreported: bool, undecided: bool);
-
-    /// One dropped on the path check alone, and whether its member's walk
-    /// read an own record under another path
-    /// ([`SelectionCounts::prefix_other_path`]).
-    fn dropped_on_its_path(&self, other: bool);
 
     /// [`unordered_after`].
     fn unordered(
@@ -961,15 +947,6 @@ impl Checks for SelectionCounts {
         let add = |cell: &Cell<u64>, yes: bool| cell.set(cell.get() + u64::from(yes));
         add(&self.unreported, unreported);
         add(&self.unreported_undecided, undecided);
-    }
-
-    fn dropped_on_its_path(&self, other: bool) {
-        let cell = if other {
-            &self.prefix_other_path
-        } else {
-            &self.prefix_same_path
-        };
-        cell.set(cell.get() + 1);
     }
 
     fn unordered(
@@ -4652,8 +4629,8 @@ mod tests {
     /// The counting walk's steps are the selection's work (#309 review).
     /// In its worst shape the walk reads the whole chain once a dropped
     /// candidate, `accepted + 1` steps; the order check already reads it
-    /// about nine times a candidate there (69,854 steps at 250 accepted
-    /// and 30 dropped without the walk, 77,384 with it). The steps grow
+    /// about seven times a candidate there (54,764 steps at 250 accepted
+    /// and 30 dropped without the walk, 62,294 with it). The steps grow
     /// linearly in the commands reported, under a bound of sixteen walks
     /// of the selection a candidate. (At 2,000 accepted the selection
     /// passes [`MAX_REPORT_ENTRIES`] and re-proposes none of them.)
@@ -4671,13 +4648,13 @@ mod tests {
                 "{steps} steps over {accepted} accepted, bound {bound}"
             );
             // The walk's own steps, pinned (#310 review): the order check
-            // takes 69,854 here, and each dropped candidate's walk reads
+            // takes 54,764 here, and each dropped candidate's walk reads
             // the chain once, `accepted + 1` steps. Left uncounted, the
             // bounds above still hold.
             if accepted == 250 {
                 assert_eq!(
                     steps,
-                    69_854 + DROPPED * (accepted + 1),
+                    54_764 + DROPPED * (accepted + 1),
                     "the counting walk's steps over {accepted} accepted"
                 );
             }

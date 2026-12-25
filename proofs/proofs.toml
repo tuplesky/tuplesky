@@ -10,8 +10,8 @@
 # occur once in `file` (under the crate's src/), becomes `new`, and Verus must
 # reject every function in `fails`. A mutant that still verifies, or that
 # Verus cannot read, fails the job.
-crates = ["coord-types", "coord-core", "coord-store-api", "coord-consensus", "coord-journal-api"]
-without_proofs = ["coord-store-api"]
+crates = ["coord-types", "coord-core", "coord-store-api", "coord-consensus", "coord-journal-api", "coord-state", "coord-storage", "coord-transport", "coord-authn", "coord-sts", "coord-node-issuer", "coord-membership", "coord-storage-redb", "coord-checkpoint", "coord-collector", "coord-session", "coord-daemon"]
+without_proofs = ["coord-store-api", "coord-state", "coord-storage", "coord-transport", "coord-authn", "coord-sts", "coord-node-issuer", "coord-membership", "coord-storage-redb", "coord-checkpoint", "coord-session"]
 measured = [
     { file = "crates/coord-core/src/outbox.rs", unproved = ["BarrierAllocator", "TimerTable"] },
     { file = "crates/coord-core/src/outbox/proof.rs" },
@@ -92,12 +92,25 @@ measured = [
     { file = "crates/coord-consensus/src/nothing/proof.rs" },
     { file = "crates/coord-consensus/src/leader/takeover.rs" },
     { file = "crates/coord-consensus/src/leader/takeover/proof.rs" },
+    { file = "crates/coord-consensus/src/follower/binding.rs" },
+    { file = "crates/coord-consensus/src/follower/binding/proof.rs" },
+    { file = "crates/coord-consensus/src/reporting.rs" },
+    { file = "crates/coord-consensus/src/reporting/proof.rs" },
     { file = "crates/coord-consensus/src/follower/install.rs" },
     { file = "crates/coord-consensus/src/follower/install/proof.rs" },
     { file = "crates/coord-journal-api/src/frontier.rs", unproved = ["CheckpointPointerV1", "select_recovery_pointer", "AppliedFrontier"] },
     { file = "crates/coord-journal-api/src/frontier/proof.rs" },
     { file = "crates/coord-journal-api/src/head.rs", unproved = ["StreamPosition", "WrittenBytes"] },
     { file = "crates/coord-journal-api/src/head/proof.rs" },
+    { file = "crates/coord-collector/src/clock.rs" },
+    { file = "crates/coord-collector/src/outcome.rs" },
+    { file = "crates/coord-collector/src/outcome/proof.rs" },
+    { file = "crates/coord-daemon/src/reads/rounds.rs" },
+    { file = "crates/coord-daemon/src/reads/rounds/proof.rs" },
+    { file = "crates/coord-daemon/src/reads/wait.rs" },
+    { file = "crates/coord-daemon/src/reads/wait/proof.rs" },
+    { file = "crates/coord-daemon/src/peer_store/rows.rs" },
+    { file = "crates/coord-daemon/src/peer_store/rows/proof.rs" },
 ]
 
 # Durability: the floors answer as the set of completed barriers does.
@@ -2652,12 +2665,21 @@ fails = ["follower::install::standing"]
 
 [[mutant]]
 name = "committed-over-an-unexecuted"
-what = "a COMMIT entry is installed over a command left out and not executed here"
+what = "an entry is installed over a command left out that is only committed here"
 crate = "coord-consensus"
 file = "follower/install.rs"
-old = "                if !decision.entries.contains_key(d) && !executed {"
-new = "                if !decision.entries.contains_key(d) && !executed && table.phase_of(d).is_none() {"
+old = "    left_out(decision, table, Phase::Executed)\n"
+new = "    left_out(decision, table, Phase::Commit)\n"
 fails = ["follower::install::execution_wait"]
+
+[[mutant]]
+name = "accepted-over-an-unexecuted"
+what = "an entry at ACCEPT is installed over a command left out and not executed here (task-d149)"
+crate = "coord-consensus"
+file = "follower/install.rs"
+old = "                && (entry.phase >= Phase::Commit || !decision.reproposed.contains(d))\n                && !has_reached(table, d, phase)\n"
+new = "                && entry.phase >= Phase::Commit\n                && !has_reached(table, d, phase)\n"
+fails = ["follower::install::left_out"]
 
 [[mutant]]
 name = "pending-commit-dropped"
@@ -3746,31 +3768,22 @@ new = "        return without(kept, &dropped);\n"
 fails = ["recovery::order::possible_fast_decisions"]
 
 [[mutant]]
-name = "order-path-ignored"
-what = "a candidate whose path does not account for what its member held is kept"
-crate = "coord-consensus"
-file = "recovery/order.rs"
-old = "            if verdict.ordered && verdict.path && !verdict.cycle {"
-new = "            if verdict.ordered && !verdict.cycle {"
-fails = ["recovery::order::Orders::failing"]
-
-[[mutant]]
 name = "order-entries-ignored"
 what = "a candidate voted for in another order than the entries' is kept"
 crate = "coord-consensus"
 file = "recovery/order.rs"
-old = "            if verdict.ordered && verdict.path && !verdict.cycle {"
-new = "            if verdict.path && !verdict.cycle {"
-fails = ["recovery::order::Orders::failing"]
+old = "        ordered && !before.contains(c)\n"
+new = "        !before.contains(c)\n"
+fails = ["recovery::order::Orders::passes"]
 
 [[mutant]]
 name = "order-cycle-kept"
 what = "a candidate that waits on itself is kept"
 crate = "coord-consensus"
 file = "recovery/order.rs"
-old = "            if verdict.ordered && verdict.path && !verdict.cycle {"
-new = "            if verdict.ordered && verdict.path {"
-fails = ["recovery::order::Orders::failing"]
+old = "        ordered && !before.contains(c)\n"
+new = "        ordered\n"
+fails = ["recovery::order::Orders::passes"]
 
 [[mutant]]
 name = "order-drops-all-that-fail"
@@ -3807,24 +3820,6 @@ file = "recovery/order.rs"
 old = "                Some(own) => own.phase < Phase::Commit,"
 new = "                Some(_) => true,"
 fails = ["recovery::order::Orders::proposes_again"]
-
-[[mutant]]
-name = "order-unaccounted-passes"
-what = "a command that the member held before the candidate, and the selection leaves out, is passed over"
-crate = "coord-consensus"
-file = "recovery/order.rs"
-old = "                Some(own) if own.path != demoted_path() => return false,"
-new = "                Some(own) if own.path != demoted_path() => {}"
-fails = ["recovery::order::Orders::accounted_for"]
-
-[[mutant]]
-name = "order-demoted-is-unaccounted"
-what = "a record that a Sync demoted speaks against a candidate"
-crate = "coord-consensus"
-file = "recovery/order.rs"
-old = "                Some(own) if own.path != demoted_path() => return false,"
-new = "                Some(_) => return false,"
-fails = ["recovery::order::Orders::accounted_for"]
 
 [[mutant]]
 name = "order-what-follows-is-asked"
@@ -3933,24 +3928,6 @@ file = "recovery/order.rs"
 old = "            if let Some(next) = self.next(kept, through, &d, counts) {"
 new = "            if let Some(next) = None::<&Vec<CommandId>> {"
 fails = ["recovery::order::Orders::reached"]
-
-[[mutant]]
-name = "order-walk-past-a-commit"
-what = "the member's order is read on through what is committed"
-crate = "coord-consensus"
-file = "recovery/order.rs"
-old = "                    Some(entry) if entry.phase == Phase::Commit => None,\n"
-new = ""
-fails = ["recovery::order::Orders::next"]
-
-[[mutant]]
-name = "order-stale-record-read"
-what = "an acceptance on the member's own path is read by its older record"
-crate = "coord-consensus"
-file = "recovery/order.rs"
-old = "                    Some(entry) if entry.path == own.path => Some(&entry.deps),\n"
-new = ""
-fails = ["recovery::order::Orders::next"]
 
 [[mutant]]
 name = "order-executed-stops-at-undecided"
@@ -5126,15 +5103,6 @@ old = """
         }"""
 new = "        set.insert(*c);"
 fails = ["forgetting::add_held"]
-
-[[mutant]]
-name = "history-reports-the-forgotten"
-what = "a report names a command that the table has forgotten"
-crate = "coord-consensus"
-file = "forgetting.rs"
-old = "        if !table.forgotten(&entry.command) {"
-new = "        if !table.forgotten(&entry.command) || entry.payload_present {"
-fails = ["forgetting::leave_out_forgotten"]
 
 [[mutant]]
 name = "follower-forget-keeps-the-adoption"
@@ -6393,3 +6361,618 @@ file = "leader/release.rs"
 old = "                if !speculation.released(&c) {\n"
 new = "                if !speculation.released(&c) || seqnum == *from {\n"
 fails = ["leader::release::release_ready"]
+
+[[mutant]]
+name = "bind-past-a-reproposed-prerequisite"
+what = "a proposal of a command again stands in for a dependency of a COMMIT entry (task-d125)"
+crate = "coord-consensus"
+file = "follower/install.rs"
+old = "(entry.phase >= Phase::Commit || !decision.reproposed.contains(d))"
+new = "!decision.reproposed.contains(d)"
+fails = ["follower::install::left_out"]
+
+[[mutant]]
+name = "bind-behind-every-proposal-again"
+what = "an entry below COMMIT is a gap though its dependency is proposed again (task-d33)"
+crate = "coord-consensus"
+file = "follower/install.rs"
+old = "(entry.phase >= Phase::Commit || !decision.reproposed.contains(d))"
+new = "true"
+fails = ["follower::install::left_out"]
+
+[[mutant]]
+name = "bind-past-what-is-only-accepted"
+what = "a dependency that is accepted here, not committed, is no gap (task-d05)"
+crate = "coord-consensus"
+file = "follower/binding.rs"
+old = "left_out(decision, table, Phase::Commit)"
+new = "left_out(decision, table, Phase::Accept)"
+fails = ["follower::binding::selection_gap"]
+
+[[mutant]]
+name = "bind-behind-what-is-decided-here"
+what = "a dependency committed here and not yet executed is a gap"
+crate = "coord-consensus"
+file = "follower/binding.rs"
+old = "left_out(decision, table, Phase::Commit)"
+new = "left_out(decision, table, Phase::Executed)"
+fails = ["follower::binding::selection_gap"]
+
+[[mutant]]
+name = "bind-against-a-decision-here"
+what = "a selection that names other facts than a command was decided under here is bound (task-d14)"
+crate = "coord-consensus"
+file = "follower/binding.rs"
+old = "if held != selected {"
+new = "if held != selected && false {"
+fails = ["follower::binding::admission_conflict"]
+
+[[mutant]]
+name = "bind-conflicts-with-an-acceptance"
+what = "facts accepted here, not decided, refuse the selection for good"
+crate = "coord-consensus"
+file = "follower/binding.rs"
+old = "            if record.phase >= Phase::Commit {\n                record.payload"
+new = "            if record.phase >= Phase::Accept {\n                record.payload"
+fails = ["follower::binding::decided_facts"]
+
+[[mutant]]
+name = "bind-forgets-a-retired-decision"
+what = "the payload row of a retired command is not read for its facts"
+crate = "coord-consensus"
+file = "follower/binding.rs"
+old = "            table.phase_of(command)?;\n"
+new = "            table.record(command)?;\n"
+fails = ["follower::binding::decided_facts"]
+
+[[mutant]]
+name = "bind-a-cycle"
+what = "a selection whose entries wait on each other is bound (task-d21)"
+crate = "coord-consensus"
+file = "follower/binding.rs"
+old = "return Some(CampaignRefusal::Cycle(cycle));"
+new = "let _ = cycle;"
+fails = ["follower::binding::refusal"]
+
+[[mutant]]
+name = "bind-past-a-gap"
+what = "a gap is found and not told"
+crate = "coord-consensus"
+file = "follower/binding.rs"
+old = "return Some(CampaignRefusal::Behind(missing));"
+new = "let _ = missing;"
+fails = ["follower::binding::refusal"]
+
+[[mutant]]
+name = "bind-with-the-record-alone"
+what = "a record whose payload is lost lacks nothing, so the re-proposal rests on no payload row (task-d90)"
+crate = "coord-consensus"
+file = "follower/binding.rs"
+old = "        && !payloads.contains_key(command)\n"
+new = "        && !payloads.contains_key(command) && false\n"
+fails = ["follower::binding::is_lacking"]
+
+[[mutant]]
+name = "bind-under-the-facts-held-here"
+what = "a record held under other facts than the selection names is not rebound first (task-d14)"
+crate = "coord-consensus"
+file = "follower/binding.rs"
+old = "!is_nothing(&named) && held != named"
+new = "false"
+fails = ["follower::binding::is_lacking"]
+
+[[mutant]]
+name = "bind-waits-for-the-payload-of-a-nothing"
+what = "a command that the selection has as nothing is waited for (task-d121)"
+crate = "coord-consensus"
+file = "follower/binding.rs"
+old = "        Some(named) => is_nothing(&named),\n"
+new = "        Some(_) => false,\n"
+fails = ["follower::binding::needs_no_payload"]
+
+[[mutant]]
+name = "bind-without-what-is-proposed-again"
+what = "what the selection proposes again is not asked for"
+crate = "coord-consensus"
+file = "follower/binding.rs"
+old = "    for command in reproposed {\n        #[cfg(verus_keep_ghost)]\n        proof! {\n            lemma_take_one(again, iter.index());\n        }\n        if is_lacking(table, payloads, decision, command) {"
+new = "    for command in reproposed {\n        #[cfg(verus_keep_ghost)]\n        proof! {\n            lemma_take_one(again, iter.index());\n        }\n        if false {"
+fails = ["follower::binding::lacking"]
+
+[[mutant]]
+name = "report-claims-every-payload"
+what = "a payload with no durable row here is reported present"
+crate = "coord-consensus"
+file = "reporting.rs"
+old = "let payload_present = entry.payload_present && served.contains(&command);"
+new = "let payload_present = entry.payload_present;"
+fails = ["reporting::of_rows"]
+
+[[mutant]]
+name = "report-from-the-older-row"
+what = "an executed command is reported from an older row while its newest is in flight"
+crate = "coord-consensus"
+file = "reporting.rs"
+old = "if retired && record.payload.is_some() && is_executed(kept.table, command) {"
+new = "if false && retired && record.payload.is_some() && is_executed(kept.table, command) {"
+fails = ["reporting::add_executed_in_flight"]
+
+[[mutant]]
+name = "report-an-undecided-row-in-flight"
+what = "a row in flight is reported before the command executed"
+crate = "coord-consensus"
+file = "reporting.rs"
+old = "if retired && record.payload.is_some() && is_executed(kept.table, command) {"
+new = "if retired && record.payload.is_some() {"
+fails = ["reporting::add_executed_in_flight"]
+
+[[mutant]]
+name = "report-a-row-in-flight-as-served"
+what = "a row in flight is reported with its payload, which is not durable here"
+crate = "coord-consensus"
+file = "reporting.rs"
+old = "let present = kept.served.contains(command);"
+new = "let present = true;"
+fails = ["reporting::add_executed_in_flight"]
+
+[[mutant]]
+name = "report-without-the-pending"
+what = "a follower leaves out the Sync that it is still installing"
+crate = "coord-consensus"
+file = "reporting.rs"
+old = """
+    overlay_selected(&mut out, pending, undecided);
+"""
+new = ""
+fails = ["reporting::follower_report"]
+
+[[mutant]]
+name = "report-without-the-selection"
+what = "a leader leaves out the selection that it leads from"
+crate = "coord-consensus"
+file = "reporting.rs"
+old = """
+        overlay_selected(&mut out, entries, None);
+"""
+new = ""
+fails = ["reporting::leader_report"]
+
+[[mutant]]
+name = "report-a-selection-over-a-decision"
+what = "an accepted selection is reported in place of another decision taken since (task-d33)"
+crate = "coord-consensus"
+file = "reporting.rs"
+old = """
+    if !decided {
+        return true;
+    }
+    match table.record(command) {
+        Some(record) => same_set(&record.deps, &entry.deps),
+        None => false,
+    }"""
+new = """
+    if !decided {
+        return true;
+    }
+    table.record(command).is_some()"""
+fails = ["reporting::speaks_for"]
+
+[[mutant]]
+name = "report-an-old-record-over-a-selection"
+what = "a selected command decided here is reported from its older record (task-d33)"
+crate = "coord-consensus"
+file = "reporting.rs"
+old = """
+    if !decided {
+        return true;
+    }"""
+new = """
+    if decided {
+        return false;
+    }"""
+fails = ["reporting::speaks_for"]
+
+[[mutant]]
+name = "report-another-order-for-a-later-phase"
+what = "a record of another order is kept because its phase is later"
+crate = "coord-consensus"
+file = "reporting.rs"
+old = "if held.phase > entry.phase && same_set(&held.deps, &entry.deps) {"
+new = "if held.phase > entry.phase {"
+fails = ["reporting::selected_over"]
+
+[[mutant]]
+name = "report-the-payload-of-other-facts"
+what = "a payload held under other facts is reported present (task-d14)"
+crate = "coord-consensus"
+file = "reporting.rs"
+old = "(Some(named), held.payload_present && same)"
+new = "(Some(named), held.payload_present)"
+fails = ["reporting::selected_over"]
+
+[[mutant]]
+name = "report-a-selected-payload-as-held"
+what = "a selected command with no record here is reported with its payload"
+crate = "coord-consensus"
+file = "reporting.rs"
+old = "            payload_present: false,"
+new = "            payload_present: true,"
+fails = ["reporting::selected_over"]
+
+[[mutant]]
+name = "report-names-the-forgotten"
+what = "a report names a command that the table has forgotten"
+crate = "coord-consensus"
+file = "reporting.rs"
+old = "if !table.forgotten(command) {"
+new = "if !table.forgotten(command) || entry.payload_present {"
+fails = ["reporting::in_order"]
+
+[[mutant]]
+name = "report-an-execution-as-accepted"
+what = "an executed command is reported at the phase of its row (task-d05)"
+crate = "coord-consensus"
+file = "reporting.rs"
+old = "if entry.phase < Phase::Commit && is_executed(table, command) {"
+new = "if false {"
+fails = ["reporting::in_order"]
+
+[[mutant]]
+name = "report-everything-as-committed"
+what = "a command that has not executed is reported committed"
+crate = "coord-consensus"
+file = "reporting.rs"
+old = "if entry.phase < Phase::Commit && is_executed(table, command) {"
+new = "if entry.phase < Phase::Commit {"
+fails = ["reporting::in_order"]
+
+[[mutant]]
+name = "round-one-voter-short"
+what = "a round confirms with a slow quorum but one"
+crate = "coord-daemon"
+file = "reads/rounds.rs"
+old = "if answered.confirmed_by.len() < slow_size.saturating_sub(1) {"
+new = "if answered.confirmed_by.len() < slow_size.saturating_sub(2) {"
+fails = ["reads::rounds::Rounds::answered"]
+
+[[mutant]]
+name = "round-one-voter-more"
+what = "a round waits for a voter more than a slow quorum"
+crate = "coord-daemon"
+file = "reads/rounds.rs"
+old = "if answered.confirmed_by.len() < slow_size.saturating_sub(1) {"
+new = "if answered.confirmed_by.len() < slow_size {"
+fails = ["reads::rounds::Rounds::answered"]
+
+[[mutant]]
+name = "round-counts-the-leader-twice"
+what = "the leader's own answer counts beside the leader"
+crate = "coord-daemon"
+file = "reads/rounds.rs"
+old = "if answered.ballot != ballot || from == ballot.leader {"
+new = "if answered.ballot != ballot {"
+fails = ["reads::rounds::Rounds::answered"]
+
+[[mutant]]
+name = "round-of-another-ballot"
+what = "an answer at one ballot counts for a round of another"
+crate = "coord-daemon"
+file = "reads/rounds.rs"
+old = "if answered.ballot != ballot || from == ballot.leader {"
+new = "if from == ballot.leader {"
+fails = ["reads::rounds::Rounds::answered"]
+
+[[mutant]]
+name = "round-confirms-as-it-starts"
+what = "a round confirms as it starts where the leader alone is no slow quorum"
+crate = "coord-daemon"
+file = "reads/rounds.rs"
+old = "let confirmed = slow_size <= 1;"
+new = "let confirmed = slow_size <= 2;"
+fails = ["reads::rounds::Rounds::start"]
+
+[[mutant]]
+name = "round-number-used-twice"
+what = "two rounds take one number, so an answer to the first counts for the second"
+crate = "coord-daemon"
+file = "reads/rounds.rs"
+old = "self.next = round.checked_add(1)?;"
+new = "self.next = round.checked_add(0)?;"
+fails = ["reads::rounds::Rounds::start"]
+
+[[mutant]]
+name = "round-covers-what-came-after-it"
+what = "a round covers a read that arrived just after it started"
+crate = "coord-daemon"
+file = "reads/rounds.rs"
+old = "Some((of, round)) => of == ballot && round >= after,"
+new = "Some((of, round)) => of == ballot && round.saturating_add(1) >= after,"
+fails = ["reads::rounds::Rounds::covers"]
+
+[[mutant]]
+name = "round-covers-another-ballot"
+what = "a round covers the reads of any ballot"
+crate = "coord-daemon"
+file = "reads/rounds.rs"
+old = "Some((of, round)) => of == ballot && round >= after,"
+new = "Some((_, round)) => round >= after,"
+fails = ["reads::rounds::Rounds::covers"]
+
+[[mutant]]
+name = "round-of-an-earlier-ballot-kept"
+what = "a round confirmed at an earlier ballot stands in the way of one at the ballot led now"
+crate = "coord-daemon"
+file = "reads/rounds.rs"
+old = "Some((of, at)) => of != ballot || at < round,"
+new = "Some((_, at)) => at < round.saturating_sub(1),"
+fails = ["reads::rounds::Rounds::answered"]
+
+[[mutant]]
+name = "round-spacing-ignored"
+what = "a round starts however young the last one is"
+crate = "coord-daemon"
+file = "reads/rounds.rs"
+old = "if self.started_within(ballot, now, spacing) {"
+new = "if self.started_within(ballot, now, 0) {"
+fails = ["reads::rounds::Rounds::start"]
+
+[[mutant]]
+name = "read-due-before-its-round"
+what = "a read is due with no round confirmed since it arrived"
+crate = "coord-daemon"
+file = "reads/wait.rs"
+old = "if self.confirmed_at.is_some() && executed_below(self.index) {"
+new = "if executed_below(self.index) {"
+fails = ["reads::wait::Wait::advance"]
+
+[[mutant]]
+name = "read-due-before-its-index"
+what = "a read is due with something it must see not executed"
+crate = "coord-daemon"
+file = "reads/wait.rs"
+old = "if self.confirmed_at.is_some() && executed_below(self.index) {"
+new = "if self.confirmed_at.is_some() {"
+fails = ["reads::wait::Wait::advance"]
+
+[[mutant]]
+name = "read-of-a-ballot-not-led"
+what = "a read is answered by a leader of another ballot"
+crate = "coord-daemon"
+file = "reads/wait.rs"
+old = "Some(ballot) => ballot == self.ballot,"
+new = "Some(_) => true,"
+fails = ["reads::wait::Wait::lapse"]
+
+[[mutant]]
+name = "read-position-moves"
+what = "a read that is due waits for what was executed after it"
+crate = "coord-daemon"
+file = "reads/wait.rs"
+old = "            return Standing::Due(at);"
+new = "            return Standing::Due(executed_through);"
+fails = ["reads::wait::Wait::advance"]
+
+[[mutant]]
+name = "read-shares-the-round-out"
+what = "a read takes the round that started before it arrived"
+crate = "coord-daemon"
+file = "reads/wait.rs"
+old = "after_round: rounds.next(),"
+new = "after_round: rounds.next().saturating_sub(1),"
+fails = ["reads::wait::Wait::new"]
+
+[[mutant]]
+name = "answer-without-the-votes"
+what = "a release answers a command that this collector didn't learn, though the voters send it their votes"
+crate = "coord-collector"
+file = "outcome.rs"
+old = "            || (self.marked\n"
+new = "            || (true\n"
+fails = ["outcome::Held::ruling"]
+
+[[mutant]]
+name = "answer-on-a-speculative-release"
+what = "a marked command is answered on a release that preceded its execution"
+crate = "coord-collector"
+file = "outcome.rs"
+old = "                && !released.speculative()\n"
+new = ""
+fails = ["outcome::Held::ruling"]
+
+[[mutant]]
+name = "answer-under-another-admission"
+what = "a marked command is answered on a release of the command as another caller presented it"
+crate = "coord-collector"
+file = "outcome.rs"
+old = "Some(named) => named == *admission,"
+new = "Some(_) => true,"
+fails = ["outcome::names_admission"]
+
+[[mutant]]
+name = "answer-waits-for-the-wrong-half"
+what = "a command that was learned is said to wait for its votes"
+crate = "coord-collector"
+file = "outcome.rs"
+old = "                _ => HoldReason::AwaitingRelease,"
+new = "                _ => HoldReason::AwaitingVotes,"
+fails = ["outcome::Held::ruling"]
+
+[[mutant]]
+name = "record-not-compared"
+what = "this node's record answers a command whose release says otherwise"
+crate = "coord-collector"
+file = "outcome.rs"
+old = "                return RecordRuling::Contradicted { release, differs };"
+new = "                return RecordRuling::Answer { by: Corroboration::Release, fast };"
+fails = ["outcome::Held::rule_on_record"]
+
+[[mutant]]
+name = "record-answers-alone"
+what = "this node's record answers a command that nothing speaks for"
+crate = "coord-collector"
+file = "outcome.rs"
+old = "        } else if self.from_record {"
+new = "        } else if true {"
+fails = ["outcome::Held::rule_on_record"]
+
+[[mutant]]
+name = "said-revision-not-compared"
+what = "two executions at different revisions are taken as one"
+crate = "coord-collector"
+file = "outcome.rs"
+old = "            revision: self.revision != other.revision,"
+new = "            revision: false,"
+fails = ["outcome::Said::differs"]
+
+[[mutant]]
+name = "nothing-with-a-revision"
+what = "a release under a nothing's digest and bytes that names a revision answers without votes"
+crate = "coord-collector"
+file = "outcome.rs"
+old = "        && released.established().revision().is_none()\n"
+new = ""
+fails = ["outcome::releases_a_nothing"]
+
+[[mutant]]
+name = "nothing-over-a-release"
+what = "a voter's word for a nothing ends a command whose final release says otherwise"
+crate = "coord-collector"
+file = "outcome.rs"
+old = "        if released.speculative() || releases_a_nothing(released) {"
+new = "        if released.speculative() || !releases_a_nothing(released) {"
+fails = ["outcome::Held::denies_nothing"]
+
+[[mutant]]
+name = "release-replaced-by-a-speculative-one"
+what = "a speculative release takes the place of the final one held"
+crate = "coord-collector"
+file = "outcome.rs"
+old = "            if released.speculative() && !held.speculative() {"
+new = "            if released.speculative() && held.speculative() {"
+fails = ["outcome::Held::hear"]
+
+[[mutant]]
+name = "release-not-compared-with-the-one-held"
+what = "a second release that says otherwise takes the place of the first"
+crate = "coord-collector"
+file = "outcome.rs"
+old = "                return false;\n"
+new = ""
+fails = ["outcome::Held::hear"]
+
+[[mutant]]
+name = "void-keeps-the-release"
+what = "a release of the old ballot is held into the new one"
+crate = "coord-collector"
+file = "outcome.rs"
+old = "        self.votes = VoteSet::new(quorum, command);\n        self.released = None;\n"
+new = "        self.votes = VoteSet::new(quorum, command);\n"
+fails = ["outcome::Held::void"]
+
+[[mutant]]
+name = "answered-nothing-never-placed"
+what = "a nothing that was answered agrees with final releases at any two positions"
+crate = "coord-collector"
+file = "outcome.rs"
+old = "        if is_final {\n            self.said = Some(own);\n        }\n"
+new = ""
+fails = ["outcome::Answered::hear"]
+
+[[mutant]]
+name = "answered-otherwise-unseen"
+what = "a late release that gives another answer than the one given is not reported"
+crate = "coord-collector"
+file = "outcome.rs"
+old = "        let differs = release.differs(&own, same);\n        if differs.any() {\n            return Some((own, differs));"
+new = "        let differs = release.differs(&own, true);\n        if differs.any() {\n            return Some((own, differs));"
+fails = ["outcome::Answered::hear"]
+
+[[mutant]]
+name = "row-of-another-store-passes"
+what = "a peer whose row names another store is let through"
+crate = "coord-daemon"
+file = "peer_store/rows.rs"
+old = "            Some((recorded, _)) if *recorded != store => Known::Other(*recorded),\n"
+new = ""
+fails = ["peer_store::rows::StoreRows::known"]
+
+[[mutant]]
+name = "row-in-flight-passes"
+what = "a peer is let through while its row is still in the journal"
+crate = "coord-daemon"
+file = "peer_store/rows.rs"
+old = "            Some((_, Some(barrier))) => Known::SameOnce(*barrier),\n            Some((_, None)) => Known::Same,"
+new = "            Some((_, _)) => Known::Same,"
+fails = ["peer_store::rows::StoreRows::known"]
+
+[[mutant]]
+name = "row-written-counts-as-durable"
+what = "a row counts as durable as it is written"
+crate = "coord-daemon"
+file = "peer_store/rows.rs"
+old = "self.rows.insert(peer, (store, Some(barrier)));"
+new = "self.rows.insert(peer, (store, None));"
+fails = ["peer_store::rows::StoreRows::write"]
+
+[[mutant]]
+name = "row-write-not-followed"
+what = "nothing tells when a row that was written is durable"
+crate = "coord-daemon"
+file = "peer_store/rows.rs"
+old = "        self.unsettled.push_back((barrier, peer));\n"
+new = ""
+fails = ["peer_store::rows::StoreRows::write"]
+
+[[mutant]]
+name = "row-read-not-kept"
+what = "a row read from the disk is forgotten"
+crate = "coord-daemon"
+file = "peer_store/rows.rs"
+old = "        self.rows.insert(peer, (store, None));\n    }\n"
+new = "    }\n"
+fails = ["peer_store::rows::StoreRows::read"]
+
+[[mutant]]
+name = "row-settles-unknown"
+what = "a batch of which nothing is known counts as durable"
+crate = "coord-daemon"
+file = "peer_store/rows.rs"
+old = "if !failed && !is_durable(&barrier) {"
+new = "if !failed && !is_durable(&barrier) && false {"
+fails = ["peer_store::rows::StoreRows::settle"]
+
+[[mutant]]
+name = "row-of-a-failed-batch-stays"
+what = "the row of a failed batch is kept, in no batch"
+crate = "coord-daemon"
+file = "peer_store/rows.rs"
+old = "                self.rows.remove(&peer);\n"
+new = ""
+fails = ["peer_store::rows::StoreRows::settle"]
+
+[[mutant]]
+name = "row-stays-in-flight"
+what = "a row stays in flight once its batch is durable"
+crate = "coord-daemon"
+file = "peer_store/rows.rs"
+old = "                    self.rows.insert(peer, (store, None));\n                }"
+new = "                    let _ = store;\n                }"
+fails = ["peer_store::rows::StoreRows::settle"]
+
+[[mutant]]
+name = "row-failure-told-as-durable"
+what = "what waited for a failed batch goes on"
+crate = "coord-daemon"
+file = "peer_store/rows.rs"
+old = "settled.failed.push(barrier);"
+new = "settled.durable.push(barrier);"
+fails = ["peer_store::rows::StoreRows::settle"]
+
+[[mutant]]
+name = "row-batch-left-out"
+what = "a batch waited for is taken off without its fate being taken"
+crate = "coord-daemon"
+file = "peer_store/rows.rs"
+old = "                self.unsettled.push_front((barrier, peer));\n"
+new = ""
+fails = ["peer_store::rows::StoreRows::settle"]

@@ -170,21 +170,28 @@ pub(super) fn standing(
     }
 }
 
-/// The first dependency of a COMMIT entry that `decision` leaves out and
-/// that this replica has not executed (task-d147).
+/// The first dependency of an entry that `decision` leaves out and that has not
+/// reached `phase` here. An entry at ACCEPT may depend on a command that
+/// `decision` proposes again: that one is not left out. An entry at COMMIT may
+/// not, since what it depends on was decided before it.
 #[cfg_attr(verus_keep_ghost, verus_spec(r =>
     requires
         btree_map_inv(&decision.entries),
+        btree_set_inv(&decision.reproposed),
         table.inv(),
     ensures
         match r {
-            Some(d) => waits_for_execution(decision.entries@, table@, d),
-            None => forall|d: CommandId| !#[trigger] waits_for_execution(
-                decision.entries@, table@, d,
+            Some(d) => is_left_out(*decision, table@, phase, d),
+            None => forall|d: CommandId| !#[trigger] is_left_out(
+                *decision, table@, phase, d,
             ),
         },
 ))]
-pub(super) fn execution_wait(decision: &SyncDecision, table: &CommandTable) -> Option<CommandId> {
+pub(super) fn left_out(
+    decision: &SyncDecision,
+    table: &CommandTable,
+    phase: Phase,
+) -> Option<CommandId> {
     let listed = decision.entries.iter();
     #[cfg(verus_keep_ghost)]
     proof_decl! {
@@ -200,40 +207,38 @@ pub(super) fn execution_wait(decision: &SyncDecision, table: &CommandTable) -> O
             iter.seq() == all,
             listing(decision.entries@, all),
             btree_map_inv(&decision.entries),
+            btree_set_inv(&decision.reproposed),
             table.inv(),
             forall|c: CommandId, d: CommandId| read_of(all, iter.index()).contains(c)
-                ==> !#[trigger] waits_so(decision.entries@, table@, c, d),
+                ==> !#[trigger] names_left_out(*decision, table@, phase, c, d),
     ))]
     for (_command, entry) in listed {
         #[cfg(verus_keep_ghost)]
         proof! {
             lemma_read_next(decision.entries@, all, iter.index());
         }
-        if entry.phase == Phase::Commit {
-            #[cfg_attr(verus_keep_ghost, verus_spec(iter =>
-                invariant
-                    iter.seq().unref() == entry.deps@,
-                    btree_map_inv(&decision.entries),
-                    table.inv(),
-                    entry.phase == Phase::Commit,
-                    decision.entries@.contains_key(*_command),
-                    decision.entries@[*_command] == *entry,
-                    forall|i: int| 0 <= i < iter.index()
-                        ==> !waits_so(decision.entries@, table@, *_command, #[trigger] entry.deps@[i]),
-            ))]
-            for d in &entry.deps {
-                let executed = match table.phase_of(d) {
-                    Some(phase) => phase == Phase::Executed,
-                    None => false,
-                };
-                if !decision.entries.contains_key(d) && !executed {
-                    #[cfg(verus_keep_ghost)]
-                    proof! {
-                        assert(entry.deps@.contains(*d));
-                        assert(waits_so(decision.entries@, table@, *_command, *d));
-                    }
-                    return Some(*d);
+        #[cfg_attr(verus_keep_ghost, verus_spec(iter =>
+            invariant
+                iter.seq().unref() == entry.deps@,
+                btree_map_inv(&decision.entries),
+                btree_set_inv(&decision.reproposed),
+                table.inv(),
+                decision.entries@.contains_key(*_command),
+                decision.entries@[*_command] == *entry,
+                forall|i: int| 0 <= i < iter.index()
+                    ==> !names_left_out(*decision, table@, phase, *_command, #[trigger] entry.deps@[i]),
+        ))]
+        for d in &entry.deps {
+            if !decision.entries.contains_key(d)
+                && (entry.phase >= Phase::Commit || !decision.reproposed.contains(d))
+                && !has_reached(table, d, phase)
+            {
+                #[cfg(verus_keep_ghost)]
+                proof! {
+                    assert(entry.deps@.contains(*d));
+                    assert(names_left_out(*decision, table@, phase, *_command, *d));
                 }
+                return Some(*d);
             }
         }
     }
@@ -242,6 +247,30 @@ pub(super) fn execution_wait(decision: &SyncDecision, table: &CommandTable) -> O
         lemma_read_all(decision.entries@, all);
     }
     None
+}
+
+/// The first dependency of an entry that `decision` leaves out and that this
+/// replica has not executed (task-d147). A decision that is bound proposes no
+/// dependency of a COMMIT entry again (`selection_gap`), and waits if it did.
+///
+/// Until task-d149 only entries at COMMIT were read. What their dependencies
+/// name was executed by the candidate, and so was what an entry at ACCEPT
+/// depends on and the Sync leaves out.
+#[cfg_attr(verus_keep_ghost, verus_spec(r =>
+    requires
+        btree_map_inv(&decision.entries),
+        btree_set_inv(&decision.reproposed),
+        table.inv(),
+    ensures
+        match r {
+            Some(d) => is_left_out(*decision, table@, Phase::Executed, d),
+            None => forall|d: CommandId| !#[trigger] is_left_out(
+                *decision, table@, Phase::Executed, d,
+            ),
+        },
+))]
+pub(super) fn execution_wait(decision: &SyncDecision, table: &CommandTable) -> Option<CommandId> {
+    left_out(decision, table, Phase::Executed)
 }
 
 // ---- What this replica holds committed ----

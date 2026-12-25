@@ -70,24 +70,8 @@ impl<'a> Board<'a> {
             }
     }
 
-    /// The order the paths of the member of report `m` digest: its records,
-    /// up to a command decided, and through an acceptance whose path it holds
-    /// the acceptance's dependencies.
-    pub open spec fn member(self, m: int) -> Graph {
-        |c: CommandId|
-            if !self.records[m].contains_key(c) {
-                None
-            } else if self.entries.contains_key(c) && self.entries[c].phase == Phase::Commit {
-                None
-            } else if self.entries.contains_key(c) && self.entries[c].path
-                == self.records[m][c].path {
-                Some(self.entries[c].deps@)
-            } else {
-                Some(self.records[m][c].deps@)
-            }
-    }
-
-    /// The order that member's records and the selection execute in.
+    /// The order that the records of the member of report `m` and the selection
+    /// execute in.
     pub open spec fn executed(self, kept: Set<CommandId>, m: int) -> Graph {
         |c: CommandId|
             if self.entries.contains_key(c) {
@@ -228,22 +212,6 @@ impl<'a> Board<'a> {
         }
     }
 
-    /// The path of the member of report `m` for a command with the
-    /// dependencies `deps` may digest `d`: it may have been decided before
-    /// that command, or proposed before it by the leader.
-    pub open spec fn accounts_for(
-        self,
-        kept: Set<CommandId>,
-        m: int,
-        deps: Seq<CommandId>,
-        d: CommandId,
-    ) -> bool {
-        ||| self.selected(kept, d)
-        ||| self.awaited_by(kept, m, deps, d)
-        ||| !self.records[m].contains_key(d)
-        ||| self.records[m][d].path == Root::Demoted.digest()
-    }
-
     /// Nothing says that the member's order of the candidate `c` was not its
     /// ballot's: `sure` if that is so however the new leader answers, which
     /// nothing here says that it does twice alike.
@@ -255,12 +223,9 @@ impl<'a> Board<'a> {
         c: CommandId,
         sure: bool,
     ) -> bool {
-        let (e, m) = self.candidates[c];
         &&& !self.before(kept, c, c)
         &&& forall|a: CommandId| #[trigger]
             self.entries.contains_key(a) ==> self.agrees(who, kept, a, c, sure)
-        &&& forall|d: CommandId| #[trigger]
-            reachable(self.member(m), e.deps@, d) ==> self.accounts_for(kept, m, e.deps@, d)
     }
 
     /// A pass over the candidates `kept` may find that `failing` fail.
@@ -673,7 +638,6 @@ impl<'a> Orders<'a> {
         match through {
             Through::Selection => self.on().selection(kept),
             Through::Dependents => self.back(kept),
-            Through::Member(m) => self.on().member(m as int),
             Through::Executed(m) => self.on().executed(kept, m as int),
             Through::Awaited(m) => self.on().awaited(kept, m as int),
             Through::Behind(m) => self.on().behind(kept, m as int),
@@ -685,20 +649,17 @@ impl<'a> Orders<'a> {
         let selected = self.entries@.dom().union(self.fast.candidates@.dom());
         match through {
             Through::Selection | Through::Dependents => selected,
-            Through::Member(m)
-            | Through::Executed(m)
-            | Through::Awaited(m)
-            | Through::Behind(m) => selected.union(self.fast.by_report@[m as int]@.dom()),
+            Through::Executed(m) | Through::Awaited(m) | Through::Behind(m) => selected.union(
+                self.fast.by_report@[m as int]@.dom(),
+            ),
         }
     }
 
     pub(super) open spec fn within(self, through: Through) -> bool {
         match through {
             Through::Selection | Through::Dependents => true,
-            Through::Member(m)
-            | Through::Executed(m)
-            | Through::Awaited(m)
-            | Through::Behind(m) => m < self.fast.by_report@.len(),
+            Through::Executed(m) | Through::Awaited(m) | Through::Behind(m) => m
+                < self.fast.by_report@.len(),
         }
     }
 

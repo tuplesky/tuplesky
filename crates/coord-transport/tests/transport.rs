@@ -3779,10 +3779,14 @@ async fn one_stream(batched: bool, frames: Vec<Vec<u8>>) -> (Vec<Vec<u8>>, Optio
     let mut acceptor = bind(&f, 0);
     let (_client, conn, _control) = raw_peer(&f, &mut acceptor, batched).await;
     let mut uni = conn.open_uni().await.unwrap();
+    // The acceptor may refuse the stream, and close the connection, before
+    // all of it is written.
     for frame in &frames {
-        uni.write_all(frame).await.unwrap();
+        if uni.write_all(frame).await.is_err() {
+            break;
+        }
     }
-    uni.finish().unwrap();
+    let _ = uni.finish();
     let mut got = Vec::new();
     loop {
         match timeout(Duration::from_secs(2), acceptor.next_event()).await {

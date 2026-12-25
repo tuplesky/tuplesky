@@ -252,7 +252,8 @@ jobs:
     name: proofs (Verus)
     # x86_64: verusfmt has no Linux aarch64 release.
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    # Ten seeds took 29 minutes when the change of leader was proved (Dec 24).
+    timeout-minutes: ${{ inputs.full && 90 || 30 }}
     steps:
       - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
         with:

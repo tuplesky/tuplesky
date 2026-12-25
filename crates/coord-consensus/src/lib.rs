@@ -152,6 +152,7 @@ pub mod publication;
 pub mod quorum;
 pub mod recovery;
 pub mod replay;
+mod reporting;
 pub mod role;
 pub mod rows;
 pub mod speculation;
@@ -178,7 +179,7 @@ pub use floor::{
 pub use follower::{
     COMMIT_ROWS_BATCH_BYTES, COMMIT_ROWS_BATCH_UPDATES, FRAME_BATCH_BYTES, FRAME_BATCH_UPDATES,
     Follower, FollowerConfig, FollowerRejection, HELD_PROPOSAL_SLACK, HeldProposal, LearnPasses,
-    MAX_KEPT_RELAYED_BYTES, PrefixDrops, RelayTaken, UnreportedDrops, kept_relayed_size,
+    MAX_KEPT_RELAYED_BYTES, RelayTaken, UnreportedDrops, kept_relayed_size,
 };
 pub use graph::{
     Closure, ClosureCursor, ClosureProgress, PathLog, Position, anchored_path, chain,
@@ -189,6 +190,7 @@ pub use handoff::{
     SealCertificate, Stage, Stance, StanceError, StanceLedger, StanceRecord, TerminalCertificate,
     TerminalReport, TerminalReportError, Transition, cancel, resume, seal, select_terminal,
 };
+pub use index::{keep_in_map, same_key};
 pub use leader::{
     CONSERVATIVE_KEY, FenceReason, Leader, LeaderConfig, MAX_PROPOSAL_ATTEMPTS, Proposal,
     REPROPOSE_BATCH, RESEND_BACKOFF_CAP, RESEND_HANDOFF_CALLS, RESEND_INTERVAL_CAP,

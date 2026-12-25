@@ -786,13 +786,25 @@ executed_here = "table.inv()"
 preaccepted_here = "table.inv()"
 
 [[trust]]
+file = "crates/coord-consensus/src/follower/binding.rs"
+kind = "precondition"
+why = "the invariant of the table, and that the ordered collections are ones the standard library made"
+
+[trust.requires]
+holds_nothing = "table.inv()"
+is_lacking = "table.inv(), btree_map_inv(payloads), btree_map_inv(&decision.entries), btree_set_inv(&decision.nothing)"
+lacking = "table.inv(), btree_map_inv(payloads), btree_map_inv(&decision.entries), btree_set_inv(&decision.reproposed), btree_set_inv(&decision.nothing)"
+refusal = "table.inv(), btree_map_inv(payloads), btree_map_inv(&decision.entries), btree_set_inv(&decision.reproposed)"
+
+[[trust]]
 file = "crates/coord-consensus/src/follower/install.rs"
 kind = "precondition"
 why = "the invariants of the table, the ledger and the history, that the ordered collections are ones the standard library made, and that the table holds fewer records than a u32 counts, which its capacity and the bound of a Sync give; beside them, the commands held are those that `carry_commits` returned, each once and committed here, and those released are what `released` returned"
 
 [trust.requires]
 standing = "btree_map_inv(&decision.entries)"
-execution_wait = "btree_map_inv(&decision.entries), table.inv()"
+left_out = "btree_map_inv(&decision.entries), btree_set_inv(&decision.reproposed), table.inv()"
+execution_wait = "btree_map_inv(&decision.entries), btree_set_inv(&decision.reproposed), table.inv()"
 carry_commits = "btree_map_inv(&decision.entries), btree_map_inv(sync_pending), table.inv()"
 durable_commit = "ledger.inv()"
 leave_out = "ledger.inv(), table.inv(), btree_map_inv(old(entries)), held@.no_duplicates(), forall|c: CommandId| #[trigger] held@.contains(c) ==> table@.committed(c)"
@@ -834,7 +846,6 @@ forget_shared = "old(ledger).inv(), btree_map_inv(old(payloads)), btree_set_inv(
 sweep_shared = "old(ledger).inv(), btree_map_inv(old(payloads)), btree_set_inv(old(served)), btree_map_inv(old(bindings)), table.inv()"
 note = "btree_set_inv(old(index))"
 sweep_due = "old(ledger).inv(), table.inv()"
-leave_out_forgotten = "table.inv()"
 executions_durable_through = "old(table).inv()"
 
 [[trust]]
@@ -1002,6 +1013,15 @@ restore_nothings = "old(table).inv(), old(history).inv(), btree_map_inv(sync_pen
 restore_payloads = "old(history).inv(), waiting.inv()"
 
 [[trust]]
+file = "crates/coord-consensus/src/reporting.rs"
+kind = "precondition"
+why = "the invariants of the ledger, the table and the set of payloads served, that the ordered collections are ones the standard library made, and that the rows given are what the ledger reports, which `DurableLedger::report` ensures and is called for one line before"
+
+[trust.requires]
+follower_report = "kept.inv(), reports_rows(kept.ledger@.rows, rows.entries@), btree_map_inv(pending), selection matches Some(entries) ==> btree_map_inv(entries)"
+leader_report = "kept.inv(), reports_rows(kept.ledger@.rows, rows.entries@), selection matches Some(entries) ==> btree_map_inv(entries)"
+
+[[trust]]
 file = "crates/coord-journal-api/src/frontier/proof.rs"
 kind = "external_type_specification"
 names = ["FrontierError"]
@@ -1012,3 +1032,75 @@ file = "crates/coord-journal-api/src/head/proof.rs"
 kind = "external_type_specification"
 names = ["PendingBatch", "HeadState", "Reconciled", "HeadError"]
 why = "a batch, the state of a head, and what became of either, as they are declared"
+
+[[trust]]
+file = "crates/coord-daemon/src/lib.rs"
+kind = "differs"
+why = "the macro of coord-consensus, for this crate: it gives a closure its contract, which stable Rust takes no attribute for, and a build reads the closure alone"
+
+[trust.sha256]
+"macro_rules! specified { (($($spec:tt)*) $($closure:tt)" = "a84347aee42543c2ad84090a4bfde86285ac7238f8c170687b60027e8c1cf6c5"
+
+[[trust]]
+file = "crates/coord-daemon/src/reads/rounds.rs"
+kind = "precondition"
+why = "`ReadBarrier` holds the rounds in a private field, which begins as `Rounds::default` and which only these functions change; each of them keeps `inv`, as `default` establishes it"
+
+[trust.requires]
+"Rounds::start" = "old(self).inv()"
+"Rounds::youngest" = "self.inv()"
+"Rounds::answered" = "old(self).inv()"
+"Rounds::forget" = "old(self).inv()"
+
+[[trust]]
+file = "crates/coord-daemon/src/reads/wait.rs"
+kind = "precondition"
+why = "that the question can be asked of the read's index, which `Leader::executed_below` can answer of any"
+
+[trust.requires]
+"Wait::advance" = "executed_below.requires((old(self)@.index,))"
+
+[[trust]]
+file = "crates/coord-daemon/src/peer_store/rows.rs"
+kind = "precondition"
+why = "`PeerStores` holds the rows in a private field, which begins as `StoreRows::new` and which only these functions change; each of them keeps `inv`, as `new` establishes it. `known` keeps a row it read, and `journal` writes one, only where `store` or `known` had just found none. What `settle` asks of a barrier can be asked of any"
+
+[trust.requires]
+"StoreRows::store" = "self.inv()"
+"StoreRows::known" = "self.inv()"
+"StoreRows::read" = "old(self).inv(), old(self)@.store_of(peer) is None"
+"StoreRows::write" = "old(self).inv(), old(self)@.store_of(peer) is None"
+"StoreRows::settle" = "old(self).inv(), forall|b: &BarrierId| #[trigger] is_durable.requires((b,)), forall|b: &BarrierId| #[trigger] is_failed.requires((b,))"
+
+[[trust]]
+file = "crates/coord-collector/src/outcome/trusted.rs"
+kind = "trusted"
+sha256 = { module = "859f34a4db84cd38ff10e1736a3f94f8b22c82b8cb426419b93de4fdc13919aa" }
+why = "the answer to a command decided as nothing: one response, whatever state it is given at, and its digest"
+
+[[trust]]
+file = "crates/coord-collector/src/outcome/trusted.rs"
+kind = "assume_specification"
+names = ["decided_nothing_digest", "decided_nothing_response"]
+why = "each encodes one constant, `Response::decided_nothing`"
+
+[[trust]]
+file = "crates/coord-collector/src/outcome/trusted.rs"
+kind = "uninterp"
+names = ["nothing_digest", "nothing_response"]
+why = "that constant's bytes and their digest, which no proof looks into"
+
+[[trust]]
+file = "crates/coord-collector/src/outcome.rs"
+kind = "precondition"
+why = "`Collector` makes what a pending command holds with `Held::new`, and only these functions change it; each of them keeps `inv`, as `new` establishes it"
+
+[trust.requires]
+"Held::waits_for_both" = "self.inv()"
+"Held::may_settle_from_record" = "self.inv()"
+"Held::count" = "old(self).inv()"
+"Held::hear" = "old(self).inv()"
+"Held::ruling" = "self.inv()"
+"Held::rule_on_record" = "self.inv()"
+"Held::denies_nothing" = "self.inv()"
+"Held::ask_the_record" = "old(self).inv()"

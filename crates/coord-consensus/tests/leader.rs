@@ -1331,12 +1331,11 @@ fn without_frames_a_proposal_leaves_as_it_is_made() {
     assert_eq!((sent.proposals, sent.frames, sent.payload_bytes), (2, 0, 0));
 }
 
-/// The possible-fast rule's path check rests on one conflict key per
-/// domain (design Section 4.9, task-d123): requests on different logical
-/// keys still conflict, under `CONSERVATIVE_KEY` alone. A machine that
-/// derived finer keys would make the check unsound (the `known_gap_`
-/// model test in `tests/model.rs`), so this fails first, and the check
-/// must be re-derived per key before it is changed.
+/// The possible-fast rule is argued for one conflict key per domain
+/// (design Section 4.9): requests on different logical keys still
+/// conflict, under `CONSERVATIVE_KEY` alone. A machine that derived finer
+/// keys fails here first, and the rule must be argued per key before that
+/// changes.
 #[test]
 fn every_command_conflicts_under_the_one_conservative_key() {
     let mut leader = booted();

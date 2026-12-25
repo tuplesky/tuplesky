@@ -1,12 +1,13 @@
-# The Verus proofs (task-d137 to task-d139)
+# The Verus proofs (task-d137 to task-d140)
 
 [Verus](https://github.com/verus-lang/verus) proves, for every input and
 every order of calls, that a function keeps the contract written on it. This
 directory says what is proved, what the proofs take on trust, and which
 changes they must reject. The plan entries are
 [task-d137](../docs/design/tuplesky-prs-plan.md#task-d137),
-[task-d138](../docs/design/tuplesky-prs-plan.md#task-d138) and
-[task-d139](../docs/design/tuplesky-prs-plan.md#task-d139); TIP-0002 has the
+[task-d138](../docs/design/tuplesky-prs-plan.md#task-d138),
+[task-d139](../docs/design/tuplesky-prs-plan.md#task-d139) and
+[task-d140](../docs/design/tuplesky-prs-plan.md#task-d140); TIP-0002 has the
 rest of the programme
 ([docs/tip-0002-verification.md](../docs/tip-0002-verification.md)). The
 bounded checks beside them, with Kani, are in [kani.md](kani.md).
@@ -37,7 +38,11 @@ bounded checks beside them, with Kani, are in [kani.md](kani.md).
 | [`follower/restart/proof.rs`](../crates/coord-consensus/src/follower/restart/proof.rs) | What a follower rebuilds from its rows is what they say. |
 | [`catch_up/proof.rs`](../crates/coord-consensus/src/catch_up/proof.rs) | What is pulled from a donor is bounded, compared, and runs in the donor's order. |
 | [`summary/pages/proof.rs`](../crates/coord-consensus/src/summary/pages/proof.rs) | A recovery report cut into pages and put together again is the report that was cut. |
+| [`reporting/proof.rs`](../crates/coord-consensus/src/reporting/proof.rs) | What a voter says of each command in its recovery report, and that it keeps what the voter accepted and decided. |
 | [`campaign/proof.rs`](../crates/coord-consensus/src/campaign/proof.rs) | Which reports a candidate counts, when it may decide a command as nothing, and that it decides once. |
+| [`follower/binding/proof.rs`](../crates/coord-consensus/src/follower/binding/proof.rs) | What a candidate refuses to bind, and that what it binds loses no slow decision. |
+| [`outcome/proof.rs`](../crates/coord-collector/src/outcome/proof.rs) | That all that settles a command at its collector says one outcome; [`trusted.rs`](../crates/coord-collector/src/outcome/trusted.rs) is what it assumes of the answer to a nothing. |
+| [`reads/rounds/proof.rs`](../crates/coord-daemon/src/reads/rounds/proof.rs), [`reads/wait/proof.rs`](../crates/coord-daemon/src/reads/wait/proof.rs) | That a read the leader answers was confirmed by a slow quorum after it arrived, and at what position it is answered. |
 
 ## What is proved of the identifiers
 
@@ -299,8 +304,9 @@ of the entries.
   that the selection takes does, whether or not that copy has the payload: a
   Sync can name the facts before the payload arrives. Without an entry, the
   candidate executed the command, or a COMMIT entry waits on it and the
-  selection may propose it again, which is the case `Follower::selection_gap`
-  refuses as behind.
+  selection may propose it again. The candidate refuses to bind that one, unless
+  it holds the command at COMMIT or later itself
+  (`theorem_a_slow_decision_is_bound`, below).
 
 The theorem assumes what the replicas leave in the reports
 (`SlowDecision::recorded`, `H(reports)` for one slow decision; design Section
@@ -318,7 +324,8 @@ And one of these holds:
    accepted or as a possible fast vote.
 
 `tests/witness` asks the same in Rust, so that each of the four is met by a
-history that the replicas' own code made. `tests/model.rs` asks it of task-d123's
+history that the replicas' own code made. What one voter's report says, below, is
+proved. `tests/model.rs` asks it of task-d123's
 16,192 selections, which are all the third case. `tests/activation.rs` asks it of
 the run behind seed 507 (`review_507_the_reports_remember_what_was_decided`).
 With the installer-side rule on (task-d147), as voters run now, that run's nine
@@ -329,11 +336,10 @@ those, and `selection_gap`'s refusal is all that keeps them from being decided
 again. Proving that every history meets the premise is task-d139's and
 task-d142's.
 
-Not covered: that `selection_gap` refuses the fourth case, and that the Sync
-installed is the selection. Nor is anything assumed of two steps, so that the
-theorem holds whatever they answer: whether two entries would follow one gap
-unordered, and what is counted. `supplied`, which the candidate also asks before
-a nothing, is not in the contract.
+Not covered: that the Sync installed is the selection. Nor is anything assumed
+of two steps, so that the theorem holds whatever they answer: whether two
+entries would follow one gap unordered, and what is counted. `supplied`, which
+the candidate also asks before a nothing, is not in the contract.
 
 ## What is proved of the possible fast decisions
 
@@ -369,12 +375,10 @@ members vote always passes the check.
 Neither `in_order` nor the missing cycle among the carried entries is proved of
 every history: those are task-d139's and task-d142's. `tests/model.rs` asks both,
 and `recorded`, of task-d123's 16,192 selections, and of a second selection that
-follows each. It asks `in_order` of 14 more scenarios in which a fast decision
-was once lost or could have been, and compares `Board`, written again in Rust,
-with what the check kept in every selection of that file made by `select`. Over
-two keys `in_order` can fail
-(`known_gap_a_fast_decision_after_an_acceptance_another_key_re_based_is_reproposed`),
-which `CONSERVATIVE_KEY` rules out.
+follows each. It asks `in_order` of 16 more scenarios in which a fast decision
+was once lost or could have been, one of them over two keys, and compares
+`Board`, written again in Rust, with what the check kept in every selection of
+that file made by `select`.
 
 Not covered: `unordered_after`, `decided_without_a_payload` and what the check
 counts.
@@ -629,6 +633,67 @@ Not covered:
 - **The donor's side**, which reads its rows and cuts the page.
 - **The counters** of the paths that asks and pages took.
 
+## What is proved of a recovery report
+
+A voter's report is made of its durable rows and of what lies over them
+(`reporting.rs`, for a follower and a leader). The pages it is cut into are with the
+campaign, below.
+
+- **What is said of every command** (`follower_says`, `leader_says`). The durable row is
+  the start, or the row in flight if the command executed and was retired before that row
+  was durable (task-d90). A selected entry goes over it. A record with the entry's
+  dependencies and a later phase stays. For a follower the entries are those of the Sync it
+  is installing and then those of the selection it is synchronized to, and none goes over
+  another decision taken here since. For a leader they are the ones it leads from. A
+  forgotten command is left out, and an executed one is said to be committed. Each command
+  is there once, by identity.
+- **An acceptance is reported** (`theorem_an_acceptance_is_reported`). A voter that holds a
+  decided command on a durable row at ACCEPT, with its payload's, says so with the
+  payload and the decision's facts. That is what the third case above asks of a voter of the
+  decision (`SlowDecision::backed_by`). It asks that the voter hasn't forgotten the command
+  and that each selected entry of it is of the decision.
+- **What is reported of a decided command is the decision**
+  (`theorem_a_report_holds_the_decision`), dependencies and facts, if the voter's row and its
+  selected entries are. Where an entry names no facts, the row's have to be the decision's.
+  A row counts from ACCEPT on, and at any phase once the command executed.
+- **A decision stands** (`theorem_a_decision_stands`). No selection changes the dependencies
+  that a follower reports of a command it committed or executed, given that its row has them,
+  and an executed one is reported as committed.
+- **A selected decision is reported whatever the row says**
+  (`theorem_a_selected_decision_is_reported`). The row can be of an earlier ballot, and the
+  one that installs the selection still in flight, or cut off from the report. An entry at
+  COMMIT of the selection that the voter is synchronized to goes over it, and its
+  dependencies and facts are what is said. A follower must not have decided the command
+  otherwise since.
+- **Nothing is made up** (`theorem_nothing_is_made_up`). Dependencies are those of the row or
+  of a selected entry. A payload said to be present is one of `served`, under the facts of
+  the row that the report starts from. What is said to be committed executed here, or its row
+  or an entry says so.
+
+The caller gives `served`. That such a payload is durable, and under the facts of that row,
+is a premise, also where the row is one in flight. What is proved of `served` and what isn't
+is with the submissions, below.
+
+Not covered:
+
+- **That the row of an executed command has the dependencies that it executed with.** That is
+  a premise of two of the theorems above, on the row that the report starts from. It can be
+  false. The report reads the row in flight only of a command that is out of the table, and a
+  Sync's commit can execute before the row that installs it lands. A promise that asked for
+  its cut before the Sync landed doesn't wait for that row. The report then starts from the
+  row of the ballot before, and has the decision from the selection laid over it, as
+  `a_command_executed_before_its_installation_lands_is_reported_as_selected` checks. That is
+  the case of the theorem on a selected decision, which has no such premise. That nothing
+  else runs ahead of its row for a command still in the table is not proved. A check
+  of every report of the simulators and of the activation tests, before that test was
+  written, found no case.
+- **A leader's rows in flight.** Its report reads none. It waits for those submitted before
+  the promise too, and the same check found nothing.
+- **How the machines call it**: that the selection given is the one of the ballot that the
+  report names, and when a report is due.
+- **All reports together.** `H(reports)` also says which voters report and what those
+  synchronized to later ballots hold, which is task-d142's.
+
 ## What is proved of a campaign
 
 A candidate asks the voters for promises and reports, selects from a majority of
@@ -674,15 +739,45 @@ them, binds the selection durably and publishes it. What it holds is in two stru
 Not covered:
 
 - **How `Campaign` and `Follower` put these together**: that `Campaign` hands the
-  reports it read to the selection, and tries again when one more could be whole; that
-  the follower binds a selection only once it holds every payload, submits the row
-  under the barrier it names, and publishes what it bound.
+  reports it read to the selection, and tries again when one more could be whole; and
+  that the follower submits the row under the barrier it names, and publishes what it
+  bound.
 - **One decision across a restart.** `Choice::resumed` starts from what was bound. That
   the row read is the one written, and that a replica doesn't start another campaign
   for a ballot it promised itself, is not said here.
 - **The cached reports.** A selection may use the reports that the count of answers
   read. They are of voters that promised, which is all that the contract asks.
 - **The digests**, and the counters of what a selection dropped.
+
+## What is proved of what a candidate binds
+
+Before a candidate binds its selection it reads it against its own table and payloads
+(`follower/binding.rs`).
+
+- **No slow decision is lost** (`theorem_a_slow_decision_is_bound`, S2). A selection
+  that it doesn't refuse carries the decision as it was made, or the candidate executed
+  the command or holds it decided. That closes the case that
+  `theorem_a_slow_decision_survives` leaves open: a decision that a COMMIT entry waits
+  on and that the selection would propose again. The premises are those of that theorem.
+- **Why one is refused** (`refuses`). A dependency of an entry is no entry and isn't
+  decided here, and proposing it again stands in for it only if the entry is below
+  COMMIT. Or an entry names other facts than its command was decided under here, as far
+  as they are still known. Or the entries wait on each other. A selection is refused for
+  one of these and for nothing else.
+- **What it binds it can propose** (`theorem_what_is_bound_can_be_proposed`). If the
+  selection isn't refused and the candidate lacks nothing (`lacks`), then each command of
+  the selection executed here, or is a nothing, or has its payload here and a record under
+  the facts that the selection names.
+
+Not covered:
+
+- **That what the candidate holds decided is the decision.** Where it binds because it
+  holds the command at COMMIT, the theorem says only that: that its record has the
+  decision's dependencies and facts is the system proof's (task-d142).
+- **How `Follower` puts these together**: that it asks all of this in the step in which
+  it binds, except for the order, which rests on the selection alone and is asked once;
+  and that a refused campaign binds nothing.
+- **That the payload held is of the record's facts**, which is proved with a submission.
 
 ## What is proved of a change of leader
 
@@ -756,7 +851,7 @@ A follower:
 Not covered:
 
 - **That a selection meets the premises.** These are the system proof's (task-d142):
-  what `selection_gap` refuses; that the entries of an acyclic selection of real reports
+  that the entries of an acyclic selection of real reports
   that follow the same re-proposed command last are in one order; that a COMMIT entry's
   dependencies are at COMMIT; and that a selection gives what a replica holds committed
   the dependencies and facts of that decision, and names them. `admission_conflict` compares
@@ -1019,6 +1114,134 @@ one step of those runs, or none. Not covered, and the journal's to give: that an
 append reported as failed for certain left nothing behind, and that the head
 `reconcile` is given is the one on disk. Nor are the stream allocator, the
 records and their digests, and `select_recovery_pointer`.
+
+## What is proved of a collector's answers
+
+A command ends at its collector in one of four ways: with the leader's release once the votes
+make it learned, with a final release alone, with this node's own record of its execution, or
+with a voter's word that it was decided as nothing. What each needs, and what becomes of a
+source that contradicts another, is in `outcome.rs` (S5 of
+[TIP-0002](../docs/tip-0002-verification.md)).
+
+- **What answers a command** (`Held::ruling`, `Held::rule_on_record`). A release answers it
+  once the votes counted here make it learned. Without the votes only a final one does: of a
+  command that was submitted to be answered so, under the admission it was submitted with, or
+  one that says that the command was decided as nothing. This node's record answers it if the
+  release held says the same, if the votes make it learned, or if a voter's refusal, a repeated
+  solicit or a change of ballot let the record speak alone.
+- **All sources say one outcome** (`theorem_one_outcome`). Take whatever a collector hears of a
+  command in one ballot, in any order: votes, releases, its record and voters' words for a
+  nothing. Of those it takes, any two that say for certain what was executed agree with each
+  other and with what was answered, in position, revision and digest. One that would not is not
+  taken (`Said::differs`). The node stops on it, with both sides reported, if it contradicts an
+  answer, or if it is this node's record against the release held, or a voter's word for a
+  nothing against a final one held. A second release that contradicts the one held for a
+  pending command is refused: the first stays held, and the node goes on.
+- **So a caller gets the command's outcome** (`theorem_the_answer_is_the_outcome`), if every
+  source that was taken says that outcome.
+
+Not covered:
+
+- **That each source says the outcome.** That a release does, a speculative one too, is what
+  Ring 2 and the release gate owe (S7), that a node's record does is the applier's, and that a
+  voter says "nothing" only of a command decided so is `Follower`'s and `Leader`'s. That there
+  is one outcome is the system's proof (task-d142).
+- **`Collector`**, which finds what a message is about and carries out what these functions
+  say: that it answers when `ruling` says so, that a retry gets the answer that was kept, the
+  window that answers are kept in, and what it still owes each voter.
+- **The bytes.** An answer too long to be delivered is an error that says so, and a late
+  release is compared with the answer that was given. That a digest is of the bytes sent with
+  it is not checked here.
+- **What isn't compared.** A change of ballot voids a release that was held. A record is not
+  read of a command that was answered. And a speculative release that is held doesn't stop a
+  voter's word for a nothing, though it contradicts it.
+- **That a command is answered at all.**
+
+## What is proved of the leader's reads
+
+A frontend sends a current read to the leader it follows, and a voter asks the leader how far
+its state is current. The leader answers either without ordering anything
+([Section 6.3](../docs/design/tuplesky-design.md)). Two parts of its
+`ReadBarrier` are proved: `reads/rounds.rs`, the rounds that ask the voters whether they still
+hold its ballot, and `reads/wait.rs`, what each read or ask waits for.
+
+- **A round confirms with a slow quorum, and only with one** (`Rounds::answered`). The leader
+  counts as one voter and its own answer as none, a voter counts once, and an answer counts
+  only at the round's ballot. Where the leader alone is a slow quorum the round confirms as it
+  starts (`Rounds::start`).
+- **What covers a read started after it arrived**
+  (`theorem_what_is_covered_was_confirmed_after_it_arrived`). Over any run of rounds that
+  start, are answered and are forgotten, at any ballots: if a round covers what arrived at some
+  moment, then that round started at a later one, at the read's ballot, and every voter of its
+  quorum but the leader answered it after it started.
+- **When it is answered, and at what position** (`Wait::advance`,
+  `theorem_an_answer_is_current`). A read is due at the first turn at which its round has
+  confirmed and everything the leader had proposed when it arrived has executed, and then at
+  what the leader had executed at that turn. The position does not move after that. It is
+  refused when its ballot is not the one led or it waited too long, whichever turn that is, and
+  otherwise it waits.
+- **A round starts unless one of the ballot is young** (`Rounds::may_start`), so rounds don't
+  hold each other back for longer than the spacing.
+
+With `theorem_a_read_waits_for_what_came_before` of a leader's proposals, a read that is due
+has every command that was learned in this ballot before it arrived below its position.
+
+Not covered:
+
+- **What a voter's answer says.** That a voter confirms only the ballot that it promised last,
+  with no other promise in flight, is one condition in `Voter`. That no later leader had
+  anything decided before the read arrived then is for the system's proof (task-d142).
+- **What earlier ballots decided.** It comes before this ballot's first proposal in the order
+  that commands execute in, which is the system's proof too. A leader that has proposed nothing
+  in its ballot refuses.
+- **`ReadBarrier` and `Voter`**, which make the turns of these theorems out of messages: that
+  the size they give is a slow quorum's and one and the same for all rounds, that those who
+  answer are voters of it, that a held read is given each turn, and that what they send is
+  what `advance` said.
+- **The store.** That the snapshot a read is planned over has reached its position is one
+  comparison in `evaluate`, and that it then has every command below that is the
+  materializer's.
+- **The negative control** `skip-read-confirmation`, which gives `start` a quorum of one.
+- **That a read is answered at all.**
+
+## What is proved of the store a peer speaks from
+
+A voter records the store that each peer voter first spoke from, under each incarnation, and
+refuses the promises and reports of a peer that names another one: it was wiped and
+initialized again, and must not count as the voter it was
+([task-d121](../docs/design/tuplesky-prs-plan.md#task-d121)). `peer_store/rows.rs` has the rows
+that were read or written since boot, and the batches that are still in the journal.
+
+- **What is let through** (`StoreRows::known`). A peer is heard under the store that its row
+  names, and once the row is durable. While the row is in the journal the message waits for
+  its batch, and a message that names another store is refused, durable or not.
+- **What waited goes on once its row is durable**
+  (`theorem_what_waited_is_heard`). When the batch is durable the peer is known under the
+  store it named. When the batch failed, the row is gone and the peer's next message is
+  recorded again. Batches are taken in the order they were written, up to the first of which
+  nothing is known (`StoreRows::settle`).
+- **A peer is heard from one store** (`theorem_a_peer_is_heard_from_one_store`). Take any run
+  of rows that are read and written, batches that become durable or fail, and restarts, each
+  of which finds the first of the batches in the journal on the disk, any number of them. If a
+  peer was heard under one store at one moment and under another at a later one, the two are
+  the same store.
+
+Not covered:
+
+- **The disk.** The theorem has a row written only where the disk has none, which `PeerStores`
+  reads by key just before, that a batch told as durable is on the disk and one told as failed
+  never gets there, and that a restart finds the batches in order. The last three are the
+  journal's.
+- **That the batches in the journal have barriers of their own**, which `BarrierAllocator` of
+  coord-core gives. A batch that lands is found by its barrier alone.
+- **`PeerStores` and `HeldFrames`**, which carry out what the rows say: that a message is given
+  to the machine only when it passed, the bounds on what is held, and that a held frame goes on
+  with its own batch.
+- **What records nothing.** A candidate's `NewLeader` and a Sync's leader are refused under
+  another store than the row's, and go on without a row. A Sync that counts another store for
+  some other voter is installed.
+- **What a store says of itself.** That a voter names the store that it runs on, and that two
+  stores never have the same name.
 
 ## How the source is written
 

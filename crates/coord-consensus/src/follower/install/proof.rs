@@ -92,18 +92,31 @@ pub proof fn lemma_stuck_has_no_order(entries: Entries, stuck: Seq<CommandId>)
     }
 }
 
-/// The COMMIT entry of `c` depends on `d`, which the selection leaves out and
-/// which hasn't executed here.
-pub open spec fn waits_so(entries: Entries, table: Table, c: CommandId, d: CommandId) -> bool {
+/// The entry of `c` depends on `d`, which the selection leaves out and which
+/// has not reached `phase` here. One at ACCEPT may depend on what the selection
+/// proposes again. One at COMMIT may not, since `d` was decided before `c`.
+pub open spec fn names_left_out(
+    decision: SyncDecision,
+    table: Table,
+    phase: Phase,
+    c: CommandId,
+    d: CommandId,
+) -> bool {
+    let entries = decision.entries@;
     &&& entries.contains_key(c)
-    &&& entries[c].phase == Phase::Commit
     &&& entries[c].deps@.contains(d)
     &&& !entries.contains_key(d)
-    &&& !table.executed(d)
+    &&& crate::recovery::selection::committed(entries[c].phase) || !decision.reproposed@.contains(d)
+    &&& !table.has_reached(d, phase)
 }
 
-pub open spec fn waits_for_execution(entries: Entries, table: Table, d: CommandId) -> bool {
-    exists|c: CommandId| #[trigger] waits_so(entries, table, c, d)
+pub open spec fn is_left_out(
+    decision: SyncDecision,
+    table: Table,
+    phase: Phase,
+    d: CommandId,
+) -> bool {
+    exists|c: CommandId| #[trigger] names_left_out(decision, table, phase, c, d)
 }
 
 // ---- What this replica holds committed ----

@@ -80,10 +80,6 @@ pub struct Campaign {
     /// no report holds and the candidate doesn't hold decided, every
     /// selection made counted, since last taken (task-d119).
     unreported_undecided: u64,
-    /// Possible-fast candidates its selections dropped on the path check
-    /// alone, through another path's record and otherwise, every
-    /// selection made counted, since last taken (task-d123).
-    prefix_drops: (u64, u64),
     /// Whether the selection it holds dropped a possible-fast candidate
     /// whose dependencies reach a command no report holds (task-d119).
     selected_past_unreported: bool,
@@ -115,7 +111,6 @@ impl Campaign {
             rows_wanted: Vec::new(),
             rules: crate::recovery::SelectionRules::default(),
             unreported_undecided: 0,
-            prefix_drops: (0, 0),
             selected_past_unreported: false,
             selected_past_undecided: false,
             decided_nothing: 0,
@@ -386,14 +381,6 @@ impl Campaign {
         core::mem::take(&mut self.unreported_undecided)
     }
 
-    /// Possible-fast candidates this campaign's selections dropped on the
-    /// path check alone since the last call, as (through a member's record
-    /// of an acceptance under another path, otherwise): every selection
-    /// made counted, kept or not (task-d123).
-    pub fn take_prefix_drops(&mut self) -> (u64, u64) {
-        core::mem::take(&mut self.prefix_drops)
-    }
-
     /// Whether the selection this campaign holds dropped a possible-fast
     /// candidate whose dependencies reach a command no report holds
     /// (task-d119).
@@ -637,7 +624,6 @@ impl Campaign {
         // What every selection tried counted, and the last one's counts: of
         // the one made, if one is.
         let undecided = Cell::new(0);
-        let prefix_drops = Cell::new((0, 0));
         let kept_by_drop = Cell::new(0);
         let last = RefCell::new(SelectionCounts::default());
         let (picked, passed, answered) = self.answers.select(
@@ -653,11 +639,6 @@ impl Campaign {
             SelectionCounts::default,
             |counts: SelectionCounts| {
                 undecided.set(undecided.get() + counts.unreported_undecided.get());
-                let (other, same) = prefix_drops.get();
-                prefix_drops.set((
-                    other + counts.prefix_other_path.get(),
-                    same + counts.prefix_same_path.get(),
-                ));
                 kept_by_drop.set(kept_by_drop.get() + counts.kept_by_drop.get());
                 last.replace(counts);
             },
@@ -667,8 +648,6 @@ impl Campaign {
             self.choice.passed();
         }
         self.unreported_undecided += undecided.get();
-        self.prefix_drops.0 += prefix_drops.get().0;
-        self.prefix_drops.1 += prefix_drops.get().1;
         self.kept_by_drop += kept_by_drop.get();
         match picked {
             Picked::Selected(decision, _) => {

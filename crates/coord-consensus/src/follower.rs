@@ -69,8 +69,8 @@ use crate::messages::{
 };
 use crate::phase::Phase;
 use crate::quorum::BallotConfiguration;
-use crate::recovery::{RecoveryError, SyncDecision, SyncEntry};
-use crate::recovery::{RecoveryReport, ReportEntry};
+use crate::recovery::{RecoveryError, RecoveryReport, SyncDecision, SyncEntry};
+use crate::reporting::{Kept, follower_report};
 use crate::role::{RecoveredState, publish_all};
 use crate::rows::promise_update;
 use crate::rows::{
@@ -85,11 +85,13 @@ use crate::vote::{
 };
 
 mod adoption;
+mod binding;
 mod durability;
 mod history;
 mod install;
 mod restart;
 use adoption::{Adoptions, Arrival, Taken};
+use binding::{CampaignRefusal, holds_nothing};
 use durability::{PayloadsInFlight, RowsHere};
 use history::{
     History, Waiting, adopted_as_nothing, awaits_named_facts, carries_nothing, proposes_nothing,
@@ -347,105 +349,6 @@ pub enum FollowerRejection {
 /// A report owed once every batch submitted before the cut is durable.
 /// A recovery report this replica owes a candidate.
 type ReportDue = crate::role::PendingReport;
-
-/// Report each selected entry in its record's place: the selected phase,
-/// order and facts supersede a record at or below them, and an entry with
-/// no record here is reported as selected with its payload outstanding
-/// (task-d30, task-d34). A follower overlays the Sync it is installing; a
-/// leader overlays the selection it leads from, whose entries it may not
-/// have proposed.
-pub(crate) fn overlay_selected<'a>(
-    report: &mut RecoveryReport,
-    entries: impl Iterator<Item = (&'a CommandId, &'a SyncEntry)>,
-) {
-    let mut known: BTreeSet<CommandId> = report.entries.iter().map(|e| e.command).collect();
-    for (command, entry) in entries {
-        if known.contains(command) {
-            // Known here at or below the selection, or with another
-            // order: a record older than the Sync, which the report
-            // must not present as this ballot's state. The selected
-            // entry is what this replica durably accepted at the
-            // synchronized ballot (a restart resumes installing it
-            // from the row), so it is reported in the record's place
-            // (task-d30), whatever the record agrees with it on.
-            if let Some(e) = report.entries.iter_mut().find(|e| e.command == *command)
-                && (e.phase <= entry.phase || !crate::vote::same_set(&e.deps, &entry.deps))
-            {
-                e.phase = entry.phase;
-                e.deps = entry.deps.clone();
-                e.path = entry.path;
-                e.paths = entry.paths.clone();
-                e.seqnum = entry.seqnum;
-                // Selected under other facts than the record's: the
-                // payload held here is another presentation's, and
-                // the selected one is still to be fetched and rebound
-                // (task-d14). Claiming it present would count this
-                // replica as a supplier of a payload it cannot serve.
-                if let Some(named) = entry.admission
-                    && e.admission != Some(named)
-                {
-                    e.admission = Some(named);
-                    e.payload_present = false;
-                }
-            }
-            continue;
-        }
-        report.entries.push(ReportEntry {
-            command: *command,
-            phase: entry.phase,
-            deps: entry.deps.clone(),
-            path: entry.path,
-            paths: entry.paths.clone(),
-            seqnum: entry.seqnum,
-            // The conflict keys come from the payload, which is
-            // exactly what has not arrived. The per-key digests the
-            // selection installed name the keys the selected order
-            // was recorded against, which is what a reader of this
-            // entry can rely on.
-            keys: entry.paths.iter().map(|(k, _)| k.clone()).collect(),
-            payload_present: false,
-            // The facts the selection named: the payload that arrives
-            // has to be the one under them (task-d14).
-            admission: entry.admission,
-        });
-        // A selected entry still pending comes twice, from the pending
-        // set and from the selection: reported once.
-        known.insert(*command);
-    }
-}
-
-/// Report every command this replica executed as committed (task-d05).
-///
-/// A commit is not written as a row, so a durable record says ACCEPT for
-/// a command long executed. Reported as ACCEPT, the selection had the new
-/// leader propose it again and wait for votes -- from voters that had
-/// executed and retired it and had no record left to vote from. Executing
-/// a command means it was committed, under the dependencies its record
-/// holds, so that is what the report says, and the selection installs it
-/// as committed wherever it goes.
-/// A report names a payload present only where its row is durable here
-/// (task-d90, design Section 4.5, point 4): `served` is what this replica
-/// holds durable payload rows of. The ledger reports from dependency rows,
-/// and a dependency row can be durable without its payload's: adopted over
-/// a record a Sync installed, or restored without a payload row. Claimed
-/// present, the replica counted as a supplier of a payload it cannot
-/// serve, and as a holder of a fast pre-acceptance no recovery could
-/// re-execute from.
-pub(crate) fn report_durable_payloads(report: &mut RecoveryReport, served: &BTreeSet<CommandId>) {
-    for e in &mut report.entries {
-        if !served.contains(&e.command) {
-            e.payload_present = false;
-        }
-    }
-}
-
-pub(crate) fn report_executed_as_committed(report: &mut RecoveryReport, table: &CommandTable) {
-    for entry in &mut report.entries {
-        if entry.phase < Phase::Commit && table.phase_of(&entry.command) == Some(Phase::Executed) {
-            entry.phase = Phase::Commit;
-        }
-    }
-}
 
 /// How many times the command table's own capacity of leader proposals
 /// this replica will hold while it has no room to record them.
@@ -953,9 +856,6 @@ pub struct Follower {
     /// What its campaigns' selections dropped behind a command no report
     /// holds (task-d119).
     unreported_drops: UnreportedDrops,
-    /// What its campaigns' selections dropped on the path check alone
-    /// (task-d123).
-    prefix_drops: PrefixDrops,
     /// Relayed payloads kept beside the proposals held for want of table
     /// room ([`MAX_KEPT_RELAYED_BYTES`]), with each proposal's sequence
     /// number. Every one is of a held proposal.
@@ -1061,22 +961,6 @@ pub struct UnreportedDrops {
     pub behind_undecided: u64,
 }
 
-/// Possible-fast candidates a follower's campaigns' selections dropped on
-/// the path check alone (task-d123; see [`Follower::prefix_drops`]):
-/// ordered after every adopted command and closing no cycle, but with a
-/// command the member's records put before them that the selection
-/// neither holds, keeps nor waits on. Every selection made counts, bound
-/// or not.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct PrefixDrops {
-    /// Those whose member's walk read its own record of a command the
-    /// selection holds at ACCEPT under another path: the reading the
-    /// one-conflict-key premise rests on (design Section 4.9).
-    pub other_path: u64,
-    /// The rest.
-    pub same_path: u64,
-}
-
 /// What a follower is taking while it learns once for many inputs
 /// (lever 2, step 1; see [`Follower::learn`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1100,11 +984,6 @@ fn lacking<'a>(
         .filter(|c| !payloads.contains_key(c) && !nothing(c))
         .copied()
         .collect()
-}
-
-/// Whether `table` holds `command` as nothing (task-d121).
-fn holds_nothing(table: &CommandTable, command: &CommandId) -> bool {
-    table.record(command).is_some_and(CommandRecord::is_nothing)
 }
 
 impl Follower {
@@ -1192,7 +1071,6 @@ impl Follower {
             learn_scope: None,
             learn_passes: LearnPasses::default(),
             unreported_drops: UnreportedDrops::default(),
-            prefix_drops: PrefixDrops::default(),
             kept: BTreeMap::new(),
             kept_order: BTreeSet::new(),
             kept_bytes: 0,
@@ -1519,7 +1397,6 @@ impl Follower {
             learn_scope: None,
             learn_passes: LearnPasses::default(),
             unreported_drops: UnreportedDrops::default(),
-            prefix_drops: PrefixDrops::default(),
             kept: BTreeMap::new(),
             kept_order: BTreeSet::new(),
             kept_bytes: 0,
@@ -1999,9 +1876,6 @@ impl Follower {
                 .try_select_decided(crate::recovery::MAX_REPORT_ENTRIES, supplied, decided)
                 .map(|d| d.is_some());
             self.unreported_drops.undecided += campaign.take_unreported_undecided();
-            let (other_path, same_path) = campaign.take_prefix_drops();
-            self.prefix_drops.other_path += other_path;
-            self.prefix_drops.same_path += same_path;
             self.nothing_kept_by_drop += campaign.take_kept_by_drop();
             // The rule decides no new nothing above a floor.
             debug_assert!(
@@ -2061,13 +1935,13 @@ impl Follower {
                 };
                 // The gap, the conflicts, the order and what is missing.
                 self.campaign_selection_reads += 4;
-                if let Some(refusal) = Self::refusal(table, payloads, decision, true) {
+                if let Some(refusal) = binding::refusal(table, payloads, decision, true) {
                     return self.refuse_or_wait(refusal);
                 }
-                let missing = Self::selection_missing(table, payloads, decision).collect();
+                let missing = binding::lacking(table, payloads, decision);
                 campaign.await_payloads(missing);
             }
-            campaign.settle_awaited(None, |d, c| Self::still_awaited(table, payloads, d, c));
+            campaign.settle_awaited(None, |d, c| binding::is_lacking(table, payloads, d, c));
             let mut waiting = campaign.awaited().is_some_and(|a| !a.is_empty());
             if !waiting {
                 // Nothing left of what was missing at the check: read the
@@ -2078,12 +1952,11 @@ impl Follower {
                 };
                 // What is missing, the gap and the conflicts.
                 self.campaign_selection_reads += 3;
-                let missing: BTreeSet<CommandId> =
-                    Self::selection_missing(table, payloads, decision).collect();
+                let missing = binding::lacking(table, payloads, decision);
                 waiting = !missing.is_empty();
                 if waiting {
                     campaign.await_payloads(missing);
-                } else if let Some(refusal) = Self::refusal(table, payloads, decision, false) {
+                } else if let Some(refusal) = binding::refusal(table, payloads, decision, false) {
                     // What the check at selection found nothing in, read
                     // again against the state the binding rests on: the
                     // table moved while the payloads were fetched.
@@ -2467,12 +2340,6 @@ impl Follower {
         self.unreported_drops
     }
 
-    /// What this follower's campaigns' selections dropped on the path
-    /// check alone (task-d123).
-    pub const fn prefix_drops(&self) -> PrefixDrops {
-        self.prefix_drops
-    }
-
     /// Proposal frames this follower took (task-d102).
     pub fn frames_taken(&self) -> u64 {
         self.frames_taken
@@ -2662,7 +2529,8 @@ impl Follower {
         // that bound the ballot did (the model's `InstallWaitServed`).
         // A candidate's own Sync is never held: what it leaves out it
         // executed, or the order it carries came from a reporter that
-        // did (`LeaderNeverWaits`).
+        // did (`LeaderNeverWaits`). An entry at ACCEPT is held for the
+        // same (task-d149).
         if self.installer_rule
             && from != self.config.identity.replica
             && let Some(wait) = install::execution_wait(&decision, &self.table)
@@ -3442,110 +3310,27 @@ impl Follower {
 
     /// This replica's recovery report for `ballot`: its durable ledger,
     /// plus any Sync selection it accepted durably and has not finished
-    /// installing.
+    /// installing ([`follower_report`]).
     pub fn report(&self, ballot: Ballot) -> RecoveryReport {
-        let mut report =
-            self.history
-                .ledger
-                .report(self.config.identity.replica, ballot, self.ballots.synced());
-        report_durable_payloads(&mut report, &self.history.served_payloads);
-        // A command executed and retired here while the batch writing its
-        // newest row is still in flight: execution runs ahead of the
-        // journal (task-d90), so the table can let the record go before
-        // that row is durable. The durable row is then an older one -- a
-        // pre-acceptance from before the Sync that committed the command,
-        // say -- and reported as committed below, it named dependencies
-        // the decision never had, which a selection found beside the
-        // decision's own (protocol_sim row 22 with early proposals, five
-        // voters, seed 120, without catch-up). The row in flight is the
-        // record as this replica executed it, and the one a restart
-        // restores beside the execution, which the journal makes durable
-        // after it.
-        for (command, record) in self.history.ledger.in_flight_records() {
-            if record.payload.is_none()
-                || self.table.record(&command).is_some()
-                || self.table.phase_of(&command) != Some(Phase::Executed)
-            {
-                continue;
-            }
-            let entry = ReportEntry {
-                command,
-                phase: record.phase,
-                deps: record.deps.clone(),
-                path: record.path,
-                paths: record.paths.clone(),
-                seqnum: record.synced_seq.unwrap_or(0),
-                keys: record.keys.clone(),
-                payload_present: self.history.served_payloads.contains(&command),
-                admission: record.payload,
-            };
-            match report.entries.iter_mut().find(|e| e.command == command) {
-                Some(e) => *e = entry,
-                None => report.entries.push(entry),
-            }
-        }
-        // A Sync this replica accepted durably but has not finished
-        // installing is part of what it knows, and the report is taken at
-        // the synchronized ballot that Sync established. Reporting that
-        // ballot while omitting its selected commands said this replica
-        // had authoritative state for the ballot and that those commands
-        // were never accepted: a candidate reading it as the source could
-        // drop a selected command entirely. The entries are reported for
-        // what they are — selected, with their order, payload still
-        // outstanding — so the selection preserves them.
-        //
-        // The whole synchronized selection, not only the commands the
-        // ledger names: an entry whose late payload let it install has
-        // left the pending set, and until its row is durable the ledger
-        // does not name it either (task-d34, protocol_sim row 10, three
-        // voters, seed 58). Left out, a candidate reading the report
-        // re-proposed a command its own synchronized selection held at
-        // ACCEPT. What this replica executed and forgot is left out below.
-        let selected = self
+        let synced = self.ballots.synced();
+        let selection = self
             .synced_selection
             .as_ref()
-            .filter(|d| d.ballot == self.ballots.synced())
-            .into_iter()
-            .flat_map(|d| d.entries.iter());
-        // Not over a decision taken here since: a command this replica
-        // committed -- a later ballot's decision it pulled, whose
-        // dependencies can differ from the acceptance its own selection
-        // held -- is reported as committed, under the dependencies it was
-        // decided with (task-d33, protocol_sim row 5, three voters, seed
-        // 39). Overlaid, the report presented the selection's acceptance
-        // as this replica's commit, and the next selection found two
-        // decisions of one command.
-        //
-        // Only over another decision, though: a command committed from
-        // the selection itself keeps its ledger record until the
-        // installation writes its own row, so the ledger can still hold
-        // the pre-acceptance from before the Sync (task-d33, row 2, three
-        // voters, seed 12). Left out of the overlay, a deposed candidate
-        // reported that stale record at the ballot its own selection
-        // established, and the next selection re-proposed commands it had
-        // committed.
+            .filter(|d| d.ballot == synced)
+            .map(|d| &d.entries);
+        let History {
+            ledger,
+            served_payloads: served,
+            ..
+        } = &self.history;
+        let rows = ledger.report(self.config.identity.replica, ballot, synced);
         let table = &self.table;
-        overlay_selected(
-            &mut report,
-            self.sync_pending
-                .iter()
-                .chain(selected)
-                .filter(|(c, selected)| {
-                    table.phase_of(c) < Some(Phase::Commit)
-                        || table
-                            .record(c)
-                            .is_some_and(|r| crate::vote::same_set(&r.deps, &selected.deps))
-                }),
-        );
-        // History is left out: a command this replica executed and keeps
-        // nothing else about. Every command a report names is one the
-        // candidate may need to install or fetch, and reporting the whole
-        // history made a report, and the Sync selected from reports, grow
-        // without bound (task-d05).
-        report.entries = forgetting::leave_out_forgotten(report.entries, &self.table);
-        report_executed_as_committed(&mut report, &self.table);
-        report.entries.sort_by_key(|e| e.command);
-        report
+        let kept = Kept {
+            ledger,
+            table,
+            served,
+        };
+        follower_report(rows, kept, &self.sync_pending, selection)
     }
 
     /// Commands this replica executed and forgot whose durable dependency
@@ -3735,130 +3520,6 @@ impl Follower {
         seen.len()
     }
 
-    /// The commands a selection names that this replica holds nothing
-    /// for: what it needs before the selection can be bound. Read lazily,
-    /// so a count that stops at its limit walks no further (audit item 5
-    /// on #98).
-    ///
-    /// A command the selection carries as nothing, or that this replica
-    /// holds as nothing where the selection names no facts, has no payload
-    /// to lack (task-d121).
-    fn selection_missing<'a>(
-        table: &'a CommandTable,
-        payloads: &'a BTreeMap<CommandId, PayloadRecordV1>,
-        decision: &'a SyncDecision,
-    ) -> impl Iterator<Item = CommandId> + 'a {
-        decision
-            .entries
-            .keys()
-            .chain(decision.reproposed.iter())
-            .filter(|c| table.phase_of(c).is_none() && !Self::wants_no_payload(table, decision, c))
-            .copied()
-            // Held by a record alone, not executed: its payload batch
-            // failed, or the replica crashed while writing it, and came
-            // back with the dependency row only. The new leader
-            // re-proposes every selected command it has not executed,
-            // committed ones included, and re-proposed so, its own vote
-            // rested on no payload row (task-d90, point 4; protocol_sim
-            // row 21, three voters, seeds 3 and 4, and five voters, seed
-            // 35): the payload is fetched first, from a reporter that
-            // holds it, and the proposal batch writes it.
-            .chain(
-                decision
-                    .entries
-                    .keys()
-                    .chain(decision.reproposed.iter())
-                    .copied()
-                    .filter(|c| {
-                        table.record(c).is_some_and(|r| r.phase < Phase::Executed)
-                            && !payloads.contains_key(c)
-                            && !Self::wants_no_payload(table, decision, c)
-                    }),
-            )
-            // Held below COMMIT under other facts than the selection
-            // names: the payload under the named ones is fetched and the
-            // record rebound before binding, so the re-proposal carries
-            // the facts a quorum accepted (task-d14).
-            .chain(decision.entries.values().filter_map(|e| {
-                let selected = e.admission.filter(|d| !is_nothing(d))?;
-                let r = table.record(&e.command)?;
-                (r.phase < Phase::Commit && r.payload.is_some_and(|p| p != selected))
-                    .then_some(e.command)
-            }))
-    }
-
-    /// Whether `decision` needs no payload of `command` (task-d121): it
-    /// carries the command as nothing, as an entry or a re-proposal, or
-    /// names no facts for it while this replica holds it as nothing.
-    fn wants_no_payload(
-        table: &CommandTable,
-        decision: &SyncDecision,
-        command: &CommandId,
-    ) -> bool {
-        let named = decision.entries.get(command).and_then(|e| e.admission);
-        named.as_ref().is_some_and(is_nothing)
-            || decision.nothing.contains(command)
-            || (named.is_none() && holds_nothing(table, command))
-    }
-
-    /// Whether `command`, which `decision` names, is still something the
-    /// selection lacks: [`Follower::selection_missing`] for one command.
-    fn still_awaited(
-        table: &CommandTable,
-        payloads: &BTreeMap<CommandId, PayloadRecordV1>,
-        decision: &SyncDecision,
-        command: &CommandId,
-    ) -> bool {
-        let Some(record) = table.record(command) else {
-            return table.phase_of(command).is_none();
-        };
-        if table.phase_of(command).is_none() {
-            return true;
-        }
-        if record.phase < Phase::Executed
-            && !payloads.contains_key(command)
-            && !Self::wants_no_payload(table, decision, command)
-        {
-            return true;
-        }
-        decision
-            .entries
-            .get(command)
-            .and_then(|e| e.admission)
-            .filter(|d| !is_nothing(d))
-            .is_some_and(|selected| {
-                record.phase < Phase::Commit && record.payload.is_some_and(|p| p != selected)
-            })
-    }
-
-    /// Why a selection cannot be bound, if it cannot: a dependency it
-    /// does not carry and this replica has not committed (task-d05), a
-    /// command decided here under other facts (task-d14), or, with
-    /// `order`, a dependency cycle among its entries (task-d21). The
-    /// order rests on the decision alone, so it is read once.
-    fn refusal(
-        table: &CommandTable,
-        payloads: &BTreeMap<CommandId, PayloadRecordV1>,
-        decision: &SyncDecision,
-        order: bool,
-    ) -> Option<CampaignRefusal> {
-        if let Some(missing) = Self::selection_gap(table, decision) {
-            return Some(CampaignRefusal::Behind(missing));
-        }
-        if let Some((command, held, selected)) = Self::admission_conflict(table, payloads, decision)
-        {
-            return Some(CampaignRefusal::Conflict {
-                command,
-                held,
-                selected,
-            });
-        }
-        if order && let Err(cycle) = crate::recovery::entry_order(decision) {
-            return Some(CampaignRefusal::Cycle(cycle));
-        }
-        None
-    }
-
     /// [`Follower::refuse_campaign`], except that a campaign refused as
     /// `Behind` while a voter's report is still unread waits for it
     /// first (task-d120).
@@ -3954,96 +3615,6 @@ impl Follower {
         Vec::new()
     }
 
-    /// A selected entry this replica committed or executed under other
-    /// facts than the selection names (task-d14): two decisions of one
-    /// command, as `(command, held, selected)`.
-    ///
-    /// A command executed and retired here has no record left; its
-    /// payload row, where it is still kept, is what it was executed under.
-    fn admission_conflict(
-        table: &CommandTable,
-        payloads: &BTreeMap<CommandId, PayloadRecordV1>,
-        decision: &SyncDecision,
-    ) -> Option<(CommandId, Digest32, Digest32)> {
-        decision.entries.values().find_map(|e| {
-            let selected = e.admission?;
-            let held = match table.record(&e.command) {
-                Some(r) if r.phase >= Phase::Commit => r.payload?,
-                Some(_) => return None,
-                None if table.phase_of(&e.command) == Some(Phase::Executed) => {
-                    payloads.get(&e.command)?.admission_digest()
-                }
-                None => return None,
-            };
-            (held != selected).then_some((e.command, held, selected))
-        })
-    }
-
-    /// A dependency of a selected entry that the selection does not carry
-    /// and this replica has not committed (task-d05).
-    ///
-    /// The premise: a reporter that adopted an entry held its
-    /// dependencies at ACCEPT or beyond, so a dependency no majority
-    /// report names is one every such reporter executed and forgot. A
-    /// replica without it committed cannot get it from this selection,
-    /// and cannot execute past it.
-    ///
-    /// A reporter can also hold an entry through a durable Sync it has
-    /// not finished installing, whose entry waits on a command that Sync
-    /// re-proposes and this reporter never received (task-d119's way
-    /// (2), seed 147). Its report names the entry and not the command, so
-    /// the premise breaks: the dependency may be one no voter executed.
-    /// The selection is refused all the same, and nothing is bound. That
-    /// is what keeps a fast decision chained behind such an entry from
-    /// being re-proposed under other dependencies (the known-gap test in
-    /// `recovery.rs`); its cost is a stall, since this replica does not
-    /// campaign again this boot and no catch-up brings a command no
-    /// voter executed.
-    ///
-    /// Where task-d121's rule is on, a selection made once task-d120's
-    /// wait has passed carries such a dependency of an entry below COMMIT
-    /// as a nothing re-proposal instead, and finds no gap here: design
-    /// Section 4.9 argues why no ballot decided it. It doesn't where the
-    /// order check dropped a possible-fast candidate it couldn't rule out
-    /// (condition 5), which is the case above, so the give-up still keeps
-    /// that decision. That argument does not hold for a dependency of a
-    /// COMMIT entry, which was decided with the entry: the rule never
-    /// decides one as nothing (`decide_nothing`, task-d125), so it reaches
-    /// this check and is refused here.
-    ///
-    /// Each link of an entry to a dependency `d` the selection does not
-    /// carry as an entry (task-d125):
-    /// - this replica committed or executed `d`: no gap, whatever the
-    ///   entry's phase. `d` keeps the dependencies it was decided with,
-    ///   and the leader does not propose it again;
-    /// - the entry is below COMMIT (an ACCEPT at or below the source):
-    ///   a re-proposal of `d` stands in for it (task-d33), since the
-    ///   entry is undecided too. Design Section 4.9 keeps one residual
-    ///   here: a `d` decided and forgotten by every reporter that held it
-    ///   committed, named only by such an uncommitted acceptance, is
-    ///   re-proposed and decided a second time;
-    /// - the entry is at COMMIT: a re-proposal does not stand in. The
-    ///   entry's dependencies were decided with it (`phase.rs`), so a `d`
-    ///   the selection only re-proposes was decided, and executed and
-    ///   forgotten by the reporters that held it: proposed again, it is
-    ///   decided a second time, under whatever dependencies this leader
-    ///   chains it after (seeds 19/3/507 and 19/3/2564). The selection is
-    ///   refused as `Behind` and counted
-    ///   ([`Follower::reproposed_commit_dependency_refusals`]); a voter
-    ///   that executed `d` carries it at COMMIT from its row.
-    fn selection_gap(table: &CommandTable, decision: &SyncDecision) -> Option<CommandId> {
-        decision
-            .entries
-            .values()
-            .flat_map(|e| e.deps.iter().map(move |d| (e.phase, d)))
-            .find(|(phase, d)| {
-                !decision.entries.contains_key(d)
-                    && (*phase >= Phase::Commit || !decision.reproposed.contains(d))
-                    && table.phase_of(d) < Some(Phase::Commit)
-            })
-            .map(|(_, d)| *d)
-    }
-
     /// Whether `missing` is a dependency of a COMMIT entry of `decision`
     /// that `decision` only re-proposes: the gap task-d125 adds.
     fn reproposed_commit_dependency(decision: &SyncDecision, missing: &CommandId) -> bool {
@@ -4081,14 +3652,16 @@ impl Follower {
             .into_iter()
             .flat_map(move |(a, d)| {
                 a.iter()
-                    .filter(move |c| Self::still_awaited(table, payloads, d, c))
+                    .filter(move |c| binding::is_lacking(table, payloads, d, c))
                     .copied()
             })
-            .chain(
-                whole
-                    .into_iter()
-                    .flat_map(move |d| Self::selection_missing(table, payloads, d)),
-            )
+            .chain(whole.into_iter().flat_map(move |d| {
+                d.entries
+                    .keys()
+                    .chain(d.reproposed.iter())
+                    .filter(move |c| binding::is_lacking(table, payloads, d, c))
+                    .copied()
+            }))
             .inspect(|_| {
                 #[cfg(test)]
                 self.selection_read.set(self.selection_read.get() + 1);
@@ -7715,7 +7288,7 @@ impl Follower {
                     c.supply_moved();
                     let (table, payloads) = (&self.table, &self.history.payloads);
                     c.settle_awaited(Some(&command), |d, x| {
-                        Self::still_awaited(table, payloads, d, x)
+                        binding::is_lacking(table, payloads, d, x)
                     });
                     out.extend(self.advance_campaign());
                 }
@@ -8119,22 +7692,6 @@ impl Follower {
     }
 }
 
-/// Why a candidate gives its campaign up at binding
-/// ([`Follower::refusal`]).
-enum CampaignRefusal {
-    /// A dependency the selection does not carry and this replica has
-    /// not committed (task-d05).
-    Behind(CommandId),
-    /// A command this replica decided under other facts (task-d14).
-    Conflict {
-        command: CommandId,
-        held: Digest32,
-        selected: Digest32,
-    },
-    /// A dependency cycle among the selected entries (task-d21).
-    Cycle(Vec<CommandId>),
-}
-
 /// A candidate's own decisions, from its table (task-d71), and what it
 /// executed them with: its records while it holds them, then its durable
 /// ledger, then the rows the runtime read (task-d77).
@@ -8170,7 +7727,7 @@ impl crate::recovery::CandidateDecisions for OwnDecisions<'_> {
         }
         // A commit is not written as a row, so the row of an executed
         // command can say ACCEPT; its dependencies are the ones it was
-        // committed and executed with (`report_executed_as_committed`).
+        // committed and executed with (`reporting::in_order`).
         let row = match self.ledger.record(command) {
             Some(record) => Some(record),
             None => match self.rows.get(command) {
@@ -8474,7 +8031,7 @@ mod tests {
             nothing: Default::default(),
         };
         let refusal = |table: &CommandTable, phase: Phase| {
-            Follower::refusal(table, &BTreeMap::new(), &selection(phase), true)
+            binding::refusal(table, &BTreeMap::new(), &selection(phase), true)
         };
         for holding in [Some(Phase::PreAccept), Some(Phase::Accept), None] {
             assert!(
