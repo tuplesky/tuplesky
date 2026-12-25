@@ -60,7 +60,7 @@ use crate::messages::{
 use crate::phase::Phase;
 use crate::quorum::BallotConfiguration;
 use crate::recovery::{RecoveryReport, SyncDecision};
-use crate::role::RecoveredState;
+use crate::role::{RecoveredState, publish_all};
 use crate::rows::{
     PayloadRecordV1, PromiseRecordV1, ProposalRecordV1, dependency_update, fitting, nothing_purge,
     payload_update, proposal_update,
@@ -1374,7 +1374,7 @@ impl Leader {
         if sends.is_empty() {
             return Vec::new();
         }
-        self.publish_all(sends);
+        publish_all(self.outbox.as_mut(), sends);
         self.release()
     }
 
@@ -1403,15 +1403,18 @@ impl Leader {
             return Vec::new();
         };
         let context = self.ballots.context(boot, ballot, LocalJournalSeq::ZERO);
-        self.publish_all([PendingSend {
-            context,
-            requires: Vec::new(),
-            to: PeerId {
-                replica,
-                incarnation: ReplicaIncarnation::ZERO,
-            },
-            frame: ProtocolMessage::Sync(decision).encode(),
-        }]);
+        publish_all(
+            self.outbox.as_mut(),
+            [PendingSend {
+                context,
+                requires: Vec::new(),
+                to: PeerId {
+                    replica,
+                    incarnation: ReplicaIncarnation::ZERO,
+                },
+                frame: ProtocolMessage::Sync(decision).encode(),
+            }],
+        );
         self.release()
     }
 
@@ -1496,7 +1499,7 @@ impl Leader {
         if sends.is_empty() {
             return Vec::new();
         }
-        self.publish_all(sends);
+        publish_all(self.outbox.as_mut(), sends);
         self.release()
     }
 
@@ -1661,12 +1664,15 @@ impl Leader {
         }
         let to = served.to;
         let context = self.ballots.context(boot, ballot, LocalJournalSeq::ZERO);
-        self.publish_all(pages.into_iter().map(|page| PendingSend {
-            context,
-            requires: Vec::new(),
-            to,
-            frame: ProtocolMessage::ReportPage(page).encode(),
-        }));
+        publish_all(
+            self.outbox.as_mut(),
+            pages.into_iter().map(|page| PendingSend {
+                context,
+                requires: Vec::new(),
+                to,
+                frame: ProtocolMessage::ReportPage(page).encode(),
+            }),
+        );
         self.release()
     }
 
@@ -1713,12 +1719,15 @@ impl Leader {
         // answered from this version, never a regenerated one (task-d28).
         let served =
             crate::summary::ServedReport::new(due.to, &report, self.ballots.identity().store);
-        self.publish_all(served.pages.iter().map(|page| PendingSend {
-            context,
-            requires: Vec::new(),
-            to: due.to,
-            frame: ProtocolMessage::ReportPage(page.clone()).encode(),
-        }));
+        publish_all(
+            self.outbox.as_mut(),
+            served.pages.iter().map(|page| PendingSend {
+                context,
+                requires: Vec::new(),
+                to: due.to,
+                frame: ProtocolMessage::ReportPage(page.clone()).encode(),
+            }),
+        );
         self.served_report = Some(served);
         self.release()
     }
@@ -3041,7 +3050,7 @@ impl Leader {
         if sends.is_empty() {
             return Vec::new();
         }
-        self.publish_all(sends);
+        publish_all(self.outbox.as_mut(), sends);
         self.release()
     }
 
@@ -3310,15 +3319,6 @@ impl Leader {
             }
             if !progressed {
                 return effects;
-            }
-        }
-    }
-
-    /// Publish `sends`, in order. A leader that has not booted has none.
-    fn publish_all(&mut self, sends: impl IntoIterator<Item = PendingSend>) {
-        if let Some(outbox) = self.outbox.as_mut() {
-            for send in sends {
-                outbox.publish(send);
             }
         }
     }

@@ -71,7 +71,7 @@ use crate::phase::Phase;
 use crate::quorum::BallotConfiguration;
 use crate::recovery::{RecoveryError, SyncDecision, SyncEntry};
 use crate::recovery::{RecoveryReport, ReportEntry};
-use crate::role::RecoveredState;
+use crate::role::{RecoveredState, publish_all};
 use crate::rows::promise_update;
 use crate::rows::{
     PayloadRecordV1, PromiseRecordV1, dependency_delete, dependency_update, fitting, nothing_purge,
@@ -609,13 +609,15 @@ pub const FRAME_BATCH_BYTES: usize = COMMIT_ROWS_BATCH_BYTES;
 pub const FRAME_BATCH_UPDATES: usize = COMMIT_ROWS_BATCH_UPDATES;
 
 /// The batch a proposal frame's adoptions are being written in (step 2b):
-/// its barrier, whose `pending` entry names the adoptions, and its rows.
+/// its barrier, its rows and its adoptions, which are `pending` under the
+/// barrier once the batch is written.
 #[derive(Debug)]
 struct FrameBatch {
     barrier: BarrierId,
     updates: Vec<StoreUpdate>,
     /// The encoded rows' keys and values, as task-d106 counts them.
     bytes: usize,
+    adoptions: Vec<DeferredVote>,
 }
 
 /// The bytes task-d106's bounds count for a row: its key and its value.
@@ -1865,12 +1867,15 @@ impl Follower {
         }
         let to = served.to;
         let context = self.ballots.context(boot, ballot, LocalJournalSeq::ZERO);
-        self.publish_all(pages.into_iter().map(|page| PendingSend {
-            context,
-            requires: Vec::new(),
-            to,
-            frame: ProtocolMessage::ReportPage(page).encode(),
-        }));
+        publish_all(
+            self.outbox.as_mut(),
+            pages.into_iter().map(|page| PendingSend {
+                context,
+                requires: Vec::new(),
+                to,
+                frame: ProtocolMessage::ReportPage(page).encode(),
+            }),
+        );
         self.release()
     }
 
@@ -1932,12 +1937,15 @@ impl Follower {
         // answered from this version, never a regenerated one (task-d28).
         let served =
             crate::summary::ServedReport::new(due.to, &report, self.ballots.identity().store);
-        self.publish_all(served.pages.iter().map(|page| PendingSend {
-            context,
-            requires: Vec::new(),
-            to: due.to,
-            frame: ProtocolMessage::ReportPage(page.clone()).encode(),
-        }));
+        publish_all(
+            self.outbox.as_mut(),
+            served.pages.iter().map(|page| PendingSend {
+                context,
+                requires: Vec::new(),
+                to: due.to,
+                frame: ProtocolMessage::ReportPage(page.clone()).encode(),
+            }),
+        );
         self.served_report = Some(served);
         self.release()
     }
@@ -2285,6 +2293,8 @@ impl Follower {
     fn close_frame_batch(&mut self) -> Option<Effect> {
         let batch = self.frame_batch.take()?;
         self.frame_batches = self.frame_batches.saturating_add(1);
+        self.pending
+            .insert(batch.barrier, Pending::Adoptions(batch.adoptions));
         Some(Effect::Persist(PersistBatch {
             barrier: batch.barrier,
             base: None,
@@ -2318,8 +2328,8 @@ impl Follower {
             barrier,
             updates: Vec::new(),
             bytes: 0,
+            adoptions: Vec::new(),
         });
-        self.pending.insert(barrier, Pending::Adoptions(Vec::new()));
         Some(barrier)
     }
 
@@ -6917,7 +6927,7 @@ impl Follower {
         if sends.is_empty() {
             return Vec::new();
         }
-        self.publish_all(sends);
+        publish_all(self.outbox.as_mut(), sends);
         self.release()
     }
 
@@ -7055,24 +7065,27 @@ impl Follower {
                     command,
                     vote: Vote::Slow(ack.clone()),
                 };
-                // Within a frame, `frame_barrier` left its batch open, and
-                // pending as its adoptions.
-                if self.taking_frame
-                    && let Some(batch) = self.frame_batch.as_mut()
-                    && let Some(Pending::Adoptions(adoptions)) = self.pending.get_mut(&barrier)
-                {
-                    batch.bytes += updates.iter().map(row_bytes).sum::<usize>();
-                    batch.updates.extend(updates);
-                    adoptions.push(deferred);
-                    self.frame_adoptions = self.frame_adoptions.saturating_add(1);
-                } else {
-                    effects.push(Effect::Persist(PersistBatch {
-                        barrier,
-                        base: None,
-                        updates,
-                    }));
-                    self.pending.insert(barrier, Pending::Adoption(command));
-                    self.deferred.insert(barrier, deferred);
+                // Within a frame, `frame_barrier` left the batch of this
+                // barrier open, and closing it writes these rows. A batch of
+                // its own is written here only for a barrier that no open
+                // batch has, so none is written twice.
+                let open = self.frame_batch.as_mut();
+                match open.filter(|batch| batch.barrier == barrier) {
+                    Some(batch) => {
+                        batch.bytes += updates.iter().map(row_bytes).sum::<usize>();
+                        batch.updates.extend(updates);
+                        batch.adoptions.push(deferred);
+                        self.frame_adoptions = self.frame_adoptions.saturating_add(1);
+                    }
+                    None => {
+                        effects.push(Effect::Persist(PersistBatch {
+                            barrier,
+                            base: None,
+                            updates,
+                        }));
+                        self.pending.insert(barrier, Pending::Adoption(command));
+                        self.deferred.insert(barrier, deferred);
+                    }
                 }
                 self.publish_to_leader_and_frontend(
                     command,
@@ -7427,15 +7440,6 @@ impl Follower {
         }
         out.extend(self.release());
         out
-    }
-
-    /// Publish `sends`, in order. A follower that has not booted has none.
-    fn publish_all(&mut self, sends: impl IntoIterator<Item = PendingSend>) {
-        if let Some(outbox) = self.outbox.as_mut() {
-            for send in sends {
-                outbox.publish(send);
-            }
-        }
     }
 
     fn release(&mut self) -> Vec<Effect> {

@@ -5,7 +5,7 @@ use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::vec::Vec;
 
 use coord_core::effect::{BarrierId, BootId, PeerId};
-use coord_core::outbox::{BarrierAllocator, Outbox};
+use coord_core::outbox::{BarrierAllocator, Outbox, PendingSend};
 use coord_types::ids::{Ballot, ExecutionPosition, ReplicaId};
 use coord_types::{CommandId, RetryKey};
 
@@ -14,6 +14,19 @@ use crate::commands::CommandTable;
 use crate::learner::Learner;
 use crate::rows::PayloadRecordV1;
 use crate::summary::{DurableLedger, ServedReport};
+
+/// Publish `sends`, in order. A replica that has not booted has no outbox,
+/// and publishes none.
+pub(crate) fn publish_all(
+    outbox: Option<&mut Outbox>,
+    sends: impl IntoIterator<Item = PendingSend>,
+) {
+    if let Some(outbox) = outbox {
+        for send in sends {
+            outbox.publish(send);
+        }
+    }
+}
 
 /// A recovery report owed to a candidate; the replica's state
 /// independent of its role carries it across a role change.

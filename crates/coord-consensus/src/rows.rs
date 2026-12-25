@@ -797,8 +797,10 @@ mod tests {
         );
     }
 
-    /// A transaction of as many operations as one may have, whose keys,
+    /// Transactions of as many operations as one may have, whose keys,
     /// values and range ends come to exactly the most a request may carry.
+    /// Their lengths take as many bytes as they can: two for a key of 128
+    /// bytes or more, three for a value of 16,384 or more.
     fn largest_requests() -> [LogicalRequest; 2] {
         const WORK: usize = limits::MAX_TXN_WORK;
         const EACH: usize = limits::MAX_REQUEST_BYTES / WORK;
@@ -808,10 +810,11 @@ mod tests {
             key[len - 1] = last;
             key
         };
+        // The keys take the room of one value.
         let puts = (0..WORK).map(|at| {
             BranchOp::Put(PutOp {
-                key: key(at, 200, 0),
-                value: alloc::vec![7; EACH - 200],
+                key: key(at, 128, 0),
+                value: alloc::vec![7; if at < WORK - 2 { EACH } else { EACH / 2 }],
                 lease: Some(LeaseId([9; 16])),
                 prev_kv: true,
             })
@@ -835,10 +838,11 @@ mod tests {
         })
     }
 
-    /// What [`fitting`] rests on. A payload row holds the largest request
-    /// there is, under every fact an admission can attest. The rows that
-    /// name commands hold ten times as many as a selection may carry, and
-    /// so more than a table and a selection hold together.
+    /// What [`fitting`] rests on. A payload row holds a request of
+    /// as many bytes and operations as one may have, under every fact an
+    /// admission can attest. The rows that name commands hold ten times as
+    /// many as a selection may carry, and so more than a table and a
+    /// selection hold together.
     #[test]
     fn the_largest_rows_fit_their_envelopes() {
         let epoch = ConfigurationEpoch::new(1).unwrap();
@@ -859,16 +863,21 @@ mod tests {
                 credential_valid_until: CredentialDeadline(u64::MAX),
             }),
         };
+        let mut beyond = Vec::new();
         for request in largest_requests() {
             assert_eq!(request.cost(), Ok(limits::MAX_REQUEST_BYTES));
+            let logical = request.canonical_bytes().unwrap();
+            // What the encoding adds to the bytes that the cost counts.
+            beyond.push(logical.len() - limits::MAX_REQUEST_BYTES);
             let record = PayloadRecordV1 {
                 retry_key: retry_key(u64::MAX >> 1),
-                logical: request.canonical_bytes().unwrap(),
+                logical,
                 admission: Some(admission),
                 ack_through: u64::MAX,
             };
             fitting(payload_update(&command, &record));
         }
+        assert_eq!(beyond, [3_092, 2_582]);
 
         let deps: Vec<CommandId> = (0..10 * MAX_REPORT_ENTRIES)
             .map(|i| CommandId::from_canonical(&retry_key(i as u64 + 1), &[]))
