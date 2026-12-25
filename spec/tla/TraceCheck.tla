@@ -104,6 +104,9 @@ Toward(i) ==
                 rs[v] = Steps[i].s[v] =>
                    /\ rec'[v] = rec[v] /\ exec'[v] = exec[v] /\ dur'[v] = dur[v]
                    /\ prom'[v] = prom[v] /\ sync'[v] = sync[v] /\ cwin'[v] = cwin[v]
+                   \* Its journal is gone with it: no batch of it becomes
+                   \* durable (Astra on #456).
+                   /\ unack'[v] = unack[v]
                    /\ \A b \in Ballots : rep'[b][v] = rep[b][v]
 
 \* A command's phase on a line: executed (4) once in the order, else its
@@ -145,22 +148,28 @@ TraceNext ==
                   THEN OnTheWay(ObsOf(v)', Trace[ti][v], Trace[ti + 1][v], Steps[ti].c)
                   ELSE ObsOf(v)' = Trace[ti][v]
 
-\* What a check tells states apart by (its VIEW): the saved reports of a
-\* ballot only while a voter is at it unbound, the only time a step reads
-\* them (`Select`, `Report`, `RestartKeeping`). States that differ in a
-\* dead campaign's reports alone are one, which keeps the search from
-\* doubling with every old campaign. A behaviour found is still one of
-\* the model: TLC walks the state it kept.
+\* What a check tells states apart by (its VIEW): the saved reports of an
+\* unbound ballot only while a voter is at it or its candidate can still
+\* promise it, the only times a step reads them (`Select`, `Report`,
+\* `RestartKeeping`). States that differ in a dead campaign's reports
+\* alone are one, which keeps the search from doubling with every old
+\* campaign. A behaviour found is still one of the model: TLC walks the
+\* state it kept.
 \* A ballot's acknowledgements and fast decisions likewise only while a
-\* voter is promised or synchronized at it, or holds an acceptance of it
-\* not durable yet (`Commit`, `Accept`'s `Reached`, `AcceptDurable`,
-\* `FastCommit`), and a voter's cut only at its promise (`Install`).
+\* voter is promised or synchronized at it, holds an acceptance of it not
+\* durable yet (`Commit`, `Accept`'s `Reached`, `AcceptDurable`,
+\* `FastCommit`), or, bound, can still promise it late and install it
+\* (`LateReport`, `Install`; Astra on #456), and a voter's cut only at its
+\* promise (`Install`).
 LiveB == {b \in Ballots : \E v \in Voters : \/ prom[v] = b \/ sync[v] = b
+                                          \/ (b \in bound /\ prom[v] < b /\ v # LeaderOf(b))
                                           \/ \E c \in Cmds : unack[v][c].on /\ unack[v][c].b = b}
 LiveAcc == [b \in LiveB |-> accepted[b]]
 LiveFastd == [b \in LiveB |-> fastd[b]]
 LiveCut == [v \in Voters |-> cut[v][prom[v]]]
-LiveRep == [b \in {x \in Ballots : x \notin bound /\ \E v \in Voters : prom[v] = x} |-> rep[b]]
+LiveRep == [b \in {x \in Ballots : /\ x \notin bound
+                                   /\ \/ \E v \in Voters : prom[v] = x
+                                      \/ prom[LeaderOf(x)] < x} |-> rep[b]]
 TraceView ==
     <<rec, exec, row, prom, sync, copyKind, copyDeps, pending, propd, pdeps,
       pnothing, LiveAcc, bound, kind, edeps, reporters, LiveCut, tail, submitted,

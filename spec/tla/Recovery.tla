@@ -373,6 +373,11 @@ Pends(v) == TRUE
 OwnBatch(v, b, c) == Fast /\ Storage /\ Pends(v)
 NoUnack == [on |-> FALSE, b |-> 0, r |-> NoRec, p |-> <<>>]
 Unacked(v, c) == unack[v][c].on /\ rec[v][c].bal = unack[v][c].b
+\* A report waits until every batch v wrote before it is durable
+\* (`report_cut` names outstanding adoptions, and `deliver_due_report`
+\* waits for their barriers): no acceptance of v is in memory only, so
+\* none a report names can go back at a restart (Astra on #456).
+Flushed(v) == \A c \in Cmds : ~Unacked(v, c)
 \* A caught-up row a restart reloaded: durable, nothing to go back to.
 Restored == [ph |-> NONE, deps |-> {}, bal |-> -1]
 NoWindow == [cmds |-> {}, open |-> FALSE]
@@ -755,18 +760,21 @@ Execute(v, c) ==
 \* which is Restart).
 \* With "fast" and storage: v's batch with its acceptance of c at b
 \* becomes durable, the leader's proposal batch while it still leads b,
-\* and the acceptance counts.
+\* and the acceptance counts. The leader's proposal batch can be durable
+\* while its record is still at PRE-ACCEPT (a prerequisite lags): the
+\* record is then durable, and nothing counts yet (Astra on #456).
 AcceptDurable(v, b, c) ==
     /\ Fast /\ Storage
     /\ c \in propd[b]
     /\ v \notin accepted[b][c]
     /\ Unacked(v, c) /\ unack[v][c].b = b
-    /\ rec[v][c].ph >= ACC
+    /\ rec[v][c].ph >= ACC \/ (rec[v][c].ph = PRE /\ v = LeaderOf(b))
     /\ v = LeaderOf(b) => b \notin deposed
-    /\ accepted' = [accepted EXCEPT ![b][c] = @ \cup {v}]
+    /\ accepted' = IF rec[v][c].ph >= ACC THEN [accepted EXCEPT ![b][c] = @ \cup {v}]
+                   ELSE accepted
     /\ unack' = [unack EXCEPT ![v][c] = NoUnack]
     \* A proposal batch of the leadership durable (`early_ready`).
-    /\ ready' = IF Early /\ v = LeaderOf(b) THEN ready \cup {b} ELSE ready
+    /\ ready' = IF Early /\ v = LeaderOf(b) /\ rec[v][c].ph >= ACC THEN ready \cup {b} ELSE ready
     \* The Sync rows queued before it are written (FIFO; a row made ready
     \* since the acceptance is taken as written too: the model keeps no
     \* mark of when a row was queued).
@@ -1090,8 +1098,20 @@ AccSrc(s, Q, c) ==
     ELSE {v \in Q : SPh(s, v, c) = ACC /\ SSync(s, v) = Src(s, Q)}
 CandHas(cand, d) == rec[cand][d].ph = COM \/ d \in ExecSet(cand)
 
+\* What the candidate holds at COMMIT without having executed it, where
+\* the selection would otherwise re-propose it: `carry_executed` takes
+\* only commands left out of the entries, and `OwnDecisions::executed`
+\* answers `With` for a record at COMMIT (task-d142's thread). An eligible
+\* ACCEPT entry stays one (binding upgrades only executed commands,
+\* `commit_executed`; Astra on #456).
+CarriedCommit(s, Q, cand, c) ==
+    /\ rec[cand][c].ph = COM /\ c \notin ExecSet(cand)
+    /\ ComSrc(s, Q, c) = {} /\ AccSrc(s, Q, c) = {} /\ Held(s, Q, c) # {}
+
 SelKind0(s, Q, cand, c) ==
-    IF ComSrc(s, Q, c) # {} \/ (Fix("d77") /\ CandHas(cand, c) /\ Held(s, Q, c) # {})
+    IF \/ ComSrc(s, Q, c) # {}
+       \/ Fix("d77") /\ c \in ExecSet(cand) /\ Held(s, Q, c) # {}
+       \/ Fix("d77") /\ CarriedCommit(s, Q, cand, c)
     THEN K_COM
     ELSE IF AccSrc(s, Q, c) # {} THEN K_ACC
     ELSE IF Held(s, Q, c) # {} THEN K_REPROP
@@ -1103,8 +1123,8 @@ SelKind0(s, Q, cand, c) ==
 EntryDeps0(s, Q, cand, c) ==
     IF ComSrc(s, Q, c) # {} THEN SDeps(s, CHOOSE v \in ComSrc(s, Q, c) : TRUE, c)
     ELSE IF Fix("d77") /\ c \in ExecSet(cand) THEN row[cand][c]
-    ELSE IF Fix("d77") /\ rec[cand][c].ph = COM THEN rec[cand][c].deps
     ELSE IF AccSrc(s, Q, c) # {} THEN SDeps(s, CHOOSE v \in AccSrc(s, Q, c) : TRUE, c)
+    ELSE IF Fix("d77") /\ CarriedCommit(s, Q, cand, c) THEN rec[cand][c].deps
     ELSE {}
 
 (***************************************************************************)
@@ -1136,8 +1156,9 @@ E0(s, Q, cand) == {c \in Cmds : SelKind0(s, Q, cand, c) \in {K_ACC, K_COM}}
 \* @type: (Int, Set(Int), Int, Int) => Seq(Int);
 E0Path(s, Q, cand, c) ==
     IF ComSrc(s, Q, c) # {} THEN SPath(s, CHOOSE v \in ComSrc(s, Q, c) : TRUE, c)
-    ELSE IF Fix("d77") /\ CandHas(cand, c) THEN rpath[cand][c]
+    ELSE IF Fix("d77") /\ c \in ExecSet(cand) THEN rpath[cand][c]
     ELSE IF AccSrc(s, Q, c) # {} THEN SPath(s, CHOOSE v \in AccSrc(s, Q, c) : TRUE, c)
+    ELSE IF Fix("d77") /\ CarriedCommit(s, Q, cand, c) THEN rpath[cand][c]
     ELSE <<>>
 
 \* What the rule reads, evaluated once a selection: the member m; the
@@ -1535,6 +1556,7 @@ Bind(cand, b, Q, s, P) ==
 \* read in the step that promises: the network is not a bag.
 CampaignFrom(cand, b, Q) ==
     /\ ~Bag
+    /\ \A v \in Q : Flushed(v)
     /\ b \in Ballots
     /\ LeaderOf(b) = cand
     /\ b > prom[cand]
@@ -1578,6 +1600,8 @@ Promise(v, cand, b) ==
     /\ b \in Ballots \ bound
     /\ LeaderOf(b) = cand
     /\ Promises(v, cand, b)
+    \* Without "payload" the report goes with the promise.
+    /\ Payload \/ Flushed(v)
     /\ prom' = [prom EXCEPT ![v] = b]
     /\ rep' = [rep EXCEPT ![b][v] = IF Payload THEN [View(v) EXCEPT !.has = FALSE] ELSE View(v)]
     /\ cut' = [cut EXCEPT ![v][b] = IF Payload THEN {} ELSE Undecided(v)]
@@ -1604,6 +1628,7 @@ Later(v, b) == {c \in Cmds : /\ rec[v][c].ph = PRE /\ rep[b][v].ph[c] = NONE
                              /\ \A x \in Ballots : v \notin facks[x][c]}
 Report(v) ==
     /\ due[v] # -1
+    /\ Flushed(v)
     /\ LET b == due[v] IN
        /\ prom[v] = b
        /\ b \notin bound
@@ -1650,6 +1675,7 @@ Select(cand, b, Q) ==
 \* its entries carry their paths.
 CampaignFast(cand, b, Q) ==
     /\ Fast
+    /\ \A v \in Q : Flushed(v)
     /\ b \in Ballots
     /\ LeaderOf(b) = cand
     /\ b > prom[cand]
@@ -1690,6 +1716,7 @@ LateReport(v, b) ==
     /\ b \in bound
     /\ v # LeaderOf(b)
     /\ VoterPromises(v, LeaderOf(b), b)
+    /\ Flushed(v)
     /\ prom' = [prom EXCEPT ![v] = b]
     /\ cut' = [cut EXCEPT ![v][b] = Undecided(v)]
     /\ peerRow' = IF PeerStore THEN Record(peerRow, LeaderOf(b), {v}) ELSE peerRow

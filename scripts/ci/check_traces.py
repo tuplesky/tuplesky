@@ -6,8 +6,9 @@ seed the chosen set names, shortened to four commands and the row's steps
 (``PROTOCOL_SIM_SCALE``), with ``PROTOCOL_SIM_MODEL_TRACE`` writing its trace,
 and has ``sim_trace.py`` replay the trace on the model. A trace passes when
 it is a behaviour of the model, its run healed, and each counter the row
-names in ``fired`` is above zero: the row's faults happened in the run the
-model accepted.
+names in ``fired`` is above zero as the faults stopped (the end line's
+``faults``, before healing restarts every node): the row's faults happened in
+the run the model accepted.
 
 Then each guard removal (``[[mutant]]``): its ``old`` text, which must occur
 once in its file, becomes ``new`` while protocol_sim runs the mutant's row
@@ -46,6 +47,20 @@ def counters(end: dict) -> dict[str, int]:
     for name, value in re.findall(r"\b(\w+): (\d+)\b", str(end.get("stats", ""))):
         found.setdefault(name, int(value))
     return found
+
+
+def fault_counters(end: dict) -> dict[str, int]:
+    """The counters as the faults stopped (``faults``, the same `Stats`):
+    healing restarts every node, so a crash or a campaign counted at the end
+    can be healing's alone (Astra on #456). None without that field."""
+    return {name: int(value) for name, value in re.findall(r"\b(\w+): (\d+)\b", str(end.get("faults", "")))}
+
+
+def quiet(row: dict, end: dict) -> list[str]:
+    """The counters of ``fired`` that were not above zero as the faults
+    stopped."""
+    seen = fault_counters(end)
+    return [c for c in row["fired"] if seen.get(c, 0) <= 0]
 
 
 def table_errors(table: dict) -> list[str]:
@@ -125,8 +140,8 @@ def check_row(row: dict, seed: int, minutes: int, work: Path) -> bool:
         return False
     outcome, said = replay(out, minutes)
     trace = sim_trace.Trace(out)
-    seen = counters(trace.end or {})
-    quiet = [c for c in row["fired"] if seen.get(c, 0) <= 0]
+    seen = fault_counters(trace.end or {})
+    silent = quiet(row, trace.end or {})
     took = time.monotonic() - started
     shown = ", ".join(f"{c} {seen.get(c, 0)}" for c in row["fired"])
     if outcome != "behaviour":
@@ -135,7 +150,7 @@ def check_row(row: dict, seed: int, minutes: int, work: Path) -> bool:
     if not (trace.end or {}).get("healed"):
         print(f"FAIL: {name}: a behaviour, but the run did not heal ({took:.0f} s)", flush=True)
         return False
-    if quiet:
+    if silent:
         print(f"FAIL: {name}: a behaviour, but its faults did not fire ({shown}) ({took:.0f} s)", flush=True)
         return False
     print(f"ok: {name}: a behaviour of the model, healed, {shown} ({took:.0f} s)", flush=True)

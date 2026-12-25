@@ -168,4 +168,13 @@ CommittedCarry == << St("Propose",0,0,1), St("Propose",0,0,2),
   Pr(2,2,2), Pr(0,2,2), St("Commit",2,0,1), Sel(2,2,{0,2}) >>
 CommittedCarried == Done => 2 \in bound /\ kind[2][1] = K_COM
 
+\* StaleReport without node 1's execution: node 1 learns the decision
+\* after reporting 1 at ACCEPT, at the source ballot. The eligible ACCEPT
+\* entry stays one: the carry takes only what the selection would
+\* re-propose, and binding upgrades only executed commands (Astra on #456).
+CommittedAtSource == SubSeq(StaleReport, 1, 6) \o SubSeq(StaleReport, 8, 9)
+CommittedAtSourceEnd ==
+    Done => /\ 1 \in bound /\ kind[1][1] = K_ACC
+            /\ rec[1][1].ph >= COM \/ 1 \in ExecSet(1)
+
 ================================================================================

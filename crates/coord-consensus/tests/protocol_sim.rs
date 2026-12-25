@@ -1130,6 +1130,9 @@ struct Sim {
     unsynced: Vec<Option<(Ballot, u32)>>,
     /// The first round after the faults stopped.
     heal_start: u32,
+    /// The counters as the faults stopped, before healing restarts every
+    /// node: what a model trace shows its row's faults by (task-d135).
+    faults: Stats,
     /// Report pages lost while healing: (from, to, ballot number, page).
     pages_lost: BTreeSet<(u8, u8, u64, u32)>,
     /// The ballot of each node's campaign selection last counted as Sync
@@ -1239,6 +1242,12 @@ struct Stats {
     payload_failures: u32,
     /// Batches failed behind a failed one (`Knobs::fail_queue`).
     queue_failures: u32,
+    /// Restarts of the collector (row 5), and evidence to the front end
+    /// and acknowledgements to a follower the network dropped (rows 12,
+    /// 14, 16 and 17): a model trace's faults (task-d135).
+    collector_restarts: u32,
+    frontend_losses: u32,
+    peer_ack_losses: u32,
     /// Commands two of whose batches failed in order in one queue
     /// failure, as a vote batch and then the adoption batch behind it
     /// (#197 review).
@@ -1519,6 +1528,7 @@ impl Sim {
             backoff: vec![PATIENCE; usize::from(n)],
             unsynced: vec![None; usize::from(n)],
             heal_start: 0,
+            faults: Stats::default(),
             pages_lost: BTreeSet::new(),
             selection_counted: vec![None; usize::from(n)],
             probed: vec![false; usize::from(n)],
@@ -1793,6 +1803,7 @@ impl Sim {
                     }
                     if to == FRONTEND {
                         if !self.healing && self.chance("frontend-loss", self.knobs.frontend_loss) {
+                            self.stats.frontend_losses += 1;
                             continue;
                         }
                         if let Ok(m) = message {
@@ -1809,6 +1820,7 @@ impl Sim {
                             _ => false,
                         };
                         if to_a_follower && self.chance("peer-ack-loss", self.knobs.peer_ack_loss) {
+                            self.stats.peer_ack_losses += 1;
                             continue;
                         }
                     }
@@ -4147,6 +4159,7 @@ impl Sim {
                 // What the collector counted is gone; what reached the
                 // voters is not.
                 self.note(|| "collector restarts".to_owned());
+                self.stats.collector_restarts += 1;
                 self.shadow.clear();
                 self.submitted.clear();
             }
@@ -4339,7 +4352,7 @@ impl Sim {
         }
         self.stats.decisions = decisions;
         if let Some(t) = self.model_trace.as_mut() {
-            t.end(&self.stats);
+            t.end(&self.stats, &self.faults);
         }
         self.stats
     }
@@ -4836,6 +4849,7 @@ impl Sim {
     /// budget of steps to settle everything it admitted.
     fn heal(&mut self) {
         self.healing = true;
+        self.faults = self.stats;
         self.partition = None;
         self.note(|| "faults stop".to_owned());
         self.net.append(&mut self.held);
@@ -5235,7 +5249,10 @@ impl ModelTrace {
         writeln!(self.out, "{line}").unwrap();
     }
 
-    fn end(&mut self, stats: &Stats) {
+    /// The run's counters, and as the faults stopped (`faults`): healing
+    /// restarts every node, so a crash or campaign counted at the end
+    /// need not be a fault of the row (Astra on #456).
+    fn end(&mut self, stats: &Stats, faults: &Stats) {
         let line = serde_json::json!({"end": {
             "crashes": stats.crashes,
             "leader_crashes": stats.leader_crashes,
@@ -5250,6 +5267,7 @@ impl ModelTrace {
             "heal_steps": stats.heal_steps,
             "healed": stats.healed,
             "stats": format!("{stats:?}"),
+            "faults": format!("{faults:?}"),
         }});
         writeln!(self.out, "{line}").unwrap();
         self.out.flush().unwrap();

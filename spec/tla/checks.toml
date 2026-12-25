@@ -532,6 +532,38 @@ config = "witness/committed-carry.cfg"
 expect = "holds"
 
 [[check]]
+name = "committed-at-source"
+set = "pr"
+tool = "tlc"
+module = "Bag"
+config = "witness/committed-at-source.cfg"
+expect = "holds"
+
+[[check]]
+name = "reported-unacked"
+set = "pr"
+tool = "tlc"
+module = "Fast"
+config = "witness/reported-unacked.cfg"
+expect = "holds"
+
+[[check]]
+name = "reported-acked"
+set = "pr"
+tool = "tlc"
+module = "Fast"
+config = "witness/reported-acked.cfg"
+expect = "violates:NotDone"
+
+[[check]]
+name = "proposal-durable"
+set = "pr"
+tool = "tlc"
+module = "Fast"
+config = "witness/proposal-durable.cfg"
+expect = "violates:NotDone"
+
+[[check]]
 name = "lost-report"
 set = "pr"
 tool = "tlc"

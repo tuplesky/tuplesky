@@ -538,4 +538,43 @@ AnchorCases ==
     /\ ChainDeps({1}, {2, 4}, {1, 3}, EdFour, {2, 4}, 2) = {1}
     /\ ChainDeps({1}, {2, 4}, {1, 3}, EdFour, {2, 4}, 4) = {3}
 
+
+(***************************************************************************)
+(* A report waits for the batches before it (Astra on #456). Command 1 is *)
+(* accepted at b0 by nodes 0 and 1, node 1's acceptance still in memory.  *)
+(* Node 1 cannot report to its own campaign until that batch is durable   *)
+(* (`reported-unacked` stops before the campaign); once it is, the        *)
+(* report names 1 at ACCEPT and a crash after it keeps the acceptance      *)
+(* (`reported-acked`).                                                     *)
+(***************************************************************************)
+\* @type: Seq({a: Str, v: Int, w: Int, b: Int, c: Int, q: Set(Int)});
+ReportedUnacked ==
+    << St("Propose", 0, 0, 1),
+       St("PreAccept", 1, 0, 1),
+       St("Accept", 0, 0, 1),
+       St("Acked", 0, 0, 1),
+       St("Accept", 1, 0, 1),
+       Camp(1, 1, {1, 2}),
+       St("Crash", 1, 0, 0) >>
+\* @type: Seq({a: Str, v: Int, w: Int, b: Int, c: Int, q: Set(Int)});
+ReportedAcked ==
+    SubSeq(ReportedUnacked, 1, 5) \o << St("Acked", 1, 0, 1) >>
+    \o SubSeq(ReportedUnacked, 6, 7)
+ReportWaits == step = 6 => 1 \notin bound
+ReportedKept == Done => /\ kind[1][1] = K_ACC /\ rec[1][1].ph = ACC
+
+(***************************************************************************)
+(* The leader's proposal batch durable at PRE-ACCEPT (a prerequisite      *)
+(* lags; `leader.rs`'s proposal durability test): node 0 proposes 1, the  *)
+(* batch is durable before node 0 accepts, and a crash keeps the record   *)
+(* at PRE-ACCEPT, as it does when no batch is held in memory at all       *)
+(* (Astra on #456).                                                        *)
+(***************************************************************************)
+\* @type: Seq({a: Str, v: Int, w: Int, b: Int, c: Int, q: Set(Int)});
+ProposalDurable ==
+    << St("Propose", 0, 0, 1),
+       St("Acked", 0, 0, 1),
+       St("Crash", 0, 0, 0) >>
+ProposalKept == Done => rec[0][1].ph = PRE /\ 1 \notin accepted[0][1]
+
 ================================================================================

@@ -25,6 +25,24 @@ class CounterTests(unittest.TestCase):
         self.assertEqual(ct.counters({"crashes": 4, "stats": "Stats { crashes: 9 }"})["crashes"], 4)
 
 
+    def test_faults_are_read_as_they_stopped(self):
+        end = {"crashes": 9, "stats": "Stats { crashes: 9 }", "faults": "Stats { crashes: 2, gate_crashes: 1 }"}
+        self.assertEqual(ct.fault_counters(end), {"crashes": 2, "gate_crashes": 1})
+        self.assertEqual(ct.quiet(ROW, end), [])
+
+    def test_healing_alone_fires_nothing(self):
+        # Healing restarts every node: crashes and campaigns at the end,
+        # none as the faults stopped (Astra on #456).
+        row = {**ROW, "fired": ["crashes", "campaigns", "collector_restarts"]}
+        end = {"crashes": 3, "campaigns": 2, "healed": True,
+               "stats": "Stats { crashes: 3, campaigns: 2, collector_restarts: 0 }",
+               "faults": "Stats { crashes: 0, campaigns: 0, collector_restarts: 0 }"}
+        self.assertEqual(ct.quiet(row, end), ["crashes", "campaigns", "collector_restarts"])
+
+    def test_a_trace_without_its_faults_fires_nothing(self):
+        self.assertEqual(ct.quiet(ROW, {"stats": "Stats { gate_crashes: 1 }"}), ["gate_crashes"])
+
+
 class TableTests(unittest.TestCase):
     def test_the_repository_table_is_sound(self):
         self.assertEqual(ct.table_errors(tomllib.loads(ct.TABLE.read_text(encoding="utf-8"))), [])

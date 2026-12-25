@@ -4,8 +4,12 @@
 # `steps` (PROTOCOL_SIM_SCALE=4,steps) on each seed of the set: `pr` on a pull
 # request, `weekly` on the weekly and manual full runs. Its trace must be a
 # behaviour of the model (sim_trace.py), its run must heal, and each counter
-# in `fired` must be above zero, so the row's faults happened in the run the
-# model accepted. The seeds are ones on which they do: at four commands some
+# in `fired` must be above zero as the faults stopped (the end line's
+# `faults`: healing restarts every node, so a crash or campaign counted at
+# the end can be healing's alone), so the row's faults happened in the run
+# the model accepted. Rows 5, 12, 14, 16 and 17 count their own fault:
+# collector restarts, evidence to the front end lost, acknowledgements to a
+# follower lost. The seeds are ones on which they do: at four commands some
 # faults are rare (row 10's held messages show only as campaigns, and row
 # 20's payload crash never fires, by the row's design). They are also ones
 # whose traces validate: spec/tla/README.md lists the seeds tried that do
@@ -35,8 +39,8 @@ fired = ["leader_crashes"]
 row = 3
 what = "one key, admissions that miss most voters"
 steps = 400
-pr = [1]
-weekly = [1, 2, 3]
+pr = [2]
+weekly = [2, 6, 8]
 fired = ["crashes"]
 
 [[row]]
@@ -53,7 +57,7 @@ what = "the collector crashes mid-dissemination, the client presents again"
 steps = 400
 pr = [1]
 weekly = [1, 2, 3]
-fired = ["crashes"]
+fired = ["collector_restarts"]
 
 [[row]]
 row = 9
@@ -67,8 +71,8 @@ fired = ["crashes", "campaigns"]
 row = 10
 what = "old-ballot messages held back, frequent campaigns"
 steps = 180
-pr = [1]
-weekly = [1, 3, 4]
+pr = [4]
+weekly = [4, 8, 17]
 fired = ["crashes", "campaigns"]
 
 [[row]]
@@ -77,7 +81,7 @@ what = "most evidence to the front end lost"
 steps = 400
 pr = [1]
 weekly = [1, 2, 3]
-fired = ["crashes"]
+fired = ["frontend_losses"]
 
 [[row]]
 row = 14
@@ -85,23 +89,23 @@ what = "evidence to the front end lost, retries, some with a new payload"
 steps = 400
 pr = [1]
 weekly = [1, 2, 4]
-fired = ["crashes"]
+fired = ["frontend_losses"]
 
 [[row]]
 row = 16
 what = "row 9 with every acknowledgement to a follower lost"
 steps = 250
-pr = [1]
-weekly = [1, 2, 3]
-fired = ["crashes", "campaigns"]
+pr = [2]
+weekly = [2, 4, 5]
+fired = ["peer_ack_losses", "campaigns"]
 
 [[row]]
 row = 17
 what = "row 9 with half the acknowledgements to a follower lost"
 steps = 180
 pr = [1]
-weekly = [1, 2, 3]
-fired = ["crashes", "campaigns"]
+weekly = [1, 2, 6]
+fired = ["peer_ack_losses", "campaigns"]
 
 [[row]]
 row = 18
@@ -124,7 +128,7 @@ row = 20
 what = "admissions that miss most voters, a follower crashed writing a payload row"
 steps = 250
 pr = [1]
-weekly = [1, 2, 3]
+weekly = [1, 4, 7]
 fired = ["crashes", "campaigns"]
 
 [[row]]
