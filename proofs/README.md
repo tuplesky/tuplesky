@@ -41,6 +41,7 @@ bounded checks beside them, with Kani, are in [kani.md](kani.md).
 | [`reporting/proof.rs`](../crates/coord-consensus/src/reporting/proof.rs) | What a voter says of each command in its recovery report, and that it keeps what the voter accepted and decided. |
 | [`campaign/proof.rs`](../crates/coord-consensus/src/campaign/proof.rs) | Which reports a candidate counts, when it may decide a command as nothing, and that it decides once. |
 | [`follower/binding/proof.rs`](../crates/coord-consensus/src/follower/binding/proof.rs) | What a candidate refuses to bind, and that what it binds loses no slow decision. |
+| [`outcome/proof.rs`](../crates/coord-collector/src/outcome/proof.rs) | That all that settles a command at its collector says one outcome; [`trusted.rs`](../crates/coord-collector/src/outcome/trusted.rs) is what it assumes of the answer to a nothing. |
 | [`reads/rounds/proof.rs`](../crates/coord-daemon/src/reads/rounds/proof.rs), [`reads/wait/proof.rs`](../crates/coord-daemon/src/reads/wait/proof.rs) | That a read the leader answers was confirmed by a slow quorum after it arrived, and at what position it is answered. |
 
 ## What is proved of the identifiers
@@ -1113,6 +1114,45 @@ one step of those runs, or none. Not covered, and the journal's to give: that an
 append reported as failed for certain left nothing behind, and that the head
 `reconcile` is given is the one on disk. Nor are the stream allocator, the
 records and their digests, and `select_recovery_pointer`.
+
+## What is proved of a collector's answers
+
+A command ends at its collector in one of four ways: with the leader's release once the votes
+make it learned, with a final release alone, with this node's own record of its execution, or
+with a voter's word that it was decided as nothing. What each needs, and what becomes of a
+source that contradicts another, is in `outcome.rs` (S5 of
+[TIP-0002](../docs/tip-0002-verification.md)).
+
+- **What answers a command** (`Held::ruling`, `Held::rule_on_record`). A release answers it
+  once the votes counted here make it learned. Without the votes only a final one does: of a
+  command that was submitted to be answered so, under the admission it was submitted with, or
+  one that says that the command was decided as nothing. This node's record answers it if the
+  release held says the same, if the votes make it learned, or if a voter's refusal, a repeated
+  solicit or a change of ballot let the record speak alone.
+- **All sources say one outcome** (`theorem_one_outcome`). Take whatever a collector hears of a
+  command in one ballot, in any order: votes, releases, its record and voters' words for a
+  nothing. Of those it takes, any two that say for certain what was executed agree with each
+  other and with what was answered, in position, revision and digest. One that would not is not
+  taken, but reported with both sides (`Said::differs`), and the node stops on it.
+- **So a caller gets the command's outcome** (`theorem_the_answer_is_the_outcome`), if every
+  source that was taken says that outcome.
+
+Not covered:
+
+- **That each source says the outcome.** That a release does, a speculative one too, is what
+  Ring 2 and the release gate owe (S7), that a node's record does is the applier's, and that a
+  voter says "nothing" only of a command decided so is `Follower`'s and `Leader`'s. That there
+  is one outcome is the system's proof (task-d142).
+- **`Collector`**, which finds what a message is about and carries out what these functions
+  say: that it answers when `ruling` says so, that a retry gets the answer that was kept, the
+  window that answers are kept in, and what it still owes each voter.
+- **The bytes.** An answer too long to be delivered is an error that says so, and a late
+  release is compared with the answer that was given. That a digest is of the bytes sent with
+  it is not checked here.
+- **What isn't compared.** A change of ballot voids a release that was held. A record is not
+  read of a command that was answered. And a speculative release that is held doesn't stop a
+  voter's word for a nothing, though it contradicts it.
+- **That a command is answered at all.**
 
 ## What is proved of the leader's reads
 

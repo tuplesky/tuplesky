@@ -102,6 +102,9 @@ measured = [
     { file = "crates/coord-journal-api/src/frontier/proof.rs" },
     { file = "crates/coord-journal-api/src/head.rs", unproved = ["StreamPosition", "WrittenBytes"] },
     { file = "crates/coord-journal-api/src/head/proof.rs" },
+    { file = "crates/coord-collector/src/clock.rs" },
+    { file = "crates/coord-collector/src/outcome.rs" },
+    { file = "crates/coord-collector/src/outcome/proof.rs" },
     { file = "crates/coord-daemon/src/reads/rounds.rs" },
     { file = "crates/coord-daemon/src/reads/rounds/proof.rs" },
     { file = "crates/coord-daemon/src/reads/wait.rs" },
@@ -6755,3 +6758,120 @@ file = "reads/wait.rs"
 old = "after_round: rounds.next(),"
 new = "after_round: rounds.next().saturating_sub(1),"
 fails = ["reads::wait::Wait::new"]
+
+[[mutant]]
+name = "answer-without-the-votes"
+what = "a release answers a command that this collector didn't learn, though the voters send it their votes"
+crate = "coord-collector"
+file = "outcome.rs"
+old = "            || (self.marked\n"
+new = "            || (true\n"
+fails = ["outcome::Held::ruling"]
+
+[[mutant]]
+name = "answer-on-a-speculative-release"
+what = "a marked command is answered on a release that preceded its execution"
+crate = "coord-collector"
+file = "outcome.rs"
+old = "                && !released.speculative()\n"
+new = ""
+fails = ["outcome::Held::ruling"]
+
+[[mutant]]
+name = "answer-under-another-admission"
+what = "a marked command is answered on a release of the command as another caller presented it"
+crate = "coord-collector"
+file = "outcome.rs"
+old = "Some(named) => named == *admission,"
+new = "Some(_) => true,"
+fails = ["outcome::names_admission"]
+
+[[mutant]]
+name = "answer-waits-for-the-wrong-half"
+what = "a command that was learned is said to wait for its votes"
+crate = "coord-collector"
+file = "outcome.rs"
+old = "                _ => HoldReason::AwaitingRelease,"
+new = "                _ => HoldReason::AwaitingVotes,"
+fails = ["outcome::Held::ruling"]
+
+[[mutant]]
+name = "record-not-compared"
+what = "this node's record answers a command whose release says otherwise"
+crate = "coord-collector"
+file = "outcome.rs"
+old = "                return RecordRuling::Contradicted { release, differs };"
+new = "                return RecordRuling::Answer { by: Corroboration::Release, fast };"
+fails = ["outcome::Held::rule_on_record"]
+
+[[mutant]]
+name = "record-answers-alone"
+what = "this node's record answers a command that nothing speaks for"
+crate = "coord-collector"
+file = "outcome.rs"
+old = "        } else if self.from_record {"
+new = "        } else if true {"
+fails = ["outcome::Held::rule_on_record"]
+
+[[mutant]]
+name = "said-revision-not-compared"
+what = "two executions at different revisions are taken as one"
+crate = "coord-collector"
+file = "outcome.rs"
+old = "            revision: self.revision != other.revision,"
+new = "            revision: false,"
+fails = ["outcome::Said::differs"]
+
+[[mutant]]
+name = "nothing-over-a-release"
+what = "a voter's word for a nothing ends a command whose final release says otherwise"
+crate = "coord-collector"
+file = "outcome.rs"
+old = "        if released.speculative() || releases_a_nothing(released) {"
+new = "        if released.speculative() || !releases_a_nothing(released) {"
+fails = ["outcome::Held::denies_nothing"]
+
+[[mutant]]
+name = "release-replaced-by-a-speculative-one"
+what = "a speculative release takes the place of the final one held"
+crate = "coord-collector"
+file = "outcome.rs"
+old = "            if released.speculative() && !held.speculative() {"
+new = "            if released.speculative() && held.speculative() {"
+fails = ["outcome::Held::hear"]
+
+[[mutant]]
+name = "release-not-compared-with-the-one-held"
+what = "a second release that says otherwise takes the place of the first"
+crate = "coord-collector"
+file = "outcome.rs"
+old = "                return false;\n"
+new = ""
+fails = ["outcome::Held::hear"]
+
+[[mutant]]
+name = "void-keeps-the-release"
+what = "a release of the old ballot is held into the new one"
+crate = "coord-collector"
+file = "outcome.rs"
+old = "        self.votes = VoteSet::new(quorum, command);\n        self.released = None;\n"
+new = "        self.votes = VoteSet::new(quorum, command);\n"
+fails = ["outcome::Held::void"]
+
+[[mutant]]
+name = "answered-nothing-never-placed"
+what = "a nothing that was answered agrees with final releases at any two positions"
+crate = "coord-collector"
+file = "outcome.rs"
+old = "        if is_final {\n            self.said = Some(own);\n        }\n"
+new = ""
+fails = ["outcome::Answered::hear"]
+
+[[mutant]]
+name = "answered-otherwise-unseen"
+what = "a late release that gives another answer than the one given is not reported"
+crate = "coord-collector"
+file = "outcome.rs"
+old = "        let differs = release.differs(&own, same);\n        if differs.any() {\n            return Some((own, differs));"
+new = "        let differs = release.differs(&own, true);\n        if differs.any() {\n            return Some((own, differs));"
+fails = ["outcome::Answered::hear"]

@@ -3283,6 +3283,13 @@ Another 1,266 lines in the same files, 19%, are not proved and don't need to be:
 - **Left to task-d142**: that such an answer from a quorum rules out a later leader's decisions before the read, and that what earlier ballots decided comes before this ballot's first proposal.
 - **Size.** 878 lines of proof for 241 lines of code, 3.6 to one.
 
+**The collector's outcomes (Dec 25).** What answers a command at its collector is in `outcome.rs`. The four ways to an `OutcomeV1::Ok` compared what they had in four places.
+- **All that settles a command says one outcome.** What contradicts what was held or answered is reported, whichever comes first, and the node stops on it as before.
+- **One leak closed.** A command that this node's record settled kept its share of the budget for submissions still owed to a voter, if a voter had never taken it. With a voter down for long, the budget would have filled up until the collector refused new commands. A test has the case.
+- **Two comparisons made stricter.** A second release that names another revision is refused, as one with another position was. And a speculative release no longer takes the place of a final one that says the same, which a voter's word for a nothing is compared with.
+- **Left to task-d142**: that a release, a record and a voter's word each say what was decided.
+- **Size.** 524 lines of proof for 307 lines of code, 1.7 to one.
+
 **Review boundary:** Ring 3. The in-house TCB (`coord-state`, the rest of storage and the daemon, checkpoint and membership) stays qualified by its tests.
 
 <a id="task-d141"></a>

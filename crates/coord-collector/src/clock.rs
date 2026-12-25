@@ -44,12 +44,13 @@ impl View for MonotonicMillis {
 }
 
 } // verus!
-#[cfg_attr(verus_keep_ghost, verus_verify)]
 impl MonotonicMillis {
     /// The origin.
-    #[cfg_attr(verus_keep_ghost, verifier::external)]
     pub const ZERO: Self = MonotonicMillis(0);
+}
 
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+impl MonotonicMillis {
     /// A reading of `millis` since the origin.
     #[cfg_attr(verus_keep_ghost, verus_spec(r => ensures r@ == millis))]
     pub const fn new(millis: u64) -> Self {

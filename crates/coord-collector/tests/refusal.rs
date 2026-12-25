@@ -927,6 +927,44 @@ fn a_decided_nothing_against_a_held_release_of_facts_is_refused() {
     assert!(matches!(c.resolve(&resolve), Resolution::Pending));
 }
 
+/// A speculative release that says the same doesn't take the place of the
+/// final one held, which a voter's `DecidedNothing` is compared with
+/// (task-d140). One that names another revision is refused.
+#[test]
+fn a_speculative_release_does_not_replace_the_final_one_held() {
+    use coord_core::capability::{EstablishedResult, EstablishmentEvidence, ReleasedResult};
+    let mut c = collector(4);
+    let command = submit(&mut c, 1);
+    let sent = |revision, speculative| {
+        let established = EstablishedResult::establish(EstablishmentEvidence {
+            command,
+            epoch: epoch(),
+            ballot: ballot(0, 0),
+            position: ExecutionPosition::new(4).unwrap(),
+            closed_predecessors: Vec::new(),
+            result_digest: Digest32([9; 32]),
+            revision: KvRevision::new(revision).ok(),
+            fast_path: false,
+        })
+        .unwrap();
+        ReleasedResult::from_gate(established, vec![0xaa], speculative)
+    };
+    for (revision, speculative) in [(3, false), (3, true)] {
+        assert!(matches!(
+            c.on_release(from(0), sent(revision, speculative)),
+            Ok(Progress::Held(HoldReason::AwaitingVotes))
+        ));
+    }
+    assert_eq!(
+        c.on_release(from(0), sent(2, false)),
+        Err(EvidenceError::ReleaseMismatch)
+    );
+    assert!(matches!(
+        c.on_evidence(from(2), refused(command, SubmissionRefusal::DecidedNothing)),
+        Err(EvidenceError::AnsweredOtherwise(_))
+    ));
+}
+
 /// A voter's `DecidedNothing` after this collector answered from a
 /// record of other facts is the same divergence (Astra on #328): before,
 /// the answered command read as settled and nothing was compared. A

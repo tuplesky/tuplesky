@@ -42,6 +42,7 @@ pub mod codes;
 pub mod collector;
 pub mod dispatch;
 pub mod ingress;
+pub mod outcome;
 pub mod trace;
 pub mod wire;
 
