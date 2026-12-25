@@ -781,6 +781,9 @@ FastCommit(b, c) ==
     /\ c \in propd[b] /\ kind[b][c] = K_NONE
     /\ c \notin fastd[b]
     /\ LeadsAt(LeaderOf(b), b)
+    \* With storage the leader's own vote is its reply, which waits for the
+    \* proposal batch (`LeaderReply` requires the batch's barrier).
+    /\ Storage => c \in pdone[b]
     /\ Cardinality(facks[b][c]) + 1 >= Cardinality(FastSet(b))
     /\ fastd' = [fastd EXCEPT ![b] = @ \cup {c}]
     /\ UNCHANGED <<rec, exec, row, prom, sync, copyKind, copyDeps, pending, propd, pdeps,

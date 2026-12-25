@@ -287,9 +287,9 @@ CaughtAtEnd ==
 FastCaughtLost ==
     << St("Propose", 0, 0, 1),
        St("PreAccept", 1, 0, 1),
-       St("FastCommit", 0, 0, 1),
        St("Accept", 0, 0, 1),
        St("Acked", 0, 0, 1),
+       St("FastCommit", 0, 0, 1),
        St("Commit", 0, 0, 1),
        St("Execute", 0, 0, 1),
        St("Durable", 0, 0, 0),
@@ -316,9 +316,9 @@ CaughtWaits == step = 10 => ~ENABLED Execute(2, 1)
 FastCaughtKept ==
     << St("Propose", 0, 0, 1),
        St("PreAccept", 1, 0, 1),
-       St("FastCommit", 0, 0, 1),
        St("Accept", 0, 0, 1),
        St("Acked", 0, 0, 1),
+       St("FastCommit", 0, 0, 1),
        St("Commit", 0, 0, 1),
        St("Execute", 0, 0, 1),
        St("Durable", 0, 0, 0),
@@ -346,16 +346,16 @@ RowKeptAtEnd ==
 FastWindowShared ==
     << St("Propose", 0, 0, 1),
        St("PreAccept", 1, 0, 1),
-       St("FastCommit", 0, 0, 1),
        St("Accept", 0, 0, 1),
        St("Acked", 0, 0, 1),
+       St("FastCommit", 0, 0, 1),
        St("Commit", 0, 0, 1),
        St("Execute", 0, 0, 1),
        St("Propose", 0, 0, 2),
        St("PreAccept", 1, 0, 2),
-       St("FastCommit", 0, 0, 2),
        St("Accept", 0, 0, 2),
        St("Acked", 0, 0, 2),
+       St("FastCommit", 0, 0, 2),
        St("Commit", 0, 0, 2),
        St("Execute", 0, 0, 2),
        St("Durable", 0, 0, 0),
@@ -743,5 +743,28 @@ CaughtFifoLost == CaughtFifo \o << St("Crash", 2, 0, 0) >>
 CaughtFifoKept == CaughtFifo \o << St("Acked", 2, 0, 1), St("Acked", 2, 0, 2), St("Crash", 2, 0, 0) >>
 CaughtFifoLostEnd == Done => rec[2][1].ph = PRE /\ rec[2][2].ph = PRE
 CaughtFifoKeptEnd == Done => rec[2][1].ph >= ACC /\ rec[2][2].ph = ACC
+
+
+(***************************************************************************)
+(* With storage the leader's own fast vote is its reply, which waits for  *)
+(* its proposal batch: a fast decision on a proposal the leader holds in  *)
+(* memory would be lost with it (the weekly `fast-storage` bound found    *)
+(* that in 5 steps). `fast-own-held` stops before the decision;           *)
+(* `fast-own-durable` decides once the batch is durable.                   *)
+(***************************************************************************)
+\* @type: Seq({a: Str, v: Int, w: Int, b: Int, c: Int, q: Set(Int)});
+FastOwnHeld ==
+    << St("Propose", 0, 0, 1),
+       St("PreAccept", 1, 0, 1),
+       St("FastCommit", 0, 0, 1),
+       St("Crash", 0, 0, 0) >>
+\* @type: Seq({a: Str, v: Int, w: Int, b: Int, c: Int, q: Set(Int)});
+FastOwnDurable ==
+    << St("Propose", 0, 0, 1),
+       St("PreAccept", 1, 0, 1),
+       St("Accept", 0, 0, 1),
+       St("Acked", 0, 0, 1),
+       St("FastCommit", 0, 0, 1) >>
+FastOwnDecided == Done => 1 \in fastd[0]
 
 ================================================================================

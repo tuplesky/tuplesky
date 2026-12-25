@@ -120,7 +120,8 @@ row = 19
 what = "late execution groups, every voter crashed at once"
 steps = 400
 pr = [1]
-weekly = [1, 6, 8]
+# Seed 6 finds no outcome within 30 min since #456's review rounds.
+weekly = [1, 8, 9]
 fired = ["total_crashes", "executions_lost"]
 
 [[row]]

@@ -652,6 +652,22 @@ config = "witness/caught-fifo-kept.cfg"
 expect = "violates:NotDone"
 
 [[check]]
+name = "fast-own-held"
+set = "pr"
+tool = "tlc"
+module = "Fast"
+config = "witness/fast-own-held.cfg"
+expect = "holds"
+
+[[check]]
+name = "fast-own-durable"
+set = "pr"
+tool = "tlc"
+module = "Fast"
+config = "witness/fast-own-durable.cfg"
+expect = "violates:NotDone"
+
+[[check]]
 name = "proposal-guarded"
 set = "pr"
 tool = "tlc"
