@@ -328,7 +328,7 @@ for the bounds; Apalache 0.63.0). CI's runner has 4 cores too.
 | `bag-storage`: `Env` {storage, bag}, with catch-up, a crash, ballots 0-2, 14 steps | weekly | holds | 8.27M (7.59M before task-d135 step 2; 13.62M before a page carried only the donor's durable prefix, #430) | 1,442 s on CI (full run, Dec 25) |
 | `fast-deep`: as `fast`, 12 steps | weekly | holds | 1.73M | 437 s |
 | `fast-restarts`: as `fast`, with a restart | weekly | holds | 2.67M | 1,167 s on CI (full run, Dec 25) |
-| `fast-storage`: `Env` {fast, storage}, with catch-up and a crash | weekly | holds | 0.43M (2.04M before #456: a held proposal batch takes a step of the depth to be durable) | 264 s locally |
+| `fast-storage`: `Env` {fast, storage}, with catch-up and a crash | weekly | holds | 0.43M (2.04M before #456: a held proposal batch takes a step of the depth to be durable) | 177 s on CI (full run, Dec 25) |
 | `fast-payload`: `Env` {fast, payload} | weekly | holds | 7.00M | 2,015 s on CI (full run, Dec 25) |
 | `reads-deep`: as `reads`, 13 steps | weekly | holds | 6.72M | 789 s |
 

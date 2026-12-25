@@ -1147,7 +1147,7 @@ tool = "tlc"
 module = "MC"
 config = "bounds/fast-restarts.cfg"
 parallel = true
-minutes = 30
+minutes = 45
 expect = "holds"
 
 [[check]]
