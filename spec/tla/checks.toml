@@ -612,6 +612,46 @@ config = "witness/fifo-both.cfg"
 expect = "violates:NotThreeAt1"
 
 [[check]]
+name = "lag-accept-early"
+set = "pr"
+tool = "tlc"
+module = "Fast"
+config = "witness/lag-accept-early.cfg"
+expect = "holds"
+
+[[check]]
+name = "lag-accept"
+set = "pr"
+tool = "tlc"
+module = "Fast"
+config = "witness/lag-accept.cfg"
+expect = "violates:NotThreeAt1"
+
+[[check]]
+name = "caught-fifo-waits"
+set = "pr"
+tool = "tlc"
+module = "Fast"
+config = "witness/caught-fifo-waits.cfg"
+expect = "holds"
+
+[[check]]
+name = "caught-fifo-lost"
+set = "pr"
+tool = "tlc"
+module = "Fast"
+config = "witness/caught-fifo-lost.cfg"
+expect = "violates:NotDone"
+
+[[check]]
+name = "caught-fifo-kept"
+set = "pr"
+tool = "tlc"
+module = "Fast"
+config = "witness/caught-fifo-kept.cfg"
+expect = "violates:NotDone"
+
+[[check]]
 name = "proposal-guarded"
 set = "pr"
 tool = "tlc"

@@ -385,7 +385,8 @@ SecondWaits == step = 19 => /\ ~ENABLED CatchUpStep(2, 0)
 (* A COMMIT held in memory is written in the window too (Astra on #441,   *)
 (* round 4). As `FastWindowShared`, but node 2 pre-accepts, accepts and  *)
 (* commits command 1 itself first, and leaves it unexecuted. Catch-up     *)
-(* pulls 1 and 2 in one window, whose batch lands, and node 2 crashes     *)
+(* pulls 1 and 2 in one window, whose batch lands after the acceptance's *)
+(* (FIFO; Astra on #456, round 5), and node 2 crashes                      *)
 (* before running either: both rows come back at COMMIT (`BothKeptAtEnd`).*)
 (***************************************************************************)
 \* @type: Seq({a: Str, v: Int, w: Int, b: Int, c: Int, q: Set(Int)});
@@ -393,7 +394,7 @@ FastWindowLive ==
     SubSeq(FastWindowShared, 1, 2)
     \o << St("PreAccept", 2, 0, 1) >>
     \o SubSeq(FastWindowShared, 3, 5)
-    \o << St("Accept", 2, 0, 1) >>
+    \o << St("Accept", 2, 0, 1), St("Acked", 2, 0, 1) >>
     \o SubSeq(FastWindowShared, 6, 6)
     \o << St("Commit", 2, 0, 1) >>
     \o SubSeq(FastWindowShared, 7, 19)
@@ -685,5 +686,62 @@ ThreeAt1 == Done /\ 3 \in propd[1]
 NotThreeAt1 == ~ThreeAt1
 FifoFirstKept == ThreeAt1 => rec[1][2].ph = PRE /\ rec[1][3].ph = PRE
 FifoBothKept == ThreeAt1 => rec[1][2].ph = ACC /\ rec[1][3].ph = PRE
+
+
+(***************************************************************************)
+(* The leader adopts a lagging proposal only once its proposal batch is   *)
+(* durable (`Proposals::unaccepted`; Astra on #456, round 5). FifoBase's  *)
+(* run with 2's proposal batch still pending at the acceptance: it waits  *)
+(* (`lag-accept-early` stops there, where the round-4 model went on and   *)
+(* its crash took 2 back to nothing); durable first, the acceptance is a  *)
+(* batch of its own behind 3's, and a crash once all are durable keeps 2  *)
+(* at ACCEPT and 3 (`lag-accept`).                                         *)
+(***************************************************************************)
+\* @type: Seq({a: Str, v: Int, w: Int, b: Int, c: Int, q: Set(Int)});
+LagAcceptEarly ==
+    SubSeq(ProposalDurable, 1, 4)
+    \o << St("Propose", 1, 1, 3),
+          St("InstallEntry", 1, 1, 1),
+          St("Accept", 1, 1, 2),
+          St("Crash", 1, 0, 0) >>
+\* @type: Seq({a: Str, v: Int, w: Int, b: Int, c: Int, q: Set(Int)});
+LagAccept ==
+    SubSeq(ProposalDurable, 1, 4)
+    \o << St("Propose", 1, 1, 3),
+          St("InstallEntry", 1, 1, 1),
+          St("Acked", 1, 1, 2),
+          St("Accept", 1, 1, 2),
+          St("Acked", 1, 1, 3),
+          St("Acked", 1, 1, 2),
+          St("Crash", 1, 0, 0) >>
+
+(***************************************************************************)
+(* An acceptance pending under a catch-up window keeps its place (Astra   *)
+(* on #456, round 5). FastCaughtLost's first eight steps make 1 durable at *)
+(* node 0; node 0 proposes and accepts 2, node 2 pre-accepts and accepts   *)
+(* both, then catches 1 up. 2's acceptance cannot be durable before 1's    *)
+(* (`caught-fifo-waits` stops there). A crash with neither durable takes   *)
+(* both back to PRE-ACCEPT (`caught-fifo-lost`); with both, 1 stays at     *)
+(* least at ACCEPT (`caught-fifo-kept`).                                    *)
+(***************************************************************************)
+\* @type: Seq({a: Str, v: Int, w: Int, b: Int, c: Int, q: Set(Int)});
+CaughtFifo ==
+    SubSeq(FastCaughtLost, 1, 8)
+    \o << St("Propose", 0, 0, 2),
+          St("Accept", 0, 0, 2),
+          St("Acked", 0, 0, 2),
+          St("PreAccept", 2, 0, 1),
+          St("PreAccept", 2, 0, 2),
+          St("Accept", 2, 0, 1),
+          St("Accept", 2, 0, 2),
+          [a |-> "CatchUp", v |-> 2, w |-> 0, b |-> 0, c |-> 0, q |-> {}] >>
+\* @type: Seq({a: Str, v: Int, w: Int, b: Int, c: Int, q: Set(Int)});
+CaughtFifoWaits == CaughtFifo \o << St("Acked", 2, 0, 2), St("Crash", 2, 0, 0) >>
+\* @type: Seq({a: Str, v: Int, w: Int, b: Int, c: Int, q: Set(Int)});
+CaughtFifoLost == CaughtFifo \o << St("Crash", 2, 0, 0) >>
+\* @type: Seq({a: Str, v: Int, w: Int, b: Int, c: Int, q: Set(Int)});
+CaughtFifoKept == CaughtFifo \o << St("Acked", 2, 0, 1), St("Acked", 2, 0, 2), St("Crash", 2, 0, 0) >>
+CaughtFifoLostEnd == Done => rec[2][1].ph = PRE /\ rec[2][2].ph = PRE
+CaughtFifoKeptEnd == Done => rec[2][1].ph >= ACC /\ rec[2][2].ph = ACC
 
 ================================================================================
