@@ -3276,6 +3276,13 @@ Another 1,266 lines in the same files, 19%, are not proved and don't need to be:
 
 **Acceptance:** As task-d138's, per property. The collector's, daemon's and storage's suites pass unchanged.
 
+**How it is cut (Dec 25).** As task-d139 was: what a property rests on moves into small types and functions that are proved, and the machines around them stay as they are. Five parts, each its own change: the read barrier, the collector's outcomes, first contact in `peer_store.rs`, what `Node` counts as durable, and what a restart attaches to. Verus now compiles every crate below the daemon, without proofs in most of them, so that a proof there rests on the contracts of Ring 1 and Ring 2.
+
+**The read barrier (Dec 25).** The rounds of a leader's `ReadBarrier` are in `reads/rounds.rs`, and what a read or a freshness ask waits for is in `reads/wait.rs`, which the two had written twice.
+- **A read is answered only after a slow quorum said that it holds the leader's ballot**, asked by a round that started after the read arrived. It is answered at a position that the leader had executed through once everything proposed before the read had executed.
+- **Left to task-d142**: that such an answer from a quorum rules out a later leader's decisions before the read, and that what earlier ballots decided comes before this ballot's first proposal.
+- **Size.** 878 lines of proof for 241 lines of code, 3.6 to one.
+
 **Review boundary:** Ring 3. The in-house TCB (`coord-state`, the rest of storage and the daemon, checkpoint and membership) stays qualified by its tests.
 
 <a id="task-d141"></a>

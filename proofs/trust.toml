@@ -1032,3 +1032,36 @@ file = "crates/coord-journal-api/src/head/proof.rs"
 kind = "external_type_specification"
 names = ["PendingBatch", "HeadState", "Reconciled", "HeadError"]
 why = "a batch, the state of a head, and what became of either, as they are declared"
+
+[[trust]]
+file = "crates/coord-collector/src/clock.rs"
+kind = "external"
+names = ["MonotonicMillis::ZERO"]
+why = "Verus takes no public constant of a type with a private field; no proof reads it, and a reading of zero is `new(0)`"
+
+[[trust]]
+file = "crates/coord-daemon/src/lib.rs"
+kind = "differs"
+why = "the macro of coord-consensus, for this crate: it gives a closure its contract, which stable Rust takes no attribute for, and a build reads the closure alone"
+
+[trust.sha256]
+"macro_rules! specified { (($($spec:tt)*) $($closure:tt)" = "a84347aee42543c2ad84090a4bfde86285ac7238f8c170687b60027e8c1cf6c5"
+
+[[trust]]
+file = "crates/coord-daemon/src/reads/rounds.rs"
+kind = "precondition"
+why = "`ReadBarrier` holds the rounds in a private field, which begins as `Rounds::default` and which only these functions change; each of them keeps `inv`, as `default` establishes it"
+
+[trust.requires]
+"Rounds::start" = "old(self).inv()"
+"Rounds::youngest" = "self.inv()"
+"Rounds::answered" = "old(self).inv()"
+"Rounds::forget" = "old(self).inv()"
+
+[[trust]]
+file = "crates/coord-daemon/src/reads/wait.rs"
+kind = "precondition"
+why = "that the question can be asked of the read's index, which `Leader::executed_below` can answer of any"
+
+[trust.requires]
+"Wait::advance" = "executed_below.requires((old(self)@.index,))"

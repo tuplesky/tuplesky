@@ -1,12 +1,13 @@
-# The Verus proofs (task-d137 to task-d139)
+# The Verus proofs (task-d137 to task-d140)
 
 [Verus](https://github.com/verus-lang/verus) proves, for every input and
 every order of calls, that a function keeps the contract written on it. This
 directory says what is proved, what the proofs take on trust, and which
 changes they must reject. The plan entries are
 [task-d137](../docs/design/tuplesky-prs-plan.md#task-d137),
-[task-d138](../docs/design/tuplesky-prs-plan.md#task-d138) and
-[task-d139](../docs/design/tuplesky-prs-plan.md#task-d139); TIP-0002 has the
+[task-d138](../docs/design/tuplesky-prs-plan.md#task-d138),
+[task-d139](../docs/design/tuplesky-prs-plan.md#task-d139) and
+[task-d140](../docs/design/tuplesky-prs-plan.md#task-d140); TIP-0002 has the
 rest of the programme
 ([docs/tip-0002-verification.md](../docs/tip-0002-verification.md)). The
 bounded checks beside them, with Kani, are in [kani.md](kani.md).
@@ -40,6 +41,7 @@ bounded checks beside them, with Kani, are in [kani.md](kani.md).
 | [`reporting/proof.rs`](../crates/coord-consensus/src/reporting/proof.rs) | What a voter says of each command in its recovery report, and that it keeps what the voter accepted and decided. |
 | [`campaign/proof.rs`](../crates/coord-consensus/src/campaign/proof.rs) | Which reports a candidate counts, when it may decide a command as nothing, and that it decides once. |
 | [`follower/binding/proof.rs`](../crates/coord-consensus/src/follower/binding/proof.rs) | What a candidate refuses to bind, and that what it binds loses no slow decision. |
+| [`reads/rounds/proof.rs`](../crates/coord-daemon/src/reads/rounds/proof.rs), [`reads/wait/proof.rs`](../crates/coord-daemon/src/reads/wait/proof.rs) | That a read the leader answers was confirmed by a slow quorum after it arrived, and at what position it is answered. |
 
 ## What is proved of the identifiers
 
@@ -1111,6 +1113,53 @@ one step of those runs, or none. Not covered, and the journal's to give: that an
 append reported as failed for certain left nothing behind, and that the head
 `reconcile` is given is the one on disk. Nor are the stream allocator, the
 records and their digests, and `select_recovery_pointer`.
+
+## What is proved of the leader's reads
+
+A frontend sends a current read to the leader it follows, and a voter asks the leader how far
+its state is current. The leader answers either without ordering anything
+([Section 6.3](../docs/design/tuplesky-design.md)). Two parts of its
+`ReadBarrier` are proved: `reads/rounds.rs`, the rounds that ask the voters whether they still
+hold its ballot, and `reads/wait.rs`, what each read or ask waits for.
+
+- **A round confirms with a slow quorum, and only with one** (`Rounds::answered`). The leader
+  counts as one voter and its own answer as none, a voter counts once, and an answer counts
+  only at the round's ballot. Where the leader alone is a slow quorum the round confirms as it
+  starts (`Rounds::start`).
+- **What covers a read started after it arrived**
+  (`theorem_what_is_covered_was_confirmed_after_it_arrived`). Over any run of rounds that
+  start, are answered and are forgotten, at any ballots: if a round covers what arrived at some
+  moment, then that round started at a later one, at the read's ballot, and every voter of its
+  quorum but the leader answered it after it started.
+- **When it is answered, and at what position** (`Wait::advance`,
+  `theorem_an_answer_is_current`). A read is due at the first turn at which its round has
+  confirmed and everything the leader had proposed when it arrived has executed, and then at
+  what the leader had executed at that turn. The position does not move after that. It is
+  refused when its ballot is not the one led or it waited too long, whichever turn that is, and
+  otherwise it waits.
+- **A round starts unless one of the ballot is young** (`Rounds::may_start`), so rounds don't
+  hold each other back for longer than the spacing.
+
+With `theorem_a_read_waits_for_what_came_before` of a leader's proposals, a read that is due
+has every command that was learned in this ballot before it arrived below its position.
+
+Not covered:
+
+- **What a voter's answer says.** That a voter confirms only the ballot that it promised last,
+  with no other promise in flight, is one condition in `Voter`. That no later leader had
+  anything decided before the read arrived then is for the system's proof (task-d142).
+- **What earlier ballots decided.** It comes before this ballot's first proposal in the order
+  that commands execute in, which is the system's proof too. A leader that has proposed nothing
+  in its ballot refuses.
+- **`ReadBarrier` and `Voter`**, which make the turns of these theorems out of messages: that
+  the size they give is a slow quorum's and one and the same for all rounds, that those who
+  answer are voters of it, that a held read is given each turn, and that what they send is
+  what `advance` said.
+- **The store.** That the snapshot a read is planned over has reached its position is one
+  comparison in `evaluate`, and that it then has every command below that is the
+  materializer's.
+- **The negative control** `skip-read-confirmation`, which gives `start` a quorum of one.
+- **That a read is answered at all.**
 
 ## How the source is written
 

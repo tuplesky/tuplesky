@@ -10,8 +10,8 @@
 # occur once in `file` (under the crate's src/), becomes `new`, and Verus must
 # reject every function in `fails`. A mutant that still verifies, or that
 # Verus cannot read, fails the job.
-crates = ["coord-types", "coord-core", "coord-store-api", "coord-consensus", "coord-journal-api"]
-without_proofs = ["coord-store-api"]
+crates = ["coord-types", "coord-core", "coord-store-api", "coord-consensus", "coord-journal-api", "coord-state", "coord-storage", "coord-transport", "coord-authn", "coord-sts", "coord-node-issuer", "coord-membership", "coord-storage-redb", "coord-checkpoint", "coord-collector", "coord-session", "coord-daemon"]
+without_proofs = ["coord-store-api", "coord-state", "coord-storage", "coord-transport", "coord-authn", "coord-sts", "coord-node-issuer", "coord-membership", "coord-storage-redb", "coord-checkpoint", "coord-session"]
 measured = [
     { file = "crates/coord-core/src/outbox.rs", unproved = ["BarrierAllocator", "TimerTable"] },
     { file = "crates/coord-core/src/outbox/proof.rs" },
@@ -102,6 +102,10 @@ measured = [
     { file = "crates/coord-journal-api/src/frontier/proof.rs" },
     { file = "crates/coord-journal-api/src/head.rs", unproved = ["StreamPosition", "WrittenBytes"] },
     { file = "crates/coord-journal-api/src/head/proof.rs" },
+    { file = "crates/coord-daemon/src/reads/rounds.rs" },
+    { file = "crates/coord-daemon/src/reads/rounds/proof.rs" },
+    { file = "crates/coord-daemon/src/reads/wait.rs" },
+    { file = "crates/coord-daemon/src/reads/wait/proof.rs" },
 ]
 
 # Durability: the floors answer as the set of completed barriers does.
@@ -6616,3 +6620,138 @@ file = "reporting.rs"
 old = "if entry.phase < Phase::Commit && is_executed(table, command) {"
 new = "if entry.phase < Phase::Commit {"
 fails = ["reporting::in_order"]
+
+[[mutant]]
+name = "round-one-voter-short"
+what = "a round confirms with a slow quorum but one"
+crate = "coord-daemon"
+file = "reads/rounds.rs"
+old = "if answered.confirmed_by.len() < slow_size.saturating_sub(1) {"
+new = "if answered.confirmed_by.len() < slow_size.saturating_sub(2) {"
+fails = ["reads::rounds::Rounds::answered"]
+
+[[mutant]]
+name = "round-one-voter-more"
+what = "a round waits for a voter more than a slow quorum"
+crate = "coord-daemon"
+file = "reads/rounds.rs"
+old = "if answered.confirmed_by.len() < slow_size.saturating_sub(1) {"
+new = "if answered.confirmed_by.len() < slow_size {"
+fails = ["reads::rounds::Rounds::answered"]
+
+[[mutant]]
+name = "round-counts-the-leader-twice"
+what = "the leader's own answer counts beside the leader"
+crate = "coord-daemon"
+file = "reads/rounds.rs"
+old = "if answered.ballot != ballot || from == ballot.leader {"
+new = "if answered.ballot != ballot {"
+fails = ["reads::rounds::Rounds::answered"]
+
+[[mutant]]
+name = "round-of-another-ballot"
+what = "an answer at one ballot counts for a round of another"
+crate = "coord-daemon"
+file = "reads/rounds.rs"
+old = "if answered.ballot != ballot || from == ballot.leader {"
+new = "if from == ballot.leader {"
+fails = ["reads::rounds::Rounds::answered"]
+
+[[mutant]]
+name = "round-confirms-as-it-starts"
+what = "a round confirms as it starts where the leader alone is no slow quorum"
+crate = "coord-daemon"
+file = "reads/rounds.rs"
+old = "let confirmed = slow_size <= 1;"
+new = "let confirmed = slow_size <= 2;"
+fails = ["reads::rounds::Rounds::start"]
+
+[[mutant]]
+name = "round-number-used-twice"
+what = "two rounds take one number, so an answer to the first counts for the second"
+crate = "coord-daemon"
+file = "reads/rounds.rs"
+old = "self.next = round.checked_add(1)?;"
+new = "self.next = round.checked_add(0)?;"
+fails = ["reads::rounds::Rounds::start"]
+
+[[mutant]]
+name = "round-covers-what-came-after-it"
+what = "a round covers a read that arrived just after it started"
+crate = "coord-daemon"
+file = "reads/rounds.rs"
+old = "Some((of, round)) => of == ballot && round >= after,"
+new = "Some((of, round)) => of == ballot && round.saturating_add(1) >= after,"
+fails = ["reads::rounds::Rounds::covers"]
+
+[[mutant]]
+name = "round-covers-another-ballot"
+what = "a round covers the reads of any ballot"
+crate = "coord-daemon"
+file = "reads/rounds.rs"
+old = "Some((of, round)) => of == ballot && round >= after,"
+new = "Some((_, round)) => round >= after,"
+fails = ["reads::rounds::Rounds::covers"]
+
+[[mutant]]
+name = "round-of-an-earlier-ballot-kept"
+what = "a round confirmed at an earlier ballot stands in the way of one at the ballot led now"
+crate = "coord-daemon"
+file = "reads/rounds.rs"
+old = "Some((of, at)) => of != ballot || at < round,"
+new = "Some((_, at)) => at < round.saturating_sub(1),"
+fails = ["reads::rounds::Rounds::answered"]
+
+[[mutant]]
+name = "round-spacing-ignored"
+what = "a round starts however young the last one is"
+crate = "coord-daemon"
+file = "reads/rounds.rs"
+old = "if self.started_within(ballot, now, spacing) {"
+new = "if self.started_within(ballot, now, 0) {"
+fails = ["reads::rounds::Rounds::start"]
+
+[[mutant]]
+name = "read-due-before-its-round"
+what = "a read is due with no round confirmed since it arrived"
+crate = "coord-daemon"
+file = "reads/wait.rs"
+old = "if self.confirmed_at.is_some() && executed_below(self.index) {"
+new = "if executed_below(self.index) {"
+fails = ["reads::wait::Wait::advance"]
+
+[[mutant]]
+name = "read-due-before-its-index"
+what = "a read is due with something it must see not executed"
+crate = "coord-daemon"
+file = "reads/wait.rs"
+old = "if self.confirmed_at.is_some() && executed_below(self.index) {"
+new = "if self.confirmed_at.is_some() {"
+fails = ["reads::wait::Wait::advance"]
+
+[[mutant]]
+name = "read-of-a-ballot-not-led"
+what = "a read is answered by a leader of another ballot"
+crate = "coord-daemon"
+file = "reads/wait.rs"
+old = "Some(ballot) => ballot == self.ballot,"
+new = "Some(_) => true,"
+fails = ["reads::wait::Wait::lapse"]
+
+[[mutant]]
+name = "read-position-moves"
+what = "a read that is due waits for what was executed after it"
+crate = "coord-daemon"
+file = "reads/wait.rs"
+old = "            return Standing::Due(at);"
+new = "            return Standing::Due(executed_through);"
+fails = ["reads::wait::Wait::advance"]
+
+[[mutant]]
+name = "read-shares-the-round-out"
+what = "a read takes the round that started before it arrived"
+crate = "coord-daemon"
+file = "reads/wait.rs"
+old = "after_round: rounds.next(),"
+new = "after_round: rounds.next().saturating_sub(1),"
+fails = ["reads::wait::Wait::new"]

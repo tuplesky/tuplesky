@@ -18,6 +18,8 @@
 //! path by mistake. The crate holds no clock: the runtime reads its
 //! monotonic source and passes the value in, which is also what lets a
 //! test drive expiry without waiting for it.
+#[cfg(verus_keep_ghost)]
+use vstd::prelude::*;
 
 /// A monotonic reading, in milliseconds since an origin the caller
 /// chose -- the start of the serving loop, or zero in a test.
@@ -26,19 +28,36 @@
 /// not. Comparisons are what the collector does with it: a deadline is
 /// a reading, and it has passed when the current reading is at or past
 /// it.
+#[cfg_attr(verus_keep_ghost, verus_verify)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct MonotonicMillis(u64);
 
+#[cfg(verus_keep_ghost)]
+verus! {
+
+impl View for MonotonicMillis {
+    type V = u64;
+
+    closed spec fn view(&self) -> u64 {
+        self.0
+    }
+}
+
+} // verus!
+#[cfg_attr(verus_keep_ghost, verus_verify)]
 impl MonotonicMillis {
     /// The origin.
+    #[cfg_attr(verus_keep_ghost, verifier::external)]
     pub const ZERO: Self = MonotonicMillis(0);
 
     /// A reading of `millis` since the origin.
+    #[cfg_attr(verus_keep_ghost, verus_spec(r => ensures r@ == millis))]
     pub const fn new(millis: u64) -> Self {
         MonotonicMillis(millis)
     }
 
     /// The reading, in milliseconds since the origin.
+    #[cfg_attr(verus_keep_ghost, verus_spec(r => ensures r == self@))]
     pub const fn get(self) -> u64 {
         self.0
     }
@@ -46,6 +65,9 @@ impl MonotonicMillis {
     /// The reading `millis` later, saturating rather than wrapping: a
     /// deadline past the end of time never passes, which is the right
     /// failure.
+    #[cfg_attr(verus_keep_ghost, verus_spec(r =>
+        ensures r@ == if self@ + millis <= u64::MAX { self@ + millis } else { u64::MAX as int },
+    ))]
     pub const fn plus(self, millis: u64) -> Self {
         MonotonicMillis(self.0.saturating_add(millis))
     }
