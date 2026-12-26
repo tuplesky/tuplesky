@@ -936,4 +936,47 @@ CaughtLaggingEnd ==
     Done => /\ 1 \notin accepted[1][2]
             /\ rec[1][2] = [ph |-> PRE, deps |-> {1}, bal |-> 1]
 
+
+(***************************************************************************)
+(* A re-proposal carries the leader's own record's path, the demoted one  *)
+(* where the leader held a pre-acceptance (`Leader::repropose`). The      *)
+(* Verus thread's history (task-d142): commands 1 and 2 at b0, node 1     *)
+(* pre-accepts only 2; b3 and b5 re-propose, node 0 decides 3 fast at b5  *)
+(* and pre-accepts 1 behind it; b6's selection must not lose 3. With the  *)
+(* model's old fresh re-proposal path, which no follower's log reached,   *)
+(* b6 re-proposed 3 (Safety). `reproposal-path` runs to its end.          *)
+(***************************************************************************)
+\* @type: Seq({a: Str, v: Int, w: Int, b: Int, c: Int, q: Set(Int)});
+ReproposalPathRun ==
+    << St("Propose",0,0,1), St("Propose",0,0,2), St("PreAccept",1,0,2),
+       Camp(0,3,{0,1}), St("Install",0,3,0), St("Install",1,3,0),
+       Camp(2,5,{1,2}), St("Install",2,5,0), St("Report",0,5,0), St("Install",0,5,0),
+       St("Propose",0,0,3), St("PreAccept",0,5,3), St("FastCommit",0,5,3),
+       St("PreAccept",0,5,1), St("Accept",2,5,2), Camp(0,6,{0,2}) >>
+
+(***************************************************************************)
+(* task-d148, the Verus thread's history with five voters. b1's Sync    *)
+(* leaves command 1 out (node 2, which accepted it at b0, reports late), *)
+(* and a client presents it again: b1 proposes 1, 2 and 4 and decides 4  *)
+(* fast. b2's selection reads node 2's records, which name dependencies  *)
+(* no leader gave. With the possible-fast rule's path check ("d148" in   *)
+(* FixesOff) b2 drops 4, decided fast, and proposes it again under other *)
+(* dependencies (`d148-off`, Safety); without it b2 keeps 4 (`d148-on`). *)
+(***************************************************************************)
+\* @type: Seq({a: Str, v: Int, w: Int, b: Int, c: Int, q: Set(Int)});
+D148 ==
+    << St("Propose",0,0,1), St("PreAccept",2,0,1), St("Accept",2,0,1),
+       Camp(1,1,{1,3,4}), St("Report",2,1,0), St("PreAccept",2,0,2),
+       St("Install",1,1,0), St("Install",2,1,0), St("Install",3,1,0), St("Install",4,1,0),
+       St("Propose",0,0,1), St("Propose",0,0,2), St("Propose",0,0,4),
+       St("PreAccept",3,1,1), St("PreAccept",3,1,2), St("PreAccept",3,1,4),
+       St("PreAccept",2,1,4), St("PreAccept",2,1,3), St("PreAccept",2,1,1),
+       St("Accept",1,1,1), St("Accept",1,1,2), St("Accept",1,1,4),
+       St("Accept",3,1,1), St("Accept",3,1,2),
+       St("PreAccept",4,1,1), St("PreAccept",4,1,2), St("Accept",4,1,1), St("Accept",4,1,2),
+       St("FastCommit",0,1,4),
+       St("Commit",1,1,1), St("Commit",1,1,2), St("Commit",1,1,4),
+       St("Execute",1,0,1), St("Execute",1,0,2), St("Execute",1,0,4),
+       Camp(2,2,{2,3,4}) >>
+
 ================================================================================

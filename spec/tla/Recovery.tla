@@ -116,7 +116,7 @@ CONSTANTS
 \* none longer; Astra on #441).
 KBound == 4
 ASSUME K <= KBound
-ASSUME FixesOff \subseteq {"d77", "d80", "d33", "d98", "pf", "peers", "confirm", "index", "d34", "d71", "d78", "d123"}
+ASSUME FixesOff \subseteq {"d77", "d80", "d33", "d98", "pf", "peers", "confirm", "index", "d34", "d71", "d78", "d123", "d148"}
 ASSUME Env \subseteq {"storage", "early", "bag", "fast", "wipe", "reads", "payload"}
 ASSUME "payload" \in Env => "fast" \in Env
 \* A wipe is modelled with the live network and without storage so far.
@@ -443,15 +443,22 @@ Decided(c, b) == Cardinality(accepted[b][c]) >= Maj \/ c \in fastd[b]
 
 \* Env's "fast": a key log's head, the path its next command is
 \* pre-accepted with; the path a new leader's log is anchored at (its
-\* tails' digest, `anchored_path`); and a re-proposal's, which no
-\* follower's own log reaches.
+\* tails' digest, `anchored_path`); the demoted path a Sync gives a
+\* pre-acceptance it does not release; and a re-proposal's: the leader's
+\* own record's path, which its activation demoted if the record was a
+\* pre-acceptance (`Leader::repropose` sends `record.path`; the Verus
+\* thread's task-d142 found the model's fresh path, which no follower's
+\* log reached, hid a decision lost to it).
 \* @type: Int => Seq(Int);
 KeyHead(v) == plog[v].synced \o plog[v].pending
 \* @type: Set(Int) => Seq(Int);
 Anchor(ts) == << -1 - (IF 1 \in ts THEN 1 ELSE 0) - (IF 2 \in ts THEN 2 ELSE 0)
                     - (IF 3 \in ts THEN 4 ELSE 0) - (IF 4 \in ts THEN 8 ELSE 0) >>
+\* @type: Seq(Int);
+DEMOTED == <<0>>
 \* @type: (Int, Int) => Seq(Int);
-ReproposalPath(b, c) == << -100 - b, c >>
+ReproposalPath(b, c) ==
+    IF rec[LeaderOf(b)][c].ph \in {ACC, COM} THEN rpath[LeaderOf(b)][c] ELSE DEMOTED
 \* @type: (Seq(Int), Int) => Int;
 IndexOf(q, c) == IF \E i \in DOMAIN q : q[i] = c THEN CHOOSE i \in DOMAIN q : q[i] = c ELSE 0
 \* `PathLog::apply`: a leader ordered c with path h, at the proposal
@@ -615,6 +622,10 @@ Propose(c) ==
         \* proposal was lost everywhere: no voter holds it, but for its
         \* payload's pre-acceptance at b, as it arrives again.
         /\ \/ c \notin submitted
+           \* With "fast" a client presents a command again that b's Sync left
+           \* out: a voter outside b's quorum may hold it, even decided fast
+           \* there (task-d148, the Verus thread's `Stale` history).
+           \/ Fast /\ kind[b][c] = K_NONE
            \/ /\ Fast /\ Storage
               /\ \A w \in Voters : /\ c \notin ExecSet(w)
                                   /\ \/ rec[w][c].ph = NONE
@@ -1279,8 +1290,6 @@ EntryDeps0(s, Q, cand, c) ==
 (* order comes from the three places task-d71 names and no other. One     *)
 (* conflict key, `CONSERVATIVE_KEY`: every command conflicts.              *)
 (***************************************************************************)
-\* @type: Seq(Int);
-DEMOTED == <<0>>
 
 \* What v's report gives as c's path: a pending entry's laid over its
 \* record, else the record's.
@@ -1455,9 +1464,13 @@ PrefixDecided(Px, C, c) ==
         \/ d \in Px.e \/ d \in C \/ d \in awaited
         \/ Px.mph[d] = NONE \/ Px.mp[d] = DEMOTED
 \* @type: ($pfctx, Set(Int)) => Set(Int);
+\* The path check (`PrefixDecided`) is gone with task-d148: it read a
+\* member's records one from another, which name dependencies no leader
+\* gave, and so dropped a command decided fast. ("d148" in FixesOff: the
+\* check as before, with task-d78's and task-d123's walks.)
 Failing(Px, C) ==
     {c \in C : \/ ~OrderedAfterAdopted(Px, C, c)
-               \/ ~PrefixDecided(Px, C, c)
+               \/ (~Fix("d148") /\ ~PrefixDecided(Px, C, c))
                \/ c \in AfterC(Px, C, c)}
 \* A failing candidate that follows another failing one waits for it to
 \* go first.

@@ -1682,3 +1682,27 @@ tool = "tlc"
 module = "Fast"
 config = "witness/d71-cases-off.cfg"
 expect = "holds"
+
+[[check]]
+name = "reproposal-path"
+set = "pr"
+tool = "tlc"
+module = "Fast"
+config = "witness/reproposal-path.cfg"
+expect = "violates:NotDone"
+
+[[check]]
+name = "d148-on"
+set = "pr"
+tool = "tlc"
+module = "Fast"
+config = "witness/d148-on.cfg"
+expect = "violates:NotDone"
+
+[[check]]
+name = "d148-off"
+set = "pr"
+tool = "tlc"
+module = "Fast"
+config = "witness/d148-off.cfg"
+expect = "violates:Safety"
