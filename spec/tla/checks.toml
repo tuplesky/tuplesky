@@ -1706,3 +1706,19 @@ tool = "tlc"
 module = "Fast"
 config = "witness/d148-off.cfg"
 expect = "violates:Safety"
+
+[[check]]
+name = "d150-on"
+set = "pr"
+tool = "tlc"
+module = "Fast"
+config = "witness/d150-on.cfg"
+expect = "violates:NotDone"
+
+[[check]]
+name = "d150-off"
+set = "pr"
+tool = "tlc"
+module = "Fast"
+config = "witness/d150-off.cfg"
+expect = "violates:D150End"

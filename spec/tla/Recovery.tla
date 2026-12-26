@@ -116,7 +116,7 @@ CONSTANTS
 \* none longer; Astra on #441).
 KBound == 4
 ASSUME K <= KBound
-ASSUME FixesOff \subseteq {"d77", "d80", "d33", "d98", "pf", "peers", "confirm", "index", "d34", "d71", "d78", "d123", "d148"}
+ASSUME FixesOff \subseteq {"d77", "d80", "d33", "d98", "pf", "peers", "confirm", "index", "d34", "d71", "d78", "d123", "d148", "d150", "d151"}
 ASSUME Env \subseteq {"storage", "early", "bag", "fast", "wipe", "reads", "payload"}
 ASSUME "payload" \in Env => "fast" \in Env
 \* A wipe is modelled with the live network and without storage so far.
@@ -787,15 +787,21 @@ PreAccept(v, b, c) ==
     /\ rec[v][c].ph = NONE /\ c \notin ExecSet(v)
     /\ LET d == ktail[v] \ {c}
            h == KeyHead(v) \o <<c>>
+           \* `Follower::votes_fast`: a fast-set member promised and
+           \* synchronized at b, with no entry of its Sync still waiting
+           \* to install (task-d150; "d150" in FixesOff: as before). A
+           \* pre-acceptance that is no vote keeps the demoted path (task-d74).
+           votes == /\ prom[v] = b /\ v \in FastSet(b)
+                    /\ Fix("d150") => pending[v] = {}
        IN /\ rec' = [rec EXCEPT ![v][c] = [ph |-> PRE, deps |-> d, bal |-> b]]
-          /\ rpath' = [rpath EXCEPT ![v][c] = h]
+          /\ rpath' = [rpath EXCEPT ![v][c] = IF votes THEN h ELSE DEMOTED]
           /\ plog' = [plog EXCEPT ![v].pending = Append(@, c)]
           /\ ktail' = [ktail EXCEPT ![v] = {c}]
           \* ("d34" in FixesOff: an acknowledgement counts on its path alone,
           \* as before task-d34's part 2.)
           \* An acknowledgement sent before the proposal is held, and the
           \* proposal counts it if it is alike (Propose).
-          /\ facks' = IF /\ prom[v] = b /\ v \in FastSet(b)
+          /\ facks' = IF /\ votes
                          /\ \/ c \notin propd[b]
                             \/ /\ kind[b][c] = K_NONE
                                /\ (d = pdeps[b][c] \/ ~Fix("d34")) /\ h = ppath[b][c]
@@ -1261,9 +1267,19 @@ CarriedCommit(s, Q, cand, c) ==
     /\ rec[cand][c].ph = COM /\ c \notin ExecSet(cand)
     /\ ComSrc(s, Q, c) = {} /\ AccSrc(s, Q, c) = {} /\ Held(s, Q, c) # {}
 
+\* An ACCEPT entry the candidate executed is committed only where it
+\* executed it under the entry's dependencies (task-d151,
+\* `commit_executed`; "d151" in FixesOff: whatever it executed). With an
+\* entry otherwise it stays an acceptance.
+ExecAlike(s, Q, cand, c) ==
+    /\ c \in ExecSet(cand)
+    /\ \/ AccSrc(s, Q, c) = {}
+       \/ ~Fix("d151")
+       \/ row[cand][c] = SDeps(s, CHOOSE v \in AccSrc(s, Q, c) : TRUE, c)
+
 SelKind0(s, Q, cand, c) ==
     IF \/ ComSrc(s, Q, c) # {}
-       \/ Fix("d77") /\ c \in ExecSet(cand) /\ Held(s, Q, c) # {}
+       \/ Fix("d77") /\ ExecAlike(s, Q, cand, c) /\ Held(s, Q, c) # {}
        \/ Fix("d77") /\ CarriedCommit(s, Q, cand, c)
     THEN K_COM
     ELSE IF AccSrc(s, Q, c) # {} THEN K_ACC
@@ -1275,7 +1291,7 @@ SelKind0(s, Q, cand, c) ==
 \* `OwnDecisions::executed`), or the eligible acceptance's.
 EntryDeps0(s, Q, cand, c) ==
     IF ComSrc(s, Q, c) # {} THEN SDeps(s, CHOOSE v \in ComSrc(s, Q, c) : TRUE, c)
-    ELSE IF Fix("d77") /\ c \in ExecSet(cand) THEN row[cand][c]
+    ELSE IF Fix("d77") /\ ExecAlike(s, Q, cand, c) THEN row[cand][c]
     ELSE IF AccSrc(s, Q, c) # {} THEN SDeps(s, CHOOSE v \in AccSrc(s, Q, c) : TRUE, c)
     ELSE IF Fix("d77") /\ CarriedCommit(s, Q, cand, c) THEN rec[cand][c].deps
     ELSE {}
@@ -1307,7 +1323,7 @@ E0(s, Q, cand) == {c \in Cmds : SelKind0(s, Q, cand, c) \in {K_ACC, K_COM}}
 \* @type: (Int, Set(Int), Int, Int) => Seq(Int);
 E0Path(s, Q, cand, c) ==
     IF ComSrc(s, Q, c) # {} THEN SPath(s, CHOOSE v \in ComSrc(s, Q, c) : TRUE, c)
-    ELSE IF Fix("d77") /\ c \in ExecSet(cand) THEN rpath[cand][c]
+    ELSE IF Fix("d77") /\ ExecAlike(s, Q, cand, c) THEN rpath[cand][c]
     ELSE IF AccSrc(s, Q, c) # {} THEN SPath(s, CHOOSE v \in AccSrc(s, Q, c) : TRUE, c)
     ELSE IF Fix("d77") /\ CarriedCommit(s, Q, cand, c) THEN rpath[cand][c]
     ELSE <<>>
@@ -1901,9 +1917,13 @@ MergedIn(v, b) ==
 \* The marker's batch, then the entries pending. Leader and followers
 \* alike: the candidate installs its own Sync this way too.
 \* The installer-side rule's test (candidate, off by default).
+\* An entry at ACCEPT is read too, for a dependency the Sync neither
+\* carries nor re-proposes (task-d149, `install::left_out`).
 OmitsUnexecuted(v, b) ==
-    \E e \in Cmds : kind[b][e] = K_COM /\
-        \E d \in edeps[b][e] : kind[b][d] \notin {K_ACC, K_COM} /\ d \notin ExecSet(v)
+    \E e \in Cmds : kind[b][e] \in {K_ACC, K_COM} /\
+        \E d \in edeps[b][e] : /\ kind[b][d] \notin {K_ACC, K_COM}
+                               /\ kind[b][e] = K_COM \/ kind[b][d] \notin {K_REPROP, K_NOTHING}
+                               /\ d \notin ExecSet(v)
 
 Install(v, b) ==
     /\ b \in bound

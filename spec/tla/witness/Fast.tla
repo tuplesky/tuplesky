@@ -979,4 +979,24 @@ D148 ==
        St("Execute",1,0,1), St("Execute",1,0,2), St("Execute",1,0,4),
        Camp(2,2,{2,3,4}) >>
 
+
+(***************************************************************************)
+(* task-d150: a follower casts no fast vote while an entry of its Sync    *)
+(* still waits to be installed (`Follower::votes_fast`), and its record   *)
+(* keeps the demoted path. Node 1 takes b1 and re-proposes 1; node 2      *)
+(* installs b1 with 1 pending, then pre-accepts b1's new command 2: no    *)
+(* acknowledgement (`d150-on`); with "d150" in FixesOff it counts         *)
+(* (`d150-off`).                                                           *)
+(***************************************************************************)
+\* @type: Seq({a: Str, v: Int, w: Int, b: Int, c: Int, q: Set(Int)});
+D150 ==
+    << St("Propose", 0, 0, 1),
+       St("PreAccept", 1, 0, 1),
+       Camp(1, 1, {1, 2}),
+       St("Install", 1, 1, 0),
+       St("Install", 2, 1, 0),
+       St("Propose", 0, 0, 2),
+       St("PreAccept", 2, 1, 2) >>
+D150End == Done => /\ 1 \in pending[2] /\ 2 \notin facks[1][2] /\ rpath[2][2] = DEMOTED
+
 ================================================================================
