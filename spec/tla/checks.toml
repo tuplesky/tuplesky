@@ -876,6 +876,7 @@ variant = "seed507-apalache"
 seeds = ["19/3/507"]
 set = "pr"
 tool = "apalache"
+minutes = 15
 module = "Seed507"
 cinit = "CheckOff"
 invariant = "Safety"
@@ -890,6 +891,7 @@ variant = "seed507-apalache"
 seeds = ["19/3/507"]
 set = "pr"
 tool = "apalache"
+minutes = 15
 module = "Seed507"
 cinit = "CheckOn"
 invariant = "SafeAndRefused"
@@ -904,6 +906,7 @@ variant = "seed2564-apalache"
 seeds = ["19/3/2564"]
 set = "pr"
 tool = "apalache"
+minutes = 15
 module = "Seed2564"
 cinit = "CheckOff"
 invariant = "Safety"
@@ -918,6 +921,7 @@ variant = "seed2564-apalache"
 seeds = ["19/3/2564"]
 set = "pr"
 tool = "apalache"
+minutes = 15
 module = "Seed2564"
 cinit = "CheckOn"
 invariant = "SafeAndRefused"
@@ -1682,3 +1686,72 @@ tool = "tlc"
 module = "Fast"
 config = "witness/d71-cases-off.cfg"
 expect = "holds"
+
+[[check]]
+name = "reproposal-path"
+set = "pr"
+tool = "tlc"
+module = "Fast"
+config = "witness/reproposal-path.cfg"
+expect = "violates:NotDone"
+
+# A re-proposal delivered after its leader moved to a later ballot keeps
+# the path that leader sent at its own ballot (Astra on #464).
+[[check]]
+name = "reproposal-late"
+set = "pr"
+tool = "tlc"
+module = "Fast"
+config = "witness/reproposal-late.cfg"
+expect = "violates:NotDone"
+
+# A re-proposal waits for its leader's activation: the first acceptance
+# cannot come before the leader installs its own Sync (stops there), and
+# after it both voters take the demoted path (Astra on #464, round 2).
+[[check]]
+name = "reproposal-early"
+set = "pr"
+tool = "tlc"
+module = "Fast"
+config = "witness/reproposal-early.cfg"
+expect = "holds"
+
+[[check]]
+name = "reproposal-active"
+set = "pr"
+tool = "tlc"
+module = "Fast"
+config = "witness/reproposal-active.cfg"
+expect = "violates:NotDone"
+
+[[check]]
+name = "d148-on"
+set = "pr"
+tool = "tlc"
+module = "Fast"
+config = "witness/d148-on.cfg"
+expect = "violates:NotDone"
+
+[[check]]
+name = "d148-off"
+set = "pr"
+tool = "tlc"
+module = "Fast"
+config = "witness/d148-off.cfg"
+expect = "violates:Safety"
+
+[[check]]
+name = "d150-on"
+set = "pr"
+tool = "tlc"
+module = "Fast"
+config = "witness/d150-on.cfg"
+expect = "violates:NotDone"
+
+[[check]]
+name = "d150-off"
+set = "pr"
+tool = "tlc"
+module = "Fast"
+config = "witness/d150-off.cfg"
+expect = "violates:D150Vote"

@@ -116,7 +116,7 @@ CONSTANTS
 \* none longer; Astra on #441).
 KBound == 4
 ASSUME K <= KBound
-ASSUME FixesOff \subseteq {"d77", "d80", "d33", "d98", "pf", "peers", "confirm", "index", "d34", "d71", "d78", "d123"}
+ASSUME FixesOff \subseteq {"d77", "d80", "d33", "d98", "pf", "peers", "confirm", "index", "d34", "d71", "d78", "d123", "d148", "d150", "d151"}
 ASSUME Env \subseteq {"storage", "early", "bag", "fast", "wipe", "reads", "payload"}
 ASSUME "payload" \in Env => "fast" \in Env
 \* A wipe is modelled with the live network and without storage so far.
@@ -443,15 +443,32 @@ Decided(c, b) == Cardinality(accepted[b][c]) >= Maj \/ c \in fastd[b]
 
 \* Env's "fast": a key log's head, the path its next command is
 \* pre-accepted with; the path a new leader's log is anchored at (its
-\* tails' digest, `anchored_path`); and a re-proposal's, which no
-\* follower's own log reaches.
+\* tails' digest, `anchored_path`); the demoted path a Sync gives a
+\* pre-acceptance it does not release; and a re-proposal's: the leader's
+\* own record's path, which its activation demoted if the record was a
+\* pre-acceptance (`Leader::repropose` sends `record.path`; the Verus
+\* thread's task-d142 found the model's fresh path, which no follower's
+\* log reached, hid a decision lost to it). The leader encodes that path
+\* once, at its activation and while it leads b: b's first acceptance of
+\* the re-proposal, which waits for that activation, keeps it in `ppath`,
+\* and every later one, delivered late or not, takes it from there
+\* (Astra on #464, rounds 1 and 2). `NOPATH` is no proposal's path yet.
 \* @type: Int => Seq(Int);
 KeyHead(v) == plog[v].synced \o plog[v].pending
 \* @type: Set(Int) => Seq(Int);
 Anchor(ts) == << -1 - (IF 1 \in ts THEN 1 ELSE 0) - (IF 2 \in ts THEN 2 ELSE 0)
                     - (IF 3 \in ts THEN 4 ELSE 0) - (IF 4 \in ts THEN 8 ELSE 0) >>
+\* @type: Seq(Int);
+DEMOTED == <<0>>
+\* @type: Seq(Int);
+NOPATH == << -99 >>
 \* @type: (Int, Int) => Seq(Int);
-ReproposalPath(b, c) == << -100 - b, c >>
+ReproposalPath(b, c) ==
+    IF rec[LeaderOf(b)][c].ph \in {ACC, COM} THEN rpath[LeaderOf(b)][c] ELSE DEMOTED
+\* The path b's acceptance of c writes: its proposal's, or the
+\* re-proposal's the leader sent.
+\* @type: (Int, Int) => Seq(Int);
+AccPath(b, c) == IF kind[b][c] = K_NONE \/ ppath[b][c] # NOPATH THEN ppath[b][c] ELSE ReproposalPath(b, c)
 \* @type: (Seq(Int), Int) => Int;
 IndexOf(q, c) == IF \E i \in DOMAIN q : q[i] = c THEN CHOOSE i \in DOMAIN q : q[i] = c ELSE 0
 \* `PathLog::apply`: a leader ordered c with path h, at the proposal
@@ -507,7 +524,7 @@ Init ==
     /\ rpath = [v \in Voters |-> [c \in Cmds |-> <<>>]]
     /\ plog = [v \in Voters |-> NoLog]
     /\ ktail = [v \in Voters |-> {}]
-    /\ ppath = [b \in Ballots |-> [c \in Cmds |-> <<>>]]
+    /\ ppath = [b \in Ballots |-> [c \in Cmds |-> NOPATH]]
     /\ pseq = [b \in Ballots |-> [c \in Cmds |-> 0]]
     /\ facks = [b \in Ballots |-> [c \in Cmds |-> {}]]
     /\ fastd = [b \in Ballots |-> {}]
@@ -615,6 +632,10 @@ Propose(c) ==
         \* proposal was lost everywhere: no voter holds it, but for its
         \* payload's pre-acceptance at b, as it arrives again.
         /\ \/ c \notin submitted
+           \* With "fast" a client presents a command again that b's Sync left
+           \* out: a voter outside b's quorum may hold it, even decided fast
+           \* there (task-d148, the Verus thread's `Stale` history).
+           \/ Fast /\ kind[b][c] = K_NONE
            \/ /\ Fast /\ Storage
               /\ \A w \in Voters : /\ c \notin ExecSet(w)
                                   /\ \/ rec[w][c].ph = NONE
@@ -698,6 +719,9 @@ Accept(v, b, c) ==
     \* batch of its own once the proposal batch is durable
     \* (`Proposals::unaccepted`; Astra on #456, round 5).
     /\ ~(Unacked(v, c) /\ unack[v][c].lag)
+    \* With "fast" a re-proposal's path is the one its leader sent once
+    \* activated at b (`Leader::repropose`; Astra on #464).
+    /\ Fast /\ kind[b][c] # K_NONE /\ ppath[b][c] = NOPATH => LeadsAt(LeaderOf(b), b)
     /\ rec' = [rec EXCEPT ![v][c] = [ph |-> ACC, deps |-> pdeps[b][c], bal |-> b]]
     \* With "fast" and storage an acceptance of a new proposal counts once
     \* its batch is durable (`AcceptDurable`).
@@ -719,15 +743,16 @@ Accept(v, b, c) ==
     \* The record takes the leader's path, and the key log the leader's
     \* order (`CommandTable::adopt`, `PathLog::sync`).
     /\ IF Fast
-       THEN LET h == IF kind[b][c] = K_NONE THEN ppath[b][c] ELSE ReproposalPath(b, c) IN
+       THEN LET h == AccPath(b, c) IN
             /\ rpath' = [rpath EXCEPT ![v][c] = h]
             /\ plog' = [plog EXCEPT ![v] = Apply(v, c, b, pseq[b][c], h)]
-       ELSE UNCHANGED <<rpath, plog>>
+            /\ ppath' = [ppath EXCEPT ![b][c] = h]
+       ELSE UNCHANGED <<rpath, plog, ppath>>
     /\ UNCHANGED <<exec, row, prom, sync, copyKind, copyDeps, pending, propd, pdeps,
                    pnothing, bound, kind, edeps, reporters, cut, tail, submitted, restarts,
                    commitLinkRefusals, incompatible,
                    dur, seen, deposed, sentEarly, caught, prior, rep,
-                   ktail, ppath, pseq, facks, fastd, epath, priorPath, cwin, due,
+                   ktail, pseq, facks, fastd, epath, priorPath, cwin, due,
                    gen, peerRow, counted, rd, rprop>>
     \* The acceptance's row is durable at once here, and the journal is
     \* FIFO: every Sync row v had queued before it is written too (Astra on
@@ -776,15 +801,21 @@ PreAccept(v, b, c) ==
     /\ rec[v][c].ph = NONE /\ c \notin ExecSet(v)
     /\ LET d == ktail[v] \ {c}
            h == KeyHead(v) \o <<c>>
+           \* `Follower::votes_fast`: a fast-set member promised and
+           \* synchronized at b, with no entry of its Sync still waiting
+           \* to install (task-d150; "d150" in FixesOff: as before). A
+           \* pre-acceptance that is no vote keeps the demoted path (task-d74).
+           votes == /\ prom[v] = b /\ v \in FastSet(b)
+                    /\ Fix("d150") => pending[v] = {}
        IN /\ rec' = [rec EXCEPT ![v][c] = [ph |-> PRE, deps |-> d, bal |-> b]]
-          /\ rpath' = [rpath EXCEPT ![v][c] = h]
+          /\ rpath' = [rpath EXCEPT ![v][c] = IF votes THEN h ELSE DEMOTED]
           /\ plog' = [plog EXCEPT ![v].pending = Append(@, c)]
           /\ ktail' = [ktail EXCEPT ![v] = {c}]
           \* ("d34" in FixesOff: an acknowledgement counts on its path alone,
           \* as before task-d34's part 2.)
           \* An acknowledgement sent before the proposal is held, and the
           \* proposal counts it if it is alike (Propose).
-          /\ facks' = IF /\ prom[v] = b /\ v \in FastSet(b)
+          /\ facks' = IF /\ votes
                          /\ \/ c \notin propd[b]
                             \/ /\ kind[b][c] = K_NONE
                                /\ (d = pdeps[b][c] \/ ~Fix("d34")) /\ h = ppath[b][c]
@@ -838,7 +869,6 @@ Execute(v, c) ==
 
 \* What b's acceptance of c writes: the record and the path (`Accept`).
 AccRec(b, c) == [ph |-> ACC, deps |-> pdeps[b][c], bal |-> b]
-AccPath(b, c) == IF kind[b][c] = K_NONE THEN ppath[b][c] ELSE ReproposalPath(b, c)
 \* What v's pending batch of c writes: the acceptance, or the leader's
 \* proposal at PRE-ACCEPT alone where its guard failed (Gemini on #456: a
 \* window's COMMIT over that proposal is no acceptance).
@@ -1250,9 +1280,17 @@ CarriedCommit(s, Q, cand, c) ==
     /\ rec[cand][c].ph = COM /\ c \notin ExecSet(cand)
     /\ ComSrc(s, Q, c) = {} /\ AccSrc(s, Q, c) = {} /\ Held(s, Q, c) # {}
 
+\* An ACCEPT entry the candidate executed is committed only where it
+\* executed it under the entry's dependencies (task-d151,
+\* `commit_executed`; "d151" in FixesOff: whatever it executed). With an
+\* entry otherwise it stays an acceptance.
+ExecAlike(s, Q, cand, c) ==
+    /\ c \in ExecSet(cand)
+    /\ Fix("d151") => \A v \in AccSrc(s, Q, c) : row[cand][c] = SDeps(s, v, c)
+
 SelKind0(s, Q, cand, c) ==
     IF \/ ComSrc(s, Q, c) # {}
-       \/ Fix("d77") /\ c \in ExecSet(cand) /\ Held(s, Q, c) # {}
+       \/ Fix("d77") /\ ExecAlike(s, Q, cand, c) /\ Held(s, Q, c) # {}
        \/ Fix("d77") /\ CarriedCommit(s, Q, cand, c)
     THEN K_COM
     ELSE IF AccSrc(s, Q, c) # {} THEN K_ACC
@@ -1264,7 +1302,7 @@ SelKind0(s, Q, cand, c) ==
 \* `OwnDecisions::executed`), or the eligible acceptance's.
 EntryDeps0(s, Q, cand, c) ==
     IF ComSrc(s, Q, c) # {} THEN SDeps(s, CHOOSE v \in ComSrc(s, Q, c) : TRUE, c)
-    ELSE IF Fix("d77") /\ c \in ExecSet(cand) THEN row[cand][c]
+    ELSE IF Fix("d77") /\ ExecAlike(s, Q, cand, c) THEN row[cand][c]
     ELSE IF AccSrc(s, Q, c) # {} THEN SDeps(s, CHOOSE v \in AccSrc(s, Q, c) : TRUE, c)
     ELSE IF Fix("d77") /\ CarriedCommit(s, Q, cand, c) THEN rec[cand][c].deps
     ELSE {}
@@ -1279,8 +1317,6 @@ EntryDeps0(s, Q, cand, c) ==
 (* order comes from the three places task-d71 names and no other. One     *)
 (* conflict key, `CONSERVATIVE_KEY`: every command conflicts.              *)
 (***************************************************************************)
-\* @type: Seq(Int);
-DEMOTED == <<0>>
 
 \* What v's report gives as c's path: a pending entry's laid over its
 \* record, else the record's.
@@ -1298,7 +1334,7 @@ E0(s, Q, cand) == {c \in Cmds : SelKind0(s, Q, cand, c) \in {K_ACC, K_COM}}
 \* @type: (Int, Set(Int), Int, Int) => Seq(Int);
 E0Path(s, Q, cand, c) ==
     IF ComSrc(s, Q, c) # {} THEN SPath(s, CHOOSE v \in ComSrc(s, Q, c) : TRUE, c)
-    ELSE IF Fix("d77") /\ c \in ExecSet(cand) THEN rpath[cand][c]
+    ELSE IF Fix("d77") /\ ExecAlike(s, Q, cand, c) THEN rpath[cand][c]
     ELSE IF AccSrc(s, Q, c) # {} THEN SPath(s, CHOOSE v \in AccSrc(s, Q, c) : TRUE, c)
     ELSE IF Fix("d77") /\ CarriedCommit(s, Q, cand, c) THEN rpath[cand][c]
     ELSE <<>>
@@ -1455,9 +1491,13 @@ PrefixDecided(Px, C, c) ==
         \/ d \in Px.e \/ d \in C \/ d \in awaited
         \/ Px.mph[d] = NONE \/ Px.mp[d] = DEMOTED
 \* @type: ($pfctx, Set(Int)) => Set(Int);
+\* The path check (`PrefixDecided`) is gone with task-d148: it read a
+\* member's records one from another, which name dependencies no leader
+\* gave, and so dropped a command decided fast. ("d148" in FixesOff: the
+\* check as before, with task-d78's and task-d123's walks.)
 Failing(Px, C) ==
     {c \in C : \/ ~OrderedAfterAdopted(Px, C, c)
-               \/ ~PrefixDecided(Px, C, c)
+               \/ (~Fix("d148") /\ ~PrefixDecided(Px, C, c))
                \/ c \in AfterC(Px, C, c)}
 \* A failing candidate that follows another failing one waits for it to
 \* go first.
@@ -1888,9 +1928,17 @@ MergedIn(v, b) ==
 \* The marker's batch, then the entries pending. Leader and followers
 \* alike: the candidate installs its own Sync this way too.
 \* The installer-side rule's test (candidate, off by default).
-OmitsUnexecuted(v, b) ==
-    \E e \in Cmds : kind[b][e] = K_COM /\
-        \E d \in edeps[b][e] : kind[b][d] \notin {K_ACC, K_COM} /\ d \notin ExecSet(v)
+\* An entry at ACCEPT is read too, for a dependency the Sync neither
+\* carries nor re-proposes (task-d149, `install::left_out`).
+\* Entry e of b's Sync waits at v on d (`install::left_out`).
+\* @type: (Int, Int, Int, Int) => Bool;
+WaitsOn(v, b, e, d) ==
+    /\ kind[b][e] \in {K_ACC, K_COM}
+    /\ d \in edeps[b][e]
+    /\ kind[b][d] \notin {K_ACC, K_COM}
+    /\ kind[b][e] = K_COM \/ kind[b][d] \notin {K_REPROP, K_NOTHING}
+    /\ d \notin ExecSet(v)
+OmitsUnexecuted(v, b) == \E e, d \in Cmds : WaitsOn(v, b, e, d)
 
 Install(v, b) ==
     /\ b \in bound
@@ -2223,13 +2271,11 @@ InstallWaitServed ==
     InstallerRule =>
         \A v \in Voters, b \in bound :
             (prom[v] <= b /\ sync[v] < b) =>
-                \A e \in Cmds : kind[b][e] = K_COM =>
-                    \A d \in edeps[b][e] :
-                        (kind[b][d] \notin {K_ACC, K_COM} /\ d \notin ExecSet(v)) =>
-                            \E w \in reporters[b] : d \in ExecSet(w)
+                \A e, d \in Cmds :
+                    WaitsOn(v, b, e, d) => \E w \in reporters[b] : d \in ExecSet(w)
 
 \* A candidate is never held back by the rule from its own Sync: what its
-\* selection leaves out of a COMMIT entry's order it executed itself, or a
+\* selection leaves out of an entry's order it executed itself, or a
 \* reporter did. The code exempts a leader's own Sync on this (task-d147).
 LeaderNeverWaits ==
     InstallerRule =>
