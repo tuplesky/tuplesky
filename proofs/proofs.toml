@@ -9,7 +9,8 @@
 # Each `mutant` is a guard taken out of a copy of the crate: `old`, which must
 # occur once in `file` (under the crate's src/), becomes `new`, and Verus must
 # reject every function in `fails`. A mutant that still verifies, or that
-# Verus cannot read, fails the job.
+# Verus cannot read, fails the job. `alone` names a module that uses nothing of
+# its crate, which is then read without the rest of it.
 crates = ["coord-types", "coord-core", "coord-store-api", "coord-consensus", "coord-journal-api", "coord-state", "coord-storage", "coord-transport", "coord-authn", "coord-sts", "coord-node-issuer", "coord-membership", "coord-storage-redb", "coord-checkpoint", "coord-collector", "coord-session", "coord-daemon"]
 without_proofs = ["coord-store-api", "coord-state", "coord-transport", "coord-authn", "coord-sts", "coord-node-issuer", "coord-membership", "coord-storage-redb", "coord-checkpoint", "coord-session"]
 measured = [
@@ -98,6 +99,22 @@ measured = [
     { file = "crates/coord-consensus/src/reporting/proof.rs" },
     { file = "crates/coord-consensus/src/follower/install.rs" },
     { file = "crates/coord-consensus/src/follower/install/proof.rs" },
+    { file = "crates/coord-consensus/src/system/model.rs" },
+    { file = "crates/coord-consensus/src/system/invariant.rs" },
+    { file = "crates/coord-consensus/src/system/growth.rs" },
+    { file = "crates/coord-consensus/src/system/frame.rs" },
+    { file = "crates/coord-consensus/src/system/facts.rs" },
+    { file = "crates/coord-consensus/src/system/local.rs" },
+    { file = "crates/coord-consensus/src/system/orders.rs" },
+    { file = "crates/coord-consensus/src/system/takeover.rs" },
+    { file = "crates/coord-consensus/src/system/install.rs" },
+    { file = "crates/coord-consensus/src/system/bind.rs" },
+    { file = "crates/coord-consensus/src/system/select.rs" },
+    { file = "crates/coord-consensus/src/system/runs.rs" },
+    { file = "crates/coord-consensus/src/system/stored.rs" },
+    { file = "crates/coord-consensus/src/system/delay.rs" },
+    { file = "crates/coord-consensus/src/system/memory.rs" },
+    { file = "crates/coord-consensus/src/system/witness.rs" },
     { file = "crates/coord-journal-api/src/frontier.rs", unproved = ["CheckpointPointerV1", "select_recovery_pointer", "AppliedFrontier"] },
     { file = "crates/coord-journal-api/src/frontier/proof.rs" },
     { file = "crates/coord-journal-api/src/head.rs", unproved = ["StreamPosition", "WrittenBytes"] },
@@ -2350,17 +2367,35 @@ name = "commits-under-other-dependencies"
 what = "an entry is committed under other dependencies than it executed with"
 crate = "coord-consensus"
 file = "campaign/choice.rs"
-old = "                    Some(Some(deps)) => same_deps(deps, &entry.deps),"
-new = "                    Some(Some(_)) => true,"
+old = "    facts && same_set(&ran.0, &entry.deps)"
+new = "    facts"
+fails = ["campaign::choice::runs_as"]
+
+[[mutant]]
+name = "commits-under-other-facts"
+what = "an entry is committed under other facts than it executed with"
+crate = "coord-consensus"
+file = "campaign/choice.rs"
+old = "        Some(named) => ran.1 == named,\n        None => true,"
+new = "        Some(_) => true,\n        None => true,"
+fails = ["campaign::choice::runs_as"]
+
+[[mutant]]
+name = "commits-what-ran-otherwise"
+what = "an entry is committed because its command was executed, whichever way (task-d151)"
+crate = "coord-consensus"
+file = "campaign/choice.rs"
+old = "                    Some(ran) => runs_as(ran, entry),"
+new = "                    Some(_) => true,"
 fails = ["campaign::choice::Choice::commit_executed"]
 
 [[mutant]]
-name = "commits-only-the-retired"
-what = "an entry the candidate executed and still has is left below COMMIT"
+name = "commits-nothing-that-ran"
+what = "an entry that the candidate executed just so is left below COMMIT"
 crate = "coord-consensus"
 file = "campaign/choice.rs"
-old = "                    Some(Some(deps)) => same_deps(deps, &entry.deps),"
-new = "                    Some(Some(_)) => false,"
+old = "                    Some(ran) => runs_as(ran, entry),"
+new = "                    Some(_) => false,"
 fails = ["campaign::choice::Choice::commit_executed"]
 
 # Taking over (task-d11, task-d121): what a new leader proposes, and what the others install.
@@ -6635,6 +6670,1009 @@ file = "reporting.rs"
 old = "if entry.phase < Phase::Commit && is_executed(table, command) {"
 new = "if entry.phase < Phase::Commit {"
 fails = ["reporting::in_order"]
+
+[[mutant]]
+name = "system-vote-late"
+what = "a voter that promised a higher ballot still votes for a fast decision"
+crate = "coord-consensus"
+alone = "system"
+file = "system/model.rs"
+old = '''
+    &&& s.prom == b
+    &&& forall|e: Cmd| !#[trigger] (s.pending)(e)
+'''
+new = '''
+    &&& forall|e: Cmd| !#[trigger] (s.pending)(e)
+'''
+fails = ["system::local::lemma_pre_accept_keeps"]
+
+[[mutant]]
+name = "system-vote-of-the-leader"
+what = "a leader that still leads votes for a command that it has not proposed"
+crate = "coord-consensus"
+alone = "system"
+file = "system/model.rs"
+old = '''
+    &&& v == (cfg.leader)(b) ==> t.b(b).deposed || b < s.prom || (t.b(b).prop)(c) == Some(what)
+'''
+new = ""
+fails = ["system::local::lemma_pre_accept_keeps", "system::evidence::lemma_votes_ok"]
+
+[[mutant]]
+name = "system-vote-elsewhere"
+what = "a voter votes at a ballot that it is not synchronized to"
+crate = "coord-consensus"
+alone = "system"
+file = "system/model.rs"
+old = '''
+    &&& s.sync == b
+    &&& (s.rec)(c).ph is None'''
+new = "    &&& (s.rec)(c).ph is None"
+fails = ["system::local::lemma_pre_accept_keeps"]
+
+[[mutant]]
+name = "system-vote-again"
+what = "a voter changes its vote"
+crate = "coord-consensus"
+alone = "system"
+file = "system/model.rs"
+old = '''
+    &&& (s.rec)(c).ph is None
+    &&& voted'''
+new = '''
+    &&& !(s.rec)(c).ph.accepted()
+    &&& voted'''
+fails = ["system::local::lemma_pre_accept_keeps"]
+
+[[mutant]]
+name = "system-fast-without-leader"
+what = "a fast quorum decides before the leader's journal has its own proposal"
+crate = "coord-consensus"
+alone = "system"
+file = "system/model.rs"
+old = '''
+        &&& accepted || (self.b(b).vote)((cfg.leader)(b), c) == (self.b(b).prop)(c)
+'''
+new = ""
+fails = ["system::growth::lemma_chosen_by", "system::growth::lemma_chosen_open"]
+
+[[mutant]]
+name = "system-fast-leader-elsewhere"
+what = "the leader's own vote counts with the others' on another path"
+crate = "coord-consensus"
+alone = "system"
+file = "system/model.rs"
+old = "self.all_on(cfg, b, c, p) && (accepted || (self.b(b).path)((cfg.leader)(b), c) == p)"
+new = "self.all_on(cfg, b, c, p)"
+fails = ["system::growth::lemma_chosen_stays", "system::kept::lemma_firm_placed"]
+
+[[mutant]]
+name = "system-commit-unseen"
+what = "a candidate commits what a report has as accepted without having executed it"
+crate = "coord-consensus"
+alone = "system"
+file = "system/model.rs"
+old = "(e.commit ==> self.ran(c, e)) && exists"
+new = "exists"
+fails = ["system::bind::lemma_commit_decided", "system::memory::lemma_selects_decided"]
+
+[[mutant]]
+name = "system-commit-on-its-word"
+what = "a candidate commits what it executed without looking how (task-d151)"
+crate = "coord-consensus"
+alone = "system"
+file = "system/model.rs"
+old = "        runs(self.who.exec, c) && self.own(c, e.what)"
+new = "        runs(self.who.exec, c)"
+fails = ["system::bind::lemma_commit_decided", "system::memory::lemma_selects_decided"]
+
+[[mutant]]
+name = "system-fast-minority"
+what = "the fast set need not be a majority"
+crate = "coord-consensus"
+alone = "system"
+file = "system/model.rs"
+old = "self.majority((self.fast)(b)) && "
+new = ""
+fails = ["system::growth::lemma_chosen_by", "system::growth::lemma_open_to"]
+
+[[mutant]]
+name = "system-fast-of-others"
+what = "votes for the command as something else count for a fast decision"
+crate = "coord-consensus"
+alone = "system"
+file = "system/model.rs"
+old = '''
+(self.b(b).vote)(v, c) == (self.b(
+                b,
+            ).prop)(c)'''
+new = "(self.b(b).vote)(v, c) is Some"
+fails = ["system::growth::lemma_chosen_open", "system::growth::lemma_chosen_stays"]
+
+[[mutant]]
+name = "system-vote-while-installing"
+what = "a voter votes for a fast decision before it installed all of its Sync (task-d150)"
+crate = "coord-consensus"
+alone = "system"
+file = "system/model.rs"
+old = '''
+    &&& forall|e: Cmd| !#[trigger] (s.pending)(e)
+    &&& forall|d'''
+new = "    &&& forall|d"
+fails = ["system::evidence::lemma_voted_stay"]
+
+[[mutant]]
+name = "system-vote-after-the-unknown"
+what = "a voter votes for a command that depends on one it has no trace of"
+crate = "coord-consensus"
+alone = "system"
+file = "system/model.rs"
+old = '''
+    &&& forall|d: Cmd| #[trigger] what.deps.contains(d) ==> s.had(d)
+'''
+new = ""
+fails = ["system::evidence::lemma_ranked_stay"]
+
+[[mutant]]
+name = "system-vote-demoted"
+what = "a record that is no vote counts as one"
+crate = "coord-consensus"
+alone = "system"
+file = "system/model.rs"
+old = '''
+    if voted {
+'''
+new = '''
+    if true {
+'''
+fails = ["system::local::lemma_pre_accept_keeps"]
+
+[[mutant]]
+name = "system-report-vote-demoted"
+what = "a report has a record that is no vote as one"
+crate = "coord-consensus"
+alone = "system"
+file = "system/model.rs"
+old = "(self.rec)(c).bal == self.sync && (self.rec)(c).voted"
+new = "(self.rec)(c).bal == self.sync"
+fails = ["system::evidence::lemma_votes_ok"]
+
+[[mutant]]
+name = "system-accept-early"
+what = "a voter accepts a proposal before what it depends on"
+crate = "coord-consensus"
+alone = "system"
+file = "system/model.rs"
+old = '''
+    &&& forall|d: Cmd| #[trigger] what.deps.contains(d) ==> s.settled(d)
+    &&& u == accepted(t, v, b, c)
+'''
+new = '''
+    &&& u == accepted(t, v, b, c)
+'''
+fails = ["system::evidence::lemma_accepted_stay"]
+
+[[mutant]]
+name = "system-install-behind"
+what = "a voter installs a Sync before it executed what that leaves out as decided (task-d147)"
+crate = "coord-consensus"
+alone = "system"
+file = "system/model.rs"
+old = '''
+    &&& v != (cfg.leader)(b) ==> caught_up_to(s, to)
+'''
+new = ""
+fails = ["system::evidence::lemma_gaps_stay"]
+
+[[mutant]]
+name = "system-fast-on-other-paths"
+what = "votes on different paths decide a command"
+crate = "coord-consensus"
+alone = "system"
+file = "system/model.rs"
+old = '''
+            ).prop)(c)
+        &&& self.one_path(cfg, b, c, accepted)
+'''
+new = '''
+            ).prop)(c)
+'''
+fails = ["system::kept::lemma_firm_placed"]
+
+[[mutant]]
+name = "system-check-excuses-one-of-two"
+what = "the order check excuses a command from speaking against one candidate, and not against the next"
+crate = "coord-consensus"
+alone = "system"
+file = "system/check.rs"
+old = "(self.excused)(a) || self.long_done(kept, a, c)"
+new = "!sure && (self.excused)(a) || self.long_done(kept, a, c)"
+fails = ["system::kept::lemma_agrees_on"]
+
+[[mutant]]
+name = "system-check-drops-any"
+what = "the order check drops any candidate that fails, before one that it goes after"
+crate = "coord-consensus"
+alone = "system"
+file = "system/check.rs"
+old = '''
+        &&& (exists|x: Cmd| self.settled(kept, failing, x)) ==> self.settled(kept, failing, c)
+'''
+new = ""
+fails = ["system::kept::lemma_never_dropped"]
+
+[[mutant]]
+name = "system-accept-below-promise"
+what = "a voter that promised a higher ballot still accepts"
+crate = "coord-consensus"
+alone = "system"
+file = "system/model.rs"
+old = '''
+&&& s.sync == b && s.prom == b
+    &&& !(s.rec)'''
+new = '''
+&&& s.sync == b
+    &&& !(s.rec)'''
+fails = ["system::local::lemma_accept_keeps"]
+
+[[mutant]]
+name = "system-learn-undecided"
+what = "a voter learns a command that nothing decided"
+crate = "coord-consensus"
+alone = "system"
+file = "system/model.rs"
+old = '''
+    &&& t.chosen(cfg, b, c)
+'''
+new = ""
+fails = ["system::delay::lemma_own_after", "system::delay::lemma_can_after", "system::memory::lemma_sent_step", "system::local::lemma_learn_keeps"]
+
+[[mutant]]
+name = "system-learn-before-installing"
+what = "a voter learns a command whose entry in its Sync it has yet to install"
+crate = "coord-consensus"
+alone = "system"
+file = "system/model.rs"
+old = '''
+    &&& !(s.pending)(c) && !runs(s.exec, c)
+'''
+new = '''
+    &&& !runs(s.exec, c)
+'''
+fails = ["system::local::lemma_learn_keeps"]
+
+[[mutant]]
+name = "system-learn-out-of-order"
+what = "a voter learns a command before what it depends on"
+crate = "coord-consensus"
+alone = "system"
+file = "system/model.rs"
+old = '''
+    &&& forall|d: Cmd| #[trigger] (t.b(b).prop)(c)->Some_0.deps.contains(d) ==> s.commits(d)
+'''
+new = ""
+fails = ["system::local::lemma_learn_keeps"]
+
+[[mutant]]
+name = "system-execute-out-of-order"
+what = "a voter executes a command before what it depends on"
+crate = "coord-consensus"
+alone = "system"
+file = "system/model.rs"
+old = '''
+    &&& forall|d: Cmd| #[trigger] what.deps.contains(d) ==> runs(s.exec, d)
+'''
+new = ""
+fails = ["system::local::lemma_execute_keeps"]
+
+[[mutant]]
+name = "system-catch-up-past-difference"
+what = "a voter takes a peer's next command, though they executed different ones before"
+crate = "coord-consensus"
+alone = "system"
+file = "system/model.rs"
+old = '''
+    &&& rows.is_prefix_of(other)
+'''
+new = ""
+fails = ["system::local::lemma_catch_up_keeps"]
+
+[[mutant]]
+name = "system-propose-unchained"
+what = "a proposal need not depend on the command before it"
+crate = "coord-consensus"
+alone = "system"
+file = "system/model.rs"
+old = '''
+    &&& what.deps == s.tail
+'''
+new = ""
+fails = ["system::orders::lemma_propose_keeps"]
+
+[[mutant]]
+name = "system-propose-recorded"
+what = "a leader proposes a command that it has a record of"
+crate = "coord-consensus"
+alone = "system"
+file = "system/model.rs"
+old = "(l.rec)(c).ph is None && "
+new = ""
+fails = ["system::memory::lemma_proposes_before", "system::orders::lemma_propose_keeps"]
+
+[[mutant]]
+name = "system-restart-loses-rows"
+what = "a restart loses a decided record that its journal holds, if the voter had not executed it"
+crate = "coord-consensus"
+alone = "system"
+file = "system/model.rs"
+old = '''
+    (s.rec)(c).ph is Commit && !runs(s.rows, c)
+'''
+new = '''
+    (s.rec)(c).ph is Commit && !runs(s.exec, c)
+'''
+fails = ["system::orders::lemma_back"]
+
+[[mutant]]
+name = "system-report-without-recent"
+what = "a report leaves out a command that the voter need not have forgotten"
+crate = "coord-consensus"
+alone = "system"
+file = "system/model.rs"
+old = '''
+    &&& forall|c: Cmd| #[trigger] out(c) ==> forgot(s.exec, cfg.window, c)
+'''
+new = ""
+fails = ["system::orders::lemma_promise_keeps"]
+
+[[mutant]]
+name = "system-report-without-sync"
+what = "a report leaves out the Sync's entries not installed yet"
+crate = "coord-consensus"
+alone = "system"
+file = "system/model.rs"
+old = '''
+                } else if (self.pending)(c) {
+'''
+new = '''
+                } else if false {
+'''
+fails = ["system::orders::lemma_reports", "system::orders::lemma_promise_keeps"]
+
+[[mutant]]
+name = "system-report-vote-under-sync"
+what = "a report has a vote for a command that the Sync has as an entry"
+crate = "coord-consensus"
+alone = "system"
+file = "system/model.rs"
+old = "!out(c) && !(self.pending)(c) && self.votes(c)"
+new = "!out(c) && self.votes(c)"
+fails = ["system::orders::lemma_reports"]
+
+[[mutant]]
+name = "system-restart-forgets-sync"
+what = "a restart forgets the entries not installed yet"
+crate = "coord-consensus"
+alone = "system"
+file = "system/model.rs"
+old = "            (s.pending)(c) || loses(s, c) && "
+new = "            loses(s, c) && "
+fails = ["system::orders::lemma_restart_keeps", "system::orders::lemma_back"]
+
+[[mutant]]
+name = "system-restart-keeps-lost-commit"
+what = "a restart that loses a commit does not install the Sync's entry again"
+crate = "coord-consensus"
+alone = "system"
+file = "system/model.rs"
+old = "(s.pending)(c) || loses(s, c) && (s.copy)(c) is Some"
+new = "(s.pending)(c) || false && (s.copy)(c) is Some"
+fails = ["system::orders::lemma_back"]
+
+[[mutant]]
+name = "system-restart-keeps-report"
+what = "a candidate that restarted selects from its report of before"
+crate = "coord-consensus"
+alone = "system"
+file = "system/model.rs"
+old = "                BallotState { report: upd(t.b(b).report, v, None), ..t.b(b) }"
+new = "                t.b(b)"
+fails = ["system::orders::lemma_restart_keeps"]
+
+[[mutant]]
+name = "system-select-from-few"
+what = "a candidate selects from fewer reports than a majority"
+crate = "coord-consensus"
+alone = "system"
+file = "system/model.rs"
+old = '''
+    &&& cfg.majority(q)
+    &&& r.is_source()'''
+new = "    &&& r.is_source()"
+fails = ["system::select::lemma_select_keeps"]
+
+[[mutant]]
+name = "system-select-without-own"
+what = "a candidate selects without its own report"
+crate = "coord-consensus"
+alone = "system"
+file = "system/model.rs"
+old = '''
+    &&& q.contains(l)
+'''
+new = ""
+fails = ["system::select::lemma_select_keeps"]
+
+[[mutant]]
+name = "system-select-after-promising"
+what = "a candidate selects after it promised a higher ballot"
+crate = "coord-consensus"
+alone = "system"
+file = "system/model.rs"
+old = '''
+    &&& t.v(l).prom == b
+    &&& q'''
+new = "    &&& q"
+fails = ["system::select::lemma_select_keeps"]
+
+[[mutant]]
+name = "system-select-from-lower"
+what = "a candidate selects from a ballot below one that a report is synchronized to"
+crate = "coord-consensus"
+alone = "system"
+file = "system/model.rs"
+old = "(self.reports)(r) is Some && self.of(r).sync <= self.source"
+new = "(self.reports)(r) is Some"
+fails = ["system::bind::lemma_report"]
+
+[[mutant]]
+name = "system-select-far-behind"
+what = "a candidate selects though a voter forgot what the candidate has yet to execute (task-d10)"
+crate = "coord-consensus"
+alone = "system"
+file = "system/model.rs"
+old = '''
+    &&& r.in_window(cfg)
+'''
+new = ""
+fails = ["system::select::lemma_select_keeps"]
+
+[[mutant]]
+name = "system-select-unchecked"
+what = "a selection drops votes without the order check"
+crate = "coord-consensus"
+alone = "system"
+file = "system/model.rs"
+old = '''
+        &&& exists|excused: spec_fn(Cmd) -> bool| #[trigger] board(cfg, t, r, s, excused).left()
+'''
+new = ""
+fails = ["system::select::lemma_select_keeps"]
+
+[[mutant]]
+name = "system-report-vote-of-another-ballot"
+what = "a report has a pre-acceptance of an earlier ballot as a vote"
+crate = "coord-consensus"
+alone = "system"
+file = "system/model.rs"
+old = "(self.rec)(c).bal == self.sync && (self.rec)(c).voted"
+new = "(self.rec)(c).voted"
+fails = ["system::evidence::lemma_votes_ok"]
+
+[[mutant]]
+name = "system-check-drops-one-after"
+what = "the order check drops a candidate that depends on another vote"
+crate = "coord-consensus"
+alone = "system"
+file = "system/check.rs"
+old = '''
+        ||| self.before(kept, c, a)
+'''
+new = ""
+fails = ["system::kept::lemma_placed_passes"]
+
+[[mutant]]
+name = "system-check-drops-one-before"
+what = "the order check drops a candidate that another vote depends on"
+crate = "coord-consensus"
+alone = "system"
+file = "system/check.rs"
+old = '''
+        ||| self.before(kept, a, c)
+'''
+new = ""
+fails = ["system::kept::lemma_placed_passes"]
+
+[[mutant]]
+name = "system-check-drops-one-set-apart"
+what = "the order check drops a candidate for one that waits on a re-proposal"
+crate = "coord-consensus"
+alone = "system"
+file = "system/check.rs"
+old = "sure ==> self.set_apart(kept, a, c)"
+new = "!sure"
+fails = ["system::kept::lemma_placed_passes"]
+
+[[mutant]]
+name = "system-check-drops-for-one-long-done"
+what = "the order check drops a candidate for one that its voters had long executed"
+crate = "coord-consensus"
+alone = "system"
+file = "system/check.rs"
+old = "(self.excused)(a) || self.long_done(kept, a, c)"
+new = "(self.excused)(a)"
+fails = ["system::kept::lemma_placed_passes"]
+
+[[mutant]]
+name = "system-check-of-what-is-known"
+what = "the order check has a candidate that the new leader decided"
+crate = "coord-consensus"
+alone = "system"
+file = "system/check.rs"
+old = "!self.carries(c) && !self.who.has(c) && self.voted(cfg, c, what)"
+new = "!self.carries(c) && self.voted(cfg, c, what)"
+fails = ["system::kept::lemma_leads"]
+
+[[mutant]]
+name = "system-select-without-order"
+what = "the entries of a selection need not fit in one order"
+crate = "coord-consensus"
+alone = "system"
+file = "system/model.rs"
+old = '''
+        &&& exists|o: Seq<Item>| in_line(s, r.who, o)
+'''
+new = ""
+fails = ["system::select::lemma_select_keeps"]
+
+[[mutant]]
+name = "system-select-without-votes"
+what = "a selection has an entry that nobody accepted or voted for"
+crate = "coord-consensus"
+alone = "system"
+file = "system/model.rs"
+old = "                !e.commit && !self.who.has(c) && self.voted(cfg, c, e.what)"
+new = "                !e.commit && !self.who.has(c)"
+fails = ["system::delay::lemma_selects_after"]
+
+[[mutant]]
+name = "system-select-drops-own"
+what = "a selection leaves out what the candidate decided and a report still holds (task-d77)"
+crate = "coord-consensus"
+alone = "system"
+file = "system/model.rs"
+old = '''
+        self.who.has(c) && self.held(c)
+'''
+new = '''
+        false
+'''
+fails = ["system::bind::lemma_known_kept", "system::bind::lemma_after_gap"]
+
+[[mutant]]
+name = "system-select-drops-own-commit"
+what = "a selection leaves out what the candidate decided and has not executed"
+crate = "coord-consensus"
+alone = "system"
+file = "system/model.rs"
+old = '''
+        self.who.has(c) && self.held(c)
+'''
+new = '''
+        runs(self.who.exec, c) && self.held(c)
+'''
+fails = ["system::bind::lemma_after_gap", "system::bind::lemma_known_kept"]
+
+[[mutant]]
+name = "system-select-decided-again"
+what = "a selection proposes again what the candidate decided"
+crate = "coord-consensus"
+alone = "system"
+file = "system/model.rs"
+old = "==> (s.entries)(c) is None && !r.who.has(c)\n"
+new = "==> (s.entries)(c) is None\n"
+fails = ["system::bind::lemma_line"]
+
+[[mutant]]
+name = "system-select-entry-again"
+what = "a selection proposes again what it carries"
+crate = "coord-consensus"
+alone = "system"
+file = "system/model.rs"
+old = "==> (s.entries)(c) is None && !r.who.has(c)\n"
+new = "==> !r.who.has(c)\n"
+fails = ["system::bind::lemma_after_source_gap", "system::bind::lemma_after_forgotten"]
+
+[[mutant]]
+name = "system-install-unpromised"
+what = "a voter synchronizes to a ballot that it did not promise, or promised past"
+crate = "coord-consensus"
+alone = "system"
+file = "system/model.rs"
+old = "to.bound && s.prom == b && s.sync < b"
+new = "to.bound && s.sync < b"
+fails = ["system::install::lemma_install_keeps", "system::install::lemma_lead_keeps"]
+
+[[mutant]]
+name = "system-install-drops-commit"
+what = "a Sync that leaves out a voter's own commit takes it back (task-d80)"
+crate = "coord-consensus"
+alone = "system"
+file = "system/model.rs"
+old = '''
+    &&& (s.pending)(c) && (s.copy)(c)->Some_0.commit || (s.rec)(c).ph is Commit
+'''
+new = '''
+    &&& (s.pending)(c) && (s.copy)(c)->Some_0.commit
+'''
+fails = ["system::install::lemma_installed"]
+
+[[mutant]]
+name = "system-install-entry-early"
+what = "a voter installs an entry before what it depends on"
+crate = "coord-consensus"
+alone = "system"
+file = "system/model.rs"
+old = '''
+    &&& forall|d: Cmd| #[trigger] e.what.deps.contains(d) ==> s.settled(d)
+    &&& u == taken_over(t, v, c)
+'''
+new = '''
+    &&& u == taken_over(t, v, c)
+'''
+fails = ["system::evidence::lemma_installed_stay"]
+
+[[mutant]]
+name = "system-install-keeps-other-accept"
+what = "a voter keeps its acceptance of what the Sync has otherwise (task-d11)"
+crate = "coord-consensus"
+alone = "system"
+file = "system/model.rs"
+old = '''
+(copy(c) is None || copy(c)->Some_0.what != (s.rec)(
+            c,
+        ).what)'''
+new = "false"
+fails = ["system::install::lemma_installed"]
+
+[[mutant]]
+name = "system-install-commit-early"
+what = "a voter commits an entry before what it depends on"
+crate = "coord-consensus"
+alone = "system"
+file = "system/model.rs"
+old = "    let commits = e.commit && forall|d: Cmd| #[trigger] e.what.deps.contains(d) ==> s.commits(d);"
+new = "    let commits = e.commit;"
+fails = ["system::local::lemma_install_entry_keeps"]
+
+[[mutant]]
+name = "system-install-commit-lost"
+what = "an entry at COMMIT installed at ACCEPT is not looked at again"
+crate = "coord-consensus"
+alone = "system"
+file = "system/model.rs"
+old = "upd(s.pending, c, e.commit && !commits)"
+new = "upd(s.pending, c, false)"
+fails = ["system::local::lemma_install_entry_keeps"]
+
+[[mutant]]
+name = "system-lead-unchained"
+what = "a new leader's re-proposals need not follow each other"
+crate = "coord-consensus"
+alone = "system"
+file = "system/model.rs"
+old = '''
+    &&& forall|i: int| 1 <= i < again.len() ==> #[trigger] linked(again, i)
+'''
+new = ""
+fails = ["system::takeover::lemma_leading_tidy", "system::takeover::lemma_again_fresh"]
+
+[[mutant]]
+name = "system-lead-from-anywhere"
+what = "a new leader's first command need not follow what it knows"
+crate = "coord-consensus"
+alone = "system"
+file = "system/model.rs"
+old = " && again[0].what.deps == anchors"
+new = ""
+fails = ["system::takeover::lemma_leading_closed", "system::takeover::lemma_leading_tidy"]
+
+[[mutant]]
+name = "system-lead-from-unknown"
+what = "a new leader's first command follows one that it knows nothing of"
+crate = "coord-consensus"
+alone = "system"
+file = "system/model.rs"
+old = '''
+    &&& forall|c: Cmd| #[trigger] anchors.contains(c) ==> known(s, b, again, c)
+'''
+new = ""
+fails = ["system::takeover::lemma_anchor_first", "system::takeover::lemma_leading_tidy", "system::takeover::lemma_leading_closed", "system::takeover::lemma_starts"]
+
+[[mutant]]
+name = "system-lead-past-known"
+what = "a new leader's first command need not follow all that it knows"
+crate = "coord-consensus"
+alone = "system"
+file = "system/model.rs"
+old = '''
+    &&& forall|c: Cmd| #[trigger]
+        known(s, b, again, c) ==> exists|n: nat| behind(s, b, again, anchors, c, n)
+'''
+new = ""
+fails = ["system::takeover::lemma_starts", "system::takeover::lemma_last_is_anchor"]
+
+[[mutant]]
+name = "system-lead-without-waiting"
+what = "a new leader takes an entry for ordered that waits on a re-proposal (task-d34)"
+crate = "coord-consensus"
+alone = "system"
+file = "system/model.rs"
+old = '''
+    &&& forall|c: Cmd, d: Cmd| #[trigger] waits(s, b, again, c, d) ==> runs(again, c)
+'''
+new = ""
+fails = ["system::takeover::lemma_deps_known"]
+
+[[mutant]]
+name = "system-lead-waiting-entries-unknown"
+what = "an entry placed among the re-proposals depends on something that is not ordered yet"
+crate = "coord-consensus"
+alone = "system"
+file = "system/model.rs"
+old = '''
+    &&& forall|i: int| 1 <= i < again.len() ==> #[trigger] after_known(s, b, again, i)
+'''
+new = ""
+fails = ["system::takeover::lemma_leading_closed"]
+
+[[mutant]]
+name = "system-lead-with-entry"
+what = "a new leader's re-proposals start with an entry of its selection"
+crate = "coord-consensus"
+alone = "system"
+file = "system/model.rs"
+old = "(b.entries)(again[0].cmd) is None && "
+new = ""
+fails = ["system::takeover::lemma_again_fresh"]
+
+[[mutant]]
+name = "system-lead-proposes-decided"
+what = "a new leader proposes again what it learned was decided"
+crate = "coord-consensus"
+alone = "system"
+file = "system/model.rs"
+old = '''
+(b.entries)(c) is None && !s.commits(c)
+'''
+new = '''
+(b.entries)(c) is None
+'''
+fails = ["system::takeover::lemma_again_fresh"]
+
+[[mutant]]
+name = "system-lead-forgets-one"
+what = "a new leader leaves out a command that its selection proposes again"
+crate = "coord-consensus"
+alone = "system"
+file = "system/model.rs"
+old = '''
+    &&& forall|c: Cmd| #[trigger] (b.again)(c) && !s.commits(c) ==> runs(again, c)
+'''
+new = ""
+fails = ["system::takeover::lemma_deps_known"]
+
+[[mutant]]
+name = "system-lead-changes-entry"
+what = "an entry placed among the re-proposals becomes something else"
+crate = "coord-consensus"
+alone = "system"
+file = "system/model.rs"
+old = " && (b.entries)(again[i].cmd)->Some_0.what == again[i].what"
+new = ""
+fails = ["system::takeover::lemma_proposing", "system::takeover::lemma_again_fresh"]
+
+[[mutant]]
+name = "system-learn-from-unsent"
+what = "a leader counts its own acceptance before its journal has it"
+crate = "coord-consensus"
+alone = "system"
+file = "system/stored.rs"
+old = '''
+    &&& k is Learn ==> s.w.chosen(cfg, m.v(v).sync, k->Learn_c)
+'''
+new = ""
+fails = ["system::memory::theorem_move_is_a_step"]
+
+[[mutant]]
+name = "system-send-before-leading"
+what = "a leader sends a proposal before its leadership is in its journal (task-d98)"
+crate = "coord-consensus"
+alone = "system"
+file = "system/stored.rs"
+old = '''
+    &&& s.w.v(v).sync == b && s.w.b(b).led
+'''
+new = '''
+    &&& s.w.v(v).sync == b
+'''
+fails = ["system::memory::theorem_move_is_a_step"]
+
+[[mutant]]
+name = "system-send-before-synchronized"
+what = "a proposal is sent at a ballot that the leader is not synchronized to in its journal"
+crate = "coord-consensus"
+alone = "system"
+file = "system/stored.rs"
+old = '''
+    &&& s.w.v(v).sync == b && s.w.b(b).led
+'''
+new = '''
+    &&& s.w.b(b).led
+'''
+fails = ["system::memory::theorem_move_is_a_step"]
+
+[[mutant]]
+name = "system-send-out-of-order"
+what = "a leader sends a proposal before the one it depends on"
+crate = "coord-consensus"
+alone = "system"
+file = "system/stored.rs"
+old = '''
+    &&& forall|j: int| 0 <= j < i ==> !((#[trigger] q[j]) is Propose)
+'''
+new = ""
+fails = ["system::memory::lemma_sendable", "system::memory::lemma_queue_sent"]
+
+[[mutant]]
+name = "system-promise-to-the-bound"
+what = "a promise that reaches the journal after its ballot selected still gives a report"
+crate = "coord-consensus"
+alone = "system"
+file = "system/stored.rs"
+old = '''
+        Step::Promise { v, b, .. } if t.b(b).bound => Step::Late { v, b },
+'''
+new = ""
+fails = ["system::delay::lemma_can_after", "system::memory::lemma_sent_step"]
+
+[[mutant]]
+name = "system-crash-keeps-the-queue"
+what = "a crash loses what a voter did in memory, and its journal still takes what followed"
+crate = "coord-consensus"
+alone = "system"
+file = "system/stored.rs"
+old = "    r == Stored { w: back(cfg, s.w, v), queue: upd(s.queue, v, Seq::empty()) }"
+new = "    r == Stored { w: back(cfg, s.w, v), ..s }"
+fails = ["system::memory::theorem_move_is_a_step", "system::witness::theorem_a_crash_loses_executions"]
+
+[[mutant]]
+name = "system-read-without-a-majority"
+what = "a leader answers a read though no majority said that it follows it"
+crate = "coord-consensus"
+alone = "system"
+file = "system/reads.rs"
+old = '''
+    &&& cfg.majority(r.follow)
+'''
+new = ""
+fails = ["system::reads::lemma_nothing_above"]
+
+[[mutant]]
+name = "system-read-confirmed-before"
+what = "a leader takes for a read what voters said before the read came"
+crate = "coord-consensus"
+alone = "system"
+file = "system/reads.rs"
+old = "r.asked <= (r.when)(v) <= r.served && follows"
+new = "0 <= (r.when)(v) <= r.served && follows"
+fails = ["system::reads::lemma_nothing_above"]
+
+[[mutant]]
+name = "system-read-confirmed-by-a-deserter"
+what = "a voter that promised a higher ballot says that it follows the leader"
+crate = "coord-consensus"
+alone = "system"
+file = "system/reads.rs"
+old = '''
+    s.memory(cfg, v).v(v).prom == b
+'''
+new = '''
+    s.memory(cfg, v).v(v).prom >= b
+'''
+fails = ["system::reads::lemma_nothing_above"]
+
+[[mutant]]
+name = "system-read-after-a-promise"
+what = "a leader that promised a higher ballot itself answers a read"
+crate = "coord-consensus"
+alone = "system"
+file = "system/reads.rs"
+old = '''
+    &&& then.led && follows(cfg, run[r.asked], l, r.b)
+'''
+new = '''
+    &&& then.led
+'''
+fails = ["system::reads::lemma_nothing_above"]
+
+[[mutant]]
+name = "system-read-before-leading"
+what = "a leader answers a read before it leads"
+crate = "coord-consensus"
+alone = "system"
+file = "system/reads.rs"
+old = '''
+    &&& then.led && follows(cfg, run[r.asked], l, r.b)
+'''
+new = '''
+    &&& follows(cfg, run[r.asked], l, r.b)
+'''
+fails = ["system::reads::theorem_a_read_misses_nothing"]
+
+[[mutant]]
+name = "system-read-too-early"
+what = "a leader answers a read before it executed what it had proposed"
+crate = "coord-consensus"
+alone = "system"
+file = "system/reads.rs"
+old = '''
+    &&& forall|c: Cmd| #[trigger] then.tail.contains(c) ==> runs(r.state(cfg, run), c)
+'''
+new = ""
+fails = ["system::reads::theorem_a_read_misses_nothing"]
+
+[[mutant]]
+name = "system-read-of-the-past"
+what = "a read reached the leader before the client asked for it"
+crate = "coord-consensus"
+alone = "system"
+file = "system/reads.rs"
+old = '''
+                &&& called <= r.asked && r.served <= done
+'''
+new = '''
+                &&& r.served <= done
+'''
+fails = ["system::reads::lemma_in_real_time"]
+
+[[mutant]]
+name = "system-read-of-the-future"
+what = "a client has the answer before the leader read its state"
+crate = "coord-consensus"
+alone = "system"
+file = "system/reads.rs"
+old = '''
+                &&& called <= r.asked && r.served <= done
+'''
+new = '''
+                &&& called <= r.asked
+'''
+fails = ["system::reads::lemma_answers_are_decided"]
+
+[[mutant]]
+name = "system-command-known-before"
+what = "a command is decided before a client asked for it"
+crate = "coord-consensus"
+alone = "system"
+file = "system/reads.rs"
+old = '''
+                &&& forall|x: Item| #[trigger] run[called].w.decided(cfg, x) ==> x.cmd != c
+'''
+new = ""
+fails = ["system::reads::lemma_in_real_time"]
+
+[[mutant]]
+name = "system-command-not-executed"
+what = "a client has the answer to a command that no voter executed"
+crate = "coord-consensus"
+alone = "system"
+file = "system/reads.rs"
+old = '''
+                &&& done < run.len() ==> runs(self.rests_on(cfg, run), c)
+'''
+new = ""
+fails = ["system::reads::lemma_in_real_time"]
 
 [[mutant]]
 name = "round-one-voter-short"

@@ -683,13 +683,15 @@ impl Campaign {
     /// that never comes, with everything after it waiting too. Selected
     /// as committed, it is committed wherever the selection is installed.
     ///
-    /// `executed` answers with the dependencies the candidate executed
-    /// the command under, or `Some(None)` for one retired since, whose
-    /// dependencies it no longer holds. An entry whose dependencies
-    /// disagree with the executed ones is left as selected.
+    /// `executed` answers with the dependencies and the facts the candidate
+    /// executed the command under. An entry that disagrees with them is left
+    /// as selected, and so is one the candidate can't tell this of
+    /// (task-d151): committed on the entry's word alone, a command that was
+    /// decided otherwise at another ballot would execute in another order
+    /// wherever the selection is installed.
     pub fn commit_executed(
         &mut self,
-        executed: impl Fn(&CommandId) -> Option<Option<Vec<CommandId>>>,
+        executed: impl Fn(&CommandId) -> Option<(Vec<CommandId>, Digest32)>,
     ) {
         self.choice.commit_executed(executed);
     }

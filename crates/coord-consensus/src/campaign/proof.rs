@@ -9,7 +9,7 @@ use vstd::std_specs::cmp::OrdSpec;
 pub use vstd::std_specs::iter::IteratorSpec;
 
 use super::answers::Answers;
-use super::choice::Choice;
+use super::choice::{Choice, Ran};
 use super::picking::{Picked, Terms};
 use super::*;
 use crate::phase::Phase;
@@ -1023,36 +1023,40 @@ pub(super) proof fn lemma_durable_after_it_is_bound(run: Seq<Choice>, j: int) ->
     }
 }
 
+/// Whether a command that ran so ran as `entry` has it.
+pub open spec fn ran_as(ran: Ran, entry: SyncEntry) -> bool {
+    &&& ran.0@.to_set() == entry.deps@.to_set()
+    &&& entry.admission matches Some(named) ==> ran.1 == named
+}
+
 /// `answer` is what `executed` said of `command`, and `says` whether that
-/// commits `entry`: the candidate executed the command, under the same
-/// dependencies if it still has them.
+/// commits `entry`: the candidate executed the command, and as the entry has
+/// it.
 #[verifier::prophetic]
-pub open spec fn says_so<E: Fn(&CommandId) -> Option<Option<Vec<CommandId>>>>(
+pub open spec fn says_so<E: Fn(&CommandId) -> Option<Ran>>(
     executed: E,
     command: CommandId,
     entry: SyncEntry,
-    answer: Option<Option<Vec<CommandId>>>,
+    answer: Option<Ran>,
     says: bool,
 ) -> bool {
     &&& executed.ensures((&command,), answer)
     &&& says == match answer {
+        Some(ran) => ran_as(ran, entry),
         None => false,
-        Some(None) => true,
-        Some(Some(deps)) => deps@ == entry.deps@,
     }
 }
 
 /// Whether `entry` is to be committed is `yes`.
 #[verifier::prophetic]
-pub open spec fn is_chosen<E: Fn(&CommandId) -> Option<Option<Vec<CommandId>>>>(
+pub open spec fn is_chosen<E: Fn(&CommandId) -> Option<Ran>>(
     executed: E,
     command: CommandId,
     entry: SyncEntry,
     yes: bool,
 ) -> bool {
     if rank(entry.phase) < rank(Phase::Commit) {
-        exists|answer: Option<Option<Vec<CommandId>>>| #[trigger]
-            says_so(executed, command, entry, answer, yes)
+        exists|answer: Option<Ran>| #[trigger] says_so(executed, command, entry, answer, yes)
     } else {
         !yes
     }
@@ -1060,7 +1064,7 @@ pub open spec fn is_chosen<E: Fn(&CommandId) -> Option<Option<Vec<CommandId>>>>(
 
 /// `commit` names those of `listed` to be committed.
 #[verifier::prophetic]
-pub open spec fn chosen<E: Fn(&CommandId) -> Option<Option<Vec<CommandId>>>>(
+pub open spec fn chosen<E: Fn(&CommandId) -> Option<Ran>>(
     executed: E,
     listed: Seq<(&CommandId, &SyncEntry)>,
     commit: Seq<CommandId>,
@@ -1093,9 +1097,9 @@ pub open spec fn raised(
 }
 
 /// `after` is `before` with every entry below COMMIT that the candidate
-/// executed, under the same dependencies if it still has them, at COMMIT.
+/// executed as the entry has it at COMMIT.
 #[verifier::prophetic]
-pub open spec fn commits_executed<E: Fn(&CommandId) -> Option<Option<Vec<CommandId>>>>(
+pub open spec fn commits_executed<E: Fn(&CommandId) -> Option<Ran>>(
     executed: E,
     before: SyncDecision,
     after: SyncDecision,
@@ -1149,7 +1153,7 @@ pub proof fn lemma_listed(entries: Map<CommandId, SyncEntry>, all: Seq<(&Command
     }
 }
 
-pub proof fn lemma_chosen_next<E: Fn(&CommandId) -> Option<Option<Vec<CommandId>>>>(
+pub proof fn lemma_chosen_next<E: Fn(&CommandId) -> Option<Ran>>(
     executed: E,
     entries: Map<CommandId, SyncEntry>,
     all: Seq<(&CommandId, &SyncEntry)>,
@@ -1198,7 +1202,7 @@ pub proof fn lemma_chosen_next<E: Fn(&CommandId) -> Option<Option<Vec<CommandId>
     }
 }
 
-pub proof fn lemma_raised_next<E: Fn(&CommandId) -> Option<Option<Vec<CommandId>>>>(
+pub proof fn lemma_raised_next<E: Fn(&CommandId) -> Option<Ran>>(
     executed: E,
     first: Map<CommandId, SyncEntry>,
     all: Seq<(&CommandId, &SyncEntry)>,
@@ -1228,7 +1232,7 @@ pub proof fn lemma_raised_next<E: Fn(&CommandId) -> Option<Option<Vec<CommandId>
     assert(after.dom() =~= first.dom());
 }
 
-pub proof fn lemma_commits<E: Fn(&CommandId) -> Option<Option<Vec<CommandId>>>>(
+pub proof fn lemma_commits<E: Fn(&CommandId) -> Option<Ran>>(
     executed: E,
     before: SyncDecision,
     all: Seq<(&CommandId, &SyncEntry)>,

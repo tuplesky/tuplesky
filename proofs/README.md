@@ -1,4 +1,4 @@
-# The Verus proofs (task-d137 to task-d140)
+# The Verus proofs (task-d137 to task-d140, task-d142)
 
 [Verus](https://github.com/verus-lang/verus) proves, for every input and
 every order of calls, that a function keeps the contract written on it. This
@@ -6,8 +6,9 @@ directory says what is proved, what the proofs take on trust, and which
 changes they must reject. The plan entries are
 [task-d137](../docs/design/tuplesky-prs-plan.md#task-d137),
 [task-d138](../docs/design/tuplesky-prs-plan.md#task-d138),
-[task-d139](../docs/design/tuplesky-prs-plan.md#task-d139) and
-[task-d140](../docs/design/tuplesky-prs-plan.md#task-d140); TIP-0002 has the
+[task-d139](../docs/design/tuplesky-prs-plan.md#task-d139),
+[task-d140](../docs/design/tuplesky-prs-plan.md#task-d140) and
+[task-d142](../docs/design/tuplesky-prs-plan.md#task-d142); TIP-0002 has the
 rest of the programme
 ([docs/tip-0002-verification.md](../docs/tip-0002-verification.md)). The
 bounded checks beside them, with Kani, are in [kani.md](kani.md).
@@ -41,6 +42,7 @@ bounded checks beside them, with Kani, are in [kani.md](kani.md).
 | [`reporting/proof.rs`](../crates/coord-consensus/src/reporting/proof.rs) | What a voter says of each command in its recovery report, and that it keeps what the voter accepted and decided. |
 | [`campaign/proof.rs`](../crates/coord-consensus/src/campaign/proof.rs) | Which reports a candidate counts, when it may decide a command as nothing, and that it decides once. |
 | [`follower/binding/proof.rs`](../crates/coord-consensus/src/follower/binding/proof.rs) | What a candidate refuses to bind, and that what it binds loses no slow decision. |
+| [`system.rs`](../crates/coord-consensus/src/system.rs) | All voters together, on both paths, with their journals: one decision for each command, one order that all execute, reads that miss nothing, and one history for clients. |
 | [`outcome/proof.rs`](../crates/coord-collector/src/outcome/proof.rs) | That all that settles a command at its collector says one outcome; [`trusted.rs`](../crates/coord-collector/src/outcome/trusted.rs) is what it assumes of the answer to a nothing. |
 | [`reads/rounds/proof.rs`](../crates/coord-daemon/src/reads/rounds/proof.rs), [`reads/wait/proof.rs`](../crates/coord-daemon/src/reads/wait/proof.rs) | That a read the leader answers was confirmed by a slow quorum after it arrived, and at what position it is answered. |
 
@@ -732,8 +734,8 @@ them, binds the selection durably and publishes it. What it holds is in two stru
   binding, it is what the candidate holds for good. It is durable only once the barrier
   it was submitted under is, and it is published only after that.
 - **Marking what was executed** (`commit_executed`). An entry goes to COMMIT exactly if
-  the candidate executed its command, under the same dependencies if it still has
-  them. Nothing else of the entry changes, and nothing at all once the decision is
+  the candidate executed its command, under the same dependencies and facts, as far as
+  it can tell. Nothing else of the entry changes, and nothing at all once the decision is
   submitted.
 
 Not covered:
@@ -1190,9 +1192,10 @@ Not covered:
 
 - **What a voter's answer says.** That a voter confirms only the ballot that it promised last,
   with no other promise in flight, is one condition in `Voter`. That no later leader had
-  anything decided before the read arrived then is for the system's proof (task-d142).
+  anything decided before the read arrived then is the system's proof
+  (`theorem_a_read_misses_nothing`).
 - **What earlier ballots decided.** It comes before this ballot's first proposal in the order
-  that commands execute in, which is the system's proof too. A leader that has proposed nothing
+  that commands execute in, which that theorem has too. A leader that has proposed nothing
   in its ballot refuses.
 - **`ReadBarrier` and `Voter`**, which make the turns of these theorems out of messages: that
   the size they give is a slow quorum's and one and the same for all rounds, that those who
@@ -1337,6 +1340,178 @@ Not covered:
   is tested, and not proved. Nor is it proved here that every row of the epoch is read.
 - **What the rows say.** That a voter writes the payload's row no later than the record that
   claims it is proved of the follower and the leader, above.
+
+## What is proved of the whole system
+
+Everything above is about one call of one function, or one part of one voter.
+[`system.rs`](../crates/coord-consensus/src/system.rs) is about all voters
+together. It has the protocol, slow and fast, as steps that voters take in any
+order, for any number of voters, ballots and commands, and proves what holds in
+every state that they can reach. Only Verus reads it. Its header says why the proof works.
+
+- **The steps** ([`model.rs`](../crates/coord-consensus/src/system/model.rs)):
+  a leader proposes; a voter pre-accepts a command, which is its vote for a fast
+  decision, before the proposal or after it or without one, as may a leader that
+  restarted and leads no more; a leader writes down its proposal, which is its
+  vote, before it can accept it or at once with that; a voter accepts, learns,
+  executes, or takes the next decided record of a peer's executed order; a voter restarts, promises a ballot with its report,
+  or promises it too late; a candidate selects from a majority's reports, and
+  commits what it executed just as they have it; a
+  voter synchronizes to the Sync and installs its entries one by one. They are
+  those of [`Recovery.tla`](../spec/tla/README.md) with its `"bag"`, without the
+  model's bounds. A message is what a step reads of the state that sent it, and
+  it is never taken back, so it may arrive late, twice, out of order or not at
+  all.
+- **The invariant** ([`invariant.rs`](../crates/coord-consensus/src/system/invariant.rs)):
+  `theorem_step_keeps` says that every step keeps it. Its core is `pair_ok`:
+  what may still be decided at a ballot, by a majority's acceptances or by the
+  fast set's votes, the selection of each later ballot has, as the same, unless
+  nothing can be decided at the later one any more. That it also comes at the
+  same place follows: in the order of a ballot, each command depends on the one
+  before and on nothing after it, so an order of decided commands can go on in
+  one way only (`theorem_one_order` in
+  [`facts.rs`](../crates/coord-consensus/src/system/facts.rs)).
+- **The three hard steps.** [`bind.rs`](../crates/coord-consensus/src/system/bind.rs)
+  has why a selection keeps all that may be decided: a majority's reports show
+  it, or their voters forgot it, and then the candidate executed it (task-d10).
+  [`kept.rs`](../crates/coord-consensus/src/system/kept.rs) has why the order
+  check drops no vote for what may have been decided fast at the source, below.
+  [`takeover.rs`](../crates/coord-consensus/src/system/takeover.rs) has why a
+  new leader's re-proposals go after all that is decided, also if it learned
+  some of that after it bound its selection, and with entries that wait on a
+  re-proposal placed after it (task-d33, task-d34).
+- **The order check** ([`check.rs`](../crates/coord-consensus/src/system/check.rs)).
+  The candidate can't tell a command that was decided fast from one that some
+  voters had in the same place by chance. The check drops a candidate that what
+  the selection has speaks against. The model takes from it what its own
+  contract gives (`Board::never_drops` in
+  [`recovery/order/proof.rs`](../crates/coord-consensus/src/recovery/order/proof.rs)):
+  if no pass of the check may drop one of a set of candidates, whatever others
+  are kept, all of the set are in the selection. `lemma_check_keeps` proves that
+  a command that may have been decided fast is in such a set, with all
+  candidates that are voted for as they are in its leader's order. One of those
+  can fail, on account of a candidate that it goes after and that the leader has
+  otherwise or not at all. That one then fails too, and the check drops first
+  what goes after nothing else that fails. It rests on what a vote says of its
+  voter ([`evidence.rs`](../crates/coord-consensus/src/system/evidence.rs)): that
+  the voter had a record of all that the vote depends on, so its votes go round
+  in no circle; that it had settled what the entries of its Sync depend on,
+  as it votes for nothing before it installed them all (task-d150); that
+  whoever accepted a proposal settled what that depends on; and that a voter
+  votes for nothing that its ballot's selection left out as decided, for which
+  it needs the installer's rule of task-d147. An entry that a stale record puts
+  elsewhere says nothing (task-d148).
+- **The journal** ([`stored.rs`](../crates/coord-consensus/src/system/stored.rs)):
+  a voter goes on in memory before its journal has what it did. Its steps wait
+  in a queue, in the order in which it wrote them. The others see a step once
+  the journal has it, but for a leader's proposal, which leaves as soon as the
+  leadership is durable (task-d98). A crash drops the queue. In
+  [`memory.rs`](../crates/coord-consensus/src/system/memory.rs),
+  `theorem_move_is_a_step` says that what the journals hold goes through the
+  steps above and no others.
+- **What follows for any run**
+  ([`runs.rs`](../crates/coord-consensus/src/system/runs.rs)):
+  - two ballots that decide a command decide it alike, with the same
+    dependencies and facts (`theorem_two_ballots_decide_alike`);
+  - of any two voters, at any two times, the one that executed fewer commands
+    executed the first ones of the other's, in the same order
+    (`theorem_all_execute_one_order`);
+  - what a voter executed was decided, and as it executed it
+    (`theorem_what_executes_was_decided`);
+  - a selection does not propose again what a lower ballot decided or ever will,
+    neither as it was nor as nothing, unless its own ballot decides nothing,
+    ever (`theorem_nothing_decided_is_proposed_again`). An entry that is made
+    nothing in place is not covered (below);
+  - all of it holds of what the journals hold
+    (`theorem_journals_run_the_model`), and one order is executed also by voters
+    that executed in memory only, whether or not a crash takes it back
+    (`theorem_all_execute_one_order_in_memory`).
+- **Reads and clients** ([`reads.rs`](../crates/coord-consensus/src/system/reads.rs)):
+  - a read that a leader answers after its barrier sees whatever any voter had
+    executed when the read came, and more: every order of decided commands that
+    could have been executed by then, in which each depends on nothing but those
+    before it (`theorem_a_read_misses_nothing`). Of a command decided while one
+    that it depends on is not, it says nothing: nobody can have executed it. The
+    barrier is what the code waits for: a majority that confirms the leader's
+    ballot after the read came, and the leader's execution of all that it had
+    proposed by then;
+  - clients see one history (`theorem_clients_see_one_history`): there is one
+    order of the commands such that each answer, to a command or a read, is what
+    that order gives at one place in it, and an operation that starts after
+    another was answered has its place after that one's. That is
+    linearizability, for operations that were answered. That order may have
+    commands that the history doesn't mention. If the history has every call,
+    also those without an answer, and no command twice, then each command of the
+    order is one of its calls (`theorem_a_history_of_every_call`). That a client
+    calls a command only once is a premise: a retry is the same call.
+- **The steps can be taken.** `theorem_a_decision_outlives_its_leader` in
+  [`witness.rs`](../crates/coord-consensus/src/system/witness.rs) is one run of
+  three voters: a command is decided fast, with one acceptance and one vote,
+  and only the old leader learns it. The other two carry it over from that vote,
+  and a second command is decided and executed after it.
+  `theorem_a_crash_loses_executions` is a run where a leader executes a command
+  with nothing in its journal, could answer a read with it, and comes back
+  without it. In `theorem_a_leader_votes_before_it_accepts` a command is decided
+  fast with no acceptance at all, and in
+  `theorem_a_candidate_commits_what_it_executed` a selection has as decided what
+  every report has as accepted.
+
+84 mutants each take one guard out of a step, or one thing that the order check
+gives, and the proof fails for each. The proof holds without six others, which
+are there for another reason or say something twice: that a selection keeps no vote for what the
+candidate knows is decided, as the candidate's own report has it at COMMIT; that
+what is proposed as nothing is among what is proposed again; that no entry at
+COMMIT waits on what is proposed again, as what it waits on was decided; that a
+Sync keeps a commit that the voter had yet to install; that a voter doesn't
+release a command that the Sync names; and that a leader doesn't propose what it
+executed or has yet to install, as it proposes nothing that it has a record of.
+Nothing here says that a command is decided in the end, which some of them
+serve. Two guards serve the fast path alone. The installer's rule of task-d147
+keeps a voter from voting for what its ballot left out as decided. The bound of
+task-d10 is why nothing gets lost that is forgotten: a voter that executed a
+command may have forgotten it, and then the candidate must know it.
+
+Not covered:
+
+- **That the code takes these steps.** The contracts above say what the parts
+  do, and nothing proves that a machine made of them does only what a step here
+  allows. For that the link is the simulator's traces, which task-d135 checks
+  against the TLA+ model, and that model's likeness to this one, which was
+  checked by reading.
+- **What a queue takes for granted.** The journal takes a voter's steps in
+  order, each whole, and keeps what it said is durable. Which records make one
+  step, and what an append in doubt leaves, is for the link above. A peer hands
+  on only executions that its journal has.
+- **That a selection fits in one order.** That there is one order of all that a
+  selection has, each after what it depends on and after the one before it
+  (`in_line` in [`model.rs`](../crates/coord-consensus/src/system/model.rs)), is a
+  premise of the model's step. What
+  [`recovery/order.rs`](../crates/coord-consensus/src/recovery/order.rs) proves is
+  that the check finds an order of what it keeps, which could leave two commands
+  that neither waits on the other.
+- **What a path says.** Here a vote's path is a digest, whatever it is a digest
+  of. The proof takes from it only that the votes which decide a command fast
+  have one and the same, and the code's own check asks more: that it is the
+  leader's.
+- **An entry made nothing in place.** Where nobody reports the payload of an
+  entry at ACCEPT or of a candidate kept, `select` may keep the entry and
+  replace its facts by those of nothing (`decide_nothing`, task-d121). The model
+  has no payloads, and its entries are what was reported. That this changes
+  nothing decided rests on the payload's row being durable before a vote or an
+  acceptance leaves, on task-d120's wait, and on no report leaving out what its
+  voter holds undecided. The model has only the other form: what is proposed
+  again as nothing.
+- **A read's answer** is the state after the commands that the leader executed.
+  That the bytes are what that state says is the state machine's and storage's.
+- **An answer's way to the client.** The theorem starts from what an answer
+  says: some voter executed the command, or the leader's barrier was met. What
+  the collector checks before it answers is in its own contracts. A leader also
+  releases a result as soon as the command and all before it are committed, and
+  executes it after. The theorem places an answer to a command only once a
+  voter executed it.
+- **Floors, handoffs, and more than one key's order.** Every command
+  conflicts with every other, as under `CONSERVATIVE_KEY`.
+- **A voter that comes back without its storage.** Section 5.4 rules it out.
 
 ## How the source is written
 

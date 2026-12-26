@@ -585,6 +585,41 @@ macro_rules! counter {
             self.assertEqual(left, [])
             return errors
 
+    def test_what_must_fail_is_verified_wherever_it_is(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            src = Path(tmp)
+            (src / "a" / "b").mkdir(parents=True)
+            for file in ("a.rs", "a/b.rs", "a/b/c.rs"):
+                (src / file).touch()
+            for fails, modules in (
+                (["a::b::f"], {"a::b"}),
+                (["a::b::T::f"], {"a::b"}),
+                (["a::b::inline::f"], {"a::b"}),
+                (["a::b::c::f", "a::g"], {"a", "a::b::c"}),
+                (["f"], {"a::b"}),
+                (["<a::T as core::cmp::Ord>::cmp"], {"a::b"}),
+                (["<a::T as core::cmp::Ord>::cmp", "a::g"], {"a", "a::b"}),
+            ):
+                self.assertEqual(cp.modules_of(src, {"file": "a/b.rs", "fails": fails}), modules, fails)
+
+    def test_a_module_that_uses_nothing_of_its_crate_is_read_alone(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            crate = object.__new__(cp.Crate)
+            crate.name, crate.dir, read = "c", Path(tmp), []
+            (crate.dir / "src" / "m").mkdir(parents=True)
+            for file, text in (("lib.rs", "mod m;\nmod n;\n"), ("m.rs", "mod f;\n"), ("m/f.rs", "x"), ("m/g.rs", "")):
+                (crate.dir / "src" / file).write_text(text, encoding="utf-8")
+
+            def verify(src, extra, cheating):
+                read.append(((src / "lib.rs").read_text(encoding="utf-8"), (src / "m/f.rs").read_text(encoding="utf-8"), extra))
+                return self.result(failed=["m::g::l"])
+
+            crate.verify = verify
+            mutant = {"name": "1", "file": "m/f.rs", "old": "x", "new": "y", "fails": ["m::g::l"], "alone": "m"}
+            self.assertEqual(cp.batch_errors(crate, [mutant]), [])
+            only = ("--num-threads=2", "--verify-only-module=m::g")
+            self.assertEqual(read, [("#![no_std]\nmod m;\n", "y", only)])
+
     def test_a_mutant_that_verifies_or_that_verus_cannot_read_is_not_caught(self):
         self.assertIn("still verifies", self.verdict(self.result())[0])
         self.assertIn("still verifies", self.verdict(self.result(failed=["g"]))[0])
