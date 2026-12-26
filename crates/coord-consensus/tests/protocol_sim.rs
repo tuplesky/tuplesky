@@ -112,6 +112,7 @@ use std::sync::Once;
 
 #[cfg(debug_assertions)]
 use coord_consensus::recovery::premises::Decision;
+use coord_consensus::rows::{DEPENDENCY_TAG, PROPOSAL_TAG};
 use coord_consensus::{
     AppliedOutcome, BallotConfiguration, CommandRecord, ConfigurationIdentity, FastAck, Follower,
     FollowerConfig, FollowerRejection, Leader, LeaderConfig, Learned, LearningMode, Phase,
@@ -1035,34 +1036,24 @@ fn decisions(set: &VoteSet, n: u8) -> Vec<Decision> {
 
 /// The votes that a batch of the leader of `b` makes durable: each proposal in
 /// it, and each acceptance, which is what the leader's own adoption rests on
-/// (task-d19). It tells nobody of them where a command is answered on its
-/// release alone (task-d100) or is proposed again at a takeover.
+/// (task-d19): in the proposal's batch or, where the command waits for one
+/// before it, in a later one. It tells nobody of them where a command is
+/// answered on its release alone (task-d100) or is proposed again at a
+/// takeover.
 fn votes_in(b: Ballot, batch: &coord_core::effect::PersistBatch) -> Vec<Vote> {
     let rows = |tag: u8| {
         batch
             .updates
             .iter()
-            .filter(move |u| {
-                u.collection == Collection::ProtocolV1.id() && u.key.len() == 41 && u.key[8] == tag
-            })
-            .filter_map(|u| {
-                let command = CommandId(Digest32(u.key[9..].try_into().unwrap()));
-                Some((command, u.value.as_ref()?))
-            })
+            .filter_map(move |u| Some((row_of(u.collection.0, &u.key, tag)?, u.value.as_ref()?)))
     };
-    let records: BTreeMap<CommandId, CommandRecord> = rows(0x01)
+    let records: BTreeMap<CommandId, CommandRecord> = rows(DEPENDENCY_TAG)
         .map(|(c, row)| (c, decode_dependency(row).unwrap()))
         .collect();
     let mut votes = Vec::new();
-    for (command, row) in rows(0x02) {
+    for (command, row) in rows(PROPOSAL_TAG) {
         let proposal = decode_proposal(row).unwrap();
         assert_eq!(proposal.ballot, b);
-        // The whole-system proof takes for granted that a leader accepts what
-        // it proposes at once (`propose` in `src/system/model.rs`).
-        assert!(
-            records[&command].phase >= Phase::Accept,
-            "{b:?} proposed {command:?} and doesn't accept it"
-        );
         votes.push(Vote::Fast(FastAck {
             replica: b.leader,
             ballot: b,
@@ -1097,20 +1088,22 @@ fn votes_in(b: Ballot, batch: &coord_core::effect::PersistBatch) -> Vec<Vote> {
 /// The whole-system proof takes this from the order check (`in_line` in
 /// `src/system/model.rs`).
 fn in_one_order(d: &SyncDecision, ran: &[(CommandId, &BTreeSet<CommandId>)]) -> bool {
-    let linked = ran.windows(2).all(|two| two[1].1.contains(&two[0].0));
-    let same = ran.iter().all(|(c, deps)| {
+    let mut placed: BTreeSet<CommandId> = BTreeSet::new();
+    let mut last = None;
+    for (c, deps) in ran {
         let entry = d.entries.get(c);
-        entry.is_none_or(|e| e.deps.iter().copied().collect::<BTreeSet<_>>() == **deps)
-    });
-    if !linked || !same {
-        return false;
+        let same = entry.is_none_or(|e| e.deps.iter().copied().collect::<BTreeSet<_>>() == **deps);
+        let follows = last.is_none_or(|last| deps.contains(&last));
+        if !same || !follows || !deps.is_subset(&placed) || !placed.insert(*c) {
+            return false;
+        }
+        last = Some(*c);
     }
     let entries: Vec<&SyncEntry> = d.entries.values().collect();
-    let placed: BTreeSet<CommandId> = ran.iter().map(|(c, _)| *c).collect();
     let left: BTreeSet<usize> = (0..entries.len())
         .filter(|e| !placed.contains(&entries[*e].command))
         .collect();
-    goes_on(d, &entries, left, ran.last().map(|(c, _)| *c), placed)
+    goes_on(d, &entries, left, last, placed)
 }
 
 /// Whether the entries `left` can go on from `last`, where the commands
@@ -1297,6 +1290,8 @@ struct Sim {
     /// How each command executed anywhere was executed: as a nothing
     /// (task-d121), or with its payload.
     executed_as_nothing: BTreeMap<CommandId, bool>,
+    /// The facts that each command was executed under, the same everywhere.
+    executed_under: BTreeMap<CommandId, Digest32>,
     /// Each command decided anywhere, as a nothing or with its payload,
     /// and where that was first seen (task-d121): executed, counted by a
     /// leader, committed at a follower's acknowledgement, or learned at
@@ -1759,6 +1754,7 @@ impl Sim {
             reoffered: BTreeSet::new(),
             executed_anywhere: BTreeSet::new(),
             executed_as_nothing: BTreeMap::new(),
+            executed_under: BTreeMap::new(),
             decided_as: BTreeMap::new(),
             refused_as_nothing: BTreeMap::new(),
             kept_by_drop_seen: vec![0; usize::from(n)],
@@ -2232,6 +2228,18 @@ impl Sim {
                     .map(|e| format!("{} after {}", short(&e.command), shorts(&e.deps)))
                     .collect::<Vec<_>>(),
                 shorts(&d.reproposed.iter().copied().collect::<Vec<_>>())
+            ));
+        }
+        // Nor does it carry what the candidate executed under other facts.
+        let otherwise = executed.iter().find(|c| {
+            let named = d.entries.get(c).and_then(|e| e.admission);
+            named.is_some() && named != self.executed_under.get(c).copied()
+        });
+        if let Some(c) = otherwise {
+            self.fail(&format!(
+                "node {i}'s selection for {} has {} under other facts than it executed",
+                bn(&d.ballot),
+                short(c)
             ));
         }
         self.stats.in_one_order += 1;
@@ -3542,6 +3550,10 @@ impl Sim {
                 )
             }
         };
+        let facts = match node.role.as_ref().expect("alive") {
+            Role::Leader(m) => m.table().record(&c).and_then(|r| r.payload),
+            Role::Follower(m) => m.table().record(&c).and_then(|r| r.payload),
+        };
         let position = position.checked_next().unwrap();
         // Oracle: an execution follows its payload row into the journal
         // (#243 review, rule (b)). `coordd`'s lowering moves the pending
@@ -3657,6 +3669,11 @@ impl Sim {
             }
         }
         self.decide_as(c, nothing, || format!("executed by node {i} at {}", k + 1));
+        if let Some(facts) = facts
+            && *self.executed_under.entry(c).or_insert(facts) != facts
+        {
+            self.fail(&format!("{} was executed under two facts", short(&c)));
+        }
         // Oracle 7 (task-d90): a result is released once its command is
         // executed in memory, and every execution of it anywhere, before
         // a crash or after, gives the same bytes.
@@ -5809,14 +5826,14 @@ fn records_without_payload(storage: &StorageModel) -> BTreeSet<CommandId> {
 /// (row 20's failable batches).
 fn writes_payload_and_row(batch: &coord_core::effect::PersistBatch) -> bool {
     let payloads = Collection::PayloadV1.id();
-    let protocol = Collection::ProtocolV1.id();
     batch
         .updates
         .iter()
         .any(|u| u.collection == payloads && u.value.is_some())
-        && batch.updates.iter().any(|u| {
-            u.collection == protocol && u.key.len() == 41 && u.key[8] == 0x01 && u.value.is_some()
-        })
+        && batch
+            .updates
+            .iter()
+            .any(|u| row_of(u.collection.0, &u.key, DEPENDENCY_TAG).is_some() && u.value.is_some())
 }
 
 /// The response a node's materializer gives `c` executed after
@@ -5867,16 +5884,20 @@ fn boot_event(boot: u8) -> Event {
     }
 }
 
+/// The command that a row of `protocol_v1` is of, if `key` is that of a row
+/// under `tag`: `rows::DEPENDENCY_TAG` or `rows::PROPOSAL_TAG`.
+fn row_of(collection: u16, key: &[u8], tag: u8) -> Option<CommandId> {
+    let named = collection == Collection::ProtocolV1.id().0 && key.len() == 41 && key[8] == tag;
+    named.then(|| CommandId(Digest32(key[9..].try_into().unwrap())))
+}
+
 fn dependency_rows(storage: &StorageModel) -> Vec<(CommandId, CommandRecord)> {
     storage
         .durable_rows()
         .into_iter()
-        .filter(|(c, k, _)| *c == Collection::ProtocolV1.id().0 && k.len() == 41 && k[8] == 0x01)
-        .map(|(_, k, v)| {
-            (
-                CommandId(Digest32(k[9..].try_into().unwrap())),
-                decode_dependency(&v).unwrap(),
-            )
+        .filter_map(|(c, k, v)| {
+            let command = row_of(c, &k, DEPENDENCY_TAG)?;
+            Some((command, decode_dependency(&v).unwrap()))
         })
         .collect()
 }
@@ -8043,12 +8064,74 @@ fn a_selection_made_again_is_held_to_the_premises_too() {
     );
 }
 
+/// A leader's proposal can be durable before its acceptance (task-d89): only
+/// the batch that has the acceptance counts as its adoption.
+#[test]
+fn a_leaders_adoption_counts_once_its_acceptance_is_durable() {
+    let mut sim = Sim::new(3, Knobs::row(1), 1);
+    let b = ballot(0, 0);
+    let (c, on) = (
+        CommandId(Digest32([0x6c; 32])),
+        CommandId(Digest32([0x6d; 32])),
+    );
+    let facts = Digest32([0x01; 32]);
+    let record = |phase| {
+        let record = CommandRecord {
+            phase,
+            deps: vec![on],
+            keys: Vec::new(),
+            payload: Some(facts),
+            paths: Vec::new(),
+            synced_seq: None,
+            path: Digest32([0x02; 32]),
+        };
+        coord_consensus::dependency_update(b.epoch, &c, &record).unwrap()
+    };
+    let proposal = coord_consensus::ProposalRecordV1 {
+        ballot: b,
+        seqnum: 1,
+        deps: vec![on],
+        path: Digest32([0x02; 32]),
+    };
+    let proposed = coord_consensus::proposal_update(b.epoch, &c, &proposal).unwrap();
+    let batches = [
+        vec![record(Phase::PreAccept), proposed],
+        vec![record(Phase::Accept)],
+    ];
+    let votes = |sim: &Sim| {
+        let set = sim.votes_cast.get(&(0, r(0), c, facts));
+        set.map(|set| (set.proposal().is_some(), set.adopted_by(&r(0))))
+    };
+    let expected = [Some((true, false)), Some((true, true))];
+    for (k, updates) in batches.into_iter().enumerate() {
+        let before = votes(&sim);
+        let barrier = BarrierId {
+            node_generation: ReplicaIncarnation::new(1).unwrap(),
+            boot_id: BootId([9; 16]),
+            sequence: k as u64 + 1,
+        };
+        sim.handle(
+            0,
+            vec![Effect::Persist(coord_core::effect::PersistBatch {
+                barrier,
+                base: None,
+                updates,
+            })],
+        );
+        assert_eq!(votes(&sim), before, "batch {k} is only submitted");
+        while !sim.nodes[0].journal.is_empty() {
+            sim.complete(0);
+        }
+        assert_eq!(votes(&sim), expected[k], "batch {k} is durable");
+    }
+}
+
 /// What `in_one_order` asks: a chain fits, with a command proposed again
 /// anywhere in it, and two entries that neither waits on the other don't.
 #[test]
 fn a_selection_fits_in_one_order_only_as_a_chain() {
     let c = |i: u8| CommandId(Digest32([i; 32]));
-    let fits = |entries: &[(u8, &[u8])], again: &[u8], executed: &[u8]| {
+    let selects = |entries: &[(u8, &[u8])], again: &[u8]| {
         let entry = |(i, deps): &(u8, &[u8])| SyncEntry {
             command: c(*i),
             phase: coord_consensus::Phase::Accept,
@@ -8058,14 +8141,17 @@ fn a_selection_fits_in_one_order_only_as_a_chain() {
             seqnum: 0,
             admission: None,
         };
-        let decision = SyncDecision {
+        SyncDecision {
             ballot: ballot(2, 1),
             source_ballot: ballot(1, 0),
             entries: entries.iter().map(|e| (c(e.0), entry(e))).collect(),
             reproposed: again.iter().map(|i| c(*i)).collect(),
             counted: BTreeMap::new(),
             nothing: BTreeSet::new(),
-        };
+        }
+    };
+    let fits = |entries: &[(u8, &[u8])], again: &[u8], executed: &[u8]| {
+        let decision = selects(entries, again);
         // Each after the one before it.
         let after: Vec<BTreeSet<CommandId>> = (0..executed.len())
             .map(|k| executed[..k].last().map(|i| c(*i)).into_iter().collect())
@@ -8073,6 +8159,19 @@ fn a_selection_fits_in_one_order_only_as_a_chain() {
         let ran: Vec<_> = executed.iter().map(|i| c(*i)).zip(&after).collect();
         in_one_order(&decision, &ran)
     };
+    // What it executed is in one order itself, each command once.
+    let none = |ran: &[(u8, &[u8])]| {
+        let deps: Vec<BTreeSet<CommandId>> = ran
+            .iter()
+            .map(|(_, deps)| deps.iter().map(|d| c(*d)).collect())
+            .collect();
+        let ran: Vec<_> = ran.iter().map(|(i, _)| c(*i)).zip(&deps).collect();
+        in_one_order(&selects(&[], &[]), &ran)
+    };
+    assert!(none(&[(8, &[]), (9, &[8])]));
+    assert!(!none(&[(8, &[9]), (9, &[8])]));
+    assert!(!none(&[(8, &[]), (9, &[])]));
+    assert!(!none(&[(8, &[]), (9, &[8]), (8, &[9])]));
     assert!(fits(&[], &[], &[]));
     assert!(fits(&[(1, &[9]), (2, &[1]), (3, &[2])], &[], &[9]));
     assert!(fits(&[(1, &[9]), (2, &[1, 5]), (3, &[2])], &[5], &[9]));
