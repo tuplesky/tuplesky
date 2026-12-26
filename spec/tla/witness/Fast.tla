@@ -988,10 +988,8 @@ ReproposalEarly ==
        St("Install",2,2,0), St("Accept",2,2,1) >>
 \* @type: Seq({a: Str, v: Int, w: Int, b: Int, c: Int, q: Set(Int)});
 ReproposalActive ==
-    << St("Propose",0,0,1), St("PreAccept",2,0,1), St("Accept",2,0,1),
-       Camp(1,1,{0,1}), St("Install",1,1,0), Camp(2,2,{1,2}),
-       St("Install",2,2,0), St("Install",1,2,0),
-       St("Accept",1,2,1), St("Accept",2,2,1) >>
+    SubSeq(ReproposalEarly, 1, 7)
+    \o << St("Install",2,2,0), St("Accept",1,2,1), St("Accept",2,2,1) >>
 ReproposalEarlyWaits == step <= 8
 ReproposalActiveEnd == Done => rpath[1][1] = DEMOTED /\ rpath[2][1] = DEMOTED
 
