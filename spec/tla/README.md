@@ -280,8 +280,8 @@ for the bounds; Apalache 0.63.0). CI's runner has 4 cores too.
 | Witnesses: seeds 507 and 2564 (rule off and on), #312's case under each candidate (11 TLC runs) | pr | as expected | 13 to 16 each | 1 to 2 s each |
 | Regressions: a late report's release, the record case with three commands (rule off and on), a restart between a late report and its install (`restart-cut`) | pr | holds | 8 / 20 / 22 | 1 s each |
 | The code's anchors: a first proposal naming two (`two-tails-on`, `-off`), taken at activation (`late-anchor`), and the residual's start past the bound (`forgotten-anchor`) | pr | holds | 15 / 15 / 17 | 1 s each |
-| Seed 507's shape, Apalache to length 15 (check off / on) | pr | violates `Safety` / holds | | 412 s for off locally with tasks d148 to d151 (342 s before them; on CI before them 319 s / 489 s), limit 15 min |
-| Seed 2564's shape, Apalache to length 13 (check off / on) | pr | violates `Safety` / holds | | 359 s for on locally with tasks d148 to d151 (on CI before them 314 s / 304 s), limit 15 min |
+| Seed 507's shape, Apalache to length 15 (check off / on) | pr | violates `Safety` / holds | | 624 s / 454 s on CI (full run, Dec 26; 319 s / 489 s before tasks d148 to d151), limit 15 min |
+| Seed 2564's shape, Apalache to length 13 (check off / on) | pr | violates `Safety` / holds | | 477 s / 573 s on CI (full run, Dec 26; 314 s / 304 s before), limit 15 min |
 | `find507`: task-d125 off, ballots 0-2, 14 steps | pr | violates `Safety` (507's shape, found unaided) | 0.68M when found | 16 s |
 | `deep`: task-d125 on, rule off, ballots 0-2, 14 steps | pr | holds (`Safety`, `Progress`) | 4.26M | 316 s |
 | `deep-rule`: as `deep`, rule on | weekly (pr until #424: it reaches exactly `deep`'s states, and the PR set outgrew its 45 min) | holds | 4.26M | 296 s |
@@ -298,9 +298,9 @@ for the bounds; Apalache 0.63.0). CI's runner has 4 cores too.
 | `find-pf`: `fast`'s bound with the possible-fast rule off (`FixesOff` {"pf"}) | pr | violates `Safety` (a fast decision re-proposed, found unaided) | 494 when found | 2 s |
 | Scripts for the code fixes after task-d142: a re-proposal under the leader's own record's path (`reproposal-path`), task-d148's client retry with the path check gone (`d148-on`) and kept (`d148-off`, `FixesOff` {"d148"}), a re-proposal delivered after its leader moved to a later ballot (`reproposal-late`), a re-proposal's first acceptance waiting for its leader's activation (`reproposal-early`, which stops there) and taking the demoted path after it (`reproposal-active`), and task-d150's fast vote held while a Sync entry waits, with the demoted path (`d150-on`), and cast (`d150-off`) | pr | `reproposal-path`, `reproposal-late`, `reproposal-active` and `d148-on` run to their end (`reproposal-early` stops where it waits); `d148-off` violates `Safety`; `d150-off` violates `D150Vote` | 7 to 63 | 1 s each |
 | Fast-path scripts: a fast decision kept (`fast-kept`) and lost without the rule (`fast-lost`), two pre-acceptances out of order adopted in the member's order (`fast-reordered`); Astra's round 1 on #432: a kept pre-acceptance demoted (`pre-demoted`), an empty takeover (`empty-takeover`), a fast decision committed only where adopted (`fast-commit-adopted`), a duplicate synchronization (`duplicate-sync`) | pr | violates `Safety` for `fast-lost`; the others run to their end | 5 to 10 | 1 s each |
-| `find-d71`: `fast`'s bound with task-d71's two exceptions to the order check off (`FixesOff` {"d71"}) | weekly | holds | re-measuring (742,643 before task-d148's client retry) | 192 s |
-| `find-d78`: `fast`'s bound with task-d78's stop at a COMMIT entry off, and task-d148's path check back, which holds that walk (`FixesOff` {"d78", "d148"}) | weekly | holds | re-measuring (742,643 before task-d148) | 206 s |
-| `find-d123`: `fast`'s bound with task-d123's walk through an acceptance off, and task-d148's path check back (`FixesOff` {"d123", "d148"}) | weekly | holds | re-measuring (742,643 before task-d148) | 201 s |
+| `find-d71`: `fast`'s bound with task-d71's two exceptions to the order check off (`FixesOff` {"d71"}) | weekly | holds | 786,472 (742,643 before task-d148's client retry and the re-proposal's wait for its leader) | 361 s on CI (full run, Dec 26) |
+| `find-d78`: `fast`'s bound with task-d78's stop at a COMMIT entry off, and task-d148's path check back, which holds that walk (`FixesOff` {"d78", "d148"}) | weekly | holds | 786,472 (742,643 before task-d148) | 574 s on CI (full run, Dec 26) |
+| `find-d123`: `fast`'s bound with task-d123's walk through an acceptance off, and task-d148's path check back (`FixesOff` {"d123", "d148"}) | weekly | holds | 786,472 (742,643 before task-d148) | 294 s on CI (full run, Dec 26) |
 | `d34-off`, `d34-on`: task-d34's part 2 (seed 2/3/6), fix off and on | pr | violates `Safety`; runs to its end (`NotDone`) | 12; 11 | 2 s each |
 | `mexp-d78-off`, `mexp-d78-on`: the member's walk at a COMMIT entry (seed 4/3/720's shape) with task-d78 off and on | pr | holds (the walk reads `{e}` off, stops on) | 1 | 1 s each |
 | `d71-cases-on`, `d71-cases-off`: the order check on seeds 5/3/822's and 14/3/11's report shapes (four commands, the rule alone) with task-d71's exceptions on and off | pr | holds (the candidate kept on, dropped off; 14/3/11 executed the other way dropped either way) | 1 | 1 s each |
@@ -319,18 +319,18 @@ for the bounds; Apalache 0.63.0). CI's runner has 4 cores too.
 | `three-rule`: as `three`, rule on | weekly | holds | 23.13M | 8,394 s on CI (full run, Dec 25) |
 | `three-tails`: as `three`, with the code's anchors | weekly | holds | 23.74M | 6,177 s on CI (full run, Dec 25) |
 | `find-forgotten-anchor`: `three-tails`'s bound, for an acceptance naming two anchors at a voter that forgot one | weekly | violates `NoForgottenAnchor` (at the first successor past the 13-step bound, which TLC checks but does not expand) | 23.58M when found | 1,796 s on CI (full run, Dec 25) |
-| `installer`: the installer-side rule alone (task-d125 off), 14 steps, with `InstallWaitServed` and `LeaderNeverWaits` | weekly | holds | 4.26M | 260 s |
-| `installer-catchup`: the rule as built (task-d147), with task-d125's check, a restart and catch-up, 14 steps | weekly | holds | 13.20M | 2,358 s on CI (full run, Dec 25) |
+| `installer`: the installer-side rule alone (task-d125 off), 14 steps, with `InstallWaitServed` and `LeaderNeverWaits` | weekly | holds | 4.26M (unchanged with task-d149) | 1,345 s on CI (full run, Dec 26) |
+| `installer-catchup`: the rule as built (task-d147), with task-d125's check, a restart and catch-up, 14 steps | weekly | holds | 13.20M (unchanged with task-d149) | 3,916 s on CI (full run, Dec 26) |
 | `w`: W alone (task-d125 off), 14 steps | weekly | holds | 4.24M | 299 s |
 | `find-d33`: `deep` with catch-up, refused campaigns counted and task-d33's overlay off, with `NoIncompatible` | weekly | holds (6.08M with the overlay on) | 6.08M | 542 s on CI (full run, Dec 25) |
 | `storage-deep`: as `storage`, 13 steps | weekly | holds | 9.76M | 1,602 s on CI (full run, Dec 25) |
 | `storage-catchup`: as `storage`, with catch-up, 13 steps | weekly | holds | 12.62M (11.19M before task-d135 step 2; 18.44M before a page carried only the donor's durable prefix, #430) | 3,445 s on CI (full run, Dec 25) |
 | `storage-five`: `Env` {storage, early} at five voters (every follower gets early copies), ballots 0-1, a crash, 11 steps | weekly | holds | 4.09M | 1,178 s on CI (full run, Dec 25) |
 | `bag-storage`: `Env` {storage, bag}, with catch-up, a crash, ballots 0-2, 14 steps | weekly | holds | 8.27M (7.59M before task-d135 step 2; 13.62M before a page carried only the donor's durable prefix, #430) | 1,442 s on CI (full run, Dec 25) |
-| `fast-deep`: as `fast`, 12 steps | weekly | holds | 1.73M | 437 s |
-| `fast-restarts`: as `fast`, with a restart | weekly | holds | 2.67M | 1,167 s on CI (full run, Dec 25) |
-| `fast-storage`: `Env` {fast, storage}, with catch-up and a crash | weekly | holds | 0.43M (2.04M before #456: a held proposal batch takes a step of the depth to be durable) | 177 s on CI (full run, Dec 25) |
-| `fast-payload`: `Env` {fast, payload} | weekly | holds | 7.00M | 2,015 s on CI (full run, Dec 25) |
+| `fast-deep`: as `fast`, 12 steps | weekly | holds | 1.83M (1.73M before task-d148) | 910 s on CI (full run, Dec 26) |
+| `fast-restarts`: as `fast`, with a restart | weekly | holds | 2.76M (2.67M before task-d148) | 2,185 s on CI (full run, Dec 26) |
+| `fast-storage`: `Env` {fast, storage}, with catch-up and a crash | weekly | holds | 0.47M (0.43M before task-d148; 2.04M before #456: a held proposal batch takes a step of the depth to be durable) | 165 s on CI (full run, Dec 26) |
+| `fast-payload`: `Env` {fast, payload} | weekly | holds | 6.58M (7.00M before task-d148 and the re-proposal's wait) | 3,098 s on CI (full run, Dec 26) |
 | `reads-deep`: as `reads`, 13 steps | weekly | holds | 6.72M | 789 s |
 
 The runs with task-d121's rule on reach exactly the states the runs with it
