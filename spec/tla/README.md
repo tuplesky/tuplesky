@@ -280,8 +280,8 @@ for the bounds; Apalache 0.63.0). CI's runner has 4 cores too.
 | Witnesses: seeds 507 and 2564 (rule off and on), #312's case under each candidate (11 TLC runs) | pr | as expected | 13 to 16 each | 1 to 2 s each |
 | Regressions: a late report's release, the record case with three commands (rule off and on), a restart between a late report and its install (`restart-cut`) | pr | holds | 8 / 20 / 22 | 1 s each |
 | The code's anchors: a first proposal naming two (`two-tails-on`, `-off`), taken at activation (`late-anchor`), and the residual's start past the bound (`forgotten-anchor`) | pr | holds | 15 / 15 / 17 | 1 s each |
-| Seed 507's shape, Apalache to length 15 (check off / on) | pr | violates `Safety` / holds | | 222 s / 291 s (97 / 123 before task-d33's overlay and `Env`) |
-| Seed 2564's shape, Apalache to length 13 (check off / on) | pr | violates `Safety` / holds | | 179 s / 231 s (70 / 89 before) |
+| Seed 507's shape, Apalache to length 15 (check off / on) | pr | violates `Safety` / holds | | 412 s for off locally with tasks d148 to d151 (342 s before them; on CI before them 319 s / 489 s), limit 15 min |
+| Seed 2564's shape, Apalache to length 13 (check off / on) | pr | violates `Safety` / holds | | 359 s for on locally with tasks d148 to d151 (on CI before them 314 s / 304 s), limit 15 min |
 | `find507`: task-d125 off, ballots 0-2, 14 steps | pr | violates `Safety` (507's shape, found unaided) | 0.68M when found | 16 s |
 | `deep`: task-d125 on, rule off, ballots 0-2, 14 steps | pr | holds (`Safety`, `Progress`) | 4.26M | 316 s |
 | `deep-rule`: as `deep`, rule on | weekly (pr until #424: it reaches exactly `deep`'s states, and the PR set outgrew its 45 min) | holds | 4.26M | 296 s |

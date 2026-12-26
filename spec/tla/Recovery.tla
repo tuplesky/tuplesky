@@ -1285,9 +1285,7 @@ CarriedCommit(s, Q, cand, c) ==
 \* entry otherwise it stays an acceptance.
 ExecAlike(s, Q, cand, c) ==
     /\ c \in ExecSet(cand)
-    /\ \/ AccSrc(s, Q, c) = {}
-       \/ ~Fix("d151")
-       \/ row[cand][c] = SDeps(s, CHOOSE v \in AccSrc(s, Q, c) : TRUE, c)
+    /\ Fix("d151") => \A v \in AccSrc(s, Q, c) : row[cand][c] = SDeps(s, v, c)
 
 SelKind0(s, Q, cand, c) ==
     IF \/ ComSrc(s, Q, c) # {}
