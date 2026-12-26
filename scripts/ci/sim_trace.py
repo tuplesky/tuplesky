@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
 import shutil
 import subprocess
@@ -38,6 +39,10 @@ SPEC = ROOT / "spec" / "tla"
 PHASES = {"PreAccept": 1, "Accept": 2, "Commit": 3}
 # The model's unrolled walks (Recovery.tla's KBound).
 MAX_COMMANDS = 4
+# An acceptance can wait for its batch only at a voter that crashes within
+# this many simulator steps: a batch is durable long before the voter's next
+# crash otherwise, and each acceptance that may wait multiplies the search.
+PENDING_STEPS = int(os.environ.get("SIM_TRACE_PENDING_STEPS", "20"))
 
 
 class Unsupported(Exception):
@@ -74,6 +79,9 @@ class Trace:
         self.crashes = [tuple(crashed)]
         # The voters down on each line: crashed before it, not booted yet.
         self.down = [()]
+        # Each crash: after which line (counted from 1), whose, and its
+        # simulator step.
+        self.crash_lines: list[tuple[int, int, int]] = []
         self.max_ballot = 0
         empty = {"p": 0, "y": 0, "x": (), "d": 0, "r": frozenset()}
         state = [dict(empty) for _ in range(self.n)]
@@ -90,6 +98,7 @@ class Trace:
             v, _, what = line["e"].partition(" ")
             if what == "crash":
                 down[int(v)] += 1
+                self.crash_lines.append((len(self.obs), int(v), int(line["s"])))
                 continue
             if what == "boot":
                 v = int(v)
@@ -123,6 +132,10 @@ class Trace:
         self.events.append(f'{line["s"]} {line["e"]}')
         self.crashes.append(tuple(crashed))
         self.down.append(tuple(u for u in range(self.n) if down[u]))
+
+    def step(self, i: int) -> int:
+        """The simulator step of line i (0: the start)."""
+        return 0 if i == 0 else int(self.events[i].split(" ", 1)[0])
 
     def cmd(self, c: str) -> int:
         return self.ids[c]
@@ -204,7 +217,8 @@ def steps(trace: Trace, hidden: int) -> list[str]:
             f"[v |-> {tla_set(map(str, sorted(voters)))}, c |-> {tla_set(map(str, sorted(cmds)))}, "
             f"b |-> {tla_set(map(str, sorted(ballots)))}, h |-> {min(moved + 2, hidden) + restarts}, "
             f"r |-> {tla_counts(trace.crashes[i + 1])}, d |-> {tla_set(map(str, trace.down[i]))}, "
-            f"s |-> {tla_counts(trace.crashes[i])}]"
+            f"s |-> {tla_counts(trace.crashes[i])}, "
+            f"k |-> {tla_set(str(v) for v in sorted({v for at, v, s in trace.crash_lines if at > i and s - trace.step(i + 1) <= PENDING_STEPS}))}]"
         )
     return out
 
@@ -212,7 +226,8 @@ def steps(trace: Trace, hidden: int) -> list[str]:
 def write_run(trace: Trace, work: Path, hidden: int) -> None:
     body = ",\n    ".join(tla_obs(o) for o in trace.obs)
     zero = tla_counts((0,) * trace.n)
-    moves = ",\n    ".join(steps(trace, hidden)) or f"[v |-> {{}}, c |-> {{}}, b |-> {{}}, h |-> 0, r |-> {zero}]"
+    moves = ",\n    ".join(steps(trace, hidden)) or (
+        f"[v |-> {{}}, c |-> {{}}, b |-> {{}}, h |-> 0, r |-> {zero}, d |-> {{}}, s |-> {zero}, k |-> {{}}]")
     (work / "TraceRun.tla").write_text(
         "------------------------------- MODULE TraceRun -------------------------------\n"
         "EXTENDS TraceCheck\n\n"
@@ -237,11 +252,13 @@ def write_run(trace: Trace, work: Path, hidden: int) -> None:
         "    OwnLabel = FALSE\n"
         "    CodeTails = TRUE\n"
         "    FixesOff = {}\n"
-        '    Env = {"fast", "bag", "storage", "payload"}\n'
+        f'    Env = {{"fast", "bag", "storage", "payload"{', "early"' if head.get("early") else ""}}}\n'
         "    Trace <- TheTrace\n"
+        "    Pends <- TracePends\n"
         "    Steps <- TheSteps\n"
         "INIT TraceInit\n"
         "NEXT TraceNext\n"
+        "VIEW TraceView\n"
         "INVARIANT Unchecked\n"
         "CONSTRAINT Furthest\n"
     )

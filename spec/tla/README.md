@@ -289,11 +289,11 @@ for the bounds; Apalache 0.63.0). CI's runner has 4 cores too.
 | `storage`: `Env` {storage, early}, task-d125 on, a crash, ballots 0-2, 12 steps | pr | holds | 3.87M | 1,012 s on CI (full run, Dec 25) |
 | `find-hold`: `storage` with task-d98's commit hold off | pr | violates `ExecutedDecided` (found unaided) | 0.01M when found | 2 s |
 | `bag`: `Env` {bag}, task-d125 on, ballots 0-2, 14 steps (a campaign takes a step for each promise and one to select) | pr | holds | 2.20M | 171 s |
-| Bag scripts: a selection reading a report older than its reporter (`stale-report`) or as sent where its reporter's live record differs (`saved-report`), a promise whose report it never reads (`lost-report`), a candidate's crash before its selection (`crashed-candidate`), also owing its own report, with the fast path, storage and reports owed (`crashed-candidate-owing`), a page its donor never served because a crash took the undurable execution (`stale-page`) and one it served after a durable execution and a crash (`durable-page`) | pr | holds | 4 to 10 | 1 to 2 s each |
+| Bag scripts: a selection reading a report older than its reporter (`stale-report`) or as sent where its reporter's live record differs (`saved-report`), a promise whose report it never reads (`lost-report`), a candidate's crash before its selection (`crashed-candidate`), also owing its own report, with the fast path, storage and reports owed (`crashed-candidate-owing`), a page its donor never served because a crash took the undurable execution (`stale-page`) and one it served after a durable execution and a crash (`durable-page`), and a candidate carrying as committed a command it holds at COMMIT without having executed it (task-d77's carry, `committed-carry`), but keeping an eligible ACCEPT entry at the source as one (`committed-at-source`) | pr | holds | 4 to 19 | 1 to 2 s each |
 | `fast`: `Env` {fast}, task-d125 on, 2 commands, ballots 0-2, 11 steps | pr | holds (`Safety`, `Progress`) | 0.74M | 196 s |
 | `fast-bag`: `Env` {fast, bag}, task-d125 on, 2 commands, ballots 0-2, 12 steps | pr | holds | 0.78M | 175 s |
 | `fast-catchup`: as `fast`, with catch-up | pr | holds | 0.83M | 242 s |
-| Fast-path scripts for task-d135: a fast decision recovered from reports as sent (`fast-bag-kept`), a follower's and the leader's restart after it (`fast-restarted`), a voter that never saw it catching it up (`fast-caught-up`), and that catch-up crashed before its window batch was durable (`fast-caught-lost`) or after, with its execution lost twice (`fast-caught-kept`), and a window of two commands durable as one batch (`fast-window-shared`), with no second window before the first has run (`fast-window-split`), and with a COMMIT held in memory (`fast-window-live`); a Sync COMMIT entry installed and a crash before it runs (`sync-commit-kept`), with a second Sync between (`sync-commit-kept-twice`), and one over the voter's own commit whose execution a crash lost (`sync-commit-requeued`), and one over a commit held in memory, its row written before a crash (`sync-commit-written`) or not (`sync-commit-unwritten`), and executed after the install, the execution lost (`sync-commit-executed`), and written because a later campaign counted the voter's report (`sync-commit-reported`) | pr | run to their end | 6 to 22 | 1 s each |
+| Fast-path scripts for task-d135: a fast decision recovered from reports as sent (`fast-bag-kept`), a follower's and the leader's restart after it (`fast-restarted`), a voter that never saw it catching it up (`fast-caught-up`), and that catch-up crashed before its window batch was durable (`fast-caught-lost`) or after, with its execution lost twice (`fast-caught-kept`), and a window of two commands durable as one batch (`fast-window-shared`), with no second window before the first has run (`fast-window-split`), and with a COMMIT held in memory (`fast-window-live`); a Sync COMMIT entry installed and a crash before it runs (`sync-commit-kept`), with a second Sync between (`sync-commit-kept-twice`), and one over the voter's own commit whose execution a crash lost (`sync-commit-requeued`), and one over a commit held in memory, its row written before a crash (`sync-commit-written`) or not (`sync-commit-unwritten`), and executed after the install, the execution lost (`sync-commit-executed`), and written because a later campaign counted the voter's report (`sync-commit-reported`); a report that waits for the acceptance it names to be durable (`reported-unacked`, which stops before the campaign, and `reported-acked`, whose crash keeps it), and the leader's proposal batch durable at PRE-ACCEPT over a lagging prerequisite (`proposal-durable`) but not on an empty key, where it carries the acceptance (`proposal-guarded`, which stops there); a batch durable only after its dependency's (`batch-order`, which stops there, and `batch-order-acked`, whose crash keeps both), and a proposal batch durable at PRE-ACCEPT behind the Sync row queued before it, at once (`immediate-row`) or completed later (`pending-row`); a fast decision waiting for the leader's proposal batch (`fast-own-held`, which stops there, and `fast-own-durable`); an execution group, a window and an acceptance in one journal (`exec-durable-waits`, `window-waits-other` and `adoption-waits-window`, which stop there, `exec-keeps-adoption`, `exec-then-adoption` and `adoption-after-window`) and a report waiting for an open window (`report-waits-window`, which stops there, and `report-after-window`); a sealed window (`window-sealed`, which stops there), an acceptance under a lost window kept (`lost-window-keeps-adoption`), and batches written at once waiting for an execution before them (`immediate-waits`, which stops there, and `immediate-after-durable`); and a later acceptance of a dependency waiting for the proposal batch submitted before it (`fifo-later`, which stops there, `fifo-first` and `fifo-both`); a lagging proposal's acceptance waiting for its proposal batch (`lag-accept-early`, which stops there, and `lag-accept`); and an acceptance pending under a catch-up window ahead of a later one (`caught-fifo-waits`, which stops there, `caught-fifo-lost` and `caught-fifo-kept`); the leader's proposal batch carrying its acceptance where the guard passed, under a catch-up window (`caught-proposal`) and before a kept execution (`held-accept-kept`), and only the proposal where the guard failed (`caught-lagging`); and an install waiting for the batches pending when the voter promised under "payload" (`install-flushed`, which stops there with the batch able to complete), and no promise between the leader's proposal and its acceptance (`promise-waits`, which stops there) | pr | run to their end (`reported-unacked`, `proposal-guarded`, `batch-order`, `fifo-later`, `lag-accept-early`, `caught-fifo-waits`, `fast-own-held`, `exec-durable-waits`, `window-waits-other`, `adoption-waits-window`, `report-waits-window`, `window-sealed`, `immediate-waits`, `install-flushed` and `promise-waits` stop where they wait) | 4 to 22 | 1 s each |
 | A new leader's first re-proposal and an entry waiting for it, on the selections themselves: one entry alone, and `activation.rs`'s four commands (`waiting-anchor`) | pr | holds | 0 | 1 s |
 | `find-pf`: `fast`'s bound with the possible-fast rule off (`FixesOff` {"pf"}) | pr | violates `Safety` (a fast decision re-proposed, found unaided) | 599 when found | 1 s |
 | Fast-path scripts: a fast decision kept (`fast-kept`) and lost without the rule (`fast-lost`), two pre-acceptances out of order adopted in the member's order (`fast-reordered`); Astra's round 1 on #432: a kept pre-acceptance demoted (`pre-demoted`), an empty takeover (`empty-takeover`), a fast decision committed only where adopted (`fast-commit-adopted`), a duplicate synchronization (`duplicate-sync`) | pr | violates `Safety` for `fast-lost`; the others run to their end | 5 to 10 | 1 s each |
@@ -328,7 +328,7 @@ for the bounds; Apalache 0.63.0). CI's runner has 4 cores too.
 | `bag-storage`: `Env` {storage, bag}, with catch-up, a crash, ballots 0-2, 14 steps | weekly | holds | 8.27M (7.59M before task-d135 step 2; 13.62M before a page carried only the donor's durable prefix, #430) | 1,442 s on CI (full run, Dec 25) |
 | `fast-deep`: as `fast`, 12 steps | weekly | holds | 1.73M | 437 s |
 | `fast-restarts`: as `fast`, with a restart | weekly | holds | 2.67M | 1,167 s on CI (full run, Dec 25) |
-| `fast-storage`: `Env` {fast, storage}, with catch-up and a crash | weekly | holds | 2.04M | 1,211 s on CI (full run, Dec 25) |
+| `fast-storage`: `Env` {fast, storage}, with catch-up and a crash | weekly | holds | 0.43M (2.04M before #456: a held proposal batch takes a step of the depth to be durable) | 177 s on CI (full run, Dec 25) |
 | `fast-payload`: `Env` {fast, payload} | weekly | holds | 7.00M | 2,015 s on CI (full run, Dec 25) |
 | `reads-deep`: as `reads`, 13 steps | weekly | holds | 6.72M | 789 s |
 
@@ -768,6 +768,118 @@ once the Sync's row is durable, where the model installs it in one step,
 so a trace shows a follower's synchronized ballot only from then
 (`synced_selection`). Each refusal so far was a gap in the model, closed
 above.
+
+Step 3 (rows 18, 22 and 23). With `"fast"` and storage, an acceptance is
+durable only with its batch: the voter holds it in memory until then, its
+acknowledgement does not count (`accepted`), and a crash takes it back to
+the record before (`unack`, `AcceptDurable`). That covers the leader's
+own proposal, which it holds from its pre-acceptance on, and a follower's
+acceptance (row 22's crash of every voter, in task-d89's window). An
+execution a crash keeps was written after the acceptance, so the
+acceptance under it is durable. The leader's proposal batch carries its
+acceptance when the guard passes as the proposal is built; where a
+prerequisite lags (`lag`) it holds the record at PRE-ACCEPT alone, can be
+durable so, and then releases the proposal's sends and early readiness
+(`pdone`) before the leader's acceptance counts. A report waits until
+no acceptance of its voter is in memory only (`Flushed`), as
+`deliver_due_report` waits for the batches its cut names (Astra on #456).
+The journal is FIFO: a voter's batch is durable only after every batch
+it submitted before (`after`; Astra on #456, round 4). The leader adopts
+a lagging proposal only once its proposal batch is durable, in a batch of
+its own, and an acceptance pending when catch-up installs its command
+keeps its place ahead of the window's batch (`win`): once it is durable a
+lost window goes back to it (Astra on #456, round 5). Catch-up windows
+and execution groups share that journal: each records what was submitted
+before it (a window its pending acceptances and the executions then,
+`xpos`; an acceptance whether a window was open, `aw`, and the
+executions then), is durable only after those, and a crash that keeps an
+execution group keeps every acceptance and window submitted before it. A
+report also waits for an open window (`Flushed`; Astra on #456, round 6).
+A window's batch is assembled before it is submitted, so catch-up adds
+nothing to it once the voter submitted anything after it
+(`WindowSealed`); an acceptance under a lost window, submitted before a
+kept execution group, comes back accepted; and a voter the trace check
+takes as writing at once still holds a batch while anything submitted
+before it is pending (`EarlierPending`; Astra on #456, round 7). A proposal batch durable
+at PRE-ACCEPT at once writes the Sync rows queued before it, as one that
+completes later does (`WriteQueued`; Astra on #456, round 3). The
+leader's own fast vote is its reply, which waits for its proposal batch,
+so a fast decision does too (the weekly `fast-storage` bound found one
+lost with a proposal held in memory; `fast-own-held`). A pending batch
+records whether it carries an acceptance (`unack.acc`). The leader's
+proposal batch does where its guard passed, since the leader accepts as
+it builds it: a catch-up window over it, or an execution group after it
+that a crash keeps, brings the command back at ACCEPT (`caught-proposal`,
+`held-accept-kept`; Astra on #456, round 8). Where the guard failed it is
+the proposal alone, and a lost window goes back to PRE-ACCEPT
+(`caught-lagging`). A Sync installs
+only behind every batch written before it (`Flushed`, which a promise
+under "payload" does not wait for; `install-flushed`; Gemini on #456).
+When the guard passes, the model defers a higher promise until the
+leader has recorded its acceptance, since the code accepts as it builds
+the batch (`Building`, `promise-waits`; Astra on #456, round 9).
+Early send now runs with the fast path
+(rows 18 and 23), and a client presents a command again whose proposal
+every voter lost. The checker keeps the search small in two ways. Only a
+voter that crashes within `SIM_TRACE_PENDING_STEPS` simulator steps (20)
+of a line may hold an acceptance in memory on the way to it (`Pends`,
+`TracePends`): any other's batch is durable long before. And TLC tells
+states apart by `TraceView`, which drops a ballot's saved reports once
+no voter is at it and its candidate cannot promise it any more, its
+acknowledgements and fast decisions once no voter is at it or can still
+promise it late, and each voter's cuts but at its promise: no step reads
+them then, and without this the dead campaigns' copies doubled row 22's
+states with each line. A behaviour found is still one of the model; a
+view that merged too much could only refuse a trace that should pass.
+With these, all 18 rows' seed-1 traces validated on the model as step 3
+left it, in 3 s to 4 min each; `traces.toml` names the seeds checked now.
+
+A trace names whether each record holds its payload, and the checker does
+not read it: the model takes a record at COMMIT to hold one, as
+`OwnDecisions::executed` needs to carry it (`With`). The trace check
+alone does not establish that.
+
+The trace job (step 4, `scripts/ci/check_traces.py`, the `traces (TLA+)`
+jobs) runs this for every row of `traces.toml`: one seed each on a pull
+request, three on the weekly and manual full runs. The seeds are ones on
+which the row's faults fire at four commands, and the job checks the
+run's counters for them (`fired`) as the faults stopped, since healing
+restarts every node, and that it healed, beside the trace being a
+behaviour of the model. It then takes each guard `traces.toml`
+lists out of a machine, and the checker must refuse that trace: with the
+leader's slow quorum cut to its own acknowledgement
+(`slow-quorum-of-one`), row 22's seed-1 trace is refused at the leader's
+first commit.
+
+Not covered yet. Beyond seed 1, 65 traces of the rows' other seeds were
+tried (each with its faults fired, up to 8 to 10 min each), and 47
+validate; the table's weekly seeds are among those. The other 18, by
+where they stop:
+
+- At a voter's restart (10): rows 19 (seeds 2, 3, 7), 22 (13, 15, 21) and
+  23 (2, 4, 5, 6). The restart loses what the voter held in memory in a
+  way the model does not take back: a pre-acceptance not yet durable
+  (row 23 seed 2), or an acceptance held longer than the checker's
+  20-step window (row 19 seed 2: a wider window, or the trace's own
+  journal events as the only places an acceptance becomes durable, made
+  the search too large).
+- At a journal batch made durable (5): rows 9 (seed 4), 14 (3), 21 (3),
+  23 (3) and 24 (6), among them Syncs applied in a shape the model's
+  one-step install does not take.
+- No outcome within 8 min (3): rows 9 (seed 3), 10 (2) and 21 (2).
+
+Row 21's seed 1 joined them when the simulator's runs changed with
+task-d139's retry of a failed batch's adoption (#452, #454): voter 1
+restarts without a pre-acceptance it held in memory while a batch failed,
+which the model does not take back either. Row 21 now runs seed 4 on a
+pull request and seeds 4, 8 and 9 weekly. Row 19's seed 6 finds no
+outcome within 25 min on the model as #456's review rounds left it (nor
+on round 2's), stopping after line 65 of 86 at a journal batch made
+durable; row 19 runs seeds 1, 8 and 9 weekly.
+
+The two looked at closely (row 19 seed 2, row 23 seed 2) are gaps in
+the model or the checker; the others are not diagnosed yet, so any of
+them could still be a fault in the code.
 
 ### A wipe and the peer store (task-d134 step 2, part 6)
 

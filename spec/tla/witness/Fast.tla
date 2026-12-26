@@ -20,6 +20,7 @@ FastNext ==
          [] s.a = "Promise" -> Promise(s.v, s.w, s.b)
          [] s.a = "Select" -> Select(s.v, s.b, s.q)
          [] s.a = "Window" -> WindowDurable(s.v)
+         [] s.a = "Acked" -> AcceptDurable(s.v, s.b, s.c)
          [] OTHER -> Do(s)
     /\ step' = step + 1
 
@@ -286,8 +287,9 @@ CaughtAtEnd ==
 FastCaughtLost ==
     << St("Propose", 0, 0, 1),
        St("PreAccept", 1, 0, 1),
-       St("FastCommit", 0, 0, 1),
        St("Accept", 0, 0, 1),
+       St("Acked", 0, 0, 1),
+       St("FastCommit", 0, 0, 1),
        St("Commit", 0, 0, 1),
        St("Execute", 0, 0, 1),
        St("Durable", 0, 0, 0),
@@ -300,7 +302,7 @@ LostAtEnd ==
             /\ ktail[2] = {}
             /\ plog[2].synced = <<>>
 \* Execute waits for the window batch (`next_executable`).
-CaughtWaits == step = 9 => ~ENABLED Execute(2, 1)
+CaughtWaits == step = 10 => ~ENABLED Execute(2, 1)
 
 (***************************************************************************)
 (* The other crash point (Astra on #441): the window batch is durable and *)
@@ -314,8 +316,9 @@ CaughtWaits == step = 9 => ~ENABLED Execute(2, 1)
 FastCaughtKept ==
     << St("Propose", 0, 0, 1),
        St("PreAccept", 1, 0, 1),
-       St("FastCommit", 0, 0, 1),
        St("Accept", 0, 0, 1),
+       St("Acked", 0, 0, 1),
+       St("FastCommit", 0, 0, 1),
        St("Commit", 0, 0, 1),
        St("Execute", 0, 0, 1),
        St("Durable", 0, 0, 0),
@@ -343,17 +346,19 @@ RowKeptAtEnd ==
 FastWindowShared ==
     << St("Propose", 0, 0, 1),
        St("PreAccept", 1, 0, 1),
-       St("FastCommit", 0, 0, 1),
        St("Accept", 0, 0, 1),
+       St("Acked", 0, 0, 1),
+       St("FastCommit", 0, 0, 1),
        St("Commit", 0, 0, 1),
        St("Execute", 0, 0, 1),
+       St("Durable", 0, 0, 0),
        St("Propose", 0, 0, 2),
        St("PreAccept", 1, 0, 2),
-       St("FastCommit", 0, 0, 2),
        St("Accept", 0, 0, 2),
+       St("Acked", 0, 0, 2),
+       St("FastCommit", 0, 0, 2),
        St("Commit", 0, 0, 2),
        St("Execute", 0, 0, 2),
-       St("Durable", 0, 0, 0),
        St("Durable", 0, 0, 0),
        [a |-> "CatchUp", v |-> 2, w |-> 0, b |-> 0, c |-> 0, q |-> {}],
        [a |-> "CatchUp", v |-> 2, w |-> 0, b |-> 0, c |-> 0, q |-> {}],
@@ -361,7 +366,7 @@ FastWindowShared ==
        St("Execute", 2, 0, 1),
        St("Crash", 2, 0, 0) >>
 \* One step makes both rows durable: no second batch is left after it.
-OneBatch == step = 18 => ~cwin[2].open
+OneBatch == step = 20 => ~cwin[2].open
 BothKeptAtEnd ==
     Done => /\ exec[2] = <<>>
             /\ rec[2][1].ph = COM
@@ -372,26 +377,27 @@ BothKeptAtEnd ==
 \* the first install, a second window waits until command 1 has run, so
 \* no batch holds 2 alone while 1 is unexecuted.
 \* @type: Seq({a: Str, v: Int, w: Int, b: Int, c: Int, q: Set(Int)});
-FastWindowSplit == SubSeq(FastWindowShared, 1, 15) \o << St("Window", 2, 0, 0) >>
-SecondWaits == step = 17 => /\ ~ENABLED CatchUpStep(2, 0)
+FastWindowSplit == SubSeq(FastWindowShared, 1, 17) \o << St("Window", 2, 0, 0) >>
+SecondWaits == step = 19 => /\ ~ENABLED CatchUpStep(2, 0)
                              /\ ENABLED Execute(2, 1)
 
 (***************************************************************************)
 (* A COMMIT held in memory is written in the window too (Astra on #441,   *)
 (* round 4). As `FastWindowShared`, but node 2 pre-accepts, accepts and  *)
 (* commits command 1 itself first, and leaves it unexecuted. Catch-up     *)
-(* pulls 1 and 2 in one window, whose batch lands, and node 2 crashes     *)
+(* pulls 1 and 2 in one window, whose batch lands after the acceptance's *)
+(* (FIFO; Astra on #456, round 5), and node 2 crashes                      *)
 (* before running either: both rows come back at COMMIT (`BothKeptAtEnd`).*)
 (***************************************************************************)
 \* @type: Seq({a: Str, v: Int, w: Int, b: Int, c: Int, q: Set(Int)});
 FastWindowLive ==
     SubSeq(FastWindowShared, 1, 2)
     \o << St("PreAccept", 2, 0, 1) >>
-    \o SubSeq(FastWindowShared, 3, 4)
-    \o << St("Accept", 2, 0, 1) >>
-    \o SubSeq(FastWindowShared, 5, 5)
+    \o SubSeq(FastWindowShared, 3, 5)
+    \o << St("Accept", 2, 0, 1), St("Acked", 2, 0, 1) >>
+    \o SubSeq(FastWindowShared, 6, 6)
     \o << St("Commit", 2, 0, 1) >>
-    \o SubSeq(FastWindowShared, 6, 17)
+    \o SubSeq(FastWindowShared, 7, 19)
     \o << St("Crash", 2, 0, 0) >>
 
 (***************************************************************************)
@@ -407,7 +413,9 @@ SyncCommitKept ==
     << St("Propose", 0, 0, 1),
        St("PreAccept", 1, 0, 1),
        St("Accept", 0, 0, 1),
+       St("Acked", 0, 0, 1),
        St("Accept", 1, 0, 1),
+       St("Acked", 1, 0, 1),
        St("Commit", 1, 0, 1),
        Camp(1, 1, {1, 2}),
        St("Install", 2, 1, 0),
@@ -443,8 +451,11 @@ SyncCommitRequeued ==
        St("PreAccept", 1, 0, 1),
        St("PreAccept", 2, 0, 1),
        St("Accept", 0, 0, 1),
+       St("Acked", 0, 0, 1),
        St("Accept", 1, 0, 1),
+       St("Acked", 1, 0, 1),
        St("Accept", 2, 0, 1),
+       St("Acked", 2, 0, 1),
        St("Commit", 1, 0, 1),
        St("Commit", 2, 0, 1),
        St("Execute", 2, 0, 1),
@@ -466,7 +477,7 @@ SyncCommitRequeuedEnd ==
 (***************************************************************************)
 \* @type: Seq({a: Str, v: Int, w: Int, b: Int, c: Int, q: Set(Int)});
 SyncCommitInMemory ==
-    SubSeq(SyncCommitRequeued, 1, 8)
+    SubSeq(SyncCommitRequeued, 1, 11)
     \o << St("Execute", 1, 0, 1),
           Camp(1, 1, {1, 2}),
           St("Install", 2, 1, 0),
@@ -494,7 +505,7 @@ SyncCommitExecuted ==
 \* (`sync-commit-written`, `sync-commit-unwritten`).
 \* @type: Seq({a: Str, v: Int, w: Int, b: Int, c: Int, q: Set(Int)});
 SyncCommitReported ==
-    SubSeq(SyncCommitRequeued, 1, 8)
+    SubSeq(SyncCommitRequeued, 1, 11)
     \o << Camp(1, 1, {1, 2}),
           St("Install", 1, 1, 0),
           St("Install", 2, 1, 0),
@@ -527,5 +538,402 @@ AnchorCases ==
     /\ FirstLatest(1, {1, 3}, EdFour, {2, 4}) = {1}
     /\ ChainDeps({1}, {2, 4}, {1, 3}, EdFour, {2, 4}, 2) = {1}
     /\ ChainDeps({1}, {2, 4}, {1, 3}, EdFour, {2, 4}, 4) = {3}
+
+
+(***************************************************************************)
+(* A report waits for the batches before it (Astra on #456). Command 1 is *)
+(* accepted at b0 by nodes 0 and 1, node 1's acceptance still in memory.  *)
+(* Node 1 cannot report to its own campaign until that batch is durable   *)
+(* (`reported-unacked` stops before the campaign); once it is, the        *)
+(* report names 1 at ACCEPT and a crash after it keeps the acceptance      *)
+(* (`reported-acked`).                                                     *)
+(***************************************************************************)
+\* @type: Seq({a: Str, v: Int, w: Int, b: Int, c: Int, q: Set(Int)});
+ReportedUnacked ==
+    << St("Propose", 0, 0, 1),
+       St("PreAccept", 1, 0, 1),
+       St("Accept", 0, 0, 1),
+       St("Acked", 0, 0, 1),
+       St("Accept", 1, 0, 1),
+       Camp(1, 1, {1, 2}),
+       St("Crash", 1, 0, 0) >>
+\* @type: Seq({a: Str, v: Int, w: Int, b: Int, c: Int, q: Set(Int)});
+ReportedAcked ==
+    SubSeq(ReportedUnacked, 1, 5) \o << St("Acked", 1, 0, 1) >>
+    \o SubSeq(ReportedUnacked, 6, 7)
+ReportWaits == step = 6 => 1 \notin bound
+ReportedKept == Done => /\ kind[1][1] = K_ACC /\ rec[1][1].ph = ACC
+
+(***************************************************************************)
+(* The leader's proposal batch durable at PRE-ACCEPT, where a prerequisite *)
+(* lags (`leader.rs`'s paired proposal durability tests; Astra on #456,   *)
+(* rounds 1 and 2). Node 1 holds command 1's payload at PRE-ACCEPT from   *)
+(* b0, campaigns for b1, re-proposes 1 and proposes 2 over it: 2's guard  *)
+(* fails, so its batch holds it at PRE-ACCEPT alone. That batch is durable *)
+(* (its sends go) and node 1 crashes: 2 comes back at PRE-ACCEPT, and no  *)
+(* acceptance counts (`proposal-durable`). On an empty key the guard       *)
+(* passes and the batch carries the acceptance: there is no durable        *)
+(* PRE-ACCEPT to take (`proposal-guarded` stops there).                    *)
+(***************************************************************************)
+\* @type: Seq({a: Str, v: Int, w: Int, b: Int, c: Int, q: Set(Int)});
+ProposalDurable ==
+    << St("PreAccept", 1, 0, 1),
+       Camp(1, 1, {1, 2}),
+       St("Install", 1, 1, 0),
+       St("Propose", 1, 1, 2),
+       St("Acked", 1, 1, 2),
+       St("Crash", 1, 0, 0) >>
+ProposalKept ==
+    Done => /\ rec[1][2].ph = PRE /\ rec[1][2].bal = 1 /\ rec[1][2].deps = {1}
+            /\ accepted[1][2] = {} /\ 2 \in pdone[1]
+\* @type: Seq({a: Str, v: Int, w: Int, b: Int, c: Int, q: Set(Int)});
+ProposalGuarded ==
+    << St("Propose", 0, 0, 1),
+       St("Acked", 0, 0, 1),
+       St("Crash", 0, 0, 0) >>
+GuardedHeld == step = 2 => /\ rec[0][1].ph = PRE /\ unack[0][1].on /\ ~unack[0][1].lag
+                           /\ accepted[0][1] = {} /\ 1 \notin pdone[0]
+
+
+(***************************************************************************)
+(* The journal is FIFO (Astra on #456, round 3). Node 0 proposes and      *)
+(* accepts 1, then 2 over it, both guards passing. 2's batch cannot be    *)
+(* durable before 1's (`batch-order` stops there); once both are, a crash *)
+(* keeps both acceptances (`batch-order-acked`).                           *)
+(***************************************************************************)
+\* @type: Seq({a: Str, v: Int, w: Int, b: Int, c: Int, q: Set(Int)});
+BatchOrder ==
+    << St("Propose", 0, 0, 1),
+       St("Accept", 0, 0, 1),
+       St("Propose", 0, 0, 2),
+       St("Accept", 0, 0, 2),
+       St("Acked", 0, 0, 2),
+       St("Crash", 0, 0, 0) >>
+\* @type: Seq({a: Str, v: Int, w: Int, b: Int, c: Int, q: Set(Int)});
+BatchOrderAcked ==
+    SubSeq(BatchOrder, 1, 4) \o << St("Acked", 0, 0, 1) >> \o SubSeq(BatchOrder, 5, 6)
+BatchWaits == step = 5 => rec[0][1].ph = ACC /\ rec[0][2].ph = ACC /\ accepted[0][2] = {}
+BatchKept == Done => rec[0][1].ph = ACC /\ rec[0][2].ph = ACC
+
+(***************************************************************************)
+(* A proposal batch durable at PRE-ACCEPT is behind the Sync rows queued  *)
+(* before it, whether it completes later or at once (Astra on #456, round *)
+(* 3). Command 1 is committed at nodes 1 and 2 at b0; node 1 holds 2's    *)
+(* payload at PRE-ACCEPT, campaigns for b1 and installs its Sync, whose   *)
+(* COMMIT entry for 1 over its own unexecuted commit waits to be written. *)
+(* It proposes 3 over the re-proposed 2, so 3's guard fails, and 3's batch *)
+(* is durable at PRE-ACCEPT: 1's row is written before it, and node 1's   *)
+(* crash keeps 1 at COMMIT. `immediate-row` takes every batch as durable  *)
+(* at once (no voter holds one in memory, as a trace check does for a     *)
+(* voter that does not crash soon); `pending-row` completes each one.     *)
+(***************************************************************************)
+NoPends(v) == FALSE
+\* @type: Seq({a: Str, v: Int, w: Int, b: Int, c: Int, q: Set(Int)});
+ImmediateRow ==
+    << St("Propose", 0, 0, 1),
+       St("PreAccept", 1, 0, 1),
+       St("PreAccept", 2, 0, 1),
+       St("Accept", 0, 0, 1),
+       St("Accept", 1, 0, 1),
+       St("Accept", 2, 0, 1),
+       St("Commit", 1, 0, 1),
+       St("Commit", 2, 0, 1),
+       St("PreAccept", 1, 0, 2),
+       Camp(1, 1, {1, 2}),
+       St("Install", 1, 1, 0),
+       St("Propose", 1, 1, 3),
+       St("Crash", 1, 0, 0) >>
+\* @type: Seq({a: Str, v: Int, w: Int, b: Int, c: Int, q: Set(Int)});
+PendingRow ==
+    SubSeq(SyncCommitRequeued, 1, 11)
+    \o << St("PreAccept", 1, 0, 2),
+          Camp(1, 1, {1, 2}),
+          St("Install", 1, 1, 0),
+          St("Propose", 1, 1, 3),
+          St("Acked", 1, 1, 3),
+          St("Crash", 1, 0, 0) >>
+\* A script's Propose names no leader: node 0 may propose 3 at b0 instead,
+\* so both look at the run where node 1 proposed it at b1.
+ProposedAt1 == Done /\ rec[1][3].ph = PRE /\ rec[1][3].bal = 1
+RowBeforeProposal == ProposedAt1 => rec[1][1].ph = COM
+NotProposedAt1 == ~ProposedAt1
+
+
+(***************************************************************************)
+(* Batches complete in the order the voter submitted them, not by         *)
+(* dependency (Astra on #456, round 4). ProposalDurable's first five      *)
+(* steps leave node 1 with 2 at PRE-ACCEPT durable. It proposes 3 over 2  *)
+(* at b1 (a PRE-ACCEPT batch, the guard failing), installs 1's entry and  *)
+(* accepts 2: a new batch, after 3's. 2's cannot be durable first          *)
+(* (`fifo-later` stops there). With 3's durable a crash keeps both at     *)
+(* PRE-ACCEPT (`fifo-first`); with both, 2 at ACCEPT and 3 still there    *)
+(* (`fifo-both`). A script's Propose names no leader, so each looks at the *)
+(* run where node 1 proposed 3 at b1.                                      *)
+(***************************************************************************)
+\* @type: Seq({a: Str, v: Int, w: Int, b: Int, c: Int, q: Set(Int)});
+FifoBase ==
+    SubSeq(ProposalDurable, 1, 5)
+    \o << St("Propose", 1, 1, 3),
+          St("InstallEntry", 1, 1, 1),
+          St("Accept", 1, 1, 2) >>
+\* @type: Seq({a: Str, v: Int, w: Int, b: Int, c: Int, q: Set(Int)});
+FifoLater == FifoBase \o << St("Acked", 1, 1, 2), St("Crash", 1, 0, 0) >>
+\* @type: Seq({a: Str, v: Int, w: Int, b: Int, c: Int, q: Set(Int)});
+FifoFirst == FifoBase \o << St("Acked", 1, 1, 3), St("Crash", 1, 0, 0) >>
+\* @type: Seq({a: Str, v: Int, w: Int, b: Int, c: Int, q: Set(Int)});
+FifoBoth == FifoBase \o << St("Acked", 1, 1, 3), St("Acked", 1, 1, 2), St("Crash", 1, 0, 0) >>
+ThreeAt1 == Done /\ 3 \in propd[1]
+NotThreeAt1 == ~ThreeAt1
+FifoFirstKept == ThreeAt1 => rec[1][2].ph = PRE /\ rec[1][3].ph = PRE
+FifoBothKept == ThreeAt1 => rec[1][2].ph = ACC /\ rec[1][3].ph = PRE
+
+
+(***************************************************************************)
+(* The leader adopts a lagging proposal only once its proposal batch is   *)
+(* durable (`Proposals::unaccepted`; Astra on #456, round 5). FifoBase's  *)
+(* run with 2's proposal batch still pending at the acceptance: it waits  *)
+(* (`lag-accept-early` stops there, where the round-4 model went on and   *)
+(* its crash took 2 back to nothing); durable first, the acceptance is a  *)
+(* batch of its own behind 3's, and a crash once all are durable keeps 2  *)
+(* at ACCEPT and 3 (`lag-accept`).                                         *)
+(***************************************************************************)
+\* @type: Seq({a: Str, v: Int, w: Int, b: Int, c: Int, q: Set(Int)});
+LagAcceptEarly ==
+    SubSeq(ProposalDurable, 1, 4)
+    \o << St("Propose", 1, 1, 3),
+          St("InstallEntry", 1, 1, 1),
+          St("Accept", 1, 1, 2),
+          St("Crash", 1, 0, 0) >>
+\* @type: Seq({a: Str, v: Int, w: Int, b: Int, c: Int, q: Set(Int)});
+LagAccept ==
+    SubSeq(ProposalDurable, 1, 4)
+    \o << St("Propose", 1, 1, 3),
+          St("InstallEntry", 1, 1, 1),
+          St("Acked", 1, 1, 2),
+          St("Accept", 1, 1, 2),
+          St("Acked", 1, 1, 3),
+          St("Acked", 1, 1, 2),
+          St("Crash", 1, 0, 0) >>
+
+(***************************************************************************)
+(* An acceptance pending under a catch-up window keeps its place (Astra   *)
+(* on #456, round 5). FastCaughtLost's first eight steps make 1 durable at *)
+(* node 0; node 0 proposes and accepts 2, node 2 pre-accepts and accepts   *)
+(* both, then catches 1 up. 2's acceptance cannot be durable before 1's    *)
+(* (`caught-fifo-waits` stops there). A crash with neither durable takes   *)
+(* both back to PRE-ACCEPT (`caught-fifo-lost`); with both, 1 stays at     *)
+(* least at ACCEPT (`caught-fifo-kept`).                                    *)
+(***************************************************************************)
+\* @type: Seq({a: Str, v: Int, w: Int, b: Int, c: Int, q: Set(Int)});
+CaughtFifo ==
+    SubSeq(FastCaughtLost, 1, 8)
+    \o << St("Propose", 0, 0, 2),
+          St("Accept", 0, 0, 2),
+          St("Acked", 0, 0, 2),
+          St("PreAccept", 2, 0, 1),
+          St("PreAccept", 2, 0, 2),
+          St("Accept", 2, 0, 1),
+          St("Accept", 2, 0, 2),
+          [a |-> "CatchUp", v |-> 2, w |-> 0, b |-> 0, c |-> 0, q |-> {}] >>
+\* @type: Seq({a: Str, v: Int, w: Int, b: Int, c: Int, q: Set(Int)});
+CaughtFifoWaits == CaughtFifo \o << St("Acked", 2, 0, 2), St("Crash", 2, 0, 0) >>
+\* @type: Seq({a: Str, v: Int, w: Int, b: Int, c: Int, q: Set(Int)});
+CaughtFifoLost == CaughtFifo \o << St("Crash", 2, 0, 0) >>
+\* @type: Seq({a: Str, v: Int, w: Int, b: Int, c: Int, q: Set(Int)});
+CaughtFifoKept == CaughtFifo \o << St("Acked", 2, 0, 1), St("Acked", 2, 0, 2), St("Crash", 2, 0, 0) >>
+CaughtFifoLostEnd == Done => rec[2][1].ph = PRE /\ rec[2][2].ph = PRE
+CaughtFifoKeptEnd == Done => rec[2][1].ph >= ACC /\ rec[2][2].ph = ACC
+
+
+(***************************************************************************)
+(* With storage the leader's own fast vote is its reply, which waits for  *)
+(* its proposal batch: a fast decision on a proposal the leader holds in  *)
+(* memory would be lost with it (the weekly `fast-storage` bound found    *)
+(* that in 5 steps). `fast-own-held` stops before the decision;           *)
+(* `fast-own-durable` decides once the batch is durable.                   *)
+(***************************************************************************)
+\* @type: Seq({a: Str, v: Int, w: Int, b: Int, c: Int, q: Set(Int)});
+FastOwnHeld ==
+    << St("Propose", 0, 0, 1),
+       St("PreAccept", 1, 0, 1),
+       St("FastCommit", 0, 0, 1),
+       St("Crash", 0, 0, 0) >>
+\* @type: Seq({a: Str, v: Int, w: Int, b: Int, c: Int, q: Set(Int)});
+FastOwnDurable ==
+    << St("Propose", 0, 0, 1),
+       St("PreAccept", 1, 0, 1),
+       St("Accept", 0, 0, 1),
+       St("Acked", 0, 0, 1),
+       St("FastCommit", 0, 0, 1) >>
+FastOwnDecided == Done => 1 \in fastd[0]
+\* Accepted in memory, the batch pending: no decision yet (`tests/leader.rs`'s
+\* early-quorum regression; Astra on #456).
+FastOwnWaits == step = 4 => ~ENABLED FastCommit(0, 1)
+
+
+(***************************************************************************)
+(* One journal for acceptances, catch-up windows and execution groups     *)
+(* (Astra on #456, round 6), from CaughtFifo's run (node 2 accepts 1 and  *)
+(* 2). An execution group node 2 submits after both acceptances is        *)
+(* durable only after them (`exec-durable-waits` stops there), and a      *)
+(* crash keeping it keeps 2's acceptance (`exec-keeps-adoption`); one     *)
+(* accepted after the group is lost with it (`exec-then-adoption`). The   *)
+(* window waits for 2's acceptance submitted before it                    *)
+(* (`window-waits-other` stops there), and an acceptance submitted after  *)
+(* the window waits for it (`adoption-waits-window` stops there;          *)
+(* `adoption-after-window` lands the window first). A report waits for an *)
+(* open window (`report-waits-window` stops there); with the window       *)
+(* durable the report and the restored row agree (`report-after-window`). *)
+(***************************************************************************)
+\* @type: Seq({a: Str, v: Int, w: Int, b: Int, c: Int, q: Set(Int)});
+ExecDurableWaits ==
+    SubSeq(CaughtFifo, 1, 15)
+    \o << St("Acked", 2, 0, 1), St("Commit", 2, 0, 1), St("Execute", 2, 0, 1),
+          St("Durable", 2, 0, 0), St("Crash", 2, 0, 1) >>
+\* @type: Seq({a: Str, v: Int, w: Int, b: Int, c: Int, q: Set(Int)});
+ExecKeepsAdoption ==
+    SubSeq(CaughtFifo, 1, 15)
+    \o << St("Acked", 2, 0, 1), St("Commit", 2, 0, 1), St("Execute", 2, 0, 1),
+          St("Crash", 2, 0, 1) >>
+\* @type: Seq({a: Str, v: Int, w: Int, b: Int, c: Int, q: Set(Int)});
+ExecThenAdoption ==
+    SubSeq(CaughtFifo, 1, 14)
+    \o << St("Acked", 2, 0, 1), St("Commit", 2, 0, 1), St("Execute", 2, 0, 1),
+          St("Accept", 2, 0, 2), St("Crash", 2, 0, 1) >>
+AdoptionKept == Done => rec[2][2].ph = ACC
+AdoptionLost == Done => rec[2][2].ph = PRE
+\* @type: Seq({a: Str, v: Int, w: Int, b: Int, c: Int, q: Set(Int)});
+WindowWaitsOther == CaughtFifo \o << St("Acked", 2, 0, 1), St("Window", 2, 0, 0), St("Crash", 2, 0, 0) >>
+\* @type: Seq({a: Str, v: Int, w: Int, b: Int, c: Int, q: Set(Int)});
+AdoptionWaitsWindow ==
+    SubSeq(CaughtFifo, 1, 13)
+    \o << [a |-> "CatchUp", v |-> 2, w |-> 0, b |-> 0, c |-> 0, q |-> {}],
+          St("Accept", 2, 0, 2), St("Acked", 2, 0, 2), St("Crash", 2, 0, 0) >>
+\* @type: Seq({a: Str, v: Int, w: Int, b: Int, c: Int, q: Set(Int)});
+AdoptionAfterWindow ==
+    SubSeq(CaughtFifo, 1, 13)
+    \o << [a |-> "CatchUp", v |-> 2, w |-> 0, b |-> 0, c |-> 0, q |-> {}],
+          St("Window", 2, 0, 0),
+          St("Accept", 2, 0, 2), St("Acked", 2, 0, 2), St("Crash", 2, 0, 0) >>
+AfterWindowKept == Done => rec[2][1].ph = COM /\ rec[2][2].ph = ACC
+\* @type: Seq({a: Str, v: Int, w: Int, b: Int, c: Int, q: Set(Int)});
+ReportWaitsWindow == SubSeq(FastCaughtLost, 1, 9) \o << Camp(1, 1, {1, 2}), St("Crash", 2, 0, 0) >>
+\* @type: Seq({a: Str, v: Int, w: Int, b: Int, c: Int, q: Set(Int)});
+ReportAfterWindow ==
+    SubSeq(FastCaughtLost, 1, 9) \o << St("Window", 2, 0, 0), Camp(1, 1, {1, 2}), St("Crash", 2, 0, 0) >>
+ReportedKeptRow == Done => rec[2][1].ph = COM
+
+
+(***************************************************************************)
+(* Astra on #456, round 7. A window's batch is fixed once anything is      *)
+(* submitted after it: node 2 catches 1 up and accepts 2, and catch-up     *)
+(* does not add 2 to that window (`window-sealed` stops there). An         *)
+(* acceptance under a lost window, submitted before a kept execution, is  *)
+(* durable (`lost-window-keeps-adoption`). With every batch written at     *)
+(* once unless something before it is pending (`Pends <- NoPends`, as a   *)
+(* trace check takes a voter that does not crash soon), node 0's          *)
+(* proposal of 2 after an execution not yet durable still waits for it:   *)
+(* no fast decision before (`immediate-waits` stops there; with the       *)
+(* execution durable first, `immediate-after-durable` decides).           *)
+(***************************************************************************)
+\* @type: Seq({a: Str, v: Int, w: Int, b: Int, c: Int, q: Set(Int)});
+WindowSealedRun ==
+    SubSeq(FastWindowShared, 1, 16) \o SubSeq(CaughtFifo, 12, 13)
+    \o << [a |-> "CatchUp", v |-> 2, w |-> 0, b |-> 0, c |-> 0, q |-> {}],
+          St("Accept", 2, 0, 2),
+          [a |-> "CatchUp", v |-> 2, w |-> 0, b |-> 0, c |-> 0, q |-> {}],
+          St("Crash", 2, 0, 0) >>
+\* @type: Seq({a: Str, v: Int, w: Int, b: Int, c: Int, q: Set(Int)});
+LostWindowKeepsAdoption ==
+    SubSeq(FastWindowShared, 1, 16) \o SubSeq(CaughtFifo, 12, 15)
+    \o << St("Acked", 2, 0, 1), St("Commit", 2, 0, 1), St("Execute", 2, 0, 1),
+          [a |-> "CatchUp", v |-> 2, w |-> 0, b |-> 0, c |-> 0, q |-> {}],
+          St("Crash", 2, 0, 1) >>
+\* @type: Seq({a: Str, v: Int, w: Int, b: Int, c: Int, q: Set(Int)});
+ImmediateBase ==
+    << St("Propose", 0, 0, 1),
+       St("PreAccept", 1, 0, 1),
+       St("Accept", 0, 0, 1),
+       St("FastCommit", 0, 0, 1),
+       St("Commit", 0, 0, 1),
+       St("Execute", 0, 0, 1) >>
+\* @type: Seq({a: Str, v: Int, w: Int, b: Int, c: Int, q: Set(Int)});
+ImmediateWaits ==
+    ImmediateBase
+    \o << St("Propose", 0, 0, 2), St("PreAccept", 1, 0, 2), St("Accept", 0, 0, 2),
+          St("FastCommit", 0, 0, 2) >>
+\* @type: Seq({a: Str, v: Int, w: Int, b: Int, c: Int, q: Set(Int)});
+ImmediateAfterDurable ==
+    ImmediateBase
+    \o << St("Durable", 0, 0, 0),
+          St("Propose", 0, 0, 2), St("PreAccept", 1, 0, 2), St("Accept", 0, 0, 2),
+          St("FastCommit", 0, 0, 2) >>
+SecondDecided == Done => 2 \in fastd[0]
+
+
+(***************************************************************************)
+(* The leader's proposal batch carries its acceptance where the guard     *)
+(* passed: the leader accepts as it builds the batch (`leader.rs`; Astra  *)
+(* on #456, round 8). Node 0 proposes 1 at b0 and holds it; nodes 1 and 2 *)
+(* take b1, adopt 1 there, commit and execute it, and node 0 catches it   *)
+(* up at COMMIT before the model's acceptance step. The batch completes   *)
+(* with the acceptance, and a crash before the window is durable takes 1  *)
+(* back to ACCEPT (`caught-proposal`). FastWindowShared's first decision, *)
+(* then a proposal of 2 and an execution of 1 after it, kept by a crash:  *)
+(* 2's batch, before it, is durable with ACCEPT (`held-accept-kept`).      *)
+(* Where the guard failed, the batch is the proposal alone: node 1 leads  *)
+(* b1 and proposes 2 behind its pending entry of 1; node 2, which took    *)
+(* 2's payload, leads b2 with node 0 and executes 2; node 1 catches 2 up  *)
+(* over its proposal, which completes without an acceptance, and a crash *)
+(* takes 2 back to PRE-ACCEPT (`caught-lagging`; Gemini on #456).          *)
+(***************************************************************************)
+\* @type: Seq({a: Str, v: Int, w: Int, b: Int, c: Int, q: Set(Int)});
+CaughtProposal ==
+    << St("Propose", 0, 0, 1),
+       St("PreAccept", 1, 0, 1),
+       Camp(1, 1, {1, 2}),
+       St("Install", 1, 1, 0),
+       St("Install", 2, 1, 0),
+       St("InstallEntry", 1, 0, 1),
+       St("InstallEntry", 2, 0, 1),
+       St("Commit", 1, 1, 1),
+       St("Execute", 1, 1, 1),
+       St("Durable", 1, 0, 0),
+       [a |-> "CatchUp", v |-> 0, w |-> 1, b |-> 0, c |-> 0, q |-> {}],
+       St("Acked", 0, 0, 1),
+       St("Crash", 0, 0, 0) >>
+CaughtProposalEnd ==
+    Done => /\ 0 \in accepted[0][1]
+            /\ rec[0][1] = [ph |-> ACC, deps |-> {}, bal |-> 0]
+\* @type: Seq({a: Str, v: Int, w: Int, b: Int, c: Int, q: Set(Int)});
+HeldAcceptKept ==
+    SubSeq(FastWindowShared, 1, 6)
+    \o << St("Propose", 0, 0, 2),
+          St("Execute", 0, 0, 1),
+          St("Crash", 0, 0, 1) >>
+HeldAcceptKeptEnd == Done => rec[0][2] = [ph |-> ACC, deps |-> {1}, bal |-> 0]
+\* @type: Seq({a: Str, v: Int, w: Int, b: Int, c: Int, q: Set(Int)});
+CaughtLagging ==
+    << St("PreAccept", 1, 0, 1),
+       Camp(1, 1, {1, 2}),
+       St("Install", 1, 1, 0),
+       St("Propose", 1, 1, 2),
+       St("PreAccept", 2, 0, 2),
+       Camp(2, 2, {0, 2}),
+       St("Install", 2, 2, 0),
+       St("Install", 0, 2, 0),
+       St("Accept", 2, 2, 2),
+       St("Acked", 2, 2, 2),
+       St("Accept", 0, 2, 2),
+       St("Acked", 0, 2, 2),
+       St("Commit", 2, 2, 2),
+       St("Execute", 2, 0, 2),
+       St("Durable", 2, 0, 0),
+       [a |-> "CatchUp", v |-> 1, w |-> 2, b |-> 0, c |-> 0, q |-> {}],
+       St("Acked", 1, 1, 2),
+       St("Crash", 1, 0, 0) >>
+CaughtLaggingEnd ==
+    Done => /\ 1 \notin accepted[1][2]
+            /\ rec[1][2] = [ph |-> PRE, deps |-> {1}, bal |-> 1]
 
 ================================================================================

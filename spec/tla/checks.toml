@@ -524,6 +524,302 @@ config = "witness/stale-report.cfg"
 expect = "holds"
 
 [[check]]
+name = "committed-carry"
+set = "pr"
+tool = "tlc"
+module = "Bag"
+config = "witness/committed-carry.cfg"
+expect = "holds"
+
+[[check]]
+name = "committed-at-source"
+set = "pr"
+tool = "tlc"
+module = "Bag"
+config = "witness/committed-at-source.cfg"
+expect = "holds"
+
+[[check]]
+name = "reported-unacked"
+set = "pr"
+tool = "tlc"
+module = "Fast"
+config = "witness/reported-unacked.cfg"
+expect = "holds"
+
+[[check]]
+name = "reported-acked"
+set = "pr"
+tool = "tlc"
+module = "Fast"
+config = "witness/reported-acked.cfg"
+expect = "violates:NotDone"
+
+[[check]]
+name = "batch-order"
+set = "pr"
+tool = "tlc"
+module = "Fast"
+config = "witness/batch-order.cfg"
+expect = "holds"
+
+[[check]]
+name = "batch-order-acked"
+set = "pr"
+tool = "tlc"
+module = "Fast"
+config = "witness/batch-order-acked.cfg"
+expect = "violates:NotDone"
+
+[[check]]
+name = "immediate-row"
+set = "pr"
+tool = "tlc"
+module = "Fast"
+config = "witness/immediate-row.cfg"
+expect = "violates:NotProposedAt1"
+
+[[check]]
+name = "pending-row"
+set = "pr"
+tool = "tlc"
+module = "Fast"
+config = "witness/pending-row.cfg"
+expect = "violates:NotProposedAt1"
+
+[[check]]
+name = "fifo-later"
+set = "pr"
+tool = "tlc"
+module = "Fast"
+config = "witness/fifo-later.cfg"
+expect = "holds"
+
+[[check]]
+name = "fifo-first"
+set = "pr"
+tool = "tlc"
+module = "Fast"
+config = "witness/fifo-first.cfg"
+expect = "violates:NotThreeAt1"
+
+[[check]]
+name = "fifo-both"
+set = "pr"
+tool = "tlc"
+module = "Fast"
+config = "witness/fifo-both.cfg"
+expect = "violates:NotThreeAt1"
+
+[[check]]
+name = "lag-accept-early"
+set = "pr"
+tool = "tlc"
+module = "Fast"
+config = "witness/lag-accept-early.cfg"
+expect = "holds"
+
+[[check]]
+name = "lag-accept"
+set = "pr"
+tool = "tlc"
+module = "Fast"
+config = "witness/lag-accept.cfg"
+expect = "violates:NotThreeAt1"
+
+[[check]]
+name = "caught-fifo-waits"
+set = "pr"
+tool = "tlc"
+module = "Fast"
+config = "witness/caught-fifo-waits.cfg"
+expect = "holds"
+
+[[check]]
+name = "caught-fifo-lost"
+set = "pr"
+tool = "tlc"
+module = "Fast"
+config = "witness/caught-fifo-lost.cfg"
+expect = "violates:NotDone"
+
+[[check]]
+name = "caught-fifo-kept"
+set = "pr"
+tool = "tlc"
+module = "Fast"
+config = "witness/caught-fifo-kept.cfg"
+expect = "violates:NotDone"
+
+[[check]]
+name = "caught-proposal"
+set = "pr"
+tool = "tlc"
+module = "Fast"
+config = "witness/caught-proposal.cfg"
+expect = "violates:NotDone"
+
+[[check]]
+name = "held-accept-kept"
+set = "pr"
+tool = "tlc"
+module = "Fast"
+config = "witness/held-accept-kept.cfg"
+expect = "violates:NotDone"
+
+[[check]]
+name = "caught-lagging"
+set = "pr"
+tool = "tlc"
+module = "Fast"
+config = "witness/caught-lagging.cfg"
+expect = "violates:NotDone"
+
+[[check]]
+name = "install-flushed"
+set = "pr"
+tool = "tlc"
+module = "Bag"
+config = "witness/install-flushed.cfg"
+expect = "holds"
+
+[[check]]
+name = "promise-waits"
+set = "pr"
+tool = "tlc"
+module = "Bag"
+config = "witness/promise-waits.cfg"
+expect = "holds"
+
+[[check]]
+name = "fast-own-held"
+set = "pr"
+tool = "tlc"
+module = "Fast"
+config = "witness/fast-own-held.cfg"
+expect = "holds"
+
+[[check]]
+name = "fast-own-durable"
+set = "pr"
+tool = "tlc"
+module = "Fast"
+config = "witness/fast-own-durable.cfg"
+expect = "violates:NotDone"
+
+[[check]]
+name = "exec-durable-waits"
+set = "pr"
+tool = "tlc"
+module = "Fast"
+config = "witness/exec-durable-waits.cfg"
+expect = "holds"
+
+[[check]]
+name = "exec-keeps-adoption"
+set = "pr"
+tool = "tlc"
+module = "Fast"
+config = "witness/exec-keeps-adoption.cfg"
+expect = "violates:NotDone"
+
+[[check]]
+name = "exec-then-adoption"
+set = "pr"
+tool = "tlc"
+module = "Fast"
+config = "witness/exec-then-adoption.cfg"
+expect = "violates:NotDone"
+
+[[check]]
+name = "window-waits-other"
+set = "pr"
+tool = "tlc"
+module = "Fast"
+config = "witness/window-waits-other.cfg"
+expect = "holds"
+
+[[check]]
+name = "adoption-waits-window"
+set = "pr"
+tool = "tlc"
+module = "Fast"
+config = "witness/adoption-waits-window.cfg"
+expect = "holds"
+
+[[check]]
+name = "adoption-after-window"
+set = "pr"
+tool = "tlc"
+module = "Fast"
+config = "witness/adoption-after-window.cfg"
+expect = "violates:NotDone"
+
+[[check]]
+name = "report-waits-window"
+set = "pr"
+tool = "tlc"
+module = "Fast"
+config = "witness/report-waits-window.cfg"
+expect = "holds"
+
+[[check]]
+name = "report-after-window"
+set = "pr"
+tool = "tlc"
+module = "Fast"
+config = "witness/report-after-window.cfg"
+expect = "violates:NotDone"
+
+[[check]]
+name = "window-sealed"
+set = "pr"
+tool = "tlc"
+module = "Fast"
+config = "witness/window-sealed.cfg"
+expect = "holds"
+
+[[check]]
+name = "lost-window-keeps-adoption"
+set = "pr"
+tool = "tlc"
+module = "Fast"
+config = "witness/lost-window-keeps-adoption.cfg"
+expect = "violates:NotDone"
+
+[[check]]
+name = "immediate-waits"
+set = "pr"
+tool = "tlc"
+module = "Fast"
+config = "witness/immediate-waits.cfg"
+expect = "holds"
+
+[[check]]
+name = "immediate-after-durable"
+set = "pr"
+tool = "tlc"
+module = "Fast"
+config = "witness/immediate-after-durable.cfg"
+expect = "violates:NotDone"
+
+[[check]]
+name = "proposal-guarded"
+set = "pr"
+tool = "tlc"
+module = "Fast"
+config = "witness/proposal-guarded.cfg"
+expect = "holds"
+
+[[check]]
+name = "proposal-durable"
+set = "pr"
+tool = "tlc"
+module = "Fast"
+config = "witness/proposal-durable.cfg"
+expect = "violates:NotDone"
+
+[[check]]
 name = "lost-report"
 set = "pr"
 tool = "tlc"
@@ -668,7 +964,7 @@ tool = "tlc"
 module = "MC"
 config = "bounds/deep.cfg"
 parallel = true
-minutes = 20
+minutes = 30
 expect = "holds"
 
 [[check]]
@@ -688,7 +984,7 @@ tool = "tlc"
 module = "MC"
 config = "bounds/deep-tails.cfg"
 parallel = true
-minutes = 20
+minutes = 30
 expect = "holds"
 
 # Storage and the early send (Env), task-d125's check on.
@@ -769,7 +1065,7 @@ tool = "tlc"
 module = "MC"
 config = "bounds/restarts.cfg"
 parallel = true
-minutes = 75
+minutes = 120
 expect = "holds"
 
 [[check]]
@@ -823,7 +1119,7 @@ tool = "tlc"
 module = "MC"
 config = "bounds/installer-catchup.cfg"
 parallel = true
-minutes = 75
+minutes = 120
 expect = "holds"
 
 [[check]]
@@ -891,7 +1187,7 @@ tool = "tlc"
 module = "MC"
 config = "bounds/fast-restarts.cfg"
 parallel = true
-minutes = 30
+minutes = 45
 expect = "holds"
 
 [[check]]
