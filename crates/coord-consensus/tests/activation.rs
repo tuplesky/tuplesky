@@ -4476,7 +4476,13 @@ fn a_campaign_supplies_what_its_candidate_executed() {
         .expect("the candidate supplies x")
         .expect("selected");
     assert_eq!(decision.entries[&x].deps, vec![d]);
-    c.commit_executed(|command| (*command == x).then_some(Some(vec![d])));
+    c.commit_executed(|command| (*command == x).then(|| (vec![], None)));
+    assert_eq!(
+        c.decision().unwrap().entries[&x].phase,
+        Phase::Accept,
+        "executed under other dependencies: not on the entry's word (task-d151)"
+    );
+    c.commit_executed(|command| (*command == x).then(|| (vec![d], None)));
     assert_eq!(
         c.decision().unwrap().entries[&x].phase,
         Phase::Commit,

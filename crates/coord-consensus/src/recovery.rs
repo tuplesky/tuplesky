@@ -1559,6 +1559,11 @@ fn selectable(
 /// an execution the candidate hasn't read. Its execution of the
 /// nothing itself passes, and so does one it keeps no row of, which
 /// can't tell: the check is on the premises, not part of the argument.
+///
+/// An acceptance the selection carries waits for that read too (task-d151):
+/// before it is bound, the candidate commits it if it executed the command
+/// just so ([`crate::Campaign::commit_executed`]), and to tell it needs the
+/// row.
 #[cfg_attr(verus_keep_ghost, verus_spec(r =>
     requires
         btree_map_inv(old(entries)),
@@ -1582,13 +1587,17 @@ fn carry_executed(
     let mut unread: Vec<CommandId> = Vec::new();
     #[cfg_attr(verus_keep_ghost, verus_spec(invariant all_unread(decided, unread@)))]
     for (command, entry) in entries.iter() {
-        if !names_nothing(entry.admission) {
+        let nothing = names_nothing(entry.admission);
+        if !nothing && entry.phase >= Phase::Commit {
             continue;
         }
         match decided.executed(command) {
             ExecutedFacts::No | ExecutedFacts::WithoutRow => {}
             ExecutedFacts::Unread => unread.push(*command),
             ExecutedFacts::With(record) => {
+                if !nothing {
+                    continue;
+                }
                 if let Some(facts) = record.facts() {
                     return Err(RecoveryError::IncompatibleAdmission {
                         command: *command,

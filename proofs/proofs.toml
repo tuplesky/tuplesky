@@ -2350,17 +2350,35 @@ name = "commits-under-other-dependencies"
 what = "an entry is committed under other dependencies than it executed with"
 crate = "coord-consensus"
 file = "campaign/choice.rs"
-old = "                    Some(Some(deps)) => same_deps(deps, &entry.deps),"
-new = "                    Some(Some(_)) => true,"
+old = "    facts && same_set(&ran.0, &entry.deps)"
+new = "    facts"
+fails = ["campaign::choice::runs_as"]
+
+[[mutant]]
+name = "commits-under-other-facts"
+what = "an entry is committed under other facts than it executed with"
+crate = "coord-consensus"
+file = "campaign/choice.rs"
+old = "        (Some(ran), Some(named)) => ran == named,"
+new = "        (Some(_), Some(_)) => true,"
+fails = ["campaign::choice::runs_as"]
+
+[[mutant]]
+name = "commits-what-ran-otherwise"
+what = "an entry is committed because its command was executed, whichever way (task-d151)"
+crate = "coord-consensus"
+file = "campaign/choice.rs"
+old = "                    Some(ran) => runs_as(ran, entry),"
+new = "                    Some(_) => true,"
 fails = ["campaign::choice::Choice::commit_executed"]
 
 [[mutant]]
-name = "commits-only-the-retired"
-what = "an entry the candidate executed and still has is left below COMMIT"
+name = "commits-nothing-that-ran"
+what = "an entry that the candidate executed just so is left below COMMIT"
 crate = "coord-consensus"
 file = "campaign/choice.rs"
-old = "                    Some(Some(deps)) => same_deps(deps, &entry.deps),"
-new = "                    Some(Some(_)) => false,"
+old = "                    Some(ran) => runs_as(ran, entry),"
+new = "                    Some(_) => false,"
 fails = ["campaign::choice::Choice::commit_executed"]
 
 # Taking over (task-d11, task-d121): what a new leader proposes, and what the others install.

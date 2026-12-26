@@ -2537,6 +2537,44 @@ fn a_command_the_candidate_executed_and_forgot_is_carried_at_commit_not_re_propo
     }
 }
 
+/// task-d151: a report has x as accepted at the source ballot, and the
+/// candidate executed x and forgot how. It commits the entry only if it ran
+/// x just so, so the selection waits until the row that says how is read.
+#[test]
+fn an_acceptance_of_what_the_candidate_forgot_waits_for_the_row_that_it_is_compared_with() {
+    let cfg = config(3, 2, &[2, 0], 2);
+    let (a, x) = (cmd(1), cmd(2));
+    let reports = vec![
+        report_for(1, ballot(2, 2), 1, vec![entry(x, Phase::Accept, &[a])]),
+        report_for(2, ballot(2, 2), 1, vec![entry(a, Phase::Commit, &[])]),
+    ];
+    let select_knowing = |x_facts: ExecutedFacts| {
+        coord_consensus::select_decided(
+            &cfg,
+            &reports,
+            |_, _| false,
+            |_| None,
+            &ExecutedAs(BTreeMap::from([(x, x_facts)])),
+        )
+    };
+    assert_eq!(
+        select_knowing(ExecutedFacts::Unread),
+        Err(RecoveryError::ExecutedRowsUnread { commands: vec![x] })
+    );
+    // Whatever the row says, the entry stays as reported here. The campaign
+    // commits it before it binds it, if it agrees with the row.
+    for known in [
+        ExecutedFacts::No,
+        ExecutedFacts::WithoutRow,
+        ExecutedFacts::With(executed_row(x, &[a])),
+        ExecutedFacts::With(executed_row(x, &[])),
+    ] {
+        let decision = select_knowing(known).unwrap();
+        assert_eq!(decision.entries[&x].phase, Phase::Accept);
+        assert_eq!(decision.entries[&x].deps, vec![a]);
+    }
+}
+
 /// task-d77 (#169 review): an entry the selection carries for what the
 /// candidate executed is a decision of an earlier ballot, as a
 /// below-source report's is. The candidate executed x and has not decided

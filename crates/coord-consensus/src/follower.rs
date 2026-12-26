@@ -69,7 +69,9 @@ use crate::messages::{
 };
 use crate::phase::Phase;
 use crate::quorum::BallotConfiguration;
-use crate::recovery::{RecoveryError, RecoveryReport, SyncDecision, SyncEntry};
+use crate::recovery::{
+    CandidateDecisions as _, ExecutedFacts, RecoveryError, RecoveryReport, SyncDecision, SyncEntry,
+};
 use crate::reporting::{Kept, follower_report};
 use crate::role::{RecoveredState, publish_all};
 use crate::rows::promise_update;
@@ -2007,9 +2009,22 @@ impl Follower {
                 return self.ask_campaign_payloads(false);
             }
             let table = &self.table;
-            campaign.commit_executed(|c| match table.phase_of(c) {
-                Some(Phase::Executed) => Some(table.record(c).map(|r| r.deps.clone())),
-                _ => None,
+            // One retired since is compared with its row: the selection
+            // asked for the rows it lacked (`carry_executed`, task-d151).
+            let decided = OwnDecisions {
+                table,
+                ledger: &self.history.ledger,
+                rows: &self.executed_rows,
+                payloads,
+            };
+            campaign.commit_executed(|c| {
+                if table.phase_of(c) != Some(Phase::Executed) {
+                    return None;
+                }
+                match decided.executed(c) {
+                    ExecutedFacts::With(record) => Some((record.deps, record.payload)),
+                    _ => None,
+                }
             });
             let Some(decision) = campaign.decision().cloned() else {
                 return Vec::new();
@@ -7727,8 +7742,7 @@ impl crate::recovery::CandidateDecisions for OwnDecisions<'_> {
         self.table.executed_before(first, then)
     }
 
-    fn executed(&self, command: &CommandId) -> crate::recovery::ExecutedFacts {
-        use crate::recovery::ExecutedFacts;
+    fn executed(&self, command: &CommandId) -> ExecutedFacts {
         if let Some(record) = self.table.record(command) {
             return if record.phase >= Phase::Commit && record.payload.is_some() {
                 ExecutedFacts::With(record.clone())

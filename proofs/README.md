@@ -732,8 +732,8 @@ them, binds the selection durably and publishes it. What it holds is in two stru
   binding, it is what the candidate holds for good. It is durable only once the barrier
   it was submitted under is, and it is published only after that.
 - **Marking what was executed** (`commit_executed`). An entry goes to COMMIT exactly if
-  the candidate executed its command, under the same dependencies if it still has
-  them. Nothing else of the entry changes, and nothing at all once the decision is
+  the candidate executed its command, under the same dependencies and facts, as far as
+  it can tell. Nothing else of the entry changes, and nothing at all once the decision is
   submitted.
 
 Not covered:

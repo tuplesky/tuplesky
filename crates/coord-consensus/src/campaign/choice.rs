@@ -10,11 +10,13 @@ use alloc::vec::Vec;
 
 use coord_core::effect::BarrierId;
 use coord_types::CommandId;
+use coord_types::identity::Digest32;
 
 #[cfg(verus_keep_ghost)]
 use super::proof::*;
 use crate::phase::Phase;
-use crate::recovery::SyncDecision;
+use crate::recovery::{SyncDecision, SyncEntry};
+use crate::vote::same_set;
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
 
@@ -61,41 +63,18 @@ pub(super) struct Choice {
     pub(super) supply_moves: u64,
 }
 
-/// Whether two lists name the same dependencies in the same order.
-#[cfg_attr(verus_keep_ghost, verus_spec(r => ensures r == (a@ == b@)))]
-fn same_deps(a: &[CommandId], b: &[CommandId]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    let mut i = 0;
-    #[cfg_attr(verus_keep_ghost, verus_spec(
-        invariant
-            i <= a@.len(),
-            a@.len() == b@.len(),
-            a@.take(i as int) == b@.take(i as int),
-        decreases a@.len() - i,
-    ))]
-    while i < a.len() {
-        if a[i] != b[i] {
-            #[cfg(verus_keep_ghost)]
-            proof! {
-                assert(a@[i as int] != b@[i as int]);
-            }
-            return false;
-        }
-        #[cfg(verus_keep_ghost)]
-        proof! {
-            assert(a@.take(i + 1) =~= a@.take(i as int).push(a@[i as int]));
-            assert(b@.take(i + 1) =~= b@.take(i as int).push(b@[i as int]));
-        }
-        i += 1;
-    }
-    #[cfg(verus_keep_ghost)]
-    proof! {
-        assert(a@.take(i as int) =~= a@);
-        assert(b@.take(i as int) =~= b@);
-    }
-    true
+/// What a candidate executed a command under: its dependencies, and the
+/// digest of its facts if the record names one.
+pub(super) type Ran = (Vec<CommandId>, Option<Digest32>);
+
+/// Whether a command that ran so ran as `entry` has it.
+#[cfg_attr(verus_keep_ghost, verus_spec(r => ensures r == ran_as(*ran, *entry)))]
+fn runs_as(ran: &Ran, entry: &SyncEntry) -> bool {
+    let facts = match (ran.1, entry.admission) {
+        (Some(ran), Some(named)) => ran == named,
+        _ => true,
+    };
+    facts && same_set(&ran.0, &entry.deps)
 }
 
 #[cfg_attr(verus_keep_ghost, verus_verify)]
@@ -423,9 +402,8 @@ impl Choice {
         }
     }
 
-    /// Mark committed every entry selected that `executed` answers for with
-    /// the dependencies selected, or with none kept
-    /// ([`super::Campaign::commit_executed`]). A decision that is settled
+    /// Mark committed every entry selected that `executed` says ran as it was
+    /// selected ([`super::Campaign::commit_executed`]). A decision that is settled
     /// stays as it is.
     #[cfg_attr(verus_keep_ghost, verus_spec(
         requires
@@ -450,7 +428,7 @@ impl Choice {
     ))]
     pub(super) fn commit_executed<E>(&mut self, executed: E)
     where
-        E: Fn(&CommandId) -> Option<Option<Vec<CommandId>>>,
+        E: Fn(&CommandId) -> Option<Ran>,
     {
         if self.settled() {
             return;
@@ -489,9 +467,8 @@ impl Choice {
             if entry.phase < Phase::Commit {
                 let answer = executed(command);
                 says = match &answer {
+                    Some(ran) => runs_as(ran, entry),
                     None => false,
-                    Some(None) => true,
-                    Some(Some(deps)) => same_deps(deps, &entry.deps),
                 };
                 #[cfg(verus_keep_ghost)]
                 proof! {
