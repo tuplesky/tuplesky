@@ -2009,20 +2009,48 @@ impl Follower {
                 return self.ask_campaign_payloads(false);
             }
             let table = &self.table;
-            // One retired since is compared with its row: the selection
-            // asked for the rows it lacked (`carry_executed`, task-d151).
             let decided = OwnDecisions {
                 table,
                 ledger: &self.history.ledger,
                 rows: &self.executed_rows,
                 payloads,
             };
+            // One it forgot is compared with its row (task-d151). The
+            // selection asked for those it lacked (`carry_executed`), but
+            // since then this candidate may have executed and forgotten
+            // others while it waited for a payload. Bound at ACCEPT, such
+            // an entry would stay there: a leader proposes nothing again
+            // that it retired.
+            if let Some(selected) = campaign.decision() {
+                let mut unread = Vec::new();
+                let asked = |e: &&SyncEntry| e.phase < Phase::Commit && table.retired(&e.command);
+                for entry in selected.entries.values().filter(asked) {
+                    match decided.executed(&entry.command) {
+                        ExecutedFacts::Unread => unread.push(entry.command),
+                        // It can't tell how it executed the command.
+                        ExecutedFacts::WithoutRow => {
+                            self.rejections.push(FollowerRejection::Campaign(
+                                RecoveryError::ExecutedWithoutRow {
+                                    command: entry.command,
+                                },
+                            ));
+                            self.campaign = None;
+                            return Vec::new();
+                        }
+                        ExecutedFacts::No | ExecutedFacts::With(_) => {}
+                    }
+                }
+                if !unread.is_empty() {
+                    self.retired_wanted.extend(unread);
+                    return Vec::new();
+                }
+            }
             campaign.commit_executed(|c| {
                 if table.phase_of(c) != Some(Phase::Executed) {
                     return None;
                 }
                 match decided.executed(c) {
-                    ExecutedFacts::With(record) => Some((record.deps, record.payload)),
+                    ExecutedFacts::With(record) => record.payload.map(|facts| (record.deps, facts)),
                     _ => None,
                 }
             });
@@ -3356,7 +3384,9 @@ impl Follower {
     ///
     /// So are those of retired commands a Sync entry or a proposal named
     /// (task-d121): a decision is checked against what the command was
-    /// executed under before this replica installs or answers it.
+    /// executed under before this replica installs or answers it. And so are
+    /// those of commands that the campaign selected at ACCEPT, and that were
+    /// executed and forgotten before it could bind them (task-d151).
     pub fn executed_rows_wanted(&self) -> Vec<CommandId> {
         let campaign = self
             .campaign

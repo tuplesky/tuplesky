@@ -64,15 +64,16 @@ pub(super) struct Choice {
 }
 
 /// What a candidate executed a command under: its dependencies, and the
-/// digest of its facts if the record names one.
-pub(super) type Ran = (Vec<CommandId>, Option<Digest32>);
+/// digest of its facts.
+pub(super) type Ran = (Vec<CommandId>, Digest32);
 
-/// Whether a command that ran so ran as `entry` has it.
+/// Whether a command that ran so ran as `entry` has it, as far as the entry
+/// says: it may name no facts.
 #[cfg_attr(verus_keep_ghost, verus_spec(r => ensures r == ran_as(*ran, *entry)))]
 fn runs_as(ran: &Ran, entry: &SyncEntry) -> bool {
-    let facts = match (ran.1, entry.admission) {
-        (Some(ran), Some(named)) => ran == named,
-        _ => true,
+    let facts = match entry.admission {
+        Some(named) => ran.1 == named,
+        None => true,
     };
     facts && same_set(&ran.0, &entry.deps)
 }

@@ -276,7 +276,9 @@ pub enum RecoveryError {
     /// re-propose, and keeps no dependency row of it (task-d77): it cannot
     /// say what the command was decided with, and a re-proposal would
     /// decide it again under whatever a voter behind holds, so the
-    /// campaign is refused.
+    /// campaign is refused. So it is where the selection has the command
+    /// at ACCEPT when it is to be bound (task-d151): the candidate can't
+    /// tell whether it executed that.
     ExecutedWithoutRow {
         /// The command.
         command: CommandId,

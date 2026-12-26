@@ -3716,8 +3716,10 @@ holding it at ACCEPT would wait for a vote that never comes. To close
 that, the candidate marks as committed every selected entry it executed
 itself. It does so only when the executed dependencies and facts agree
 with the entry. For a retired command it compares them with its ledger or
-with the durable row, which the selection waits for (task-d151); until
-then a retired command was committed on the entry's word.
+with the durable row, which the selection waits for, and the binding
+again for a command forgotten in between (task-d151); until then a
+retired command was committed on the entry's word. With no row left the
+campaign is refused.
 
 `commit_executed` visits the selected entries only, not `reproposed`. A command the candidate executed cannot be re-proposed only: it was committed, so a majority accepted it at a ballot no lower than the one it committed under. The promised majority intersects that majority, and accepting requires the ballot to be synced, so the source ballot's reports carry the command at ACCEPT or above, and the selection puts it in `entries`.
 

@@ -691,7 +691,7 @@ impl Campaign {
     /// wherever the selection is installed.
     pub fn commit_executed(
         &mut self,
-        executed: impl Fn(&CommandId) -> Option<(Vec<CommandId>, Option<Digest32>)>,
+        executed: impl Fn(&CommandId) -> Option<(Vec<CommandId>, Digest32)>,
     ) {
         self.choice.commit_executed(executed);
     }

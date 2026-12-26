@@ -2376,8 +2376,8 @@ name = "commits-under-other-facts"
 what = "an entry is committed under other facts than it executed with"
 crate = "coord-consensus"
 file = "campaign/choice.rs"
-old = "        (Some(ran), Some(named)) => ran == named,"
-new = "        (Some(_), Some(_)) => true,"
+old = "        Some(named) => ran.1 == named,\n        None => true,"
+new = "        Some(_) => true,\n        None => true,"
 fails = ["campaign::choice::runs_as"]
 
 [[mutant]]

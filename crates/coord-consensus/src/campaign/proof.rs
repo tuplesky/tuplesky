@@ -1026,7 +1026,7 @@ pub(super) proof fn lemma_durable_after_it_is_bound(run: Seq<Choice>, j: int) ->
 /// Whether a command that ran so ran as `entry` has it.
 pub open spec fn ran_as(ran: Ran, entry: SyncEntry) -> bool {
     &&& ran.0@.to_set() == entry.deps@.to_set()
-    &&& ran.1 is Some && entry.admission is Some ==> ran.1 == entry.admission
+    &&& entry.admission matches Some(named) ==> ran.1 == named
 }
 
 /// `answer` is what `executed` said of `command`, and `says` whether that
