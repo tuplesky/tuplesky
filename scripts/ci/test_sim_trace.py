@@ -90,9 +90,9 @@ class ParseTests(unittest.TestCase):
         self.assertEqual(trace.obs[5], trace.obs[4])
         steps = st.steps(trace, 8)
         # Lines: the start, DECIDED's first four, the boot, the last.
-        self.assertTrue(steps[3].endswith("r |-> (0 :> 0 @@ 1 :> 0 @@ 2 :> 0), d |-> {}, s |-> (0 :> 0 @@ 1 :> 0 @@ 2 :> 0)]"))
-        self.assertEqual(steps[4], "[v |-> {}, c |-> {}, b |-> {}, h |-> 3, r |-> (0 :> 0 @@ 1 :> 0 @@ 2 :> 1), d |-> {2}, s |-> (0 :> 0 @@ 1 :> 0 @@ 2 :> 0)]")
-        self.assertTrue(steps[5].endswith("r |-> (0 :> 0 @@ 1 :> 0 @@ 2 :> 1), d |-> {}, s |-> (0 :> 0 @@ 1 :> 0 @@ 2 :> 1)]"))
+        self.assertIn("r |-> (0 :> 0 @@ 1 :> 0 @@ 2 :> 0), d |-> {}, s |-> (0 :> 0 @@ 1 :> 0 @@ 2 :> 0)", steps[3])
+        self.assertEqual(steps[4], "[v |-> {}, c |-> {}, b |-> {}, h |-> 3, r |-> (0 :> 0 @@ 1 :> 0 @@ 2 :> 1), d |-> {2}, s |-> (0 :> 0 @@ 1 :> 0 @@ 2 :> 0), k |-> {}]")
+        self.assertIn("r |-> (0 :> 0 @@ 1 :> 0 @@ 2 :> 1), d |-> {}, s |-> (0 :> 0 @@ 1 :> 0 @@ 2 :> 1)", steps[5])
 
     def test_a_crash_is_spent_at_its_own_boot(self):
         # Astra on #441, round 2: node 2 pre-accepts while node 0 is down;
@@ -100,8 +100,20 @@ class ParseTests(unittest.TestCase):
         lines = [*DECIDED[:3], CRASH(0, 5), PRE2, ROLLBACK, BOOT(0, 6), DECIDED[-1]]
         trace = st.Trace(write(lines))
         steps = st.steps(trace, 8)
-        self.assertTrue(steps[3].endswith("r |-> (0 :> 0 @@ 1 :> 0 @@ 2 :> 0), d |-> {}, s |-> (0 :> 0 @@ 1 :> 0 @@ 2 :> 0)]"))
-        self.assertTrue(steps[4].endswith("h |-> 4, r |-> (0 :> 1 @@ 1 :> 0 @@ 2 :> 0), d |-> {0}, s |-> (0 :> 0 @@ 1 :> 0 @@ 2 :> 0)]"))
+        self.assertIn("r |-> (0 :> 0 @@ 1 :> 0 @@ 2 :> 0), d |-> {}, s |-> (0 :> 0 @@ 1 :> 0 @@ 2 :> 0)", steps[3])
+        self.assertIn("h |-> 4, r |-> (0 :> 1 @@ 1 :> 0 @@ 2 :> 0), d |-> {0}, s |-> (0 :> 0 @@ 1 :> 0 @@ 2 :> 0)", steps[4])
+
+    def test_only_a_voter_that_crashes_soon_holds_acceptances_in_memory(self):
+        # Node 0 crashes at step 5: within PENDING_STEPS of every line
+        # before, so its acceptances there may wait for their batch. At
+        # step 5 + PENDING_STEPS + 1 it would be too late.
+        soon = st.steps(st.Trace(write([*DECIDED[:3], CRASH(0, 5), BOOT(0, 6), DECIDED[-1]])), 8)
+        self.assertTrue(soon[0].endswith("k |-> {0}]"))
+        late = 3 + st.PENDING_STEPS + 1
+        far = st.steps(st.Trace(write([*DECIDED[:3], CRASH(0, late), BOOT(0, late + 1), DECIDED[-1]])), 8)
+        self.assertTrue(far[0].endswith("k |-> {}]"))
+        self.assertTrue(far[2].endswith("k |-> {}]"))
+        self.assertTrue(far[3].endswith("k |-> {0}]"))
 
     def test_a_boot_with_no_crash_is_not_checked(self):
         with self.assertRaises(st.Unsupported):
@@ -111,7 +123,7 @@ class ParseTests(unittest.TestCase):
         trace = st.Trace(write(DECIDED))
         steps = st.steps(trace, 8)
         self.assertEqual(len(steps), len(trace.obs) - 1)
-        none = "r |-> (0 :> 0 @@ 1 :> 0 @@ 2 :> 0), d |-> {}, s |-> (0 :> 0 @@ 1 :> 0 @@ 2 :> 0)"
+        none = "r |-> (0 :> 0 @@ 1 :> 0 @@ 2 :> 0), d |-> {}, s |-> (0 :> 0 @@ 1 :> 0 @@ 2 :> 0), k |-> {}"
         self.assertEqual(steps[0], f"[v |-> {{0}}, c |-> {{1}}, b |-> {{0}}, h |-> 3, {none}]")
         self.assertEqual(steps[3], f"[v |-> {{0}}, c |-> {{1}}, b |-> {{0}}, h |-> 4, {none}]")
 
