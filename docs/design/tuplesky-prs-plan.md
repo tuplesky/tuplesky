@@ -3382,7 +3382,14 @@ The purge threshold stays the engine's default, 1 GiB of append files.
 
 **What a run of the premises corrected (Dec 25).** A leader that comes back from a restart follows its own ballot and votes there, as `spec/tla` has it and the simulator does in its first runs. The model left that out, and has it now. And a selection says only what the contract of `select_counted` gives of what it proposes again and as nothing: two of its guards went, and the proof holds without them.
 
-**What is left (Dec 25).** The link to the code: from the contracts of Ring 1 to Ring 3 to the steps, with the executable premises that the acceptance asks for.
+**The link to a selection (Dec 25).** Ring 1's theorems on a selection have premises on the reports, and the model has a step that selects. The two are now joined, for reports that say what the model's do.
+- **`H(reports)` holds of whatever was decided**, slow or fast, and the order check never drops a command decided fast. So a real selection loses no decision, with no premise left on histories but what a report stands for.
+- **What the code selects is a step the model allows**, if it fits in one order and turns no entry into a nothing. So is what it binds, once it has marked what the candidate executed (task-d151).
+- **The premises run.** `recovery/premises.rs` has them as functions, each proved to say what its specification does. The simulator asks them at every selection of every run, and `model.rs` and `activation.rs` of theirs.
+- **What running them found.** Three clauses of `H(reports)` asked more than the replicas leave: a voter of a decision reports its payload, but maybe not the command at ACCEPT. And the model's leader, above.
+- **Asked but not proved:** that a selection fits in one order, one that goes on from what the candidate executed. The simulator checks it at every selection, one that replaces an earlier one of its campaign among them, and it counts the votes that no frontend hears of: of a command answered on its release alone (task-d100), and of a leader for what it proposes again.
+
+**What is left.** That the machines take the model's steps: that a voter's rows are what a voter of the model holds, and so its reports. Until then task-d135's traces stand for it.
 
 **Review boundary:** The system-level spec and its proof.
 
@@ -3545,7 +3552,7 @@ No run is known that gets there. The voters that accepted `c` and don't know it 
 **Implement.**
 - **The comparison.** An entry goes to COMMIT only if the candidate knows what it executed the command under, and the dependencies and the facts agree. For a retired command it knows from its ledger or from the durable row.
 - **The read.** The selection asks for the row of an entry at ACCEPT that the candidate executed and forgot, as it does for what it would re-propose (task-d77). A candidate can also execute and forget a command while its selection waits for a payload, so it asks once more before it binds. A command with no row left refuses the campaign: bound at ACCEPT, nobody would propose it again.
-- **The conflict.** An entry that names other facts than the candidate executed the command under refuses the campaign and halts the voter before anything is bound, as task-d14's check does for a command that it still holds.
+- **The conflict.** An entry that names other facts than the candidate executed the command under refuses the campaign and halts the voter, as task-d14's check does for a command that it still holds. That is before anything is bound for an entry at ACCEPT, and for one at COMMIT where the candidate has read the row already. A row that it hasn't read of an entry at COMMIT is compared when the Sync is installed.
 
 **Acceptance:** `an_acceptance_of_what_the_candidate_forgot_waits_for_the_row_that_it_is_compared_with` and `a_campaign_supplies_what_its_candidate_executed` have both sides of the comparison, and `what_a_candidate_forgets_while_it_waits_is_compared_with_its_row` and `what_a_candidate_drops_from_its_ledger_while_it_waits_is_compared_with_its_row` have it on a voter, for a command that is forgotten after the selection. The simulator's kept seeds pass. In the whole-system model a candidate commits what it executed just as the entry has it, with a run that shows the case.
 

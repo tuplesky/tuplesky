@@ -8303,3 +8303,183 @@ file = "protocol/payloads.rs"
 old = "            payloads.push((*command, held));\n"
 new = ""
 fails = ["protocol::payloads::hand_over"]
+
+[[mutant]]
+name = "premise-other-dependencies"
+what = "a report of the decision may have other dependencies than it"
+crate = "coord-consensus"
+file = "recovery/premises.rs"
+old = "        facts && same_set(&e.deps, &self.deps)\n"
+new = "        facts\n"
+fails = ["recovery::premises::Decision::holds"]
+
+[[mutant]]
+name = "premise-vote-of-another-path"
+what = "a vote counts for a fast decision on another path"
+crate = "coord-consensus"
+file = "recovery/premises.rs"
+old = "                    && e.path == path\n"
+new = ""
+fails = ["recovery::premises::Decision::is_the_vote"]
+
+[[mutant]]
+name = "premise-payload-missing"
+what = "facts named without a payload back a decision"
+crate = "coord-consensus"
+file = "recovery/premises.rs"
+old = "seen.backed |= of_its_facts && (e.payload_present || is_nothing(&self.facts));"
+new = "seen.backed |= of_its_facts;"
+fails = ["recovery::premises::Decision::seen"]
+
+[[mutant]]
+name = "premise-later-acceptance-unread"
+what = "an acceptance at the source that differs from the decision is not seen"
+crate = "coord-consensus"
+file = "recovery/premises.rs"
+old = "(committed || accepted && at_source) && !self.holds(e)"
+new = "committed && !self.holds(e)"
+fails = ["recovery::premises::Decision::seen"]
+
+[[mutant]]
+name = "premise-one-report-enough"
+what = "a voter of the decision need not show it"
+crate = "coord-consensus"
+file = "recovery/premises.rs"
+old = "                voter && !seen.backed\n                    || "
+new = "                "
+fails = ["recovery::premises::Decision::unshown"]
+
+[[mutant]]
+name = "premise-later-ballot-silent"
+what = "a report from a later source ballot need not have the decision"
+crate = "coord-consensus"
+file = "recovery/premises.rs"
+old = "                    || self.ballot != *source && report.committed_ballot == *source && !seen.held\n"
+new = ""
+fails = ["recovery::premises::Decision::unshown"]
+
+[[mutant]]
+name = "premise-voter-below"
+what = "a voter of the decision may follow a lower ballot"
+crate = "coord-consensus"
+file = "recovery/premises.rs"
+old = "            late |= voter && !from;\n"
+new = ""
+fails = ["recovery::premises::Decision::recorded"]
+
+[[mutant]]
+name = "premise-stray-vote-elsewhere"
+what = "a decision left out may still be up at the source"
+crate = "coord-consensus"
+file = "recovery/premises.rs"
+old = "} else if waited_on && !stays {"
+new = "} else if waited_on {"
+fails = ["recovery::premises::Decision::recorded"]
+
+[[mutant]]
+name = "premise-executed-otherwise"
+what = "a candidate may have executed the command under other facts"
+crate = "coord-consensus"
+file = "recovery/premises.rs"
+old = "if row.payload != Some(self.facts) || !same_set(&row.deps, &self.deps) {"
+new = "if !same_set(&row.deps, &self.deps) {"
+fails = ["recovery::premises::Decision::recorded"]
+
+[[mutant]]
+name = "premise-executed-denied"
+what = "a candidate may deny deciding what it executed"
+crate = "coord-consensus"
+file = "recovery/premises.rs"
+old = "if late || differs || executed && !decided {"
+new = "if late || differs {"
+fails = ["recovery::premises::Decision::recorded"]
+
+[[mutant]]
+name = "premise-one-set-of-candidates"
+what = "the order check is asked of one set of candidates alone"
+crate = "coord-consensus"
+file = "recovery/order.rs"
+old = "            return self.drops_none(wanted, with, others, at + 1, decided, counts)\n                && "
+new = "            return "
+fails = ["recovery::order::Orders::drops_none"]
+
+[[mutant]]
+name = "link-other-dependencies"
+what = "a report may have other dependencies than the voter it stands for"
+crate = "coord-consensus"
+file = "link.rs"
+old = "            &&& self.commands(e.deps@.to_set(), (r.what)(c).deps)\n            &&& e.admission"
+new = "            &&& e.admission"
+fails = ["link::lemma_as_decided"]
+
+[[mutant]]
+name = "link-votes-unsaid"
+what = "a report need not say which pre-acceptances are votes"
+crate = "coord-consensus"
+file = "link.rs"
+old = "        &&& votes_fast(e) == (r.vote)(c)\n"
+new = ""
+fails = ["link::theorem_a_fast_decision_is_recorded"]
+
+[[mutant]]
+name = "link-executed-in-any-order"
+what = "a candidate need not know the order that it executed"
+crate = "coord-consensus"
+file = "link.rs"
+old = "            in_turn(r.who.rows, (self.command)(a), (self.command)(d)) == executes_before("
+new = "            in_turn(r.who.rows, (self.command)(a), (self.command)(d)) || true || executes_before("
+fails = ["link::order::OrderCheck::lemma_agrees"]
+
+[[mutant]]
+name = "link-votes-on-other-keys"
+what = "two votes may be on different keys, and the order check lets a command pass for that"
+crate = "coord-consensus"
+file = "link.rs"
+old = "            &&& only_key(e.keys@, self.key)\n"
+new = ""
+fails = ["link::order::OrderCheck::lemma_keys"]
+
+[[mutant]]
+name = "link-candidates-of-many-reports"
+what = "the order check may read each candidate's records at another member"
+crate = "coord-consensus"
+file = "link/order.rs"
+old = "        &&& of_one_report(board.candidates)\n"
+new = ""
+fails = ["link::order::OrderCheck::lemma_keys"]
+
+[[mutant]]
+name = "order-first-of-any-report"
+what = "a candidate may be the entry of any member's report, not the first's"
+crate = "coord-consensus"
+file = "recovery/fast.rs"
+old = "candidates[c].1 < reporters.len() && (at.class"
+new = "candidates[c].1 < reporters.len() && (false && at.class"
+fails = ["recovery::select_counted"]
+
+[[mutant]]
+name = "link-binds-with-a-gap"
+what = "a candidate binds an entry that waits on what the selection left out"
+crate = "coord-consensus"
+file = "link/step.rs"
+old = "==> decision.entries@.contains_key(d) || !denies(who, d) ||"
+new = "==> true ||"
+fails = ["link::step::theorem_a_selection_is_a_step"]
+
+[[mutant]]
+name = "link-commits-what-did-not-run"
+what = "a candidate commits an accepted entry of a command that it didn't execute"
+crate = "coord-consensus"
+file = "link/step.rs"
+old = "            && m::runs(r.who.exec, (n.command)(c))\n}"
+new = "}"
+fails = ["link::step::theorem_what_ran_is_committed_in_a_step"]
+
+[[mutant]]
+name = "link-leader-votes-apart"
+what = "the leader's vote may be on another path than the rest of the fast set's"
+crate = "coord-consensus"
+file = "link.rs"
+old = "    t.all_on(cfg, b, c, path) && ((t.b(b).acc)(c).contains(leader) || (t.b(b).path)(leader, c)\n        == path)\n"
+new = "    t.all_on(cfg, b, c, path)\n"
+fails = ["link::theorem_a_fast_decision_is_recorded"]

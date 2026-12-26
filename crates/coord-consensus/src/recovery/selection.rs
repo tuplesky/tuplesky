@@ -460,6 +460,17 @@ pub open spec fn from_copies(
         read.contains(copy) && copy.1.command == c && committed(copy.1.phase)
 }
 
+/// Some copy is of the command.
+pub open spec fn has_copy(read: Seq<Copy>, c: CommandId) -> bool {
+    exists|copy: Copy| #[trigger] read.contains(copy) && copy.1.command == c
+}
+
+/// The selection takes the command from no copy.
+pub open spec fn unbound(read: Seq<Copy>, source: Ballot, c: CommandId) -> bool {
+    forall|copy: Copy| #[trigger]
+        read.contains(copy) && copy.1.command == c ==> !binds(copy, source)
+}
+
 /// The source rule.
 pub open spec fn sourced(
     read: Seq<Copy>,
@@ -472,6 +483,7 @@ pub open spec fn sourced(
             && carries(entries[copy.1.command], copy.1)
     &&& forall|copy: Copy| #[trigger]
         read.contains(copy) && !binds(copy, source) ==> reproposed.contains(copy.1.command)
+    &&& forall|c: CommandId| #[trigger] reproposed.contains(c) ==> has_copy(read, c)
     &&& forall|c: CommandId| #[trigger]
         entries.contains_key(c) ==> entries[c].command == c && from_copies(
             read,
@@ -542,6 +554,11 @@ pub proof fn lemma_sourced_next(
     let c = copy.1.command;
     lemma_push_contains(before, copy);
     assert(read.contains(copy));
+    assert forall|x: CommandId| #[trigger] has_copy(before, x) implies has_copy(read, x) by {
+        let other = choose|other: Copy| #[trigger] before.contains(other) && other.1.command == x;
+        assert(read.contains(other));
+    }
+    assert(has_copy(read, c));
     assert forall|x: CommandId, entry: SyncEntry| #[trigger]
         from_copies(before, source, x, entry) implies from_copies(read, source, x, entry) by {
         lemma_from_more_copies(before, copy, source, x, entry);
@@ -885,7 +902,7 @@ pub open spec fn taken<D: CandidateDecisions>(
 }
 
 /// Before the possible fast decisions, each entry is a copy's or the
-/// candidate's execution.
+/// candidate's execution of a command that some copy is of, and none binds.
 #[verifier::prophetic]
 pub open spec fn carries_no_votes<D: CandidateDecisions>(
     who: &D,
@@ -898,7 +915,24 @@ pub open spec fn carries_no_votes<D: CandidateDecisions>(
             who,
             c,
             carried[c],
-        )
+        ) && has_copy(read, c) && unbound(read, source, c)
+}
+
+/// They hold every copy that binds, and every other command reported that the
+/// candidate executed.
+#[verifier::prophetic]
+pub open spec fn carries_all<D: CandidateDecisions>(
+    who: &D,
+    read: Seq<Copy>,
+    source: Ballot,
+    carried: Entries,
+) -> bool {
+    forall|copy: Copy| #[trigger]
+        read.contains(copy) ==> if binds(copy, source) {
+            carried.contains_key(copy.1.command) && carries(carried[copy.1.command], copy.1)
+        } else {
+            carried.contains_key(copy.1.command) || says(who, copy.1.command, Executed::No)
+        }
 }
 
 /// `after` is `before` with nothings in the place of some entries.
@@ -1008,6 +1042,7 @@ pub proof fn lemma_taken<D: CandidateDecisions>(
         ),
         held_are_placed(copies(reports), after, reproposed.difference(after.dom())),
         carries_no_votes(who, copies(reports), source, carried),
+        carries_all(who, copies(reports), source, carried),
         forall|c: CommandId| #[trigger]
             after.contains_key(c) ==> after[c].command == c && (!supplied.contains(c)
                 ==> no_payload(copies(reports), after[c])),
@@ -1020,15 +1055,35 @@ pub proof fn lemma_taken<D: CandidateDecisions>(
         assert(carried.contains_key(c));
         assert(!candidates.contains_key(c));
     }
+    assert forall|copy: Copy| #[trigger] all.contains(copy) implies if binds(copy, source) {
+        carried.contains_key(copy.1.command) && carries(carried[copy.1.command], copy.1)
+    } else {
+        carried.contains_key(copy.1.command) || says(who, copy.1.command, Executed::No)
+    } by {
+        assert(read.contains(copy));
+        if binds(copy, source) {
+            assert(first.contains_key(copy.1.command));
+        }
+    }
     assert forall|c: CommandId| #[trigger] carried.contains_key(c) implies from_copies(
         all,
         source,
         c,
         carried[c],
-    ) || from_execution(who, c, carried[c]) by {
+    ) || from_execution(who, c, carried[c]) && has_copy(all, c) && unbound(all, source, c) by {
         if first.contains_key(c) {
             assert(from_copies(read, source, c, first[c]));
             lemma_from_same_copies(read, all, source, c, first[c]);
+        } else {
+            assert(unbound(all, source, c)) by {
+                assert forall|copy: Copy| #[trigger]
+                    all.contains(copy) && copy.1.command == c implies !binds(copy, source) by {
+                    assert(read.contains(copy));
+                }
+            }
+            assert(has_copy(read, c));
+            let copy = choose|copy: Copy| #[trigger] read.contains(copy) && copy.1.command == c;
+            assert(all.contains(copy));
         }
     }
     assert forall|copy: Copy| #[trigger]
@@ -1172,6 +1227,7 @@ pub open spec fn selects<D: CandidateDecisions>(
 ) -> bool {
     &&& is_source(reports, decision.source_ballot)
     &&& carries_no_votes(who, copies(reports), decision.source_ballot, carried)
+    &&& carries_all(who, copies(reports), decision.source_ballot, carried)
     &&& rule.adds(who, policy, reports, decision.source_ballot, carried, before)
     &&& taken(who, copies(reports), decision.source_ballot, before)
     &&& some_nothings(who, copies(reports), before, decision.entries@)
@@ -1249,6 +1305,15 @@ impl SlowDecision {
                 == NOTHING_ADMISSION)
     }
 
+    /// The report has the payload row that an adoption rests on, whatever its
+    /// voter's record is by now. A nothing has none.
+    pub open spec fn paid_by(self, report: RecoveryReport) -> bool {
+        exists|e: ReportEntry| #[trigger]
+            report.entries@.contains(e) && e.command == self.command && e.admission == Some(
+                self.facts,
+            ) && (e.payload_present || self.facts == NOTHING_ADMISSION)
+    }
+
     /// A copy that the selection takes names the facts.
     pub open spec fn named_in(self, reports: Seq<RecoveryReport>, source: Ballot) -> bool {
         exists|copy: Copy| #[trigger]
@@ -1262,14 +1327,16 @@ impl SlowDecision {
         !says(who, self.command, Executed::No)
     }
 
-    /// The reports still show it: each of its voters that reports, and each
-    /// report synchronized to a later ballot, holds the command.
-    pub open spec fn shown(self, reports: Seq<RecoveryReport>) -> bool {
+    /// The reports still show it: each of its voters that reports has its
+    /// payload, and each report from the source holds the command, if that is
+    /// a later ballot than the decision's or the voter is one of its own.
+    pub open spec fn shown(self, reports: Seq<RecoveryReport>, source: Ballot) -> bool {
         forall|r: RecoveryReport| #[trigger]
             reports.contains(r) ==> {
-                &&& self.voted.contains(r.replica) ==> self.backed_by(r)
-                &&& r.committed_ballot != self.ballot && at_most(self.ballot, r.committed_ballot)
-                    ==> self.held_by(r)
+                &&& self.voted.contains(r.replica) ==> self.paid_by(r)
+                &&& r.committed_ballot == source && (self.ballot != source || self.voted.contains(
+                    r.replica,
+                )) ==> self.held_by(r)
             }
     }
 
@@ -1309,10 +1376,10 @@ impl SlowDecision {
                 self.ballot,
                 r.committed_ballot,
             )
-        // One ballot proposes a command once, and each later one keeps it.
+        // One ballot proposes a command once, and each later one keeps it: what
+        // the selection takes of it is this decision.
         &&& forall|copy: Copy| #[trigger]
-            reported(reports, copy) && copy.1.command == self.command && (committed(copy.1.phase)
-                || accepted(copy.1.phase) && at_most(self.ballot, copy.0.committed_ballot))
+            reported(reports, copy) && copy.1.command == self.command && binds(copy, source)
                 ==> self.holds(
                 copy.1.deps@,
                 copy.1.admission,
@@ -1327,7 +1394,7 @@ impl SlowDecision {
             self.command,
         )
         // Case 1, case 2, and the link that `Follower::selection_gap` checks.
-        &&& self.executed_by(who) || self.committed_in(reports) || self.shown(reports)
+        &&& self.executed_by(who) || self.committed_in(reports) || self.shown(reports, source)
             || self.left_out(reports, source)
     }
 }
@@ -1414,7 +1481,7 @@ pub proof fn theorem_a_slow_decision_survives<D: CandidateDecisions>(
         assert(read.contains(copy) && binds(copy, source));
         assert(before.contains_key(c));
         assert(entries.contains_key(c));
-    } else if !slow.executed_by(who) && slow.shown(reports) {
+    } else if !slow.executed_by(who) && slow.shown(reports, source) {
         let held = if met.committed_ballot == source {
             met
         } else {
@@ -1430,9 +1497,8 @@ pub proof fn theorem_a_slow_decision_survives<D: CandidateDecisions>(
         assert(before.contains_key(c));
         assert(entries.contains_key(c));
         let row = choose|e: ReportEntry| #[trigger]
-            met.entries@.contains(e) && e.command == c && accepted(e.phase) && e.admission == Some(
-                slow.facts,
-            ) && (e.payload_present || slow.facts == NOTHING_ADMISSION);
+            met.entries@.contains(e) && e.command == c && e.admission == Some(slow.facts) && (
+            e.payload_present || slow.facts == NOTHING_ADMISSION);
         assert(read.contains((met, row)));
         assert(may_be_nothing(who, read, before[c], entries[c]));
     }

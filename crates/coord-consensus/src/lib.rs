@@ -145,6 +145,8 @@ mod harnesses;
 mod index;
 pub mod leader;
 pub mod learner;
+#[cfg(verus_keep_ghost)]
+mod link;
 pub mod messages;
 mod nothing;
 pub mod phase;

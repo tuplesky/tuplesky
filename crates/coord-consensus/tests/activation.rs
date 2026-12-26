@@ -29,7 +29,7 @@ use coord_types::ids::*;
 use coord_types::logical_v1::{CanonicalOperation, LogicalRequest, PutOp};
 use coord_types::wire_v1::{MessageV1, RequestV1};
 use coord_types::{CommandId, RetryKey};
-use witness::{ExecutedAs, Recorded, SlowDecision};
+use witness::{Decision, ExecutedAs, Recorded};
 
 fn r(i: u8) -> ReplicaId {
     ReplicaId([i; 16])
@@ -15121,18 +15121,22 @@ fn review_507_the_reports_remember_what_was_decided() {
             let (mut c, commands) = forgotten_decisions_before_b12(lagging, installer_rule);
             let rows: BTreeMap<CommandId, CommandRecord> =
                 dependency_rows(&c.nodes[2].storage).into_iter().collect();
-            let decisions: Vec<SlowDecision> = commands
+            let decisions: Vec<Decision> = commands
                 .iter()
-                .map(|d| SlowDecision {
+                .map(|d| Decision {
                     command: *d,
                     deps: rows[d].deps.clone(),
                     facts: rows[d].payload.expect("a decided command's facts"),
                     ballot: ballot(1, 2),
                     voted: BTreeSet::from([r(1), r(2)]),
+                    path: None,
                 })
                 .collect();
             let recorded = |who: &ExecutedAs, reports: &[RecoveryReport]| -> Vec<_> {
-                decisions.iter().map(|d| d.recorded(who, reports)).collect()
+                decisions
+                    .iter()
+                    .map(|d| witness::recorded(d, who, reports))
+                    .collect()
             };
             let report = |c: &Cluster, i: usize, b| c.nodes[i].follower().report(b);
             let b12 = ballot(12, 0);

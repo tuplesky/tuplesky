@@ -93,6 +93,7 @@ pub(super) fn possible_fast_decisions(
     loop {
         let failing = orders.failing(&kept, decided, counts);
         if failing.is_empty() {
+            counts.ordered(&orders, decided);
             #[cfg(verus_keep_ghost)]
             proof! {
                 lemma_left_by_order(orders, decided, entries@, from_below@, *fast, kept@);
@@ -498,7 +499,7 @@ enum Through {
 
 /// What the order checks read.
 #[cfg_attr(verus_keep_ghost, verus_verify)]
-struct Orders<'a> {
+pub(crate) struct Orders<'a> {
     /// The selection's entries, before any candidate.
     entries: &'a BTreeMap<CommandId, SyncEntry>,
     /// The entries whose path evidence is a below-source report's.
@@ -1598,6 +1599,181 @@ impl<'a> Orders<'a> {
                 Some(own) => own.phase < Phase::Commit,
                 None => self.held.contains(c),
             }
+    }
+
+    /// `Board::never_drops`: whether no pass drops one of `wanted` that keeps
+    /// them all, whatever other candidates it keeps. For tests alone
+    /// (`premises.rs`): it asks the checks of every set of candidates that has
+    /// `wanted`.
+    #[cfg_attr(verus_keep_ghost, verus_spec(r =>
+        requires
+            self.inv(),
+            self.on().told_by(decided),
+            one_word(decided),
+            btree_set_inv(wanted),
+        ensures
+            r == self.on().never_drops(decided, wanted@),
+    ))]
+    pub(super) fn never_drops(
+        &self,
+        wanted: &BTreeSet<CommandId>,
+        decided: &impl CandidateDecisions,
+        counts: &impl Checks,
+    ) -> bool {
+        let mut others: Vec<CommandId> = Vec::new();
+        let mut kept: BTreeSet<CommandId> = BTreeSet::new();
+        let listed = self.fast.candidates.iter();
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            lemma_listing(self.fast.candidates@, listed.remaining());
+        }
+        #[cfg_attr(verus_keep_ghost, verus_spec(iter =>
+            invariant
+                listing(self.fast.candidates@, iter.seq()),
+                btree_set_inv(wanted),
+                btree_set_inv(&kept),
+                kept@ == names(iter.seq().take(iter.index())).to_set().intersect(wanted@),
+                others@.to_set() == names(iter.seq().take(iter.index())).to_set().difference(wanted@),
+                iter.index() == iter.seq().len()
+                    ==> names(iter.seq().take(iter.index())).to_set() == self.fast.candidates@.dom(),
+        ))]
+        for (c, _) in listed {
+            #[cfg(verus_keep_ghost)]
+            proof! {
+                lemma_named_next(self.fast.candidates@, iter.seq(), iter.index());
+                let read = names(iter.seq().take(iter.index())).to_set();
+                lemma_push_fresh_set(others@, *c);
+                assert(read.insert(*c).intersect(wanted@) =~= if wanted@.contains(*c) {
+                    read.intersect(wanted@).insert(*c)
+                } else {
+                    read.intersect(wanted@)
+                });
+                assert(read.insert(*c).difference(wanted@) =~= if wanted@.contains(*c) {
+                    read.difference(wanted@)
+                } else {
+                    read.difference(wanted@).insert(*c)
+                });
+            }
+            if wanted.contains(c) {
+                kept.insert(*c);
+            } else {
+                others.push(*c);
+            }
+        }
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            let all = self.fast.candidates@.dom();
+            lemma_all_wanted(all, wanted@);
+            assert(others@.skip(0) =~= others@);
+            assert(self.on().candidates.dom() =~= all);
+            if wanted@.subset_of(all) {
+                assert(wanted@.union(all.difference(wanted@)) =~= all);
+            }
+        }
+        kept.len() == wanted.len() && self.drops_none(wanted, kept, &others, 0, decided, counts)
+    }
+
+    /// Whether no pass drops one of `wanted` that keeps `kept`, and any of
+    /// `others` from `at` on beside.
+    #[cfg_attr(verus_keep_ghost, verus_spec(r =>
+        requires
+            self.inv(),
+            self.on().told_by(decided),
+            one_word(decided),
+            btree_set_inv(wanted),
+            btree_set_inv(&kept),
+            wanted@.subset_of(kept@),
+            kept@.subset_of(self.on().candidates.dom()),
+            at <= others@.len(),
+            others@.skip(at as int).to_set().subset_of(self.on().candidates.dom()),
+        ensures
+            r == self.on().keeps_through(decided, wanted@, kept@, others@.skip(at as int).to_set()),
+        decreases others@.len() - at,
+    ))]
+    fn drops_none(
+        &self,
+        wanted: &BTreeSet<CommandId>,
+        kept: BTreeSet<CommandId>,
+        others: &Vec<CommandId>,
+        at: usize,
+        decided: &impl CandidateDecisions,
+        counts: &impl Checks,
+    ) -> bool {
+        if at < others.len() {
+            #[cfg(verus_keep_ghost)]
+            proof! {
+                lemma_one_other(self.on(), decided, wanted@, kept@, others@.skip(at as int));
+                assert(others@.skip(at as int).drop_first() =~= others@.skip(at + 1));
+            }
+            let mut with = kept.clone();
+            with.insert(others[at]);
+            return self.drops_none(wanted, with, others, at + 1, decided, counts)
+                && self.drops_none(wanted, kept, others, at + 1, decided, counts);
+        }
+        let failing = self.failing(&kept, decided, counts);
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            assert(others@.skip(at as int).to_set() =~= Set::empty());
+            lemma_one_pass(self.on(), decided, wanted@, kept@, failing@);
+        }
+        if failing.is_empty() {
+            return true;
+        }
+        let dropped = self.dropped_first(&kept, &failing, counts);
+        let mut lost = false;
+        #[cfg_attr(verus_keep_ghost, verus_spec(iter =>
+            invariant
+                iter.seq().unref() == dropped@,
+                btree_set_inv(wanted),
+                lost <==> exists|i: int| 0 <= i < iter.index()
+                    && wanted@.contains(#[trigger] dropped@[i]),
+        ))]
+        for c in &dropped {
+            #[cfg(verus_keep_ghost)]
+            proof! {
+                assert(dropped@[iter.index()] == *c);
+            }
+            lost |= wanted.contains(c);
+        }
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            if lost {
+                let i = choose|i: int| 0 <= i < dropped@.len()
+                    && wanted@.contains(#[trigger] dropped@[i]);
+                assert(dropped@.contains(dropped@[i]));
+            } else {
+                assert forall|c: CommandId| #[trigger] wanted@.contains(c)
+                    implies !self.on().drops(kept@, failing@, c) by {
+                    if dropped@.contains(c) {
+                        let i = choose|i: int| 0 <= i < dropped@.len() && dropped@[i] == c;
+                        assert(wanted@.contains(dropped@[i]));
+                    }
+                }
+            }
+        }
+        !lost
+    }
+}
+
+impl Orders<'_> {
+    /// The selection's entries, before any candidate.
+    pub(super) fn entries(&self) -> &BTreeMap<CommandId, SyncEntry> {
+        self.entries
+    }
+
+    /// Those of `decided` that are candidates, and how many others there are.
+    pub(super) fn candidates_of(
+        &self,
+        decided: &BTreeSet<CommandId>,
+    ) -> (BTreeSet<CommandId>, usize) {
+        let candidates = &self.fast.candidates;
+        let wanted: BTreeSet<CommandId> = decided
+            .iter()
+            .filter(|c| candidates.contains_key(c))
+            .copied()
+            .collect();
+        let others = candidates.len() - wanted.len();
+        (wanted, others)
     }
 }
 

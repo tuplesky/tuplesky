@@ -100,6 +100,68 @@ pub open spec fn finds_votes<D: CandidateDecisions>(
         )
 }
 
+/// The command of a candidate, an entry of report `m`, was voted for by each
+/// reporting member of the fast set, alike: `m` is of one of them.
+pub open spec fn is_voted(
+    reports: Seq<RecoveryReport>,
+    source: Ballot,
+    at: Policy,
+    records: Seq<Records<'_>>,
+    c: CommandId,
+    of: (&ReportEntry, int),
+) -> bool {
+    let (e, m) = of;
+    &&& 0 <= m < reports.len()
+    &&& may_have_voted(at, source, reports[m])
+    &&& reports[m].entries@.contains(*e)
+    &&& e.command == c
+    &&& votes_fast(*e)
+    &&& at.class == FastQuorumClass::C2 ==> forall|i: int|
+        0 <= i < reports.len() && may_have_voted(at, source, #[trigger] reports[i])
+            ==> records[i].contains_key(c) && votes_alike(*e, *records[i][c])
+}
+
+/// Each candidate is.
+pub open spec fn all_voted(
+    reports: Seq<RecoveryReport>,
+    source: Ballot,
+    at: Policy,
+    records: Seq<Records<'_>>,
+    candidates: Map<CommandId, (&ReportEntry, int)>,
+) -> bool {
+    forall|c: CommandId| #[trigger]
+        candidates.contains_key(c) ==> is_voted(reports, source, at, records, c, candidates[c])
+}
+
+/// All candidates are of one report.
+pub open spec fn of_one_report(candidates: Map<CommandId, (&ReportEntry, int)>) -> bool {
+    forall|a: CommandId, b: CommandId| #[trigger]
+        candidates.contains_key(a) && #[trigger] candidates.contains_key(b) ==> candidates[a].1
+            == candidates[b].1
+}
+
+/// ... named by its place among `reporters`: the first, where all of them must
+/// have voted alike.
+pub open spec fn found_voted(
+    reports: Seq<RecoveryReport>,
+    source: Ballot,
+    at: Policy,
+    reporters: Seq<usize>,
+    records: Seq<Records<'_>>,
+    candidates: Map<CommandId, (&ReportEntry, usize)>,
+) -> bool {
+    forall|c: CommandId| #[trigger]
+        candidates.contains_key(c) ==> candidates[c].1 < reporters.len() && (at.class
+            == FastQuorumClass::C2 ==> candidates[c].1 == 0) && is_voted(
+            reports,
+            source,
+            at,
+            records,
+            c,
+            (candidates[c].0, reporters[candidates[c].1 as int] as int),
+        )
+}
+
 /// What a selection does of the possible fast decisions.
 pub ghost enum FastRule<'a> {
     /// The source ballot has no configuration among these voters.
@@ -156,8 +218,10 @@ impl<'a> FastRule<'a> {
                 &&& board.told_by(who)
                 &&& board.leaves(who, kept)
                 &&& finds_votes(who, reports, source, at, carried, entries_of(board.candidates))
+                &&& all_voted(reports, source, at, board.records, board.candidates)
+                &&& at.class == FastQuorumClass::C2 ==> of_one_report(board.candidates)
                 &&& forall|c: CommandId| #[trigger]
-                    board.candidates.contains_key(c) ==> !carried.contains_key(c)
+                    board.candidates.contains_key(c) ==> !carried.contains_key(c) && denies(who, c)
                 &&& adopted(carried, entries_of(board.candidates), kept, before)
             },
         }
@@ -187,7 +251,15 @@ pub open spec fn placed(
     &&& forall|j: int|
         0 <= j < reporters.len() ==> is_member(reports, source, at, #[trigger] reporters[j])
     &&& forall|i: int|
-        0 <= i < count && may_have_voted(at, source, #[trigger] reports[i]) ==> reporters.len() > 0
+        0 <= i < count && may_have_voted(at, source, #[trigger] reports[i]) ==> has_place(
+            reporters,
+            i,
+        )
+}
+
+/// ... among `reporters`.
+pub open spec fn has_place(reporters: Seq<usize>, i: int) -> bool {
+    exists|j: int| 0 <= j < reporters.len() && #[trigger] reporters[j] == i
 }
 
 /// Report `i` is of a member that may have voted.
@@ -252,7 +324,8 @@ pub open spec fn alike_at(
     held.contains_key(e.command) && votes_alike(e, *held[e.command])
 }
 
-/// Where all members count with `e`, `members` are all their places.
+/// `members` are the places of those that count with `e`: all places if all of
+/// them do, and else fewer.
 pub open spec fn all_places(
     reporters: Seq<usize>,
     records: Seq<Records<'_>>,
@@ -260,8 +333,11 @@ pub open spec fn all_places(
     count: int,
     members: Seq<usize>,
 ) -> bool {
-    (forall|j: int| 0 <= j < count ==> #[trigger] alike_at(reporters, records, e, j)) ==> members
-        == Seq::new(count as nat, |j: int| j as usize)
+    &&& (forall|j: int| 0 <= j < count ==> #[trigger] alike_at(reporters, records, e, j))
+        ==> members == Seq::new(count as nat, |j: int| j as usize)
+    &&& members.len() <= count
+    &&& members.len() == count ==> forall|j: int|
+        0 <= j < count ==> #[trigger] alike_at(reporters, records, e, j)
 }
 
 pub proof fn lemma_places_next(
@@ -291,6 +367,63 @@ pub open spec fn records_read(read: Seq<ReportEntry>, records: Records<'_>) -> b
     &&& forall|c: CommandId| #[trigger]
         records.contains_key(c) ==> records[c].command == c && read.contains(*records[c])
     &&& forall|e: ReportEntry| #[trigger] read.contains(e) ==> records.contains_key(e.command)
+}
+
+/// One more report, whose place is added if its member may have voted.
+pub proof fn lemma_placed_next(
+    reports: Seq<RecoveryReport>,
+    source: Ballot,
+    at: Policy,
+    count: int,
+    reporters: Seq<usize>,
+)
+    requires
+        0 <= count < reports.len() <= usize::MAX,
+        placed(reports, source, at, count, reporters),
+    ensures
+        if may_have_voted(at, source, reports[count]) {
+            placed(reports, source, at, count + 1, reporters.push(count as usize))
+        } else {
+            placed(reports, source, at, count + 1, reporters)
+        },
+{
+    let more = reporters.push(count as usize);
+    assert(more[reporters.len() as int] == count);
+    assert forall|i: int| #[trigger] has_place(reporters, i) implies has_place(more, i) by {
+        let j = choose|j: int| 0 <= j < reporters.len() && #[trigger] reporters[j] == i;
+        assert(more[j] == i);
+    }
+}
+
+/// What all places count with, each member that may have voted does.
+pub proof fn lemma_all_voted(
+    reports: Seq<RecoveryReport>,
+    source: Ballot,
+    at: Policy,
+    reporters: Seq<usize>,
+    records: Seq<Records<'_>>,
+    e: ReportEntry,
+    all: bool,
+)
+    requires
+        placed(reports, source, at, reports.len() as int, reporters),
+        all ==> forall|j: int|
+            0 <= j < reporters.len() ==> #[trigger] alike_at(reporters, records, e, j),
+    ensures
+        all ==> forall|i: int|
+            0 <= i < reports.len() && may_have_voted(at, source, #[trigger] reports[i])
+                ==> records[i].contains_key(e.command) && votes_alike(e, *records[i][e.command]),
+{
+    assert forall|i: int|
+        all && 0 <= i < reports.len() && may_have_voted(
+            at,
+            source,
+            #[trigger] reports[i],
+        ) implies records[i].contains_key(e.command) && votes_alike(e, *records[i][e.command]) by {
+        assert(has_place(reporters, i));
+        let j = choose|j: int| 0 <= j < reporters.len() && #[trigger] reporters[j] == i;
+        assert(alike_at(reporters, records, e, j));
+    }
 }
 
 /// A member's report holds a vote that all cast alike.
@@ -638,11 +771,10 @@ impl FastDecision {
                 self.ballot,
                 r.committed_ballot,
             )
-        // One ballot proposes a command once, and each later one keeps it.
+        // One ballot proposes a command once, and each later one keeps it: what
+        // the selection takes of it is this decision.
         &&& forall|copy: Copy| #[trigger]
-            reported(reports, copy) && copy.1.command == c && (committed(copy.1.phase) || accepted(
-                copy.1.phase,
-            ) && at_most(self.ballot, copy.0.committed_ballot)) ==> slow.holds(
+            reported(reports, copy) && copy.1.command == c && binds(copy, source) ==> slow.holds(
                 copy.1.deps@,
                 copy.1.admission,
             )
