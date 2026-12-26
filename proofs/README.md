@@ -1503,7 +1503,8 @@ Not covered:
   [`recovery/order.rs`](../crates/coord-consensus/src/recovery/order.rs) proves is
   that the check finds an order of what it keeps, which could leave two commands
   that neither waits on the other. `tests/protocol_sim.rs` asks it at every
-  selection of every run (`in_one_order`), and found none that doesn't fit.
+  selection of every run (`in_one_order`), after what the candidate executed, and
+  found none that doesn't fit.
 - **What a path says.** Here a vote's path is a digest, whatever it is a digest
   of. The proof takes from it only that the votes which decide a command fast
   have one and the same, and the code's own check asks more: that it is the
