@@ -3346,6 +3346,44 @@ The purge threshold stays the engine's default, 1 GiB of append files.
 
 **Acceptance:** The proof checks in CI with no `assume` outside the manifest. For each property, a guard-removal mutant fails it. `model.rs`'s witnesses and task-d135's traces meet its premises: an executable harness evaluates the Verus spec's `H(reports)` premises (executable twins of its `spec fn`s, proved equal to them) over the states those scenarios and traces reach.
 
+**How it is cut (Dec 25).** The slow path first, as steps of voters whose state is durable at once. Then storage, the fast path, reads and client histories, each on top of the part before. Last the link from the contracts of Ring 1 to Ring 3 to the steps, with the executable premises that the acceptance asks for.
+
+**The slow path (Dec 25).** `coord-consensus`'s `system.rs` has the steps of task-d134's model with the network as a bag, for any number of voters, ballots and commands.
+- **Each command is decided once, and all voters execute one order**, whatever was lost, late or repeated, and through any number of changes of leader and restarts. No selection proposes again what a lower ballot decided or will, unless nothing is ever decided at its own ballot.
+- **Why.** A ballot's commands depend each on the one before, so a ballot has an order. The invariant is that a later ballot took over the start of it, up to whatever may still be decided.
+- **A slip in the TLA+ model.** With the network as a bag, a candidate may learn a commit after its promise. The model's selection left that commit out unless it was executed too, and broke its own safety in 18 steps, past the bounds that CI searches. The code carries it, and task-d135 mends the model.
+- **What the proof does not need** on this path: task-d147's installer rule, and task-d10's bound. Six guards of the steps are not needed either (`proofs/README.md` names them).
+- **Size.** 3,888 lines of proof, 906 of them the steps and the invariant, with no code beside them. Verus takes 6 seconds for them.
+
+**Storage (Dec 25).** Each voter now has a queue of steps that its journal does not have yet, and a crash drops it. The proof is a refinement: what the journals hold goes through the slow path's steps and no others, so everything proved of those holds of it.
+- **Why.** What the others do while a step waits never stands in its way, but for a promise that comes too late for its ballot. A leader's proposal leaves before the rest of its queue (task-d98), and no step in the queue reads what it changes once the leadership is durable.
+- **What was executed only in memory was decided too**, and voters that executed there execute the same order. A crash may take the execution back, never the decision.
+- **Catch-up** is now as the code has it: a voter journals a peer's records first and executes them after, so a restart between the two keeps them as decided.
+- **Size.** 1,448 lines of proof more, 5,336 in all. Verus takes 9 seconds for all of them.
+
+**The fast path, first half (Dec 25).** The model has votes: a voter pre-accepts a command whenever it reaches it, and a command is decided too once the leader accepted it and the rest of the fast set had pre-accepted it alike.
+- **The invariant is simpler for it.** It no longer speaks of places in an order. Every item of an order depends on the one before and on nothing after it, so two orders of decided commands are one order as far as both go, and it is enough that each selection has whatever may still be decided below.
+- **A new leader that learned more since it selected** starts from the longest order of what it knows, which a higher ballot may have given. Entries that wait on a re-proposal are placed after it (task-d33, task-d34), and so is every other uncommitted entry that depends on one: without that guard the proof fails.
+- **It needs task-d10's bound**, which the slow path alone doesn't.
+- **What it takes from the order check** is that no vote that may have been decided is dropped, that no vote stays for what the source left out as decided, and that one order holds all the entries.
+- **Size.** 8,127 lines in all, 1,293 of them the steps. Verus takes 10 seconds for them, and 58 mutants each fail.
+
+**Reads and client histories (Dec 25).** Both are theorems about any run, with no new step.
+- **A read misses nothing.** A leader answers it once a majority confirmed its ballot after the read came, and once it executed all that it had proposed by then. It then has whatever any voter had executed when the read came, and all else that could have been: each decided command that depends on nothing undecided. Each half of the barrier is needed: a mutant without it fails.
+- **Clients see one history.** The answers to commands and reads are those of one order of the commands, and an operation that starts after another was answered comes after it there. If the history has every call, answered or not, then each command of that order is one call's, and none is there twice. So the history is linearizable, whatever crashed or changed leader meanwhile.
+- **Size.** 459 lines, 10 mutants, 2 seconds.
+
+**The fast path, second half (Dec 25).** The order check never drops a command that may have been decided fast. The model takes from the check what its own contract gives in Ring 1: if nothing speaks against any of a set of candidates, whatever others are kept, the selection has all of the set. That a command decided fast is in such a set, with the candidates before it in its leader's order, is proved.
+- **It rests on what a vote says of its voter.** The voter has a trace of all that the vote depends on, and its votes go round in no circle. It installed all of its ballot's Sync first (task-d150), so it settled all that the entries depend on. Whoever accepted a proposal settled all that it depends on. And a voter votes for nothing that its ballot's selection left out as decided, which takes task-d147's installer rule. So that rule is in the model now, and the proof fails without it. Of a vote's path it takes only that the votes of a fast decision have one.
+- **It found two bugs.** With its path check, the code dropped a command decided fast, since a voter's stale record of another command put that one elsewhere (task-d148). The proof is of the check without it. And a voter voted before it had installed all of its Sync, on a path that an earlier ballot had left it (task-d150). The first form of the model ruled such votes out unseen, by what it took a path to be. The model now has every vote that the code can cast, a leader's own among them, which its journal can have before it can accept.
+- **It asked for one comparison.** The code committed a command that the candidate had executed and forgotten without looking how it ran (task-d151).
+- **That one order holds what the selection has** the model still takes from the check, whose contract says that it found one.
+- **Size.** 2,700 lines more, 11,659 in all. Verus takes 23 seconds for them, and 84 mutants each fail.
+
+**What a run of the premises corrected (Dec 25).** A leader that comes back from a restart follows its own ballot and votes there, as `spec/tla` has it and the simulator does in its first runs. The model left that out, and has it now. And a selection says only what the contract of `select_counted` gives of what it proposes again and as nothing: two of its guards went, and the proof holds without them.
+
+**What is left (Dec 25).** The link to the code: from the contracts of Ring 1 to Ring 3 to the steps, with the executable premises that the acceptance asks for.
+
 **Review boundary:** The system-level spec and its proof.
 
 <a id="task-d143"></a>
