@@ -1705,6 +1705,25 @@ module = "Fast"
 config = "witness/reproposal-late.cfg"
 expect = "violates:NotDone"
 
+# A re-proposal waits for its leader's activation: the first acceptance
+# cannot come before the leader installs its own Sync (stops there), and
+# after it both voters take the demoted path (Astra on #464, round 2).
+[[check]]
+name = "reproposal-early"
+set = "pr"
+tool = "tlc"
+module = "Fast"
+config = "witness/reproposal-early.cfg"
+expect = "holds"
+
+[[check]]
+name = "reproposal-active"
+set = "pr"
+tool = "tlc"
+module = "Fast"
+config = "witness/reproposal-active.cfg"
+expect = "violates:NotDone"
+
 [[check]]
 name = "d148-on"
 set = "pr"

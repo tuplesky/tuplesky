@@ -973,6 +973,29 @@ ReproposalLate ==
 ReproposalLateEnd == Done => rpath[0][1] = DEMOTED /\ rpath[1][1] # DEMOTED
 
 (***************************************************************************)
+(* A re-proposal waits for its leader's activation (Astra on #464, round  *)
+(* 2). Voter 2 accepted 1 at b0; node 1 takes b1 and installs it; node 2  *)
+(* takes b2, re-proposing 1 below the source ballot. Before node 2        *)
+(* installs its own Sync, which demotes its b0 acceptance, voter 1 cannot *)
+(* accept the re-proposal (`reproposal-early`, which stops there). Once   *)
+(* node 2 has installed, both get the demoted path (`reproposal-active`). *)
+(***************************************************************************)
+\* @type: Seq({a: Str, v: Int, w: Int, b: Int, c: Int, q: Set(Int)});
+ReproposalEarly ==
+    << St("Propose",0,0,1), St("PreAccept",2,0,1), St("Accept",2,0,1),
+       Camp(1,1,{0,1}), St("Install",1,1,0), Camp(2,2,{1,2}),
+       St("Install",1,2,0), St("Accept",1,2,1),
+       St("Install",2,2,0), St("Accept",2,2,1) >>
+\* @type: Seq({a: Str, v: Int, w: Int, b: Int, c: Int, q: Set(Int)});
+ReproposalActive ==
+    << St("Propose",0,0,1), St("PreAccept",2,0,1), St("Accept",2,0,1),
+       Camp(1,1,{0,1}), St("Install",1,1,0), Camp(2,2,{1,2}),
+       St("Install",2,2,0), St("Install",1,2,0),
+       St("Accept",1,2,1), St("Accept",2,2,1) >>
+ReproposalEarlyWaits == step <= 8
+ReproposalActiveEnd == Done => rpath[1][1] = DEMOTED /\ rpath[2][1] = DEMOTED
+
+(***************************************************************************)
 (* task-d148, the Verus thread's history with five voters. b1's Sync    *)
 (* leaves command 1 out (node 2, which accepted it at b0, reports late), *)
 (* and a client presents it again: b1 proposes 1, 2 and 4 and decides 4  *)

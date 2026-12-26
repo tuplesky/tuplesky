@@ -449,9 +449,10 @@ Decided(c, b) == Cardinality(accepted[b][c]) >= Maj \/ c \in fastd[b]
 \* pre-acceptance (`Leader::repropose` sends `record.path`; the Verus
 \* thread's task-d142 found the model's fresh path, which no follower's
 \* log reached, hid a decision lost to it). The leader encodes that path
-\* once, while it leads b: b's first acceptance of the re-proposal keeps
-\* it in `ppath`, and every later one, delivered late or not, takes it
-\* from there (Astra on #464). `NOPATH` is no proposal's path yet.
+\* once, at its activation and while it leads b: b's first acceptance of
+\* the re-proposal, which waits for that activation, keeps it in `ppath`,
+\* and every later one, delivered late or not, takes it from there
+\* (Astra on #464, rounds 1 and 2). `NOPATH` is no proposal's path yet.
 \* @type: Int => Seq(Int);
 KeyHead(v) == plog[v].synced \o plog[v].pending
 \* @type: Set(Int) => Seq(Int);
@@ -718,9 +719,9 @@ Accept(v, b, c) ==
     \* batch of its own once the proposal batch is durable
     \* (`Proposals::unaccepted`; Astra on #456, round 5).
     /\ ~(Unacked(v, c) /\ unack[v][c].lag)
-    \* With "fast" a re-proposal's path is the one its leader sent while
-    \* it led b (`Leader::repropose`; Astra on #464).
-    /\ Fast /\ kind[b][c] # K_NONE /\ ppath[b][c] = NOPATH => prom[LeaderOf(b)] = b
+    \* With "fast" a re-proposal's path is the one its leader sent once
+    \* activated at b (`Leader::repropose`; Astra on #464).
+    /\ Fast /\ kind[b][c] # K_NONE /\ ppath[b][c] = NOPATH => LeadsAt(LeaderOf(b), b)
     /\ rec' = [rec EXCEPT ![v][c] = [ph |-> ACC, deps |-> pdeps[b][c], bal |-> b]]
     \* With "fast" and storage an acceptance of a new proposal counts once
     \* its batch is durable (`AcceptDurable`).
