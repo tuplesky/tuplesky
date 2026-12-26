@@ -2466,6 +2466,22 @@ fn deliver(
     }
 }
 
+/// Deliver `report` to `node`, which campaigns at its ballot: its replica's
+/// promise and then the report's pages.
+fn deliver_report(node: &mut Follower, report: &RecoveryReport) {
+    let store = coord_types::ids::StoreInstanceId(report.replica.0);
+    let promise = ProtocolMessage::Promise {
+        ballot: report.ballot,
+        synced: report.committed_ballot,
+        replica: report.replica,
+        store,
+    };
+    let pages = coord_consensus::paginate(report, store, coord_consensus::MAX_PAGE_ENTRIES)
+        .into_iter()
+        .map(ProtocolMessage::ReportPage);
+    deliver(node, report.replica, core::iter::once(promise).chain(pages));
+}
+
 /// A replica refused at a position campaigns again once it has executed
 /// that far, and not before (task-d10).
 ///
@@ -4507,7 +4523,8 @@ fn a_campaign_supplies_what_its_candidate_executed() {
 /// reports have x at ACCEPT and the 40 as decided, and the selection waits for
 /// their payloads. Meanwhile the old leader's frontier commits x, r2 executes
 /// it, and then the 40 as their payloads come. A payload that takes room in its
-/// full table has it forget x. The last of the 40 ends the wait. Left at ACCEPT, x would be proposed by nobody again.
+/// full table has it forget x. The last of the 40 ends the wait. Left at
+/// ACCEPT, x would be proposed by nobody again.
 fn forgets_what_it_selected(
     row: impl Fn(CommandRecord) -> Option<CommandRecord>,
 ) -> (Follower, CommandId) {
@@ -4586,22 +4603,7 @@ fn forgets_what_it_selected(
     for entry in &mut report.entries {
         entry.payload_present = true;
     }
-    let store = coord_types::ids::StoreInstanceId(r(1).0);
-    settle_collecting(
-        &mut f,
-        peer_event(
-            r(1),
-            ProtocolMessage::Promise {
-                ballot: b3,
-                synced: b2,
-                replica: r(1),
-                store,
-            },
-        ),
-    );
-    for page in coord_consensus::paginate(&report, store, coord_consensus::MAX_PAGE_ENTRIES) {
-        settle_collecting(&mut f, peer_event(r(1), ProtocolMessage::ReportPage(page)));
-    }
+    deliver_report(&mut f, &report);
     let chosen = |f: &Follower| f.campaign_state().unwrap().decision().cloned();
     let decision = chosen(&f).unwrap_or_else(|| panic!("{:?}", f.take_rejections()));
     assert_eq!(decision.entries[&x].phase, Phase::Accept);
@@ -4640,6 +4642,9 @@ fn forgets_what_it_selected(
         "not bound"
     );
     let effects = f.executed_rows([(x, row(held))]);
+    if f.campaign_state().is_none() {
+        assert!(effects.is_empty(), "nothing bound, no Sync sent");
+    }
     for e in durable_events(&effects) {
         settle_collecting(&mut f, e);
     }
@@ -4655,10 +4660,35 @@ fn what_a_candidate_forgets_while_it_waits_is_compared_with_its_row() {
         .unwrap_or_else(|| panic!("{:?}", f.take_rejections()));
     assert_eq!(won.entries[&x].phase, Phase::Commit);
 
-    // It ran otherwise: what the reports say of x stays an acceptance.
+    // It ran under other facts: two decisions of one command. The campaign
+    // ends before anything of it is bound or sent.
+    let others = Digest32([0x79; 32]);
+    let (mut f, x) = forgets_what_it_selected(|row| {
+        Some(CommandRecord {
+            payload: Some(others),
+            ..row
+        })
+    });
+    assert!(f.won().is_none() && f.campaign_state().is_none());
+    assert_eq!(f.halted(), Some(x));
+    let rejections = f.take_rejections();
+    assert!(
+        rejections.iter().any(|r| matches!(
+            r,
+            FollowerRejection::Campaign(RecoveryError::IncompatibleAdmission {
+                command,
+                second,
+                ..
+            }) if *command == x && *second == others
+        )),
+        "{rejections:?}"
+    );
+
+    // It ran under other dependencies: what the reports say of x stays an
+    // acceptance.
     let (f, x) = forgets_what_it_selected(|row| {
         Some(CommandRecord {
-            payload: Some(Digest32([0x79; 32])),
+            deps: vec![outside_command(98).0],
             ..row
         })
     });
@@ -4727,28 +4757,13 @@ fn what_a_candidate_drops_from_its_ledger_while_it_waits_is_compared_with_its_ro
         accepted(y, &[z], y_payload.admission_digest()),
     ];
     entries.sort_by_key(|e| e.command);
-    let store = coord_types::ids::StoreInstanceId(r(1).0);
     let report = RecoveryReport {
         replica: r(1),
         ballot: b,
         committed_ballot: ballot(0, 0),
         entries,
     };
-    settle_collecting(
-        &mut f,
-        peer_event(
-            r(1),
-            ProtocolMessage::Promise {
-                ballot: b,
-                synced: ballot(0, 0),
-                replica: r(1),
-                store,
-            },
-        ),
-    );
-    for page in coord_consensus::paginate(&report, store, coord_consensus::MAX_PAGE_ENTRIES) {
-        settle_collecting(&mut f, peer_event(r(1), ProtocolMessage::ReportPage(page)));
-    }
+    deliver_report(&mut f, &report);
     let phase = |f: &Follower| {
         let decision = f.campaign_state()?.decision()?;
         Some(decision.entries[&x].phase)

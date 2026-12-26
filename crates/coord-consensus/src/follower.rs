@@ -2022,22 +2022,42 @@ impl Follower {
             // an entry would stay there: a leader proposes nothing again
             // that it retired.
             if let Some(selected) = campaign.decision() {
+                self.campaign_selection_reads += 1;
                 let mut unread = Vec::new();
-                let asked = |e: &&SyncEntry| e.phase < Phase::Commit && table.retired(&e.command);
-                for entry in selected.entries.values().filter(asked) {
-                    match decided.executed(&entry.command) {
-                        ExecutedFacts::Unread => unread.push(entry.command),
+                for entry in selected.entries.values() {
+                    let command = entry.command;
+                    if !table.retired(&command) {
+                        continue;
+                    }
+                    match decided.executed(&command) {
+                        // Two decisions of one command, as in `refusal`,
+                        // which knows only what the table and the payloads
+                        // say of it. Refused here, before a Sync goes out:
+                        // installing it would halt this voter only after
+                        // it won.
+                        ExecutedFacts::With(record) => {
+                            if let (Some(held), Some(selected)) = (record.payload, entry.admission)
+                                && held != selected
+                            {
+                                return self.refuse_campaign(CampaignRefusal::Conflict {
+                                    command,
+                                    held,
+                                    selected,
+                                });
+                            }
+                        }
+                        ExecutedFacts::Unread if entry.phase < Phase::Commit => {
+                            unread.push(command);
+                        }
                         // It can't tell how it executed the command.
-                        ExecutedFacts::WithoutRow => {
+                        ExecutedFacts::WithoutRow if entry.phase < Phase::Commit => {
                             self.rejections.push(FollowerRejection::Campaign(
-                                RecoveryError::ExecutedWithoutRow {
-                                    command: entry.command,
-                                },
+                                RecoveryError::ExecutedWithoutRow { command },
                             ));
                             self.campaign = None;
                             return Vec::new();
                         }
-                        ExecutedFacts::No | ExecutedFacts::With(_) => {}
+                        _ => {}
                     }
                 }
                 if !unread.is_empty() {

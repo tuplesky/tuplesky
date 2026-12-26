@@ -3545,6 +3545,7 @@ No run is known that gets there. The voters that accepted `c` and don't know it 
 **Implement.**
 - **The comparison.** An entry goes to COMMIT only if the candidate knows what it executed the command under, and the dependencies and the facts agree. For a retired command it knows from its ledger or from the durable row.
 - **The read.** The selection asks for the row of an entry at ACCEPT that the candidate executed and forgot, as it does for what it would re-propose (task-d77). A candidate can also execute and forget a command while its selection waits for a payload, so it asks once more before it binds. A command with no row left refuses the campaign: bound at ACCEPT, nobody would propose it again.
+- **The conflict.** An entry that names other facts than the candidate executed the command under refuses the campaign and halts the voter before anything is bound, as task-d14's check does for a command that it still holds.
 
 **Acceptance:** `an_acceptance_of_what_the_candidate_forgot_waits_for_the_row_that_it_is_compared_with` and `a_campaign_supplies_what_its_candidate_executed` have both sides of the comparison, and `what_a_candidate_forgets_while_it_waits_is_compared_with_its_row` and `what_a_candidate_drops_from_its_ledger_while_it_waits_is_compared_with_its_row` have it on a voter, for a command that is forgotten after the selection. The simulator's kept seeds pass. In the whole-system model a candidate commits what it executed just as the entry has it, with a run that shows the case.
 
