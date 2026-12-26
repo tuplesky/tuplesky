@@ -180,14 +180,17 @@ CommittedAtSourceEnd ==
 
 (***************************************************************************)
 (* A Sync installs behind every batch written before it (Gemini on #456). *)
-(* Node 0 proposes 1 at b0 and holds the proposal for its acceptance;     *)
-(* with "payload" it promises b1 all the same, and nodes 1 and 2 bind b1  *)
-(* from their reports. Node 0 installs b1 only once nothing is pending:   *)
-(* not now (`install-flushed`).                                            *)
+(* Node 0 proposes and accepts 1 at b0, its batch held; with "payload" it *)
+(* promises b1 all the same, and nodes 1 and 2 bind b1 from their         *)
+(* reports. Node 0 installs b1 only once the batch is durable, which it   *)
+(* can be (`install-flushed`). It promises nothing between proposing and  *)
+(* accepting: the leader accepts as it builds the batch (`promise-waits`; *)
+(* Astra on #456, round 9).                                                *)
 (***************************************************************************)
 \* @type: Seq({a: Str, v: Int, w: Int, b: Int, c: Int, q: Set(Int)});
 InstallFlushed ==
     << St("Propose", 0, 0, 1),
+       St("Accept", 0, 0, 1),
        Pr(0, 1, 1),
        Pr(1, 1, 1),
        Pr(2, 1, 1),
@@ -195,6 +198,9 @@ InstallFlushed ==
        St("Due", 2, 0, 0),
        Sel(1, 1, {1, 2}) >>
 InstallWaitsFlush == Done => /\ 1 \in bound /\ prom[0] = 1 /\ ~Flushed(0)
-                             /\ ~ENABLED Install(0, 1)
+                             /\ ~ENABLED Install(0, 1) /\ ENABLED AcceptDurable(0, 0, 1)
+\* @type: Seq({a: Str, v: Int, w: Int, b: Int, c: Int, q: Set(Int)});
+PromiseWaits == << St("Propose", 0, 0, 1) >>
+PromiseWaitsEnd == Done => ~ENABLED Promise(0, 1, 1) /\ ENABLED Accept(0, 0, 1)
 
 ================================================================================

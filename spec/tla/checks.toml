@@ -684,6 +684,14 @@ config = "witness/install-flushed.cfg"
 expect = "holds"
 
 [[check]]
+name = "promise-waits"
+set = "pr"
+tool = "tlc"
+module = "Bag"
+config = "witness/promise-waits.cfg"
+expect = "holds"
+
+[[check]]
 name = "fast-own-held"
 set = "pr"
 tool = "tlc"

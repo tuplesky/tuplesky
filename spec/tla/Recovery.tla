@@ -392,6 +392,10 @@ Unacked(v, c) == unack[v][c].on /\ (rec[v][c].bal = unack[v][c].b \/ unack[v][c]
 \* So does an open catch-up window's batch (`take_pending_barriers`;
 \* Astra on #456, round 6).
 Flushed(v) == (\A c \in Cmds : ~Unacked(v, c)) /\ ~cwin[v].open
+\* A batch of the leader's that carries its acceptance, before the model's
+\* acceptance step: the leader accepts as it builds the batch, so nothing
+\* comes between (Astra on #456, round 9).
+Building(v) == \E c \in Cmds : Unacked(v, c) /\ unack[v][c].acc /\ rec[v][c].ph = PRE
 \* A caught-up row a restart reloaded: durable, nothing to go back to.
 Restored == [ph |-> NONE, deps |-> {}, bal |-> -1]
 NoWindow == [cmds |-> {}, open |-> FALSE, after |-> {}, xpos |-> 0]
@@ -1740,6 +1744,7 @@ Promise(v, cand, b) ==
     /\ Promises(v, cand, b)
     \* Without "payload" the report goes with the promise.
     /\ Payload \/ Flushed(v)
+    /\ ~Building(v)
     /\ prom' = [prom EXCEPT ![v] = b]
     /\ rep' = [rep EXCEPT ![b][v] = IF Payload THEN [View(v) EXCEPT !.has = FALSE] ELSE View(v)]
     /\ cut' = [cut EXCEPT ![v][b] = IF Payload THEN {} ELSE Undecided(v)]
