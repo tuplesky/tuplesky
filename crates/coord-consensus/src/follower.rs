@@ -69,7 +69,9 @@ use crate::messages::{
 };
 use crate::phase::Phase;
 use crate::quorum::BallotConfiguration;
-use crate::recovery::{RecoveryError, RecoveryReport, SyncDecision, SyncEntry};
+use crate::recovery::{
+    CandidateDecisions as _, ExecutedFacts, RecoveryError, RecoveryReport, SyncDecision, SyncEntry,
+};
 use crate::reporting::{Kept, follower_report};
 use crate::role::{RecoveredState, publish_all};
 use crate::rows::promise_update;
@@ -2007,9 +2009,70 @@ impl Follower {
                 return self.ask_campaign_payloads(false);
             }
             let table = &self.table;
-            campaign.commit_executed(|c| match table.phase_of(c) {
-                Some(Phase::Executed) => Some(table.record(c).map(|r| r.deps.clone())),
-                _ => None,
+            let decided = OwnDecisions {
+                table,
+                ledger: &self.history.ledger,
+                rows: &self.executed_rows,
+                payloads,
+            };
+            // One it forgot is compared with its row (task-d151). The
+            // selection asked for those it lacked (`carry_executed`), but
+            // since then this candidate may have executed and forgotten
+            // others while it waited for a payload. Bound at ACCEPT, such
+            // an entry would stay there: a leader proposes nothing again
+            // that it retired.
+            if let Some(selected) = campaign.decision() {
+                self.campaign_selection_reads += 1;
+                let mut unread = Vec::new();
+                for entry in selected.entries.values() {
+                    let command = entry.command;
+                    if !table.retired(&command) {
+                        continue;
+                    }
+                    match decided.executed(&command) {
+                        // Two decisions of one command, as in `refusal`,
+                        // which knows only what the table and the payloads
+                        // say of it. Refused here, before a Sync goes out:
+                        // installing it would halt this voter only after
+                        // it won.
+                        ExecutedFacts::With(record) => {
+                            if let (Some(held), Some(selected)) = (record.payload, entry.admission)
+                                && held != selected
+                            {
+                                return self.refuse_campaign(CampaignRefusal::Conflict {
+                                    command,
+                                    held,
+                                    selected,
+                                });
+                            }
+                        }
+                        ExecutedFacts::Unread if entry.phase < Phase::Commit => {
+                            unread.push(command);
+                        }
+                        // It can't tell how it executed the command.
+                        ExecutedFacts::WithoutRow if entry.phase < Phase::Commit => {
+                            self.rejections.push(FollowerRejection::Campaign(
+                                RecoveryError::ExecutedWithoutRow { command },
+                            ));
+                            self.campaign = None;
+                            return Vec::new();
+                        }
+                        _ => {}
+                    }
+                }
+                if !unread.is_empty() {
+                    self.retired_wanted.extend(unread);
+                    return Vec::new();
+                }
+            }
+            campaign.commit_executed(|c| {
+                if table.phase_of(c) != Some(Phase::Executed) {
+                    return None;
+                }
+                match decided.executed(c) {
+                    ExecutedFacts::With(record) => record.payload.map(|facts| (record.deps, facts)),
+                    _ => None,
+                }
             });
             let Some(decision) = campaign.decision().cloned() else {
                 return Vec::new();
@@ -3341,7 +3404,9 @@ impl Follower {
     ///
     /// So are those of retired commands a Sync entry or a proposal named
     /// (task-d121): a decision is checked against what the command was
-    /// executed under before this replica installs or answers it.
+    /// executed under before this replica installs or answers it. And so are
+    /// those of commands that the campaign selected at ACCEPT, and that were
+    /// executed and forgotten before it could bind them (task-d151).
     pub fn executed_rows_wanted(&self) -> Vec<CommandId> {
         let campaign = self
             .campaign
@@ -5294,6 +5359,19 @@ impl Follower {
             .fast_eligible(&self.config.identity.replica)
     }
 
+    /// Whether what this replica pre-accepts now is a fast vote.
+    ///
+    /// Not before every entry of its Sync is installed (task-d150). An entry
+    /// that waits can follow a command that this replica doesn't hold, and its
+    /// path log can equal the new leader's all the same, where an earlier
+    /// ballot anchored the same tail. Its vote for a fresh command then counts,
+    /// and once that missing command reaches it, its record of it follows the
+    /// fresh one. The next selection read a cycle there, and dropped a command
+    /// decided fast.
+    fn votes_fast(&self) -> bool {
+        self.in_fast_set() && self.may_vote() && self.sync_pending.is_empty()
+    }
+
     /// Publish an acknowledgement that waits for `barrier`, where its rows
     /// are staged, and for every other batch still outstanding
     /// ([`RowsHere::rests_on`]).
@@ -5696,7 +5774,8 @@ impl Follower {
         // before its ballot is active -- is reported under its synchronized
         // ballot like any record, and kept with its path it read as a
         // fast-set member's pre-acceptance in that ballot.
-        if !(self.in_fast_set() && self.may_vote()) {
+        let votes = self.votes_fast();
+        if !votes {
             self.table.demote(&command);
         }
         // Both entered the table and the history above.
@@ -5731,7 +5810,7 @@ impl Follower {
         // acknowledged: an acknowledgement in the ballot this replica
         // promised away is an acceptance the candidate's selection cannot
         // see (task-d12). Admission itself is fenced in `on_admitted`.
-        if self.in_fast_set() && self.may_vote() {
+        if votes {
             self.fast_counts.acks += 1;
             let ack = FastAck {
                 replica: self.config.identity.replica,
@@ -7713,8 +7792,7 @@ impl crate::recovery::CandidateDecisions for OwnDecisions<'_> {
         self.table.executed_before(first, then)
     }
 
-    fn executed(&self, command: &CommandId) -> crate::recovery::ExecutedFacts {
-        use crate::recovery::ExecutedFacts;
+    fn executed(&self, command: &CommandId) -> ExecutedFacts {
         if let Some(record) = self.table.record(command) {
             return if record.phase >= Phase::Commit && record.payload.is_some() {
                 ExecutedFacts::With(record.clone())

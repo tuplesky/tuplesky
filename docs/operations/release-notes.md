@@ -3,6 +3,19 @@
 What an operator should know about a build before running it. The
 newest entry comes first.
 
+## After alpha-rc1: no fast vote before a voter has its leader's whole selection
+
+task-d150. A follower that has yet to install part of a new leader's Sync
+no longer acknowledges commands as fast. In a rare history of several
+changes of leader in a row, at five voters, such an acknowledgement could
+decide a command that the next change of leader then ordered otherwise.
+
+- **Upgrading.** Nothing to do. The history needs one voter of an earlier
+  build, so the case is closed only once every voter runs this one.
+- **What it costs.** Shortly after a change of leader, commands take the
+  slow path at a follower that waits for something the new leader
+  selected. The fast path resumes once it has that.
+
 ## After alpha-rc1: survivors lead after losing a forgotten command's executors
 
 task-d147. A voter no longer installs a new leader's Sync that carries a

@@ -713,7 +713,7 @@ def batches(crate: Crate, mutants: list[dict]) -> list[list[dict]]:
     alone, together = [], []
     for mutant in mutants:
         body = own_body((crate.dir / "src" / mutant["file"]).read_text(encoding="utf-8"), mutant)
-        if body is None:
+        if body is None or mutant.get("alone"):
             alone.append([mutant])
             continue
         # Two bodies may have one path, as in two `impl`s of a type, and then
@@ -727,6 +727,19 @@ def batches(crate: Crate, mutants: list[dict]) -> list[list[dict]]:
     return [group["mutants"] for group in together] + alone
 
 
+def modules_of(src: Path, mutant: dict) -> set[str]:
+    """The modules, a file each, of what must fail for the mutant, which may be
+    a proof in another file than it changes. Where a path names no file, as
+    that of a trait's method, what fails is in the file that it changes."""
+    modules = set()
+    for path in mutant["fails"]:
+        parts = path.split("::")[:-1]
+        while parts and not (src / Path(*parts)).with_suffix(".rs").exists():
+            parts.pop()
+        modules.add("::".join(parts or Path(mutant["file"]).with_suffix("").parts))
+    return modules
+
+
 def batch_errors(crate: Crate, mutants: list[dict]) -> list[str]:
     """Why any of ``mutants``, all in one copy of the crate, is not caught as
     its entry says."""
@@ -737,8 +750,11 @@ def batch_errors(crate: Crate, mutants: list[dict]) -> list[str]:
             path = src / file
             text = mutate(path.read_text(encoding="utf-8"), [m for m in mutants if m["file"] == file])
             path.write_text(text, encoding="utf-8")
-        # Only the mutants' modules: the rest of the crate is as it was.
-        modules = sorted({"::".join(Path(m["file"]).with_suffix("").parts) for m in mutants})
+        if module := mutants[0].get("alone"):
+            # It uses nothing of its crate, so it is read without the rest.
+            (src / "lib.rs").write_text(f"#![no_std]\nmod {module};\n", encoding="utf-8")
+        # Only these: the rest of the crate is as it was, or has no say.
+        modules = sorted({module for m in mutants for module in modules_of(src, m)})
         only = [f"--verify-only-module={module}" for module in modules]
         result = crate.verify(src, ("--num-threads=2", *only), cheating=True)
     if not result["read"]:

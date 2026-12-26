@@ -1258,6 +1258,9 @@ struct Stats {
     /// Only what the selection itself decided (`Campaign::decided_nothing`):
     /// a nothing an earlier ballot decided counts in `nothing_carried`.
     nothing_selected: u32,
+    /// Of those, the adopted entries it marked: their payloads are what no
+    /// report holds (the payload shape). The others no report holds at all.
+    nothing_marked: u32,
     /// Nothings a selection that led carried from an earlier ballot, as
     /// marked entries, without deciding them itself.
     nothing_carried: u32,
@@ -2259,6 +2262,9 @@ impl Sim {
                     }
                 }
                 self.stats.nothing_selected += u32::try_from(fresh).unwrap_or(u32::MAX);
+                self.stats.nothing_marked +=
+                    u32::try_from(fresh.saturating_sub(decision.nothing.len() as u64))
+                        .unwrap_or(u32::MAX);
                 self.stats.nothing_carried +=
                     u32::try_from(named.saturating_sub(fresh)).unwrap_or(u32::MAX);
                 let q = f.quorum().clone();
@@ -6369,58 +6375,59 @@ fn a_dependency_whose_only_holder_is_destroyed_is_decided_as_nothing_and_the_sur
     );
 }
 
-/// Seed 2971 at five voters (task-d121's acceptance, the five-voter
+/// Seed 4410 at five voters (task-d121's acceptance, the five-voter
 /// flip): both shapes of the stall in one run. Row 10, task-d119's
 /// targeted schedule as above, no catch-up, the report wait on as it
-/// ships. Node 2 alone holds `753c`, a dependency of an entry node 0's
-/// selections carry, when node 0 gives it up as `Behind` and the knob
-/// destroys node 2. Node 2 also alone held durably the payloads of
-/// `c03a` and `cf3d`, which the other four hold at ACCEPT without them
-/// once the faults stop and every voter restarts (the payload shape).
+/// ships. When the knob destroys node 1, no report of the other four
+/// holds `c175`, a dependency of an entry they carry, nor the payloads of
+/// `2bb4`, `7f45`, `8d75` and `5a96`, which they hold at ACCEPT (the
+/// payload shape).
 ///
-/// Without the rule, node 0's campaign for b65 waits for ever as
-/// `HalfInitialized` for node 2's report, and the heal check fails it.
-/// With the rule, the four voters left decide all three as nothing, lead
-/// and settle every command their own clients submitted. With node 2
-/// only marked, the run leads either way and decides nothing as nothing.
+/// Without the rule, each campaign after that is given up as `Behind` on
+/// `c175`, and no voter leads again. With the rule, the four voters left
+/// decide all five as nothing, lead and settle every command their own
+/// clients submitted. With node 1 only marked, the run leads either way
+/// and decides nothing as nothing.
+///
+/// Seed 2971 stood here until task-d150. Its control waited for ever on a
+/// payload instead, as `HalfInitialized`. That wait is the control of
+/// `under_the_rule_an_acceptance_no_report_holds_a_payload_for_waits_the_bound_and_is_nothing`
+/// in `activation.rs`.
 #[test]
-fn seed_2971_decides_both_shapes_as_nothing_at_five_voters_and_the_survivors_lead() {
+fn seed_4410_decides_both_shapes_as_nothing_at_five_voters_and_the_survivors_lead() {
     let knobs = holders_gone_knobs;
-    let run = |destroy, rule| run_knobs_keeping(5, knobs(destroy, rule), 2971, Some(false));
     // The runs whose rows the test reads, kept whole.
     let kept = |destroy| {
-        let mut sim = Sim::new(5, knobs(destroy, true), 2971);
+        let mut sim = Sim::new(5, knobs(destroy, true), 4410);
         sim.catch_up = false;
         let stats = sim.run();
         (sim, stats)
     };
     let (ruled, gone) = kept(true);
     let Some(on) = gone.gone_on else {
-        panic!("seed 2971 no longer reaches a moment with every holder down: {gone:?}");
+        panic!("seed 4410 no longer reaches a moment with every holder down: {gone:?}");
     };
-    assert_eq!(gone.gone, 0b100, "not node 2 alone destroyed");
+    assert_eq!(gone.gone, 0b10, "not node 1 alone destroyed");
     assert!(
         gone.gone_on_nothing,
         "{} was not executed as nothing: {gone:?}",
         short(&on)
     );
     assert_eq!(
-        gone.nothing_executed,
-        3,
-        "not {} and the two payloads node 2 alone held executed as nothing: {gone:?}",
-        short(&on)
+        gone.nothing_executed, 5,
+        "not `c175` and the four payloads node 1 alone held executed as nothing: {gone:?}"
     );
     // The selection counter's positive control (Astra on #337): the
-    // selection that leads decides `753c` as a re-proposal and marks the
-    // adopted `c03a` and `cf3d`, three in all, which the zero of seeds
-    // 880 and 10776 is read against.
-    assert!(
-        gone.nothing_selected >= 3,
+    // selection that leads decides `c175` as a re-proposal and marks the
+    // four adopted entries, five in all, which the zero of seeds 3509 and
+    // 10776 is read against.
+    assert_eq!(
+        (gone.nothing_selected, gone.nothing_marked),
+        (5, 4),
         "not every selected nothing counted: {gone:?}"
     );
-    // By identity (Astra on #336): `753c`, and `c03a` and `cf3d`, whose
-    // payloads node 2 alone held, each executed as nothing at all four
-    // voters left.
+    // By identity (Astra on #336): `c175`, and the four whose payloads
+    // node 1 alone held, each executed as nothing at all four voters left.
     let nothings: Vec<CommandId> = ruled
         .executed_as_nothing
         .iter()
@@ -6431,11 +6438,11 @@ fn seed_2971_decides_both_shapes_as_nothing_at_five_voters_and_the_survivors_lea
     names.sort();
     assert_eq!(
         names,
-        ["753c", "c03a", "cf3d"],
+        ["2bb4", "5a96", "7f45", "8d75", "c175"],
         "the commands executed as nothing"
     );
     assert!(nothings.contains(&on), "{} is not among them", short(&on));
-    for i in [0usize, 1, 3, 4] {
+    for i in [0usize, 2, 3, 4] {
         for c in &nothings {
             assert!(
                 ruled.nodes[i].executed.contains(c),
@@ -6460,73 +6467,78 @@ fn seed_2971_decides_both_shapes_as_nothing_at_five_voters_and_the_survivors_lea
         gone.nothing_kept_by_drop, 0,
         "condition 5 kept the rule off a selection"
     );
-    // A voter asking node 0 for what follows the command before `c03a`
+    // A voter asking node 0 for what follows the command before `8d75`
     // (Astra on #336): the page goes on past the nothing, which it
     // carries with no payload, its nothing row and the refusal's digest,
     // and the next command's result is the one node 0 executed.
-    let c03a = nothings
+    let unpaid = nothings
         .iter()
         .copied()
-        .find(|c| short(c) == "c03a")
-        .expect("c03a");
+        .find(|c| short(c) == "8d75")
+        .expect("8d75");
     let order = &ruled.nodes[0].executed[..ruled.nodes[0].durable_executed];
     let at = order
         .iter()
-        .position(|c| *c == c03a)
-        .expect("node 0 executed c03a");
-    assert_eq!(at, 22, "c03a is not node 0's 23rd execution");
+        .position(|c| *c == unpaid)
+        .expect("node 0 executed 8d75");
+    assert_eq!(at, 15, "8d75 is not node 0's 16th execution");
     let next = order[at + 1];
-    assert_eq!(short(&next), "1037", "the command after c03a");
+    assert_eq!(short(&next), "20e0", "the command after 8d75");
     let Some(ProtocolMessage::CatchUpPage { entries, .. }) =
-        ruled.page(0, ballot(1, 0), ExecutionPosition::new(22).unwrap())
+        ruled.page(0, ballot(1, 0), ExecutionPosition::new(15).unwrap())
     else {
-        panic!("node 0 served no page after position 22");
+        panic!("node 0 served no page after position 15");
     };
-    assert!(entries.len() >= 2, "the page stops at c03a: {entries:?}");
+    assert!(entries.len() >= 2, "the page stops at 8d75: {entries:?}");
     let nothing = &entries[0];
-    assert_eq!(nothing.command, c03a);
-    assert_eq!(nothing.position.get(), 23);
-    assert!(nothing.payload.is_none(), "c03a served with a payload");
+    assert_eq!(nothing.command, unpaid);
+    assert_eq!(nothing.position.get(), 16);
+    assert!(nothing.payload.is_none(), "8d75 served with a payload");
     assert!(
         nothing
             .decided
             .as_ref()
             .is_some_and(CommandRecord::is_nothing),
-        "c03a served without its nothing row: {:?}",
+        "8d75 served without its nothing row: {:?}",
         nothing.decided
     );
-    assert_eq!(nothing.result_digest, digest_of(&nothing_response(&c03a)));
+    assert_eq!(nothing.result_digest, digest_of(&nothing_response(&unpaid)));
     let after = &entries[1];
     assert_eq!(after.command, next);
-    assert_eq!(after.position.get(), 24);
-    assert!(after.payload.is_some(), "1037 served with no payload");
+    assert_eq!(after.position.get(), 17);
+    assert!(after.payload.is_some(), "20e0 served with no payload");
     assert!(
         after.decided.as_ref().is_some_and(|d| !d.is_nothing()),
-        "1037 served without its row: {:?}",
+        "20e0 served without its row: {:?}",
         after.decided
     );
     assert_eq!(
         after.result_digest,
         digest_of(&ruled.released[&next]),
-        "1037's served result is not the one node 0 executed"
+        "20e0's served result is not the one node 0 executed"
     );
     assert_ne!(after.result_digest, digest_of(&nothing_response(&next)));
 
-    // Control: the rule off, node 2 destroyed. The campaign waits for
-    // the destroyed voter's report and never completes.
-    let (stall, off) = *run(true, false).expect_err("the run without the rule led");
+    // Control: the rule off, node 1 destroyed. Every campaign after the
+    // mark is given up as `Behind` on `c175`, and no voter leads again.
+    let off = run_knobs(5, knobs(true, false), 4410, Some(false))
+        .unwrap_or_else(|e| panic!("the run without the rule failed: {e}"));
+    assert_eq!(off.gone, 0b10, "the control destroyed another voter");
     assert!(
-        stall.contains("did not complete"),
-        "the run without the rule failed otherwise: {stall}"
+        off.gone_on.is_some_and(|c| short(&c) == "c175"),
+        "the control marks another command: {off:?}"
     );
-    assert_eq!(off.gone_on, Some(on), "the control marks another command");
     assert!(
         !off.led_after_gone,
         "the run without the rule led after the mark"
     );
+    assert!(
+        off.behind_after_gone > 0 && off.behind_after_gone == off.behind_after_gone_on_it,
+        "the control gave up on another command: {off:?}"
+    );
 
-    // Control: node 2 only marked. The run leads with the rule, decides
-    // nothing as nothing, and every voter executes the three with their
+    // Control: node 1 only marked. The run leads with the rule, decides
+    // nothing as nothing, and every voter executes the five with their
     // payloads.
     let (kept_all, marked) = kept(false);
     for c in &nothings {
@@ -6565,7 +6577,7 @@ fn seed_2971_decides_both_shapes_as_nothing_at_five_voters_and_the_survivors_lea
 }
 
 /// The selection counter's carry-only control (Astra on #337): in seed
-/// 3212 (row 10, five voters, seed 2971's knobs), the two nothings the
+/// 3212 (row 10, five voters, seed 4410's knobs), the two nothings the
 /// voters left execute are decided by a selection that never leads. The
 /// selection that then leads carries them as marked entries without
 /// deciding them, so it counts them as carried and selects none. Counted
@@ -7251,15 +7263,16 @@ fn row_21_fails_a_commands_vote_and_adoption_batches_in_order() {
 /// must be the one the puller computes for itself.
 ///
 /// With a donor whose page reads the order with the nothings in it, as
-/// it did before `c289ee61`, seeds 254, 681 and 1099 fail here as a
-/// catch-up divergence: of seeds 0 to 1,499, these three alone. Seeds 681
-/// and 1099 pull a nothing in the page, and 254 pulls only the commands
-/// after one. Seeds 702 and 942, which first showed it, no longer reach
-/// the mark since a donor that can show no command sends no page, as
-/// `coordd`'s doesn't (Astra on #336).
+/// it did before `c289ee61`, seeds 681, 702 and 1099 fail here as a
+/// catch-up divergence: of the seeds 0 to 1,499 that destroy node 0, these
+/// three alone. Each pulls a nothing in a page. Seed 942, which first
+/// showed it with 702, no longer reaches the mark since a donor that can
+/// show no command sends no page, as `coordd`'s doesn't (Astra on #336),
+/// and 254 since a follower casts no fast vote before its whole Sync is
+/// installed (task-d150).
 #[test]
 fn a_voter_catching_up_past_a_nothing_reads_the_order_its_donor_executed() {
-    for seed in [254, 681, 1099] {
+    for seed in [681, 702, 1099] {
         let stats = run_knobs(3, holders_gone_knobs(true, true), seed, Some(true))
             .unwrap_or_else(|e| panic!("{e}"));
         assert_eq!(stats.gone, 0b1, "seed {seed}: {stats:?}");
@@ -7446,36 +7459,28 @@ fn seeds_755_and_704_bind_a_superseded_selection_under_the_rule() {
     }
 }
 
-/// Seeds 19/5/928 (every acknowledgement to a follower lost) and
-/// 23/5/558, without catch-up and without the rule (testing on #312): the
-/// same superseded bind, under either fence. Each fails the oracle at
-/// selection time on the carry before this check, and passes every other
-/// oracle with it.
+/// Seed 19/5/928 (every acknowledgement to a follower lost), without
+/// catch-up and without the rule (testing on #312): the same superseded
+/// bind, under either fence. It fails the oracle at selection time on the
+/// carry before this check, and passes every other oracle with it. The
+/// payload wait holds the bind of b2/0 past b3/1's decision.
 ///
-/// In 928 the payload wait holds the bind of b2/0 past b3/1's decision. In
-/// 558 node 3's own durable write does: its last payload comes at step 1151,
-/// and its Sync of b17/3 reaches node 2 at step 1161. b18/0 has decided `1083`
-/// by step 1162, and the selection is durable at step 1168 (traced).
+/// Seed 23/5/558 stood beside it until task-d150: there node 3's own
+/// durable write held the bind of b17/3 past b18/0's decision of `1083`
+/// (traced). With task-d150's rule no seed of row 23 up to 18,000 reaches
+/// that. The oracle passes both over by the one count of promises
+/// (`Sim::superseded`), which the next test asks.
 #[test]
-fn seeds_928_and_558_bind_a_superseded_selection_without_the_rule() {
-    let runs = [
-        (19, 928, 1_000_000),
-        (23, 558, Knobs::row(23).peer_ack_loss),
-    ];
-    for (row, seed, peer_ack_loss) in runs {
-        for fence in [Fence::Off, Fence::On] {
-            let knobs = Knobs {
-                decide_nothing: Some(false),
-                peer_ack_loss,
-                fence,
-                ..Knobs::row(row)
-            };
-            let stats = run_knobs(5, knobs, seed, Some(false)).unwrap();
-            assert!(
-                stats.superseded_binds > 0,
-                "seed {seed}, {fence:?}: {stats:?}"
-            );
-        }
+fn seed_928_binds_a_superseded_selection_without_the_rule() {
+    for fence in [Fence::Off, Fence::On] {
+        let knobs = Knobs {
+            decide_nothing: Some(false),
+            peer_ack_loss: 1_000_000,
+            fence,
+            ..Knobs::row(19)
+        };
+        let stats = run_knobs(5, knobs, 928, Some(false)).unwrap();
+        assert!(stats.superseded_binds > 0, "{fence:?}: {stats:?}");
     }
 }
 
@@ -7544,7 +7549,7 @@ fn a_selection_is_superseded_only_by_a_quorum_of_durable_later_promises() {
     );
 }
 
-/// Seeds 880 and 10776 (row 10, three voters, task-d119's targeted
+/// Seeds 3509 and 10776 (row 10, three voters, task-d119's targeted
 /// schedule, no catch-up): without the rule each gives a campaign up as
 /// `Behind` on a command no voter executed. With the rule neither gives
 /// up, and neither decides a nothing (lead on #336): where its selection
@@ -7552,7 +7557,7 @@ fn a_selection_is_superseded_only_by_a_quorum_of_durable_later_promises() {
 /// task-d120's bound for the payload's holders, and the command commits
 /// with its payload. No selection that leads decides a nothing.
 #[test]
-fn seeds_880_and_10776_lead_under_the_rule_where_they_gave_up_as_behind() {
+fn seeds_3509_and_10776_lead_under_the_rule_where_they_gave_up_as_behind() {
     let knobs = |rule: bool| Knobs {
         peer_ack_loss: 750_000,
         hold: 160_000,
@@ -7561,7 +7566,7 @@ fn seeds_880_and_10776_lead_under_the_rule_where_they_gave_up_as_behind() {
         decide_nothing: Some(rule),
         ..Knobs::row(10)
     };
-    for seed in [880, 10776] {
+    for seed in [3509, 10776] {
         let ruled = run_knobs(3, knobs(true), seed, Some(false)).unwrap();
         assert_eq!(ruled.behind, 0, "seed {seed}: {ruled:?}");
         assert!(ruled.healed, "seed {seed}: {ruled:?}");

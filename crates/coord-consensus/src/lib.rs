@@ -159,6 +159,8 @@ pub mod speculation;
 mod submission;
 pub mod summary;
 #[cfg(verus_keep_ghost)]
+mod system;
+#[cfg(verus_keep_ghost)]
 pub mod trusted;
 pub mod vote;
 
