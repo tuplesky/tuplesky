@@ -815,9 +815,9 @@ the proposal alone, and a lost window goes back to PRE-ACCEPT
 (`caught-lagging`). A Sync installs
 only behind every batch written before it (`Flushed`, which a promise
 under "payload" does not wait for; `install-flushed`; Gemini on #456).
-Nothing comes between the leader's proposal and its acceptance when its
-guard passed, a promise included, since the code accepts as it builds the
-batch (`Building`, `promise-waits`; Astra on #456, round 9).
+When the guard passes, the model defers a higher promise until the
+leader has recorded its acceptance, since the code accepts as it builds
+the batch (`Building`, `promise-waits`; Astra on #456, round 9).
 Early send now runs with the fast path
 (rows 18 and 23), and a client presents a command again whose proposal
 every voter lost. The checker keeps the search small in two ways. Only a
