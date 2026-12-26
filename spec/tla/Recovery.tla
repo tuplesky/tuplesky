@@ -448,7 +448,10 @@ Decided(c, b) == Cardinality(accepted[b][c]) >= Maj \/ c \in fastd[b]
 \* own record's path, which its activation demoted if the record was a
 \* pre-acceptance (`Leader::repropose` sends `record.path`; the Verus
 \* thread's task-d142 found the model's fresh path, which no follower's
-\* log reached, hid a decision lost to it).
+\* log reached, hid a decision lost to it). The leader encodes that path
+\* once, while it leads b: b's first acceptance of the re-proposal keeps
+\* it in `ppath`, and every later one, delivered late or not, takes it
+\* from there (Astra on #464). `NOPATH` is no proposal's path yet.
 \* @type: Int => Seq(Int);
 KeyHead(v) == plog[v].synced \o plog[v].pending
 \* @type: Set(Int) => Seq(Int);
@@ -456,9 +459,15 @@ Anchor(ts) == << -1 - (IF 1 \in ts THEN 1 ELSE 0) - (IF 2 \in ts THEN 2 ELSE 0)
                     - (IF 3 \in ts THEN 4 ELSE 0) - (IF 4 \in ts THEN 8 ELSE 0) >>
 \* @type: Seq(Int);
 DEMOTED == <<0>>
+\* @type: Seq(Int);
+NOPATH == << -99 >>
 \* @type: (Int, Int) => Seq(Int);
 ReproposalPath(b, c) ==
     IF rec[LeaderOf(b)][c].ph \in {ACC, COM} THEN rpath[LeaderOf(b)][c] ELSE DEMOTED
+\* The path b's acceptance of c writes: its proposal's, or the
+\* re-proposal's the leader sent.
+\* @type: (Int, Int) => Seq(Int);
+AccPath(b, c) == IF kind[b][c] = K_NONE \/ ppath[b][c] # NOPATH THEN ppath[b][c] ELSE ReproposalPath(b, c)
 \* @type: (Seq(Int), Int) => Int;
 IndexOf(q, c) == IF \E i \in DOMAIN q : q[i] = c THEN CHOOSE i \in DOMAIN q : q[i] = c ELSE 0
 \* `PathLog::apply`: a leader ordered c with path h, at the proposal
@@ -514,7 +523,7 @@ Init ==
     /\ rpath = [v \in Voters |-> [c \in Cmds |-> <<>>]]
     /\ plog = [v \in Voters |-> NoLog]
     /\ ktail = [v \in Voters |-> {}]
-    /\ ppath = [b \in Ballots |-> [c \in Cmds |-> <<>>]]
+    /\ ppath = [b \in Ballots |-> [c \in Cmds |-> NOPATH]]
     /\ pseq = [b \in Ballots |-> [c \in Cmds |-> 0]]
     /\ facks = [b \in Ballots |-> [c \in Cmds |-> {}]]
     /\ fastd = [b \in Ballots |-> {}]
@@ -709,6 +718,9 @@ Accept(v, b, c) ==
     \* batch of its own once the proposal batch is durable
     \* (`Proposals::unaccepted`; Astra on #456, round 5).
     /\ ~(Unacked(v, c) /\ unack[v][c].lag)
+    \* With "fast" a re-proposal's path is the one its leader sent while
+    \* it led b (`Leader::repropose`; Astra on #464).
+    /\ Fast /\ kind[b][c] # K_NONE /\ ppath[b][c] = NOPATH => prom[LeaderOf(b)] = b
     /\ rec' = [rec EXCEPT ![v][c] = [ph |-> ACC, deps |-> pdeps[b][c], bal |-> b]]
     \* With "fast" and storage an acceptance of a new proposal counts once
     \* its batch is durable (`AcceptDurable`).
@@ -730,15 +742,16 @@ Accept(v, b, c) ==
     \* The record takes the leader's path, and the key log the leader's
     \* order (`CommandTable::adopt`, `PathLog::sync`).
     /\ IF Fast
-       THEN LET h == IF kind[b][c] = K_NONE THEN ppath[b][c] ELSE ReproposalPath(b, c) IN
+       THEN LET h == AccPath(b, c) IN
             /\ rpath' = [rpath EXCEPT ![v][c] = h]
             /\ plog' = [plog EXCEPT ![v] = Apply(v, c, b, pseq[b][c], h)]
-       ELSE UNCHANGED <<rpath, plog>>
+            /\ ppath' = [ppath EXCEPT ![b][c] = h]
+       ELSE UNCHANGED <<rpath, plog, ppath>>
     /\ UNCHANGED <<exec, row, prom, sync, copyKind, copyDeps, pending, propd, pdeps,
                    pnothing, bound, kind, edeps, reporters, cut, tail, submitted, restarts,
                    commitLinkRefusals, incompatible,
                    dur, seen, deposed, sentEarly, caught, prior, rep,
-                   ktail, ppath, pseq, facks, fastd, epath, priorPath, cwin, due,
+                   ktail, pseq, facks, fastd, epath, priorPath, cwin, due,
                    gen, peerRow, counted, rd, rprop>>
     \* The acceptance's row is durable at once here, and the journal is
     \* FIFO: every Sync row v had queued before it is written too (Astra on
@@ -855,7 +868,6 @@ Execute(v, c) ==
 
 \* What b's acceptance of c writes: the record and the path (`Accept`).
 AccRec(b, c) == [ph |-> ACC, deps |-> pdeps[b][c], bal |-> b]
-AccPath(b, c) == IF kind[b][c] = K_NONE THEN ppath[b][c] ELSE ReproposalPath(b, c)
 \* What v's pending batch of c writes: the acceptance, or the leader's
 \* proposal at PRE-ACCEPT alone where its guard failed (Gemini on #456: a
 \* window's COMMIT over that proposal is no acceptance).
@@ -1919,11 +1931,15 @@ MergedIn(v, b) ==
 \* The installer-side rule's test (candidate, off by default).
 \* An entry at ACCEPT is read too, for a dependency the Sync neither
 \* carries nor re-proposes (task-d149, `install::left_out`).
-OmitsUnexecuted(v, b) ==
-    \E e \in Cmds : kind[b][e] \in {K_ACC, K_COM} /\
-        \E d \in edeps[b][e] : /\ kind[b][d] \notin {K_ACC, K_COM}
-                               /\ kind[b][e] = K_COM \/ kind[b][d] \notin {K_REPROP, K_NOTHING}
-                               /\ d \notin ExecSet(v)
+\* Entry e of b's Sync waits at v on d (`install::left_out`).
+\* @type: (Int, Int, Int, Int) => Bool;
+WaitsOn(v, b, e, d) ==
+    /\ kind[b][e] \in {K_ACC, K_COM}
+    /\ d \in edeps[b][e]
+    /\ kind[b][d] \notin {K_ACC, K_COM}
+    /\ kind[b][e] = K_COM \/ kind[b][d] \notin {K_REPROP, K_NOTHING}
+    /\ d \notin ExecSet(v)
+OmitsUnexecuted(v, b) == \E e, d \in Cmds : WaitsOn(v, b, e, d)
 
 Install(v, b) ==
     /\ b \in bound
@@ -2256,13 +2272,11 @@ InstallWaitServed ==
     InstallerRule =>
         \A v \in Voters, b \in bound :
             (prom[v] <= b /\ sync[v] < b) =>
-                \A e \in Cmds : kind[b][e] = K_COM =>
-                    \A d \in edeps[b][e] :
-                        (kind[b][d] \notin {K_ACC, K_COM} /\ d \notin ExecSet(v)) =>
-                            \E w \in reporters[b] : d \in ExecSet(w)
+                \A e, d \in Cmds :
+                    WaitsOn(v, b, e, d) => \E w \in reporters[b] : d \in ExecSet(w)
 
 \* A candidate is never held back by the rule from its own Sync: what its
-\* selection leaves out of a COMMIT entry's order it executed itself, or a
+\* selection leaves out of an entry's order it executed itself, or a
 \* reporter did. The code exempts a leader's own Sync on this (task-d147).
 LeaderNeverWaits ==
     InstallerRule =>

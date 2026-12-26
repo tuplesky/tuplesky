@@ -1691,6 +1691,16 @@ module = "Fast"
 config = "witness/reproposal-path.cfg"
 expect = "violates:NotDone"
 
+# A re-proposal delivered after its leader moved to a later ballot keeps
+# the path that leader sent at its own ballot (Astra on #464).
+[[check]]
+name = "reproposal-late"
+set = "pr"
+tool = "tlc"
+module = "Fast"
+config = "witness/reproposal-late.cfg"
+expect = "violates:NotDone"
+
 [[check]]
 name = "d148-on"
 set = "pr"
@@ -1721,4 +1731,4 @@ set = "pr"
 tool = "tlc"
 module = "Fast"
 config = "witness/d150-off.cfg"
-expect = "violates:D150End"
+expect = "violates:D150Vote"
