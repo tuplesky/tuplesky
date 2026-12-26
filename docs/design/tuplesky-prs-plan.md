@@ -3387,7 +3387,7 @@ The purge threshold stays the engine's default, 1 GiB of append files.
 - **What the code selects is a step the model allows**, if it fits in one order and turns no entry into a nothing. So is what it binds, once it has marked what the candidate executed (task-d151).
 - **The premises run.** `recovery/premises.rs` has them as functions, each proved to say what its specification does. The simulator asks them at every selection of every run, and `model.rs` and `activation.rs` of theirs.
 - **What running them found.** Three clauses of `H(reports)` asked more than the replicas leave: a voter of a decision reports its payload, but maybe not the command at ACCEPT. And the model's leader, above.
-- **Asked but not proved:** that a selection fits in one order, one that goes on from what the candidate executed. The simulator checks it at every selection, one that replaces an earlier one of its campaign among them, and it counts the votes of a command that no frontend hears of (task-d100).
+- **Asked but not proved:** that a selection fits in one order, one that goes on from what the candidate executed. The simulator checks it at every selection, one that replaces an earlier one of its campaign among them, and it counts the votes that no frontend hears of: of a command answered on its release alone (task-d100), and of a leader for what it proposes again.
 
 **What is left.** That the machines take the model's steps: that a voter's rows are what a voter of the model holds, and so its reports. Until then task-d135's traces stand for it.
 
