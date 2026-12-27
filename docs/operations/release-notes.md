@@ -6,16 +6,21 @@ newest entry comes first.
 ## v0.1.0-alpha.2
 
 The second alpha, after v0.1.0-alpha.1 (whose code is alpha-rc1's). It
-fixes two safety bugs that alpha.1 has, so move every domain to it, those
-with five voters first.
+fixes three safety bugs that alpha.1 has, so move every domain to it,
+those with five voters first.
 
-- **The two safety bugs.** After several changes of leader, a command
-  that had been decided fast could be decided again in another order,
-  and voters could then execute two histories. The entries "a new leader
-  keeps every command that may have been decided fast" (task-d148) and
-  "no fast vote before a voter has its leader's whole selection"
+- **Two safety bugs at five voters.** After several changes of leader, a
+  command that had been decided fast could be decided again in another
+  order, and voters could then execute two histories. The entries "a new
+  leader keeps every command that may have been decided fast" (task-d148)
+  and "no fast vote before a voter has its leader's whole selection"
   (task-d150) state each. Both were found while proving the protocol,
   not in a run, and the known histories need five voters.
+- **One at three voters or more.** Around two changes of leader in quick
+  succession, a voter's old acceptance could be read as a new leader's,
+  which could let two leaders decide differently. See "a voter's records
+  are written in the order it made them". No run is known in which a
+  decided command was lost or reordered.
 - **alpha.1's stores don't open.** The store format went from 4 to 6
   (task-d117). An alpha.2 voter started on an alpha.1 store exits with
   status 2 and "store format 4 is not this build's (6)", under either
@@ -64,6 +69,41 @@ start that alpha.2 refused leaves them usable.
 The entries marked "alpha.2" below say what changed since alpha.1. Where
 one says what upgrading in place does, it is about a store that a build
 of `main` after alpha.1 wrote at format 6, not one of alpha.1's.
+
+## alpha.2: a voter's records are written in the order it made them
+
+What a follower decides as it executes a command was written only after
+the projection's next commit. A record of a later change of leader could
+be written before it. The older record then undid the newer one, in two
+ways:
+
+- **A promise taken back.** A follower that is behind holds a new leader's
+  selection until it has executed what the selection rests on (task-d147,
+  below). When it then recorded the selection, it could replace the
+  record of a promise it had already given to a still newer candidate.
+  Restarted, it could vote under the leader that it had promised away. It
+  takes a voter that is behind and two changes of leader within
+  milliseconds of each other. alpha.1 doesn't have this one: task-d147
+  came after it.
+- **An old acceptance reported as a new leader's.** A follower with a full
+  command table keeps a proposal that the leader relayed to it, and
+  accepts it when an execution makes room. That record could follow the
+  selection of a new leader that left the command out, and the next change
+  of leader read it as accepted under that leader. It takes a full table,
+  a relayed proposal, a change of leader within milliseconds, and then
+  another one. alpha.1 has this one.
+
+Either could, at three voters or more, let two leaders decide differently.
+No run is known in which a decided command was lost or reordered. The
+records now go out in the order they were made.
+
+- **Upgrading.** Nothing more to do from alpha.1: a restored voter starts
+  a new journal, with none of the old one's records. Upgrading in place
+  from a build of `main` after alpha.1 changes no format, but a voter
+  whose records that build wrote in the wrong order reads them as they
+  are. The next promise it gives replaces a promise taken back, and the
+  next selection it installs replaces an old acceptance. Upgrade while
+  the leader is stable.
 
 ## alpha.2: a new leader keeps every command that may have been decided fast
 
