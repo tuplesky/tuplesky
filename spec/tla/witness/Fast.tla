@@ -936,4 +936,109 @@ CaughtLaggingEnd ==
     Done => /\ 1 \notin accepted[1][2]
             /\ rec[1][2] = [ph |-> PRE, deps |-> {1}, bal |-> 1]
 
+
+(***************************************************************************)
+(* A re-proposal carries the leader's own record's path, the demoted one  *)
+(* where the leader held a pre-acceptance (`Leader::repropose`). The      *)
+(* Verus thread's history (task-d142): commands 1 and 2 at b0, node 1     *)
+(* pre-accepts only 2; b3 and b5 re-propose, node 0 decides 3 fast at b5  *)
+(* and pre-accepts 1 behind it; b6's selection must not lose 3. With the  *)
+(* model's old fresh re-proposal path, which no follower's log reached,   *)
+(* b6 re-proposed 3 (Safety). `reproposal-path` runs to its end.          *)
+(***************************************************************************)
+\* @type: Seq({a: Str, v: Int, w: Int, b: Int, c: Int, q: Set(Int)});
+ReproposalPathRun ==
+    << St("Propose",0,0,1), St("Propose",0,0,2), St("PreAccept",1,0,2),
+       Camp(0,3,{0,1}), St("Install",0,3,0), St("Install",1,3,0),
+       Camp(2,5,{1,2}), St("Install",2,5,0), St("Report",0,5,0), St("Install",0,5,0),
+       St("Propose",0,0,3), St("PreAccept",0,5,3), St("FastCommit",0,5,3),
+       St("PreAccept",0,5,1), St("Accept",2,5,2), Camp(0,6,{0,2}) >>
+
+(***************************************************************************)
+(* A re-proposal delivered late keeps the path its leader sent. Node 1    *)
+(* takes b1 and re-proposes 1, which it held pre-accepted: the demoted    *)
+(* path. Its own acceptance goes first; the copy to node 0 is late. Node  *)
+(* 2 takes b2 without 1, and a client presents 1 again: node 1 reports    *)
+(* late, installs b2 and accepts b2's proposal under a path of b2's. Node *)
+(* 0, still at b1, then accepts b1's re-proposal under b1's demoted path, *)
+(* not node 1's record as it stands (`reproposal-late`; Astra on #464).   *)
+(***************************************************************************)
+\* @type: Seq({a: Str, v: Int, w: Int, b: Int, c: Int, q: Set(Int)});
+ReproposalLate ==
+    << St("Propose",0,0,1), St("PreAccept",1,0,1),
+       Camp(1,1,{0,1,2}), St("Install",1,1,0), St("Install",0,1,0), St("Accept",1,1,1),
+       Camp(2,2,{2,3,4}), St("Install",2,2,0), St("Propose",0,0,1),
+       St("Report",1,2,0), St("Install",1,2,0), St("PreAccept",1,2,1), St("Accept",1,2,1),
+       St("Accept",0,1,1) >>
+ReproposalLateEnd == Done => rpath[0][1] = DEMOTED /\ rpath[1][1] # DEMOTED
+
+(***************************************************************************)
+(* A re-proposal waits for its leader's activation (Astra on #464, round  *)
+(* 2). Voter 2 accepted 1 at b0; node 1 takes b1 and installs it; node 2  *)
+(* takes b2, re-proposing 1 below the source ballot. Before node 2        *)
+(* installs its own Sync, which demotes its b0 acceptance, voter 1 cannot *)
+(* accept the re-proposal (`reproposal-early`, which stops there). Once   *)
+(* node 2 has installed, both get the demoted path (`reproposal-active`). *)
+(***************************************************************************)
+\* @type: Seq({a: Str, v: Int, w: Int, b: Int, c: Int, q: Set(Int)});
+ReproposalEarly ==
+    << St("Propose",0,0,1), St("PreAccept",2,0,1), St("Accept",2,0,1),
+       Camp(1,1,{0,1}), St("Install",1,1,0), Camp(2,2,{1,2}),
+       St("Install",1,2,0), St("Accept",1,2,1),
+       St("Install",2,2,0), St("Accept",2,2,1) >>
+\* @type: Seq({a: Str, v: Int, w: Int, b: Int, c: Int, q: Set(Int)});
+ReproposalActive ==
+    SubSeq(ReproposalEarly, 1, 7)
+    \o << St("Install",2,2,0), St("Accept",1,2,1), St("Accept",2,2,1) >>
+ReproposalEarlyWaits == step <= 8
+ReproposalActiveEnd == Done => rpath[1][1] = DEMOTED /\ rpath[2][1] = DEMOTED
+
+(***************************************************************************)
+(* task-d148, the Verus thread's history with five voters. b1's Sync    *)
+(* leaves command 1 out (node 2, which accepted it at b0, reports late), *)
+(* and a client presents it again: b1 proposes 1, 2 and 4 and decides 4  *)
+(* fast. b2's selection reads node 2's records, which name dependencies  *)
+(* no leader gave. With the possible-fast rule's path check ("d148" in   *)
+(* FixesOff) b2 drops 4, decided fast, and proposes it again under other *)
+(* dependencies (`d148-off`, Safety); without it b2 keeps 4 (`d148-on`). *)
+(***************************************************************************)
+\* @type: Seq({a: Str, v: Int, w: Int, b: Int, c: Int, q: Set(Int)});
+D148 ==
+    << St("Propose",0,0,1), St("PreAccept",2,0,1), St("Accept",2,0,1),
+       Camp(1,1,{1,3,4}), St("Report",2,1,0), St("PreAccept",2,0,2),
+       St("Install",1,1,0), St("Install",2,1,0), St("Install",3,1,0), St("Install",4,1,0),
+       St("Propose",0,0,1), St("Propose",0,0,2), St("Propose",0,0,4),
+       St("PreAccept",3,1,1), St("PreAccept",3,1,2), St("PreAccept",3,1,4),
+       St("PreAccept",2,1,4), St("PreAccept",2,1,3), St("PreAccept",2,1,1),
+       St("Accept",1,1,1), St("Accept",1,1,2), St("Accept",1,1,4),
+       St("Accept",3,1,1), St("Accept",3,1,2),
+       St("PreAccept",4,1,1), St("PreAccept",4,1,2), St("Accept",4,1,1), St("Accept",4,1,2),
+       St("FastCommit",0,1,4),
+       St("Commit",1,1,1), St("Commit",1,1,2), St("Commit",1,1,4),
+       St("Execute",1,0,1), St("Execute",1,0,2), St("Execute",1,0,4),
+       Camp(2,2,{2,3,4}) >>
+
+
+(***************************************************************************)
+(* task-d150: a follower casts no fast vote while an entry of its Sync    *)
+(* still waits to be installed (`Follower::votes_fast`), and its record   *)
+(* keeps the demoted path. Node 1 takes b1 and re-proposes 1; node 2      *)
+(* installs b1 with 1 pending, then pre-accepts b1's new command 2, whose *)
+(* payload came before its proposal ("payload"): an acknowledgement held  *)
+(* for that proposal before it was made, so no dependencies or path of    *)
+(* the proposal's can refuse it. With "d150" in FixesOff it is held       *)
+(* (`d150-off`, D150Vote); with the fix it is not, and the path is the    *)
+(* demoted one (`d150-on`, D150Path) (Astra on #464).                     *)
+(***************************************************************************)
+\* @type: Seq({a: Str, v: Int, w: Int, b: Int, c: Int, q: Set(Int)});
+D150 ==
+    << St("Propose", 0, 0, 1),
+       St("PreAccept", 1, 0, 1),
+       Camp(1, 1, {1, 2}),
+       St("Install", 1, 1, 0),
+       St("Install", 2, 1, 0),
+       St("PreAccept", 2, 1, 2) >>
+D150Vote == Done => 2 \notin facks[1][2]
+D150Path == Done => /\ 1 \in pending[2] /\ 2 \notin propd[1] /\ rpath[2][2] = DEMOTED
+
 ================================================================================
