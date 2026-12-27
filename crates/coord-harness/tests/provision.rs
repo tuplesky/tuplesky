@@ -85,9 +85,9 @@ fn genesis_commits_the_key_every_node_presents() {
 
 /// The genesis names task-d121's rule (`release-at-execution` and
 /// `decided-nothing`) and the batching features (`early-proposal`,
-/// `answer-on-release`, `batched-round`), under the version a manifest
-/// naming features carries, and verifies with them: every voter records
-/// each active at `init`. The rule can't be switched on once a payload is
+/// `answer-on-release`, `batched-round`) and `session-retirement`, under
+/// the version a manifest naming features carries, and verifies with them:
+/// every voter records each active at `init`. The rule can't be switched on once a payload is
 /// lost with every holder, and without the batching features a domain
 /// pays about 1.6 times the servers' CPU an operation.
 #[test]
@@ -111,6 +111,7 @@ fn the_genesis_turns_the_rule_and_the_batching_features_on() {
             Feature::AnswerOnRelease,
             Feature::BatchedRound,
             Feature::DecidedNothing,
+            Feature::SessionRetirement,
         ]
         .into_iter()
         .collect()
@@ -144,6 +145,7 @@ fn a_featureless_genesis_names_no_feature_and_says_so() {
         Feature::AnswerOnRelease,
         Feature::BatchedRound,
         Feature::DecidedNothing,
+        Feature::SessionRetirement,
     ]
     .into_iter()
     .collect();

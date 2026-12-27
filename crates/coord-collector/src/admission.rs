@@ -281,11 +281,17 @@ impl Admission {
         if caller.role != PeerRole::Client {
             return Err(AdmissionRefusal::RoleNotAdmitted(caller.role));
         }
-        let cost = request
-            .logical()
-            .ok()
-            .and_then(|logical| logical.cost().ok())
-            .ok_or(AdmissionRefusal::Malformed)?;
+        let logical = request.logical().map_err(|_| AdmissionRefusal::Malformed)?;
+        // Refused before any voter sees it, and not at its execution as the
+        // service's other operations are: a voter of an older build can't
+        // decode this one (task-d157).
+        if matches!(
+            logical.operation,
+            coord_types::logical_v1::CanonicalOperation::RetireSession { .. }
+        ) {
+            return Err(AdmissionRefusal::RoleNotAdmitted(caller.role));
+        }
+        let cost = logical.cost().map_err(|_| AdmissionRefusal::Malformed)?;
         // Before any slot is taken or any byte is budgeted: a request this
         // frontend will never admit costs it nothing, and is refused the
         // same way on every retry.

@@ -1223,6 +1223,12 @@ fn a_service_command_presented_again_is_proposed_to_the_voters_again() {
             },
             2,
         ),
+        (
+            CanonicalOperation::RetireSession {
+                session: SessionId([7; 16]),
+            },
+            1,
+        ),
     ] {
         let mut leader = booted();
         let (frame, command) = service(operation, seq);

@@ -2569,6 +2569,11 @@ impl Transport {
     /// what `ResolveRequest` is for. Nothing in this method asserts that
     /// a command was undone, and dropping the future releases this
     /// caller's stream and budget and no more than that.
+    ///
+    /// A stream that failed because the far end closed the connection is
+    /// [`RequestError::Stream`] with the reason it gave, by which a caller
+    /// tells [`BIND_REFUSED`] from [`BIND_UNAVAILABLE`].
+    ///
     /// There is no group to name. A group is what the lane's fair queue
     /// shares capacity between, and a question owns the stream it is
     /// asked on: it is admitted under the destination and node budgets
@@ -2583,9 +2588,27 @@ impl Transport {
         // by what is left of it, so the phases together take no longer
         // than the caller asked to wait.
         let until = tokio::time::Instant::now() + deadline;
+        // Taken before the question, because a connection that closes is
+        // forgotten at once.
+        let conn = self
+            .shared
+            .peers
+            .lock()
+            .unwrap()
+            .get(&connection)
+            .map(|peer| peer.conn.clone());
+        let why = |e| match (e, conn.as_ref().and_then(|c| c.close_reason())) {
+            (RequestError::Stream(_), Some(quinn::ConnectionError::ApplicationClosed(closed))) => {
+                RequestError::Stream(closed.to_string())
+            }
+            (e, _) => e,
+        };
         // Admission is held until the answer is in: the question and its
         // stream are this caller's until then.
-        let (peer, recv, _admitted) = self.question(connection, &frame, until).await?;
+        let (peer, recv, _admitted) = self
+            .question(connection, &frame, until)
+            .await
+            .map_err(why)?;
         let left = until.saturating_duration_since(tokio::time::Instant::now());
         // The answer takes its turn among the frames arriving on its
         // connection, and no receive budget (#406 review): that is held by
@@ -2595,7 +2618,7 @@ impl Transport {
             .only_frame(left)
             .await
             .map(|(answer, _)| answer)
-            .map_err(answer_error)
+            .map_err(|e| why(answer_error(e)))
     }
 
     /// Ask for a stream of frames on `connection`: a watch's open, whose

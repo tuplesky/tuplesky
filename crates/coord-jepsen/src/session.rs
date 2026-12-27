@@ -325,6 +325,22 @@ impl Session {
         instance: u16,
         timing: Timing,
     ) -> Result<Session, OpenError> {
+        let (token, session) = minter
+            .mint_token()
+            .ok_or_else(|| OpenError("the harness could not sign a token".into()))?;
+        let session = SessionId(session);
+        Session::open_with(provisioned, token, session, voter, instance, timing).await
+    }
+
+    /// [`Session::open_minted`], with the credential `token` of `session`.
+    pub async fn open_with(
+        provisioned: &Provisioned,
+        token: String,
+        session: SessionId,
+        voter: usize,
+        instance: u16,
+        timing: Timing,
+    ) -> Result<Session, OpenError> {
         // One deadline for the whole opening: the lookup, the dial and
         // the bind.
         let by = Instant::now() + timing.connect;
@@ -383,20 +399,12 @@ impl Session {
         )
         .map_err(|e| material("endpoint", e))?;
 
-        let (token, session) = minter
-            .mint_token()
-            .ok_or_else(|| OpenError("the harness could not sign a token".into()))?;
         let mut instance_id = [0u8; 16];
         instance_id[..2].copy_from_slice(&instance.to_be_bytes());
-        instance_id[2..].copy_from_slice(&session[..14]);
+        instance_id[2..].copy_from_slice(&session.0[..14]);
         let client = Client::new(
             coord_sdk::ClientConfig::default(),
-            coord_sdk::ClientInstance::new(
-                cluster,
-                domain,
-                SessionId(session),
-                ClientInstanceId(instance_id),
-            ),
+            coord_sdk::ClientInstance::new(cluster, domain, session, ClientInstanceId(instance_id)),
             StaticProvider::new(coord_sdk::Credential::new(token.into_bytes(), u64::MAX)),
         );
         let mut this = Session {
@@ -407,7 +415,7 @@ impl Session {
             timing,
             started: Instant::now(),
             namespace,
-            session: SessionId(session),
+            session,
             connects: 0,
             stats: Stats::default(),
             watches: 0,
@@ -415,15 +423,20 @@ impl Session {
         // A voter whose policy is not yet confirmed fresh refuses a bind
         // as unavailable (#320): "not yet", not "no". So the opening
         // dials and binds again, as a request's reconnect does, until
-        // its deadline.
+        // its deadline. A credential refused for itself won't bind later.
+        let mut why: Option<String> = None;
         loop {
             match this.connect(by).await {
                 Ok(()) => return Ok(this),
+                Err(e) if e.contains(coord_transport::BIND_REFUSED) => return Err(OpenError(e)),
                 Err(e) => {
                     let left = by.saturating_duration_since(Instant::now());
                     if left.is_zero() {
-                        return Err(OpenError(e));
+                        // The last attempt was cut short: the one before
+                        // says more.
+                        return Err(OpenError(why.unwrap_or(e)));
                     }
+                    why = Some(e);
                     tokio::time::sleep(Duration::from_millis(250).min(left)).await;
                 }
             }
@@ -524,6 +537,12 @@ impl Session {
                 Err(e)
             }
         }
+    }
+
+    /// Whether this session has a connection it is bound on, as far as its
+    /// last operation could tell.
+    pub const fn connected(&self) -> bool {
+        self.connection.is_some()
     }
 
     /// Drop the current connection: the SDK re-queues what it had on it.

@@ -166,8 +166,23 @@ impl Minter {
         let issued = SystemTime::now().duration_since(UNIX_EPOCH).ok()?.as_secs();
         let ordinal = self.minted.fetch_add(1, Ordering::Relaxed);
         let session = session_id(ordinal);
-        let token = self
-            .ring
+        let token = self.token(session, jti(ordinal), issued, issued + LIFETIME_SECS)?;
+        Some((token, session))
+    }
+
+    /// The token of the session `session`, valid from `issued` to `expires`
+    /// in Unix seconds. The same arguments give the same credential, so two
+    /// processes can hold one session between them.
+    pub fn sign(&self, session: [u8; 16], issued: u64, expires: u64) -> Option<String> {
+        let mut jti = [0u8; 32];
+        jti[..16].copy_from_slice(&session);
+        jti[16..24].copy_from_slice(&issued.to_be_bytes());
+        jti[24..].copy_from_slice(&expires.to_be_bytes());
+        self.token(session, jti, issued, expires)
+    }
+
+    fn token(&self, session: [u8; 16], jti: [u8; 32], iat: u64, exp: u64) -> Option<String> {
+        self.ring
             .sign(&coord_sts::ServiceClaims {
                 iss: self.claims.issuer.clone(),
                 sub: self.claims.principal.clone(),
@@ -176,12 +191,11 @@ impl Minter {
                 scope: 0xffff,
                 rule: self.claims.rule.clone(),
                 generation: 1,
-                jti: hex(&jti(ordinal)),
-                iat: issued,
-                exp: issued + LIFETIME_SECS,
+                jti: hex(&jti),
+                iat,
+                exp,
             })
-            .ok()?;
-        Some((token, session))
+            .ok()
     }
 }
 

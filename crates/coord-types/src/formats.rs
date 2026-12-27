@@ -391,6 +391,15 @@ pub enum Feature {
     /// `DecidedNothing`'s prepare marker, as `EarlyProposalPrepared` is
     /// `EarlyProposal`'s.
     DecidedNothingPrepared = 0x000D,
+    /// An operator's `coordctl session revoke` (task-d157): the leader
+    /// orders `CanonicalOperation::RetireSession`, which a build from
+    /// before it can't decode, so it could neither acknowledge nor execute
+    /// the command. It gates only the proposing: a voter that has one
+    /// ordered executes it.
+    SessionRetirement = 0x000E,
+    /// `SessionRetirement`'s prepare marker, as `EarlyProposalPrepared` is
+    /// `EarlyProposal`'s.
+    SessionRetirementPrepared = 0x000F,
 }
 
 #[cfg_attr(verus_keep_ghost, verus_verify)]
@@ -399,7 +408,7 @@ impl Feature {
     #[cfg_attr(verus_keep_ghost, verus_spec(
         ensures Feature::ALL@ == proof::every_feature(),
     ))]
-    pub const ALL: [Feature; 13] = [
+    pub const ALL: [Feature; 15] = [
         Feature::CheckpointFloor,
         Feature::SealedHandoff,
         Feature::LocalCheckpoint,
@@ -413,6 +422,8 @@ impl Feature {
         Feature::BatchedRoundPrepared,
         Feature::DecidedNothing,
         Feature::DecidedNothingPrepared,
+        Feature::SessionRetirement,
+        Feature::SessionRetirementPrepared,
     ];
 }
 
@@ -438,6 +449,8 @@ impl Feature {
             Feature::BatchedRoundPrepared => "batched-round-prepared",
             Feature::DecidedNothing => "decided-nothing",
             Feature::DecidedNothingPrepared => "decided-nothing-prepared",
+            Feature::SessionRetirement => "session-retirement",
+            Feature::SessionRetirementPrepared => "session-retirement-prepared",
         }
     }
 
@@ -452,6 +465,7 @@ impl Feature {
             Feature::AnswerOnRelease => Some(Feature::AnswerOnReleasePrepared),
             Feature::BatchedRound => Some(Feature::BatchedRoundPrepared),
             Feature::DecidedNothing => Some(Feature::DecidedNothingPrepared),
+            Feature::SessionRetirement => Some(Feature::SessionRetirementPrepared),
             _ => None,
         }
     }
@@ -465,6 +479,7 @@ impl Feature {
             Feature::AnswerOnReleasePrepared => Some(Feature::AnswerOnRelease),
             Feature::BatchedRoundPrepared => Some(Feature::BatchedRound),
             Feature::DecidedNothingPrepared => Some(Feature::DecidedNothing),
+            Feature::SessionRetirementPrepared => Some(Feature::SessionRetirement),
             _ => None,
         }
     }
@@ -518,7 +533,7 @@ impl Supported {
     /// The features this build supports, in identifier order, prepare
     /// markers included: a marker is supported exactly when the feature
     /// it marks is, and `admit` reads one as a requirement on this set.
-    pub const fn features() -> [Feature; 13] {
+    pub const fn features() -> [Feature; 15] {
         Feature::ALL
     }
 

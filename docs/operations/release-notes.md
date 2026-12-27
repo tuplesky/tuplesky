@@ -3,6 +3,32 @@
 What an operator should know about a build before running it. The
 newest entry comes first.
 
+## After alpha.2: an operator can revoke a session
+
+task-d157. Nothing in a running domain could end a session before its
+credential expired. Now `coordctl` can, through a voter's admin socket
+(`<state_directory>/admin.sock`):
+
+- `coordctl session --socket "$sock" list` prints the sessions that aren't
+  revoked: each one's identity, its principal, and when its credential
+  expires, in Unix seconds.
+- `coordctl session --socket "$sock" revoke <session>` ends one, for good.
+  It has to be the leader's socket; a follower refuses and names the leader.
+  It exits 0 once the domain refuses every later command of the session. If
+  it says `not confirmed`, ask again: a session is only ever revoked once.
+
+What the session still gets: a voter that hasn't applied the revocation yet
+may answer its reads and live watches for up to
+`max_policy_staleness_millis` (5 s by default). Its writes stop at once.
+Revoking a session doesn't stop its principal from getting a new one from
+the issuer, so remove it there first.
+
+- **Upgrading.** The leader refuses to revoke until the feature
+  `session-retirement` is active. A domain that `coord-harness` provisions
+  from this build on starts with it. For another, once every voter runs
+  this build: `coordctl feature --socket "$sock" activate
+  session-retirement`. After that no voter can go back to an older build.
+
 ## After alpha.2: a watch that is far behind catches up
 
 task-d155. A watch that started more than 4,096 matching events behind the

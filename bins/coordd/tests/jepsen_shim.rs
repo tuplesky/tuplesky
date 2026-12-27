@@ -12,7 +12,7 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use coord_harness::domain::{Plan, provision};
-use coord_jepsen::{Codec, Session, Timing, protocol};
+use coord_jepsen::{Codec, Named, Session, Timing, protocol};
 use serde_json::{Value, json};
 
 fn binary() -> PathBuf {
@@ -71,7 +71,7 @@ fn meshed(provisioned: &coord_harness::domain::Provisioned) {
 }
 
 async fn ask(session: &mut Session, codec: &Codec, line: Value) -> Value {
-    protocol::handle(session, codec, &line.to_string()).await
+    protocol::answer(session, codec, &line).await
 }
 
 /// Every function of the line protocol, through a voter that is not the
@@ -415,6 +415,96 @@ async fn a_watch_far_behind_catches_up_in_steps() {
         from = through + 1;
     }
     assert_eq!(seen, revisions);
+}
+
+/// A session that a test names is one session in every process that opens
+/// it. It ends when an operator revokes it or its credential runs out, on
+/// the voters it was bound at and on the others.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_named_session_ends_when_it_is_revoked_or_its_credential_runs_out() {
+    let dir = workspace("named");
+    let provisioned = provision(&Plan::loopback(dir.clone(), 3, 0)).expect("provisioned");
+    coord_harness::run::initialize(&binary(), &provisioned).expect("initialized");
+    let _daemons = coord_harness::run::start_all(&binary(), &provisioned).expect("started");
+    meshed(&provisioned);
+    let mut own = Session::open(&dir, 0, 1, timing()).await.expect("bound");
+    let codec = Codec {
+        namespace: own.namespace,
+        prefix: "jepsen-test/".into(),
+    };
+    let mut shims: Vec<Named> = (0..3)
+        .map(|voter| Named::new(dir.clone(), voter, 10 + voter as u16, timing()))
+        .collect();
+    let since_1970 = || {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("after 1970")
+    };
+    let line = |key: u64, issued: u64, lifetime: u64, value: u64| {
+        json!({"f": "write", "key": ["s", key], "value": value,
+               "session": {"key": key, "issued": issued, "lifetime": lifetime}})
+    };
+    let issued = since_1970().as_secs();
+
+    // One session on two voters at once.
+    let [first, second, third] = &mut shims[..] else {
+        unreachable!()
+    };
+    let long = line(1, issued, 3_600, 1);
+    let (a, b) = tokio::join!(first.handle(&codec, &long), second.handle(&codec, &long));
+    assert_eq!(
+        (&a["type"], &b["type"]),
+        (&json!("ok"), &json!("ok")),
+        "{a} {b}"
+    );
+
+    let id = ask(&mut own, &codec, json!({"f": "session-id", "key": 1})).await["value"]
+        .as_str()
+        .expect("an identity")
+        .to_owned();
+    let revoke = |id: String, voter: usize| {
+        let socket = provisioned.voters[voter].directory.join("admin.sock");
+        tokio::task::spawn_blocking(move || {
+            coordctl::admin::request(
+                &socket,
+                &format!("session revoke {id}"),
+                Duration::from_secs(20),
+            )
+            .expect("the node answered")
+        })
+    };
+    let mut revoked = false;
+    for voter in 0..3 {
+        revoked |= revoke(id.clone(), voter).await.expect("ran").ok;
+    }
+    assert!(revoked, "no voter revoked {id}");
+    let after = line(1, issued, 3_600, 2);
+    for shim in [&mut *first, second, third] {
+        // Twice: on the connection it had, and on one it has to bind.
+        for _ in 0..2 {
+            let answer = shim.handle(&codec, &after).await;
+            println!("{answer}");
+            assert_ne!(answer["type"], "ok", "{answer}");
+        }
+    }
+
+    // A credential of eight seconds.
+    let issued = since_1970().as_secs();
+    let short = line(2, issued, 8, 3);
+    let answer = first.handle(&codec, &short).await;
+    assert_eq!(answer["type"], "ok", "{answer}");
+    let left = Duration::from_secs(issued + 9).saturating_sub(since_1970());
+    tokio::time::sleep(left).await;
+    for shim in [first, second] {
+        let answer = shim.handle(&codec, &line(2, issued, 8, 4)).await;
+        println!("{answer}");
+        assert_ne!(answer["type"], "ok", "{answer}");
+    }
+
+    for (key, value) in [(1, 1), (2, 3)] {
+        let read = ask(&mut own, &codec, json!({"f": "read", "key": ["s", key]})).await;
+        assert_eq!(read["value"], value, "{read}");
+    }
 }
 
 /// With the session's frontend gone, a write is `info` and a read is
