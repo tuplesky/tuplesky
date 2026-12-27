@@ -1484,3 +1484,48 @@ fn the_projection_cache_is_written_into_every_voter_and_recorded() {
     assert!(!ok, "a cache of zero was accepted");
     assert!(config.is_none());
 }
+
+/// A domain provisioned to restore a backup is a cluster of its own, whose
+/// genesis names the backup and the cluster it came from, and every voter
+/// has the attestation that `coordd restore` asks for.
+#[test]
+fn a_domain_that_restores_a_backup_is_its_clusters_successor() {
+    let dir = tempfile::tempdir().expect("dir");
+    let backup = dir.path().join("backup");
+    std::fs::create_dir_all(&backup).expect("dir");
+    let (source, root) = ([0x11u8; 16], [0xabu8; 32]);
+    std::fs::write(
+        backup.join("backup.json"),
+        serde_json::json!({ "source": source, "root": root, "taken_at": 1 }).to_string(),
+    )
+    .expect("write");
+    let provisioned = provision(&Plan {
+        restores: Some(backup),
+        ..Plan::loopback(dir.path().join("successor"), 3, 0)
+    })
+    .expect("provisioned");
+
+    assert_eq!(provisioned.cluster, "11111111111111111111111111111112");
+    let genesis = coord_harness::domain::verified_genesis(&provisioned.manifest).expect("verified");
+    let marker = genesis.restores.expect("names the backup");
+    assert_eq!(marker.abandoned, "11".repeat(16));
+    assert_eq!(marker.backup, "ab".repeat(32));
+    for voter in &provisioned.voters {
+        let fencing = voter.directory.join(coord_harness::domain::FENCING);
+        let fencing: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(fencing).expect("read")).expect("json");
+        assert_eq!(fencing["abandoned"], serde_json::json!(source));
+        assert_eq!(fencing["backup"], serde_json::json!(root));
+        assert_ne!(fencing["successor"], fencing["abandoned"]);
+    }
+
+    // A directory that isn't a backup provisions nothing.
+    let empty = dir.path().join("empty");
+    std::fs::create_dir_all(&empty).expect("dir");
+    let refused = provision(&Plan {
+        restores: Some(empty),
+        ..Plan::loopback(dir.path().join("none"), 3, 0)
+    });
+    assert!(refused.is_err());
+    assert!(!dir.path().join("none").exists());
+}

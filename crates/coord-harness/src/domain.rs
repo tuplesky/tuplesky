@@ -302,6 +302,56 @@ pub struct Plan {
     /// and the batching features (`early-proposal`, `answer-on-release`,
     /// `batched-round`) all stay off. The default genesis never sets it.
     pub featureless_genesis: bool,
+    /// The directory of a backup that this domain restores (task-d159).
+    /// The domain is then the successor of the cluster it was taken from:
+    /// a cluster of its own whose genesis names the backup, and whose
+    /// voters are made with `coordd restore` instead of `init`. The
+    /// attestation that asks for is written as [`FENCING`], in the run
+    /// directory and in each voter's.
+    pub restores: Option<PathBuf>,
+}
+
+/// The fencing attestation of a domain provisioned to restore a backup.
+/// This one only says that a test stopped the old cluster.
+pub const FENCING: &str = "fencing.json";
+
+/// The parts of a backup's `backup.json` that a successor names, written
+/// there as arrays of bytes.
+#[derive(Deserialize)]
+struct BackupIndex {
+    source: [u8; 16],
+    root: [u8; 32],
+}
+
+impl BackupIndex {
+    fn read(backup: &Path) -> std::io::Result<Self> {
+        let bytes = std::fs::read(backup.join("backup.json"))?;
+        serde_json::from_slice(&bytes).map_err(std::io::Error::other)
+    }
+
+    /// The identity of the cluster that restores this backup: the next
+    /// after the old one's, so that no restore goes on under a name that
+    /// was used before it.
+    fn successor(&self) -> ClusterId {
+        ClusterId(
+            u128::from_be_bytes(self.source)
+                .wrapping_add(1)
+                .to_be_bytes(),
+        )
+    }
+
+    fn attestation(&self) -> std::io::Result<serde_json::Value> {
+        let at = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_err(std::io::Error::other)?;
+        Ok(serde_json::json!({
+            "abandoned": self.source,
+            "successor": self.successor().0,
+            "backup": self.root,
+            "action": "a test stopped every voter of the old cluster",
+            "at": at.as_secs(),
+        }))
+    }
 }
 
 /// The `[limits]` a voter's configuration carries when the plan sets one
@@ -440,6 +490,7 @@ impl Plan {
             max_admitted_per_second: None,
             state_cache_bytes: None,
             featureless_genesis: false,
+            restores: None,
         }
     }
 }
@@ -713,9 +764,16 @@ pub fn provision(plan: &Plan) -> std::io::Result<Provisioned> {
         .as_ref()
         .map(|a| reach(&a.host))
         .transpose()?;
+    let restores = plan
+        .restores
+        .as_deref()
+        .map(BackupIndex::read)
+        .transpose()?;
     std::fs::create_dir_all(dir)?;
 
-    let cluster = ClusterId([0x11; 16]);
+    let cluster = restores
+        .as_ref()
+        .map_or(ClusterId([0x11; 16]), BackupIndex::successor);
     let domain = DomainId([0x22; 16]);
     let namespace = [0x5e; 16];
     let principal = [0x0a; 16];
@@ -829,6 +887,19 @@ pub fn provision(plan: &Plan) -> std::io::Result<Provisioned> {
         let features = GENESIS_FEATURES.map(coord_types::formats::Feature::name);
         manifest["protocol_version"] = coord_membership::genesis::FEATURES_PROTOCOL_VERSION.into();
         manifest["features"] = features.into();
+    }
+    if let Some(backup) = &restores {
+        let marker = coord_membership::RestoreMarker::new(
+            ClusterId(backup.source),
+            &coord_types::identity::Digest32(backup.root),
+        );
+        manifest["protocol_version"] = coord_membership::RESTORE_PROTOCOL_VERSION.into();
+        manifest["restores"] = serde_json::to_value(marker).map_err(std::io::Error::other)?;
+        let attestation = backup.attestation()?;
+        write_json(&dir.join(FENCING), &attestation)?;
+        for (_, _, directory) in &nodes {
+            write_json(&directory.join(FENCING), &attestation)?;
+        }
     }
     let manifest: coord_membership::genesis::GenesisManifest =
         serde_json::from_value(manifest).map_err(std::io::Error::other)?;
