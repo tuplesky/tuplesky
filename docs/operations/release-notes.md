@@ -429,7 +429,9 @@ These are the limits alpha ships with. Each has its own entry below.
    waits for missing payloads and for its own durable write, with the
    payload rule on or off, and can bind a ballot that can't win. That is
    wasted work and traffic; the later leader goes on serving. See "a
-   command whose payload is lost with its holders".
+   command whose payload is lost with its holders". After alpha,
+   task-d160 gives such a campaign up on the later leader's first
+   frame.
 4. **A voter's frontend can answer from a policy up to about 5 s
    stale.** A frontend cut off from the leader goes on answering from its
    own policy until the allowance (`max_policy_staleness_millis`, 5 s by
@@ -698,8 +700,16 @@ limit.
   (seeds 20/5/755 and 20/3/704, held by the payload wait) and with it
   off (19/5/928, held by the payload wait, and 23/5/558, held by its
   own durable write). That is wasted work and traffic, not a safety
-  issue: the later leader goes on serving. Ending the wait on a later
-  ballot is planned for beta.
+  issue: the later leader goes on serving.
+- **After alpha: the wait ends on a later ballot (task-d160, #390).**
+  A campaign that hasn't bound is given up when the leader of a later
+  ballot of its epoch sends it a Sync, a proposal or its commit
+  frontier: that leader holds a quorum of promises, so nothing the
+  campaign proposes can be accepted by a quorum. The voter logs it as
+  `CampaignSuperseded` and promises the later ballot when its leader
+  asks again. None of the four seeds binds such a ballot any more. A
+  campaign whose selection is already on its way to the journal is
+  left to finish, and is found lost there, as before.
 
 ## Alpha: a decided command whose executors are all lost (task-d125)
 

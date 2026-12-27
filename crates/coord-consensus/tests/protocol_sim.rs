@@ -1640,6 +1640,11 @@ struct Stats {
     /// command it decided anyway is still caught where it is learned or
     /// executed.
     superseded_binds: u64,
+    /// Campaigns given up unbound on hearing from the leader of a later
+    /// ballot of their epoch (`FollowerRejection::CampaignSuperseded`,
+    /// #390): what kept seeds 20/5/755, 20/3/704 and 19/5/928 binding a
+    /// superseded selection.
+    superseded_campaigns: u32,
     /// `Knobs::holders_gone`: the command its mark is on, the voters it
     /// destroyed (a mask), whether any voter led from the mark on, the
     /// campaigns given up as `Behind` from it and of those the ones on
@@ -3987,6 +3992,13 @@ impl Sim {
                     let seen = &mut self.kept_by_drop_seen[usize::from(i)];
                     self.stats.nothing_kept_by_drop += kept.saturating_sub(*seen);
                     *seen = kept;
+                    self.stats.superseded_campaigns += u32::try_from(
+                        rejections
+                            .iter()
+                            .filter(|r| matches!(r, FollowerRejection::CampaignSuperseded { .. }))
+                            .count(),
+                    )
+                    .unwrap_or(u32::MAX);
                     for r in &rejections {
                         if let FollowerRejection::Behind { missing } = r
                             && self.behind_counted[usize::from(i)] != Some(*missing)
@@ -7885,15 +7897,17 @@ fn a_marked_commands_release_of_the_marker_answers_only_with_the_refusal() {
 }
 
 /// Seeds 20/5/755 and 20/3/704 (testing on #312, rule on): a selection
-/// bound from stale reports after a later ballot decided a command it
-/// re-proposes. Its payload wait held the bind past that
-/// decision, and a quorum had durably promised the later ballot by then,
-/// so the oracle at selection time counts it as superseded instead of
-/// failing the run. Both runs pass every other oracle: no command is
-/// learned or executed under a second dependency set. Without the rule
-/// each binds before the later ballot decides, and nothing is skipped.
+/// from stale reports waited for a payload while a later ballot was
+/// promised by a quorum, synchronized and decided a command the selection
+/// re-proposes. The candidate heard that ballot's Sync, proposals and
+/// commits, and still bound once the payload came: a bind that couldn't
+/// win, which the oracle at selection time counted as superseded. Since
+/// #390 the candidate gives the campaign up on the later leader's first
+/// frame (`FollowerRejection::CampaignSuperseded`), so nothing binds
+/// superseded, and every other oracle still passes. Without the rule each
+/// bound before the later ballot decided, and still does.
 #[test]
-fn seeds_755_and_704_bind_a_superseded_selection_under_the_rule() {
+fn seeds_755_and_704_give_a_superseded_campaign_up_under_the_rule() {
     let runs = [(5, 755, Fence::BySeed, true), (3, 704, Fence::Off, false)];
     for (n, seed, fence, catch_up) in runs {
         let knobs = |rule: bool| Knobs {
@@ -7902,25 +7916,27 @@ fn seeds_755_and_704_bind_a_superseded_selection_under_the_rule() {
             ..Knobs::row(20)
         };
         let ruled = run_knobs(n, knobs(true), seed, Some(catch_up)).unwrap();
-        assert!(ruled.superseded_binds > 0, "seed {seed}: {ruled:?}");
+        assert_eq!(ruled.superseded_binds, 0, "seed {seed}: {ruled:?}");
+        assert!(ruled.superseded_campaigns > 0, "seed {seed}: {ruled:?}");
         let off = run_knobs(n, knobs(false), seed, Some(catch_up)).unwrap();
         assert_eq!(off.superseded_binds, 0, "seed {seed}: {off:?}");
     }
 }
 
 /// Seed 19/5/928 (every acknowledgement to a follower lost), without
-/// catch-up and without the rule (testing on #312): the same superseded
-/// bind, under either fence. It fails the oracle at selection time on the
-/// carry before this check, and passes every other oracle with it. The
-/// payload wait holds the bind of b2/0 past b3/1's decision.
+/// catch-up and without the rule (testing on #312): the payload wait held
+/// the bind of b2/0 past b3/1's decision, under either fence. Since #390
+/// the candidate gives b2/0 up on hearing from b3/1's leader, and binds
+/// nothing superseded.
 ///
 /// Seed 23/5/558 stood beside it until task-d150: there node 3's own
 /// durable write held the bind of b17/3 past b18/0's decision of `1083`
 /// (traced). With task-d150's rule no seed of row 23 up to 18,000 reaches
-/// that. The oracle passes both over by the one count of promises
+/// that. A bound campaign is not given up (its row is on its way), so
+/// the oracle still passes such a bind over by the one count of promises
 /// (`Sim::superseded`), which the next test asks.
 #[test]
-fn seed_928_binds_a_superseded_selection_without_the_rule() {
+fn seed_928_gives_a_superseded_campaign_up_without_the_rule() {
     for fence in [Fence::Off, Fence::On] {
         let knobs = Knobs {
             decide_nothing: Some(false),
@@ -7929,7 +7945,8 @@ fn seed_928_binds_a_superseded_selection_without_the_rule() {
             ..Knobs::row(19)
         };
         let stats = run_knobs(5, knobs, 928, Some(false)).unwrap();
-        assert!(stats.superseded_binds > 0, "{fence:?}: {stats:?}");
+        assert_eq!(stats.superseded_binds, 0, "{fence:?}: {stats:?}");
+        assert!(stats.superseded_campaigns > 0, "{fence:?}: {stats:?}");
     }
 }
 
