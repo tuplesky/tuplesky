@@ -8594,7 +8594,7 @@ async fn a_leader_that_sent_early_and_restarted_comes_back_following() {
     }
 }
 
-/// `coordctl feature`'s request to voter `n`'s admin socket (task-d99).
+/// `coordctl`'s request to voter `n`'s admin socket (task-d99).
 async fn admin(dir: &Path, n: u8, line: &str) -> coordctl::admin::Answer {
     let socket = dir.join(format!("n{n}")).join("admin.sock");
     let line = line.to_owned();
@@ -9093,6 +9093,101 @@ async fn an_operator_moves_leadership_and_the_old_leader_steps_down() {
         response_of(&put).outcome,
         coord_types::wire_v1::OutcomeV1::Ok { .. }
     ));
+}
+
+/// Every voter's `coordctl state digest`, asked again until all three
+/// answer with one position, or `seconds` have passed; the text they agree
+/// on. Voters at one position with different roots fail at once.
+#[cfg(unix)]
+async fn agreed_digest(dir: &Path, seconds: u64) -> String {
+    let position = |text: &str| {
+        text.strip_prefix("position ")
+            .and_then(|rest| rest.split_whitespace().next())
+            .and_then(|n| n.parse::<u64>().ok())
+            .unwrap_or_else(|| panic!("a digest names its position: {text}"))
+    };
+    let deadline = std::time::Instant::now() + Duration::from_secs(seconds);
+    loop {
+        let mut said = Vec::new();
+        for n in 1..=3 {
+            let answer = admin(dir, n, "state digest").await;
+            assert!(answer.ok, "voter {n}: {}", answer.text);
+            said.push(answer.text);
+        }
+        if said.iter().all(|t| position(t) == position(&said[0])) {
+            assert!(said.iter().all(|t| *t == said[0]), "{said:#?}");
+            return said.swap_remove(0);
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the voters did not reach one position: {said:#?}"
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+}
+
+/// A voter that was down, and caught up, holds the state the others hold,
+/// leads when an operator moves leadership to it, and the state every
+/// voter then reaches under it is one again (#390 row A, task-d152).
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn the_last_recovered_voter_takes_the_lead_and_every_state_digest_agrees() {
+    let dir = workspace("recovered-leads");
+    let cluster = three_voters(&dir);
+    for config in &cluster.configs {
+        assert_eq!(run(config, &["init"]).code, Some(0));
+    }
+    let mut running: Vec<Running> = cluster.configs.iter().map(|c| start(c)).collect();
+    for node in &running {
+        assert!(
+            node.waits_to_say("voters submittable=2 of 2"),
+            "{}",
+            node.said()
+        );
+    }
+    let caller = Caller::bind(&running[0], &cluster.ca, &cluster.ring, [0x53; 16]).await;
+    let put = async |sequence: u64, key: &[u8], value: &[u8]| {
+        let answer = ask(&caller.connection, &caller.put(sequence, key, value))
+            .await
+            .unwrap_or_else(|| panic!("put {sequence} was not answered"));
+        assert!(matches!(
+            response_of(&answer).outcome,
+            coord_types::wire_v1::OutcomeV1::Ok { .. }
+        ));
+    };
+    put(1, b"k", b"before").await;
+    let before = agreed_digest(&dir, 20).await;
+
+    // Voter 3 is down while the others go on, and comes back behind.
+    drop(running.remove(2));
+    for n in 2..=20_u64 {
+        put(n, format!("k{n}").as_bytes(), b"while it was down").await;
+    }
+    running.push(start(&cluster.configs[2]));
+    let caught_up = agreed_digest(&dir, 60).await;
+    assert_ne!(before, caught_up);
+
+    // Leadership moves to it, and the domain writes through it.
+    let asked = std::process::Command::new("kill")
+        .args(["-USR1", &running[2].child.id().to_string()])
+        .status()
+        .expect("kill runs");
+    assert!(asked.success());
+    assert!(
+        running[2].waits_until(20, |said| said.contains("this voter leads ballot ")),
+        "voter 3 did not take the lead it was asked to:\n{}",
+        running[2].said()
+    );
+    for n in 21..=30_u64 {
+        put(
+            n,
+            b"k",
+            format!("under the recovered leader {n}").as_bytes(),
+        )
+        .await;
+    }
+    let under_it = agreed_digest(&dir, 20).await;
+    assert_ne!(caught_up, under_it);
 }
 
 /// `limits.max_request_bytes` bounds what a caller may send, refused at

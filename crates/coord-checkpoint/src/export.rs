@@ -25,6 +25,7 @@
 //! successful export is one that can actually be transmitted.
 
 use std::fmt;
+use std::time::Instant;
 
 use coord_storage::codecs;
 use coord_storage::lowering::DurableMeta;
@@ -32,6 +33,7 @@ use coord_store_api::engine::{EngineError, ErrorClass, OrderedRead, ScanRequest}
 use coord_store_api::registry::{Collection, meta_fields};
 use coord_types::ids::{ClusterId, DomainId, KvRevision};
 
+use crate::maintain::Bounded;
 use crate::manifest::{
     CHUNK_TARGET_BYTES, CheckpointBoundary, ChunkDescriptorV1, ChunkV1, CollectionSummaryV1,
     MAX_CHUNKS, MAX_ROW_KEY_BYTES, MAX_ROW_VALUE_BYTES, RowV1, SHARED_CHECKPOINT_FORMAT_V1,
@@ -136,6 +138,8 @@ fn fence<V: OrderedRead>(view: &V) -> Result<Fence, EngineError> {
 struct ChunkWriter {
     target: usize,
     max_chunks: usize,
+    /// Whether closed chunks are kept, or only described (a root alone).
+    keep: bool,
     current: Vec<RowV1>,
     current_bytes: usize,
     chunks: Vec<ChunkV1>,
@@ -157,12 +161,13 @@ impl ChunkWriter {
         if self.current.is_empty() {
             return Ok(());
         }
-        if self.chunks.len() >= self.max_chunks {
+        if self.descriptors.len() >= self.max_chunks {
             return Err(ExportError::TooManyChunks);
         }
         let rows = std::mem::take(&mut self.current);
         self.current_bytes = 0;
-        let ordinal = self.chunks.len() as u32;
+        let ordinal =
+            u32::try_from(self.descriptors.len()).map_err(|_| ExportError::TooManyChunks)?;
         let chunk = ChunkV1 { ordinal, rows };
         let encoded = chunk.encode().map_err(|_| ExportError::RowTooLarge {
             collection: chunk.rows[0].collection,
@@ -177,7 +182,9 @@ impl ChunkWriter {
             last: (last.collection, last.key.clone()),
             digest: ChunkV1::digest_of(&encoded),
         });
-        self.chunks.push(chunk);
+        if self.keep {
+            self.chunks.push(chunk);
+        }
         Ok(())
     }
 }
@@ -235,6 +242,62 @@ pub fn export_shared<V: OrderedRead>(
     origin: CheckpointOrigin,
     limits: &ExportLimits,
 ) -> Result<SharedCheckpointV1, ExportError> {
+    let max_chunks = limits.max_chunks.clamp(1, MAX_CHUNKS);
+    let checkpoint = walk(view, origin, limits, max_chunks, true)?;
+    // The manifest is carried whole in one snapshot frame, so an export
+    // whose descriptors outgrow that frame has not succeeded: it would
+    // hand back an artifact that verifies and cannot be sent. Chunk count
+    // alone cannot decide this, because each descriptor also carries the
+    // chunk's first and last key, so the encoded manifest is measured.
+    if checkpoint.manifest.encode().is_err() {
+        return Err(ExportError::ManifestTooLarge);
+    }
+    Ok(checkpoint)
+}
+
+/// The digest of a domain's common state at one position (task-d152).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StateRoot {
+    /// The boundary the state is closed at.
+    pub boundary: CheckpointBoundary,
+    /// Rows the root covers.
+    pub rows: u64,
+    /// The root a shared checkpoint of the same view has.
+    pub root: coord_types::identity::Digest32,
+}
+
+/// The root [`export_shared`] would give `view`'s common state, without
+/// keeping the state: one chunk is held at a time, and neither the chunk
+/// count nor the manifest's frame bounds it, since nothing is sent.
+///
+/// Replicas that executed the same commands have equal roots at equal
+/// boundaries. Roots at different boundaries say nothing about each other.
+/// A read after `deadline` fails, so the walk ends within a page of it and
+/// the view is not held longer.
+pub fn state_root<V: OrderedRead>(
+    view: &V,
+    origin: CheckpointOrigin,
+    limits: &ExportLimits,
+    deadline: Option<Instant>,
+) -> Result<StateRoot, ExportError> {
+    let bounded = Bounded::new(view, deadline);
+    let manifest = walk(&bounded, origin, limits, usize::MAX, false)?.manifest;
+    Ok(StateRoot {
+        boundary: manifest.boundary,
+        rows: manifest.rows(),
+        root: manifest.root,
+    })
+}
+
+/// The traversal both share: every common row in canonical order, chunked
+/// and described, the chunks themselves only where `keep`.
+fn walk<V: OrderedRead>(
+    view: &V,
+    origin: CheckpointOrigin,
+    limits: &ExportLimits,
+    max_chunks: usize,
+    keep: bool,
+) -> Result<SharedCheckpointV1, ExportError> {
     let fence_before = fence(view)?;
     let meta = DurableMeta::read(view)?;
     let boundary = CheckpointBoundary {
@@ -245,7 +308,8 @@ pub fn export_shared<V: OrderedRead>(
     };
     let mut writer = ChunkWriter {
         target: limits.chunk_target_bytes.max(1),
-        max_chunks: limits.max_chunks.clamp(1, MAX_CHUNKS),
+        max_chunks,
+        keep,
         current: Vec::new(),
         current_bytes: 0,
         chunks: Vec::new(),
@@ -278,14 +342,6 @@ pub fn export_shared<V: OrderedRead>(
         root: coord_types::identity::Digest32([0; 32]),
     };
     manifest.root = manifest.compute_root();
-    // The manifest is carried whole in one snapshot frame, so an export
-    // whose descriptors outgrow that frame has not succeeded: it would
-    // hand back an artifact that verifies and cannot be sent. Chunk count
-    // alone cannot decide this, because each descriptor also carries the
-    // chunk's first and last key, so the encoded manifest is measured.
-    if manifest.encode().is_err() {
-        return Err(ExportError::ManifestTooLarge);
-    }
     Ok(SharedCheckpointV1 {
         manifest,
         chunks: writer.chunks,

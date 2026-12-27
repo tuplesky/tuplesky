@@ -1977,6 +1977,94 @@ class PartitionsTest(unittest.TestCase):
         self.assertIn("| n2 | 10 | 10.0 | - | - | - | 1.0 |", text)
 
 
+class RecoveredLeaderTests(unittest.TestCase):
+    """#390 row A: the voters' state digests after the barrier, and
+    leadership moved to the last-recovered voter."""
+
+    ROOT = "ab" * 32
+    OTHER = "cd" * 32
+
+    # What a run logs after its final reads: the digests, the transfer, a
+    # client operation under the new leader, and the digests again.
+    END_OPS = "".join(
+        [
+            file_line("10:02:06", "jepsen nemesis", ":nemesis\t:info\t:digests\t:barrier"),
+            file_line("10:02:07", "jepsen nemesis", ":nemesis\t:info\t:digests\t{:result :agree}"),
+            file_line("10:02:07", "jepsen nemesis", ":nemesis\t:info\t:transfer\tnil"),
+            file_line("10:02:09", "jepsen nemesis", ":nemesis\t:info\t:transfer\t{:result :moved}"),
+            file_line("10:02:10", "jepsen worker 0", "0\t:invoke\t:read\t[1000000000 nil]"),
+            file_line("10:02:11", "jepsen worker 0", "0\t:ok\t:read\t[1000000000 nil]"),
+            file_line("10:02:20", "jepsen nemesis", ":nemesis\t:info\t:digests\t:transfer"),
+        ]
+    )
+
+    def summarize(self, files, log=LOG):
+        with tempfile.TemporaryDirectory() as d:
+            for name, text in {"jepsen.log": log, "results.edn": RESULTS, **files}.items():
+                with open(os.path.join(d, name), "w") as f:
+                    f.write(text)
+            return js.summarize(d, ["n1", "n2"], "Jepsen"), js.recovered_leader_findings(d)
+
+    def digests(self, at, result, n2):
+        return (f"result={result} at={at} bound_s=60 waited_s=1.2 leader=n1\n"
+                f"node=n1 position=120 revision=80 root={self.ROOT}\n{n2}\n")
+
+    def test_the_end_of_a_run_changes_no_count(self):
+        # Neither the digests nor the transfer is a fault, and the
+        # operation after it is no final read and ends no window.
+        before, _ = self.summarize({})
+        after, _ = self.summarize({}, LOG + self.END_OPS)
+        self.assertEqual(before, after)
+        ops = js.parse_ops((LOG + self.END_OPS).splitlines(keepends=True))
+        self.assertEqual([o.f for o in js.fault_ops(ops)], [":kill", ":kill", ":start"])
+
+    def test_one_state_and_a_moved_lead(self):
+        same = f"node=n2 position=120 revision=80 root={self.ROOT}"
+        text, findings = self.summarize({
+            "digests-barrier.txt": self.digests("barrier", "agree", same),
+            "digests-transfer.txt": self.digests("transfer", "agree", same),
+            "transfer.txt": "result=moved target=n2 why=restarted-last from=n1 ballot_before=4 ballot_after=5 "
+                            "waited_s=0.4\nok=190 fail=3 info=0\n"})
+        self.assertEqual(findings, [])
+        self.assertNotIn("**After the barrier:**", text)
+        self.assertIn(f"**State digests:** every voter has one state at position 120 (`{self.ROOT[:16]}`), "
+                      "1.2 s after they were asked.", text)
+        self.assertIn("**Leadership transfer:** n2 (restarted last) took the lead from n1 in 0.4 s, ballot 4 to 5; "
+                      "then 190 `ok`, 3 `fail`, 0 `info` on fresh keys.", text)
+        self.assertLess(text.index("**Leadership transfer:**"), text.index("**State digests after the transfer:**"))
+
+    def test_two_states_at_one_position(self):
+        text, findings = self.summarize({"digests-barrier.txt": self.digests(
+            "barrier", "differ",
+            f"node=n2 position=120 revision=80 root={self.OTHER}\n"
+            f"differs_at=120 root={self.ROOT} voters=n1\ndiffers_at=120 root={self.OTHER} voters=n2")})
+        self.assertEqual(findings, ["voters hold different states at one position, at the barrier"])
+        self.assertIn("**After the barrier:** voters hold different states at one position", text)
+        self.assertIn(f"| n2 | 120 | 80 | `{self.OTHER[:16]}` | - |", text)
+        self.assertIn(f"120: `{self.OTHER[:16]}` from n2", text)
+
+    def test_a_voter_that_gave_no_digest(self):
+        text, findings = self.summarize({"digests-transfer.txt": self.digests(
+            "transfer", "apart", "node=n2 position=- revision=- root=- why=exit_124")})
+        self.assertEqual(findings, ["the voters did not all answer with a digest at one position, after the transfer"])
+        self.assertIn("| n2 | - | - | `-` | exit_124 |", text)
+
+    def test_a_lead_that_did_not_move_or_did_not_serve(self):
+        text, findings = self.summarize({"transfer.txt": "result=not-moved target=n2 why=caught-up from=n1 "
+                                         "ballot_before=4 ballot_after=- waited_s=60.0\nok=9 fail=0 info=0\n"})
+        self.assertEqual(findings, ["leadership did not move to n2"])
+        self.assertIn("**Leadership transfer: not moved.** n2 was asked to lead after n1 and did not in 60.0 s.", text)
+        _, findings = self.summarize({"transfer.txt": "result=moved target=n2 why=caught-up from=n1 ballot_before=4 "
+                                      "ballot_after=5 waited_s=1.0\nok=0 fail=2 info=4\n"})
+        self.assertEqual(findings, ["no operation was served after leadership moved to n2"])
+
+    def test_a_build_without_digests_is_not_a_finding(self):
+        text, findings = self.summarize({"digests-barrier.txt": self.digests(
+            "barrier", "unsupported", "node=n2 position=- revision=- root=- why=unsupported")})
+        self.assertEqual(findings, [])
+        self.assertIn("**State digests:** not compared", text)
+
+
 class BarrierTests(unittest.TestCase):
     """#313 T4 / #312 A: the quiescent barrier at the end of a run, and the
     final reads over every configured voter."""

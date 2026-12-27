@@ -1185,6 +1185,35 @@ of lines. `scripts/ci/jepsen_summary.py` reads the test's store
   fill counts as a fault's start; the cleanup is no final heal, so the
   throughput runs to the last operation. etcd and SwiftPaxos are as for
   `lag-follower`;
+* what follows the barrier (#390 row A, `jepsen.tuplesky.transfer`), from
+  the store's `digests-barrier.txt`, `transfer.txt` and
+  `digests-transfer.txt`:
+  * **State digests.** One position says how many commands a voter
+    executed, not what they left behind, so every voter is asked for
+    `coordctl state digest` (task-d152): the position its state is at and
+    the root of everything replicated there. Voters at one position must
+    give one root. Digests at different positions can't be compared, so
+    voters still moving are asked again until all answer at one position,
+    for up to `--barrier-seconds`. Roots are compared at every position two
+    voters passed, in whichever round each did.
+  * **Leadership to the last-recovered voter.** That is the voter restarted
+    last or, where none was restarted, the one whose log says most often
+    that it caught up from a peer; never the present leader, so leadership
+    always moves. It is asked to campaign with `SIGUSR1`, as an operator
+    would, and has 60 s to lead a higher ballot. The workload then runs for
+    `--transfer-seconds` on keys the run has not used, and the workload's
+    own checker judges those operations with the rest. The default is 10 s
+    for a run that kills, wipes, fills, cuts off or pauses a voter, and no
+    transfer for one without faults.
+  * **The digests again**, after what that voter ordered.
+
+  The `:recovered-leader` checker makes the run invalid when two voters
+  hold different states at one position, when the voters reach no common
+  position, when leadership doesn't move, or when nothing is served after
+  it moves. A build without the digest request, such as an older
+  `pair-base`, isn't judged on its digests. None of this is a fault, and
+  the operations after the transfer count in no throughput, final read or
+  key group;
 * the commonest reasons an operation was not `ok`, and the faults in
   order;
 * each node back serving after each fault: the seconds from each

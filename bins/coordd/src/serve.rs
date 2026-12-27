@@ -1006,6 +1006,9 @@ pub struct Domain<P: Persistence> {
     links: CollectorLinks,
     /// Operators' requests over this node's admin socket (task-d99).
     admin: Option<tokio::sync::mpsc::Receiver<AdminRequest>>,
+    /// The state digest an operator asked for, computed off this thread,
+    /// at most one at a time (task-d152).
+    digesting: Option<std::thread::JoinHandle<()>>,
     /// Lease and private-TTL expiry, where this process votes. A node
     /// that runs no voter schedules nothing: an expiry is a command,
     /// and proposing one is a leader's.
@@ -2027,6 +2030,10 @@ fn spawn_reclaim(
 /// longest seen on the Jepsen runner was 2.5 s, at 365,000 records.
 const EXPORT_DEADLINE: std::time::Duration = std::time::Duration::from_secs(60);
 
+/// How long a state digest may hold its snapshot (task-d152), for the
+/// reason [`EXPORT_DEADLINE`] bounds an image's.
+const DIGEST_DEADLINE: std::time::Duration = std::time::Duration::from_secs(60);
+
 impl<P: Persistence + LocalBaseline> Domain<P> {
     /// Compose `frontend` over `backing`.
     pub fn new(frontend: Frontend, mut backing: Backing<P>, budgets: Budgets) -> Self {
@@ -2052,6 +2059,7 @@ impl<P: Persistence + LocalBaseline> Domain<P> {
             api_traffic: None,
             links: CollectorLinks::new(Vec::new()),
             admin: None,
+            digesting: None,
             expiry: None,
             asked: None,
             payload_asks_seen: 0,
@@ -2661,11 +2669,15 @@ impl<P: Persistence + LocalBaseline> Domain<P> {
         self
     }
 
-    /// One operator's request (task-d99): `feature activate <name>` or
-    /// `feature status`. The answer's first line is `ok` or `refused:`
-    /// with the reason.
+    /// One operator's request (task-d99): `feature activate <name>`,
+    /// `feature status` or `state digest` (task-d152). The answer's first
+    /// line is `ok` or `refused:` with the reason.
     fn on_admin(&mut self, api: &Transport, request: AdminRequest) {
         let words: Vec<&str> = request.line.split_whitespace().collect();
+        if words == ["state", "digest"] {
+            self.state_digest(request.reply);
+            return;
+        }
         let answer = match (&mut self.backing, words.as_slice()) {
             (Backing::Serving(_), _) => "refused: this node does not vote\n".to_owned(),
             (Backing::Voting(voter), ["feature", "status"]) => match voter.feature_status() {
@@ -2706,9 +2718,59 @@ impl<P: Persistence + LocalBaseline> Domain<P> {
                     },
                 }
             }
-            _ => "refused: expected `feature activate <name>` or `feature status`\n".to_owned(),
+            _ => "refused: expected `feature activate <name>`, `feature status` or \
+                  `state digest`\n"
+                .to_owned(),
         };
         let _ = request.reply.send(answer);
+    }
+
+    /// Answer `reply` with the digest of the common state this voter's
+    /// projection has materialized, and the position it is at (task-d152).
+    ///
+    /// The snapshot is pinned here, a moment's work; the walk over the
+    /// whole state is another thread's, so the domain goes on serving. One
+    /// walk at a time, each bounded by [`DIGEST_DEADLINE`], since the
+    /// snapshot keeps the engine from reusing pages while it is held.
+    fn state_digest(&mut self, reply: tokio::sync::oneshot::Sender<String>) {
+        if self.digesting.as_ref().is_some_and(|t| !t.is_finished()) {
+            let _ = reply.send("refused: a state digest is already being computed\n".to_owned());
+            return;
+        }
+        let Backing::Voting(voter) = &self.backing else {
+            let _ = reply.send("refused: this node does not vote\n".to_owned());
+            return;
+        };
+        let view = match voter.node().applier().store().pin_state() {
+            Ok(view) => view,
+            Err(e) => {
+                let _ = reply.send(format!("refused: the state could not be read: {e}\n"));
+                return;
+            }
+        };
+        let origin = coord_checkpoint::CheckpointOrigin {
+            cluster: self.frontend.membership.cluster(),
+            domain: self.frontend.membership.domain(),
+        };
+        let deadline = std::time::Instant::now() + DIGEST_DEADLINE;
+        let worker = std::thread::Builder::new()
+            .name("state-digest".into())
+            .spawn(move || {
+                let limits = coord_checkpoint::ExportLimits::default();
+                let root =
+                    coord_checkpoint::state_root(view.view(), origin, &limits, Some(deadline));
+                drop(view);
+                let _ = reply.send(match root {
+                    Ok(root) => format!("ok\n{}", state_digest_text(&root)),
+                    Err(e) => format!("refused: the state could not be digested: {e}\n"),
+                });
+            });
+        match worker {
+            Ok(worker) => self.digesting = Some(worker),
+            // The reply went with the closure: the operator's connection
+            // closes without an answer, and this says why.
+            Err(e) => eprintln!("this node could not start a state digest: {e}"),
+        }
     }
 
     /// Submit to the other voters over `links`.
@@ -6770,6 +6832,24 @@ pub fn listen_admin(
         }
     });
     Ok(admin)
+}
+
+/// `coordctl state digest`'s text: one line, the boundary and the root.
+fn state_digest_text(root: &coord_checkpoint::StateRoot) -> String {
+    use std::fmt::Write as _;
+
+    let mut hex = String::with_capacity(64);
+    for byte in root.root.0 {
+        let _ = write!(hex, "{byte:02x}");
+    }
+    format!(
+        "position {} revision {} floor {} lease-authority {} rows {} root {hex}\n",
+        root.boundary.execution_position.get(),
+        root.boundary.kv_revision.get(),
+        root.boundary.retention_floor.get(),
+        root.boundary.lease_authority.get(),
+        root.rows,
+    )
 }
 
 /// `coordctl feature status`'s text.

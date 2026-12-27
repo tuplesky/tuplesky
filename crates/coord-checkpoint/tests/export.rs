@@ -6,7 +6,9 @@
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
-use coord_checkpoint::export::{CheckpointOrigin, ExportError, ExportLimits, export_shared};
+use coord_checkpoint::export::{
+    CheckpointOrigin, ExportError, ExportLimits, export_shared, state_root,
+};
 use coord_checkpoint::manifest::ArtifactError;
 use coord_checkpoint::manifest::{
     CHUNK_TARGET_BYTES, ChunkDescriptorV1, ChunkV1, MAX_CHUNKS, MAX_MANIFEST_BYTES,
@@ -639,6 +641,40 @@ fn rows_beyond_the_boundary_are_refused() {
             collection: Collection::ExecutionV1.id().0
         }
     );
+}
+
+/// A state root is the export's own (task-d152): the same boundary, rows
+/// and root, over several chunks, and with a limit on chunks that would
+/// refuse the export. A walk past its deadline fails.
+#[test]
+fn a_state_root_is_the_exports_without_its_bounds() {
+    let engine = model(Profile {
+        bulk_rows: 3000,
+        ..Profile::default()
+    });
+    let limits = ExportLimits::default();
+    let cp = export(&engine, &limits);
+    assert!(cp.chunks.len() >= 3, "{}", cp.chunks.len());
+    let view = engine.reader().snapshot().unwrap();
+    let one_chunk = ExportLimits {
+        max_chunks: 1,
+        ..limits
+    };
+    assert_eq!(
+        export_shared(&view, origin(), &one_chunk),
+        Err(ExportError::TooManyChunks)
+    );
+    let root = state_root(&view, origin(), &one_chunk, None).unwrap();
+    assert_eq!(root.root, cp.manifest.root);
+    assert_eq!(root.boundary, cp.manifest.boundary);
+    assert_eq!(root.rows, cp.manifest.rows());
+
+    let past = std::time::Instant::now();
+    std::thread::sleep(std::time::Duration::from_millis(2));
+    assert!(matches!(
+        state_root(&view, origin(), &limits, Some(past)),
+        Err(ExportError::Engine(_))
+    ));
 }
 
 #[test]
