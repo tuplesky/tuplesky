@@ -895,6 +895,7 @@ fn under_strict_the_hold_holds_and_every_commit_it_lets_out_is_durable() {
         hold(4, std::time::Duration::from_secs(3600)),
     );
     let before = world.materialized();
+    let shown = kv_only(world.engine().visible_rows());
     journal_and_hand_off(&mut world, 3);
     assert!(!world.store.lent(A), "three held under a hold of four");
     assert_eq!(world.store.unmaterialized(A), 3);
@@ -902,6 +903,11 @@ fn under_strict_the_hold_holds_and_every_commit_it_lets_out_is_durable() {
         world.materialized(),
         before,
         "nothing shown before its commit"
+    );
+    assert_eq!(
+        kv_only(world.engine().visible_rows()),
+        shown,
+        "the held records' rows are not in the projection"
     );
     assert!(
         world.store.projection_commit_due().is_some(),
@@ -918,8 +924,15 @@ fn under_strict_the_hold_holds_and_every_commit_it_lets_out_is_durable() {
         0,
         "strict commits durably"
     );
-    assert_eq!(world.projection_durable(), world.materialized());
-    assert!(!world.store.projection_volatile(A));
+    // What the projection shows is what the engine holds durably, and it
+    // is the four records: the engine's own view, not the store's
+    // frontiers, which under strict are durable by definition.
+    assert_eq!(
+        world.engine().durable_rows(),
+        world.engine().visible_rows(),
+        "nothing visible that a crash would take back"
+    );
+    assert_eq!(kv_only(world.engine().durable_rows()), reference_kv(4));
     // An ask lets one held record out at once, durable as well.
     journal_and_hand_off(&mut world, 1);
     assert!(!world.store.lent(A));
@@ -930,7 +943,8 @@ fn under_strict_the_hold_holds_and_every_commit_it_lets_out_is_durable() {
     world.store.hand_off().unwrap();
     assert_eq!(world.store.unmaterialized(A), 0);
     assert_eq!(world.engine().working_commits(), 0);
-    assert_eq!(world.projection_durable(), world.materialized());
+    assert_eq!(world.engine().durable_rows(), world.engine().visible_rows());
+    assert_eq!(kv_only(world.engine().durable_rows()), reference_kv(5));
 }
 
 /// Over a store that materializes on its caller's thread the hold holds
@@ -946,6 +960,8 @@ fn the_hold_holds_nothing_without_a_materializer() {
     strict.store.append().unwrap();
     let report = strict.store.hand_off().unwrap();
     assert_eq!(report.commits, 1, "materialized on the caller's thread");
+    // What tests the hold: nothing is left held with a deadline standing.
+    assert_eq!(strict.store.unmaterialized(A), 0);
     assert_eq!(strict.store.projection_commit_due(), None);
     let mut unpipelined = World::new(ProjectionProfile::Replay(never()));
     unpipelined
@@ -994,9 +1010,9 @@ fn records_held_at_a_crash_under_strict_are_replayed_from_the_journal() {
     let profile = ProjectionProfile::Strict;
     let world = two_committed_two_held(profile);
     assert_eq!(
-        world.projection_durable(),
-        world.materialized(),
-        "the commit the hold let out is durable"
+        kv_only(world.engine().durable_rows()),
+        reference_kv(2),
+        "the commit the hold let out is durable, and holds the first two"
     );
     let next = crash_and_attach(world, profile, RecoveryImage::initial()).unwrap();
     assert_eq!(

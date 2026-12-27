@@ -378,6 +378,14 @@ A voter whose config names no journal profile now runs
 - **Keeping strict.** Name it: `[journal] profile =
   "journaled-strict-v1"`. Switching either way needs nothing beyond a
   restart; no answer is lost across one.
+- **Strict holds projection commits too (task-d86, #390).** Under
+  either profile a projection commit now waits for 32 records or 5 ms,
+  or less when something that reads the projection asks. Under strict
+  each commit it lets out is still durable, and held records are in the
+  journal, replayed after a crash. On the runner it cut strict voters'
+  CPU per operation by 2 to 21%. A node that names strict gets it on its
+  next start; `projection_commit_records = 0` in `[journal]` turns it
+  off.
 - **`coord-harness`** writes the profile into every voter's config
   (`--journal-profile`, default `replay`) and records it in `harness.json`.
   A domain provisioned before this change has no profile in its configs,
