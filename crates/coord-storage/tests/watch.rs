@@ -446,6 +446,64 @@ fn a_start_revision_beyond_the_frontier_suppresses_earlier_live_revisions() {
     assert_eq!(revisions(&items), vec![8, 9]);
 }
 
+/// A watch further behind than its queue holds gets what fits and a close
+/// that names where it got to, and reaches the present by resuming there:
+/// every revision once, in order, one larger than the queue included.
+#[test]
+fn a_replay_longer_than_the_queue_catches_up_by_resuming() {
+    let mut d = Domain::new();
+    for i in 0..3u8 {
+        d.put(b"a", &[i]); // 1..=3
+        d.put(b"z", &[i]); // not the watch's
+    }
+    let put = |key: &str| {
+        BranchOp::Put(PutOp {
+            key: key.as_bytes().to_vec(),
+            value: b"v".to_vec(),
+            lease: None,
+            prev_kv: false,
+        })
+    };
+    let mut four = LogicalRequest::new(
+        NS,
+        CanonicalOperation::Txn(TxnOp {
+            compares: Vec::new(),
+            success: ["a", "b", "c", "d"].map(put).to_vec(),
+            failure: Vec::new(),
+        }),
+    );
+    four.canonicalize();
+    assert_eq!(d.apply(&four), Some(rev(7)));
+    d.put(b"a", b"8");
+    let mut seen = Vec::new();
+    let mut from = 1;
+    let mut opened = 0;
+    loop {
+        opened += 1;
+        assert!(opened <= 4, "no progress: {seen:?}");
+        let mut small = spec(b"a", Some(b"e"), Some(from));
+        small.queue_capacity = 2;
+        let id = d.register_and_replay(small).unwrap();
+        if opened == 1 {
+            d.put(b"b", b"9"); // live, above the part not replayed
+        }
+        let items = drain(&d.hub, id);
+        seen.extend(revisions(&items));
+        match items.last() {
+            Some(WatchItem::Closed {
+                reason: CloseReason::SlowConsumer,
+                last_complete_revision,
+            }) => {
+                assert_eq!(seen.last(), Some(&last_complete_revision.get()));
+                from = last_complete_revision.get() + 1;
+            }
+            _ => break,
+        }
+    }
+    assert_eq!(seen, [1, 3, 5, 7, 8, 9]);
+    assert_eq!(opened, 4);
+}
+
 #[test]
 fn a_full_replay_queue_can_be_drained_and_the_revision_retried() {
     let mut d = Domain::new();
