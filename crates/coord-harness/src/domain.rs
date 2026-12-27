@@ -607,13 +607,23 @@ fn bind_address(host: &str, port: u16, listen_any: bool) -> SocketAddr {
     }
 }
 
-/// Ask the operating system for a port nothing is using, then let go of
-/// it. A harness that hardcoded ports would fail on a busy runner for a
-/// reason that has nothing to do with what it measures.
-fn free_udp() -> std::io::Result<u16> {
-    Ok(UdpSocket::bind("127.0.0.1:0")?.local_addr()?.port())
+/// Ask the operating system for `count` ports nothing is using, then let
+/// go of them. A harness that hardcoded ports would fail on a busy runner
+/// for a reason that has nothing to do with what it measures.
+///
+/// Every port is held until the last one is picked. Let go of one at a
+/// time, about one domain of three voters in 2,000 was given the same
+/// port twice, and one of its voters could never bind its listener.
+fn free_udp(count: usize) -> std::io::Result<Vec<u16>> {
+    let held = (0..count)
+        .map(|_| UdpSocket::bind("127.0.0.1:0"))
+        .collect::<std::io::Result<Vec<_>>>()?;
+    held.iter()
+        .map(|socket| Ok(socket.local_addr()?.port()))
+        .collect()
 }
 
+/// As [`free_udp`], for one TCP port.
 fn free_tcp() -> std::io::Result<u16> {
     Ok(TcpListener::bind("127.0.0.1:0")?.local_addr()?.port())
 }
@@ -849,8 +859,9 @@ pub fn provision(plan: &Plan) -> std::io::Result<Provisioned> {
     let mut api = Vec::new();
     let mut peer = Vec::new();
     if plan.hosts.is_empty() {
-        for _ in 0..plan.voters {
-            let (a, p) = (free_udp()?, free_udp()?);
+        let ports = free_udp(2 * usize::from(plan.voters))?;
+        for pair in ports.chunks_exact(2) {
+            let (a, p) = (pair[0], pair[1]);
             // Listed where it listens.
             api.push((format!("127.0.0.1:{a}"), format!("127.0.0.1:{a}")));
             peer.push((format!("127.0.0.1:{p}"), format!("127.0.0.1:{p}")));
@@ -1300,3 +1311,19 @@ pub const GENESIS_FEATURES: [coord_types::formats::Feature; 5] = [
     coord_types::formats::Feature::BatchedRound,
     coord_types::formats::Feature::DecidedNothing,
 ];
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeSet;
+
+    use super::free_udp;
+
+    /// Enough ports at a time that picking them one by one repeats one.
+    #[test]
+    fn free_ports_picked_together_are_distinct() {
+        for _ in 0..5 {
+            let ports = free_udp(200).expect("ports");
+            assert_eq!(ports.iter().collect::<BTreeSet<_>>().len(), 200);
+        }
+    }
+}

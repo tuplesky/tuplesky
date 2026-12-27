@@ -1,0 +1,1757 @@
+# Every run of the recovery model that CI makes (task-d134), with the outcome
+# it must have: "holds" (no error), or "violates:<Invariant>" for a witness,
+# whose history must still be found. scripts/ci/check_model.py runs them:
+# `--set pr` on every pull request, `--set all` in the weekly full run.
+# `minutes` is the run's limit; README.md records each run's time.
+
+[typecheck]
+modules = ["Recovery.tla"]
+
+# The scripts calibration pairs (calibration.toml): each variant's module and
+# script, once. An off or on run of a variant must load that module and bind
+# that script (`off_script` where the off run extends it), and an Apalache
+# run must check to the script's full length. check_model.py reads the
+# bindings from each run's active settings.
+[variants.seed507]
+module = "Seed507"
+script = "Seed507"
+
+[variants.seed507-rule]
+module = "Seed507"
+script = "Seed507"
+
+[variants.seed507-apalache]
+module = "Seed507"
+script = "Seed507"
+
+[variants.seed2564]
+module = "Seed2564"
+script = "Seed2564"
+
+[variants.seed2564-apalache]
+module = "Seed2564"
+script = "Seed2564"
+
+[variants.d77]
+module = "Calibration"
+script = "D77"
+
+[variants.d80-pending]
+module = "Calibration"
+script = "D80"
+
+[variants.d80-held]
+module = "Calibration"
+script = "D80Held"
+off_script = "D80HeldRestart"
+
+[variants.d33]
+module = "Calibration"
+script = "D33"
+
+[variants.d34]
+module = "Fast"
+script = "D34On"
+off_script = "D34Off"
+
+# Seeds 19/3/507 and 19/3/2564's shapes (task-d125), replayed by TLC.
+[[check]]
+name = "seed507-off"
+case = "d125"
+role = "off"
+variant = "seed507"
+seeds = ["19/3/507"]
+set = "pr"
+tool = "tlc"
+module = "Seed507"
+config = "witness/seed507-off.cfg"
+expect = "violates:Safety"
+
+[[check]]
+name = "seed507-on"
+case = "d125"
+role = "on"
+variant = "seed507"
+seeds = ["19/3/507"]
+set = "pr"
+tool = "tlc"
+module = "Seed507"
+config = "witness/seed507-on.cfg"
+expect = "holds"
+
+[[check]]
+name = "seed507-off-rule"
+case = "d125"
+role = "off"
+variant = "seed507-rule"
+seeds = ["19/3/507"]
+set = "pr"
+tool = "tlc"
+module = "Seed507"
+config = "witness/seed507-off-rule.cfg"
+expect = "violates:Safety"
+
+[[check]]
+name = "seed507-on-rule"
+case = "d125"
+role = "on"
+variant = "seed507-rule"
+seeds = ["19/3/507"]
+set = "pr"
+tool = "tlc"
+module = "Seed507"
+config = "witness/seed507-on-rule.cfg"
+expect = "holds"
+
+[[check]]
+name = "seed2564-off"
+case = "d125"
+role = "off"
+variant = "seed2564"
+seeds = ["19/3/2564"]
+set = "pr"
+tool = "tlc"
+module = "Seed2564"
+config = "witness/seed2564-off.cfg"
+expect = "violates:Safety"
+
+[[check]]
+name = "seed2564-on"
+case = "d125"
+role = "on"
+variant = "seed2564"
+seeds = ["19/3/2564"]
+set = "pr"
+tool = "tlc"
+module = "Seed2564"
+config = "witness/seed2564-on.cfg"
+expect = "holds"
+
+# #312's case for the beta candidates: node 2, the only executor of x, lost
+# for good. With task-d125's check on the survivors cannot lead; under the
+# installer-side rule or W they lead without deciding x again.
+[[check]]
+name = "lost507-on"
+set = "pr"
+tool = "tlc"
+module = "Seed507"
+config = "witness/lost507-on.cfg"
+expect = "holds"
+
+[[check]]
+name = "lost507-installer"
+set = "pr"
+tool = "tlc"
+module = "Seed507"
+config = "witness/lost507-installer.cfg"
+expect = "holds"
+
+[[check]]
+name = "lost507-installer-off"
+set = "pr"
+tool = "tlc"
+module = "Seed507"
+config = "witness/lost507-installer-off.cfg"
+expect = "holds"
+
+[[check]]
+name = "lost507-w"
+set = "pr"
+tool = "tlc"
+module = "Seed507"
+config = "witness/lost507-w.cfg"
+expect = "holds"
+
+[[check]]
+name = "lost507-w-off"
+set = "pr"
+tool = "tlc"
+module = "Seed507"
+config = "witness/lost507-w-off.cfg"
+expect = "holds"
+
+# Astra on #421: a late report's release (task-d24), and the record case
+# with three commands, past what `three` reaches.
+[[check]]
+name = "late-release"
+set = "pr"
+tool = "tlc"
+module = "Regressions"
+config = "witness/late-release.cfg"
+expect = "holds"
+
+[[check]]
+name = "record-case-off"
+set = "pr"
+tool = "tlc"
+module = "Regressions"
+config = "witness/record-case-off.cfg"
+expect = "holds"
+
+[[check]]
+name = "record-case-on"
+set = "pr"
+tool = "tlc"
+module = "Regressions"
+config = "witness/record-case-on.cfg"
+expect = "holds"
+
+[[check]]
+name = "restart-cut"
+set = "pr"
+tool = "tlc"
+module = "Regressions"
+config = "witness/restart-cut.cfg"
+expect = "holds"
+
+[[check]]
+name = "two-tails-on"
+set = "pr"
+tool = "tlc"
+module = "Regressions"
+config = "witness/two-tails-on.cfg"
+expect = "holds"
+
+[[check]]
+name = "two-tails-off"
+set = "pr"
+tool = "tlc"
+module = "Regressions"
+config = "witness/two-tails-off.cfg"
+expect = "holds"
+
+[[check]]
+name = "late-anchor"
+set = "pr"
+tool = "tlc"
+module = "Regressions"
+config = "witness/late-anchor.cfg"
+expect = "holds"
+
+[[check]]
+name = "forgotten-anchor"
+set = "pr"
+tool = "tlc"
+module = "Regressions"
+config = "witness/forgotten-anchor.cfg"
+expect = "holds"
+
+# Calibration (calibration.toml): the shapes of the seeds the model
+# represents, each with the fix that closed it off and on. `case` names the
+# fix (`FixesOff`, or task-d125's check); `role` is "off" (the fix off, the
+# failure found), "on" (the fix on, holds), "search" (a bound with the fix
+# off) or "related". An off or on run names its `variant` (the script it
+# runs) and the `seeds` that script reproduces. check_model.py requires a
+# represented seed's witnesses to share its case, and each variant they
+# claim to have an off and an on run that name the seed and run task-d121's
+# rule as it did; searches and related runs are supplementary.
+[[check]]
+name = "find-d77"
+case = "d77"
+role = "search"
+set = "pr"
+tool = "tlc"
+module = "MC"
+config = "bounds/find-d77.cfg"
+parallel = true
+minutes = 5
+expect = "violates:NoReproposalOfDecided"
+
+[[check]]
+name = "d77-off"
+case = "d77"
+role = "off"
+variant = "d77"
+seeds = ["16/3/362", "16/3/795", "16/3/244", "17/3/95", "17/3/798"]
+set = "pr"
+tool = "tlc"
+module = "Calibration"
+config = "witness/d77-off.cfg"
+expect = "violates:NoReproposalOfDecided"
+
+[[check]]
+name = "d77-on"
+case = "d77"
+role = "on"
+variant = "d77"
+seeds = ["16/3/362", "16/3/795", "16/3/244", "17/3/95", "17/3/798"]
+set = "pr"
+tool = "tlc"
+module = "Calibration"
+config = "witness/d77-on.cfg"
+expect = "holds"
+
+[[check]]
+name = "d80-off"
+case = "d80"
+role = "off"
+variant = "d80-pending"
+seeds = ["9/3/296"]
+set = "pr"
+tool = "tlc"
+module = "Calibration"
+config = "witness/d80-off.cfg"
+expect = "violates:NoReproposalOfDecided"
+
+[[check]]
+name = "d80-on"
+case = "d80"
+role = "on"
+variant = "d80-pending"
+seeds = ["9/3/296"]
+set = "pr"
+tool = "tlc"
+module = "Calibration"
+config = "witness/d80-on.cfg"
+expect = "holds"
+
+[[check]]
+name = "d80-off-check"
+case = "d80"
+role = "related"
+set = "pr"
+tool = "tlc"
+module = "Calibration"
+config = "witness/d80-off-check.cfg"
+expect = "holds"
+
+[[check]]
+name = "d80-held-off"
+case = "d80"
+role = "related"
+set = "pr"
+tool = "tlc"
+module = "Calibration"
+config = "witness/d80-held-off.cfg"
+expect = "holds"
+
+[[check]]
+name = "d80-held-on"
+case = "d80"
+role = "related"
+set = "pr"
+tool = "tlc"
+module = "Calibration"
+config = "witness/d80-held-on.cfg"
+expect = "holds"
+
+[[check]]
+name = "d80-held-row"
+set = "pr"
+tool = "tlc"
+module = "Calibration"
+config = "witness/d80-held-row.cfg"
+expect = "holds"
+
+[[check]]
+name = "d33-off"
+case = "d33"
+role = "off"
+variant = "d33"
+seeds = ["5/3/39"]
+set = "pr"
+tool = "tlc"
+module = "Calibration"
+config = "witness/d33-off.cfg"
+expect = "violates:NoIncompatible"
+
+[[check]]
+name = "d33-on"
+case = "d33"
+role = "on"
+variant = "d33"
+seeds = ["5/3/39"]
+set = "pr"
+tool = "tlc"
+module = "Calibration"
+config = "witness/d33-on.cfg"
+expect = "holds"
+
+# The environment's storage and early send (task-d134 step 2, part 3; Env's
+# "storage" and "early"): the early send at three and five voters, the
+# leader's crash after the third follower's adoption, task-d98's commit hold
+# off and on, and an execution lost ahead of its durability (D < E).
+[[check]]
+name = "early-three"
+set = "pr"
+tool = "tlc"
+module = "Storage"
+config = "witness/early-three.cfg"
+expect = "holds"
+
+[[check]]
+name = "early-five"
+set = "pr"
+tool = "tlc"
+module = "Storage"
+config = "witness/early-five.cfg"
+expect = "holds"
+
+[[check]]
+name = "hold-off"
+set = "pr"
+tool = "tlc"
+module = "Storage"
+config = "witness/hold-off.cfg"
+expect = "violates:ExecutedDecidedAtEnd"
+
+[[check]]
+name = "hold-on"
+set = "pr"
+tool = "tlc"
+module = "Storage"
+config = "witness/hold-on.cfg"
+expect = "holds"
+
+[[check]]
+name = "behind"
+set = "pr"
+tool = "tlc"
+module = "Storage"
+config = "witness/behind.cfg"
+expect = "holds"
+
+[[check]]
+name = "kept-not-queued"
+set = "pr"
+tool = "tlc"
+module = "Storage"
+config = "witness/kept-not-queued.cfg"
+expect = "holds"
+
+[[check]]
+name = "caught-crash"
+set = "pr"
+tool = "tlc"
+module = "Storage"
+config = "witness/caught-crash.cfg"
+expect = "holds"
+
+[[check]]
+name = "caught-twice"
+set = "pr"
+tool = "tlc"
+module = "Storage"
+config = "witness/caught-twice.cfg"
+expect = "holds"
+
+[[check]]
+name = "caught-repulled"
+set = "pr"
+tool = "tlc"
+module = "Storage"
+config = "witness/caught-repulled.cfg"
+expect = "holds"
+
+[[check]]
+name = "behind-late"
+set = "pr"
+tool = "tlc"
+module = "Storage"
+config = "witness/behind-late.cfg"
+expect = "holds"
+
+[[check]]
+name = "commit-late"
+set = "pr"
+tool = "tlc"
+module = "Storage"
+config = "witness/commit-late.cfg"
+expect = "violates:NotDone"
+
+[[check]]
+name = "commit-late-written"
+set = "pr"
+tool = "tlc"
+module = "Storage"
+config = "witness/commit-late-written.cfg"
+expect = "violates:NotCommitRowWritten"
+
+[[check]]
+name = "takeover-crash-written"
+set = "pr"
+tool = "tlc"
+module = "Storage"
+config = "witness/takeover-crash-written.cfg"
+expect = "violates:NotTakeoverWritten"
+
+[[check]]
+name = "takeover-crash-unwritten"
+set = "pr"
+tool = "tlc"
+module = "Storage"
+config = "witness/takeover-crash-unwritten.cfg"
+expect = "violates:NotTakeoverUnwritten"
+
+[[check]]
+name = "takeover-reported"
+set = "pr"
+tool = "tlc"
+module = "Storage"
+config = "witness/takeover-reported.cfg"
+expect = "holds"
+
+[[check]]
+name = "takeover-accepted"
+set = "pr"
+tool = "tlc"
+module = "Storage"
+config = "witness/takeover-accepted.cfg"
+expect = "holds"
+
+[[check]]
+name = "takeover-early"
+set = "pr"
+tool = "tlc"
+module = "Storage"
+config = "witness/takeover-early.cfg"
+expect = "holds"
+
+[[check]]
+name = "takeover-executed"
+set = "pr"
+tool = "tlc"
+module = "Storage"
+config = "witness/takeover-executed.cfg"
+expect = "holds"
+
+[[check]]
+name = "stale-report"
+set = "pr"
+tool = "tlc"
+module = "Bag"
+config = "witness/stale-report.cfg"
+expect = "holds"
+
+[[check]]
+name = "committed-carry"
+set = "pr"
+tool = "tlc"
+module = "Bag"
+config = "witness/committed-carry.cfg"
+expect = "holds"
+
+[[check]]
+name = "committed-at-source"
+set = "pr"
+tool = "tlc"
+module = "Bag"
+config = "witness/committed-at-source.cfg"
+expect = "holds"
+
+[[check]]
+name = "reported-unacked"
+set = "pr"
+tool = "tlc"
+module = "Fast"
+config = "witness/reported-unacked.cfg"
+expect = "holds"
+
+[[check]]
+name = "reported-acked"
+set = "pr"
+tool = "tlc"
+module = "Fast"
+config = "witness/reported-acked.cfg"
+expect = "violates:NotDone"
+
+[[check]]
+name = "batch-order"
+set = "pr"
+tool = "tlc"
+module = "Fast"
+config = "witness/batch-order.cfg"
+expect = "holds"
+
+[[check]]
+name = "batch-order-acked"
+set = "pr"
+tool = "tlc"
+module = "Fast"
+config = "witness/batch-order-acked.cfg"
+expect = "violates:NotDone"
+
+[[check]]
+name = "immediate-row"
+set = "pr"
+tool = "tlc"
+module = "Fast"
+config = "witness/immediate-row.cfg"
+expect = "violates:NotProposedAt1"
+
+[[check]]
+name = "pending-row"
+set = "pr"
+tool = "tlc"
+module = "Fast"
+config = "witness/pending-row.cfg"
+expect = "violates:NotProposedAt1"
+
+[[check]]
+name = "fifo-later"
+set = "pr"
+tool = "tlc"
+module = "Fast"
+config = "witness/fifo-later.cfg"
+expect = "holds"
+
+[[check]]
+name = "fifo-first"
+set = "pr"
+tool = "tlc"
+module = "Fast"
+config = "witness/fifo-first.cfg"
+expect = "violates:NotThreeAt1"
+
+[[check]]
+name = "fifo-both"
+set = "pr"
+tool = "tlc"
+module = "Fast"
+config = "witness/fifo-both.cfg"
+expect = "violates:NotThreeAt1"
+
+[[check]]
+name = "lag-accept-early"
+set = "pr"
+tool = "tlc"
+module = "Fast"
+config = "witness/lag-accept-early.cfg"
+expect = "holds"
+
+[[check]]
+name = "lag-accept"
+set = "pr"
+tool = "tlc"
+module = "Fast"
+config = "witness/lag-accept.cfg"
+expect = "violates:NotThreeAt1"
+
+[[check]]
+name = "caught-fifo-waits"
+set = "pr"
+tool = "tlc"
+module = "Fast"
+config = "witness/caught-fifo-waits.cfg"
+expect = "holds"
+
+[[check]]
+name = "caught-fifo-lost"
+set = "pr"
+tool = "tlc"
+module = "Fast"
+config = "witness/caught-fifo-lost.cfg"
+expect = "violates:NotDone"
+
+[[check]]
+name = "caught-fifo-kept"
+set = "pr"
+tool = "tlc"
+module = "Fast"
+config = "witness/caught-fifo-kept.cfg"
+expect = "violates:NotDone"
+
+[[check]]
+name = "caught-proposal"
+set = "pr"
+tool = "tlc"
+module = "Fast"
+config = "witness/caught-proposal.cfg"
+expect = "violates:NotDone"
+
+[[check]]
+name = "held-accept-kept"
+set = "pr"
+tool = "tlc"
+module = "Fast"
+config = "witness/held-accept-kept.cfg"
+expect = "violates:NotDone"
+
+[[check]]
+name = "caught-lagging"
+set = "pr"
+tool = "tlc"
+module = "Fast"
+config = "witness/caught-lagging.cfg"
+expect = "violates:NotDone"
+
+[[check]]
+name = "install-flushed"
+set = "pr"
+tool = "tlc"
+module = "Bag"
+config = "witness/install-flushed.cfg"
+expect = "holds"
+
+[[check]]
+name = "promise-waits"
+set = "pr"
+tool = "tlc"
+module = "Bag"
+config = "witness/promise-waits.cfg"
+expect = "holds"
+
+[[check]]
+name = "fast-own-held"
+set = "pr"
+tool = "tlc"
+module = "Fast"
+config = "witness/fast-own-held.cfg"
+expect = "holds"
+
+[[check]]
+name = "fast-own-durable"
+set = "pr"
+tool = "tlc"
+module = "Fast"
+config = "witness/fast-own-durable.cfg"
+expect = "violates:NotDone"
+
+[[check]]
+name = "exec-durable-waits"
+set = "pr"
+tool = "tlc"
+module = "Fast"
+config = "witness/exec-durable-waits.cfg"
+expect = "holds"
+
+[[check]]
+name = "exec-keeps-adoption"
+set = "pr"
+tool = "tlc"
+module = "Fast"
+config = "witness/exec-keeps-adoption.cfg"
+expect = "violates:NotDone"
+
+[[check]]
+name = "exec-then-adoption"
+set = "pr"
+tool = "tlc"
+module = "Fast"
+config = "witness/exec-then-adoption.cfg"
+expect = "violates:NotDone"
+
+[[check]]
+name = "window-waits-other"
+set = "pr"
+tool = "tlc"
+module = "Fast"
+config = "witness/window-waits-other.cfg"
+expect = "holds"
+
+[[check]]
+name = "adoption-waits-window"
+set = "pr"
+tool = "tlc"
+module = "Fast"
+config = "witness/adoption-waits-window.cfg"
+expect = "holds"
+
+[[check]]
+name = "adoption-after-window"
+set = "pr"
+tool = "tlc"
+module = "Fast"
+config = "witness/adoption-after-window.cfg"
+expect = "violates:NotDone"
+
+[[check]]
+name = "report-waits-window"
+set = "pr"
+tool = "tlc"
+module = "Fast"
+config = "witness/report-waits-window.cfg"
+expect = "holds"
+
+[[check]]
+name = "report-after-window"
+set = "pr"
+tool = "tlc"
+module = "Fast"
+config = "witness/report-after-window.cfg"
+expect = "violates:NotDone"
+
+[[check]]
+name = "window-sealed"
+set = "pr"
+tool = "tlc"
+module = "Fast"
+config = "witness/window-sealed.cfg"
+expect = "holds"
+
+[[check]]
+name = "lost-window-keeps-adoption"
+set = "pr"
+tool = "tlc"
+module = "Fast"
+config = "witness/lost-window-keeps-adoption.cfg"
+expect = "violates:NotDone"
+
+[[check]]
+name = "immediate-waits"
+set = "pr"
+tool = "tlc"
+module = "Fast"
+config = "witness/immediate-waits.cfg"
+expect = "holds"
+
+[[check]]
+name = "immediate-after-durable"
+set = "pr"
+tool = "tlc"
+module = "Fast"
+config = "witness/immediate-after-durable.cfg"
+expect = "violates:NotDone"
+
+[[check]]
+name = "proposal-guarded"
+set = "pr"
+tool = "tlc"
+module = "Fast"
+config = "witness/proposal-guarded.cfg"
+expect = "holds"
+
+[[check]]
+name = "proposal-durable"
+set = "pr"
+tool = "tlc"
+module = "Fast"
+config = "witness/proposal-durable.cfg"
+expect = "violates:NotDone"
+
+[[check]]
+name = "lost-report"
+set = "pr"
+tool = "tlc"
+module = "Bag"
+config = "witness/lost-report.cfg"
+expect = "holds"
+
+[[check]]
+name = "stale-page"
+set = "pr"
+tool = "tlc"
+module = "Bag"
+config = "witness/stale-page.cfg"
+expect = "holds"
+
+[[check]]
+name = "durable-page"
+set = "pr"
+tool = "tlc"
+module = "Bag"
+config = "witness/durable-page.cfg"
+expect = "holds"
+
+[[check]]
+name = "crashed-candidate"
+set = "pr"
+tool = "tlc"
+module = "Bag"
+config = "witness/crashed-candidate.cfg"
+expect = "holds"
+
+[[check]]
+name = "crashed-candidate-owing"
+set = "pr"
+tool = "tlc"
+module = "Bag"
+config = "witness/crashed-candidate-owing.cfg"
+expect = "holds"
+
+[[check]]
+name = "saved-report"
+set = "pr"
+tool = "tlc"
+module = "Bag"
+config = "witness/saved-report.cfg"
+expect = "holds"
+
+# The same two seeds, checked symbolically by Apalache to the script's length.
+[[check]]
+name = "seed507-off-apalache"
+case = "d125"
+role = "off"
+variant = "seed507-apalache"
+seeds = ["19/3/507"]
+set = "pr"
+tool = "apalache"
+minutes = 15
+module = "Seed507"
+cinit = "CheckOff"
+invariant = "Safety"
+length = 15
+expect = "violates:Safety"
+
+[[check]]
+name = "seed507-on-apalache"
+case = "d125"
+role = "on"
+variant = "seed507-apalache"
+seeds = ["19/3/507"]
+set = "pr"
+tool = "apalache"
+minutes = 15
+module = "Seed507"
+cinit = "CheckOn"
+invariant = "SafeAndRefused"
+length = 15
+expect = "holds"
+
+[[check]]
+name = "seed2564-off-apalache"
+case = "d125"
+role = "off"
+variant = "seed2564-apalache"
+seeds = ["19/3/2564"]
+set = "pr"
+tool = "apalache"
+minutes = 15
+module = "Seed2564"
+cinit = "CheckOff"
+invariant = "Safety"
+length = 13
+expect = "violates:Safety"
+
+[[check]]
+name = "seed2564-on-apalache"
+case = "d125"
+role = "on"
+variant = "seed2564-apalache"
+seeds = ["19/3/2564"]
+set = "pr"
+tool = "apalache"
+minutes = 15
+module = "Seed2564"
+cinit = "CheckOn"
+invariant = "SafeAndRefused"
+length = 13
+expect = "holds"
+
+# Bounds: every behaviour of the model up to a number of steps.
+[[check]]
+name = "find507"
+case = "d125"
+role = "search"
+set = "pr"
+tool = "tlc"
+module = "MC"
+config = "bounds/find507.cfg"
+parallel = true
+minutes = 5
+expect = "violates:Safety"
+
+[[check]]
+name = "short"
+set = "weekly"
+tool = "tlc"
+module = "MC"
+config = "bounds/short.cfg"
+parallel = true
+minutes = 45
+expect = "holds"
+
+[[check]]
+name = "short-rule"
+set = "weekly"
+tool = "tlc"
+module = "MC"
+config = "bounds/short-rule.cfg"
+parallel = true
+minutes = 45
+expect = "holds"
+
+[[check]]
+name = "deep"
+set = "pr"
+tool = "tlc"
+module = "MC"
+config = "bounds/deep.cfg"
+parallel = true
+minutes = 30
+expect = "holds"
+
+[[check]]
+name = "deep-rule"
+set = "weekly"
+tool = "tlc"
+module = "MC"
+config = "bounds/deep-rule.cfg"
+parallel = true
+minutes = 20
+expect = "holds"
+
+[[check]]
+name = "deep-tails"
+set = "pr"
+tool = "tlc"
+module = "MC"
+config = "bounds/deep-tails.cfg"
+parallel = true
+minutes = 30
+expect = "holds"
+
+# Storage and the early send (Env), task-d125's check on.
+[[check]]
+name = "storage"
+set = "pr"
+tool = "tlc"
+module = "MC"
+config = "bounds/storage.cfg"
+parallel = true
+minutes = 30
+expect = "holds"
+
+[[check]]
+name = "bag"
+set = "pr"
+tool = "tlc"
+module = "MC"
+config = "bounds/bag.cfg"
+parallel = true
+minutes = 30
+expect = "holds"
+
+[[check]]
+name = "bag-storage"
+set = "weekly"
+tool = "tlc"
+module = "MC"
+config = "bounds/bag-storage.cfg"
+parallel = true
+minutes = 90
+expect = "holds"
+
+[[check]]
+name = "find-hold"
+set = "pr"
+tool = "tlc"
+module = "MC"
+config = "bounds/find-hold.cfg"
+parallel = true
+minutes = 10
+expect = "violates:ExecutedDecided"
+
+[[check]]
+name = "storage-deep"
+set = "weekly"
+tool = "tlc"
+module = "MC"
+config = "bounds/storage-deep.cfg"
+parallel = true
+minutes = 75
+expect = "holds"
+
+[[check]]
+name = "storage-catchup"
+set = "weekly"
+tool = "tlc"
+module = "MC"
+config = "bounds/storage-catchup.cfg"
+parallel = true
+minutes = 150
+expect = "holds"
+
+[[check]]
+name = "storage-five"
+set = "weekly"
+tool = "tlc"
+module = "MC"
+config = "bounds/storage-five.cfg"
+parallel = true
+minutes = 60
+expect = "holds"
+
+[[check]]
+name = "restarts"
+set = "weekly"
+tool = "tlc"
+module = "MC"
+config = "bounds/restarts.cfg"
+parallel = true
+minutes = 120
+expect = "holds"
+
+[[check]]
+name = "three"
+set = "weekly"
+tool = "tlc"
+module = "MC"
+config = "bounds/three.cfg"
+parallel = true
+minutes = 240
+expect = "holds"
+
+[[check]]
+name = "three-rule"
+set = "weekly"
+tool = "tlc"
+module = "MC"
+config = "bounds/three-rule.cfg"
+parallel = true
+minutes = 240
+expect = "holds"
+
+[[check]]
+name = "three-tails"
+set = "weekly"
+tool = "tlc"
+module = "MC"
+config = "bounds/three-tails.cfg"
+parallel = true
+minutes = 240
+expect = "holds"
+
+[[check]]
+name = "installer"
+set = "weekly"
+tool = "tlc"
+module = "MC"
+config = "bounds/installer.cfg"
+parallel = true
+minutes = 30
+expect = "holds"
+
+# task-d147: the installer-side rule as built, with task-d125's check,
+# catch-up and a restart. Its wait is served by catch-up from a voter of
+# the ballot's quorum (InstallWaitServed) and never holds a candidate back
+# from its own Sync (LeaderNeverWaits), which the code exempts.
+[[check]]
+name = "installer-catchup"
+set = "weekly"
+tool = "tlc"
+module = "MC"
+config = "bounds/installer-catchup.cfg"
+parallel = true
+minutes = 120
+expect = "holds"
+
+[[check]]
+name = "w"
+set = "weekly"
+tool = "tlc"
+module = "MC"
+config = "bounds/w.cfg"
+parallel = true
+minutes = 30
+expect = "holds"
+
+# task-d134 step 2: the bound reaches the residual's starting shape with the
+# code's anchors (at the first successor past the bound, checked but not
+# expanded); `forgotten-anchor` takes it on.
+[[check]]
+name = "find-forgotten-anchor"
+set = "weekly"
+tool = "tlc"
+module = "MC"
+config = "bounds/find-forgotten-anchor.cfg"
+parallel = true
+minutes = 60
+expect = "violates:NoForgottenAnchor"
+
+# Calibration: task-d33's overlay off, `deep`'s bound with catch-up and
+# refused campaigns counted. Finds nothing at this bound: `d33-off`'s
+# script of seed 5/3/39's shape reaches ballot 4 in 26 steps, beyond it.
+[[check]]
+name = "find-d33"
+case = "d33"
+role = "search"
+set = "weekly"
+tool = "tlc"
+module = "MC"
+config = "bounds/find-d33.cfg"
+parallel = true
+minutes = 40
+expect = "holds"
+
+[[check]]
+name = "fast"
+set = "pr"
+tool = "tlc"
+module = "MC"
+config = "bounds/fast.cfg"
+parallel = true
+minutes = 20
+expect = "holds"
+
+[[check]]
+name = "fast-bag"
+set = "pr"
+tool = "tlc"
+module = "MC"
+config = "bounds/fast-bag.cfg"
+parallel = true
+minutes = 30
+expect = "holds"
+
+[[check]]
+name = "fast-restarts"
+set = "weekly"
+tool = "tlc"
+module = "MC"
+config = "bounds/fast-restarts.cfg"
+parallel = true
+minutes = 45
+expect = "holds"
+
+[[check]]
+name = "fast-catchup"
+set = "pr"
+tool = "tlc"
+module = "MC"
+config = "bounds/fast-catchup.cfg"
+parallel = true
+minutes = 30
+expect = "holds"
+
+[[check]]
+name = "fast-payload"
+set = "weekly"
+tool = "tlc"
+module = "MC"
+config = "bounds/fast-payload.cfg"
+parallel = true
+minutes = 90
+expect = "holds"
+
+[[check]]
+name = "fast-storage"
+set = "weekly"
+tool = "tlc"
+module = "MC"
+config = "bounds/fast-storage.cfg"
+parallel = true
+minutes = 60
+expect = "holds"
+
+[[check]]
+name = "fast-deep"
+set = "weekly"
+tool = "tlc"
+module = "MC"
+config = "bounds/fast-deep.cfg"
+parallel = true
+minutes = 60
+expect = "holds"
+
+# Calibration's search for task-d71's two exceptions to the order check: `fast`'s bound with them off holds
+# (seeds not reached; their shapes need a third command).
+[[check]]
+name = "find-d71"
+case = "d71"
+role = "search"
+set = "weekly"
+tool = "tlc"
+module = "MC"
+config = "bounds/find-d71.cfg"
+parallel = true
+minutes = 30
+expect = "holds"
+
+# Calibration's search for task-d78's stop at a COMMIT entry: `fast`'s bound with it off holds
+# (seeds not reached; their shapes need a third command).
+[[check]]
+name = "find-d78"
+case = "d78"
+role = "search"
+set = "weekly"
+tool = "tlc"
+module = "MC"
+config = "bounds/find-d78.cfg"
+parallel = true
+minutes = 30
+expect = "holds"
+
+# Calibration's search for task-d123's walk through an acceptance: `fast`'s bound with it off holds
+# (seeds not reached; their shapes need a third command).
+[[check]]
+name = "find-d123"
+case = "d123"
+role = "search"
+set = "weekly"
+tool = "tlc"
+module = "MC"
+config = "bounds/find-d123.cfg"
+parallel = true
+minutes = 30
+expect = "holds"
+
+[[check]]
+name = "find-pf"
+set = "pr"
+tool = "tlc"
+module = "MC"
+config = "bounds/find-pf.cfg"
+parallel = true
+minutes = 10
+expect = "violates:Safety"
+
+[[check]]
+name = "fast-kept"
+set = "pr"
+tool = "tlc"
+module = "Fast"
+config = "witness/fast-kept.cfg"
+expect = "violates:NotDone"
+
+[[check]]
+name = "fast-bag-kept"
+set = "pr"
+tool = "tlc"
+module = "Fast"
+config = "witness/fast-bag-kept.cfg"
+expect = "violates:NotDone"
+
+[[check]]
+name = "fast-restarted"
+set = "pr"
+tool = "tlc"
+module = "Fast"
+config = "witness/fast-restarted.cfg"
+expect = "violates:NotDone"
+
+[[check]]
+name = "fast-caught-up"
+set = "pr"
+tool = "tlc"
+module = "Fast"
+config = "witness/fast-caught-up.cfg"
+expect = "violates:NotDone"
+
+[[check]]
+name = "fast-caught-lost"
+set = "pr"
+tool = "tlc"
+module = "Fast"
+config = "witness/fast-caught-lost.cfg"
+expect = "violates:NotDone"
+
+[[check]]
+name = "fast-caught-kept"
+set = "pr"
+tool = "tlc"
+module = "Fast"
+config = "witness/fast-caught-kept.cfg"
+expect = "violates:NotDone"
+
+[[check]]
+name = "sync-commit-kept"
+set = "pr"
+tool = "tlc"
+module = "Fast"
+config = "witness/sync-commit-kept.cfg"
+expect = "violates:NotDone"
+
+[[check]]
+name = "sync-commit-kept-twice"
+set = "pr"
+tool = "tlc"
+module = "Fast"
+config = "witness/sync-commit-kept-twice.cfg"
+expect = "violates:NotDone"
+
+[[check]]
+name = "sync-commit-reported"
+set = "pr"
+tool = "tlc"
+module = "Fast"
+config = "witness/sync-commit-reported.cfg"
+expect = "violates:NotDone"
+
+[[check]]
+name = "sync-commit-requeued"
+set = "pr"
+tool = "tlc"
+module = "Fast"
+config = "witness/sync-commit-requeued.cfg"
+expect = "violates:NotDone"
+
+[[check]]
+name = "sync-commit-written"
+set = "pr"
+tool = "tlc"
+module = "Fast"
+config = "witness/sync-commit-written.cfg"
+expect = "violates:NotWritten"
+
+[[check]]
+name = "sync-commit-unwritten"
+set = "pr"
+tool = "tlc"
+module = "Fast"
+config = "witness/sync-commit-unwritten.cfg"
+expect = "violates:NotUnwritten"
+
+[[check]]
+name = "sync-commit-executed"
+set = "pr"
+tool = "tlc"
+module = "Fast"
+config = "witness/sync-commit-executed.cfg"
+expect = "violates:NotWritten"
+
+[[check]]
+name = "waiting-anchor"
+set = "pr"
+tool = "tlc"
+module = "Fast"
+config = "witness/waiting-anchor.cfg"
+expect = "holds"
+
+[[check]]
+name = "fast-window-shared"
+set = "pr"
+tool = "tlc"
+module = "Fast"
+config = "witness/fast-window-shared.cfg"
+expect = "violates:NotDone"
+
+[[check]]
+name = "fast-window-split"
+set = "pr"
+tool = "tlc"
+module = "Fast"
+config = "witness/fast-window-split.cfg"
+expect = "violates:NotDone"
+
+[[check]]
+name = "fast-window-live"
+set = "pr"
+tool = "tlc"
+module = "Fast"
+config = "witness/fast-window-live.cfg"
+expect = "violates:NotDone"
+
+[[check]]
+name = "fast-lost"
+set = "pr"
+tool = "tlc"
+module = "Fast"
+config = "witness/fast-lost.cfg"
+expect = "violates:Safety"
+
+[[check]]
+name = "fast-reordered"
+set = "pr"
+tool = "tlc"
+module = "Fast"
+config = "witness/fast-reordered.cfg"
+expect = "violates:NotDone"
+
+[[check]]
+name = "pre-demoted"
+set = "pr"
+tool = "tlc"
+module = "Fast"
+config = "witness/pre-demoted.cfg"
+expect = "violates:NotDone"
+
+[[check]]
+name = "empty-takeover"
+set = "pr"
+tool = "tlc"
+module = "Fast"
+config = "witness/empty-takeover.cfg"
+expect = "violates:NotDone"
+
+[[check]]
+name = "fast-commit-adopted"
+set = "pr"
+tool = "tlc"
+module = "Fast"
+config = "witness/fast-commit-adopted.cfg"
+expect = "violates:NotDone"
+
+[[check]]
+name = "duplicate-sync"
+set = "pr"
+tool = "tlc"
+module = "Fast"
+config = "witness/duplicate-sync.cfg"
+expect = "violates:NotDone"
+
+[[check]]
+name = "find-wipe"
+set = "pr"
+tool = "tlc"
+module = "MC"
+config = "bounds/find-wipe.cfg"
+parallel = true
+minutes = 10
+expect = "violates:Safety"
+
+[[check]]
+name = "wipe-reporter-on"
+set = "pr"
+tool = "tlc"
+module = "Wipe"
+config = "witness/wipe-reporter-on.cfg"
+expect = "holds"
+
+[[check]]
+name = "late-install"
+set = "pr"
+tool = "tlc"
+module = "Wipe"
+config = "witness/late-install.cfg"
+expect = "holds"
+
+[[check]]
+name = "wiped-leader"
+set = "pr"
+tool = "tlc"
+module = "Wipe"
+config = "witness/wiped-leader.cfg"
+expect = "holds"
+
+[[check]]
+name = "genesis-wipe"
+set = "pr"
+tool = "tlc"
+module = "Wipe"
+config = "witness/genesis-wipe.cfg"
+expect = "holds"
+
+[[check]]
+name = "wipe-reporter-off"
+set = "pr"
+tool = "tlc"
+module = "Wipe"
+config = "witness/wipe-reporter-off.cfg"
+expect = "violates:Safety"
+
+[[check]]
+name = "wipe-first-contact"
+set = "pr"
+tool = "tlc"
+module = "Wipe"
+config = "witness/wipe-first-contact.cfg"
+expect = "violates:Safety"
+
+[[check]]
+name = "wipe-candidate-on"
+set = "pr"
+tool = "tlc"
+module = "Wipe"
+config = "witness/wipe-candidate-on.cfg"
+expect = "holds"
+
+[[check]]
+name = "wipe-candidate-off"
+set = "pr"
+tool = "tlc"
+module = "Wipe"
+config = "witness/wipe-candidate-off.cfg"
+expect = "violates:Safety"
+
+[[check]]
+name = "find-index"
+set = "pr"
+tool = "tlc"
+module = "MC"
+config = "bounds/find-index.cfg"
+parallel = true
+minutes = 10
+expect = "violates:Safety"
+
+[[check]]
+name = "stale-read-on"
+set = "pr"
+tool = "tlc"
+module = "Reads"
+config = "witness/stale-read-on.cfg"
+expect = "holds"
+
+[[check]]
+name = "stale-read-off"
+set = "pr"
+tool = "tlc"
+module = "Reads"
+config = "witness/stale-read-off.cfg"
+expect = "violates:Safety"
+
+[[check]]
+name = "current-read"
+set = "pr"
+tool = "tlc"
+module = "Reads"
+config = "witness/current-read.cfg"
+expect = "holds"
+
+[[check]]
+name = "read-index"
+set = "pr"
+tool = "tlc"
+module = "Reads"
+config = "witness/read-index.cfg"
+expect = "holds"
+
+[[check]]
+name = "confirm-synced"
+set = "pr"
+tool = "tlc"
+module = "Reads"
+config = "witness/confirm-synced.cfg"
+expect = "holds"
+
+[[check]]
+name = "answer-deposed"
+set = "pr"
+tool = "tlc"
+module = "Reads"
+config = "witness/answer-deposed.cfg"
+expect = "holds"
+
+[[check]]
+name = "read-reproposed"
+set = "pr"
+tool = "tlc"
+module = "Reads"
+config = "witness/read-reproposed.cfg"
+expect = "holds"
+
+[[check]]
+name = "reads"
+set = "pr"
+tool = "tlc"
+module = "MC"
+config = "bounds/reads.cfg"
+parallel = true
+minutes = 15
+expect = "holds"
+
+[[check]]
+name = "reads-deep"
+set = "weekly"
+tool = "tlc"
+module = "MC"
+config = "bounds/reads-deep.cfg"
+parallel = true
+minutes = 90
+expect = "holds"
+
+# task-d34's part 2 on the fast path (step 2, part 8).
+[[check]]
+name = "d34-off"
+case = "d34"
+role = "off"
+variant = "d34"
+seeds = ["2/3/6"]
+set = "pr"
+tool = "tlc"
+module = "Fast"
+config = "witness/d34-off.cfg"
+expect = "violates:Safety"
+
+[[check]]
+name = "d34-on"
+case = "d34"
+role = "on"
+variant = "d34"
+seeds = ["2/3/6"]
+set = "pr"
+tool = "tlc"
+module = "Fast"
+config = "witness/d34-on.cfg"
+expect = "violates:NotDone"
+
+[[check]]
+name = "mexp-d78-on"
+set = "pr"
+tool = "tlc"
+module = "Fast"
+config = "witness/mexp-d78-on.cfg"
+expect = "holds"
+
+[[check]]
+name = "mexp-d78-off"
+set = "pr"
+tool = "tlc"
+module = "Fast"
+config = "witness/mexp-d78-off.cfg"
+expect = "holds"
+
+[[check]]
+name = "d71-cases-on"
+set = "pr"
+tool = "tlc"
+module = "Fast"
+config = "witness/d71-cases-on.cfg"
+expect = "holds"
+
+[[check]]
+name = "d71-cases-off"
+set = "pr"
+tool = "tlc"
+module = "Fast"
+config = "witness/d71-cases-off.cfg"
+expect = "holds"
+
+[[check]]
+name = "reproposal-path"
+set = "pr"
+tool = "tlc"
+module = "Fast"
+config = "witness/reproposal-path.cfg"
+expect = "violates:NotDone"
+
+# A re-proposal delivered after its leader moved to a later ballot keeps
+# the path that leader sent at its own ballot (Astra on #464).
+[[check]]
+name = "reproposal-late"
+set = "pr"
+tool = "tlc"
+module = "Fast"
+config = "witness/reproposal-late.cfg"
+expect = "violates:NotDone"
+
+# A re-proposal waits for its leader's activation: the first acceptance
+# cannot come before the leader installs its own Sync (stops there), and
+# after it both voters take the demoted path (Astra on #464, round 2).
+[[check]]
+name = "reproposal-early"
+set = "pr"
+tool = "tlc"
+module = "Fast"
+config = "witness/reproposal-early.cfg"
+expect = "holds"
+
+[[check]]
+name = "reproposal-active"
+set = "pr"
+tool = "tlc"
+module = "Fast"
+config = "witness/reproposal-active.cfg"
+expect = "violates:NotDone"
+
+[[check]]
+name = "d148-on"
+set = "pr"
+tool = "tlc"
+module = "Fast"
+config = "witness/d148-on.cfg"
+expect = "violates:NotDone"
+
+[[check]]
+name = "d148-off"
+set = "pr"
+tool = "tlc"
+module = "Fast"
+config = "witness/d148-off.cfg"
+expect = "violates:Safety"
+
+[[check]]
+name = "d150-on"
+set = "pr"
+tool = "tlc"
+module = "Fast"
+config = "witness/d150-on.cfg"
+expect = "violates:NotDone"
+
+[[check]]
+name = "d150-off"
+set = "pr"
+tool = "tlc"
+module = "Fast"
+config = "witness/d150-off.cfg"
+expect = "violates:D150Vote"

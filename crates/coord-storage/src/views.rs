@@ -885,16 +885,21 @@ fn kv_versions_at<V: OrderedRead>(
     at: KvRevision,
     each: impl FnMut(Vec<u8>, Option<KvEntry>) -> Result<bool, ViewBuildError>,
 ) -> Result<(), ViewBuildError> {
-    let empty = crate::kv_index::KvIndex::default();
-    let held;
-    let index = match gated.gate() {
-        Some(gate) => {
-            held = gate.kv_index();
-            &*held
+    match gated.gate() {
+        Some(gate) => crate::kv_index::versions_at(
+            || gate.kv_index(),
+            gated.view(),
+            namespace,
+            lower,
+            upper,
+            at,
+            each,
+        ),
+        None => {
+            let empty = crate::kv_index::KvIndex::default();
+            crate::kv_index::versions_at(|| &empty, gated.view(), namespace, lower, upper, at, each)
         }
-        None => &empty,
-    };
-    crate::kv_index::versions_at(index, gated.view(), namespace, lower, upper, at, each)
+    }
 }
 
 /// The ranges of `op` that read revision `r`.

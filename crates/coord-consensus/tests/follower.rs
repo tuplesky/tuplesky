@@ -326,9 +326,18 @@ fn a_proposal_before_the_payload_is_held_against_an_invisible_placeholder() {
         f.table().conflicts(&[CONSERVATIVE_KEY.to_vec()]).is_empty(),
         "a conflicting command initialized now cannot see the placeholder"
     );
-    // A duplicate proposal converges without change.
+    // A duplicate proposal converges without change, and says what the
+    // held copy waits on: c2's own payload.
     assert!(f.step(peer(0, p2.clone())).is_empty());
     assert_eq!(f.held().len(), 1);
+    assert_eq!(
+        f.take_rejections(),
+        vec![FollowerRejection::HeldWaiting {
+            command: c2,
+            on: c2,
+            phase: None
+        }]
+    );
     // c2's payload arrives: initialized (deps computed without the
     // placeholder), voted, but the leader's order needs c1 at ACCEPT.
     let effects = f.step(e2);
@@ -1511,6 +1520,117 @@ fn an_adoption_waits_for_the_payload_row_not_only_its_digest() {
     assert!(reported(&g), "durable now, and reported present");
 }
 
+/// The same for a command that depends on it (task-d139): its
+/// acknowledgement claims the rows of what it names too, so it waits for
+/// the batch that writes the dependency's payload row alone.
+#[test]
+fn an_acknowledgement_waits_for_the_payload_row_of_what_it_depends_on() {
+    let (c1, (rows, mut payloads)) = durable_admission();
+    let payload = payloads.remove(0).1;
+    let mut g = Follower::recover(config(2), None, rows, Vec::new(), ExecutionPosition::ZERO);
+    g.step(boot_event());
+    let first = g.table().record(&c1).unwrap().clone();
+    g.step(peer(
+        0,
+        proposal(c1, vec![], 0, first.paths.clone(), first.path),
+    ));
+    let taken = persisted(&g.step(peer(
+        0,
+        ProtocolMessage::PayloadResponse {
+            command: c1,
+            payload,
+        },
+    )));
+    assert_eq!(taken.len(), 2, "the payload batch and the adoption");
+    let (e2, c2) = admitted(2, 1, 2);
+    let mut others = vec![taken[1].barrier];
+    others.extend(persisted(&g.step(e2)).iter().map(|b| b.barrier));
+    let second = g.table().record(&c2).unwrap().clone();
+    assert_eq!(second.deps, vec![c1]);
+    let adopted = persisted(&g.step(peer(
+        0,
+        proposal(c2, vec![c1], 1, second.paths.clone(), second.path),
+    )));
+    assert_eq!(adopted.len(), 1, "adopted");
+    others.push(adopted[0].barrier);
+    let mut durable = |barrier, seq| {
+        sends(&g.step(Event::Storage(StorageEvent::JournalDurable {
+            barrier_id: barrier,
+            journal_seq: LocalJournalSeq::new(seq).unwrap(),
+        })))
+    };
+    for (barrier, seq) in others.into_iter().zip(1..) {
+        let sent = durable(barrier, seq);
+        assert!(
+            sent.is_empty(),
+            "the payload row of what it depends on is still volatile: {sent:?}"
+        );
+    }
+    let sent = durable(taken[0].barrier, 4);
+    for c in [c1, c2] {
+        assert!(
+            sent.iter()
+                .any(|(_, m)| matches!(m, ProtocolMessage::SlowAck(a) if a.command == c)),
+            "{sent:?}"
+        );
+    }
+}
+
+/// A payload under other attested facts than the record's is no payload of
+/// it (task-d139): held beside the record, it was what this replica executed
+/// and answered peers with, and nobody accepted the command so. It is taken
+/// only in place of the record's facts, for a proposal that names its own.
+#[test]
+fn a_payload_under_other_facts_is_not_taken_for_a_record_that_lacks_one() {
+    let (c1, (rows, mut payloads)) = durable_admission();
+    let payload = payloads.remove(0).1;
+    let mut other = payload.clone();
+    other.ack_through += 1;
+    let sent = |payload: &PayloadRecordV1| {
+        peer(
+            0,
+            ProtocolMessage::PayloadResponse {
+                command: c1,
+                payload: payload.clone(),
+            },
+        )
+    };
+    let restored = || {
+        let mut g = Follower::recover(
+            config(2),
+            None,
+            rows.clone(),
+            Vec::new(),
+            ExecutionPosition::ZERO,
+        );
+        g.step(boot_event());
+        g
+    };
+    let mut g = restored();
+    let effects = g.step(sent(&other));
+    assert!(persisted(&effects).is_empty(), "written: {effects:?}");
+    assert_eq!(g.payload(&c1), None);
+    assert_eq!(persisted(&g.step(sent(&payload))).len(), 1);
+    assert_eq!(g.payload(&c1), Some(&payload));
+    // The leader proposed it under the other facts: the payload replaces the
+    // record's as it comes, and the proposal is adopted over it.
+    let mut g = restored();
+    let record = g.table().record(&c1).unwrap().clone();
+    let ProtocolMessage::Proposal(mut proposed) =
+        proposal(c1, vec![], 0, record.paths.clone(), record.path)
+    else {
+        panic!()
+    };
+    proposed.admission = other.admission_digest();
+    g.step(peer(0, ProtocolMessage::Proposal(proposed)));
+    assert_eq!(g.held().len(), 1);
+    g.step(sent(&other));
+    assert_eq!(g.payload(&c1), Some(&other));
+    let record = g.table().record(&c1).unwrap();
+    assert_eq!(record.payload, Some(other.admission_digest()));
+    assert_eq!(record.phase, Phase::Accept, "adopted");
+}
+
 /// A decided record is answered from its durable record when the leader
 /// proposes it again (task-d07), and only with its payload row durable
 /// here too (task-d90, point 4): without one the answer was a vote no
@@ -1618,6 +1738,84 @@ fn a_failed_payload_batch_is_written_again_by_the_next_adoption() {
             .any(|(to, m)| *to == r(0) && matches!(m, ProtocolMessage::SlowAck(_))),
         "{sent:?}"
     );
+}
+
+/// The same for a member of the fast set whose fast vote for a later
+/// command is durable and was sent, while its adoption of it waits for the
+/// payload row that fails (task-d139). The fast vote is no answer to a
+/// leader that learns from adoptions alone, so the next proposal is adopted
+/// again, whether the journal failed the payload row, everything behind it
+/// too, or the adoptions alone.
+#[test]
+fn a_kept_fast_vote_does_not_stand_in_for_an_adoption_that_failed() {
+    for failed in [0..1, 0..3, 1..3] {
+        let (c1, (rows, mut payloads)) = durable_admission();
+        let payload = payloads.remove(0).1;
+        let mut g = Follower::recover(config(1), None, rows, Vec::new(), ExecutionPosition::ZERO);
+        g.step(boot_event());
+        let mut last = 0;
+        let mut durable = |barrier| {
+            last += 1;
+            Event::Storage(StorageEvent::JournalDurable {
+                barrier_id: barrier,
+                journal_seq: LocalJournalSeq::new(last).unwrap(),
+            })
+        };
+        let (e2, c2) = admitted(2, 1, 2);
+        let own = persisted(&g.step(e2));
+        assert_eq!(own.len(), 1);
+        let sent = sends(&g.step(durable(own[0].barrier)));
+        assert!(
+            sent.iter()
+                .any(|(to, m)| *to == r(0) && matches!(m, ProtocolMessage::FastAck(_))),
+            "{sent:?}"
+        );
+        let first = g.table().record(&c1).unwrap().clone();
+        let second = g.table().record(&c2).unwrap().clone();
+        assert_eq!(second.deps, vec![c1]);
+        let proposals = [
+            proposal(c1, vec![], 0, first.paths.clone(), first.path),
+            proposal(c2, vec![c1], 1, second.paths.clone(), second.path),
+        ];
+        g.step(peer(0, proposals[0].clone()));
+        let mut volatile = persisted(&g.step(peer(
+            0,
+            ProtocolMessage::PayloadResponse {
+                command: c1,
+                payload,
+            },
+        )));
+        volatile.extend(persisted(&g.step(peer(0, proposals[1].clone()))));
+        assert_eq!(volatile.len(), 3, "the payload row and two adoptions");
+        let mut written = Vec::new();
+        for (i, batch) in volatile.iter().enumerate() {
+            if failed.contains(&i) {
+                g.step(Event::Storage(StorageEvent::Failed {
+                    barrier_id: batch.barrier,
+                    error: StorageError::DefinitelyNotCommitted,
+                }));
+            } else {
+                let effects = g.step(durable(batch.barrier));
+                assert!(sends(&effects).is_empty(), "{effects:?}");
+                written.extend(persisted(&effects));
+            }
+        }
+        // The leader proposes both again, lacking this voter's adoptions.
+        for p in proposals {
+            written.extend(persisted(&g.step(peer(0, p))));
+        }
+        let mut sent = Vec::new();
+        for batch in &written {
+            sent.extend(sends(&g.step(durable(batch.barrier))));
+        }
+        for c in [c1, c2] {
+            assert!(
+                sent.iter().any(|(to, m)| *to == r(0)
+                    && matches!(m, ProtocolMessage::SlowAck(a) if a.command == c)),
+                "{failed:?}: {sent:?}"
+            );
+        }
+    }
 }
 
 /// A submission's own batch, which writes its payload row and its
@@ -2861,6 +3059,14 @@ fn a_held_proposal_is_adopted_when_a_relayed_copy_brings_its_payload() {
     let effects = f.step(peer(0, relayed(plain, payload)));
     assert_eq!(f.relayed_taken(), 1);
     assert!(f.held().is_empty(), "adopted once the payload came");
+    // The copy cleared what the hold waited on: no missed wake-up is
+    // reported for it (Astra on #416).
+    assert!(
+        !f.take_rejections()
+            .iter()
+            .any(|r| matches!(r, FollowerRejection::HeldUnexamined(_))),
+        "a healthy delivery reported as a missed wake-up"
+    );
     assert_eq!(f.table().phase_of(&c1), Some(Phase::Accept));
     assert!(
         effects.iter().any(|e| matches!(e, Effect::Persist(_))),
@@ -3924,12 +4130,11 @@ fn kept_payloads_are_taken_when_a_promise_row_fails_with_nothing_left_to_execute
     assert_eq!(f.kept_relayed(), (0, 0));
 }
 
-/// The possible-fast rule's path check rests on one conflict key per
-/// domain (design Section 4.9, task-d123): requests on different logical
-/// keys still conflict, under `CONSERVATIVE_KEY` alone. A machine that
-/// derived finer keys would make the check unsound (the `known_gap_`
-/// model test in `tests/model.rs`), so this fails first, and the check
-/// must be re-derived per key before it is changed.
+/// The possible-fast rule is argued for one conflict key per domain
+/// (design Section 4.9): requests on different logical keys still
+/// conflict, under `CONSERVATIVE_KEY` alone. A machine that derived finer
+/// keys fails here first, and the rule must be argued per key before that
+/// changes.
 #[test]
 fn every_command_a_follower_initializes_conflicts_under_the_one_conservative_key() {
     let mut f = booted(1);

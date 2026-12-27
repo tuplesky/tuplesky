@@ -157,6 +157,16 @@ class ParseTests(unittest.TestCase):
             v = js.parse_voter([start("10:00:00"), boot, at(50, 2, 400), start("10:01:10"), boot, at(10, 1, 50)])
             self.assertIsNone(js.sampled_cost(v, path))
 
+    def test_a_boots_executed_count_is_its_position(self):
+        # Since task-d116 `executed=` counts the retained records with an
+        # execution; the position is what the boot executed through.
+        bounded = ("recovered promise=Some(1) records=40 payloads=12 executed=31 "
+                   "history=31 tails=9 frontier=88762 position=88762\n")
+        self.assertEqual(js.parse_voter([bounded]).executed, "88762")
+        # A line from before `position=`: its `executed=`.
+        older = "recovered promise=Some(1) records=10 payloads=10 executed=9 history=0\n"
+        self.assertEqual(js.parse_voter([older]).executed, "9")
+
     def test_voter_counts_sum_each_boots_highest(self):
         v = js.parse_voter(VOTER.splitlines(keepends=True))
         self.assertEqual(v.boots, 2)
@@ -766,6 +776,7 @@ class BootTests(unittest.TestCase):
         "boot journal_open_ms=120.5 projection_open_ms=3.0 baseline_ms=40.2 guard_scan_ms=1.5 attach_ms=900.0 "
         "intake_index_ms=210.0 intake_entries=4096 key_index_ms=480.5 key_versions=150000 "
         "recovery_replay_ms=8.5 recovery_rows=2000 replay_ms=12.0 "
+        "protocol_read_ms=25.0 protocol_read_rss_mib=80.0 follower_ms=30.0 follower_rss_mib=95.0 restore_tails=12 "
         "voter_ms=60.0 total_ms=1125.2"
     )
 
@@ -781,9 +792,11 @@ class BootTests(unittest.TestCase):
         self.assertEqual(boots[1].phases["key_versions"], 150000)
         text = self.summarize(log)
         self.assertIn("**Boot phases** (#245", text)
-        self.assertIn("| n1 | 1 | - | - | - | - | - | - | - | - | - | - | - | - | - |", text)
+        self.assertIn("| n1 | 1 | - | - | - | - | - | - | - | - | - | - | - | - | - | - | - | - |", text)
         self.assertIn(
-            "| n1 | 2 | 120.5 | 3.0 | 40.2 | 1.5 | 210.0 | 480.5 | 8.5 | 12.0 | 900.0 | 60.0 | 1125.2 | 150000 | 4096 |", text
+            "| n1 | 2 | 120.5 | 3.0 | 40.2 | 1.5 | 210.0 | 480.5 | 8.5 | 12.0 | 900.0 | - | 25.0 | 30.0 | 60.0 | 1125.2 "
+            "| 150000 | 4096 |",
+            text,
         )
 
 

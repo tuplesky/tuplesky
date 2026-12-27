@@ -84,6 +84,41 @@ const CACHE: usize = 4 << 20;
 /// Steps the workload journals and materializes, one flush each.
 const STEPS: u64 = 4;
 
+/// The step whose commit a GC batch rides in the first workload
+/// (task-d114): queued before it, it goes with its records.
+const GC_STEP: u64 = 3;
+
+/// The GC batch: step 1's event row deleted, and a cursor written, as
+/// `plan_gc`'s batches are. It is not journaled, so a replay never
+/// writes it: a crash keeps all of it or none.
+fn gc_batch() -> Vec<StoreUpdate> {
+    vec![
+        StoreUpdate {
+            collection: Collection::EventsV1.id(),
+            key: event_key(1),
+            value: None,
+        },
+        update(Collection::MetaV1, b"d114_crash_cursor".to_vec(), vec![1]),
+    ]
+}
+
+/// `rows` as the journal's replay leaves them, with the GC batch laid
+/// over it.
+fn with_gc_batch(replayed: &Rows) -> Rows {
+    let mut out: Rows = replayed
+        .iter()
+        .filter(|(c, k, _)| !(*c == Collection::EventsV1.id().0 && *k == event_key(1)))
+        .cloned()
+        .collect();
+    out.push((
+        Collection::MetaV1.id().0,
+        b"d114_crash_cursor".to_vec(),
+        vec![1],
+    ));
+    out.sort();
+    out
+}
+
 fn inc() -> ReplicaIncarnation {
     ReplicaIncarnation::new(1).unwrap()
 }
@@ -323,6 +358,9 @@ fn workload(
         for step in 1..=STEPS {
             boot.attempted = step;
             boot.step_starts.push(journal_kit.log().len());
+            if step == GC_STEP {
+                store.queue_maintenance(A, gc_batch()).unwrap();
+            }
             if !submit_step(&mut store, &mut barriers, step) {
                 break;
             }
@@ -458,6 +496,9 @@ fn check_steps(rows: &Rows, boot: &Boot, case: &str) {
         rows.iter()
             .any(|(c, k, _)| *c == collection.id().0 && k == key)
     };
+    // Step 1's event row is the GC batch's to delete (task-d114): gone
+    // with it when the batch's cursor is there.
+    let gc_kept = has(Collection::MetaV1, b"d114_crash_cursor");
     for step in 1..=boot.acked.max(boot.durable) {
         for (collection, key) in [
             (Collection::ProtocolV1, protocol_key(step)),
@@ -465,6 +506,13 @@ fn check_steps(rows: &Rows, boot: &Boot, case: &str) {
             (Collection::EventsV1, event_key(step)),
             (Collection::ExecutionV1, execution_key(step)),
         ] {
+            if gc_kept && collection == Collection::EventsV1 && step == 1 {
+                assert!(
+                    !has(collection, &key),
+                    "{case}: the GC batch's cursor is there without its deletion"
+                );
+                continue;
+            }
             assert!(
                 has(collection, &key),
                 "{case}: acknowledged step {step} lost its {} row",
@@ -510,6 +558,7 @@ fn composed_matrix(replay: Option<DurableCadence>) {
     }
 
     let (mut cases, mut lost_unacked, mut with_executed, mut durable_unreturned) = (0, 0, 0, 0);
+    let (mut gc_whole, mut gc_none) = (0, 0);
     for (device, n) in ops {
         for k in 1..=n {
             for tail in [
@@ -533,10 +582,30 @@ fn composed_matrix(replay: Option<DurableCadence>) {
 
                 let recovered = recover(&journal_dir, image, replay);
                 let replayed = recover(&reference_dir, Vec::new(), replay);
-                assert_eq!(
-                    recovered, replayed,
-                    "{case}: the recovered projection is the journal's state"
-                );
+                // The GC batch (task-d114) is the projection's own: a
+                // crash leaves all of it, over the journal's state, or
+                // none of it.
+                let gc_kept = recovered
+                    .iter()
+                    .any(|(c, k, _)| *c == Collection::MetaV1.id().0 && k == b"d114_crash_cursor");
+                if gc_kept {
+                    let mut sorted = recovered.clone();
+                    sorted.sort();
+                    assert_eq!(
+                        sorted,
+                        with_gc_batch(&replayed),
+                        "{case}: the recovered projection is the journal's state and the whole GC batch"
+                    );
+                    gc_whole += 1;
+                } else {
+                    assert_eq!(
+                        recovered, replayed,
+                        "{case}: the recovered projection is the journal's state"
+                    );
+                    if boot.attempted >= GC_STEP {
+                        gc_none += 1;
+                    }
+                }
                 assert!(
                     boot.acked <= boot.durable,
                     "{case}: a flush returned for a step the device never synced"
@@ -566,9 +635,13 @@ fn composed_matrix(replay: Option<DurableCadence>) {
     eprintln!(
         "composed matrix ({}): {cases} crashes over {ops:?}; {lost_unacked} lost a step \
          submitted and not acknowledged, {with_executed} recovered executed rows, \
-         {durable_unreturned} with a step synced whose flush never returned",
+         {durable_unreturned} with a step synced whose flush never returned; \
+         the GC batch whole in {gc_whole}, absent in {gc_none} past its step",
         if replay.is_some() { "replay" } else { "strict" },
     );
+    // Both outcomes of the GC batch are reached (task-d114).
+    assert!(gc_whole > 0, "no crash kept the GC batch");
+    assert!(gc_none > 0, "no crash past its step lost the GC batch");
     // The matrix reaches both outcomes: crashes that lose a submitted step
     // the journal never made durable, and crashes that keep executed rows.
     assert!(lost_unacked > 0, "no crash lost an unacknowledged step");

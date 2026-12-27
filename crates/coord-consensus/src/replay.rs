@@ -27,7 +27,6 @@
 //! execution is the answer, exactly as it is for any caller that retries
 //! after a restart. Nothing here survives a boot: the outbox the evidence
 //! went through is this boot's, and so are the barriers it rests on.
-
 use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
 
@@ -37,7 +36,21 @@ use coord_types::CommandId;
 use coord_types::ids::Ballot;
 
 use crate::commands::CommandTable;
+use crate::messages::ProtocolMessage;
+#[cfg(verus_keep_ghost)]
+use vstd::prelude::*;
 
+#[cfg(verus_keep_ghost)]
+pub mod proof;
+#[cfg(verus_keep_ghost)]
+use proof::*;
+
+#[cfg(verus_keep_ghost)]
+verus! {
+
+broadcast use laws;
+
+} // verus!
 /// Why an exact duplicate submission did not repair delivery of the
 /// evidence this replica already produced for the command.
 ///
@@ -144,32 +157,21 @@ impl EvidenceStore {
     /// rather than on every insert, so the sweep is amortized over the
     /// growth that made it necessary.
     pub fn retain(&mut self, command: CommandId, evidence: RetainedEvidence, table: &CommandTable) {
-        let kept = self.own.entry(command).or_default();
-        match kept.iter_mut().find(|e| e.frame == evidence.frame) {
-            Some(same) => *same = evidence,
-            None => {
-                kept.push(evidence);
-                if kept.len() > 2 {
-                    kept.remove(0);
-                }
-            }
-        }
+        keep(self.own.entry(command).or_default(), evidence);
         if self.own.len() > self.capacity.saturating_mul(2) {
             self.sweep(table);
         }
     }
 
-    /// Drop what was kept for `command` that required `failed`, a batch
-    /// that will never be durable (task-d90): its send was dropped, and
-    /// published again it would be dropped again, so the next proposal
-    /// is answered afresh instead.
-    pub fn drop_requiring(&mut self, command: &CommandId, failed: &BarrierId) {
-        if let Some(kept) = self.own.get_mut(command) {
+    /// Drop what was kept that required `failed`, a batch that will never
+    /// be durable (task-d90): its send was dropped, and published again it
+    /// would be dropped again, so the next proposal is answered afresh
+    /// instead. Costs a walk of what is kept, at a failure alone.
+    pub fn drop_requiring(&mut self, failed: &BarrierId) {
+        self.own.retain(|_, kept| {
             kept.retain(|e| !e.requires.contains(failed));
-            if kept.is_empty() {
-                self.own.remove(command);
-            }
-        }
+            !kept.is_empty()
+        });
     }
 
     /// Count one more publication of a marked command's release again
@@ -234,29 +236,7 @@ impl EvidenceStore {
         if self.repairs.get(&command).copied().unwrap_or(0) >= MAX_EVIDENCE_REPAIRS {
             return Err(ReplayRefusal::TooMany);
         }
-        let mut sends = Vec::new();
-        let mut refused = None;
-        for e in kept {
-            let why = if e.ballot != ballot {
-                ReplayRefusal::BallotMoved
-            } else if outbox.is_failed(&e.barrier) {
-                ReplayRefusal::BatchFailed
-            } else if !outbox.is_durable(&e.barrier) {
-                ReplayRefusal::NotYetDurable
-            } else {
-                sends.push(PendingSend {
-                    context: e.context,
-                    requires: e.requires.clone(),
-                    to: frontend,
-                    frame: e.frame.clone(),
-                });
-                continue;
-            };
-            refused.get_or_insert(why);
-        }
-        if sends.is_empty() {
-            return Err(refused.expect("a kept command has at least one publication"));
-        }
+        let sends = again(kept, outbox, ballot, frontend)?;
         *self.repairs.entry(command).or_insert(0) += 1;
         Ok(sends)
     }
@@ -266,8 +246,148 @@ impl EvidenceStore {
         self.own.get(command).map_or(&[], Vec::as_slice)
     }
 
+    /// The adoption this replica acknowledged for `command` under `ballot`,
+    /// as it was published. None if a batch that it waits for failed: its
+    /// send was dropped, and so would every repeat be.
+    pub fn adoption(
+        &self,
+        command: &CommandId,
+        ballot: Ballot,
+        outbox: &Outbox,
+    ) -> Option<&RetainedEvidence> {
+        self.kept(command).iter().find(|e| {
+            e.ballot == ballot
+                && !e.requires.iter().any(|b| outbox.is_failed(b))
+                && matches!(
+                    ProtocolMessage::decode(&e.frame),
+                    Ok(ProtocolMessage::SlowAck(_))
+                )
+        })
+    }
+
     /// How often `command`'s evidence has been published again this boot.
     pub fn repairs_of(&self, command: &CommandId) -> u32 {
         self.repairs.get(command).copied().unwrap_or(0)
     }
+}
+
+/// Keep `evidence` in place of the same bytes published before, or beside
+/// what is kept, without the oldest once there would be three.
+#[cfg_attr(verus_keep_ghost, verus_spec(
+    ensures
+        final(kept)@.contains(evidence),
+        old(kept)@.len() <= 2 ==> final(kept)@.len() <= 2,
+        forall|e: RetainedEvidence| #[trigger] final(kept)@.contains(e)
+            ==> e == evidence || old(kept)@.contains(e),
+))]
+fn keep(kept: &mut Vec<RetainedEvidence>, evidence: RetainedEvidence) {
+    let mut i = 0;
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant
+            i <= kept.len(),
+            kept@ == old(kept)@,
+        decreases
+            kept.len() - i,
+    ))]
+    while i < kept.len() {
+        if kept[i].frame == evidence.frame {
+            kept[i] = evidence;
+            #[cfg(verus_keep_ghost)]
+            proof! {
+                assert(kept@[i as int] == evidence);
+                assert(kept@ == old(kept)@.update(i as int, evidence));
+            }
+            return;
+        }
+        i += 1;
+    }
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        lemma_kept(kept@, evidence);
+    }
+    kept.push(evidence);
+    if kept.len() > 2 {
+        kept.remove(0);
+    }
+}
+
+/// The sends that publish what is `kept` again, or why there are none.
+#[cfg_attr(verus_keep_ghost, verus_spec(r =>
+    requires
+        outbox.inv(),
+    ensures match r {
+        Ok(sends) => {
+            &&& sends@.len() > 0
+            &&& repeat_all(sends@, repeatable(kept@, outbox, ballot), frontend)
+        },
+        Err(why) => {
+            &&& repeatable(kept@, outbox, ballot).len() == 0
+            &&& kept@.len() > 0 ==> why == refusal(kept@[0], outbox, ballot)
+            &&& kept@.len() == 0 ==> why is NothingToReplay
+        },
+    },
+))]
+fn again(
+    kept: &[RetainedEvidence],
+    outbox: &Outbox,
+    ballot: Ballot,
+    frontend: PeerId,
+) -> Result<Vec<PendingSend>, ReplayRefusal> {
+    let mut sends: Vec<PendingSend> = Vec::new();
+    let mut refused = None;
+    #[cfg_attr(verus_keep_ghost, verus_spec(iter =>
+        invariant
+            outbox.inv(),
+            iter.seq().unref() == kept@,
+            repeat_all(sends@, repeatable(kept@.take(iter.index()), outbox, ballot), frontend),
+            sends@.len() == 0 && iter.index() > 0
+                ==> refused == Some(refusal(kept@[0], outbox, ballot)),
+            iter.index() == 0 ==> refused is None,
+    ))]
+    for e in kept {
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            assert(kept@[iter.index()] == *e);
+            lemma_repeatable_next(kept@, iter.index(), outbox, ballot);
+        }
+        let why = if e.ballot != ballot {
+            ReplayRefusal::BallotMoved
+        } else if outbox.is_failed(&e.barrier) {
+            ReplayRefusal::BatchFailed
+        } else if !outbox.is_durable(&e.barrier) {
+            ReplayRefusal::NotYetDurable
+        } else {
+            let send = PendingSend {
+                context: e.context,
+                requires: e.requires.clone(),
+                to: frontend,
+                frame: e.frame.clone(),
+            };
+            #[cfg(verus_keep_ghost)]
+            proof! {
+                assert(send.requires@ =~= e.requires@);
+                assert(send.frame@ =~= e.frame@);
+                assert(repeats(send, kept@[iter.index()], frontend));
+            }
+            sends.push(send);
+            continue;
+        };
+        if refused.is_none() {
+            refused = Some(why);
+        }
+    }
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        assert(kept@.take(kept.len() as int) =~= kept@);
+    }
+    if sends.is_empty() {
+        // `retain` and `drop_requiring` keep no command without a
+        // publication, so one refused. Were none kept, there would be
+        // nothing to repeat, which is what this refusal says.
+        return Err(match refused {
+            Some(why) => why,
+            None => ReplayRefusal::NothingToReplay,
+        });
+    }
+    Ok(sends)
 }

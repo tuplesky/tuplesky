@@ -94,6 +94,8 @@ struct Shared {
     scripts: VecDeque<CommitScript>,
     /// Inject an iterator error after this many rows in the next scan.
     iterator_error_after: Option<usize>,
+    /// Fail the next reader snapshots with this class, one a time.
+    snapshot_errors: VecDeque<ErrorClass>,
     /// Fail the next `begin_write`.
     fail_begin_write: bool,
     /// Fail a write transaction's Nth `put`/`delete` (1 = the first).
@@ -158,6 +160,12 @@ impl ModelEngine {
         self.shared.lock().unwrap().iterator_error_after = Some(rows);
     }
 
+    /// Fail the next reader snapshot with an error of `class`. Each call
+    /// fails one more snapshot.
+    pub fn inject_snapshot_error(&self, class: ErrorClass) {
+        self.shared.lock().unwrap().snapshot_errors.push_back(class);
+    }
+
     /// Fail the next attempt to open a write transaction.
     pub fn inject_begin_write_error(&self) {
         self.shared.lock().unwrap().fail_begin_write = true;
@@ -178,6 +186,7 @@ impl ModelEngine {
         s.fail_begin_write = false;
         s.fail_write_at = None;
         s.writes_in_txn = 0;
+        s.snapshot_errors.clear();
     }
 
     /// Crash and reopen: everything not durable is lost.
@@ -370,6 +379,9 @@ impl SnapshotSource for ModelReader {
 
     fn snapshot(&self) -> Result<ModelView, EngineError> {
         let mut s = self.0.lock().unwrap();
+        if let Some(class) = s.snapshot_errors.pop_front() {
+            return Err(EngineError::new(class, "injected snapshot error"));
+        }
         s.snapshots += 1;
         s.views_open += 1;
         if s.misbehaviors.contains(&Misbehavior::MixedSnapshots) {

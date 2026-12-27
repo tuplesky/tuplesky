@@ -106,14 +106,18 @@
 
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::io::Write as _;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Once;
 
+#[cfg(debug_assertions)]
+use coord_consensus::recovery::premises::Decision;
+use coord_consensus::rows::{DEPENDENCY_TAG, PROPOSAL_TAG};
 use coord_consensus::{
     AppliedOutcome, BallotConfiguration, CommandRecord, ConfigurationIdentity, FastAck, Follower,
-    FollowerConfig, FollowerRejection, Leader, LeaderConfig, LearningMode, ProtocolMessage,
-    RecoveryError, ReplicaRole, SyncDecision, Vote, VoteSet, decode_dependency, decode_payload,
-    decode_promise, decode_sync,
+    FollowerConfig, FollowerRejection, Leader, LeaderConfig, Learned, LearningMode, Phase,
+    ProtocolMessage, RecoveryError, ReplicaRole, SlowAck, SyncDecision, SyncEntry, Vote, VoteSet,
+    decode_dependency, decode_payload, decode_promise, decode_proposal, decode_sync,
 };
 use coord_core::capability::{AdmissionReceipt, AttestedAdmission, VerifierToken};
 use coord_core::effect::{BarrierId, BootId, Effect, PeerId};
@@ -832,6 +836,9 @@ struct Node {
     /// Commands whose payload row this node is writing over a durable
     /// dependency row with no durable payload row (task-d90, row 20).
     payload_window: BTreeSet<CommandId>,
+    /// The votes that each of its queued batches makes durable, of those it
+    /// wrote as a leader.
+    votes: BTreeMap<BarrierId, Vec<Vote>>,
     /// Its batches writing a payload row and a dependency row, which row
     /// 20 may fail (task-d90).
     failable: BTreeSet<BarrierId>,
@@ -945,6 +952,211 @@ struct Shadow {
     leader: Vec<FastAck>,
 }
 
+impl Shadow {
+    /// Count what node `from` sent, if it is evidence for `command` in `b`,
+    /// submitted under `submitted`.
+    fn count(
+        &mut self,
+        n: u8,
+        from: u8,
+        (b, command): (Ballot, CommandId),
+        submitted: Option<Digest32>,
+        message: ProtocolMessage,
+    ) -> &VoteSet {
+        let set = self
+            .set
+            .get_or_insert_with(|| VoteSet::new(quorum(b, n), command));
+        // A leader reply is compact: the collector counts it under the
+        // admission its entry was submitted under, never under whatever
+        // acknowledgement came first.
+        if self.admission.is_none() {
+            self.admission = submitted;
+        }
+        match message {
+            ProtocolMessage::FastAck(a) => {
+                let _ = set.add(Vote::Fast(a));
+            }
+            ProtocolMessage::SlowAck(a) => {
+                let _ = set.add(Vote::Slow(a));
+            }
+            ProtocolMessage::LeaderReply {
+                ballot: b,
+                command,
+                seqnum,
+                deps,
+                path,
+            } => self.leader.push(FastAck {
+                replica: r(from),
+                ballot: b,
+                command,
+                deps,
+                paths: Vec::new(),
+                path,
+                admission: Digest32([0; 32]),
+                seqnum: Some(seqnum),
+            }),
+            _ => {}
+        }
+        if let Some(admission) = self.admission {
+            for mut reply in core::mem::take(&mut self.leader) {
+                reply.admission = admission;
+                let _ = set.add(Vote::Fast(reply));
+            }
+        }
+        set
+    }
+}
+
+/// What the votes of `set` decided: on the fast path, on the slow one, or on
+/// both.
+#[cfg(debug_assertions)]
+fn decisions(set: &VoteSet, n: u8) -> Vec<Decision> {
+    let (Some(proposal), Some(facts)) = (set.proposal(), set.admission()) else {
+        return Vec::new();
+    };
+    let decision = |voted: BTreeSet<ReplicaId>, path| Decision {
+        command: proposal.command,
+        deps: proposal.deps.clone(),
+        facts,
+        ballot: proposal.ballot,
+        voted,
+        path,
+    };
+    let mut decisions = Vec::new();
+    if matches!(set.learned(), Some(Learned::Fast { .. })) {
+        let fast_set = quorum(proposal.ballot, n).fast_set().clone();
+        decisions.push(decision(fast_set, Some(proposal.path)));
+    }
+    if set.learned_slow().is_some() {
+        let adopted = set.voted().into_iter().filter(|v| set.adopted_by(v));
+        decisions.push(decision(adopted.collect(), None));
+    }
+    decisions
+}
+
+/// The votes that a batch of the leader of `b` makes durable: each proposal in
+/// it, and each acceptance, which is what the leader's own adoption rests on
+/// (task-d19): in the proposal's batch or, where the command waits for one
+/// before it, in a later one. It tells nobody of them where a command is
+/// answered on its release alone (task-d100) or is proposed again at a
+/// takeover.
+fn votes_in(b: Ballot, batch: &coord_core::effect::PersistBatch) -> Vec<Vote> {
+    let rows = |tag: u8| {
+        batch
+            .updates
+            .iter()
+            .filter_map(move |u| Some((row_of(u.collection.0, &u.key, tag)?, u.value.as_ref()?)))
+    };
+    let records: BTreeMap<CommandId, CommandRecord> = rows(DEPENDENCY_TAG)
+        .map(|(c, row)| (c, decode_dependency(row).unwrap()))
+        .collect();
+    let mut votes = Vec::new();
+    for (command, row) in rows(PROPOSAL_TAG) {
+        let proposal = decode_proposal(row).unwrap();
+        assert_eq!(proposal.ballot, b);
+        votes.push(Vote::Fast(FastAck {
+            replica: b.leader,
+            ballot: b,
+            command,
+            deps: proposal.deps,
+            paths: Vec::new(),
+            path: proposal.path,
+            admission: records[&command].payload.expect("a proposal has its facts"),
+            seqnum: Some(proposal.seqnum),
+        }));
+    }
+    for (command, record) in records {
+        if let (true, Some(admission)) = (record.phase >= Phase::Accept, record.payload) {
+            votes.push(Vote::Slow(SlowAck {
+                replica: b.leader,
+                ballot: b,
+                command,
+                admission,
+            }));
+        }
+    }
+    votes
+}
+
+/// Whether all that a selection has fits in one order: each command after all
+/// that it depends on, and one of those directly before it. What the candidate
+/// executed comes first, `ran`, each with what it was decided after: an entry of
+/// such a command is the same one. A command proposed again may go anywhere
+/// after. What the candidate took from a peer and has yet to execute
+/// needs no word of its own: its report has that at COMMIT, so the selection
+/// carries it.
+/// The whole-system proof takes this from the order check (`in_line` in
+/// `src/system/model.rs`).
+fn in_one_order(d: &SyncDecision, ran: &[(CommandId, &BTreeSet<CommandId>)]) -> bool {
+    let mut placed: BTreeSet<CommandId> = BTreeSet::new();
+    let mut last = None;
+    for (c, deps) in ran {
+        let entry = d.entries.get(c);
+        let same = entry.is_none_or(|e| e.deps.iter().copied().collect::<BTreeSet<_>>() == **deps);
+        let follows = last.is_none_or(|last| deps.contains(&last));
+        if !same || !follows || !deps.is_subset(&placed) || !placed.insert(*c) {
+            return false;
+        }
+        last = Some(*c);
+    }
+    let entries: Vec<&SyncEntry> = d.entries.values().collect();
+    let left: BTreeSet<usize> = (0..entries.len())
+        .filter(|e| !placed.contains(&entries[*e].command))
+        .collect();
+    goes_on(d, &entries, left, last, placed)
+}
+
+/// Whether the entries `left` can go on from `last`, where the commands
+/// `placed` are before.
+fn goes_on(
+    d: &SyncDecision,
+    entries: &[&SyncEntry],
+    mut left: BTreeSet<usize>,
+    mut last: Option<CommandId>,
+    mut placed: BTreeSet<CommandId>,
+) -> bool {
+    loop {
+        // The entries that nothing left has to come before, by whether a
+        // command proposed again has to.
+        let (mut at_once, mut after_gap) = (Vec::new(), Vec::new());
+        for e in &left {
+            let on = &entries[*e].deps;
+            let missing: Vec<CommandId> =
+                on.iter().filter(|c| !placed.contains(c)).copied().collect();
+            if missing.is_empty() {
+                at_once.push(*e);
+            } else if missing.iter().all(|c| d.reproposed.contains(c)) {
+                after_gap.push((*e, missing));
+            }
+        }
+        // One that waits for nothing else has to be next.
+        if let Some(e) = at_once.first() {
+            let entry = entries[*e];
+            let follows = match last {
+                Some(last) => entry.deps.contains(&last),
+                None => true,
+            };
+            if at_once.len() > 1 || !follows {
+                return false;
+            }
+            left.remove(e);
+            last = Some(entry.command);
+            placed.insert(entry.command);
+            continue;
+        }
+        return left.is_empty()
+            || after_gap.into_iter().any(|(e, missing)| {
+                let mut left = left.clone();
+                left.remove(&e);
+                let mut placed = placed.clone();
+                placed.extend(missing);
+                let command = entries[e].command;
+                placed.insert(command);
+                goes_on(d, entries, left, Some(command), placed)
+            });
+    }
+}
+
 /// A command's pending second presentation.
 struct Retry {
     at_step: u32,
@@ -1023,6 +1235,16 @@ struct Sim {
     owed_to_leader: Vec<(u32, u64, u8)>,
     highest_ballot: u64,
     shadow: BTreeMap<(u64, ReplicaId, CommandId), Shadow>,
+    /// The votes that the voters cast, whoever was told of them and whether or
+    /// not it arrived, by the facts that they are for: a vote under other facts
+    /// must not keep the rest from counting.
+    votes_cast: BTreeMap<(u64, ReplicaId, CommandId, Digest32), VoteSet>,
+    /// What each ballot's Sync named, which its leader proposes again.
+    named: BTreeSet<(u64, CommandId)>,
+    /// Each node's last selection that was held to the premises: its ballot,
+    /// and which of its campaign's selections it was.
+    #[cfg(debug_assertions)]
+    premises_checked: Vec<Option<(Ballot, u64)>>,
     /// Whether a follower's timer asks for the leader's executed history
     /// (task-d08's pacer). On unless `PROTOCOL_SIM_NO_CATCH_UP` is set.
     /// It was off while it reached the fast-path gap that #116's leader
@@ -1044,6 +1266,9 @@ struct Sim {
     stats: Stats,
     /// Recent actions, kept when `PROTOCOL_SIM_TRACE` is set.
     trace: Option<VecDeque<String>>,
+    /// The model's view of each transition (task-d135), written when
+    /// `PROTOCOL_SIM_MODEL_TRACE` names a file.
+    model_trace: Option<ModelTrace>,
     /// Every command admitted, as it was presented (oracle 6).
     offers: BTreeMap<CommandId, Offer>,
     /// Commands the frontend learned from evidence.
@@ -1065,6 +1290,8 @@ struct Sim {
     /// How each command executed anywhere was executed: as a nothing
     /// (task-d121), or with its payload.
     executed_as_nothing: BTreeMap<CommandId, bool>,
+    /// The facts that each command was executed under, the same everywhere.
+    executed_under: BTreeMap<CommandId, Digest32>,
     /// Each command decided anywhere, as a nothing or with its payload,
     /// and where that was first seen (task-d121): executed, counted by a
     /// leader, committed at a follower's acknowledgement, or learned at
@@ -1090,6 +1317,8 @@ struct Sim {
     /// The same for its selections refused on a COMMIT entry's
     /// dependency they only re-propose (task-d125).
     commit_dependency_refusals_seen: Vec<u64>,
+    /// The same for the Syncs it held behind an execution (task-d147).
+    held_for_execution_seen: Vec<u64>,
     /// The ballot of the campaign each node's follower waits on the
     /// unread reports for, and the timer passes seen since it began.
     report_wait_timers: Vec<Option<(Ballot, u32)>>,
@@ -1124,6 +1353,9 @@ struct Sim {
     unsynced: Vec<Option<(Ballot, u32)>>,
     /// The first round after the faults stopped.
     heal_start: u32,
+    /// The counters as the faults stopped, before healing restarts every
+    /// node: what a model trace shows its row's faults by (task-d135).
+    faults: Stats,
     /// Report pages lost while healing: (from, to, ballot number, page).
     pages_lost: BTreeSet<(u8, u8, u64, u32)>,
     /// The ballot of each node's campaign selection last counted as Sync
@@ -1233,6 +1465,12 @@ struct Stats {
     payload_failures: u32,
     /// Batches failed behind a failed one (`Knobs::fail_queue`).
     queue_failures: u32,
+    /// Restarts of the collector (row 5), and evidence to the front end
+    /// and acknowledgements to a follower the network dropped (rows 12,
+    /// 14, 16 and 17): a model trace's faults (task-d135).
+    collector_restarts: u32,
+    frontend_losses: u32,
+    peer_ack_losses: u32,
     /// Commands two of whose batches failed in order in one queue
     /// failure, as a vote batch and then the adoption batch behind it
     /// (#197 review).
@@ -1252,6 +1490,9 @@ struct Stats {
     /// Only what the selection itself decided (`Campaign::decided_nothing`):
     /// a nothing an earlier ballot decided counts in `nothing_carried`.
     nothing_selected: u32,
+    /// Of those, the adopted entries it marked: their payloads are what no
+    /// report holds (the payload shape). The others no report holds at all.
+    nothing_marked: u32,
     /// Nothings a selection that led carried from an earlier ballot, as
     /// marked entries, without deciding them itself.
     nothing_carried: u32,
@@ -1282,6 +1523,29 @@ struct Stats {
     /// Pre-acceptances a selection left out for want of a payload row at
     /// any reporter, each checked never to have been decided.
     left_out: usize,
+    /// How the reports of a selection remembered each decision made before
+    /// it: executed, committed, shown, left out.
+    remembered: [usize; 4],
+    /// Those of a command answered on its release alone, of which no vote
+    /// goes to the frontend.
+    remembered_marked: usize,
+    /// Of those, the ones that take the leader's own adoption.
+    remembered_by_leader: usize,
+    /// Decisions, of commands that are not answered so, that a leader's
+    /// proposal of what its Sync named was the first to make.
+    remembered_again: usize,
+    /// Selections that replaced one that was checked already, and those of
+    /// them made as the wait for the unread reports ended.
+    replaced: usize,
+    replaced_at_timer: usize,
+    /// Selections whose order check was held to its premises, and those of
+    /// them with too many candidates to try every set of.
+    orders_checked: usize,
+    /// Selections that fit in one order, and those of them with an entry
+    /// after a command proposed again.
+    in_one_order: usize,
+    across_a_gap: usize,
+    orders_too_wide: usize,
     /// Of those, the ones that were decided and pass only because a voter
     /// had executed them durably: they rest on catch-up and task-d77, not
     /// on the payload argument (#197 review).
@@ -1343,6 +1607,9 @@ struct Stats {
     /// Selections refused as `Behind` on a COMMIT entry's dependency they
     /// only re-propose (task-d125): each refusal, waits included.
     commit_dependency_refusals: u32,
+    /// Syncs a follower held until it executed a dependency of a COMMIT
+    /// entry the Sync leaves out (task-d147, the installer-side rule).
+    held_for_execution: u64,
     /// Campaigns a follower rejected as `HalfInitialized`: an entry at
     /// ACCEPT whose payload no reporter holds (task-d121's payload shape).
     /// Only the rejections are counted. A selection that fails so while its
@@ -1364,12 +1631,6 @@ struct Stats {
     /// the run fails.
     bound_unreported: u64,
     bound_unreported_undecided: u64,
-    /// Possible-fast candidates selections dropped on the path check
-    /// alone, every selection made counted, summed over every follower
-    /// machine: through a member's record of an acceptance under another
-    /// path, and otherwise (task-d123).
-    prefix_other_path: u64,
-    prefix_same_path: u64,
     /// Commands a selection re-proposed, or carried under other
     /// dependencies, that an earlier selection decided, where the oracle
     /// at selection time did not fail the run: a quorum of the selection's
@@ -1454,6 +1715,7 @@ impl Sim {
                 promised_out: None,
                 durable_promise: None,
                 stamps: BTreeMap::new(),
+                votes: BTreeMap::new(),
                 fenced: None,
             });
         }
@@ -1470,6 +1732,10 @@ impl Sim {
             owed_to_leader: Vec::new(),
             highest_ballot: 0,
             shadow: BTreeMap::new(),
+            votes_cast: BTreeMap::new(),
+            named: BTreeSet::new(),
+            #[cfg(debug_assertions)]
+            premises_checked: vec![None; usize::from(n)],
             submitted: BTreeMap::new(),
             catch_up: std::env::var_os("PROTOCOL_SIM_NO_CATCH_UP").is_none(),
             decided: BTreeMap::new(),
@@ -1478,6 +1744,7 @@ impl Sim {
             step: 0,
             stats: Stats::default(),
             trace: std::env::var_os("PROTOCOL_SIM_TRACE").map(|_| VecDeque::new()),
+            model_trace: ModelTrace::from_env(n, &knobs, seed),
             offers: BTreeMap::new(),
             learned: BTreeSet::new(),
             marked: BTreeSet::new(),
@@ -1487,6 +1754,7 @@ impl Sim {
             reoffered: BTreeSet::new(),
             executed_anywhere: BTreeSet::new(),
             executed_as_nothing: BTreeMap::new(),
+            executed_under: BTreeMap::new(),
             decided_as: BTreeMap::new(),
             refused_as_nothing: BTreeMap::new(),
             kept_by_drop_seen: vec![0; usize::from(n)],
@@ -1494,6 +1762,7 @@ impl Sim {
             behind_undecided_seen: vec![0; usize::from(n)],
             report_waits_seen: vec![0; usize::from(n)],
             commit_dependency_refusals_seen: vec![0; usize::from(n)],
+            held_for_execution_seen: vec![0; usize::from(n)],
             report_wait_timers: vec![None; usize::from(n)],
             gave_up: Vec::new(),
             destroyed: BTreeSet::new(),
@@ -1508,6 +1777,7 @@ impl Sim {
             backoff: vec![PATIENCE; usize::from(n)],
             unsynced: vec![None; usize::from(n)],
             heal_start: 0,
+            faults: Stats::default(),
             pages_lost: BTreeSet::new(),
             selection_counted: vec![None; usize::from(n)],
             probed: vec![false; usize::from(n)],
@@ -1550,6 +1820,59 @@ impl Sim {
         }
     }
 
+    /// Write the model's view of every node if a transition changed it
+    /// (task-d135).
+    fn observe(&mut self, label: &str) {
+        let Some(mut t) = self.model_trace.take() else {
+            return;
+        };
+        let views: Vec<Option<serde_json::Value>> =
+            (0..self.n).map(|i| self.model_view(i)).collect();
+        t.write(self.step, label, views);
+        self.model_trace = Some(t);
+    }
+
+    /// Node `i` as the model sees it: its promise and synchronized ballot,
+    /// its executed order and how much of it is durable, and its records
+    /// below execution with their phase and dependencies. `None` while it
+    /// is down.
+    fn model_view(&self, i: u8) -> Option<serde_json::Value> {
+        let node = &self.nodes[usize::from(i)];
+        let (ballots, table) = match node.role.as_ref()? {
+            Role::Leader(l) => (l.ballots(), l.table()),
+            Role::Follower(f) => (f.ballots(), f.table()),
+        };
+        // A follower applies a Sync (its releases, demotions and entries)
+        // once the Sync's row is durable, and the model installs it in one
+        // step: until then the view keeps the ballot it was synchronized
+        // at (`null` here, filled in by `ModelTrace::write`).
+        let synced = match node.role.as_ref()? {
+            Role::Follower(f) if ballots.synced().number > 0 && f.synced_selection().is_none() => {
+                serde_json::Value::Null
+            }
+            _ => serde_json::json!(wire_ballot(&ballots.synced())),
+        };
+        let records: Vec<serde_json::Value> = table
+            .records()
+            .filter(|(_, r)| r.phase < coord_consensus::Phase::Executed)
+            .map(|(c, r)| {
+                serde_json::json!([
+                    model_id(c),
+                    format!("{:?}", r.phase),
+                    r.deps.iter().map(model_id).collect::<Vec<_>>(),
+                    r.payload.is_some(),
+                ])
+            })
+            .collect();
+        Some(serde_json::json!({
+            "p": wire_ballot(&ballots.promised()),
+            "y": synced,
+            "x": node.executed.iter().map(model_id).collect::<Vec<_>>(),
+            "d": node.durable_executed,
+            "r": records,
+        }))
+    }
+
     fn fail(&self, what: &str) -> ! {
         if let Some(t) = &self.trace {
             for line in t {
@@ -1578,6 +1901,8 @@ impl Sim {
 
     /// Carry out a node's effects.
     fn handle(&mut self, i: u8, effects: Vec<Effect>) {
+        #[cfg(debug_assertions)]
+        self.check_premises(i);
         for e in effects {
             match e {
                 Effect::Persist(batch) => {
@@ -1619,6 +1944,12 @@ impl Sim {
                             .retain(|u| u.collection != payloads || u.value.is_none());
                     }
                     let node = &mut self.nodes[usize::from(i)];
+                    if let Some(Role::Leader(l)) = &node.role {
+                        let votes = votes_in(l.quorum().ballot(), &batch);
+                        if !votes.is_empty() {
+                            node.votes.insert(batch.barrier, votes);
+                        }
+                    }
                     if let Some(promised) = node.promised() {
                         if node.stamps.len() > 4 * node.journal.len() + 64 {
                             let queued: BTreeSet<BarrierId> = node
@@ -1727,8 +2058,12 @@ impl Sim {
                             node.promised_out = Some(*b);
                         }
                     }
+                    if let Ok(m) = &message {
+                        self.cast(m);
+                    }
                     if to == FRONTEND {
                         if !self.healing && self.chance("frontend-loss", self.knobs.frontend_loss) {
+                            self.stats.frontend_losses += 1;
                             continue;
                         }
                         if let Ok(m) = message {
@@ -1745,6 +2080,7 @@ impl Sim {
                             _ => false,
                         };
                         if to_a_follower && self.chance("peer-ack-loss", self.knobs.peer_ack_loss) {
+                            self.stats.peer_ack_losses += 1;
                             continue;
                         }
                     }
@@ -1827,6 +2163,141 @@ impl Sim {
         }
     }
 
+    /// Count the vote in what a follower sends, to its leader or to the
+    /// frontend, whether or not it arrives: what is decided is decided by the
+    /// votes cast. A leader's are counted from its rows ([`votes_in`]).
+    fn cast(&mut self, message: &ProtocolMessage) {
+        match message {
+            ProtocolMessage::FastAck(a) => self.count_vote(Vote::Fast(a.clone())),
+            ProtocolMessage::SlowAck(a) => self.count_vote(Vote::Slow(a.clone())),
+            _ => {}
+        }
+    }
+
+    /// Count `vote` as cast.
+    fn count_vote(&mut self, vote: Vote) {
+        let (b, command) = (vote.ballot(), vote.command());
+        let n = self.n;
+        let set = self
+            .votes_cast
+            .entry((b.number, b.leader, command, vote.admission()))
+            .or_insert_with(|| VoteSet::new(quorum(b, n), command));
+        // One that is counted already is refused.
+        let _ = set.add(vote);
+    }
+
+    /// Hold the reports that node `i` selected from to the premises that the
+    /// proofs of a selection leave to the replicas: they remember each
+    /// decision that the votes cast in a lower ballot made, and no pass of the
+    /// order check could drop one decided fast (task-d142).
+    ///
+    /// Asked once of the selection that a step leaves, whether it is the
+    /// campaign's first or replaces one that waited for a payload. Only a
+    /// debug build keeps what a selection was made from.
+    #[cfg(debug_assertions)]
+    fn check_premises(&mut self, i: u8) {
+        let Some(Role::Follower(f)) = &self.nodes[usize::from(i)].role else {
+            return;
+        };
+        let Some(c) = f.campaign_state() else {
+            return;
+        };
+        let (Some(d), Some(asked)) = (c.decision(), c.asked()) else {
+            return;
+        };
+        let this = (d.ballot, c.made());
+        let last = self.premises_checked[usize::from(i)];
+        if last == Some(this) {
+            return;
+        }
+        self.premises_checked[usize::from(i)] = Some(this);
+        self.stats.replaced += usize::from(last.is_some_and(|(b, _)| b == d.ballot));
+        let who = f.own_decisions();
+        let source = asked.source().expect("a selection has a source");
+        assert_eq!(source, d.source_ballot);
+        let executed = &self.nodes[usize::from(i)].executed;
+        let ran: Vec<(CommandId, &BTreeSet<CommandId>)> =
+            executed.iter().map(|c| (*c, &self.decided[c].0)).collect();
+        if !in_one_order(d, &ran) {
+            self.fail(&format!(
+                "node {i}'s selection for {} fits in no one order after {:?}: {:?}, again {}",
+                bn(&d.ballot),
+                executed.last().map(short),
+                d.entries
+                    .values()
+                    .map(|e| format!("{} after {}", short(&e.command), shorts(&e.deps)))
+                    .collect::<Vec<_>>(),
+                shorts(&d.reproposed.iter().copied().collect::<Vec<_>>())
+            ));
+        }
+        // Nor does it carry what the candidate executed under other facts.
+        let otherwise = executed.iter().find(|c| {
+            let named = d.entries.get(c).and_then(|e| e.admission);
+            named.is_some() && named != self.executed_under.get(c).copied()
+        });
+        if let Some(c) = otherwise {
+            self.fail(&format!(
+                "node {i}'s selection for {} has {} under other facts than it executed",
+                bn(&d.ballot),
+                short(c)
+            ));
+        }
+        self.stats.in_one_order += 1;
+        self.stats.across_a_gap += usize::from(
+            d.entries
+                .values()
+                .any(|e| e.deps.iter().any(|on| d.reproposed.contains(on))),
+        );
+        let mut wanted: BTreeSet<CommandId> = BTreeSet::new();
+        let mut before: BTreeSet<CommandId> = BTreeSet::new();
+        for ((number, leader, command, _), votes) in &self.votes_cast {
+            if *number >= d.ballot.number {
+                continue;
+            }
+            let decisions = decisions(votes, self.n);
+            let marked = self.marked.contains(command);
+            // It takes the leader's own adoption, which it tells nobody of.
+            if let [one] = &decisions[..]
+                && one.path.is_none()
+                && one.voted.contains(leader)
+                && one.voted.len() == quorum(one.ballot, self.n).slow_size()
+            {
+                self.stats.remembered_by_leader += usize::from(marked);
+            }
+            if !decisions.is_empty() && before.insert(*command) {
+                let again = self.named.contains(&(*number, *command));
+                self.stats.remembered_again += usize::from(again && !marked);
+            }
+            for decision in decisions {
+                let Some(how) = asked.recorded(&who, &decision) else {
+                    self.fail(&format!(
+                        "node {i}'s reports for {} don't remember {decision:?}: {:?}",
+                        bn(&d.ballot),
+                        asked.reports()
+                    ));
+                };
+                self.stats.remembered[how as usize] += 1;
+                self.stats.remembered_marked += usize::from(marked);
+                if decision.path.is_some() && decision.ballot == source {
+                    wanted.insert(decision.command);
+                }
+            }
+        }
+        let Some(order) = asked.order(&who, &wanted, 8) else {
+            return;
+        };
+        self.stats.orders_checked += 1;
+        if !order.entries_have_one || order.never_drops == Some(false) {
+            self.fail(&format!(
+                "node {i}'s selection for {} reads {order:?} for {}: {:?}",
+                bn(&d.ballot),
+                shorts(&wanted.iter().copied().collect::<Vec<_>>()),
+                asked.reports()
+            ));
+        }
+        self.stats.orders_too_wide += usize::from(order.never_drops.is_none());
+    }
+
     /// The shadow collector: count what the frontend receives, as the
     /// collector does, and record what it learns.
     fn at_frontend(&mut self, from: u8, message: ProtocolMessage) {
@@ -1865,51 +2336,12 @@ impl Sim {
             }
             _ => return,
         };
-        let n = self.n;
-        let shadow = self
+        let submitted = self.submitted.get(&command).copied();
+        let set = self
             .shadow
             .entry((b.number, b.leader, command))
-            .or_default();
-        let set = shadow
-            .set
-            .get_or_insert_with(|| VoteSet::new(quorum(b, n), command));
-        // A leader reply is compact: the collector counts it under the
-        // admission its entry was submitted under, never under whatever
-        // acknowledgement came first.
-        if shadow.admission.is_none() {
-            shadow.admission = self.submitted.get(&command).copied();
-        }
-        match message {
-            ProtocolMessage::FastAck(a) => {
-                let _ = set.add(Vote::Fast(a));
-            }
-            ProtocolMessage::SlowAck(a) => {
-                let _ = set.add(Vote::Slow(a));
-            }
-            ProtocolMessage::LeaderReply {
-                ballot: b,
-                command,
-                seqnum,
-                deps,
-                path,
-            } => shadow.leader.push(FastAck {
-                replica: r(from),
-                ballot: b,
-                command,
-                deps,
-                paths: Vec::new(),
-                path,
-                admission: Digest32([0; 32]),
-                seqnum: Some(seqnum),
-            }),
-            _ => unreachable!(),
-        }
-        if let Some(admission) = shadow.admission {
-            for mut reply in core::mem::take(&mut shadow.leader) {
-                reply.admission = admission;
-                let _ = set.add(Vote::Fast(reply));
-            }
-        }
+            .or_default()
+            .count(self.n, from, (b, command), submitted, message);
         // The value is the one the counted votes accepted: an
         // acknowledgement under another admission is refused by the set
         // (`AdmissionConflict`), and says nothing of what was learned
@@ -2051,6 +2483,7 @@ impl Sim {
                 self.behind_undecided_seen[usize::from(i)] = 0;
                 self.report_waits_seen[usize::from(i)] = 0;
                 self.commit_dependency_refusals_seen[usize::from(i)] = 0;
+                self.held_for_execution_seen[usize::from(i)] = 0;
                 self.kept_by_drop_seen[usize::from(i)] = 0;
                 self.report_wait_timers[usize::from(i)] = None;
                 if let Some(t) = self.trace.as_mut() {
@@ -2108,9 +2541,6 @@ impl Sim {
                 self.stats.unreported_drops += drops.undecided;
                 self.stats.bound_unreported += drops.bound_decided;
                 self.stats.bound_unreported_undecided += drops.bound_undecided;
-                let prefix = f.prefix_drops();
-                self.stats.prefix_other_path += prefix.other_path;
-                self.stats.prefix_same_path += prefix.same_path;
                 // What this selection decided as nothing, both kinds: a
                 // re-proposal proposed as nothing, and an adopted entry
                 // marked (Astra on #337). The campaign counts only its
@@ -2150,13 +2580,13 @@ impl Sim {
                 // and forgot it. The candidate's own executions are carried
                 // at COMMIT from its rows, which the execution oracle reads.
                 // Found at selection time, a fast decision dropped by the
-                // path check fails here, before any voter executes it.
+                // order check fails here, before any voter executes it.
                 //
                 // Not a selection already superseded when it binds: one
                 // held past a later ballot that a quorum durably promised
                 // and that decided the command, by its payload wait
                 // (seeds 20/5/755 and 20/3/704, rule on) or by its own
-                // durable write (19/3/2427, traced rule off). It can't
+                // durable write (23/5/558, traced rule off). It can't
                 // have what it proposes accepted by a quorum, and is
                 // counted instead (`Stats::superseded_binds`).
                 let executed: BTreeSet<CommandId> = node.executed.iter().copied().collect();
@@ -2203,9 +2633,15 @@ impl Sim {
                     }
                 }
                 self.stats.nothing_selected += u32::try_from(fresh).unwrap_or(u32::MAX);
+                self.stats.nothing_marked +=
+                    u32::try_from(fresh.saturating_sub(decision.nothing.len() as u64))
+                        .unwrap_or(u32::MAX);
                 self.stats.nothing_carried +=
                     u32::try_from(named.saturating_sub(fresh)).unwrap_or(u32::MAX);
                 let q = f.quorum().clone();
+                let names = decision.entries.keys().chain(&decision.reproposed);
+                self.named
+                    .extend(names.map(|c| (decision.ballot.number, *c)));
                 let (mut l, effects) = Leader::from_recovered(f.into_recovered(), q, &decision);
                 l.set_learning(LearningMode::Full);
                 l.observe_learning();
@@ -2236,6 +2672,11 @@ impl Sim {
     }
 
     fn step_node_input(&mut self, i: u8, input: Input) {
+        let label = if self.model_trace.is_some() {
+            format!("{i} {}", input_label(&input))
+        } else {
+            String::new()
+        };
         let decided_before = match &self.nodes[usize::from(i)].role {
             Some(Role::Follower(f)) => f.campaign_state().and_then(|c| c.decision()).is_some(),
             _ => true,
@@ -2284,6 +2725,10 @@ impl Sim {
                 }
             }
             Some(Role::Follower(f)) => {
+                let held = f.syncs_held_for_execution();
+                let seen = &mut self.held_for_execution_seen[usize::from(i)];
+                self.stats.held_for_execution += held.saturating_sub(*seen);
+                *seen = held;
                 if let Some(c) = acked
                     && let Some(r) = f.table().record(&c)
                     && r.phase >= coord_consensus::Phase::Commit
@@ -2405,6 +2850,7 @@ impl Sim {
         self.handle(i, effects);
         self.convert(i);
         self.fence(i);
+        self.observe(&label);
     }
 
     /// Fence node `i`'s store at its promise once the promise has moved
@@ -3011,6 +3457,7 @@ impl Sim {
                     Role::Follower(m) => m.executions_durable_through(position),
                 }
                 self.note(|| format!("durable node {i} executions through {through}"));
+                self.observe(&format!("{i} durable"));
                 return;
             }
         };
@@ -3040,6 +3487,10 @@ impl Sim {
                 .complete(*barrier)
                 .expect("volatile");
             self.note(|| format!("durable node {i} {barrier:?}"));
+            let votes = self.nodes[usize::from(i)].votes.remove(barrier);
+            for vote in votes.into_iter().flatten() {
+                self.count_vote(vote);
+            }
             events.push(StorageEvent::JournalDurable {
                 barrier_id: *barrier,
                 journal_seq: seq,
@@ -3098,6 +3549,10 @@ impl Sim {
                     record.is_some_and(coord_consensus::CommandRecord::is_nothing),
                 )
             }
+        };
+        let facts = match node.role.as_ref().expect("alive") {
+            Role::Leader(m) => m.table().record(&c).and_then(|r| r.payload),
+            Role::Follower(m) => m.table().record(&c).and_then(|r| r.payload),
         };
         let position = position.checked_next().unwrap();
         // Oracle: an execution follows its payload row into the journal
@@ -3214,6 +3669,11 @@ impl Sim {
             }
         }
         self.decide_as(c, nothing, || format!("executed by node {i} at {}", k + 1));
+        if let Some(facts) = facts
+            && *self.executed_under.entry(c).or_insert(facts) != facts
+        {
+            self.fail(&format!("{} was executed under two facts", short(&c)));
+        }
         // Oracle 7 (task-d90): a result is released once its command is
         // executed in memory, and every execution of it anywhere, before
         // a crash or after, gives the same bytes.
@@ -3224,6 +3684,7 @@ impl Sim {
         }
         self.handle(i, effects);
         self.convert(i);
+        self.observe(&format!("{i} execute"));
     }
 
     /// Note the commands whose payload row `batch` writes at node `i` over
@@ -3721,6 +4182,7 @@ impl Sim {
         node.journal.clear();
         node.payload_window.clear();
         node.failable.clear();
+        node.votes.clear();
         node.stamps.clear();
         node.fenced = None;
         node.storage.crash();
@@ -3734,6 +4196,9 @@ impl Sim {
         }
         self.stats.crashes += 1;
         self.check_promise(i);
+        if let Some(t) = self.model_trace.as_mut() {
+            t.crash(self.step, i);
+        }
     }
 
     /// Restart every node a fence left with an execution group lost
@@ -3824,10 +4289,14 @@ impl Sim {
         self.behind_undecided_seen[usize::from(i)] = 0;
         self.report_waits_seen[usize::from(i)] = 0;
         self.commit_dependency_refusals_seen[usize::from(i)] = 0;
+        self.held_for_execution_seen[usize::from(i)] = 0;
         self.kept_by_drop_seen[usize::from(i)] = 0;
         self.report_wait_timers[usize::from(i)] = None;
         self.note(|| format!("restart node {i} at {}", bn(&active)));
         self.step_node(i, boot_event(boot));
+        if let Some(t) = self.model_trace.as_mut() {
+            t.boot(self.step, i);
+        }
     }
 
     fn campaign(&mut self, i: u8) {
@@ -3930,7 +4399,9 @@ impl Sim {
                 }
                 None => Vec::new(),
             };
+            let replaced = self.stats.replaced;
             self.handle(i, effects);
+            self.stats.replaced_at_timer += self.stats.replaced - replaced;
             self.convert(i);
         }
     }
@@ -4003,9 +4474,6 @@ impl Sim {
             self.stats.unreported_drops += drops.undecided;
             self.stats.bound_unreported += drops.bound_decided;
             self.stats.bound_unreported_undecided += drops.bound_undecided;
-            let prefix = f.prefix_drops();
-            self.stats.prefix_other_path += prefix.other_path;
-            self.stats.prefix_same_path += prefix.same_path;
         }
     }
 
@@ -4063,6 +4531,7 @@ impl Sim {
                 // What the collector counted is gone; what reached the
                 // voters is not.
                 self.note(|| "collector restarts".to_owned());
+                self.stats.collector_restarts += 1;
                 self.shadow.clear();
                 self.submitted.clear();
             }
@@ -4254,6 +4723,9 @@ impl Sim {
             }
         }
         self.stats.decisions = decisions;
+        if let Some(t) = self.model_trace.as_mut() {
+            t.end(&self.stats, &self.faults);
+        }
         self.stats
     }
 
@@ -4749,6 +5221,7 @@ impl Sim {
     /// budget of steps to settle everything it admitted.
     fn heal(&mut self) {
         self.healing = true;
+        self.faults = self.stats;
         self.partition = None;
         self.note(|| "faults stop".to_owned());
         self.net.append(&mut self.held);
@@ -5075,6 +5548,135 @@ fn sync_size(d: &SyncDecision) -> u64 {
         + d.reproposed.len() as u64
 }
 
+/// The model's view of a run (task-d135): one JSON line for each
+/// transition that changed what the model sees, naming the nodes it
+/// changed, then the run's fault and heal counters. `scripts/ci/sim_trace.py`
+/// checks it against `spec/tla`'s model.
+struct ModelTrace {
+    out: std::io::BufWriter<std::fs::File>,
+    last: Vec<Option<serde_json::Value>>,
+}
+
+impl ModelTrace {
+    /// The trace of this run when `PROTOCOL_SIM_MODEL_TRACE` names a file:
+    /// `{row}`, `{voters}` and `{seed}` in the name are replaced.
+    fn from_env(n: u8, knobs: &Knobs, seed: u64) -> Option<ModelTrace> {
+        let name = std::env::var("PROTOCOL_SIM_MODEL_TRACE").ok()?;
+        let name = name
+            .replace("{row}", &knobs.row.to_string())
+            .replace("{voters}", &n.to_string())
+            .replace("{seed}", &seed.to_string());
+        let mut out = std::io::BufWriter::new(std::fs::File::create(name).unwrap());
+        let head = serde_json::json!({
+            "row": knobs.row,
+            "voters": n,
+            "seed": seed,
+            "fence": format!("{:?}", knobs.fence),
+            "rules": format!("{:?}", rules(knobs)),
+            "decide_nothing": rules(knobs).decide_nothing,
+            "capacity": knobs.capacity,
+            "early": knobs.early,
+            "catch_up": std::env::var_os("PROTOCOL_SIM_NO_CATCH_UP").is_none(),
+        });
+        writeln!(out, "{head}").unwrap();
+        Some(ModelTrace {
+            out,
+            last: vec![None; usize::from(n)],
+        })
+    }
+
+    fn write(&mut self, step: u32, label: &str, views: Vec<Option<serde_json::Value>>) {
+        let mut changed = serde_json::Map::new();
+        for (i, mut view) in views.into_iter().enumerate() {
+            if let Some(v) = view.as_mut()
+                && v["y"].is_null()
+            {
+                v["y"] = self.last[i]
+                    .as_ref()
+                    .map_or_else(|| serde_json::json!([0, 0]), |l| l["y"].clone());
+            }
+            if view.is_some() && view != self.last[i] {
+                changed.insert(i.to_string(), view.clone().unwrap());
+                self.last[i] = view;
+            }
+        }
+        if !changed.is_empty() {
+            let line = serde_json::json!({"s": step, "e": label, "n": changed});
+            writeln!(self.out, "{line}").unwrap();
+        }
+    }
+
+    /// A crash: what the node held in memory is gone, and its restart
+    /// writes what it came back with.
+    fn crash(&mut self, step: u32, i: u8) {
+        let line = serde_json::json!({"s": step, "e": format!("{i} crash"), "n": {}});
+        writeln!(self.out, "{line}").unwrap();
+    }
+
+    /// The restart after a crash, once its boot is written: the trace
+    /// pairs each crash with its own boot, whether or not the boot changed
+    /// what the model sees (Astra on #441, round 2).
+    fn boot(&mut self, step: u32, i: u8) {
+        let line = serde_json::json!({"s": step, "e": format!("{i} boot"), "n": {}});
+        writeln!(self.out, "{line}").unwrap();
+    }
+
+    /// The run's counters, and as the faults stopped (`faults`): healing
+    /// restarts every node, so a crash or campaign counted at the end
+    /// need not be a fault of the row (Astra on #456).
+    fn end(&mut self, stats: &Stats, faults: &Stats) {
+        let line = serde_json::json!({"end": {
+            "crashes": stats.crashes,
+            "leader_crashes": stats.leader_crashes,
+            "total_crashes": stats.total_crashes,
+            "campaigns": stats.campaigns,
+            "ballots": stats.ballots,
+            "catch_up_pages": stats.catch_up_pages,
+            "caught_up": stats.caught_up,
+            "executions_lost": stats.executions_lost,
+            "executed": stats.executed,
+            "learned": stats.learned,
+            "heal_steps": stats.heal_steps,
+            "healed": stats.healed,
+            "stats": format!("{stats:?}"),
+            "faults": format!("{faults:?}"),
+        }});
+        writeln!(self.out, "{line}").unwrap();
+        self.out.flush().unwrap();
+    }
+}
+
+/// A command's identity as a model trace names it: its digest's first
+/// eight bytes.
+fn model_id(c: &CommandId) -> String {
+    c.0.0[..8].iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// A ballot as a trace names it: its number and its leader.
+fn wire_ballot(b: &Ballot) -> [u64; 2] {
+    [b.number, u64::from(b.leader.0[0])]
+}
+
+/// An input's kind, for a trace line.
+fn input_label(input: &Input) -> String {
+    let Input::Event(event) = input else {
+        return "Storage".to_owned();
+    };
+    if let Event::Peer(m) = event
+        && let Ok(message) = ProtocolMessage::decode(m.frame())
+    {
+        let text = describe(&message);
+        return text.split(' ').take(2).collect::<Vec<_>>().join(" ");
+    }
+    let text = format!("{event:?}");
+    let words: Vec<&str> = text
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .take(2)
+        .collect();
+    words.join(" ")
+}
+
 /// Trace lines kept: `PROTOCOL_SIM_TRACE_LINES`, or 4,000.
 fn trace_lines() -> usize {
     std::env::var("PROTOCOL_SIM_TRACE_LINES")
@@ -5224,14 +5826,14 @@ fn records_without_payload(storage: &StorageModel) -> BTreeSet<CommandId> {
 /// (row 20's failable batches).
 fn writes_payload_and_row(batch: &coord_core::effect::PersistBatch) -> bool {
     let payloads = Collection::PayloadV1.id();
-    let protocol = Collection::ProtocolV1.id();
     batch
         .updates
         .iter()
         .any(|u| u.collection == payloads && u.value.is_some())
-        && batch.updates.iter().any(|u| {
-            u.collection == protocol && u.key.len() == 41 && u.key[8] == 0x01 && u.value.is_some()
-        })
+        && batch
+            .updates
+            .iter()
+            .any(|u| row_of(u.collection.0, &u.key, DEPENDENCY_TAG).is_some() && u.value.is_some())
 }
 
 /// The response a node's materializer gives `c` executed after
@@ -5282,16 +5884,20 @@ fn boot_event(boot: u8) -> Event {
     }
 }
 
+/// The command that a row of `protocol_v1` is of, if `key` is that of a row
+/// under `tag`: `rows::DEPENDENCY_TAG` or `rows::PROPOSAL_TAG`.
+fn row_of(collection: u16, key: &[u8], tag: u8) -> Option<CommandId> {
+    let named = collection == Collection::ProtocolV1.id().0 && key.len() == 41 && key[8] == tag;
+    named.then(|| CommandId(Digest32(key[9..].try_into().unwrap())))
+}
+
 fn dependency_rows(storage: &StorageModel) -> Vec<(CommandId, CommandRecord)> {
     storage
         .durable_rows()
         .into_iter()
-        .filter(|(c, k, _)| *c == Collection::ProtocolV1.id().0 && k.len() == 41 && k[8] == 0x01)
-        .map(|(_, k, v)| {
-            (
-                CommandId(Digest32(k[9..].try_into().unwrap())),
-                decode_dependency(&v).unwrap(),
-            )
+        .filter_map(|(c, k, v)| {
+            let command = row_of(c, &k, DEPENDENCY_TAG)?;
+            Some((command, decode_dependency(&v).unwrap()))
         })
         .collect()
 }
@@ -5649,6 +6255,18 @@ fn run_row(row: u8) {
                         totals.gate_windows += s.gate_windows;
                         totals.gate_crashes += s.gate_crashes;
                         totals.left_out += s.left_out;
+                        for (all, one) in totals.remembered.iter_mut().zip(s.remembered) {
+                            *all += one;
+                        }
+                        totals.remembered_marked += s.remembered_marked;
+                        totals.remembered_by_leader += s.remembered_by_leader;
+                        totals.remembered_again += s.remembered_again;
+                        totals.replaced += s.replaced;
+                        totals.replaced_at_timer += s.replaced_at_timer;
+                        totals.orders_checked += s.orders_checked;
+                        totals.in_one_order += s.in_one_order;
+                        totals.across_a_gap += s.across_a_gap;
+                        totals.orders_too_wide += s.orders_too_wide;
                         totals.early_sends += s.early_sends;
                         totals.window_crashes += s.window_crashes;
                         totals.window_deposes += s.window_deposes;
@@ -5675,12 +6293,11 @@ fn run_row(row: u8) {
                         totals.behind_unexecuted_undecided += s.behind_unexecuted_undecided;
                         totals.report_waits += s.report_waits;
                         totals.commit_dependency_refusals += s.commit_dependency_refusals;
+                        totals.held_for_execution += s.held_for_execution;
                         totals.half_initialized += s.half_initialized;
                         totals.unreported_drops += s.unreported_drops;
                         totals.unreported_drop_runs += s.unreported_drop_runs;
                         totals.bound_unreported += s.bound_unreported;
-                        totals.prefix_other_path += s.prefix_other_path;
-                        totals.prefix_same_path += s.prefix_same_path;
                     }
                     Err(e) => failures.push(e),
                 }
@@ -5695,6 +6312,18 @@ fn run_row(row: u8) {
         totals.executed > 0 && totals.campaigns > 0,
         "row {row} ran idle: {totals:?}"
     );
+    // The premises of the whole-system proof were asked of something: reports
+    // remembered a decision, and order checks and selections were read. No
+    // release build keeps what a selection was made from.
+    if cfg!(debug_assertions) {
+        assert!(
+            totals.remembered.iter().sum::<usize>() > 0
+                && totals.remembered_again > 0
+                && totals.orders_checked > totals.orders_too_wide
+                && totals.in_one_order > 0,
+            "row {row} asked nothing of its selections: {totals:?}"
+        );
+    }
     // With the fence on (`Knobs::fence`) in some run, some promise refused
     // a batch queued under a ballot left behind: the fence was reached, not
     // only configured (#314 review). Fenced by seed, about half the runs
@@ -5822,6 +6451,7 @@ fn run_row(row: u8) {
 fn answer_on_release_rows() {
     let mut failures = Vec::new();
     let (mut answered, mut again) = (0usize, 0usize);
+    let (mut remembered, mut by_leader) = (0usize, 0usize);
     for row in [1u8, 9, 14] {
         let mut knobs = row_knobs(row);
         knobs.answer_on_release = 500_000;
@@ -5831,13 +6461,28 @@ fn answer_on_release_rows() {
                     Ok(stats) => {
                         answered += stats.answered_on_release;
                         again += stats.released_again;
+                        remembered += stats.remembered_marked;
+                        by_leader += stats.remembered_by_leader;
                     }
                     Err(e) => failures.push(e),
                 }
             }
         }
     }
+    println!(
+        "answered {answered}, again {again}, remembered {remembered}, {by_leader} by the leader's own"
+    );
     assert_none_failed(&failures);
+    if cfg!(debug_assertions) {
+        assert!(
+            remembered > 0,
+            "no selection was asked of a decision that no frontend heard a vote of"
+        );
+        assert!(
+            by_leader > 0,
+            "nor of one that takes the leader's own adoption"
+        );
+    }
     assert!(answered > 0, "no command was answered on a release alone");
     assert!(again > 0, "no leader published a release again");
 }
@@ -6035,7 +6680,7 @@ fn the_two_campaign_stops_heal_when_another_donor_serves_the_record() {
     }
 }
 
-/// Seed 2135's knobs (row 10), which the holders-gone tests share: the
+/// Seed 5156's knobs (row 10), which the holders-gone tests share: the
 /// voters holding the command a campaign gave up on are destroyed when
 /// `destroy`, and the moment is only marked otherwise
 /// ([`Knobs::holders_gone`]), with task-d121's rule set to `rule`.
@@ -6055,39 +6700,38 @@ fn holders_gone_knobs(destroy: bool, rule: bool) -> Knobs {
 /// command another depends on loses its storage for good. Row 10 at
 /// three voters under task-d119's targeted schedule (acknowledgements to
 /// followers lost three times in four, no catch-up, holds, campaigns and
-/// crashes as its runs set them), seed 2135. Every voter is down, and
-/// node 2 alone holds the command in its rows, when a
+/// crashes as its runs set them), seed 5156. Every voter is down, and
+/// node 0 alone holds the command in its rows, when a
 /// campaign is given up as `Behind` on it: a selection names it as a
-/// dependency and no report holds it. With node 2's storage destroyed,
+/// dependency and no report holds it. With node 0's storage destroyed,
 /// the two voters left are restarted three times more each while healing
 /// and neither ever leads: each campaign is given up as `Behind` on the
-/// same command, which nothing can bring back. With node 2's storage
+/// same command, which nothing can bring back. With node 0's storage
 /// only marked, the same run leads again. Task-d121 reads such a
 /// dependency as undecided, and then this run leads.
 ///
-/// The seed was found before task-d120, and it ran without the wait for
-/// unread reports, which then kept its campaign waiting while every
-/// holder was down, so the moment was never reached. On this head it
-/// reaches the moment with the wait on, as the wait ships, and the wait
-/// does not lead either (lead on #336): a destroyed holder never
-/// reports, so each wait ends at its bound and the campaign is given up
-/// as before.
+/// Task-d121 found it with seed 2135. That run no longer reaches the moment
+/// since task-d139 counts an adoption durable by its own batch only, and
+/// seed 5156 reaches it either way. The wait for unread reports (task-d120)
+/// is on, as it ships, and it does not lead either (lead on #336): a
+/// destroyed holder never reports, so each wait ends at its bound and the
+/// campaign is given up as before.
 #[test]
 fn a_dependency_whose_only_holder_is_destroyed_leaves_the_domain_without_a_leader() {
     // Without the rule, whatever the environment says.
     let knobs = |destroy| holders_gone_knobs(destroy, false);
     let run =
-        |destroy| run_knobs(3, knobs(destroy), 2135, Some(false)).unwrap_or_else(|e| panic!("{e}"));
+        |destroy| run_knobs(3, knobs(destroy), 5156, Some(false)).unwrap_or_else(|e| panic!("{e}"));
     let (gone, marked) = (run(true), run(false));
     let Some(on) = gone.gone_on else {
-        panic!("seed 2135 no longer reaches a moment with every holder down: {gone:?}");
+        panic!("seed 5156 no longer reaches a moment with every holder down: {gone:?}");
     };
     assert_eq!(
         marked.gone_on,
         Some(on),
         "the control marks another command"
     );
-    assert_eq!(gone.gone, 0b100, "not node 2 alone destroyed");
+    assert_eq!(gone.gone, 0b001, "not node 0 alone destroyed");
     assert!(
         !gone.led_after_gone,
         "a voter led after {}'s only holder was destroyed",
@@ -6118,7 +6762,7 @@ fn a_dependency_whose_only_holder_is_destroyed_leaves_the_domain_without_a_leade
 }
 
 /// The same run under task-d121's rule (its acceptance: the test above
-/// flips). Node 2's storage is destroyed as before; the two voters left
+/// flips). Node 0's storage is destroyed as before; the two voters left
 /// decide the command it alone held as nothing, lead, and settle every
 /// command their own clients submitted. With the storage only marked the
 /// run leads too, and decides nothing as nothing on the marked command
@@ -6132,14 +6776,14 @@ fn a_dependency_whose_only_holder_is_destroyed_leaves_the_domain_without_a_leade
 fn a_dependency_whose_only_holder_is_destroyed_is_decided_as_nothing_and_the_survivors_lead() {
     let knobs = |destroy| holders_gone_knobs(destroy, true);
     let run =
-        |destroy| run_knobs(3, knobs(destroy), 2135, Some(false)).unwrap_or_else(|e| panic!("{e}"));
+        |destroy| run_knobs(3, knobs(destroy), 5156, Some(false)).unwrap_or_else(|e| panic!("{e}"));
     let (gone, marked) = (run(true), run(false));
     println!("destroyed: {gone:?}");
     println!("marked: {marked:?}");
     let Some(on) = gone.gone_on else {
-        panic!("seed 2135 no longer reaches a moment with every holder down: {gone:?}");
+        panic!("seed 5156 no longer reaches a moment with every holder down: {gone:?}");
     };
-    assert_eq!(gone.gone, 0b100, "not node 2 alone destroyed");
+    assert_eq!(gone.gone, 0b001, "not node 0 alone destroyed");
     assert!(
         gone.led_after_gone,
         "no voter led after {}'s only holder was destroyed",
@@ -6171,58 +6815,59 @@ fn a_dependency_whose_only_holder_is_destroyed_is_decided_as_nothing_and_the_sur
     );
 }
 
-/// Seed 2971 at five voters (task-d121's acceptance, the five-voter
+/// Seed 4410 at five voters (task-d121's acceptance, the five-voter
 /// flip): both shapes of the stall in one run. Row 10, task-d119's
 /// targeted schedule as above, no catch-up, the report wait on as it
-/// ships. Node 2 alone holds `753c`, a dependency of an entry node 0's
-/// selections carry, when node 0 gives it up as `Behind` and the knob
-/// destroys node 2. Node 2 also alone held durably the payloads of
-/// `c03a` and `cf3d`, which the other four hold at ACCEPT without them
-/// once the faults stop and every voter restarts (the payload shape).
+/// ships. When the knob destroys node 1, no report of the other four
+/// holds `c175`, a dependency of an entry they carry, nor the payloads of
+/// `2bb4`, `7f45`, `8d75` and `5a96`, which they hold at ACCEPT (the
+/// payload shape).
 ///
-/// Without the rule, node 0's campaign for b65 waits for ever as
-/// `HalfInitialized` for node 2's report, and the heal check fails it.
-/// With the rule, the four voters left decide all three as nothing, lead
-/// and settle every command their own clients submitted. With node 2
-/// only marked, the run leads either way and decides nothing as nothing.
+/// Without the rule, each campaign after that is given up as `Behind` on
+/// `c175`, and no voter leads again. With the rule, the four voters left
+/// decide all five as nothing, lead and settle every command their own
+/// clients submitted. With node 1 only marked, the run leads either way
+/// and decides nothing as nothing.
+///
+/// Seed 2971 stood here until task-d150. Its control waited for ever on a
+/// payload instead, as `HalfInitialized`. That wait is the control of
+/// `under_the_rule_an_acceptance_no_report_holds_a_payload_for_waits_the_bound_and_is_nothing`
+/// in `activation.rs`.
 #[test]
-fn seed_2971_decides_both_shapes_as_nothing_at_five_voters_and_the_survivors_lead() {
+fn seed_4410_decides_both_shapes_as_nothing_at_five_voters_and_the_survivors_lead() {
     let knobs = holders_gone_knobs;
-    let run = |destroy, rule| run_knobs_keeping(5, knobs(destroy, rule), 2971, Some(false));
     // The runs whose rows the test reads, kept whole.
     let kept = |destroy| {
-        let mut sim = Sim::new(5, knobs(destroy, true), 2971);
+        let mut sim = Sim::new(5, knobs(destroy, true), 4410);
         sim.catch_up = false;
         let stats = sim.run();
         (sim, stats)
     };
     let (ruled, gone) = kept(true);
     let Some(on) = gone.gone_on else {
-        panic!("seed 2971 no longer reaches a moment with every holder down: {gone:?}");
+        panic!("seed 4410 no longer reaches a moment with every holder down: {gone:?}");
     };
-    assert_eq!(gone.gone, 0b100, "not node 2 alone destroyed");
+    assert_eq!(gone.gone, 0b10, "not node 1 alone destroyed");
     assert!(
         gone.gone_on_nothing,
         "{} was not executed as nothing: {gone:?}",
         short(&on)
     );
     assert_eq!(
-        gone.nothing_executed,
-        3,
-        "not {} and the two payloads node 2 alone held executed as nothing: {gone:?}",
-        short(&on)
+        gone.nothing_executed, 5,
+        "not `c175` and the four payloads node 1 alone held executed as nothing: {gone:?}"
     );
     // The selection counter's positive control (Astra on #337): the
-    // selection that leads decides `753c` as a re-proposal and marks the
-    // adopted `c03a` and `cf3d`, three in all, which the zero of seeds
-    // 880 and 9857 is read against.
-    assert!(
-        gone.nothing_selected >= 3,
+    // selection that leads decides `c175` as a re-proposal and marks the
+    // four adopted entries, five in all, which the zero of seeds 3509 and
+    // 10776 is read against.
+    assert_eq!(
+        (gone.nothing_selected, gone.nothing_marked),
+        (5, 4),
         "not every selected nothing counted: {gone:?}"
     );
-    // By identity (Astra on #336): `753c`, and `c03a` and `cf3d`, whose
-    // payloads node 2 alone held, each executed as nothing at all four
-    // voters left.
+    // By identity (Astra on #336): `c175`, and the four whose payloads
+    // node 1 alone held, each executed as nothing at all four voters left.
     let nothings: Vec<CommandId> = ruled
         .executed_as_nothing
         .iter()
@@ -6233,11 +6878,11 @@ fn seed_2971_decides_both_shapes_as_nothing_at_five_voters_and_the_survivors_lea
     names.sort();
     assert_eq!(
         names,
-        ["753c", "c03a", "cf3d"],
+        ["2bb4", "5a96", "7f45", "8d75", "c175"],
         "the commands executed as nothing"
     );
     assert!(nothings.contains(&on), "{} is not among them", short(&on));
-    for i in [0usize, 1, 3, 4] {
+    for i in [0usize, 2, 3, 4] {
         for c in &nothings {
             assert!(
                 ruled.nodes[i].executed.contains(c),
@@ -6262,73 +6907,78 @@ fn seed_2971_decides_both_shapes_as_nothing_at_five_voters_and_the_survivors_lea
         gone.nothing_kept_by_drop, 0,
         "condition 5 kept the rule off a selection"
     );
-    // A voter asking node 0 for what follows the command before `c03a`
+    // A voter asking node 0 for what follows the command before `8d75`
     // (Astra on #336): the page goes on past the nothing, which it
     // carries with no payload, its nothing row and the refusal's digest,
     // and the next command's result is the one node 0 executed.
-    let c03a = nothings
+    let unpaid = nothings
         .iter()
         .copied()
-        .find(|c| short(c) == "c03a")
-        .expect("c03a");
+        .find(|c| short(c) == "8d75")
+        .expect("8d75");
     let order = &ruled.nodes[0].executed[..ruled.nodes[0].durable_executed];
     let at = order
         .iter()
-        .position(|c| *c == c03a)
-        .expect("node 0 executed c03a");
-    assert_eq!(at, 22, "c03a is not node 0's 23rd execution");
+        .position(|c| *c == unpaid)
+        .expect("node 0 executed 8d75");
+    assert_eq!(at, 15, "8d75 is not node 0's 16th execution");
     let next = order[at + 1];
-    assert_eq!(short(&next), "1037", "the command after c03a");
+    assert_eq!(short(&next), "20e0", "the command after 8d75");
     let Some(ProtocolMessage::CatchUpPage { entries, .. }) =
-        ruled.page(0, ballot(1, 0), ExecutionPosition::new(22).unwrap())
+        ruled.page(0, ballot(1, 0), ExecutionPosition::new(15).unwrap())
     else {
-        panic!("node 0 served no page after position 22");
+        panic!("node 0 served no page after position 15");
     };
-    assert!(entries.len() >= 2, "the page stops at c03a: {entries:?}");
+    assert!(entries.len() >= 2, "the page stops at 8d75: {entries:?}");
     let nothing = &entries[0];
-    assert_eq!(nothing.command, c03a);
-    assert_eq!(nothing.position.get(), 23);
-    assert!(nothing.payload.is_none(), "c03a served with a payload");
+    assert_eq!(nothing.command, unpaid);
+    assert_eq!(nothing.position.get(), 16);
+    assert!(nothing.payload.is_none(), "8d75 served with a payload");
     assert!(
         nothing
             .decided
             .as_ref()
             .is_some_and(CommandRecord::is_nothing),
-        "c03a served without its nothing row: {:?}",
+        "8d75 served without its nothing row: {:?}",
         nothing.decided
     );
-    assert_eq!(nothing.result_digest, digest_of(&nothing_response(&c03a)));
+    assert_eq!(nothing.result_digest, digest_of(&nothing_response(&unpaid)));
     let after = &entries[1];
     assert_eq!(after.command, next);
-    assert_eq!(after.position.get(), 24);
-    assert!(after.payload.is_some(), "1037 served with no payload");
+    assert_eq!(after.position.get(), 17);
+    assert!(after.payload.is_some(), "20e0 served with no payload");
     assert!(
         after.decided.as_ref().is_some_and(|d| !d.is_nothing()),
-        "1037 served without its row: {:?}",
+        "20e0 served without its row: {:?}",
         after.decided
     );
     assert_eq!(
         after.result_digest,
         digest_of(&ruled.released[&next]),
-        "1037's served result is not the one node 0 executed"
+        "20e0's served result is not the one node 0 executed"
     );
     assert_ne!(after.result_digest, digest_of(&nothing_response(&next)));
 
-    // Control: the rule off, node 2 destroyed. The campaign waits for
-    // the destroyed voter's report and never completes.
-    let (stall, off) = *run(true, false).expect_err("the run without the rule led");
+    // Control: the rule off, node 1 destroyed. Every campaign after the
+    // mark is given up as `Behind` on `c175`, and no voter leads again.
+    let off = run_knobs(5, knobs(true, false), 4410, Some(false))
+        .unwrap_or_else(|e| panic!("the run without the rule failed: {e}"));
+    assert_eq!(off.gone, 0b10, "the control destroyed another voter");
     assert!(
-        stall.contains("did not complete"),
-        "the run without the rule failed otherwise: {stall}"
+        off.gone_on.is_some_and(|c| short(&c) == "c175"),
+        "the control marks another command: {off:?}"
     );
-    assert_eq!(off.gone_on, Some(on), "the control marks another command");
     assert!(
         !off.led_after_gone,
         "the run without the rule led after the mark"
     );
+    assert!(
+        off.behind_after_gone > 0 && off.behind_after_gone == off.behind_after_gone_on_it,
+        "the control gave up on another command: {off:?}"
+    );
 
-    // Control: node 2 only marked. The run leads with the rule, decides
-    // nothing as nothing, and every voter executes the three with their
+    // Control: node 1 only marked. The run leads with the rule, decides
+    // nothing as nothing, and every voter executes the five with their
     // payloads.
     let (kept_all, marked) = kept(false);
     for c in &nothings {
@@ -6367,7 +7017,7 @@ fn seed_2971_decides_both_shapes_as_nothing_at_five_voters_and_the_survivors_lea
 }
 
 /// The selection counter's carry-only control (Astra on #337): in seed
-/// 3212 (row 10, five voters, seed 2971's knobs), the two nothings the
+/// 3212 (row 10, five voters, seed 4410's knobs), the two nothings the
 /// voters left execute are decided by a selection that never leads. The
 /// selection that then leads carries them as marked entries without
 /// deciding them, so it counts them as carried and selects none. Counted
@@ -6649,6 +7299,15 @@ fn row_1_fails_when_reports_hide_counted_payloads() {
         found.as_deref().is_some_and(|f| f.contains("left out")),
         "no seed of row 1 failed the converse of oracle 9 with payloads hidden: {found:?}"
     );
+    // Nor do such reports remember what was decided fast (task-d142).
+    if cfg!(debug_assertions) {
+        let found = first_failure_with(3, knobs, "don't remember");
+        println!("row 1 with pre-acceptances' payloads hidden: {found:?}");
+        assert!(
+            found.is_some(),
+            "every report met `H(reports)` with payloads hidden"
+        );
+    }
 }
 
 /// The first seed at which `knobs` fail, at `n` voters, with the failure.
@@ -6829,6 +7488,16 @@ fn one_seed_from_the_environment() {
         Ok(_) => knobs = knobs.with_early(),
         Err(_) => {}
     }
+    // `PROTOCOL_SIM_SCALE=commands,steps` shortens the run, as a model
+    // trace check takes it (task-d135).
+    if let Ok(scale) = std::env::var("PROTOCOL_SIM_SCALE") {
+        let s: Vec<u32> = scale
+            .split(',')
+            .map(|x| x.trim().parse().unwrap())
+            .collect();
+        knobs.commands = u64::from(s[0]);
+        knobs.steps = s[1];
+    }
     let stats = Sim::new(v[1] as u8, knobs, v[2]).run();
     println!("{stats:?}");
 }
@@ -6933,6 +7602,7 @@ fn seeds_from_the_environment() {
                 totals.behind_unexecuted_undecided += s.behind_unexecuted_undecided;
                 totals.report_waits += s.report_waits;
                 totals.commit_dependency_refusals += s.commit_dependency_refusals;
+                totals.held_for_execution += s.held_for_execution;
                 totals.half_initialized += s.half_initialized;
                 totals.unreported_drops += s.unreported_drops;
                 totals.unreported_drop_runs += s.unreported_drop_runs;
@@ -6961,7 +7631,7 @@ fn seeds_from_the_environment() {
         "row {row} at {n} voters, seeds {}..{}: behind {} (on a command no voter executed {}; \
          with an undecided drop {}, of those on a command no voter executed {}), \
          report waits {}, refused on a COMMIT entry's re-proposed dependency {}, \
-         half-initialized {}, unreported drops {} in {} runs, bound past an unreported dependency held decided {}, \
+         Syncs held behind an execution {}, half-initialized {}, unreported drops {} in {} runs, bound past an unreported dependency held decided {}, \
          fenced {}, selected as nothing {} (carried {}), executed as nothing {}, \
          kept off the rule by a drop {}, failed {}",
         v[2],
@@ -6972,6 +7642,7 @@ fn seeds_from_the_environment() {
         totals.behind_unexecuted_undecided,
         totals.report_waits,
         totals.commit_dependency_refusals,
+        totals.held_for_execution,
         totals.half_initialized,
         totals.unreported_drops,
         totals.unreported_drop_runs,
@@ -7041,15 +7712,16 @@ fn row_21_fails_a_commands_vote_and_adoption_batches_in_order() {
 /// must be the one the puller computes for itself.
 ///
 /// With a donor whose page reads the order with the nothings in it, as
-/// it did before `c289ee61`, seeds 254, 681 and 1099 fail here as a
-/// catch-up divergence: of seeds 0 to 1,499, these three alone. Seeds 681
-/// and 1099 pull a nothing in the page, and 254 pulls only the commands
-/// after one. Seeds 702 and 942, which first showed it, no longer reach
-/// the mark since a donor that can show no command sends no page, as
-/// `coordd`'s doesn't (Astra on #336).
+/// it did before `c289ee61`, seeds 681, 702 and 1099 fail here as a
+/// catch-up divergence: of the seeds 0 to 1,499 that destroy node 0, these
+/// three alone. Each pulls a nothing in a page. Seed 942, which first
+/// showed it with 702, no longer reaches the mark since a donor that can
+/// show no command sends no page, as `coordd`'s doesn't (Astra on #336),
+/// and 254 since a follower casts no fast vote before its whole Sync is
+/// installed (task-d150).
 #[test]
 fn a_voter_catching_up_past_a_nothing_reads_the_order_its_donor_executed() {
-    for seed in [254, 681, 1099] {
+    for seed in [681, 702, 1099] {
         let stats = run_knobs(3, holders_gone_knobs(true, true), seed, Some(true))
             .unwrap_or_else(|e| panic!("{e}"));
         assert_eq!(stats.gone, 0b1, "seed {seed}: {stats:?}");
@@ -7236,58 +7908,28 @@ fn seeds_755_and_704_bind_a_superseded_selection_under_the_rule() {
     }
 }
 
-/// Seeds 19/5/928 (every acknowledgement to a follower lost) and
-/// 23/5/558, without catch-up and without the rule (testing on #312): the
-/// same superseded bind, under either fence. Each fails the oracle at
-/// selection time on the carry before this check, and passes every other
-/// oracle with it.
+/// Seed 19/5/928 (every acknowledgement to a follower lost), without
+/// catch-up and without the rule (testing on #312): the same superseded
+/// bind, under either fence. It fails the oracle at selection time on the
+/// carry before this check, and passes every other oracle with it. The
+/// payload wait holds the bind of b2/0 past b3/1's decision.
+///
+/// Seed 23/5/558 stood beside it until task-d150: there node 3's own
+/// durable write held the bind of b17/3 past b18/0's decision of `1083`
+/// (traced). With task-d150's rule no seed of row 23 up to 18,000 reaches
+/// that. The oracle passes both over by the one count of promises
+/// (`Sim::superseded`), which the next test asks.
 #[test]
-fn seeds_928_and_558_bind_a_superseded_selection_without_the_rule() {
-    let runs = [
-        (19, 928, 1_000_000),
-        (23, 558, Knobs::row(23).peer_ack_loss),
-    ];
-    for (row, seed, peer_ack_loss) in runs {
-        for fence in [Fence::Off, Fence::On] {
-            let knobs = Knobs {
-                decide_nothing: Some(false),
-                peer_ack_loss,
-                fence,
-                ..Knobs::row(row)
-            };
-            let stats = run_knobs(5, knobs, seed, Some(false)).unwrap();
-            assert!(
-                stats.superseded_binds > 0,
-                "seed {seed}, {fence:?}: {stats:?}"
-            );
-        }
-    }
-}
-
-/// Seed 19/3/2427 (half the acknowledgements to a follower lost, catch-up
-/// off, fence off; the 6,000-seed sweep of row 19 on #312): node 0 binds
-/// b14/0 from reports that predate b17/2's decision of a command it
-/// re-proposes. Its payload wait ends at step 1417, and its Sync reaches
-/// node 1 at step 1440, but its own write of the selection is durable only at
-/// step 1599, after b17/2 has decided the command (node 2 executes it at
-/// step 1591): the durable write, not the payload wait, holds the bind
-/// (traced with the rule off). Without this check the oracle fails it at selection time
-/// ("node 0 bound b14/0 re-proposing 8ffb, decided after [34c5,3a38]
-/// (executed by node 2 at 15)"), with the rule off and on. With it, the
-/// bind is counted as superseded and the run passes every other oracle
-/// and heals.
-#[test]
-fn seed_2427_binds_a_superseded_selection_with_the_rule_off_or_on() {
-    for rule in [false, true] {
+fn seed_928_binds_a_superseded_selection_without_the_rule() {
+    for fence in [Fence::Off, Fence::On] {
         let knobs = Knobs {
-            decide_nothing: Some(rule),
-            peer_ack_loss: 500_000,
-            fence: Fence::Off,
+            decide_nothing: Some(false),
+            peer_ack_loss: 1_000_000,
+            fence,
             ..Knobs::row(19)
         };
-        let stats = run_knobs(3, knobs, 2427, Some(false)).unwrap();
-        assert!(stats.superseded_binds > 0, "rule {rule}: {stats:?}");
-        assert!(stats.healed, "rule {rule}: {stats:?}");
+        let stats = run_knobs(5, knobs, 928, Some(false)).unwrap();
+        assert!(stats.superseded_binds > 0, "{fence:?}: {stats:?}");
     }
 }
 
@@ -7356,7 +7998,7 @@ fn a_selection_is_superseded_only_by_a_quorum_of_durable_later_promises() {
     );
 }
 
-/// Seeds 880 and 9857 (row 10, three voters, task-d119's targeted
+/// Seeds 3509 and 10776 (row 10, three voters, task-d119's targeted
 /// schedule, no catch-up): without the rule each gives a campaign up as
 /// `Behind` on a command no voter executed. With the rule neither gives
 /// up, and neither decides a nothing (lead on #336): where its selection
@@ -7364,7 +8006,7 @@ fn a_selection_is_superseded_only_by_a_quorum_of_durable_later_promises() {
 /// task-d120's bound for the payload's holders, and the command commits
 /// with its payload. No selection that leads decides a nothing.
 #[test]
-fn seeds_880_and_9857_lead_under_the_rule_where_they_gave_up_as_behind() {
+fn seeds_3509_and_10776_lead_under_the_rule_where_they_gave_up_as_behind() {
     let knobs = |rule: bool| Knobs {
         peer_ack_loss: 750_000,
         hold: 160_000,
@@ -7373,7 +8015,7 @@ fn seeds_880_and_9857_lead_under_the_rule_where_they_gave_up_as_behind() {
         decide_nothing: Some(rule),
         ..Knobs::row(10)
     };
-    for seed in [880, 9857] {
+    for seed in [3509, 10776] {
         let ruled = run_knobs(3, knobs(true), seed, Some(false)).unwrap();
         assert_eq!(ruled.behind, 0, "seed {seed}: {ruled:?}");
         assert!(ruled.healed, "seed {seed}: {ruled:?}");
@@ -7385,4 +8027,169 @@ fn seeds_880_and_9857_lead_under_the_rule_where_they_gave_up_as_behind() {
         assert!(off.behind_unexecuted > 0, "seed {seed}: {off:?}");
         assert_eq!(off.nothing_executed, 0, "seed {seed}: {off:?}");
     }
+}
+
+/// Under task-d121's rule a selection that waits for a payload is made again,
+/// once the last report arrives or once the wait for it ends. The premises of
+/// the whole-system proof are asked of the one that takes its place too, both
+/// ways (Astra on #463).
+#[cfg(debug_assertions)]
+#[test]
+fn a_selection_made_again_is_held_to_the_premises_too() {
+    let mut failures = Vec::new();
+    let (mut replaced, mut at_timer) = (0usize, 0usize);
+    for row in [2u8, 17] {
+        let knobs = Knobs {
+            decide_nothing: Some(true),
+            ..row_knobs(row)
+        };
+        for n in [3u8, 5] {
+            for seed in 0..seeds() {
+                match run_knobs(n, knobs, seed, None) {
+                    Ok(stats) => {
+                        replaced += stats.replaced;
+                        at_timer += stats.replaced_at_timer;
+                    }
+                    Err(e) => failures.push(e),
+                }
+            }
+        }
+    }
+    println!("made again {replaced}, of them as the wait ended {at_timer}");
+    assert_none_failed(&failures);
+    assert!(at_timer > 0, "none was made again as the wait ended");
+    assert!(
+        replaced > at_timer,
+        "none was made again as a report arrived"
+    );
+}
+
+/// A leader's proposal can be durable before its acceptance (task-d89): only
+/// the batch that has the acceptance counts as its adoption.
+#[test]
+fn a_leaders_adoption_counts_once_its_acceptance_is_durable() {
+    let mut sim = Sim::new(3, Knobs::row(1), 1);
+    let b = ballot(0, 0);
+    let (c, on) = (
+        CommandId(Digest32([0x6c; 32])),
+        CommandId(Digest32([0x6d; 32])),
+    );
+    let facts = Digest32([0x01; 32]);
+    let record = |phase| {
+        let record = CommandRecord {
+            phase,
+            deps: vec![on],
+            keys: Vec::new(),
+            payload: Some(facts),
+            paths: Vec::new(),
+            synced_seq: None,
+            path: Digest32([0x02; 32]),
+        };
+        coord_consensus::dependency_update(b.epoch, &c, &record).unwrap()
+    };
+    let proposal = coord_consensus::ProposalRecordV1 {
+        ballot: b,
+        seqnum: 1,
+        deps: vec![on],
+        path: Digest32([0x02; 32]),
+    };
+    let proposed = coord_consensus::proposal_update(b.epoch, &c, &proposal).unwrap();
+    let batches = [
+        vec![record(Phase::PreAccept), proposed],
+        vec![record(Phase::Accept)],
+    ];
+    let votes = |sim: &Sim| {
+        let set = sim.votes_cast.get(&(0, r(0), c, facts));
+        set.map(|set| (set.proposal().is_some(), set.adopted_by(&r(0))))
+    };
+    let expected = [Some((true, false)), Some((true, true))];
+    for (k, updates) in batches.into_iter().enumerate() {
+        let before = votes(&sim);
+        let barrier = BarrierId {
+            node_generation: ReplicaIncarnation::new(1).unwrap(),
+            boot_id: BootId([9; 16]),
+            sequence: k as u64 + 1,
+        };
+        sim.handle(
+            0,
+            vec![Effect::Persist(coord_core::effect::PersistBatch {
+                barrier,
+                base: None,
+                updates,
+            })],
+        );
+        assert_eq!(votes(&sim), before, "batch {k} is only submitted");
+        while !sim.nodes[0].journal.is_empty() {
+            sim.complete(0);
+        }
+        assert_eq!(votes(&sim), expected[k], "batch {k} is durable");
+    }
+}
+
+/// What `in_one_order` asks: a chain fits, with a command proposed again
+/// anywhere in it, and two entries that neither waits on the other don't.
+#[test]
+fn a_selection_fits_in_one_order_only_as_a_chain() {
+    let c = |i: u8| CommandId(Digest32([i; 32]));
+    let selects = |entries: &[(u8, &[u8])], again: &[u8]| {
+        let entry = |(i, deps): &(u8, &[u8])| SyncEntry {
+            command: c(*i),
+            phase: coord_consensus::Phase::Accept,
+            deps: deps.iter().map(|d| c(*d)).collect(),
+            path: Digest32([0; 32]),
+            paths: Vec::new(),
+            seqnum: 0,
+            admission: None,
+        };
+        SyncDecision {
+            ballot: ballot(2, 1),
+            source_ballot: ballot(1, 0),
+            entries: entries.iter().map(|e| (c(e.0), entry(e))).collect(),
+            reproposed: again.iter().map(|i| c(*i)).collect(),
+            counted: BTreeMap::new(),
+            nothing: BTreeSet::new(),
+        }
+    };
+    let fits = |entries: &[(u8, &[u8])], again: &[u8], executed: &[u8]| {
+        let decision = selects(entries, again);
+        // Each after the one before it.
+        let after: Vec<BTreeSet<CommandId>> = (0..executed.len())
+            .map(|k| executed[..k].last().map(|i| c(*i)).into_iter().collect())
+            .collect();
+        let ran: Vec<_> = executed.iter().map(|i| c(*i)).zip(&after).collect();
+        in_one_order(&decision, &ran)
+    };
+    // What it executed is in one order itself, each command once.
+    let none = |ran: &[(u8, &[u8])]| {
+        let deps: Vec<BTreeSet<CommandId>> = ran
+            .iter()
+            .map(|(_, deps)| deps.iter().map(|d| c(*d)).collect())
+            .collect();
+        let ran: Vec<_> = ran.iter().map(|(i, _)| c(*i)).zip(&deps).collect();
+        in_one_order(&selects(&[], &[]), &ran)
+    };
+    assert!(none(&[(8, &[]), (9, &[8])]));
+    assert!(!none(&[(8, &[9]), (9, &[8])]));
+    assert!(!none(&[(8, &[]), (9, &[])]));
+    assert!(!none(&[(8, &[]), (9, &[8]), (8, &[9])]));
+    assert!(fits(&[], &[], &[]));
+    assert!(fits(&[(1, &[9]), (2, &[1]), (3, &[2])], &[], &[9]));
+    assert!(fits(&[(1, &[9]), (2, &[1, 5]), (3, &[2])], &[5], &[9]));
+    // After a gap, whichever is next has to follow it alone.
+    assert!(fits(&[(1, &[5]), (2, &[6])], &[5, 6], &[]));
+    assert!(!fits(&[(1, &[5]), (2, &[5])], &[5], &[]));
+    // Side by side, one after the other but not directly, and in a cycle.
+    assert!(!fits(&[(1, &[9]), (2, &[9])], &[], &[9]));
+    assert!(!fits(&[(1, &[9]), (2, &[1]), (3, &[1])], &[], &[9]));
+    assert!(!fits(&[(1, &[2]), (2, &[1])], &[], &[]));
+    // The first goes on from the last that the candidate executed.
+    assert!(fits(&[(1, &[8, 9])], &[], &[8, 9]));
+    assert!(!fits(&[(1, &[])], &[], &[9]));
+    assert!(!fits(&[(1, &[8])], &[], &[8, 9]));
+    assert!(fits(&[(1, &[5])], &[5], &[9]));
+    // An entry of what the candidate executed is what it executed.
+    assert!(fits(&[(9, &[8]), (1, &[9])], &[], &[8, 9]));
+    assert!(!fits(&[(9, &[])], &[], &[8, 9]));
+    // What is neither carried, executed nor proposed again leaves a gap.
+    assert!(!fits(&[(1, &[7])], &[], &[]));
 }

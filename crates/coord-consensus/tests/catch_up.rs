@@ -2745,7 +2745,23 @@ fn a_pulled_nothing_installs_without_a_payload_on_its_decided_record_only() {
         .as_mut()
         .expect("the donor's record")
         .payload = Some(coord_consensus::NOTHING_ADMISSION);
+    // New here: installed decided, it is none this replica pre-accepted, so
+    // no key's path log takes it, before it executes as after (task-d67).
+    let head = |cluster: &Cluster| {
+        cluster
+            .follower(4)
+            .table()
+            .path_head(coord_consensus::CONSERVATIVE_KEY)
+    };
+    assert!(cluster.follower(4).table().record(&first).is_none());
+    let local = head(&cluster);
     cluster.deliver_page(4, 0, &page);
+    assert_eq!(
+        cluster.follower(4).table().phase_of(&first),
+        Some(Phase::Commit),
+        "installed, and not executed yet"
+    );
+    assert_eq!(head(&cluster), local, "a path log took a pulled nothing");
     cluster.settle();
     let f = cluster.follower(4);
     assert!(

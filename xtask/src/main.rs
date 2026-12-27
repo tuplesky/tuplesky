@@ -51,6 +51,18 @@ enum Cmd {
         /// Ignore npm tools (mermaid-cli), which only the documentation job needs.
         #[arg(long)]
         skip_npm: bool,
+        /// Check the model checkers (`group = "models"`, task-d134) instead
+        /// of the other tools.
+        #[arg(long, conflicts_with = "proofs")]
+        models: bool,
+        /// Check the proof tools (`group = "proofs"`, task-d137) instead
+        /// of the other tools.
+        #[arg(long)]
+        proofs: bool,
+        /// Check Kani (`group = "kani"`, task-d136) instead of the other
+        /// tools.
+        #[arg(long, conflicts_with_all = ["models", "proofs"])]
+        kani: bool,
     },
     /// Markdown link, task-graph and Mermaid checks; `--render` renders every diagram.
     CheckDocs {
@@ -120,7 +132,21 @@ fn run_cli() -> Result<()> {
         Cmd::Lint => lint(&root),
         Cmd::Test { extended } => test(&root, extended),
         Cmd::CheckDeps { offline } => deps::check(&root, offline),
-        Cmd::CheckTools { install, skip_npm } => tools::check(&root, install, skip_npm),
+        Cmd::CheckTools {
+            install,
+            skip_npm,
+            models,
+            proofs,
+            kani,
+        } => {
+            let group = match (models, proofs, kani) {
+                (true, _, _) => Some("models"),
+                (_, true, _) => Some("proofs"),
+                (_, _, true) => Some("kani"),
+                _ => None,
+            };
+            tools::check(&root, install, skip_npm, group)
+        }
         Cmd::CheckDocs { render } => check_docs(&root, render),
         Cmd::CheckCi => check_ci(&root),
         Cmd::Msrv => msrv(&root),

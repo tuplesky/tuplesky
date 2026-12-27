@@ -170,7 +170,13 @@ impl Node {
                 .view()
                 .scan_page(Collection::ProtocolV1.id(), &request)
                 .unwrap();
-            for row in &page.rows {
+            // Each key's tails' rows and their mark (task-d116) are the
+            // map's own, not obligations this test journals.
+            for row in page
+                .rows
+                .iter()
+                .filter(|row| !coord_storage::tails::in_region(&row.key))
+            {
                 out.push((row.key.clone(), row.value.clone()));
             }
             if page.exhausted {

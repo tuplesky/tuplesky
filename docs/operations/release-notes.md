@@ -3,9 +3,173 @@
 What an operator should know about a build before running it. The
 newest entry comes first.
 
+## After alpha-rc1: no fast vote before a voter has its leader's whole selection
+
+task-d150. A follower that has yet to install part of a new leader's Sync
+no longer acknowledges commands as fast. In a rare history of several
+changes of leader in a row, at five voters, such an acknowledgement could
+decide a command that the next change of leader then ordered otherwise.
+
+- **Upgrading.** Nothing to do. The history needs one voter of an earlier
+  build, so the case is closed only once every voter runs this one.
+- **What it costs.** Shortly after a change of leader, commands take the
+  slow path at a follower that waits for something the new leader
+  selected. The fast path resumes once it has that.
+
+## After alpha-rc1: survivors lead after losing a forgotten command's executors
+
+task-d147. A voter no longer installs a new leader's Sync that carries a
+command at COMMIT after one it leaves out, while that voter hasn't
+executed the one left out. It keeps the ballot it is synchronized at,
+asks for catch-up at once, and installs the Sync once catch-up has
+brought it there. In the shape #312 found (seed 19/3/507), where the
+only voter that executed such a command is then lost for good, the
+others no longer refuse every campaign: they lead, and carry the
+command as it was decided.
+
+- **Upgrading.** Nothing to do, but the stall is removed only once every
+  surviving voter runs this build. A voter of an earlier build installs
+  such a Sync as before, and one installed before the upgrade stays
+  installed; task-d125's check still refuses what follows, so no command
+  is decided twice either way.
+- **Entries not known to be decided too (task-d149).** A voter of this
+  build also waits where the Sync carries a command at ACCEPT after one it
+  leaves out and doesn't propose again. A voter of an earlier build still
+  installs such a Sync, and upgrading leaves one installed before in place.
+  task-d125's check doesn't refuse what may follow there: it lets a new
+  leader propose again what only an entry at ACCEPT waits on. No run is
+  known in which such a command is decided twice.
+- **What it costs.** A follower behind installs nothing of a new ballot
+  until catch-up brings it level with what the Sync depends on. A new
+  leader whose followers are all behind waits for one of them to catch
+  up before it has a majority.
+- **What to watch.** `Follower::syncs_held_for_execution` counts the
+  Syncs held; it is in memory only. A held Sync shows as a voter behind
+  that asks for catch-up.
+- **Still a limit.** Other shapes of a decided command whose executors
+  are all lost (alpha limit 1) stay as stated: the model and the tests
+  check the survivors lead only in seed 507's shape.
+
+## After alpha-rc1: a restart reads only what the voter keeps
+
+The second step of task-d116. A restarted voter used to read every
+command it ever executed, with its decided record and its payload, build
+them into the follower and forget nearly all of it. It now reads the
+commands not executed, the last `command_table_capacity` it executed,
+each key's latest commands from the recovery map, and every executed
+identity. What still grows with history is the identities' read and
+restore.
+
+- **Upgrading.** Nothing to do. A boot whose kept tails are stale (the
+  first boot after a decided record was deleted or rewritten into a later
+  epoch, until the attach rebuilds them) reads every decided record once,
+  as before.
+- **What stays bounded.** The records the read hands to the follower, not
+  the rows it reads to find them. The recent window is found by reading
+  `decided_v1` down from the top, past the records of other epochs: where
+  most of the history was rewritten into a later epoch, that read can go
+  through all of `decided_v1`, as before this step.
+- **What to watch.** The `boot` line adds `protocol_read_ms`,
+  `protocol_read_rss_mib`, `follower_ms`, `follower_rss_mib` and
+  `restore_tails` (the keys' latest commands below the recent window that
+  the read handed over). The `recovered` line adds `tails=`.
+- **Fixed on the way.** A restarted follower could hold a decided nothing
+  as still lacking its payload when the command's record was gone and it
+  was among the recent window, and ask peers for a payload that doesn't
+  exist (a debug assertion caught it in a test). And a restart that
+  resumed a Sync naming a command executed below the recent window held it
+  as not yet installed, and asked peers for its payload for good, since
+  the read now leaves that command's record out (review of this step).
+
+## After alpha-rc1: each key's latest commands are kept for the restart
+
+The first step of a restart that reads only what it keeps (task-d116).
+Each key's latest executed commands, the ones a restarted voter resumes
+the key's path log from, are now kept in the recovery map as their
+records move, and carried by the local image. The second step, above,
+reads them at a restart.
+
+- **Upgrading.** The first boot on this build rebuilds them from the
+  decided records it already holds: no wipe, and no format change. It
+  takes about one read of every decided record.
+- **Afterwards.** A later change to a decided record that they can't
+  follow (a rewrite into a later epoch, which a membership change makes,
+  or a delete) makes the next boot rebuild them again.
+- **Rolling back and upgrading again.** An earlier build carries them
+  without keeping them. The first boot back on this build finds that the
+  image or the store was written past them and rebuilds them.
+- **How often.** Each of these rebuilds is kept by the next checkpoint
+  the node publishes. Until then, every restart from the same checkpoint
+  reads the decided records again.
+- **What to watch.** The `boot` line shows `tails_rebuild_ms` and
+  `tails_rebuilt` (rows) only on a boot that rebuilt them. A store whose
+  decided records don't decode, or a kept tail with no record, stops the
+  node as a corrupt store, as any other storage failure does.
+
+## After alpha-rc1: a client that stops reading no longer stalls the domain
+
+Alpha's limit "clients are trusted" is gone (#312 finding 2). A bound
+client that stopped reading its connection used to stall the domain
+loop, and with it the voter's writes, votes and elections, for about
+10 s for each frame it blocked.
+
+- **Watch output is written off the domain loop.** Each live watch has
+  a worker that writes its frames. The loop hands a worker one batch at
+  a time and doesn't pump a watch whose worker is still writing: what
+  the watch is owed waits in its hub queue, which closes it as a slow
+  consumer when it overflows. A watch whose write fails ends, and the
+  client resumes from the last revision it received.
+- **Answers are written off the loop too.** An answer the loop decides
+  on the spot, such as a refusal, a binding's acknowledgement or a
+  retained result, now goes to the shared writer that writes released
+  results, which polls each answer on its own.
+- **One deadline per frame.** A frame's wait for room under the send
+  budgets now counts against its frame deadline (10 s by default),
+  together with its write and, for an answer, the client's
+  acknowledgement of it. An answer still unacknowledged at the deadline
+  is reset, and so is a stream whose frame fails or misses its deadline
+  partway, so the client reads a failure rather than a truncated frame
+  and a normal end. A frame waiting for room stops waiting at once when
+  the client stops its stream or the connection closes.
+- **What a slow client still costs.** Its own watches and answers wait
+  up to one deadline per frame, and while they wait they hold their
+  bytes of the send budgets. A client that keeps many frames waiting can
+  still slow other clients' answers on the same node, up to one deadline
+  each. The transport's budgets bound the bytes a node holds, not each
+  client's share of them.
+
+## After alpha-rc1: a compaction deletes the versions below its floor
+
+A `Compact` used to raise the retention floor and delete nothing, so
+every key version stayed on disk and in the key index, and every boot
+read them all. Each node now collects below the floor in the background
+(task-d114).
+
+- **How.** The node's domain loop plans at most one bounded batch a
+  turn: up to 1,024 rows deleted and 4,096 revisions read. The batch
+  rides the projection's next commit that carries records, after them, in
+  the same transaction, and never makes a commit of its own. A domain
+  that writes nothing collects nothing until it writes again.
+- **What stays.** Each key's newest version at or below the floor, and
+  everything above it. A read at or above the floor answers as before. A
+  read below it is refused as compacted, as before.
+- **After a crash.** A batch is kept whole or not at all, with the
+  commit it rode. A lost batch is planned again from the cursors the
+  projection holds. A storage failure stops the node, as before.
+- **Upgrading.** A node from alpha-rc1 collects below the floor its
+  domain already has, a batch a turn, starting at its first boot.
+- **What to watch.** The `gc` block of the metrics line. `done` is the
+  floor under which the last pass found nothing left to delete, with no
+  batch out: collection is complete through it (zero until a pass has
+  found that since the boot). `batches` and `rows_deleted` count batches
+  when they are queued, and on a quiet domain a batch waits for the next
+  record, so a flat `batches` only means no further batch was queued.
+  `collected`, the floor of the newest batch the key index has taken, is
+  not progress either: the first batch under a new floor sets it.
+
 ## After alpha-rc1: a voter asks for catch-up until a donor answers
 
-Alpha limit 11 is answered (#312 finding 3, #390, task-d146).
+Alpha limit 10 is answered (#312 finding 3, #390, task-d146).
 
 - **A donor says when it has nothing.** A voter asked for executed
   history past its own frontier answers with its frontier and no
@@ -49,7 +213,7 @@ Alpha limit 11 is answered (#312 finding 3, #390, task-d146).
 A range read loads only the rows its page returns and counts the rest
 without loading them (#390). Alpha refused any read of a range holding
 more than 10,000 live keys as "view too large", whatever its page size,
-and a count-only read the same way (alpha limit 13, found by T5's
+and a count-only read the same way (alpha limit 12, found by T5's
 Kubernetes certification, #394). So with more than 10,000 objects of
 one type, Kubernetes could not list or re-list that type through the
 edge.
@@ -126,15 +290,30 @@ bytes, not only by count (#312 finding 5).
   up to 1,024 a lane, were counted by number alone. A frame delivered on
   a connection this node dialed is still counted by number, since its
   caller may be waiting for an answer on that connection.
+- **A write cut short.** A frame whose write misses its deadline now
+  resets its stream. Before, the stream ended normally inside the frame,
+  and the receiving node closed the whole connection for the truncated
+  frame.
 - **What is left.** A watch frame's budget is still given back once
   QUIC has taken it, so the bytes QUIC holds unacknowledged are bounded
   by each connection's send window (16 MiB on the watch and bulk lanes)
   times the open connections. A frame sent to several voters is still
-  copied once for each of them, and each copy is counted.
+  copied once for each of them, and each copy is counted. The receive
+  budget and a connection's flow-control window can wait on each other:
+  a frame takes its share from its header on, and with the budget full,
+  a connection's window can fill with the bytes of frames still waiting
+  for a share, so a frame holding one cannot get the rest of its bytes.
+  The frame deadline (10 s) then ends the wait and closes that
+  connection. The wait can come whenever frames waiting for receive
+  credit fill a connection's window. The 64 MiB budget is shared by
+  every connection's readers and includes the control lane's 2 MiB
+  reserve, so the credit left for one connection can be far less, and
+  no total of frames under way is safe.
 
 ## After alpha-rc1: a caller proves its address before it takes a place
 
-Alpha limit 12 is answered (the owner's ruling, 2026-12-13, #390).
+Alpha's limit on a flood of connections without a client certificate
+is answered (the owner's ruling, 2026-12-13, #390).
 
 - **QUIC Retry.** Every endpoint, on both planes, answers a connection
   attempt whose address is not yet validated with a QUIC Retry, which
@@ -239,7 +418,8 @@ These are the limits alpha ships with. Each has its own entry below.
    decided twice. Once such a voter is back, restart any voter that
    gave its campaign up as `Behind`: it doesn't campaign again for the
    rest of its boot. See "a decided command whose executors are all
-   lost".
+   lost". After alpha-rc1, task-d147 removes the stall in the shape
+   the simulator found, once every surviving voter runs it.
 2. **The same command, named only by an acceptance committed nowhere.**
    If every voter that held it committed has executed and forgotten it,
    and only an acceptance at its source ballot still names it, a later
@@ -256,32 +436,30 @@ These are the limits alpha ships with. Each has its own entry below.
    default, the same for every voter) has passed since it last confirmed
    it, so a revocation it hasn't seen can take that long to reach it. A
    host resumed from suspend answers for what was left of one allowance.
-   Past it the frontend refuses binds and holds output. See "a voter's
-   policy is bounded in staleness".
-5. **Clients are trusted.** An authenticated client that stops reading
-   can stall the domain loop for about 10 s for each frame it blocks. An
-   abusive authenticated client is out of alpha's scope. Connections
-   without a client certificate are bounded before they bind. See
-   "clients are trusted".
-6. **History grows without bound.** Nothing reclaims executed history,
+   Past it the frontend refuses binds and holds output. A result kept
+   from an earlier request (a retry or a resolve) and a watch's replay
+   of history wait instead for a confirmation asked after the caller's
+   request, so only binds and live output have the 5 s bound (#390,
+   task-d145). See "a voter's policy is bounded in staleness".
+5. **History grows without bound.** Nothing reclaims executed history,
    on disk, in memory or at boot. See "history grows without bound".
-7. **Restore every voter from the same backup.** A voter restored alone,
+6. **Restore every voter from the same backup.** A voter restored alone,
    or from an older copy, isn't supported, and nothing catches one
    restored from an older copy. A successor's genesis names the backup
    it restores, so `coordd init` refuses to make a voter under it
    (task-d144). See "restore every voter".
-8. **After a payload is lost with every voter that held it, the domain
+7. **After a payload is lost with every voter that held it, the domain
    can stay without a leader.** Where a selection's order check couldn't
    read the order, the rule that decides such a command as nothing stays
    off, and if every selection meets that case, no voter leads until the
    lost storage, or every voter, is restored. See "a command whose
    payload is lost with its holders".
-9. **Durability.** Acknowledged writes survive process crashes and modeled power loss (fsync semantics, tested with fault-injecting storage under the journal and the projection, #210–#212). Not validated with real power cuts, lying storage devices or on-disk bit rot. Damage found in the journal at recovery is refused rather than repaired, and the node recovers from its peers. The projection is derived from the journal: a last projection commit that fails its checksums is rolled back, reported and replayed from the journal; an unreadable projection is rebuilt from the node's own baseline and journal under `replay` (the default after alpha-rc1), and refused under `strict` (alpha's default). No background scrubbing.
+8. **Durability.** Acknowledged writes survive process crashes and modeled power loss (fsync semantics, tested with fault-injecting storage under the journal and the projection, #210–#212). Not validated with real power cuts, lying storage devices or on-disk bit rot. Damage found in the journal at recovery is refused rather than repaired, and the node recovers from its peers. The projection is derived from the journal: a last projection commit that fails its checksums is rolled back, reported and replayed from the journal; an unreadable projection is rebuilt from the node's own baseline and journal under `replay` (the default after alpha-rc1), and refused under `strict` (alpha's default). No background scrubbing.
    See [Alpha: durability](#alpha-durability).
-10. **No rolling upgrade from a build before #320.** Stop every voter,
-    then start them all on the new build. See "a voter's policy is
-    bounded in staleness".
-11. **A restarted voter that holds no work, and whose catch-up asks all
+9. **No rolling upgrade from a build before #320.** Stop every voter,
+   then start them all on the new build. See "a voter's policy is
+   bounded in staleness".
+10. **A restarted voter that holds no work, and whose catch-up asks all
     go unanswered, waits for traffic.** After it starts it asks the
     leader twice, then each other voter in turn, a second apart. If that
     whole round brings no page, no donor has said it holds more, and the
@@ -291,7 +469,7 @@ These are the limits alpha ships with. Each has its own entry below.
     See "a restarted voter's catch-up". Builds after alpha-rc1 ask until
     a donor answers, and ask again when a link comes back; see "a voter
     asks for catch-up until a donor answers".
-12. **A flood of connections without a client certificate can turn
+11. **A flood of connections without a client certificate can turn
     other certificate-less clients away.** Such connections share 64
     places before they bind. A place is held for at most 5 s while the
     connection sends `Hello` and its `Bind`; once the gate passes the
@@ -299,11 +477,11 @@ These are the limits alpha ships with. Each has its own entry below.
     while a session is established. A party that keeps opening them can
     hold every place, and other clients without a certificate are
     refused while it does. Clients with a certificate,
-    and the voters' own traffic, are not affected. See "clients are
-    trusted". Builds after alpha-rc1 make a caller prove its address
-    first and limit the places one address holds; see "a caller proves
-    its address before it takes a place".
-13. **A range read over more than 10,000 live keys fails.** It is
+    and the voters' own traffic, are not affected. See "connections
+    without a client certificate". Builds after alpha-rc1 make a caller
+    prove its address first and limit the places one address holds; see
+    "a caller proves its address before it takes a place".
+12. **A range read over more than 10,000 live keys fails.** It is
     refused as "view too large", whatever its page size, and a
     count-only read is refused the same way: the read loads every live
     key in the range into one view, held to the schema's budget of
@@ -314,7 +492,7 @@ These are the limits alpha ships with. Each has its own entry below.
     range can fail below 10,000 keys. Builds after alpha-rc1 load only
     the page and count the rest; see "range reads past 10,000 keys are
     served", and its upgrade steps.
-14. **A large frame toward the end that accepted its connection moves
+13. **A large frame toward the end that accepted its connection moves
     256 KiB a stream per round trip.** QUIC fixes how much a peer may
     send on each stream before the receiver grants more, and the
     accepting end announces it in the handshake, before it knows which
@@ -371,7 +549,8 @@ and a full disk stops the voter.
 
 Watch each voter's disk, and its memory at boot. Alpha has no way to
 reclaim history; task-d114, task-d116 and task-d27 are the plan's
-entries that close it.
+entries that close it. task-d114 has since landed: see the compaction
+entry above.
 
 ## Alpha: restore every voter from the same backup
 
@@ -517,8 +696,8 @@ limit.
   bind a ballot that can't win, and ask voters for payloads it no
   longer needs. The simulator binds such a ballot with the rule on
   (seeds 20/5/755 and 20/3/704, held by the payload wait) and with it
-  off (19/3/2427, held by its own durable write; 19/5/928 and
-  23/5/558, not traced). That is wasted work and traffic, not a safety
+  off (19/5/928, held by the payload wait, and 23/5/558, held by its
+  own durable write). That is wasted work and traffic, not a safety
   issue: the later leader goes on serving. Ending the wait on a later
   ballot is planned for beta.
 
@@ -544,12 +723,23 @@ it twice.
   reads x's dependency row when a report names x. Once the trim floor
   (task-d27) has removed that row, it refuses as
   `ExecutedWithoutRow`, for good.
-- **Not covered: x named only by an uncommitted acceptance.** If
-  every reporter that held x committed has executed and forgotten it,
-  and the selection names x only from a command accepted at its source
-  ballot and committed nowhere, x is proposed again and decided a
-  second time. No simulator run has reached this shape. Design 4.9
-  states it as a residual.
+- **x named only by an uncommitted acceptance: not reached.** A
+  selection that names x only from a command accepted at its source
+  ballot, after every reporter that held x committed has forgotten it,
+  would propose x again. task-d134's model of recovery found no history
+  that reaches this shape, with a command naming one predecessor or
+  every anchor the code's leader names (a command committed and not yet
+  executed, and the one executed before it), and design 4.9 gives the
+  argument for one conflict key and slow decisions: a holder that forgot
+  x executed a table past it, and task-d10 keeps the candidate within a
+  table of it, so the candidate executed x too. That rests on task-d10's
+  window being no wider than the forgetting window. No simulator run has
+  reached the shape.
+- **After alpha-rc1: the shape #312 found leads.** A voter now holds a
+  Sync that carries a command at COMMIT after one it leaves out until it
+  has executed that one (task-d147), so the survivors keep reporting x
+  at the ballot they accepted it in, and lead without it.
+  `task_d147_with_the_executor_gone_the_survivors_lead` is that run.
 - **On the COMMIT link it is a stop, never a second decision.** The
   voters left execute nothing out of order. The simulator found the
   shape at protocol_sim row 19, three voters, seeds 507 and 2564, with
@@ -601,21 +791,11 @@ so, the probe goes on every 10 s until one answers, and a voter probes
 again when a link comes back and once a minute while it holds nothing.
 See "a voter asks for catch-up until a donor answers".
 
-## Alpha: clients are trusted (#312 finding 2)
+## Alpha: connections without a client certificate (#334)
 
-Alpha assumes trusted, authenticated clients. A bound client that stops
-reading its connection can stall the domain loop for about 10 s for
-each frame it blocks. The stall clears when the write times out, or on a
-restart. Connections without a client certificate are bounded before
-they bind (#334).
-
-Beta fixes the stall (the owner's ruling, 2026-12-13, #369): delivery
-to clients moves to bounded workers off the domain loop, one deadline
-covers a request's admission, open and write, and a closed connection
-cancels its work.
-
+Connections without a client certificate are bounded before they bind.
 Those bounds hold what an unauthenticated party can take, not who else
-gets in. Connections without a client certificate share 64 places
+gets in. Such connections share 64 places
 before their first bind is answered, with small limits and one small
 `Bind`. The 5 s bind deadline covers sending `Hello` and the `Bind`;
 a bind the gate passes keeps its place until the runtime answers it,
@@ -626,6 +806,10 @@ a certificate don't take these places and still connect. Builds after
 alpha-rc1 add QUIC Retry, so a client must prove its address before it
 takes a place, and a limit of 8 places per address; see "a caller
 proves its address before it takes a place".
+
+Alpha also assumed trusted, authenticated clients: one that stopped
+reading could stall the domain loop. That is fixed after alpha-rc1 (see
+"a client that stops reading no longer stalls the domain").
 
 ## Alpha: a voter's policy is bounded in staleness (#320)
 
@@ -645,6 +829,16 @@ its store holds everything the domain had committed. Design
   A node is stale at boot until its first ask is confirmed, after a
   heal until it has caught up, and whenever it is cut off from a
   quorum for longer than the allowance.
+- **Retained results and watch history wait for a cut** (#312 finding
+  1, task-d145). A retry or a resolve answered from what an earlier
+  request produced, and a watch that replays history, are answered by a
+  voter only once its store has reached the answer to an ask sent after
+  the request arrived: a revocation the domain completed before the
+  request is then seen first. The voter asks at once, so a healthy
+  domain adds one ask's round trip. A voter cut off from its leader
+  answers them as a stale voter does once the allowance from the
+  request has run: pending, or the watch closed as source-lost. Binds,
+  live results and live watch output keep the allowance's bound.
 - **A process with no voter** (`role = "frontend"`) is never fresh and
   refuses every bind.
 - **Suspend.** The allowance runs on the monotonic clock, which does

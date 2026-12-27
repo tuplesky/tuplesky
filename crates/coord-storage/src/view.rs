@@ -144,6 +144,16 @@ impl Frontier {
         self.diverting.store(true, Ordering::Release);
     }
 
+    /// Lay `delta` over the recovery map at its own stamp: an attach's
+    /// rebuild of each key's tails (task-d116), before the domain serves
+    /// anything, so no view has pinned the map it changes.
+    pub(crate) fn amend_recovery(&self, delta: crate::recovery_map::RecoveryDelta) {
+        self.versions().clear();
+        let mut map = self.recovery_mut();
+        let stamp = map.stamp();
+        map.publish(delta, stamp);
+    }
+
     /// Whether the recovery map stands in for the projection's rows of
     /// its collections (the journaled store).
     pub fn diverting(&self) -> bool {
@@ -328,6 +338,14 @@ impl<R: SnapshotSource> GatedReader<R> {
     /// diagnostic, for the metrics line).
     pub fn index_executed_len(&self) -> usize {
         self.frontier.index_executed_len()
+    }
+
+    /// The retention floor of the newest commit published, and the floor
+    /// its key index has been collected down to (task-d114): what the GC
+    /// driver checks each turn, with no snapshot pinned.
+    pub fn kv_floors(&self) -> (coord_types::ids::KvRevision, coord_types::ids::KvRevision) {
+        let index = self.frontier.kv_index();
+        (index.floor(), index.collected())
     }
 
     /// Pin a snapshot and verify its stamp against the completed frontier,

@@ -313,10 +313,10 @@ impl Responder {
     ///
     /// A reply is traffic like any other: it is admitted under the
     /// destination and node budgets first, and the bytes stay counted
-    /// against both until the peer acknowledges them. Writing straight to
-    /// the stream would let concurrent unary requests, or many API
-    /// connections, hand window after window to QUIC outside the caps
-    /// this lane exists to enforce.
+    /// against both until the peer acknowledges them, within the answer's
+    /// one deadline. Writing straight to the stream would let concurrent
+    /// unary requests, or many API connections, hand window after window
+    /// to QUIC outside the caps this lane exists to enforce.
     ///
     /// The returned future owns the connection's first-bind obligations
     /// from the moment it is made, not from its first poll: an
@@ -364,6 +364,13 @@ impl Responder {
 
     /// [`respond`]'s write, with the first-bind guard already chosen.
     ///
+    /// One deadline covers the whole answer (#312 finding 2): waiting
+    /// for room under the budgets, the write, the finish and the peer's
+    /// acknowledgement of the bytes. Admission used to wait outside it,
+    /// for as long as the budgets stayed full, so an answer's wait had no
+    /// bound at all. A stream the peer stops, or a connection that
+    /// closes, ends the wait for room at once.
+    ///
     /// [`respond`]: Responder::respond
     async fn write_response(
         mut self,
@@ -372,21 +379,12 @@ impl Responder {
         _unacknowledged: Option<BindHold>,
     ) -> Result<(), SendError> {
         let bytes = frame.len();
-        let started = tokio::time::Instant::now();
-        let held = match &acknowledging {
-            Some(_) => timeout_at(started + self.deadline, self.admit(bytes))
-                .await
-                .map_err(|_| SendError::Timeout)??,
-            None => self.admit(bytes).await?,
-        };
+        let until = tokio::time::Instant::now() + self.deadline;
+        let (dest, node) = self.cut_short(self.admit_by(bytes, until).await)?;
         if let Some(acknowledging) = &acknowledging {
             acknowledging.raise();
         }
-        let until = match &acknowledging {
-            Some(_) => started + self.deadline,
-            None => tokio::time::Instant::now() + self.deadline,
-        };
-        timeout_at(until, async {
+        let written = timeout_at(until, async {
             self.send
                 .write_all(&frame)
                 .await
@@ -396,16 +394,27 @@ impl Responder {
                 .map_err(|e| SendError::Stream(e.to_string()))
         })
         .await
-        .map_err(|_| SendError::Timeout)??;
+        .map_err(|_| SendError::Timeout)
+        .and_then(|written| written);
+        // Reset before the budgets are given back, so that QUIC stops
+        // sending the part already written.
+        self.cut_short(written)?;
         if let Some(acknowledging) = acknowledging {
             acknowledging.written();
         }
-        let (dest, node) = held;
-        let stopped = self.send.stopped();
+        // The bytes stay counted until the peer acknowledges them, and
+        // no later than the deadline: an answer still unacknowledged
+        // then is reset, so QUIC stops sending it and it is no longer in
+        // flight. A caller that leaves its answers unacknowledged holds
+        // the budgets for one deadline, not for as long as its connection
+        // lasts.
+        let mut send = self.send;
+        let stopped = send.stopped();
         tokio::spawn(async move {
-            let _dest = dest;
-            let _node = node;
-            let _ = stopped.await;
+            if timeout_at(until, stopped).await.is_err() {
+                let _ = send.reset(VarInt::from_u32(0));
+            }
+            drop((dest, node));
         });
         Ok(())
     }
@@ -431,22 +440,71 @@ impl Responder {
     ///
     /// [`respond`]: Responder::respond
     pub async fn push(&mut self, frame: &[u8]) -> Result<(), SendError> {
-        let (dest, node) = self.admit(frame.len()).await?;
-        let written = timeout(self.deadline, self.send.write_all(frame))
+        // One deadline for the frame's admission and its write (#312
+        // finding 2): a frame waiting for room under budgets other
+        // streams hold is waiting as surely as one waiting on the
+        // consumer's flow control, and it is bounded the same way.
+        let until = tokio::time::Instant::now() + self.deadline;
+        let held = self.cut_short(self.admit_by(frame.len(), until).await)?;
+        let written = timeout_at(until, self.send.write_all(frame))
             .await
-            .map_err(|_| SendError::Timeout)?;
-        drop((dest, node));
-        written.map_err(|e| SendError::Stream(e.to_string()))
+            .map_err(|_| SendError::Timeout)
+            .and_then(|written| written.map_err(|e| SendError::Stream(e.to_string())));
+        // Reset before the budget is given back, so that QUIC stops
+        // sending the part already written.
+        let written = self.cut_short(written);
+        drop(held);
+        written
+    }
+
+    /// `result`, having reset the stream if it failed (#401 review).
+    ///
+    /// A frame that failed was not written whole, or not at all, and
+    /// nothing more goes on its stream. quinn finishes a send stream that
+    /// is dropped without a reset, so a stream left as it is would end
+    /// cleanly after whatever part of the frame QUIC already took: the
+    /// peer would read a truncated frame and a normal end, and QUIC would
+    /// go on sending that part after the budgets were given back. A reset
+    /// stops it, and the peer reads a failure.
+    fn cut_short<T>(&mut self, result: Result<T, SendError>) -> Result<T, SendError> {
+        if result.is_err() {
+            let _ = self.send.reset(VarInt::from_u32(0));
+        }
+        result
     }
 
     /// End the stream, having written what there was to write.
     ///
-    /// A stream that is dropped instead is reset, which a peer reads as a
-    /// failure rather than the orderly end of a subscription.
+    /// A stream whose frame failed is reset, which a peer reads as a
+    /// failure rather than the orderly end of a subscription. One that is
+    /// dropped with neither is finished by quinn.
     pub fn finish(mut self) -> Result<(), SendError> {
         self.send
             .finish()
             .map_err(|e| SendError::Stream(e.to_string()))
+    }
+
+    /// [`Responder::admit`] by `until`, or not at all (#312 finding 2).
+    ///
+    /// The deadline passing ends the wait for room, and so does the peer
+    /// stopping the stream or the connection closing: nothing written
+    /// after either would be read, so waiting on would only hold a place
+    /// in the budgets' queues that another stream could use.
+    async fn admit_by(
+        &self,
+        bytes: usize,
+        until: tokio::time::Instant,
+    ) -> Result<(crate::budget::BytesPermit, crate::budget::BytesPermit), SendError> {
+        let stopped = self.send.stopped();
+        tokio::select! {
+            biased;
+            admitted = timeout_at(until, self.admit(bytes)) => {
+                admitted.map_err(|_| SendError::Timeout)?
+            }
+            _ = stopped => Err(SendError::Stream(
+                "stopped by the peer, or its connection closed, while it waited for room".into(),
+            )),
+        }
     }
 
     /// Admit `bytes` under the destination and node budgets.
@@ -2532,21 +2590,61 @@ impl OpenStream {
     /// and its slot taken, until the peer acknowledges every byte on it
     /// or the stream ends otherwise, as each stream's did before.
     fn finish(self) {
+        self.end(false)
+    }
+
+    /// Reset the stream: a write on it failed or missed its deadline, so
+    /// it may end inside a frame (#406 flake). quinn finishes a stream
+    /// that is only dropped, and a finished stream ending inside a frame
+    /// is one the peer reads as truncated, a violation it closes the whole
+    /// connection for, answers in flight on it included. A reset is a
+    /// lost stream to the peer, and nothing more. Frames of earlier turns
+    /// on the stream that QUIC has not yet delivered are lost with it, as
+    /// they would be with the connection. The bytes stay counted and the
+    /// slot taken until the stream ends, as with [`OpenStream::finish`].
+    fn reset(self) {
+        self.end(true)
+    }
+
+    fn end(self, reset: bool) {
         let OpenStream {
             mut send,
             permits,
             open,
             ..
         } = self;
-        let _ = send.finish();
-        let stopped = send.stopped();
+        if !reset {
+            let _ = send.finish();
+            let stopped = send.stopped();
+            tokio::spawn(async move {
+                let _permits = permits;
+                let _open = open;
+                let _ = stopped.await;
+            });
+            return;
+        }
+        let _ = send.reset(VarInt::from_u32(0));
         tokio::spawn(async move {
             let _permits = permits;
             let _open = open;
-            let _ = stopped.await;
+            // quinn forgets a reset stream once the peer acknowledges the
+            // reset, and wakes no one waiting on it (#419 review): a
+            // waiter that began before the acknowledgement would wait for
+            // the connection. Each fresh look sees the stream gone, so
+            // look again, backing off, until it is gone, stopped or its
+            // connection lost.
+            let mut every = RESET_RECHECK_FIRST;
+            while timeout(every, send.stopped()).await.is_err() {
+                every = (every * 2).min(RESET_RECHECK_MOST);
+            }
         });
     }
 }
+
+/// How soon a reset stream is first looked at again, and the longest
+/// between looks after (see [`OpenStream::reset`]).
+const RESET_RECHECK_FIRST: Duration = Duration::from_millis(20);
+const RESET_RECHECK_MOST: Duration = Duration::from_secs(1);
 
 /// Wait for `bytes` of `budget`, finishing `open` first if they are not
 /// free now: the open stream's bytes are only given back once it is
@@ -2771,15 +2869,15 @@ async fn sender_loop(shared: Arc<Shared>, link: Arc<Link>, peer: Arc<Peer>) {
         )
         .await;
         if !matches!(written, Ok(Ok(()))) {
-            // The batch is lost, and the stream is finished with it. QUIC
-            // may still be delivering what earlier turns wrote on it, and
-            // may have taken a prefix of this batch, so the stream keeps
-            // its slot and every batch's bytes, this one's included,
-            // counted until the peer acknowledges or stops it, as a
-            // stream finished whole does (#410 review).
+            // The batch is lost, and the stream is reset with it: QUIC may
+            // have taken a prefix of this batch, and a stream finished
+            // there would end inside a frame (#406 flake). The stream
+            // keeps its slot and every batch's bytes, this one's included,
+            // counted until it ends, as a stream finished whole does
+            // (#410 review).
             lost();
             stream.permits.push((dest_permit, node_permit));
-            stream.finish();
+            stream.reset();
             continue;
         }
         stream.frames += frames as usize;

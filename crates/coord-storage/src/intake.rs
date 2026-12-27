@@ -88,6 +88,7 @@ use crate::codecs::{
     ExecutionRecordV1, decided_value, decode_executed, decode_execution, encode_execution,
     position_key, position_of, split_decided,
 };
+use crate::tails::{self, TailRows};
 
 /// Length of a by-command key: epoch, tag, command.
 pub const COMMAND_KEY_LEN: usize = 8 + 1 + 32;
@@ -738,6 +739,51 @@ pub enum Assigned {
     Writes(Vec<StoreUpdate>),
 }
 
+/// Each key's tails' rows as a lowering step reads and changes them
+/// (task-d116): its own changes first, then the rows through `read`, at
+/// the state the record's earlier updates have left. Its changes are the
+/// step's writes to the recovery map's `protocol_v1` table.
+struct StagedTails<'r, F> {
+    read: &'r mut F,
+    staged: std::collections::BTreeMap<Vec<u8>, Option<Vec<u8>>>,
+}
+
+impl<'r, F> StagedTails<'r, F>
+where
+    F: FnMut(CollectionId, &[u8]) -> Result<Option<Vec<u8>>, EngineError>,
+{
+    fn new(read: &'r mut F) -> Self {
+        StagedTails {
+            read,
+            staged: std::collections::BTreeMap::new(),
+        }
+    }
+
+    fn into_updates(self) -> impl Iterator<Item = StoreUpdate> {
+        self.staged.into_iter().map(|(key, value)| StoreUpdate {
+            collection: Collection::ProtocolV1.id(),
+            key,
+            value,
+        })
+    }
+}
+
+impl<F> TailRows for StagedTails<'_, F>
+where
+    F: FnMut(CollectionId, &[u8]) -> Result<Option<Vec<u8>>, EngineError>,
+{
+    fn get(&mut self, key: &[u8]) -> Result<Option<Vec<u8>>, EngineError> {
+        match self.staged.get(key) {
+            Some(value) => Ok(value.clone()),
+            None => (self.read)(Collection::ProtocolV1.id(), key),
+        }
+    }
+
+    fn put(&mut self, key: Vec<u8>, value: Option<Vec<u8>>) {
+        self.staged.insert(key, value);
+    }
+}
+
 /// The key assignment (rules (d) and (e)): the one function the lowering
 /// and the recovery cut's overlay both lower a record's updates through.
 ///
@@ -948,11 +994,24 @@ impl<'a> Assigner<'a> {
         for row in dependencies.rev() {
             let key = intake_key(row.epoch_bytes(), row.tag, row.order(), command);
             if let Some(value) = read(protocol, &key)? {
+                let decided = decided_value(row.epoch_bytes(), &value);
+                // Each key's tails follow the record (task-d116).
+                let record = decode_dependency(&value)?;
+                let mut tails = StagedTails::new(read);
+                tails::moved(
+                    &mut tails,
+                    row.epoch_bytes(),
+                    position,
+                    *command,
+                    &record,
+                    &decided,
+                )?;
                 out.push(StoreUpdate {
                     collection: Collection::DecidedV1.id(),
                     key: position_key(position).to_vec(),
-                    value: Some(decided_value(row.epoch_bytes(), &value)),
+                    value: Some(decided),
                 });
+                out.extend(tails.into_updates());
                 break;
             }
             if cfg!(debug_assertions) {
@@ -967,8 +1026,15 @@ impl<'a> Assigner<'a> {
     /// moved at execution. A dependency row follows its record to
     /// `decided_v1`, unless the record there is of a later epoch, and is
     /// deleted there only in its own epoch. A proposal row writes nothing.
+    ///
+    /// Each key's tails (task-d116) follow a rewrite in the record's own
+    /// epoch that keeps its dependencies, keys and payload: a tail's
+    /// record is replaced in place, and any other record's changes
+    /// nothing. Any other change to a decided record marks them stale for
+    /// the next attach to rebuild, at the record's sequence `seq`.
     fn after_execution(
         &self,
+        seq: u64,
         epoch: [u8; 8],
         tag: u8,
         command: &CommandId,
@@ -983,24 +1049,50 @@ impl<'a> Assigner<'a> {
         }
         let decided = Collection::DecidedV1.id();
         let key = position_key(position).to_vec();
-        let held = match read(decided, &key)? {
-            Some(bytes) => Some(u64::from_be_bytes(split_decided(&bytes)?.0)),
+        let old = read(decided, &key)?;
+        let held = match &old {
+            Some(bytes) => Some(u64::from_be_bytes(split_decided(bytes)?.0)),
             None => None,
         };
         let this = u64::from_be_bytes(epoch);
         Ok(Some(match value {
             Some(value) if held.is_none_or(|held| held <= this) => {
-                Assigned::Writes(vec![StoreUpdate {
+                let bytes = decided_value(epoch, value);
+                let record = decode_dependency(value)?;
+                let mut tails = StagedTails::new(read);
+                let stale = match tails::rewritten(&mut tails, epoch, position, &record, &bytes)? {
+                    tails::Rewrite::Refreshed => false,
+                    tails::Rewrite::Stale => true,
+                    tails::Rewrite::NotTail => match &old {
+                        Some(old) => {
+                            let (old_epoch, old) = split_decided(old)?;
+                            old_epoch != epoch
+                                || !tails::same_shape(&decode_dependency(old)?, &record)
+                        }
+                        // A record entering `decided_v1` after its
+                        // command executed.
+                        None => true,
+                    },
+                };
+                let mut writes = vec![StoreUpdate {
                     collection: decided,
                     key,
-                    value: Some(decided_value(epoch, value)),
-                }])
+                    value: Some(bytes),
+                }];
+                writes.extend(tails.into_updates());
+                if stale {
+                    writes.push(tails::stale_update(seq));
+                }
+                Assigned::Writes(writes)
             }
-            None if held == Some(this) => Assigned::Writes(vec![StoreUpdate {
-                collection: decided,
-                key,
-                value: None,
-            }]),
+            None if held == Some(this) => Assigned::Writes(vec![
+                StoreUpdate {
+                    collection: decided,
+                    key,
+                    value: None,
+                },
+                tails::stale_update(seq),
+            ]),
             _ => Assigned::Skip,
         }))
     }
@@ -1018,7 +1110,15 @@ impl<'a> Assigner<'a> {
             return self.assign_payload(seq, ordinal, update, &mut read);
         }
         if update.collection == Collection::ExecutedV1.id() {
-            return self.assign_executed(update, &mut read);
+            return self.assign_executed(seq, update, &mut read);
+        }
+        if update.collection == Collection::DecidedV1.id() {
+            // A decided row written by position (a trim step's delete):
+            // each key's tails can't follow it (task-d116).
+            return Ok(Assigned::Writes(vec![
+                update.clone(),
+                tails::stale_update(seq),
+            ]));
         }
         if update.collection != Collection::ProtocolV1.id() {
             return Ok(Assigned::AsIs);
@@ -1064,7 +1164,7 @@ impl<'a> Assigner<'a> {
                     }
                     (Some(value), None) => {
                         if let Some(moved) =
-                            self.after_execution(epoch, tag, &command, Some(value), &mut read)?
+                            self.after_execution(seq, epoch, tag, &command, Some(value), &mut read)?
                         {
                             return Ok(moved);
                         }
@@ -1077,7 +1177,7 @@ impl<'a> Assigner<'a> {
                         Ok(Assigned::Key(intake_key(epoch, tag, order, &command)))
                     }
                     (None, None) => Ok(self
-                        .after_execution(epoch, tag, &command, None, &mut read)?
+                        .after_execution(seq, epoch, tag, &command, None, &mut read)?
                         .unwrap_or(Assigned::Skip)),
                 }
             }
@@ -1159,6 +1259,7 @@ impl<'a> Assigner<'a> {
     /// refused (rule (b)).
     fn assign_executed(
         &mut self,
+        seq: u64,
         update: &StoreUpdate,
         read: &mut impl FnMut(CollectionId, &[u8]) -> Result<Option<Vec<u8>>, EngineError>,
     ) -> Result<Assigned, EngineError> {
@@ -1191,6 +1292,9 @@ impl<'a> Assigner<'a> {
                     key,
                     value: None,
                 },
+                // Undone, its decided record leaves each key's tails out
+                // of execution order (task-d116).
+                tails::stale_update(seq),
             ]));
         };
         let executed = decode_executed(value)?;
@@ -1719,8 +1823,31 @@ mod tests {
             } else {
                 coord_consensus::rows::proposal_key(epoch, command)
             },
-            value: value.map(|v| vec![v]),
+            // A dependency row is a record the lowering decodes at the
+            // move (task-d116); `v` tells one from another by its path.
+            value: value.map(|v| {
+                if tag == DEPENDENCY_TAG {
+                    dependency_bytes(v)
+                } else {
+                    vec![v]
+                }
+            }),
         }
+    }
+
+    /// A dependency row's bytes, told apart by `v`: a record with a
+    /// payload, no dependencies and no keys.
+    fn dependency_bytes(v: u8) -> Vec<u8> {
+        coord_consensus::rows::encode_dependency(&coord_consensus::CommandRecord {
+            phase: coord_consensus::Phase::Commit,
+            deps: Vec::new(),
+            keys: Vec::new(),
+            payload: Some(Digest32([1; 32])),
+            paths: Vec::new(),
+            synced_seq: None,
+            path: Digest32([v; 32]),
+        })
+        .unwrap()
     }
 
     /// The bound: an execution deletes the command's dependency rows, in
@@ -1784,7 +1911,7 @@ mod tests {
         );
         assert_eq!(
             rows.get(Collection::DecidedV1.id(), &at),
-            Some(decided_value(2u64.to_be_bytes(), &[11])),
+            Some(decided_value(2u64.to_be_bytes(), &dependency_bytes(11))),
             "the latest epoch's record, with its epoch"
         );
         assert_eq!(rows.of(Collection::DecidedV1), 1);
@@ -1802,7 +1929,7 @@ mod tests {
         ));
         assert_eq!(
             rows.get(Collection::DecidedV1.id(), &at),
-            Some(decided_value(2u64.to_be_bytes(), &[13]))
+            Some(decided_value(2u64.to_be_bytes(), &dependency_bytes(13)))
         );
         // An earlier epoch's does not replace it, nor delete it.
         for value in [Some(14), None] {
@@ -1871,6 +1998,344 @@ mod tests {
         assert_eq!(rows.of(Collection::ExecutionV1), 0);
     }
 
+    /// A record for the tails tests (task-d116): a member of `keys` unless
+    /// it has no payload, depending on `deps`, its path told by `v`.
+    fn member(
+        keys: &[&[u8]],
+        deps: &[CommandId],
+        payload: bool,
+        v: u8,
+    ) -> coord_consensus::CommandRecord {
+        coord_consensus::CommandRecord {
+            phase: coord_consensus::Phase::Commit,
+            deps: deps.to_vec(),
+            keys: keys.iter().map(|k| k.to_vec()).collect(),
+            payload: payload.then_some(Digest32([1; 32])),
+            paths: Vec::new(),
+            synced_seq: None,
+            path: Digest32([v; 32]),
+        }
+    }
+
+    fn dependency(
+        epoch: u64,
+        command: &CommandId,
+        record: &coord_consensus::CommandRecord,
+    ) -> StoreUpdate {
+        coord_consensus::rows::dependency_update(
+            coord_types::ids::ConfigurationEpoch::new(epoch).unwrap(),
+            command,
+            record,
+        )
+        .unwrap()
+    }
+
+    /// A store's rows and its published index, lowered a commit at a
+    /// time, as the tails tests drive them.
+    struct History {
+        rows: Rows,
+        base: IntakeIndex,
+        seq: u64,
+    }
+
+    impl History {
+        fn new() -> Self {
+            History {
+                rows: Rows::default(),
+                base: IntakeIndex::default(),
+                seq: 0,
+            }
+        }
+
+        /// Lower `updates` as the record after the last, and publish.
+        fn commit(&mut self, updates: Vec<StoreUpdate>) {
+            self.seq += 1;
+            let mut assigner = Assigner::new(&self.base);
+            for (i, update) in updates.into_iter().enumerate() {
+                self.rows
+                    .assign(&mut assigner, self.seq, i as u32, update)
+                    .unwrap();
+            }
+            let delta = assigner.into_delta();
+            self.base.publish(delta, self.seq);
+        }
+
+        /// Take `command` in under `record` in `epoch`, then execute it at
+        /// `position`.
+        fn execute(
+            &mut self,
+            epoch: u64,
+            command: &CommandId,
+            record: &coord_consensus::CommandRecord,
+            position: u64,
+        ) {
+            // A payload row however the record stands: rule (b) refuses an
+            // execution with none to move.
+            self.commit(vec![
+                payload(command, Some(1)),
+                dependency(epoch, command, record),
+            ]);
+            self.commit(vec![executed(command, position)]);
+        }
+
+        /// The tails rows the map holds.
+        fn tails(&self) -> std::collections::BTreeMap<Vec<u8>, Vec<u8>> {
+            let protocol = Collection::ProtocolV1.id().0;
+            self.rows
+                .0
+                .iter()
+                .filter(|((c, k), _)| *c == protocol && tails::is_tail_row(k))
+                .map(|((_, k), v)| (k.clone(), v.clone()))
+                .collect()
+        }
+
+        /// The fold of the decided records the rows hold.
+        fn fold(&self) -> tails::Fold {
+            let decided = Collection::DecidedV1.id().0;
+            let mut fold = tails::Fold::default();
+            for ((c, key), value) in &self.rows.0 {
+                if *c != decided {
+                    continue;
+                }
+                let executed = self.rows.get(Collection::ExecutionV1.id(), key).unwrap();
+                fold.apply(
+                    position_of(key).unwrap(),
+                    decode_execution(&executed).unwrap().command,
+                    value,
+                )
+                .unwrap();
+            }
+            fold
+        }
+
+        fn stale_at(&self) -> Option<u64> {
+            self.rows
+                .get(Collection::MetaV1.id(), meta_fields::TAILS_STALE_AT)
+                .map(|v| u64::from_be_bytes(v.try_into().unwrap()))
+        }
+
+        /// Epoch `epoch`'s tails of `key`, by command.
+        fn tails_of(&self, epoch: u64, key: &[u8]) -> Vec<CommandId> {
+            self.rows
+                .get(
+                    Collection::ProtocolV1.id(),
+                    &tails::tails_key(epoch.to_be_bytes(), key),
+                )
+                .map(|v| {
+                    tails::decode_tails(&v)
+                        .unwrap()
+                        .into_iter()
+                        .map(|t| t.command)
+                        .collect()
+                })
+                .unwrap_or_default()
+        }
+
+        /// The decided value a tail's record row holds at `position`.
+        fn tail_record(&self, position: u64) -> Option<Vec<u8>> {
+            self.rows
+                .get(
+                    Collection::ProtocolV1.id(),
+                    &tails::record_key(ExecutionPosition::new(position).unwrap()),
+                )
+                .map(|v| tails::decode_record(&v).unwrap().1.to_vec())
+        }
+    }
+
+    /// Each key's tails as the lowering keeps them (task-d116; design
+    /// Section 17.18, point 2) are the fold of the decided records, over
+    /// random histories: commands naming one or two of three keys, some
+    /// with no payload, each depending on a few commands executed before
+    /// it, whatever their keys.
+    #[test]
+    fn each_keys_tails_follow_the_moves_as_a_fold_of_the_decided_records() {
+        let keys: [&[u8]; 3] = [b"a", b"b", b"c"];
+        let mut rotations = 0usize;
+        for seed in 1..=60u64 {
+            let mut state = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+            let mut next = move |n: u64| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                state % n
+            };
+            let mut history = History::new();
+            let mut executed: Vec<CommandId> = Vec::new();
+            let mut records: Vec<(CommandId, coord_consensus::CommandRecord)> = Vec::new();
+            for i in 1..=40u64 {
+                let mut id = [0u8; 32];
+                id[..8].copy_from_slice(&seed.to_be_bytes());
+                id[8..16].copy_from_slice(&i.to_be_bytes());
+                let command = CommandId(Digest32(id));
+                let named: Vec<&[u8]> = if next(3) == 0 {
+                    vec![keys[next(3) as usize], keys[next(3) as usize]]
+                } else {
+                    vec![keys[next(3) as usize]]
+                };
+                // A few of the last five executed, whatever their keys.
+                let mut deps: Vec<CommandId> = Vec::new();
+                if !executed.is_empty() {
+                    for _ in 0..next(4) {
+                        let back = next(executed.len().min(5) as u64) as usize;
+                        deps.push(executed[executed.len() - 1 - back]);
+                    }
+                }
+                let record = member(&named, &deps, next(10) != 0, i as u8);
+                history.execute(1, &command, &record, i);
+                executed.push(command);
+                records.push((command, record));
+                assert_eq!(
+                    &history.tails(),
+                    history.fold().rows(),
+                    "seed {seed}, command {i}"
+                );
+                // As `CommandTable::restore` reads every record: a key's
+                // members with a payload that no member depends on.
+                for key in keys {
+                    let members: Vec<&(CommandId, coord_consensus::CommandRecord)> = records
+                        .iter()
+                        .filter(|(_, r)| r.payload.is_some() && r.keys.iter().any(|k| k == key))
+                        .collect();
+                    let mut expected: Vec<CommandId> = members
+                        .iter()
+                        .map(|(c, _)| *c)
+                        .filter(|c| !members.iter().any(|(_, r)| r.deps.contains(c)))
+                        .collect();
+                    let mut held = history.tails_of(1, key);
+                    expected.sort();
+                    held.sort();
+                    assert_eq!(held, expected, "seed {seed}, command {i}, key {key:?}");
+                }
+                rotations += usize::from(history.tails_of(1, b"a").len() > 1);
+            }
+            assert_eq!(
+                history.stale_at(),
+                None,
+                "seed {seed}: a move never marks them stale"
+            );
+        }
+        assert!(rotations > 0, "some key had two tails at once");
+    }
+
+    /// Review on #412's example: A names x and y, B names y and depends on
+    /// A, C names y and depends on B. A is x's tail, C is y's, and B is in
+    /// neither, so its record goes from the map. Two commands of z with no
+    /// dependency between them are both z's tails (`anchor_all`), until a
+    /// third depends on both.
+    #[test]
+    fn the_restriction_example_and_two_tails() {
+        let [a, b, c, d, e, f] = [1u8, 2, 3, 4, 5, 6].map(cmd);
+        let mut history = History::new();
+        history.execute(1, &a, &member(&[b"x", b"y"], &[], true, 1), 1);
+        history.execute(1, &b, &member(&[b"y"], &[a], true, 2), 2);
+        history.execute(1, &c, &member(&[b"y"], &[b], true, 3), 3);
+        assert_eq!(history.tails_of(1, b"x"), vec![a]);
+        assert_eq!(history.tails_of(1, b"y"), vec![c]);
+        assert!(history.tail_record(1).is_some());
+        assert!(history.tail_record(2).is_none(), "B is no key's tail");
+        assert!(history.tail_record(3).is_some());
+
+        history.execute(1, &d, &member(&[b"z"], &[], true, 4), 4);
+        history.execute(1, &e, &member(&[b"z"], &[], true, 5), 5);
+        assert_eq!(history.tails_of(1, b"z"), vec![d, e]);
+        // A record with no payload is no member: it takes no tail's place.
+        history.execute(1, &cmd(9), &member(&[b"z"], &[d, e], false, 9), 6);
+        assert_eq!(history.tails_of(1, b"z"), vec![d, e]);
+        history.execute(1, &f, &member(&[b"z"], &[d, e], true, 6), 7);
+        assert_eq!(history.tails_of(1, b"z"), vec![f]);
+        assert!(history.tail_record(4).is_none() && history.tail_record(5).is_none());
+        assert_eq!(&history.tails(), history.fold().rows());
+        assert_eq!(history.stale_at(), None);
+    }
+
+    /// A rewrite of an executed command's record in its own epoch that
+    /// keeps its dependencies, keys and payload is followed: a tail's
+    /// record is replaced in place, any other's changes nothing. Every
+    /// other change to a decided record marks the tails stale at its
+    /// record's sequence (task-d116).
+    #[test]
+    fn a_rewrite_the_tails_can_follow_is_followed_and_any_other_marks_them_stale() {
+        let [a, b] = [1u8, 2].map(cmd);
+        let start = || {
+            let mut history = History::new();
+            history.execute(2, &a, &member(&[b"k"], &[], true, 1), 1);
+            history.execute(2, &b, &member(&[b"k"], &[a], true, 2), 2);
+            assert_eq!(history.tails_of(2, b"k"), vec![b]);
+            history
+        };
+
+        // In place: the tail's record follows, the other's changes nothing.
+        let mut history = start();
+        let refreshed = member(&[b"k"], &[a], true, 20);
+        history.commit(vec![dependency(2, &b, &refreshed)]);
+        assert_eq!(
+            history.tail_record(2),
+            Some(decided_value(
+                2u64.to_be_bytes(),
+                &coord_consensus::rows::encode_dependency(&refreshed).unwrap()
+            ))
+        );
+        history.commit(vec![dependency(2, &a, &member(&[b"k"], &[], true, 10))]);
+        assert_eq!(history.stale_at(), None);
+        assert_eq!(&history.tails(), history.fold().rows());
+
+        // Every other change marks them stale.
+        let changes: [(&str, Vec<StoreUpdate>); 8] = [
+            (
+                "a tail into a later epoch",
+                vec![dependency(3, &b, &member(&[b"k"], &[a], true, 2))],
+            ),
+            (
+                "a tail with other dependencies",
+                vec![dependency(2, &b, &member(&[b"k"], &[], true, 2))],
+            ),
+            (
+                "another command with other dependencies",
+                vec![dependency(2, &a, &member(&[b"k"], &[b], true, 1))],
+            ),
+            (
+                "a tail with other keys",
+                vec![dependency(2, &b, &member(&[b"j"], &[a], true, 2))],
+            ),
+            (
+                "a rewrite into a later epoch",
+                vec![dependency(3, &a, &member(&[b"k"], &[], true, 1))],
+            ),
+            (
+                "a delete in its epoch",
+                vec![StoreUpdate {
+                    value: None,
+                    ..dependency(2, &a, &member(&[b"k"], &[], true, 1))
+                }],
+            ),
+            (
+                "an execution undone",
+                vec![StoreUpdate {
+                    value: None,
+                    ..executed(&a, 1)
+                }],
+            ),
+            (
+                "a decided row written by position",
+                vec![StoreUpdate {
+                    collection: Collection::DecidedV1.id(),
+                    key: position_key(ExecutionPosition::new(1).unwrap()).to_vec(),
+                    value: None,
+                }],
+            ),
+        ];
+        for (what, updates) in changes {
+            let mut history = start();
+            history.commit(updates);
+            assert_eq!(history.stale_at(), Some(history.seq), "{what}");
+        }
+
+        // An earlier epoch's rewrite writes nothing, as before.
+        let mut history = start();
+        history.commit(vec![dependency(1, &a, &member(&[b"k"], &[b], true, 1))]);
+        assert_eq!(history.stale_at(), None);
+    }
+
     /// A measurement, run by hand (`cargo test --release -p coord-storage
     /// --lib -- --ignored assignment_cost`): the assignment's cost a
     /// command, by commands a commit (#185, lead 17:43, the intake index).
@@ -1907,10 +2372,14 @@ mod tests {
                 let mut assigner = Assigner::new(&self.base);
                 for _ in 0..intake {
                     let c = id(self.next);
+                    // As alpha's commands are: one conservative key, and
+                    // a dependency on the one before (task-d116's tails).
+                    let deps: Vec<CommandId> =
+                        self.next.checked_sub(1).map(id).into_iter().collect();
                     self.next += 1;
                     let updates = [
                         payload(&c, Some(7)),
-                        protocol_row(DEPENDENCY_TAG, 1, &c, Some(1)),
+                        dependency(1, &c, &member(&[b"conservative"], &deps, true, 1)),
                         protocol_row(PROPOSAL_TAG, 1, &c, Some(2)),
                     ];
                     for (i, u) in updates.into_iter().enumerate() {

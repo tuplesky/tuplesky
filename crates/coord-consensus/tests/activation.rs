@@ -6,6 +6,8 @@
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
+mod witness;
+
 use coord_consensus::{
     AppliedOutcome, BallotConfiguration, CommandRecord, ConfigurationIdentity, Follower,
     FollowerConfig, FollowerRejection, Leader, LeaderConfig, PageError, Phase, ProtocolMessage,
@@ -27,6 +29,7 @@ use coord_types::ids::*;
 use coord_types::logical_v1::{CanonicalOperation, LogicalRequest, PutOp};
 use coord_types::wire_v1::{MessageV1, RequestV1};
 use coord_types::{CommandId, RetryKey};
+use witness::{Decision, ExecutedAs, Recorded};
 
 fn r(i: u8) -> ReplicaId {
     ReplicaId([i; 16])
@@ -2463,6 +2466,22 @@ fn deliver(
     }
 }
 
+/// Deliver `report` to `node`, which campaigns at its ballot: its replica's
+/// promise and then the report's pages.
+fn deliver_report(node: &mut Follower, report: &RecoveryReport) {
+    let store = coord_types::ids::StoreInstanceId(report.replica.0);
+    let promise = ProtocolMessage::Promise {
+        ballot: report.ballot,
+        synced: report.committed_ballot,
+        replica: report.replica,
+        store,
+    };
+    let pages = coord_consensus::paginate(report, store, coord_consensus::MAX_PAGE_ENTRIES)
+        .into_iter()
+        .map(ProtocolMessage::ReportPage);
+    deliver(node, report.replica, core::iter::once(promise).chain(pages));
+}
+
 /// A replica refused at a position campaigns again once it has executed
 /// that far, and not before (task-d10).
 ///
@@ -4420,6 +4439,7 @@ fn a_campaign_selects_without_a_reporter_holding_a_payload_nobody_has() {
 
 #[test]
 fn a_campaign_supplies_what_its_candidate_executed() {
+    let facts = Digest32([0x78; 32]);
     // Stress run d12-15, three voters: r2 far behind (401 executed against
     // 3092) held x at ACCEPT from ballot 3's Sync without its payload. r1
     // executed x at 1185 and still held it, but a report leaves out what
@@ -4449,7 +4469,7 @@ fn a_campaign_supplies_what_its_candidate_executed() {
             seqnum: 1184,
             keys: Vec::new(),
             payload_present: false,
-            admission: None,
+            admission: Some(facts),
         }],
     );
     c.promise(r(2), coord_types::ids::StoreInstanceId(r(2).0));
@@ -4473,12 +4493,317 @@ fn a_campaign_supplies_what_its_candidate_executed() {
         .expect("the candidate supplies x")
         .expect("selected");
     assert_eq!(decision.entries[&x].deps, vec![d]);
-    c.commit_executed(|command| (*command == x).then_some(Some(vec![d])));
+    c.commit_executed(|command| (*command == x).then(|| (vec![], facts)));
+    assert_eq!(
+        c.decision().unwrap().entries[&x].phase,
+        Phase::Accept,
+        "executed under other dependencies: not on the entry's word (task-d151)"
+    );
+    let others = Digest32([0x79; 32]);
+    c.commit_executed(|command| (*command == x).then(|| (vec![d], others)));
+    assert_eq!(
+        c.decision().unwrap().entries[&x].phase,
+        Phase::Accept,
+        "executed under other facts (task-d151)"
+    );
+    c.commit_executed(|command| (*command == x).then(|| (vec![d], facts)));
     assert_eq!(
         c.decision().unwrap().entries[&x].phase,
         Phase::Commit,
         "executed by the candidate: committed before binding"
     );
+}
+
+/// task-d151 (Gemini on #462): what a candidate executes and forgets while
+/// its selection waits for a payload is compared with its row before the
+/// selection is bound.
+///
+/// r2's Sync has x at ACCEPT and 40 commands decided whose payloads it lacks:
+/// it still installs those when it campaigns. Its table holds 32. Both
+/// reports have x at ACCEPT and the 40 as decided, and the selection waits for
+/// their payloads. Meanwhile the old leader's frontier commits x, r2 executes
+/// it, and then the 40 as their payloads come. A payload that takes room in its
+/// full table has it forget x. The last of the 40 ends the wait. Left at
+/// ACCEPT, x would be proposed by nobody again.
+fn forgets_what_it_selected(
+    row: impl Fn(CommandRecord) -> Option<CommandRecord>,
+) -> (Follower, CommandId) {
+    let (b2, b3) = (ballot(2, 0), ballot(3, 2));
+    let commands: Vec<_> = (1..=40u64).map(outside_command).collect();
+    let mut entries: BTreeMap<_, _> = (1..=40)
+        .map(|n| {
+            let record = chained_record(&commands, n);
+            let mut entry = sync_entry(commands[n - 1].0, Phase::Commit, record.payload.unwrap());
+            entry.deps = record.deps;
+            (entry.command, entry)
+        })
+        .collect();
+    let mut f = standalone(2, 32);
+    // It holds x, on another key.
+    let (x, admit) = admission(901, 9);
+    settle_collecting(&mut f, admit);
+    let facts = f.payload(&x).unwrap().admission_digest();
+    entries.insert(x, sync_entry(x, Phase::Accept, facts));
+    step_durably(
+        &mut f,
+        peer_event(
+            r(0),
+            ProtocolMessage::NewLeader {
+                ballot: b2,
+                executed: ExecutionPosition::ZERO,
+                store: coord_types::ids::StoreInstanceId([0; 16]),
+            },
+        ),
+    );
+    settle_collecting(
+        &mut f,
+        peer_event(
+            r(0),
+            ProtocolMessage::Sync(SyncDecision {
+                ballot: b2,
+                source_ballot: ballot(0, 0),
+                entries: entries.clone(),
+                reproposed: BTreeSet::new(),
+                counted: Default::default(),
+                nothing: Default::default(),
+            }),
+        ),
+    );
+    assert_eq!(f.ballots().synced(), b2);
+    // The leader proposes x again, as it does an entry at ACCEPT, and then y,
+    // whose payload r2 lacks and has no room for a placeholder of.
+    let y = outside_command(99);
+    for (seqnum, command, admission) in [(0, x, facts), (1, y.0, y.1.admission_digest())] {
+        let proposal = coord_consensus::FastAck {
+            replica: r(0),
+            ballot: b2,
+            command,
+            deps: vec![],
+            paths: Vec::new(),
+            path: coord_consensus::empty_path(),
+            admission,
+            seqnum: Some(seqnum),
+        };
+        settle_collecting(
+            &mut f,
+            peer_event(r(0), ProtocolMessage::Proposal(proposal)),
+        );
+    }
+    assert_eq!(f.table().phase_of(&y.0), None);
+    let held = f.table().record(&x).unwrap().clone();
+    assert_eq!(held.phase, Phase::Accept, "{:?}", f.take_rejections());
+
+    // It campaigns. r1 reports as it does, and the selection waits.
+    let asked = f.campaign(b3);
+    for e in durable_events(&asked) {
+        settle_collecting(&mut f, e);
+    }
+    let mut report = f.report(b3);
+    report.replica = r(1);
+    for entry in &mut report.entries {
+        entry.payload_present = true;
+    }
+    deliver_report(&mut f, &report);
+    let chosen = |f: &Follower| f.campaign_state().unwrap().decision().cloned();
+    let decision = chosen(&f).unwrap_or_else(|| panic!("{:?}", f.take_rejections()));
+    assert_eq!(decision.entries[&x].phase, Phase::Accept);
+    assert_eq!(decision.entries.len(), 41);
+
+    // The frontier of the ballot that it still follows commits x.
+    let committed = ProtocolMessage::Committed {
+        ballot: b2,
+        through: 0,
+    };
+    settle_collecting(&mut f, peer_event(r(0), committed));
+    execute_all(&mut f);
+    assert_eq!(f.table().phase_of(&x), Some(Phase::Executed));
+    let late = commands[37].0;
+    for (command, payload) in commands {
+        // y's payload takes room in a full table, which lets go of what it
+        // executed; the next execution drops what is kept of x.
+        if command == late {
+            let (command, payload) = y.clone();
+            settle_collecting(
+                &mut f,
+                peer_event(r(0), ProtocolMessage::PayloadResponse { command, payload }),
+            );
+        }
+        settle_collecting(
+            &mut f,
+            peer_event(r(1), ProtocolMessage::PayloadResponse { command, payload }),
+        );
+        execute_all(&mut f);
+    }
+    assert!(f.table().forgotten(&x), "x is still in the window");
+    assert_eq!(f.executed_rows_wanted(), vec![x]);
+    assert_eq!(
+        chosen(&f).unwrap().entries[&x].phase,
+        Phase::Accept,
+        "not bound"
+    );
+    let effects = f.executed_rows([(x, row(held))]);
+    if f.campaign_state().is_none() {
+        assert!(effects.is_empty(), "nothing bound, no Sync sent");
+    }
+    for e in durable_events(&effects) {
+        settle_collecting(&mut f, e);
+    }
+    (f, x)
+}
+
+#[test]
+fn what_a_candidate_forgets_while_it_waits_is_compared_with_its_row() {
+    let (mut f, x) = forgets_what_it_selected(Some);
+    let won = f
+        .won()
+        .cloned()
+        .unwrap_or_else(|| panic!("{:?}", f.take_rejections()));
+    assert_eq!(won.entries[&x].phase, Phase::Commit);
+
+    // It ran under other facts: two decisions of one command. The campaign
+    // ends before anything of it is bound or sent.
+    let others = Digest32([0x79; 32]);
+    let (mut f, x) = forgets_what_it_selected(|row| {
+        Some(CommandRecord {
+            payload: Some(others),
+            ..row
+        })
+    });
+    assert!(f.won().is_none() && f.campaign_state().is_none());
+    assert_eq!(f.halted(), Some(x));
+    let rejections = f.take_rejections();
+    assert!(
+        rejections.iter().any(|r| matches!(
+            r,
+            FollowerRejection::Campaign(RecoveryError::IncompatibleAdmission {
+                command,
+                second,
+                ..
+            }) if *command == x && *second == others
+        )),
+        "{rejections:?}"
+    );
+
+    // It ran under other dependencies: what the reports say of x stays an
+    // acceptance.
+    let (f, x) = forgets_what_it_selected(|row| {
+        Some(CommandRecord {
+            deps: vec![outside_command(98).0],
+            ..row
+        })
+    });
+    assert_eq!(f.won().unwrap().entries[&x].phase, Phase::Accept);
+
+    // Without a row it can't tell, and gives the campaign up.
+    let (mut f, x) = forgets_what_it_selected(|_| None);
+    assert!(f.won().is_none() && f.campaign_state().is_none());
+    assert!(f.take_rejections().contains(&FollowerRejection::Campaign(
+        RecoveryError::ExecutedWithoutRow { command: x }
+    )));
+}
+
+/// task-d151 (Astra on #462): the same for a command executed and retired
+/// before the selection, which its ledger still told of then.
+///
+/// r2 executed 80 commands that its journal says are durable only at the end:
+/// its table forgets the first ones at once, so its report leaves x out, and
+/// its ledger drops them at the next execution. Its selection has x at ACCEPT
+/// from r1's report, and waits for y's payload. Meanwhile r2 executes z.
+#[test]
+fn what_a_candidate_drops_from_its_ledger_while_it_waits_is_compared_with_its_row() {
+    let mut cluster = Cluster::new(29);
+    cluster.nodes[2].follower_mut().track_execution_durability();
+    let mut executed = Vec::new();
+    for n in 0..80u64 {
+        executed.push(cluster.admit(n + 1, 1));
+        cluster.settle();
+    }
+    cluster.no_execute = vec![2];
+    cluster.no_fetch = vec![2];
+    let z = cluster.admit(81, 1);
+    cluster.settle();
+    let y = cluster.admit_at(82, 1, &[0, 1]);
+    cluster.settle();
+    let y_payload = payload_rows(&cluster.nodes[1].storage)
+        .into_iter()
+        .find(|(c, _)| *c == y)
+        .expect("the submission's payload row")
+        .1;
+    let (x, row) = {
+        let rows: BTreeMap<_, _> = dependency_rows(&cluster.nodes[2].storage)
+            .into_iter()
+            .collect();
+        (executed[1], rows[&executed[1]].clone())
+    };
+    let Some(Role::Follower(mut f)) = cluster.nodes[2].role.take() else {
+        panic!("r2 follows");
+    };
+    assert_eq!(f.next_executable(), Some(z));
+    f.executions_durable_through(f.executed_through());
+    assert!(f.table().forgotten(&x));
+
+    let b = ballot(1, 2);
+    let asked = f.campaign(b);
+    for e in durable_events(&asked) {
+        settle_collecting(&mut f, e);
+    }
+    let accepted = |c: CommandId, deps: &[CommandId], facts: Digest32| {
+        let mut entry = accepted_entry(c, deps);
+        entry.admission = Some(facts);
+        entry
+    };
+    let mut entries = vec![
+        accepted(x, &row.deps, row.payload.unwrap()),
+        accepted(y, &[z], y_payload.admission_digest()),
+    ];
+    entries.sort_by_key(|e| e.command);
+    let report = RecoveryReport {
+        replica: r(1),
+        ballot: b,
+        committed_ballot: ballot(0, 0),
+        entries,
+    };
+    deliver_report(&mut f, &report);
+    let phase = |f: &Follower| {
+        let decision = f.campaign_state()?.decision()?;
+        Some(decision.entries[&x].phase)
+    };
+    assert_eq!(phase(&f), Some(Phase::Accept), "{:?}", f.take_rejections());
+    assert!(f.executed_rows_wanted().is_empty());
+
+    execute_all(&mut f);
+    settle_collecting(
+        &mut f,
+        peer_event(
+            r(1),
+            ProtocolMessage::PayloadResponse {
+                command: y,
+                payload: y_payload,
+            },
+        ),
+    );
+    assert_eq!(f.executed_rows_wanted(), vec![x]);
+    assert!(f.won().is_none());
+    let effects = f.executed_rows([(x, Some(row))]);
+    for e in durable_events(&effects) {
+        settle_collecting(&mut f, e);
+    }
+    assert_eq!(f.won().unwrap().entries[&x].phase, Phase::Commit);
+}
+
+/// Execute what `f` can.
+fn execute_all(f: &mut Follower) {
+    while let Some(c) = f.next_executable() {
+        let done = AppliedOutcome {
+            position: f.executed_through().checked_next().unwrap(),
+            revision: None,
+            result_digest: Digest32(c.0.0),
+            response: Vec::new(),
+        };
+        for e in durable_events(&f.applied(c, &done).unwrap()) {
+            settle_collecting(f, e);
+        }
+    }
 }
 
 /// A Sync leaves no acceptance of an earlier ballot that it does not carry
@@ -6491,14 +6816,14 @@ fn a_sync_demotes_an_acceptance_it_carries_with_other_dependencies() {
         },
     ));
     cluster.handle(1, effects);
-    // x is selected after a command r1 has never seen, so its
-    // installation waits.
+    // x is selected after a command r1 has never seen, which is proposed
+    // again, so its installation waits.
     let unseen = CommandId(Digest32([0x5c; 32]));
     let decision = SyncDecision {
         ballot: b1,
         source_ballot: ballot(0, 0),
         entries: BTreeMap::from([(x, selected(x, &[unseen]))]),
-        reproposed: BTreeSet::new(),
+        reproposed: BTreeSet::from([unseen]),
         counted: Default::default(),
         nothing: Default::default(),
     };
@@ -6606,6 +6931,107 @@ fn a_report_takes_a_committed_selection_over_an_installation_still_in_flight() {
     let report = f.report(ballot(2, 0));
     let entry = report.entries.iter().find(|e| e.command == x).unwrap();
     assert_eq!(entry.phase, Phase::Commit, "{entry:?}");
+}
+
+/// A report cut between a Sync and the installation of what it committed has
+/// the decision's dependencies, though the durable row has others (review of
+/// #457).
+///
+/// The promise asks for its cut before the Sync's row lands, so the cut waits
+/// for that row and not for the installation, which is queued after it. The
+/// command executes from memory meanwhile and stays in the table, so the report
+/// starts from the row of the ballot before. What it says is the selection's.
+#[test]
+fn a_command_executed_before_its_installation_lands_is_reported_as_selected() {
+    let (b1, b2) = (ballot(1, 2), ballot(2, 0));
+    let mut f = Follower::new(FollowerConfig {
+        identity: identity(1),
+        quorum: quorum(ballot(0, 0)),
+        genesis: ballot(0, 0),
+        frontend: FRONTEND,
+        capacity: 32,
+    });
+    f.step(boot_event(1));
+    // Both write one key, so x depends on y here.
+    let (y, admit_y) = admission(1, 1);
+    let (x, admit_x) = admission(2, 1);
+    settle_follower(&mut f, admit_y);
+    settle_follower(&mut f, admit_x);
+    let promise = |ballot: Ballot| {
+        peer_event(
+            ballot.leader,
+            ProtocolMessage::NewLeader {
+                ballot,
+                executed: ExecutionPosition::ZERO,
+                store: coord_types::ids::StoreInstanceId([0; 16]),
+            },
+        )
+    };
+    settle_follower(&mut f, promise(b1));
+    // b1 decided x without y, and proposes y again.
+    let decision = SyncDecision {
+        ballot: b1,
+        source_ballot: ballot(0, 0),
+        entries: BTreeMap::from([(
+            x,
+            coord_consensus::SyncEntry {
+                phase: Phase::Commit,
+                ..selected(x, &[])
+            },
+        )]),
+        reproposed: BTreeSet::from([y]),
+        counted: Default::default(),
+        nothing: Default::default(),
+    };
+    let marker = f.step(peer_event(r(2), ProtocolMessage::Sync(decision)));
+    let mut later = f.step(promise(b2));
+    let mut installs = Vec::new();
+    for e in durable_events(&marker) {
+        installs.extend(f.step(e));
+    }
+    assert_eq!(f.ballots().synced(), b1);
+    assert!(
+        installs.iter().any(|e| matches!(e, Effect::Persist(_))),
+        "x's installation was queued: {installs:?}"
+    );
+    assert_eq!(f.next_executable(), Some(x));
+    f.applied(
+        x,
+        &AppliedOutcome {
+            position: ExecutionPosition::ZERO.checked_next().unwrap(),
+            revision: None,
+            result_digest: Digest32(x.0.0),
+            response: x.0.0.to_vec(),
+        },
+    )
+    .unwrap();
+    assert!(f.table().record(&x).is_some(), "x is not retired yet");
+    assert_eq!(f.table().phase_of(&x), Some(Phase::Executed));
+    for e in durable_events(&later.clone()) {
+        later.extend(f.step(e));
+    }
+
+    let durable = f.ledger().record(&x).unwrap();
+    assert_eq!(
+        (durable.phase, durable.deps.clone()),
+        (Phase::PreAccept, vec![y])
+    );
+    let flying = f.ledger().in_flight_records();
+    assert_eq!(
+        (flying[&x].phase, flying[&x].deps.clone()),
+        (Phase::Commit, vec![])
+    );
+    let sent: Vec<coord_consensus::ReportEntry> = sent_to(&later, r(0))
+        .into_iter()
+        .filter_map(|m| match m {
+            ProtocolMessage::ReportPage(page) => Some(page.entries),
+            _ => None,
+        })
+        .flatten()
+        .collect();
+    let entry = sent.iter().find(|e| e.command == x).unwrap();
+    assert_eq!((entry.phase, entry.deps.clone()), (Phase::Commit, vec![]));
+    assert!(entry.payload_present);
 }
 
 /// task-d34 (found by the protocol simulator, row 10, three voters, seed
@@ -6873,7 +7299,7 @@ fn a_report_names_the_selected_facts_and_no_payload_held_under_others() {
         ballot: b1,
         source_ballot: ballot(0, 0),
         entries: BTreeMap::from([(x, entry)]),
-        reproposed: BTreeSet::new(),
+        reproposed: BTreeSet::from([a]),
         counted: Default::default(),
         nothing: Default::default(),
     };
@@ -7331,6 +7757,113 @@ fn a_campaign_sets_aside_a_report_past_its_bound_and_names_it() {
     );
 }
 
+/// The reports of ballot 1 at three voters, for the campaign tests below:
+/// the ballot's configuration, and a voter's report of `entries`.
+fn reports_of_three(
+    entries: &[(u8, Vec<coord_consensus::ReportEntry>)],
+) -> (
+    coord_consensus::BallotConfiguration,
+    Vec<coord_consensus::RecoveryReport>,
+) {
+    let config = quorum(ballot(1, 0));
+    let reports = entries
+        .iter()
+        .map(|(replica, entries)| coord_consensus::RecoveryReport {
+            replica: r(*replica),
+            ballot: config.ballot(),
+            committed_ballot: ballot(0, 0),
+            entries: entries.clone(),
+        })
+        .collect();
+    (config, reports)
+}
+
+/// #448 review: the others' promises and whole reports are a majority
+/// before the candidate's own promise is durable. Nothing is selected until
+/// its own report is in, and then what that report says is in the selection.
+#[test]
+fn a_campaign_selects_nothing_before_its_own_report() {
+    let own = CommandId(Digest32([0x10; 32]));
+    let (config, reports) = reports_of_three(&[
+        (0, vec![accepted_entry(own, &[])]),
+        (1, vec![]),
+        (2, vec![]),
+    ]);
+    let mut c = coord_consensus::Campaign::new(config);
+    for rep in &reports[1..] {
+        let store = coord_types::ids::StoreInstanceId(rep.replica.0);
+        c.promise(rep.replica, store);
+        for page in coord_consensus::paginate(rep, store, 64) {
+            c.page(page).unwrap();
+        }
+    }
+    assert_eq!(c.try_select(8, |_, _| true), Ok(None));
+    assert_eq!(c.assemblies(), 0, "nothing was read for it");
+    assert!(!c.all_reported());
+    c.own_report(reports[0].clone());
+    let decision = c
+        .try_select(8, |_, _| true)
+        .expect("every voter reported")
+        .expect("a majority, its own among them");
+    assert!(decision.entries.contains_key(&own));
+}
+
+/// #448 review: what came from another store than a voter promises from is
+/// dropped as it promises, be it a report past the bound or every page of
+/// one within it. The voter has not answered, is asked for its first pages,
+/// and its report counts once it comes from the store of its promise. Sent
+/// from that store at first, either is its answer: the control.
+#[test]
+fn what_came_from_another_store_than_the_promise_is_asked_for_again() {
+    let cmd = |n: u8| accepted_entry(CommandId(Digest32([n; 32])), &[]);
+    let (config, reports) = reports_of_three(&[
+        (0, vec![]),
+        (1, vec![cmd(1)]),
+        (1, (1..=4).map(cmd).collect()),
+    ]);
+    let (small, large) = (&reports[1], &reports[2]);
+    let promised = coord_types::ids::StoreInstanceId(r(1).0);
+    let other = coord_types::ids::StoreInstanceId(r(3).0);
+    for (first, past) in [(small, false), (large, true)] {
+        for from in [promised, other] {
+            // Two pages at most.
+            let mut c = coord_consensus::Campaign::new(config.clone()).bounded(1);
+            c.own_report(reports[0].clone());
+            for page in coord_consensus::paginate(first, from, 1) {
+                let taken = c.page(page);
+                assert_eq!(taken.is_err(), past, "{taken:?}");
+            }
+            c.promise(r(1), promised);
+            let answered = from == promised;
+            // The third voter's answer is all that may be missing.
+            c.promise(r(2), coord_types::ids::StoreInstanceId(r(2).0));
+            let third = coord_consensus::RecoveryReport {
+                replica: r(2),
+                ..reports[0].clone()
+            };
+            for page in
+                coord_consensus::paginate(&third, coord_types::ids::StoreInstanceId(r(2).0), 1)
+            {
+                c.page(page).unwrap();
+            }
+            assert_eq!(c.all_reported(), answered, "past the bound: {past}");
+            let asked = if answered {
+                vec![]
+            } else {
+                vec![(r(1), vec![])]
+            };
+            assert_eq!(c.missing_pages(), asked, "past the bound: {past}");
+            if !answered {
+                for page in coord_consensus::paginate(small, promised, 1) {
+                    c.page(page).expect("from the store it promised from");
+                }
+                assert!(c.all_reported());
+                assert_eq!(c.reports().len(), 3);
+            }
+        }
+    }
+}
+
 /// task-d20: a voter behind through three failed ballots reports no more
 /// than one ballot's worth. Each Sync's entries wait for payloads that
 /// never come; the earlier ones used to stay pending beside the later, and
@@ -7493,7 +8026,8 @@ fn a_follower_sent_a_sync_past_its_row_refuses_it_by_name() {
         source_ballot: ballot(0, 0),
         entries: (0..16_000u32)
             .map(|n| {
-                let mut e = selected(id(n), &[id(n + 20_000)]);
+                let after: Vec<CommandId> = n.checked_sub(1).map(id).into_iter().collect();
+                let mut e = selected(id(n), &after);
                 e.admission = Some(Digest32([0xee; 32]));
                 (id(n), e)
             })
@@ -8071,6 +8605,13 @@ fn under_the_rule_an_acceptance_no_report_holds_a_payload_for_waits_the_bound_an
         Some(coord_consensus::NOTHING_ADMISSION)
     );
     assert!(decision.nothing.is_empty(), "an entry, not a re-proposal");
+
+    // Control: without the rule it waits on, past the bound too.
+    let rules = coord_consensus::SelectionRules::default();
+    let (mut f, _, _, _, _) = campaign_under(rules, false, Some(Phase::Accept), true);
+    f.end_report_wait();
+    assert!(f.take_rejections().is_empty());
+    assert!(f.campaign_state().is_some_and(|c| c.decision().is_none()));
 }
 
 /// The same payload shape with the runtime's report wait switched off
@@ -10742,6 +11283,12 @@ fn a_commit_a_later_sync_leaves_out_survives_its_installation_and_a_restart() {
         Vec::new(),
         ExecutionPosition::ZERO,
     );
+    // The first Sync carries `x` at COMMIT after `d`, which it leaves out
+    // and this voter never executed: task-d147's rule holds it until
+    // catch-up brings `d`. Seed 296's voter installed it, as a voter of a
+    // build before task-d147 still does in a mixed domain; the carry is
+    // for what it holds then.
+    f.set_installer_rule(false);
     let mut effects = Vec::new();
     let mut pending: VecDeque<Event> = VecDeque::from([
         boot_event(1),
@@ -11034,6 +11581,10 @@ fn a_carried_sync_past_its_row_is_refused_with_what_was_carried() {
         vec![(synced, resumed)],
         ExecutionPosition::ZERO,
     );
+    // Its entries are at COMMIT after commands it leaves out and this
+    // voter never executed, which task-d147's rule holds the Sync for:
+    // off, the refusal for size is what it meets.
+    f.set_installer_rule(false);
     // The next leader's Sync names three other commands, and fits.
     let next = ballot(2, 0);
     let sync = SyncDecision {
@@ -11791,6 +12342,263 @@ fn a_window_stopped_for_a_left_ballot_leaves_the_next_ask_at_the_frontier() {
     assert_eq!(f.next_executable(), Some(second));
 }
 
+/// task-d147, the installer-side rule: a Sync whose COMMIT entry `y`
+/// depends on `x`, which the Sync leaves out and this voter has not
+/// executed, is held, with the ballot this voter is synchronized at kept,
+/// and the voter reads as behind, so the pacer asks for catch-up. The
+/// page that brings `x` is taken under the ballot still active here, and
+/// once `x` is executed the held Sync is installed. Another ballot's
+/// promise drops it.
+#[test]
+fn a_sync_over_an_unexecuted_omitted_dependency_waits_for_catch_up() {
+    let b2 = ballot(2, 0);
+    let b3 = ballot(3, 0);
+    let pos = |n: u64| ExecutionPosition::new(n).unwrap();
+    let (x, x_payload) = outside_command(101);
+    let (y, y_payload) = outside_command(102);
+    let resumed = SyncDecision {
+        ballot: b2,
+        source_ballot: ballot(1, 0),
+        entries: BTreeMap::new(),
+        reproposed: BTreeSet::new(),
+        counted: Default::default(),
+        nothing: Default::default(),
+    };
+    let boot = || {
+        let mut f = Follower::recover_with_syncs(
+            FollowerConfig {
+                identity: identity(1),
+                quorum: quorum(b2),
+                genesis: ballot(0, 0),
+                frontend: FRONTEND,
+                capacity: coord_consensus::MAX_TABLE_CAPACITY,
+            },
+            Some(coord_consensus::PromiseRecordV1 {
+                promised: b2,
+                synced: b2,
+            }),
+            None,
+            Vec::new(),
+            Vec::new(),
+            vec![(b2, resumed.clone())],
+            ExecutionPosition::ZERO,
+        )
+        .restore_execution(ExecutionPosition::ZERO, Vec::new());
+        f.step(boot_event(1));
+        settle_collecting(
+            &mut f,
+            peer_event(
+                r(0),
+                ProtocolMessage::NewLeader {
+                    ballot: b3,
+                    executed: pos(1),
+                    store: coord_types::ids::StoreInstanceId([0; 16]),
+                },
+            ),
+        );
+        f
+    };
+    let sync = SyncDecision {
+        ballot: b3,
+        source_ballot: b2,
+        entries: BTreeMap::from([(
+            y,
+            coord_consensus::SyncEntry {
+                command: y,
+                phase: Phase::Commit,
+                deps: vec![x],
+                path: coord_consensus::empty_path(),
+                paths: Vec::new(),
+                seqnum: 1,
+                admission: Some(y_payload.admission_digest()),
+            },
+        )]),
+        reproposed: BTreeSet::new(),
+        counted: Default::default(),
+        nothing: Default::default(),
+    };
+
+    let mut f = boot();
+    settle_collecting(
+        &mut f,
+        peer_event(r(0), ProtocolMessage::Sync(sync.clone())),
+    );
+    assert_eq!(
+        f.ballots().synced(),
+        b2,
+        "b3 installed over an unexecuted x"
+    );
+    assert_eq!(f.sync_execution_wait(), Some((b3, x)));
+    assert_eq!(f.syncs_held_for_execution(), 1);
+    assert!(f.holds_unexecuted());
+    assert_eq!(f.decided_unexecuted_held(), usize::MAX);
+    // Sent again, it is the same wait, counted once.
+    settle_collecting(
+        &mut f,
+        peer_event(r(0), ProtocolMessage::Sync(sync.clone())),
+    );
+    assert_eq!(f.syncs_held_for_execution(), 1);
+    assert_eq!(catch_up_asks(&f.request_catch_up(r(0))), vec![pos(0)]);
+
+    let page = ProtocolMessage::CatchUpPage {
+        ballot: b2,
+        after: ExecutionPosition::ZERO,
+        through: pos(1),
+        entries: vec![coord_consensus::CatchUpEntry {
+            command: x,
+            payload: Some(x_payload.clone()),
+            decided: Some(CommandRecord {
+                phase: Phase::Commit,
+                deps: Vec::new(),
+                keys: vec![vec![7]],
+                payload: Some(x_payload.admission_digest()),
+                paths: Vec::new(),
+                synced_seq: None,
+                path: coord_consensus::empty_path(),
+            }),
+            position: pos(1),
+            revision: None,
+            result_digest: Digest32([0x91; 32]),
+        }],
+    };
+    settle_collecting(&mut f, peer_event(r(0), page.clone()));
+    assert_eq!(f.next_executable(), Some(x));
+    assert_eq!(f.ballots().synced(), b2, "installed before x executed");
+    let x_outcome = AppliedOutcome {
+        position: pos(1),
+        revision: None,
+        result_digest: Digest32([0x91; 32]),
+        response: Vec::new(),
+    };
+    let effects = f.applied(x, &x_outcome).unwrap();
+    for e in durable_events(&effects) {
+        settle_collecting(&mut f, e);
+    }
+    assert_eq!(f.executed_through(), pos(1));
+    assert_eq!(
+        f.ballots().synced(),
+        b3,
+        "b3 not installed after x executed"
+    );
+    assert_eq!(f.sync_execution_wait(), None);
+
+    // Held, then another ballot promised: dropped as superseded.
+    let mut f = boot();
+    settle_collecting(
+        &mut f,
+        peer_event(r(0), ProtocolMessage::Sync(sync.clone())),
+    );
+    assert_eq!(f.sync_execution_wait(), Some((b3, x)));
+    settle_collecting(
+        &mut f,
+        peer_event(
+            r(2),
+            ProtocolMessage::NewLeader {
+                ballot: ballot(4, 2),
+                executed: ExecutionPosition::ZERO,
+                store: coord_types::ids::StoreInstanceId([0; 16]),
+            },
+        ),
+    );
+    assert_eq!(f.sync_execution_wait(), None);
+    assert!(
+        f.take_rejections()
+            .contains(&FollowerRejection::SyncSuperseded(b3))
+    );
+
+    // Astra on #422: b3's empty Sync row lands after b4's promise, so b3
+    // is synchronized and not activated (task-d30), and b4's Sync, over
+    // the same x, is held. The replica still asks, under the ballot it is
+    // active at, takes the page, executes x and installs b4.
+    let b4 = ballot(4, 0);
+    let mut f = boot();
+    let marker = f.step(peer_event(
+        r(0),
+        ProtocolMessage::Sync(SyncDecision {
+            ballot: b3,
+            source_ballot: b2,
+            entries: BTreeMap::new(),
+            reproposed: BTreeSet::new(),
+            counted: Default::default(),
+            nothing: Default::default(),
+        }),
+    ));
+    let promise = f.step(peer_event(
+        r(0),
+        ProtocolMessage::NewLeader {
+            ballot: b4,
+            executed: pos(1),
+            store: coord_types::ids::StoreInstanceId([0; 16]),
+        },
+    ));
+    for e in durable_events(&promise) {
+        settle_collecting(&mut f, e);
+    }
+    for e in durable_events(&marker) {
+        settle_collecting(&mut f, e);
+    }
+    assert_eq!(f.ballots().promised(), b4);
+    assert_eq!(f.ballots().synced(), b3);
+    assert_eq!(f.quorum().ballot(), b2);
+    let over_x = SyncDecision {
+        ballot: b4,
+        source_ballot: b3,
+        ..sync.clone()
+    };
+    settle_collecting(&mut f, peer_event(r(0), ProtocolMessage::Sync(over_x)));
+    assert_eq!(f.sync_execution_wait(), Some((b4, x)));
+    assert_eq!(f.ballots().synced(), b3);
+    assert!(f.can_ask_catch_up(), "{:?}", f.catch_up_paths());
+    // Asked at the ballot it is active at, b2, which the donor echoes.
+    let ask = f.request_catch_up(r(0));
+    assert_eq!(
+        sent_to(&ask, r(0)),
+        vec![ProtocolMessage::CatchUpRequest {
+            ballot: b2,
+            after: pos(0),
+        }]
+    );
+    settle_collecting(&mut f, peer_event(r(0), page.clone()));
+    assert_eq!(f.next_executable(), Some(x), "{:?}", f.catch_up_paths());
+    let effects = f.applied(x, &x_outcome).unwrap();
+    for e in durable_events(&effects) {
+        settle_collecting(&mut f, e);
+    }
+    assert_eq!(f.executed_through(), pos(1));
+    assert_eq!(f.sync_execution_wait(), None);
+    assert_eq!(
+        f.ballots().synced(),
+        b4,
+        "b4 not installed after x executed"
+    );
+
+    // task-d149: the same where y is at ACCEPT. Its candidate executed and
+    // forgot x too, and y reached it from a voter that still waits for x.
+    // Where the Sync proposes x again, y waits for that, and the Sync is
+    // installed.
+    let mut accepted = sync;
+    accepted.entries.get_mut(&y).unwrap().phase = Phase::Accept;
+    let mut f = boot();
+    settle_collecting(
+        &mut f,
+        peer_event(r(0), ProtocolMessage::Sync(accepted.clone())),
+    );
+    assert_eq!(f.ballots().synced(), b2, "y installed over an unexecuted x");
+    assert_eq!(f.sync_execution_wait(), Some((b3, x)));
+    settle_collecting(&mut f, peer_event(r(0), page));
+    let effects = f.applied(x, &x_outcome).unwrap();
+    for e in durable_events(&effects) {
+        settle_collecting(&mut f, e);
+    }
+    assert_eq!(f.ballots().synced(), b3);
+
+    accepted.reproposed.insert(x);
+    let mut f = boot();
+    settle_collecting(&mut f, peer_event(r(0), ProtocolMessage::Sync(accepted)));
+    assert_eq!(f.sync_execution_wait(), None);
+    assert_eq!(f.ballots().synced(), b3);
+}
+
 /// task-d109 review: a command pending a Sync's installation, which this
 /// voter held no record of when the Sync arrived, and whose record a
 /// submission then makes under other facts than the Sync named. The
@@ -11940,6 +12748,47 @@ fn a_report_whose_pages_came_before_a_promise_from_another_store_is_not_counted(
     same.promise(r(1), STORE_B);
     assert!(same.reports().iter().any(|rep| rep.replica == r(1)));
     assert!(same.try_select(usize::MAX, |_, _| false).unwrap().is_some());
+}
+
+/// The candidate's own report comes in no page: one that names it would
+/// count it twice (task-d139).
+#[test]
+fn a_page_that_names_the_candidate_is_refused() {
+    let (mut c, report) = store_campaign();
+    for page in coord_consensus::paginate(&report(0), STORE_A, 64) {
+        assert_eq!(c.page(page), Err(PageError::Inconsistent));
+    }
+    assert_eq!(c.pages_held(), 0);
+    assert_eq!(c.reports().len(), 1);
+}
+
+/// A report page is its voter's own to send, as a promise is (task-d139).
+#[test]
+fn a_page_that_another_voter_sends_is_not_taken() {
+    let b = ballot(1, 1);
+    for (sender, taken) in [(2, 0), (0, 1)] {
+        let mut f = Follower::new(FollowerConfig {
+            identity: identity(1),
+            quorum: quorum(ballot(0, 0)),
+            genesis: ballot(0, 0),
+            frontend: FRONTEND,
+            capacity: 16,
+        });
+        f.step(boot_event(1));
+        for e in durable_events(&f.campaign(b)) {
+            f.step(e);
+        }
+        let report = RecoveryReport {
+            replica: r(0),
+            ballot: b,
+            committed_ballot: ballot(0, 0),
+            entries: Vec::new(),
+        };
+        for page in coord_consensus::paginate(&report, STORE_A, 64) {
+            f.step(peer_event(r(sender), ProtocolMessage::ReportPage(page)));
+        }
+        assert_eq!(f.report_pages_held(), taken, "sent by {sender}");
+    }
 }
 
 /// A Sync entry for `d` at `phase` under `admission`, with no order.
@@ -12138,6 +12987,196 @@ fn a_nothing_sync_entry_over_a_commit_under_facts_stops() {
             .unwrap()
             .is_nothing()
     );
+}
+
+/// A committed entry is installed committed, whichever order the payloads
+/// arrive in (task-d139). A voter holding `d` accepted under other facts than
+/// the Sync names waits for its payload, and `c`, committed after `d`, was
+/// installed over the acceptance meanwhile: its commit was refused, since `d`
+/// was not committed yet, and nothing committed it again when `d` was. The
+/// leader proposes no command that it executed, so `c` and everything after
+/// it waited for catch-up.
+#[test]
+fn a_committed_entry_waits_for_the_commit_of_an_entry_it_depends_on() {
+    let mut cluster = Cluster::new(3);
+    let d = cluster.admit_at(1, 1, &[1]);
+    let c = cluster.admit_at(2, 1, &[1]);
+    let payloads: BTreeMap<_, _> = payload_rows(&cluster.nodes[1].storage)
+        .into_iter()
+        .collect();
+    install_sync_reproposing(
+        &mut cluster,
+        ballot(1, 2),
+        vec![sync_entry(
+            d,
+            Phase::Accept,
+            coord_consensus::NOTHING_ADMISSION,
+        )],
+        BTreeSet::from([c]),
+    );
+    let mut after = sync_entry(c, Phase::Commit, payloads[&c].admission_digest());
+    after.deps = vec![d];
+    install_sync(
+        &mut cluster,
+        ballot(2, 2),
+        vec![
+            sync_entry(d, Phase::Commit, payloads[&d].admission_digest()),
+            after,
+        ],
+    );
+    let phase = |cluster: &Cluster, x| cluster.nodes[1].follower().table().phase_of(x);
+    assert!(
+        phase(&cluster, &d) < Some(Phase::Commit),
+        "its payload is missing"
+    );
+    let effects = cluster.nodes[1].step(peer_event(
+        r(2),
+        ProtocolMessage::PayloadResponse {
+            command: d,
+            payload: payloads[&d].clone(),
+        },
+    ));
+    cluster.handle(1, effects);
+    assert!(phase(&cluster, &d) >= Some(Phase::Commit));
+    assert!(
+        phase(&cluster, &c) >= Some(Phase::Commit),
+        "{:?}",
+        phase(&cluster, &c)
+    );
+}
+
+/// #449 review: a commit held only as a pending entry, which the next Sync
+/// has at ACCEPT, stays as that Sync has it. The voter reports it accepted
+/// under the same facts and dependencies, and installs it so once its payload
+/// comes: the selection keeps the decision, and the new leader commits it
+/// again. One that the next Sync leaves out is carried at COMMIT: the control.
+#[test]
+fn a_pending_commit_that_the_next_sync_has_accepted_is_accepted_again() {
+    for named in [true, false] {
+        let mut cluster = Cluster::new(3);
+        let d = cluster.admit_at(1, 1, &[1]);
+        let payloads: BTreeMap<_, _> = payload_rows(&cluster.nodes[1].storage)
+            .into_iter()
+            .collect();
+        let facts = payloads[&d].admission_digest();
+        install_sync(
+            &mut cluster,
+            ballot(1, 2),
+            vec![sync_entry(
+                d,
+                Phase::Accept,
+                coord_consensus::NOTHING_ADMISSION,
+            )],
+        );
+        // Decided under its facts, and pending: its payload is gone here.
+        install_sync(
+            &mut cluster,
+            ballot(2, 2),
+            vec![sync_entry(d, Phase::Commit, facts)],
+        );
+        let phase = |cluster: &Cluster| cluster.nodes[1].follower().table().phase_of(&d);
+        assert!(
+            phase(&cluster) < Some(Phase::Commit),
+            "its payload is missing"
+        );
+        let next = if named {
+            vec![sync_entry(d, Phase::Accept, facts)]
+        } else {
+            vec![]
+        };
+        install_sync(&mut cluster, ballot(3, 2), next);
+        let expected = if named { Phase::Accept } else { Phase::Commit };
+        let report = cluster.nodes[1].follower().report(ballot(4, 2));
+        let [entry] = &report.entries[..] else {
+            panic!("one entry: {report:?}");
+        };
+        assert_eq!(
+            (entry.command, entry.phase, entry.admission, &entry.deps[..]),
+            (d, expected, Some(facts), &[][..])
+        );
+        let effects = cluster.nodes[1].step(peer_event(
+            r(2),
+            ProtocolMessage::PayloadResponse {
+                command: d,
+                payload: payloads[&d].clone(),
+            },
+        ));
+        cluster.handle(1, effects);
+        if named {
+            assert_eq!(phase(&cluster), Some(expected));
+        } else {
+            assert!(phase(&cluster) >= Some(expected));
+        }
+    }
+}
+
+/// #449 review: the payload that a pending commit waits for comes while the
+/// next Sync's marker is being written. It binds the nothing accepted here to
+/// the decided facts, which is no vote: once the marker is durable the command
+/// is still accepted, under those facts, as that Sync has it.
+#[test]
+fn a_payload_that_binds_an_acceptance_while_a_marker_is_in_flight_leaves_it_carried() {
+    let (mut f, d) = follower_with_x_promised(ballot(1, 2));
+    let payload = payload_record(admission(1, 1).1);
+    let facts = payload.admission_digest();
+    let nothing = coord_consensus::NOTHING_ADMISSION;
+    let promise = |b| {
+        peer_event(
+            r(2),
+            ProtocolMessage::NewLeader {
+                ballot: b,
+                executed: ExecutionPosition::ZERO,
+                store: coord_types::ids::StoreInstanceId([0; 16]),
+            },
+        )
+    };
+    let sync = |b, phase, admission| {
+        peer_event(
+            r(2),
+            ProtocolMessage::Sync(SyncDecision {
+                ballot: b,
+                source_ballot: ballot(0, 0),
+                entries: BTreeMap::from([(d, sync_entry(d, phase, admission))]),
+                reproposed: BTreeSet::new(),
+                counted: Default::default(),
+                nothing: Default::default(),
+            }),
+        )
+    };
+    let held = |f: &Follower| {
+        let record = f.table().record(&d).unwrap();
+        (record.phase, record.payload)
+    };
+    drive_durable(&mut f, sync(ballot(1, 2), Phase::Accept, nothing));
+    drive_durable(&mut f, promise(ballot(2, 2)));
+    drive_durable(&mut f, sync(ballot(2, 2), Phase::Commit, facts));
+    assert_eq!(held(&f), (Phase::Accept, Some(nothing)));
+    let last = ballot(3, 2);
+    drive_durable(&mut f, promise(last));
+    let marker = f.step(sync(last, Phase::Accept, facts));
+    let bound = f.step(peer_event(
+        r(2),
+        ProtocolMessage::PayloadResponse {
+            command: d,
+            payload,
+        },
+    ));
+    // Bound already, and the marker isn't durable yet.
+    assert_eq!(held(&f), (Phase::Accept, Some(facts)));
+    assert_eq!(durable_events(&marker).len(), 1);
+    for event in durable_events(&marker)
+        .into_iter()
+        .chain(durable_events(&bound))
+    {
+        drive_durable(&mut f, event);
+    }
+    let report = f.report(ballot(4, 2));
+    let reported: Vec<_> = report
+        .entries
+        .iter()
+        .map(|e| (e.command, e.phase, e.admission))
+        .collect();
+    assert_eq!(reported, [(d, Phase::Accept, Some(facts))]);
 }
 
 /// A proposal of `d` under `admission` from the leader of `b`, with no
@@ -13282,6 +14321,9 @@ fn a_nothing_sync_entry_over_a_commit_stops_before_its_dependencies() {
     let e = cluster.admit_at(2, 2, &[]);
     let mut entry = sync_entry(d, Phase::Commit, coord_consensus::NOTHING_ADMISSION);
     entry.deps = vec![e];
+    // `e` is left out and never executed here, so task-d147's rule would
+    // hold the Sync, and with it the stop, until catch-up brought `e`.
+    cluster.nodes[1].follower_mut().set_installer_rule(false);
     let rejections = install_sync(&mut cluster, ballot(1, 2), vec![entry]);
     assert!(
         rejections.iter().any(|r| matches!(
@@ -13316,6 +14358,65 @@ fn a_duplicate_nothing_proposal_of_an_adopted_commit_stops() {
         d,
         coord_consensus::NOTHING_ADMISSION,
     );
+    let rejections = cluster.nodes[1].follower_mut().take_rejections();
+    assert!(
+        rejections.iter().any(|r| matches!(
+            r,
+            FollowerRejection::IncompatibleAdmission { command, held, selected }
+                if *command == d
+                    && *held == facts
+                    && *selected == coord_consensus::NOTHING_ADMISSION
+        )),
+        "{rejections:?}"
+    );
+    assert_eq!(cluster.nodes[1].follower().halted(), Some(d));
+}
+
+/// The same once the command executed and the full table retired it, while
+/// its adoption and payload are still kept: the duplicate is no less a second
+/// decision (Astra on #451).
+#[test]
+fn a_duplicate_nothing_proposal_of_a_retired_adoption_stops() {
+    let mut cluster = Cluster::new(17);
+    let mut submitted = Vec::new();
+    for n in 0..48u8 {
+        submitted.push(cluster.admit(u64::from(n) + 1, n));
+        cluster.settle();
+    }
+    let follower = cluster.nodes[1].follower();
+    let d = submitted
+        .iter()
+        .copied()
+        .find(|c| {
+            follower.table().record(c).is_none()
+                && follower.table().phase_of(c) == Some(Phase::Executed)
+                && follower.payload(c).is_some()
+        })
+        .expect("a retired command whose payload is kept");
+    let facts = facts_of(&cluster.nodes[1], &d).expect("its payload");
+    let row = follower.ledger().record(&d).expect("its row").clone();
+    let mut again = |admission| {
+        cluster.nodes[1].step(peer_event(
+            r(0),
+            ProtocolMessage::Proposal(coord_consensus::FastAck {
+                replica: r(0),
+                ballot: ballot(0, 0),
+                command: d,
+                deps: row.deps.clone(),
+                paths: row.paths.clone(),
+                path: row.path,
+                admission,
+                seqnum: Some(1),
+            }),
+        ))
+    };
+    // The leader's own proposal again is answered as it was.
+    let answered = sent_to(&again(facts), r(0));
+    let acknowledged = |m: &ProtocolMessage| matches!(m, ProtocolMessage::SlowAck(a) if a.command == d && a.admission == facts);
+    assert!(answered.iter().any(acknowledged), "{answered:?}");
+    // The other is not acknowledged.
+    let effects = again(coord_consensus::NOTHING_ADMISSION);
+    assert_eq!(sent_to(&effects, r(0)), vec![]);
     let rejections = cluster.nodes[1].follower_mut().take_rejections();
     assert!(
         rejections.iter().any(|r| matches!(
@@ -13825,6 +14926,29 @@ fn forgotten_decisions_selected_again(
     lagging: Lagging,
     rules: coord_consensus::SelectionRules,
 ) -> (Cluster, Vec<CommandId>) {
+    forgotten_decisions(lagging, rules, false)
+}
+
+/// The schedule above, with the installer-side rule on at nodes 0 and 1
+/// (`installer_rule`) or off (task-d147). On, neither installs b4, and
+/// `lagging` makes no difference.
+fn forgotten_decisions(
+    lagging: Lagging,
+    rules: coord_consensus::SelectionRules,
+    installer_rule: bool,
+) -> (Cluster, Vec<CommandId>) {
+    let (mut c, decided) = forgotten_decisions_before_b12(lagging, installer_rule);
+    c.nodes[0].follower_mut().set_selection_rules(rules);
+    c.campaign(0, ballot(12, 0));
+    c.settle_resending(3);
+    (c, decided)
+}
+
+/// The schedule above as b12's campaign finds it.
+fn forgotten_decisions_before_b12(
+    lagging: Lagging,
+    installer_rule: bool,
+) -> (Cluster, Vec<CommandId>) {
     let capacity = 4usize;
     let mut c = Cluster::with_capacity(507, capacity);
     c.campaign(2, ballot(1, 2));
@@ -13868,6 +14992,13 @@ fn forgotten_decisions_selected_again(
     if lagging == Lagging::NeverInstalls {
         c.cut.push((2, 1));
     }
+    // b4's `y4` is at COMMIT after `y3`, which b4 leaves out and neither
+    // node 0 nor node 1 executed: the installer-side rule holds b4 at
+    // both (task-d147). Off, they install it: the history task-d125's
+    // check is for.
+    for n in [0usize, 1] {
+        c.nodes[n].follower_mut().set_installer_rule(installer_rule);
+    }
     let b4 = ballot(4, 2);
     c.campaign(2, b4);
     c.settle_resending(3);
@@ -13877,15 +15008,30 @@ fn forgotten_decisions_selected_again(
             .iter()
             .any(|d| d.ballot == b4)
     };
-    assert!(installed(&c, 0));
-    assert_eq!(installed(&c, 1), lagging == Lagging::Installs);
+    if installer_rule {
+        for n in [0usize, 1] {
+            assert!(!installed(&c, n), "node {n} installed b4");
+        }
+        let f = c.nodes[0].follower();
+        let (held, wait) = f.sync_execution_wait().expect("node 0 holds b4");
+        assert_eq!(held, b4);
+        assert!(decided.contains(&wait), "b4 waits on {wait:?}");
+        assert_eq!(f.syncs_held_for_execution(), 1);
+        if lagging == Lagging::Installs {
+            assert_eq!(
+                c.nodes[1].follower().sync_execution_wait().map(|(b, _)| b),
+                Some(b4),
+                "node 1 holds b4"
+            );
+        }
+    } else {
+        assert!(installed(&c, 0));
+        assert_eq!(installed(&c, 1), lagging == Lagging::Installs);
+    }
     // b12 from {0, 1}: node 2 is cut off.
     c.cut = vec![(2, 0), (0, 2), (2, 1), (1, 2)];
     c.crash(0);
     c.revive(0, quorum(b4));
-    c.nodes[0].follower_mut().set_selection_rules(rules);
-    c.campaign(0, ballot(12, 0));
-    c.settle_resending(3);
     (c, decided)
 }
 
@@ -13953,6 +15099,102 @@ fn review_507_no_decided_command_is_reproposed_without_the_install() {
     for rules in RULES {
         let (mut c, decided) = forgotten_decisions_selected_again(Lagging::NeverInstalls, rules);
         given_up_as_behind(&mut c, 0, ballot(12, 0), decided[4]);
+    }
+}
+
+/// The premise of `theorem_a_slow_decision_survives` on the reports of these
+/// histories. Nodes 2 and 1 decided each command at b1, and node 2's rows
+/// say under what.
+///
+/// - The installer-side rule on, as voters run now: nobody installs b4, and
+///   node 1's report shows each decision to b12.
+/// - The rule off: nodes 0 and 1 hold b4, or node 0 alone. `y4` on is
+///   reported at COMMIT, and `y3`, which b4 left out, by `y4` after it. What
+///   was decided before `y3` is in no report that b12 may rest on, and meets
+///   no case: only the refusal on `y3` keeps b12 from deciding it again.
+/// - Node 2 itself, which executed them all, meets the premise for each.
+#[test]
+fn review_507_the_reports_remember_what_was_decided() {
+    let nobody = |_: &CommandId| false;
+    for lagging in [Lagging::Installs, Lagging::NeverInstalls] {
+        for installer_rule in [false, true] {
+            let (mut c, commands) = forgotten_decisions_before_b12(lagging, installer_rule);
+            let rows: BTreeMap<CommandId, CommandRecord> =
+                dependency_rows(&c.nodes[2].storage).into_iter().collect();
+            let decisions: Vec<Decision> = commands
+                .iter()
+                .map(|d| Decision {
+                    command: *d,
+                    deps: rows[d].deps.clone(),
+                    facts: rows[d].payload.expect("a decided command's facts"),
+                    ballot: ballot(1, 2),
+                    voted: BTreeSet::from([r(1), r(2)]),
+                    path: None,
+                })
+                .collect();
+            let recorded = |who: &ExecutedAs, reports: &[RecoveryReport]| -> Vec<_> {
+                decisions
+                    .iter()
+                    .map(|d| witness::recorded(d, who, reports))
+                    .collect()
+            };
+            let report = |c: &Cluster, i: usize, b| c.nodes[i].follower().report(b);
+            let b12 = ballot(12, 0);
+            let reports = [report(&c, 0, b12), report(&c, 1, b12)];
+            let expected = if installer_rule {
+                vec![Some(Recorded::Shown); 9]
+            } else {
+                let mut left = vec![None; 4];
+                left.push(Some(Recorded::LeftOut));
+                left.extend([Some(Recorded::Committed); 4]);
+                left
+            };
+            let context = format!("{lagging:?}, installer rule {installer_rule}");
+            assert_eq!(
+                recorded(&ExecutedAs(BTreeMap::new()), &reports),
+                expected,
+                "{context}"
+            );
+            for rules in RULES {
+                let selected = coord_consensus::select_ruled(
+                    &quorum(b12),
+                    &reports,
+                    |_, _| false,
+                    |_| None,
+                    &nobody,
+                    rules,
+                )
+                .unwrap();
+                for (d, how) in decisions.iter().zip(&expected) {
+                    let kept = selected.entries.get(&d.command);
+                    match how {
+                        Some(Recorded::Shown | Recorded::Committed) => {
+                            let kept = kept.expect("carried");
+                            assert_eq!(kept.deps, d.deps, "{context}");
+                            assert_eq!(kept.admission, Some(d.facts), "{context}");
+                        }
+                        _ => assert_eq!(kept, None, "{context}"),
+                    }
+                    assert!(!selected.nothing.contains(&d.command), "{context}");
+                }
+            }
+            // Node 2, back, campaigns with node 1's report.
+            c.crash(2);
+            c.revive(2, quorum(ballot(4, 2)));
+            let b14 = ballot(14, 2);
+            let executed = commands
+                .iter()
+                .map(|d| (*d, coord_consensus::ExecutedFacts::With(rows[d].clone())))
+                .collect();
+            assert_eq!(
+                recorded(
+                    &ExecutedAs(executed),
+                    &[report(&c, 1, b14), report(&c, 2, b14)]
+                ),
+                vec![Some(Recorded::Executed); 9],
+                "{context}"
+            );
+        }
     }
 }
 
@@ -14035,6 +15277,61 @@ fn review_507_with_the_executor_gone_every_campaign_is_behind() {
     }
 }
 
+/// task-d147, the installer-side rule (TIP-0002 V0a), on the schedule of
+/// `review_507_with_the_executor_gone_every_campaign_is_behind`. b4 carries
+/// `y4` at COMMIT after `y3`, which it leaves out because node 2 executed
+/// and forgot it. Nodes 0 and 1 executed none of it, so neither installs
+/// b4: each holds it, waiting on catch-up. Node 2, the one voter that
+/// executed anything, is then lost for good. b12, from {0, 1}, is no
+/// longer refused as `Behind`: node 1 reports `x′` through `y7` at ACCEPT
+/// under the ballot it accepted them in, node 0 reports nothing past it,
+/// and the selection carries each decided command as it was decided, at
+/// ACCEPT with the dependencies node 2 executed it under, and re-proposes
+/// none of them. Both survivors then execute them in node 2's order.
+/// With the rule off the same schedule is refused on `y3`, every campaign
+/// after it too (the test above).
+#[test]
+fn task_d147_with_the_executor_gone_the_survivors_lead() {
+    for lagging in [Lagging::Installs, Lagging::NeverInstalls] {
+        for rules in RULES {
+            let (mut c, decided) = forgotten_decisions(lagging, rules, true);
+            let b12 = ballot(12, 0);
+            assert!(
+                matches!(c.nodes[0].role, Some(Role::Leader(_))),
+                "{lagging:?}, {rules:?}: b12 won"
+            );
+            let d = sync_rows(&c.nodes[0].storage)
+                .into_iter()
+                .find(|d| d.ballot == b12)
+                .expect("b12's Sync");
+            assert!(
+                decided.iter().all(|x| !d.reproposed.contains(x)),
+                "{lagging:?}, {rules:?}: b12 re-proposes a decided command"
+            );
+            // Node 2 executed each after the one before it.
+            for w in decided.windows(2) {
+                let e = &d.entries[&w[1]];
+                assert_eq!(e.phase, Phase::Accept, "{lagging:?}: {:?}", w[1]);
+                assert!(
+                    e.deps.contains(&w[0]),
+                    "{lagging:?}: {:?} after {:?}",
+                    w[1],
+                    w[0]
+                );
+            }
+            c.crash(2);
+            c.cut.clear();
+            c.settle_resending(5);
+            for n in [0usize, 1] {
+                assert_eq!(
+                    c.nodes[n].executed, decided,
+                    "{lagging:?}, {rules:?}: node {n} executes node 2's order"
+                );
+            }
+        }
+    }
+}
+
 /// task-d123's machine test (#312 verdict 7372818224, test 4): the seed
 /// 771 shape (protocol_sim row 5, three voters, with every
 /// acknowledgement to followers lost), driven through the real `Leader`
@@ -14057,10 +15354,9 @@ fn review_507_with_the_executor_gone_every_campaign_is_behind() {
 /// With node 0 lost, nodes 1 and 2 report the model test's shape
 /// (`a_fast_decision_after_a_command_accepted_past_its_members_record_is_kept`),
 /// and node 2's selection keeps `x` after `f`, with `f` at ACCEPT after
-/// `b`, and re-proposes `e`, with task-d121's rule on or off. Without
-/// task-d123's arm in the path check's walk, the walk reads node 1's
-/// record of `f` through to `e`, which the order check drops, and
-/// node 2's selection re-proposes `x`.
+/// `b`, and re-proposes `e`, with task-d121's rule on or off. Read through
+/// node 1's own record of `f`, which names `e`, that selection re-proposed
+/// `x`.
 #[test]
 fn task_d123_a_fast_decision_after_an_acceptance_past_the_members_record_is_kept() {
     for rules in RULES {
@@ -14203,4 +15499,274 @@ fn task_d123_a_fast_decision_after_an_acceptance_past_the_members_record_is_kept
         assert_eq!(pure.entries[&x].deps, vec![f]);
         assert!(pure.reproposed.contains(&e));
     }
+}
+
+/// task-d148, found by task-d142's model of the whole system, on five voters.
+/// Commands `y`, `p`, `z` and `c` share a key, and their identities sort so.
+/// - Ballot 0's leader proposes `y`, then `p`, to node 2 alone. Node 2 adopts
+///   `y`, and gets no payload for `p`. The leader is lost.
+/// - Node 1 wins ballot 1 from nodes 3 and 4, which hold neither. Node 2 takes
+///   `p`'s payload after its promise, so it pre-accepts `p` after `y`. The
+///   Sync, which names neither, releases `y` and demotes `p`. Node 2's log of
+///   the key still digests `y` (design Section 4.4).
+/// - The clients present `y` and `p` again, and node 1 decides both with nodes
+///   3 and 4. It proposes `c` after `p`, and node 2, whose log is still `y`,
+///   `p`, acknowledges `c` with the leader's path and dependencies: `c` is
+///   decided fast. Node 2's record of `p` is still the demoted one, after
+///   `y`.
+/// - `z` and then `y` reach node 2 again, so it holds `y` after `z`.
+///
+/// Node 4 then campaigns, and reads node 2's report. `p` is an entry, held at
+/// ACCEPT by nodes 3 and 4. Read through node 2's stale record of it, `c`
+/// followed `y` and, through that, `z`, which no ballot decided: `c` was
+/// proposed again, after `z`, while node 1 had executed `y`, `p`, `c`.
+#[test]
+fn a_fast_decision_after_a_command_of_an_old_record_is_kept() {
+    // Identities in the order that the re-proposals would take.
+    let mut names = Cluster::with_voters(1, 32, 5);
+    let mut seqs: Vec<(CommandId, u64)> = (1..=4)
+        .map(|seq| (names.admit_at(seq, 1, &[]), seq))
+        .collect();
+    seqs.sort_unstable();
+    let [ys, ps, zs, cs] = [seqs[0].1, seqs[1].1, seqs[2].1, seqs[3].1];
+
+    let mut cluster = Cluster::with_voters(1, 32, 5);
+    let all: Vec<(u8, u8)> = (0..5).flat_map(|a| (0..5).map(move |b| (a, b))).collect();
+    cluster.no_fetch = (0..5).collect();
+    // Ballot 0: only r2 hears r0's proposal of y, and r0 is lost.
+    cluster.cut = all.iter().copied().filter(|p| *p != (0, 2)).collect();
+    let y = cluster.admit_at(ys, 1, &[2, 0]);
+    cluster.settle();
+    // ... and that of p, without its payload.
+    let p = cluster.admit_at(ps, 1, &[0]);
+    cluster.settle();
+    let payload = match cluster.nodes[0].role.as_ref().unwrap() {
+        Role::Leader(l) => l.payload(&p).unwrap().clone(),
+        Role::Follower(_) => unreachable!(),
+    };
+    assert_eq!(
+        cluster.nodes[2].follower().table().phase_of(&y),
+        Some(Phase::Accept)
+    );
+    cluster.crash(0);
+
+    // Ballot 1: r1 wins it from r3 and r4, which hold nothing.
+    let apart = |a: u8| all.iter().copied().filter(move |(f, t)| *f == a || *t == a);
+    cluster.cut = apart(2).collect();
+    let b1 = ballot(1, 1);
+    cluster.campaign(1, b1);
+    cluster.settle();
+    assert!(matches!(cluster.nodes[1].role, Some(Role::Leader(_))));
+    // r2 promises it, takes a submission of p, and then its Sync.
+    let effects = cluster.nodes[2].step(peer_event(
+        r(1),
+        ProtocolMessage::NewLeader {
+            ballot: b1,
+            executed: ExecutionPosition::ZERO,
+            store: coord_types::ids::StoreInstanceId([0; 16]),
+        },
+    ));
+    cluster.handle(2, effects);
+    let effects = cluster.nodes[2].step(peer_event(
+        r(0),
+        ProtocolMessage::PayloadResponse {
+            command: p,
+            payload,
+        },
+    ));
+    cluster.handle(2, effects);
+    let sync = sync_rows(&cluster.nodes[3].storage).pop().unwrap();
+    assert_eq!((sync.ballot, sync.entries.len()), (b1, 0));
+    let effects = cluster.nodes[2].step(peer_event(r(1), ProtocolMessage::Sync(sync)));
+    cluster.handle(2, effects);
+    assert_eq!(cluster.nodes[2].follower().quorum().ballot(), b1);
+    assert_eq!(cluster.nodes[2].follower().table().phase_of(&y), None);
+    assert_eq!(
+        cluster.nodes[2].follower().table().phase_of(&p),
+        Some(Phase::PreAccept)
+    );
+
+    // The clients present y and p again, and r1, r3 and r4 decide them.
+    // r3 and r4 don't hear that they did.
+    cluster.drop_committed = vec![(1, 3), (1, 4)];
+    for seq in [ys, ps] {
+        cluster.admit_at(seq, 1, &[1, 3, 4]);
+        cluster.settle();
+    }
+    // c is decided fast by r1, r2 and r3.
+    cluster.cut = vec![(1, 2)];
+    cluster.drop_proposals = vec![(1, 3), (1, 4)];
+    let c = cluster.admit_at(cs, 1, &[1, 2, 3]);
+    cluster.settle();
+    assert_eq!(cluster.nodes[1].executed, [y, p, c]);
+    // z and y reach r2.
+    let z = cluster.admit_at(zs, 1, &[2]);
+    cluster.admit_at(ys, 1, &[2]);
+    cluster.crash(1);
+
+    let next = ballot(2, 4);
+    let orders = [
+        [2, 3, 4],
+        [2, 4, 3],
+        [3, 2, 4],
+        [3, 4, 2],
+        [4, 2, 3],
+        [4, 3, 2],
+    ];
+    for reporters in orders {
+        let reports: Vec<_> = reporters
+            .iter()
+            .map(|i| cluster.nodes[*i].follower().report(next))
+            .collect();
+        let held = |c: &CommandId| {
+            let report = reports.iter().find(|report| report.replica == r(2))?;
+            report.entries.iter().find(|e| e.command == *c)
+        };
+        assert_eq!(held(&p).map(|e| e.deps.clone()), Some(vec![y]));
+        assert_eq!(held(&y).map(|e| e.deps.clone()), Some(vec![z]));
+        let decision = coord_consensus::select(&quorum_among(next, 5), &reports).unwrap();
+        assert_eq!(
+            decision.entries.get(&c).map(|e| (e.phase, e.deps.clone())),
+            Some((Phase::Accept, vec![p])),
+            "reproposed {:?}",
+            decision.reproposed
+        );
+    }
+    cluster.cut = Vec::new();
+    cluster.drop_proposals = Vec::new();
+    cluster.no_fetch = Vec::new();
+    cluster.campaign(4, next);
+    cluster.settle_resending(3);
+    for i in 2..5 {
+        assert_eq!(cluster.nodes[i].executed, [y, p, c, z], "r{i}");
+    }
+}
+
+/// A replica casts no fast vote before it installed every entry of its Sync
+/// (task-d150).
+///
+/// - On ballot 0 nodes 0 and 4 accept `a`, which node 1 doesn't hear of: it holds
+///   `e` and then `t`. Node 3 wins ballot 1 from nodes 1 and 4: `a` is an entry,
+///   and so is `t`, after `e`, which is proposed again. So node 3's path log
+///   starts from `t`, and node 1 has the Sync.
+/// - Node 4 wins ballot 2 from node 0, which holds `a`, and node 2, which holds
+///   `t` alone. Its Sync names `t` and not `e`, so node 3 lets go of
+///   `e`, and holds `t` still.
+/// - Node 1 wins ballot 3 from nodes 0 and 2. Its selection is that of ballot 1
+///   again, and so its path log starts from `t` too. Node 3 follows it. It
+///   doesn't hold `e`, so the entry of `t` waits.
+/// - `f` and `c` come, and nodes 1, 2 and 3 order them alike: node 3's records
+///   had the leader's dependencies and its path, which decided both fast. Then
+///   a submission of `e` reaches node 3, which orders it after `c`.
+///
+/// Node 0 then campaigns, and reads the reports of nodes 3 and 4 and its own.
+/// `c`, `f`, `t`, `e` and `c` went round in a circle there, so both `c` and
+/// `f` were proposed again, `c` first.
+#[test]
+fn no_fast_vote_before_the_whole_sync_is_installed() {
+    // Identities in the order that the re-proposals would take.
+    let mut names = Cluster::with_voters(1, 32, 5);
+    let mut seqs: Vec<(CommandId, u64)> = (1..=5)
+        .map(|seq| (names.admit_at(seq, 1, &[]), seq))
+        .collect();
+    seqs.sort_unstable();
+    let [a, es, ts, cs, fs] = [seqs[0].1, seqs[1].1, seqs[2].1, seqs[3].1, seqs[4].1];
+
+    let mut cluster = Cluster::with_voters(1, 32, 5);
+    let all: Vec<(u8, u8)> = (0..5).flat_map(|a| (0..5).map(move |b| (a, b))).collect();
+    // Node `a` hears nodes `b` and `c`, and they hear it.
+    let only = |a: u8, b: u8, c: u8| -> Vec<(u8, u8)> {
+        let open = [(a, b), (b, a), (a, c), (c, a)];
+        all.iter().copied().filter(|p| !open.contains(p)).collect()
+    };
+    let sync_of = |cluster: &Cluster, i: usize, b: Ballot| {
+        assert!(matches!(cluster.nodes[i].role, Some(Role::Leader(_))));
+        let sync = sync_rows(&cluster.nodes[i].storage).pop().unwrap();
+        assert_eq!(sync.ballot, b);
+        sync
+    };
+    // Node 3 promises the ballot of `sync` late, and takes it.
+    let follow = |cluster: &mut Cluster, sync: &SyncDecision| {
+        let new_leader = ProtocolMessage::NewLeader {
+            ballot: sync.ballot,
+            executed: ExecutionPosition::ZERO,
+            store: coord_types::ids::StoreInstanceId([0; 16]),
+        };
+        for message in [new_leader, ProtocolMessage::Sync(sync.clone())] {
+            let effects = cluster.nodes[3].step(peer_event(sync.ballot.leader, message));
+            cluster.handle(3, effects);
+            cluster.convert_roles();
+        }
+        let quorum = cluster.nodes[3].follower().quorum();
+        assert_eq!(quorum.ballot(), sync.ballot);
+    };
+
+    // Ballot 0.
+    cluster.cut.clone_from(&all);
+    cluster.cut.retain(|p| *p != (0, 4) && *p != (4, 0));
+    let a = cluster.admit_at(a, 1, &[0, 4]);
+    cluster.settle();
+    let e = cluster.admit_at(es, 1, &[1]);
+    let t = cluster.admit_at(ts, 1, &[1]);
+    // Ballot 1.
+    cluster.cut = only(3, 1, 4);
+    cluster.drop_sync = vec![(3, 4)];
+    cluster.drop_proposals = all.clone();
+    cluster.campaign(3, ballot(1, 3));
+    cluster.settle();
+    let first = sync_of(&cluster, 3, ballot(1, 3));
+    assert_eq!(first.entries.get(&t).map(|x| x.deps.clone()), Some(vec![e]));
+    assert!(first.reproposed.contains(&e));
+    // Ballot 2.
+    cluster.cut = only(4, 0, 2);
+    cluster.no_fetch = vec![0, 1, 2, 3];
+    cluster.drop_sync = vec![(4, 0), (4, 2)];
+    cluster.admit_at(ts, 1, &[2]);
+    cluster.campaign(4, ballot(2, 4));
+    cluster.settle();
+    let second = sync_of(&cluster, 4, ballot(2, 4));
+    assert_eq!(second.entries.keys().copied().collect::<Vec<_>>(), [a]);
+    assert!(second.reproposed.contains(&t));
+    follow(&mut cluster, &second);
+    let table = cluster.nodes[3].follower().table();
+    assert_eq!(table.phase_of(&e), None);
+    assert_eq!(table.phase_of(&t), Some(Phase::PreAccept));
+    // Ballot 3.
+    cluster.cut = only(1, 0, 2);
+    cluster.no_fetch = vec![0, 3, 4];
+    cluster.drop_sync = vec![(1, 0)];
+    cluster.drop_proposals.retain(|p| *p != (1, 2));
+    cluster.campaign(1, ballot(3, 1));
+    cluster.settle();
+    let third = sync_of(&cluster, 1, ballot(3, 1));
+    assert_eq!(third.entries.get(&t).map(|x| x.deps.clone()), Some(vec![e]));
+    follow(&mut cluster, &third);
+    let f = cluster.admit_at(fs, 1, &[1, 2, 3]);
+    let c = cluster.admit_at(cs, 1, &[1, 2, 3]);
+    cluster.settle();
+    cluster.admit_at(es, 1, &[3]);
+
+    let record = |i: usize| {
+        let table = match cluster.nodes[i].role.as_ref().unwrap() {
+            Role::Follower(f) => f.table(),
+            Role::Leader(l) => l.table(),
+        };
+        let record = table.record(&c).unwrap();
+        (record.deps.clone(), record.path)
+    };
+    assert_eq!(record(1).0, [f]);
+    assert_eq!(record(2), record(1));
+    let decided = record(3) == record(1);
+    let next = ballot(4, 0);
+    let reports = [3, 4, 0].map(|i| match cluster.nodes[i].role.as_ref().unwrap() {
+        Role::Follower(f) => f.report(next),
+        Role::Leader(l) => l.report(next),
+    });
+    let decision = coord_consensus::select(&quorum_among(next, 5), &reports).unwrap();
+    assert!(
+        !decided || decision.entries.contains_key(&c),
+        "a command decided fast is proposed again: {:?}",
+        decision.reproposed
+    );
+    assert!(!decided, "a fast vote before the entry of t is installed");
 }

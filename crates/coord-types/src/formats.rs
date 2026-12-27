@@ -39,6 +39,11 @@
 //! after activation is a restore (task-59), with everything that costs.
 
 use serde::{Deserialize, Serialize};
+#[cfg(verus_keep_ghost)]
+use vstd::prelude::*;
+
+#[cfg(verus_keep_ghost)]
+pub mod proof;
 
 /// The versions of one format this build can read, and the one it
 /// writes.
@@ -295,7 +300,9 @@ pub const fn admit(format: Format, version: u32) -> Result<(), FormatError> {
 /// replicated behaviour or writes durable state an older voter could
 /// not fully interpret -- not for a local optimization, and not for
 /// anything a single node decides alone.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[cfg_attr(not(verus_keep_ghost), derive(Serialize, Deserialize))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[repr(u16)]
 pub enum Feature {
     /// Quorum-certified checkpoint floors and the readiness promises
@@ -386,8 +393,12 @@ pub enum Feature {
     DecidedNothingPrepared = 0x000D,
 }
 
+#[cfg_attr(verus_keep_ghost, verus_verify)]
 impl Feature {
     /// Every feature, in identifier order.
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        ensures Feature::ALL@ == proof::every_feature(),
+    ))]
     pub const ALL: [Feature; 13] = [
         Feature::CheckpointFloor,
         Feature::SealedHandoff,
@@ -403,7 +414,9 @@ impl Feature {
         Feature::DecidedNothing,
         Feature::DecidedNothingPrepared,
     ];
+}
 
+impl Feature {
     /// The frozen identifier.
     pub const fn id(self) -> u16 {
         self as u16

@@ -582,6 +582,35 @@ fn every_in_flight_promise_completes_independently() {
     assert_eq!(state.in_flight(), None);
 }
 
+/// The highest promise bounds a new ballot, not the last one in flight
+/// (task-d138): with ballot 7 durable before ballot 6, a row for a ballot
+/// between them would lower the promise on disk, and this replica would
+/// have promised 7 and then less.
+#[test]
+fn a_promise_durable_out_of_order_still_bounds_a_new_ballot() {
+    let b = boot(1);
+    let mut a = alloc(b);
+    let mut state = voter();
+    state
+        .on_new_leader(peer(0), ballot(1, 6, 0), b, &mut a, &[])
+        .unwrap();
+    let e7 = state
+        .on_new_leader(peer(2), ballot(1, 7, 2), b, &mut a, &[])
+        .unwrap();
+    let Effect::Persist(row) = &e7.persist else {
+        panic!("{:?}", e7.persist);
+    };
+    state.on_storage(&durable(row.barrier, 2));
+    assert_eq!(state.in_flight().unwrap().ballot, ballot(1, 6, 0));
+    assert_eq!(
+        state.on_new_leader(peer(2), ballot(1, 6, 2), b, &mut a, &[]),
+        Err(PromiseRejection::NotHigher {
+            promised: ballot(1, 7, 2)
+        })
+    );
+    assert!(state.promise_again(peer(2), ballot(1, 7, 2), b).is_some());
+}
+
 #[test]
 fn the_synchronized_ballot_never_regresses_or_leaves_the_epoch() {
     let mut state = voter();

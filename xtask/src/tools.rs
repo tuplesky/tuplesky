@@ -20,6 +20,19 @@ struct Tool {
     version_pattern: String,
     #[serde(default)]
     kind: Option<String>,
+    /// `models` for the model checkers (task-d134), `proofs` for the proof
+    /// tools (task-d137), `kani` for Kani (task-d136): each installed and
+    /// checked apart from the other tools (`--models`, `--proofs`,
+    /// `--kani`).
+    #[serde(default)]
+    group: Option<String>,
+    /// For a `tree`, `jar` or `bundled` tool, the command installed into
+    /// the bin directory.
+    #[serde(default)]
+    command: Option<String>,
+    /// For a `bundled` tool, the `tree` tool whose directory holds it.
+    #[serde(default)]
+    bundled_in: Option<String>,
     #[serde(default)]
     download: Vec<Download>,
 }
@@ -27,12 +40,19 @@ struct Tool {
 #[derive(Deserialize)]
 struct Download {
     platform: String,
+    /// Every download's, but a `bundled` tool's: its carrier is what is
+    /// downloaded.
+    #[serde(default)]
     url: String,
     sha256: String,
     member: String,
+    /// A `tree` tool's executable inside `member`, or a `jar` tool's main
+    /// class.
+    #[serde(default)]
+    entry: Option<String>,
 }
 
-pub(crate) fn check(root: &Path, install: bool, skip_npm: bool) -> Result<()> {
+pub(crate) fn check(root: &Path, install: bool, skip_npm: bool, group: Option<&str>) -> Result<()> {
     let manifest_path = root.join("tools/manifest.toml");
     let manifest: Manifest = toml::from_str(&std::fs::read_to_string(&manifest_path)?)
         .context("parsing tools/manifest.toml")?;
@@ -45,11 +65,18 @@ pub(crate) fn check(root: &Path, install: bool, skip_npm: bool) -> Result<()> {
         if skip_npm {
             args.push("--skip-npm");
         }
+        let option = group.map(|group| format!("--{group}"));
+        if let Some(option) = &option {
+            args.push(option);
+        }
         crate::run(root, "python3", &args)?;
     }
     let mut missing = Vec::new();
     for tool in &manifest.tool {
         if skip_npm && tool.kind.as_deref() == Some("npm") {
+            continue;
+        }
+        if tool.group.as_deref() != group {
             continue;
         }
         let (program, args) = tool
@@ -80,15 +107,28 @@ pub(crate) fn check(root: &Path, install: bool, skip_npm: bool) -> Result<()> {
                     ));
                 }
             }
-            _ => missing.push(format!(
+            Ok(o) => missing.push(format!(
+                "{}: `{}` failed ({}; expected {}): {}",
+                tool.name,
+                tool.version_command.join(" "),
+                o.status,
+                tool.version,
+                String::from_utf8_lossy(&o.stderr)
+                    .lines()
+                    .rfind(|l| !l.trim().is_empty())
+                    .unwrap_or("")
+                    .trim()
+            )),
+            Err(_) => missing.push(format!(
                 "{}: not installed (expected {})",
                 tool.name, tool.version
             )),
         }
     }
     if !missing.is_empty() {
+        let option = group.map(|group| format!(" --{group}")).unwrap_or_default();
         bail!(
-            "tool manifest check failed:\n  {}\nInstall with `cargo xtask check-tools --install`",
+            "tool manifest check failed:\n  {}\nInstall with `cargo xtask check-tools --install{option}`",
             missing.join("\n  ")
         );
     }
@@ -103,8 +143,22 @@ fn validate(manifest: &Manifest) -> Result<()> {
         if tool.download.is_empty() {
             bail!("{}: binary tool without downloads", tool.name);
         }
+        let bundled = tool.kind.as_deref() == Some("bundled");
+        if bundled {
+            let carried = manifest.tool.iter().any(|carrier| {
+                carrier.kind.as_deref() == Some("tree")
+                    && carrier.group == tool.group
+                    && Some(&carrier.name) == tool.bundled_in.as_ref()
+            });
+            if !carried {
+                bail!("{}: no tree tool of its group carries it", tool.name);
+            }
+        }
         for d in &tool.download {
-            if !d.url.starts_with("https://") || d.url.contains("latest") {
+            if bundled != d.url.is_empty() {
+                bail!("{}: only a bundled tool has no download URL", tool.name);
+            }
+            if !bundled && (!d.url.starts_with("https://") || d.url.contains("latest")) {
                 bail!(
                     "{}: download URL must be a pinned https release URL: {}",
                     tool.name,
@@ -117,7 +171,23 @@ fn validate(manifest: &Manifest) -> Result<()> {
             if d.member.is_empty() || d.member.starts_with('/') || d.member.contains("..") {
                 bail!("{}: unsafe archive member {}", tool.name, d.member);
             }
-            if !d.url.contains(&tool.version) {
+            match tool.kind.as_deref() {
+                Some(kind @ ("tree" | "jar" | "bundled")) => {
+                    let entry = d.entry.as_deref().unwrap_or("");
+                    if !bundled
+                        && (entry.is_empty() || entry.starts_with('/') || entry.contains(".."))
+                    {
+                        bail!("{}: unsafe or missing entry for {}", tool.name, d.platform);
+                    }
+                    let command = tool.command.as_deref().unwrap_or("");
+                    if command.is_empty() || command.contains('/') {
+                        bail!("{}: a {kind} tool needs a plain command name", tool.name);
+                    }
+                }
+                None => {}
+                Some(other) => bail!("{}: unknown tool kind {other}", tool.name),
+            }
+            if !bundled && !d.url.contains(&tool.version) {
                 bail!(
                     "{}: download {} does not name version {}",
                     tool.name,

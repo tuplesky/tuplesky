@@ -96,6 +96,7 @@
 //!   only after the durable commit.
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
+#![cfg_attr(verus_keep_ghost, feature(proc_macro_hygiene))]
 
 // task-j05 step 7's negative controls each remove a guard so the suite can
 // show it catches the removal. A build without debug assertions refuses
@@ -132,6 +133,7 @@ pub mod recovery_map;
 pub mod retry;
 pub mod speculate;
 pub mod sync;
+pub mod tails;
 pub mod view;
 pub mod views;
 pub mod watch;

@@ -518,6 +518,13 @@ fn a_rendered_snapshot_carries_no_secret_or_key_shaped_text() {
                 entries: 9100,
                 largest_map: 1700,
             },
+            gc: coord_daemon::metrics::Gc {
+                batches: 12,
+                rows_deleted: 9000,
+                floor: 4100,
+                collected: 4000,
+                done: 4000,
+            },
             flushes: Flushes {
                 flushes: 900,
                 api_events: 4000,

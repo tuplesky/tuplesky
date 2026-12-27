@@ -28,6 +28,7 @@
 //! can keep runtimes and engines out of core crates.
 #![forbid(unsafe_code)]
 #![no_std]
+#![cfg_attr(verus_keep_ghost, feature(proc_macro_hygiene))]
 #![warn(missing_docs)]
 extern crate alloc;
 
@@ -36,6 +37,8 @@ pub mod error;
 pub mod formats;
 pub mod identity;
 pub mod ids;
+#[cfg(verus_keep_ghost)]
+pub mod laws;
 pub mod logical_v1;
 pub mod ordered_key;
 pub mod wire_v1;

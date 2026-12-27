@@ -47,13 +47,16 @@
 //! feature's support (task-d99): the machines do no I/O and keep no row
 //! per peer.
 
-use std::collections::{BTreeMap, VecDeque};
+pub mod rows;
 
 use coord_checkpoint::peer_store::PeerStoreV1;
 use coord_core::effect::{BarrierId, BootId, StoreUpdate};
 use coord_core::event::PeerProvenance;
 use coord_core::outbox::BarrierAllocator;
 use coord_types::ids::{ReplicaId, ReplicaIncarnation, StoreInstanceId};
+
+pub use rows::Settled;
+use rows::{Known, Peer, StoreRows};
 
 /// What the check did, since boot.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -117,28 +120,12 @@ pub enum Check {
     },
 }
 
-/// What became of the row batches, in order.
-#[derive(Debug, Default, PartialEq, Eq)]
-pub struct Settled {
-    /// Batches now durable: what they held may go on.
-    pub durable: Vec<BarrierId>,
-    /// Batches that failed: what they held is dropped.
-    pub failed: Vec<BarrierId>,
-}
-
-#[derive(Debug)]
-struct Batch {
-    barrier: BarrierId,
-    key: (ReplicaId, ReplicaIncarnation),
-}
-
 /// A voter's record of the store each peer spoke from.
 #[derive(Debug)]
 pub struct PeerStores {
     /// Every row read or journaled since boot, and the batch it is in
     /// while that is not yet durable.
-    rows: BTreeMap<(ReplicaId, ReplicaIncarnation), (StoreInstanceId, Option<BarrierId>)>,
-    unsettled: VecDeque<Batch>,
+    rows: StoreRows,
     barriers: BarrierAllocator,
     /// Refusals since the last [`PeerStores::take_rejections`].
     rejections: Vec<String>,
@@ -151,8 +138,7 @@ impl PeerStores {
     /// peer and incarnation first come up.
     pub fn new(incarnation: ReplicaIncarnation, boot: BootId) -> Self {
         PeerStores {
-            rows: BTreeMap::new(),
-            unsettled: VecDeque::new(),
+            rows: StoreRows::new(),
             barriers: BarrierAllocator::new(incarnation, boot).for_peer_stores(),
             rejections: Vec::new(),
             counts: PeerStoreCounts::default(),
@@ -166,31 +152,29 @@ impl PeerStores {
         voter: &ReplicaId,
         incarnation: ReplicaIncarnation,
     ) -> Option<StoreInstanceId> {
-        self.rows
-            .get(&(*voter, incarnation))
-            .map(|(store, _)| *store)
+        self.rows.store(&(*voter, incarnation))
     }
 
-    /// The row for `key`: the one kept since boot, or else the durable
-    /// one `durable` reads, kept from now on.
-    fn row(
+    /// What the row for `key` says of `store`: the one kept since boot, or
+    /// else the durable one `durable` reads, kept from now on.
+    fn known(
         &mut self,
-        key: (ReplicaId, ReplicaIncarnation),
+        key: Peer,
+        store: StoreInstanceId,
         durable: impl FnOnce() -> Result<Option<StoreInstanceId>, String>,
-    ) -> Result<Option<(StoreInstanceId, Option<BarrierId>)>, String> {
-        if let Some(row) = self.rows.get(&key) {
-            return Ok(Some(*row));
+    ) -> Result<Known, String> {
+        if self.rows.store(&key).is_none()
+            && let Some(on_disk) = durable()?
+        {
+            self.rows.read(key, on_disk);
         }
-        Ok(durable()?.map(|store| {
-            self.rows.insert(key, (store, None));
-            (store, None)
-        }))
+        Ok(self.rows.known(&key, store))
     }
 
-    /// Journal a row recording `store` for `key`.
+    /// Journal a row recording `store` for `key`, which has none.
     fn journal(
         &mut self,
-        key: (ReplicaId, ReplicaIncarnation),
+        key: Peer,
         store: StoreInstanceId,
     ) -> Result<(BarrierId, Vec<StoreUpdate>), String> {
         let row = PeerStoreV1 {
@@ -202,8 +186,7 @@ impl PeerStores {
             .update()
             .map_err(|e| format!("the peer store row: {e:?}"))?;
         let barrier = self.barriers.allocate();
-        self.rows.insert(key, (store, Some(barrier)));
-        self.unsettled.push_back(Batch { barrier, key });
+        self.rows.write(key, store, barrier);
         Ok((barrier, vec![update]))
     }
 
@@ -218,16 +201,16 @@ impl PeerStores {
         durable: impl FnOnce() -> Result<Option<StoreInstanceId>, String>,
     ) -> Result<Check, String> {
         let key = (voter, incarnation);
-        match self.row(key, durable)? {
-            Some((held, None)) if held == store => {
+        match self.known(key, store, durable)? {
+            Known::Same => {
                 self.counts.matched += 1;
                 Ok(Check::Pass)
             }
-            Some((held, Some(barrier))) if held == store => {
+            Known::SameOnce(barrier) => {
                 self.counts.held += 1;
                 Ok(Check::Wait(barrier))
             }
-            Some((recorded, _)) => {
+            Known::Other(recorded) => {
                 self.counts.refused += 1;
                 self.rejections.push(format!(
                     "a promise or report from voter {voter:?} (incarnation {}) names store \
@@ -237,7 +220,7 @@ impl PeerStores {
                 ));
                 Ok(Check::Refused { recorded })
             }
-            None => {
+            Known::Unknown => {
                 let (barrier, updates) = self.journal(key, store)?;
                 self.counts.recorded += 1;
                 Ok(Check::Record { barrier, updates })
@@ -259,8 +242,8 @@ impl PeerStores {
         named: Named,
         durable: impl FnOnce() -> Result<Option<StoreInstanceId>, String>,
     ) -> Result<Option<StoreInstanceId>, String> {
-        match self.row((leader, incarnation), durable)? {
-            Some((recorded, _)) if recorded != store => {
+        match self.known((leader, incarnation), store, durable)? {
+            Known::Other(recorded) => {
                 let what = match named {
                     Named::Candidate => {
                         self.counts.refused_candidates += 1;
@@ -279,7 +262,7 @@ impl PeerStores {
                 ));
                 Ok(Some(recorded))
             }
-            _ => Ok(None),
+            Known::Same | Known::SameOnce(_) | Known::Unknown => Ok(None),
         }
     }
 
@@ -295,9 +278,9 @@ impl PeerStores {
         durable: impl FnOnce() -> Result<Option<StoreInstanceId>, String>,
     ) -> Result<Option<(BarrierId, Vec<StoreUpdate>)>, String> {
         let key = (voter, incarnation);
-        match self.row(key, durable)? {
-            Some((held, _)) if held == store => Ok(None),
-            Some((recorded, _)) => {
+        match self.known(key, store, durable)? {
+            Known::Same | Known::SameOnce(_) => Ok(None),
+            Known::Other(recorded) => {
                 self.counts.disagreed += 1;
                 self.rejections.push(format!(
                     "a Sync from leader {leader:?} counted store {store:?} for voter {voter:?} \
@@ -307,7 +290,7 @@ impl PeerStores {
                 ));
                 Ok(None)
             }
-            None => {
+            Known::Unknown => {
                 let learned = self.journal(key, store)?;
                 self.counts.learned += 1;
                 Ok(Some(learned))
@@ -322,36 +305,14 @@ impl PeerStores {
         is_durable: impl Fn(&BarrierId) -> bool,
         is_failed: impl Fn(&BarrierId) -> bool,
     ) -> Settled {
-        let mut settled = Settled::default();
-        while let Some(batch) = self.unsettled.front() {
-            let barrier = batch.barrier;
-            let key = batch.key;
-            if is_failed(&barrier) {
-                self.unsettled.pop_front();
-                self.counts.failed += 1;
-                if matches!(self.rows.get(&key), Some((_, Some(b))) if *b == barrier) {
-                    self.rows.remove(&key);
-                }
-                settled.failed.push(barrier);
-                continue;
-            }
-            if !is_durable(&barrier) {
-                break;
-            }
-            self.unsettled.pop_front();
-            if let Some((_, in_flight)) = self.rows.get_mut(&key)
-                && *in_flight == Some(barrier)
-            {
-                *in_flight = None;
-            }
-            settled.durable.push(barrier);
-        }
+        let settled = self.rows.settle(is_durable, is_failed);
+        self.counts.failed += settled.failed.len() as u64;
         settled
     }
 
     /// Whether a row batch is still waiting on the journal.
     pub fn unsettled(&self) -> bool {
-        !self.unsettled.is_empty()
+        self.rows.unsettled()
     }
 
     /// Count what [`HeldFrames::hold`] did with a frame it did not hold.

@@ -34,6 +34,7 @@
 //! the daemon (task-43). No production listener exists here.
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
+#![cfg_attr(verus_keep_ghost, feature(proc_macro_hygiene))]
 
 pub mod admission;
 pub mod clock;
@@ -41,6 +42,7 @@ pub mod codes;
 pub mod collector;
 pub mod dispatch;
 pub mod ingress;
+pub mod outcome;
 pub mod trace;
 pub mod wire;
 

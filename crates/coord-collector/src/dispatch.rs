@@ -542,6 +542,12 @@ impl Dispatcher {
         out
     }
 
+    /// Whether `connection`'s watch `watch_id` is still a subscription
+    /// here: opened, and not yet cancelled by its caller or ended.
+    pub fn holds_watch(&self, connection: u64, watch_id: u64) -> bool {
+        self.watches.contains_key(&(connection, watch_id))
+    }
+
     /// Cancel a watch this dispatcher opened, so both the hub and this
     /// dispatcher forget the subscription. Answers whether there was
     /// one.

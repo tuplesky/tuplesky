@@ -11,10 +11,11 @@
 //! retry after any of them changes keeps the same identity. A different
 //! canonical payload under the same retry key is a
 //! [`IdentityError::RequestIdentityConflict`].
-
 use core::fmt;
 
 use serde::{Deserialize, Serialize};
+#[cfg(verus_keep_ghost)]
+use vstd::prelude::*;
 
 use crate::error::{IdentityError, ValidationError};
 use crate::ids::{
@@ -23,9 +24,20 @@ use crate::ids::{
 };
 use crate::logical_v1::LogicalRequest;
 
+#[cfg(verus_keep_ghost)]
+verus! {
+
+broadcast use crate::laws::group_bytes;
+
+} // verus!
 /// A 32-byte BLAKE3 output.
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[cfg_attr(not(verus_keep_ghost), derive(Serialize, Deserialize))]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Digest32(pub [u8; 32]);
+
+#[cfg(verus_keep_ghost)]
+crate::verus_serde!(Digest32);
 
 impl fmt::Debug for Digest32 {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -151,7 +163,9 @@ impl HashDomain {
 }
 
 /// The stable retry key of one client invocation.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[cfg_attr(not(verus_keep_ghost), derive(Serialize, Deserialize))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct RetryKey {
     /// Cluster/restore identity.
     pub cluster_id: ClusterId,
@@ -164,6 +178,9 @@ pub struct RetryKey {
     /// Per-instance request sequence.
     pub request_sequence: RequestSequence,
 }
+
+#[cfg(verus_keep_ghost)]
+crate::verus_serde!(RetryKey);
 
 impl RetryKey {
     /// Fixed 72-byte canonical encoding: four 16-byte IDs then the big-endian
@@ -181,8 +198,13 @@ impl RetryKey {
 
 /// Command identity: a domain-separated digest of retry key and canonical
 /// logical request.
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[cfg_attr(not(verus_keep_ghost), derive(Serialize, Deserialize))]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct CommandId(pub Digest32);
+
+#[cfg(verus_keep_ghost)]
+crate::verus_serde!(CommandId);
 
 impl fmt::Debug for CommandId {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -203,8 +225,12 @@ impl CommandId {
     pub fn from_canonical(retry_key: &RetryKey, canonical: &[u8]) -> Self {
         CommandId(HashDomain::CommandId.digest(&[&retry_key.canonical_bytes(), canonical]))
     }
+}
 
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+impl CommandId {
     /// Borrow the raw digest bytes.
+    #[cfg_attr(verus_keep_ghost, verus_spec(r => ensures *r == self.0.0))]
     pub const fn as_bytes(&self) -> &[u8; 32] {
         &self.0.0
     }

@@ -81,6 +81,8 @@
 //! [`coord_core::outbox::Outbox`] release gate refuses to newly authorize
 //! its vote under the newer promise.
 
+mod doubt;
+
 use std::collections::{BTreeMap, VecDeque};
 use std::fmt;
 use std::num::NonZeroU32;
@@ -93,12 +95,13 @@ use coord_journal_api::engine::{JournalEngine, ReadBudget};
 use coord_journal_api::failure::{JournalError, JournalFailure};
 use coord_journal_api::frontier::{AppliedFrontier, CheckpointPointerV1, FrontierError, Frontiers};
 use coord_journal_api::group::{GroupEntry, GroupError, GroupLimits, GroupReceipt, GroupWrite};
-use coord_journal_api::head::{HeadError, HeadState, Reconciled, StreamHead, WrittenBytes};
+use coord_journal_api::head::{HeadError, HeadState, StreamHead, WrittenBytes};
 use coord_journal_api::record::{
     JOURNAL_RECORD_FORMAT_V1, JournalRecordV1, LifecycleRecordV1, MAX_RECORD_BYTES,
     MAX_RECORD_KEY_BYTES, MAX_RECORD_UPDATES, MAX_RECORD_VALUE_BYTES, RecordBody, RecordDraft,
-    RecordError, RecordExpectation, RecordOrigin, TransitionContext,
+    RecordError, RecordOrigin, TransitionContext,
 };
+use coord_journal_api::replay::Replay;
 use coord_journal_api::stream::{
     ShardId, StorageStreamId, StreamAllocator, StreamError, StreamKey, StreamMappingV1,
 };
@@ -754,6 +757,13 @@ struct Domain<E: LocalEngine> {
     /// records back puts them back, as the caller's thread leaves them,
     /// so the records are due when they were and the ask stands.
     lent_spent: Option<LentSpent>,
+    /// A GC batch waiting for the next commit that carries records
+    /// (task-d114, design Section 17.5.1): it rides that commit, after
+    /// its records, and never makes a commit of its own.
+    maintenance: Vec<StoreUpdate>,
+    /// Whether the commit lent now carries a GC batch: its outcome,
+    /// whatever it is, ends the batch.
+    maintenance_lent: bool,
 }
 
 /// The ask and the hold's start a lent commit spent (#238 review).
@@ -865,6 +875,14 @@ pub struct Replayed {
     pub recovery_replay: Duration,
     /// Rows in the recovery map once the attach is done.
     pub recovery_rows: usize,
+    /// Each key's tails rows the attach rebuilt from `decided_v1`
+    /// (task-d116), if it rebuilt them: the map's were not kept past the
+    /// projection's last stale record, or it had none (an image an alpha
+    /// build published, or none at all).
+    pub tails_rebuilt: Option<usize>,
+    /// How long that rebuild took: it grows with history, and runs only
+    /// after a change to a decided record the lowering could not follow.
+    pub tails_rebuild: Duration,
 }
 
 impl Replayed {
@@ -1657,15 +1675,29 @@ impl<J: JournalEngine, E: LocalEngine> JournaledStore<J, E> {
                 recovery_from: baseline,
                 recovery_replay: Duration::ZERO,
                 recovery_rows: 0,
+                tails_rebuilt: None,
+                tails_rebuild: Duration::ZERO,
             },
             checkpoint: None,
             held_since: None,
             commit_asked: None,
             lent_spent: None,
+            maintenance: Vec::new(),
+            maintenance_lent: false,
             ask_cause: AskCause::Other,
         };
+        // Whether the image's tails and the projection's stale records are
+        // this build's through their stamps, read before the replay moves
+        // either (review on #417): if not, an older build lowered records
+        // after them, and the tails are rebuilt below whatever they say,
+        // kept past the projection's gap.
+        let tails_covered = crate::tails::image_covered(&image.map)?;
+        let tails_gap = crate::tails::projection_gap(
+            &state.reader.snapshot()?,
+            meta.stamp.journal_seq().get(),
+        )?;
         let started = Instant::now();
-        Self::replay_recovery(
+        let chain = Self::replay_recovery(
             self.journal.as_ref().expect(HELD),
             &mut state,
             image,
@@ -1676,12 +1708,17 @@ impl<J: JournalEngine, E: LocalEngine> JournaledStore<J, E> {
         Self::replay(
             self.journal.as_ref().expect(HELD),
             &mut state,
+            chain,
             self.limits,
             self.profile,
         )?;
-        state.replayed.recovery_rows = state.gate.recovery().len();
         state.replayed.through = state.frontiers.materialized();
         state.replayed.took = started.elapsed();
+        let started = Instant::now();
+        state.replayed.tails_rebuilt =
+            Self::rebuild_tails(&state, tails_covered && tails_gap.is_none(), tails_gap)?;
+        state.replayed.tails_rebuild = started.elapsed();
+        state.replayed.recovery_rows = state.gate.recovery().len();
         // Replay moved the projection forward, so the application
         // frontiers have to describe the recovered history rather than
         // the projection as it was found. Leaving them at the pre-replay
@@ -1767,6 +1804,33 @@ impl<J: JournalEngine, E: LocalEngine> JournaledStore<J, E> {
         Ok(())
     }
 
+    /// Rebuild each key's tails in the recovery map from the projection's
+    /// decided records (task-d116; design Section 17.18, point 2), unless
+    /// the map's are kept past the projection's last stale record and the
+    /// image and the projection were `covered` by a build that keeps them:
+    /// after the replay, before the domain serves anything. They are kept
+    /// past the projection's `gap` too, which its next commit writes as a
+    /// stale record if the replay has not. Returns the rows rebuilt, if it
+    /// rebuilt them.
+    fn rebuild_tails(
+        domain: &Domain<E>,
+        covered: bool,
+        gap: Option<u64>,
+    ) -> Result<Option<usize>, JournaledError> {
+        let snapshot = domain.reader.snapshot()?;
+        let map = domain.gate.recovery().clone();
+        if covered && crate::tails::kept(&map, &snapshot)? {
+            return Ok(None);
+        }
+        let past = crate::tails::stale_at(&snapshot)?
+            .unwrap_or(0)
+            .max(gap.unwrap_or(0));
+        let fold = crate::tails::Fold::of_view(&snapshot)?;
+        let rows = fold.rows().len();
+        domain.gate.amend_recovery(fold.into_delta(&map, past));
+        Ok(Some(rows))
+    }
+
     /// Lower the records `(C, M]` into the recovery map and the index alone
     /// (task-d117, step 2; design Section 17.17, boot step 5): `image` is
     /// the map at `C`, and the projection holds the records' other rows
@@ -1778,12 +1842,15 @@ impl<J: JournalEngine, E: LocalEngine> JournaledStore<J, E> {
     /// names, which the replay brings from the image's frontier to the
     /// projection's: so those rows are there, and a row the lowering would
     /// write to it is dropped, not read back.
+    ///
+    /// Returns the replay as it stands at `M`, for the records after it to go
+    /// on from, or nothing if there was no record to read.
     fn replay_recovery(
         journal: &J,
         domain: &mut Domain<E>,
         image: RecoveryImage,
         limits: JournalLimits,
-    ) -> Result<(), JournaledError> {
+    ) -> Result<Option<Replay>, JournaledError> {
         let target = domain.frontiers.materialized();
         let from = image.represented();
         domain.gate.install_recovery(image.map);
@@ -1799,17 +1866,10 @@ impl<J: JournalEngine, E: LocalEngine> JournaledStore<J, E> {
                 // (#376 review: one classification on both paths).
                 return Err(JournaledError::ProjectionInvalid(NOT_THE_JOURNALS_RECORD));
             }
-            return Ok(());
+            return Ok(None);
         }
-        let mut expect = RecordExpectation {
-            origin: domain.origin,
-            seq: from
-                .checked_next()
-                .map_err(|_| JournaledError::Record(RecordError::Malformed))?,
-            predecessor: image.stamp.last_batch_digest(),
-        };
+        let mut chain = Replay::after(domain.origin, from, image.stamp.last_batch_digest())?;
         let snapshot = domain.reader.snapshot()?;
-        let mut accepted = ReplicaIncarnation::ZERO;
         let mut at = from;
         let mut last = image.stamp.last_batch_digest();
         while at < target {
@@ -1828,17 +1888,7 @@ impl<J: JournalEngine, E: LocalEngine> JournaledStore<J, E> {
                 if record.seq() > target {
                     break;
                 }
-                // As the replay below: a record of an earlier generation
-                // of this replica is its own history, never a later one.
-                let written_at = record.origin().incarnation;
-                if written_at >= accepted && written_at <= domain.origin.incarnation {
-                    expect.origin.incarnation = written_at;
-                }
-                if !cfg!(feature = "negative-control-skip-replay-validation") {
-                    record.verify(&expect)?;
-                }
-                accepted = written_at;
-                expect = expect.after(&record)?;
+                follow(&record, &mut chain)?;
                 lowered.lower_record(
                     &base,
                     &mut assigner,
@@ -1862,33 +1912,33 @@ impl<J: JournalEngine, E: LocalEngine> JournaledStore<J, E> {
         {
             return Err(JournaledError::ProjectionInvalid(NOT_THE_JOURNALS_RECORD));
         }
-        Ok(())
+        Ok(Some(chain))
     }
 
-    /// Replay `(M, J]` into the projection, verifying the chain first. The
+    /// Replay `(M, J]` into the projection, verifying the chain first: where
+    /// `read` has read the records up to `M`, on from there, so that none may
+    /// go back to an incarnation before theirs (#461 review). The
     /// replayed records complete no barrier: they belong to whatever boot
     /// wrote them, and old send callbacks are never replayed.
     fn replay(
         journal: &J,
         domain: &mut Domain<E>,
+        read: Option<Replay>,
         limits: JournalLimits,
         profile: ProjectionProfile,
     ) -> Result<(), JournaledError> {
         let target = domain.frontiers.durable();
-        let mut expect = RecordExpectation {
-            origin: domain.origin,
-            seq: match domain.frontiers.materialized().checked_next() {
-                Ok(seq) => seq,
-                Err(_) => return Ok(()),
-            },
-            predecessor: domain.head_digest,
+        let after = match read {
+            Some(chain) => Ok(chain),
+            None => Replay::after(
+                domain.origin,
+                domain.frontiers.materialized(),
+                domain.head_digest,
+            ),
         };
-        // The generation the last accepted record was written under.
-        // Nothing is known about the record at `M` beyond its digest, so
-        // the first replayed record may carry any generation up to the
-        // one the mapping serves; every record after it may not go
-        // below the record before it, within a page or across one.
-        let mut accepted = ReplicaIncarnation::ZERO;
+        let Ok(mut chain) = after else {
+            return Ok(());
+        };
         let mut first = true;
         while domain.frontiers.materialized() < target {
             let page = journal.read_suffix(
@@ -1903,27 +1953,7 @@ impl<J: JournalEngine, E: LocalEngine> JournaledStore<J, E> {
             }
             let mut batch: Vec<Durable> = Vec::new();
             for record in page.records {
-                // A prefix written by an earlier generation of this same
-                // replica is this node's own history (task-58): an
-                // authorized key replacement carries the stream forward,
-                // so the records below the cut legitimately carry the
-                // generation that wrote them. Never a *later* one --
-                // that would be a stream that has moved past this node
-                // -- and never an *earlier* one than the record before
-                // it: a generation only ever advances, so a record that
-                // went back would be one a fenced generation wrote after
-                // its replacement, which is exactly what the fence is
-                // for. Either way the expectation is left where it was
-                // and the verification below refuses the record.
-                let written_at = record.origin().incarnation;
-                if written_at >= accepted && written_at <= domain.origin.incarnation {
-                    expect.origin.incarnation = written_at;
-                }
-                // The negative control (task-j05 step 7, never in a
-                // release) replays without verifying the chain.
-                if let Err(e) = record.verify(&expect)
-                    && !cfg!(feature = "negative-control-skip-replay-validation")
-                {
+                if let Err(e) = follow(&record, &mut chain) {
                     // The first record above the projection names, as its
                     // predecessor, the record the projection's stamp
                     // claims to have applied last. A mismatch there is a
@@ -1935,8 +1965,6 @@ impl<J: JournalEngine, E: LocalEngine> JournaledStore<J, E> {
                     return Err(e.into());
                 }
                 first = false;
-                accepted = written_at;
-                expect = expect.after(&record)?;
                 batch.push(Durable {
                     barrier: None,
                     record,
@@ -3631,35 +3659,27 @@ impl<J: JournalEngine, E: LocalEngine> JournaledStore<J, E> {
                     let _ = recovered;
                     last.seq()
                 };
-                match state.head.reconcile(recovered) {
-                    Ok(Reconciled::Present(_)) => {
+                let written: Vec<_> = inflight
+                    .iter()
+                    .map(|item| (item.barrier, item.record.seq()))
+                    .collect();
+                match doubt::settle(&mut state.head, recovered, &written) {
+                    Ok((true, events)) => {
                         state.frontiers.advance_durable(last.seq())?;
                         state.head_digest = last.digest();
                         report.journaled = inflight.len();
+                        report.events.extend(events);
                         for item in inflight {
                             state.journaled_frontier =
                                 frontier_after(state.journaled_frontier, &item.record);
-                            if let Some(barrier) = item.barrier {
-                                report.events.push(StorageEvent::JournalDurable {
-                                    barrier_id: barrier,
-                                    journal_seq: item.record.seq(),
-                                });
-                            }
                             state.held_since.get_or_insert_with(Instant::now);
                             state.pending.push(item);
                         }
                         state.status = DomainStatus::Ready;
                     }
-                    Ok(Reconciled::Absent(_)) => {
-                        for item in &inflight {
-                            if let Some(barrier) = item.barrier {
-                                report.rejected += 1;
-                                report.events.push(StorageEvent::Failed {
-                                    barrier_id: barrier,
-                                    error: StorageError::DefinitelyNotCommitted,
-                                });
-                            }
-                        }
+                    Ok((false, events)) => {
+                        report.rejected += events.len();
+                        report.events.extend(events);
                         let dropped = state.drop_queue();
                         report.rejected += dropped.len();
                         report.events.extend(dropped);
@@ -3840,13 +3860,11 @@ impl<J: JournalEngine, E: LocalEngine> JournaledStore<J, E> {
         let mut seq = snapshot.meta().stamp.journal_seq();
         let mut records = Vec::new();
         if seq < durable {
-            let mut expect = RecordExpectation {
-                origin: state.origin,
-                seq: seq.checked_next().map_err(|_| {
-                    CutError::Journal(JournaledError::Record(RecordError::Malformed))
-                })?,
-                predecessor: snapshot.meta().stamp.last_batch_digest(),
-            };
+            // The attach replayed what earlier incarnations wrote, so all
+            // that is left was written under the one the stream serves.
+            let mut chain =
+                Replay::after_own(state.origin, seq, snapshot.meta().stamp.last_batch_digest())
+                    .map_err(|e| CutError::Journal(e.into()))?;
             // A journal lent to the appender cannot be read here; a cut
             // that needs the suffix is refused until it is back.
             let journal = self
@@ -3867,10 +3885,7 @@ impl<J: JournalEngine, E: LocalEngine> JournaledStore<J, E> {
                         break;
                     }
                     record
-                        .verify(&expect)
-                        .map_err(|e| CutError::Journal(e.into()))?;
-                    expect = expect
-                        .after(&record)
+                        .follow(&mut chain)
                         .map_err(|e| CutError::Journal(e.into()))?;
                     seq = record.seq();
                     records.push(record);
@@ -3897,6 +3912,9 @@ impl<J: JournalEngine, E: LocalEngine> JournaledStore<J, E> {
             ));
         };
         let pending = std::mem::take(&mut state.pending);
+        // The batch ends with this commit, whatever its outcome: one that
+        // did not land is planned again from the cursors it left.
+        let maintenance = std::mem::take(&mut state.maintenance);
         let mut meta = state.meta;
         let mut failure: Option<&'static str> = None;
         // The records are already durable in the journal, so this list is
@@ -3910,6 +3928,7 @@ impl<J: JournalEngine, E: LocalEngine> JournaledStore<J, E> {
         let commit = match project(
             engine,
             &pending,
+            &maintenance,
             &mut meta,
             next,
             &state.gate,
@@ -4066,6 +4085,44 @@ impl<J: JournalEngine, E: LocalEngine> JournaledStore<J, E> {
         for state in self.domains.values_mut() {
             state.ask_for_commit(cause);
         }
+    }
+
+    /// Queue a GC batch for `domain` (task-d114, design Section 17.5.1):
+    /// its updates ride the next projection commit that carries records,
+    /// after them, in the same transaction, and the key index takes its
+    /// removals with the commit. It never makes a commit of its own, so on
+    /// a domain with nothing to commit it waits for the next record. The
+    /// commit's outcome ends it: one that did not land loses it, and the
+    /// next batch is planned from the cursors the projection holds.
+    ///
+    /// One batch at a time: refused while one is queued or lent
+    /// ([`JournaledStore::maintenance_out`]), since a second plan before
+    /// the first is published would read the same cursors.
+    pub fn queue_maintenance(
+        &mut self,
+        domain: DomainId,
+        updates: Vec<StoreUpdate>,
+    ) -> Result<(), JournaledError> {
+        let state = self
+            .domains
+            .get_mut(&domain)
+            .ok_or(JournaledError::UnknownDomain)?;
+        if !state.maintenance.is_empty() || state.maintenance_lent {
+            return Err(JournaledError::Quarantined(
+                "a GC batch queued while another is out",
+            ));
+        }
+        state.maintenance = updates;
+        Ok(())
+    }
+
+    /// Whether `domain` has a GC batch queued or riding a lent commit
+    /// (task-d114). Once it has none, the last batch's commit has been
+    /// taken back: published with it if it landed, dropped if not.
+    pub fn maintenance_out(&self, domain: DomainId) -> bool {
+        self.domains
+            .get(&domain)
+            .is_some_and(|state| !state.maintenance.is_empty() || state.maintenance_lent)
     }
 
     /// When the next held projection commit is due to go out
@@ -4335,9 +4392,12 @@ impl<J: JournalEngine, E: LocalEngine> JournaledStore<J, E> {
             });
             let records = std::mem::take(&mut state.pending);
             state.lent = Some(records.len());
+            let maintenance = std::mem::take(&mut state.maintenance);
+            state.maintenance_lent = !maintenance.is_empty();
             materializer.submit(MaterializeJob {
                 domain: *id,
                 engine,
+                maintenance,
                 next: state.frontiers.materialized().checked_next().ok(),
                 durable: state.commit_durably(profile, records.len()),
                 records,
@@ -4481,6 +4541,7 @@ fn take_back<E: LocalEngine>(
         .ok_or(JournaledError::UnknownDomain)?;
     state.engine = Some(engine);
     state.lent = None;
+    state.maintenance_lent = false;
     // The records go back in front of what was journaled meanwhile,
     // unless the projection conclusively took them.
     let spent = state.lent_spent.take();
@@ -4582,6 +4643,7 @@ fn take_back<E: LocalEngine>(
 fn project<E: LocalEngine>(
     engine: &mut E,
     pending: &[Durable],
+    maintenance: &[StoreUpdate],
     meta: &mut DurableMeta,
     next: Option<LocalJournalSeq>,
     gate: &Frontier,
@@ -4590,6 +4652,8 @@ fn project<E: LocalEngine>(
     held: &mut Option<IndexDelta>,
 ) -> Result<Option<Result<(), CommitFailure>>, JournaledError> {
     let mut tx = engine.begin_write()?;
+    // The stamp this commit starts from (task-d116's coverage mark).
+    let before = meta.stamp.journal_seq().get();
     let index = gate.index();
     let mut assigner = Assigner::new(&index);
     // The protocol rows and pending payloads go to the recovery map, read
@@ -4648,6 +4712,17 @@ fn project<E: LocalEngine>(
         // the checks above pass, so a commit they refuse writes nothing.
         if failure.is_none() {
             tx.apply_updates(lowered.updates())?;
+            // A GC batch rides after the records (task-d114). Its rows
+            // are event rows below the floor and the GC's own meta keys,
+            // which no record writes, so each is read as the transaction
+            // holds it, and the key index takes the batch's removals with
+            // the records' changes.
+            if !pending.is_empty() && !maintenance.is_empty() {
+                for update in maintenance {
+                    assigner.observe_kv(update, |key| tx.get(update.collection, key))?;
+                }
+                tx.apply_updates(maintenance)?;
+            }
         }
     }
     let mut delta = assigner.into_delta();
@@ -4659,6 +4734,19 @@ fn project<E: LocalEngine>(
         return Ok(None);
     }
     meta.write(&mut tx)?;
+    // This build keeps each key's tails, and wrote the stale records of
+    // what it lowered (task-d116): `tails::projection_gap` reads it at the
+    // attach. If a build that doesn't keep them committed since this
+    // build's last commit, its records up to `before` may have changed a
+    // decided record with no stale record: that gap is written as one
+    // first, in this transaction, so moving the mark past it doesn't hide
+    // it from an attach from an older image (review on #417, round 2).
+    if let Some(gap) = crate::tails::projection_gap(&tx, before)? {
+        let stale = crate::tails::stale_at(&tx)?.unwrap_or(0).max(gap);
+        crate::lowering::lower_update(&mut tx, &crate::tails::stale_update(stale))?;
+    }
+    let (key, value) = crate::tails::through_row(meta.stamp.journal_seq().get());
+    tx.put(Collection::MetaV1.id(), key, &value)?;
     // A reader that pins a snapshot between the commit making its rows
     // visible and the gate moving waits the moment out rather than being
     // refused a snapshot that is durable (`GatedReader::snapshot`).
@@ -4793,6 +4881,8 @@ pub struct MaterializeJob<E: LocalEngine> {
     domain: DomainId,
     engine: E,
     records: Vec<Durable>,
+    /// A GC batch riding after the records (task-d114).
+    maintenance: Vec<StoreUpdate>,
     meta: DurableMeta,
     next: Option<LocalJournalSeq>,
     gate: Arc<Frontier>,
@@ -4820,6 +4910,7 @@ impl<E: LocalEngine> MaterializeJob<E> {
             domain,
             mut engine,
             records,
+            maintenance,
             mut meta,
             next,
             gate,
@@ -4830,6 +4921,7 @@ impl<E: LocalEngine> MaterializeJob<E> {
         let outcome = match project(
             &mut engine,
             &records,
+            &maintenance,
             &mut meta,
             next,
             &gate,
@@ -4908,6 +5000,18 @@ fn obsolete(ballot: &Ballot, promised: &Ballot) -> bool {
         Some(_) => false,
         None => ballot.epoch < promised.epoch,
     }
+}
+
+/// Take `record` into `chain` as the next one, if it is.
+fn follow(record: &JournalRecordV1, chain: &mut Replay) -> Result<(), RecordError> {
+    let followed = record.follow(chain);
+    // A negative control (task-j05 step 7, never in a release) replays
+    // without verifying the chain.
+    if cfg!(feature = "negative-control-skip-replay-validation") && followed.is_err() {
+        *chain = Replay::after(*record.origin(), record.seq(), record.digest())?;
+        return Ok(());
+    }
+    followed
 }
 
 /// The execution frontier after a record: only an established application
