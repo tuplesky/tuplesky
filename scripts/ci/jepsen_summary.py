@@ -2981,15 +2981,7 @@ class Barrier:
 
 def read_barrier(store: str) -> Barrier | None:
     """The store's barrier.txt, or None for a run without a barrier."""
-    path = os.path.join(store, "barrier.txt")
-    if not os.path.exists(path):
-        return None
-    fields = []
-    with open(path, encoding="utf-8", errors="replace") as f:
-        for line in f:
-            pairs = dict(w.split("=", 1) for w in line.split() if "=" in w)
-            if pairs:
-                fields.append(pairs)
+    fields = read_fields(os.path.join(store, "barrier.txt"))
     if not fields or "result" not in fields[0]:
         return None
     head = fields[0]
@@ -3048,7 +3040,8 @@ def read_transfer(store: str) -> dict[str, str]:
 def recovered_leader_findings(store: str) -> list[str]:
     """What fails a run after its barrier, as the :recovered-leader checker
     judges it: two states at one position, voters that reached no common
-    one, leadership that didn't move, nothing served after it."""
+    one, leadership that didn't move or went on to another voter while the
+    clients ran, nothing served after it."""
     found = []
     for head, *_ in read_digests(store):
         when = "after the transfer" if head.get("at") == "transfer" else "at the barrier"
@@ -3059,8 +3052,12 @@ def recovered_leader_findings(store: str) -> list[str]:
     moved = read_transfer(store)
     if moved and moved["result"] != "moved":
         found.append(f"leadership did not move to {moved.get('target', '-')}")
-    elif moved and moved.get("ok") == "0":
-        found.append(f"no operation was served after leadership moved to {moved.get('target', '-')}")
+    elif moved:
+        if moved.get("taken_by", "-") != "-":
+            found.append(f"{moved['taken_by']} took the lead on from {moved.get('target', '-')}, at ballot "
+                         f"{moved.get('taken_ballot', '-')}, before the operations after the transfer ended")
+        if moved.get("ok") == "0":
+            found.append(f"no operation was served after leadership moved to {moved.get('target', '-')}")
     return found
 
 

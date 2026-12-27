@@ -2100,6 +2100,16 @@ class RecoveredLeaderTests(unittest.TestCase):
                                       "ballot_after=5 waited_s=1.0\nok=0 fail=2 info=4\n"})
         self.assertEqual(findings, ["no operation was served after leadership moved to n2"])
 
+    def test_a_lead_that_went_on_to_another_voter(self):
+        moved = ("result=moved target=n2 why=caught-up from=n1 ballot_before=4 ballot_after=5 waited_s=1.0\n"
+                 "ok=190 fail=2 info=0 taken_by={} taken_ballot={}\n")
+        text, findings = self.summarize({"transfer.txt": moved.format("n1", "6")})
+        finding = "n1 took the lead on from n2, at ballot 6, before the operations after the transfer ended"
+        self.assertEqual(findings, [finding])
+        self.assertIn(f"**After the barrier:** {finding} (below).", text)
+        _, findings = self.summarize({"transfer.txt": moved.format("-", "-")})
+        self.assertEqual(findings, [])
+
     def test_a_build_without_digests_is_not_a_finding(self):
         text, findings = self.summarize({"digests-barrier.txt": self.digests(
             "barrier", "unsupported", "node=n2 position=- revision=- root=- why=unsupported")})
