@@ -44,13 +44,15 @@ class ManifestTests(unittest.TestCase):
     def store(self, command=COMMAND, faults=FAULTS, root="jepsen/tuplesky/store/tuplesky register",
               stamp="20261214T120000.000Z", **files):
         path = os.path.join(self.ws, root, stamp)
-        os.makedirs(os.path.join(path, "n1"))
+        for n in ("n1", "n2"):
+            os.makedirs(os.path.join(path, n))
         log = "2026-12-14 12:00:00,000{GMT}\tINFO\t[main] jepsen.core: Command line:\n" + command + "\n"
         for s in range(0, 11):
             log += client(s, 0, "invoke") + client(s, 0, "ok")
         contents = {"jepsen.log": log + faults, "results.edn": "{:workload {:valid? true},\n :valid? true}\n",
                     "test-exit": "0\n", "run.env": f"label=head\nsource={SOURCE}\nprofile=replay\n",
-                    "barrier.txt": BARRIER, "n1/features-genesis.txt": FEATURES, "n1/coordd.log": "serving\n"}
+                    "barrier.txt": BARRIER, "n1/features-genesis.txt": FEATURES,
+                    "n2/features-genesis.txt": FEATURES, "n1/coordd.log": "serving\n"}
         contents.update(files.pop("replace", {}))
         for name, text in contents.items():
             if text is not None:
@@ -69,7 +71,7 @@ class ManifestTests(unittest.TestCase):
         self.assertTrue(run["qualified"])
         self.assertEqual((run["seed"], run["offered_per_s"], run["profile"], run["source"]),
                          (4207849484, 20.0, "replay", SOURCE))
-        self.assertEqual(run["features"]["genesis"], {"n1": ["early-proposal", "exact-pre-accept"]})
+        self.assertEqual(run["features"]["genesis"], dict.fromkeys(("n1", "n2"), ["early-proposal", "exact-pre-accept"]))
         self.assertEqual(run["faults"]["injected"], {"kill": 1, "partition": 1})
         # The window ends at the final heal.
         self.assertEqual(run["completed"], 9)
@@ -91,13 +93,64 @@ class ManifestTests(unittest.TestCase):
         self.assertEqual(run["faults"]["injected"], {"wipe-leader": 0})
         self.assertFalse(run["qualified"])
 
+    def test_a_cell_or_a_clock_fault_that_was_injected_counts(self):
+        # As Jepsen logs them (jepsen.nemesis.combined, jepsen.tuplesky.nemesis).
+        for asked, name, done in (
+                ("clock", "clock", nemesis(3, "bump-clock", '{"n1" 4000}')),
+                ("clock", "clock", nemesis(3, "strobe-clock", '{"n1" {:delta 4}}')),
+                ("none --hold-peer-links 5", "hold-peer-links", nemesis(3, "hold-peers", "[:held 7001]"))):
+            for faults, times in ((nemesis(2, "x", "nil") + done, 1), ("", 0)):
+                with self.subTest(asked=asked, times=times, done=done):
+                    self.tmp.cleanup()
+                    run = self.run_of(command=COMMAND.replace("kill,partition", asked), faults=faults)
+                    self.assertEqual(run["faults"]["injected"], {name: times})
+                    self.assertEqual(run["qualified"], times == 1)
+
+    def test_every_voter_must_show_its_features(self):
+        run = self.run_of(replace={"n2/features-genesis.txt": None})
+        self.assertEqual(run["why_not"], ["the features at genesis are not known of n2"])
+        [run] = jm.build(self.ws, env={"NODES": "3"})["runs"]
+        self.assertIn("the run shows 2 voters of 3", run["why_not"])
+
+    def test_a_disk_full_run_must_have_filled_the_disk_and_restarted_the_voter(self):
+        filled = nemesis(2, "fill-disk", "nil") + nemesis(3, "fill-disk", '{:node "n1", :free-after 0}')
+        cleared = nemesis(5, "clear-disk", "nil") + nemesis(6, "clear-disk", '{:node "n1", :exited true}')
+        cases = ((filled + cleared, []), (filled, ["shows no cleanup and restart"]),
+                 (filled.replace("after 0", "after 4096") + cleared, ["left the filesystem with space free"]))
+        for faults, why in cases:
+            with self.subTest(why=why):
+                self.tmp.cleanup()
+                run = self.run_of(command=COMMAND.replace("kill,partition", "none --fill-disk 2:1"), faults=faults)
+                self.assertEqual(len(run["why_not"]), len(why))
+                for got, part in zip(run["why_not"], why):
+                    self.assertIn(part, got)
+
+    def test_a_feature_activated_in_the_run_must_have_taken_hold(self):
+        more = FEATURES.replace("exact-pre-accept", "exact-pre-accept,d1,d2")
+        why = ["the features the test activated are not shown active on n2"]
+        cases = (({"n1/features-end.txt": more, "n2/features-end.txt": more}, []),
+                 # A voter killed before the end status was taken left the one from the activation.
+                 ({"n1/features-end.txt": more, "n2/features-late.txt": more, "n2/features-end.txt": "refused\n"}, []),
+                 ({"n1/features-end.txt": more}, why),
+                 # A restart that lost them.
+                 ({"n1/features-end.txt": more, "n2/features-late.txt": more, "n2/features-end.txt": FEATURES}, why),
+                 # A wiped voter never starts again.
+                 ({"n1/features-end.txt": more,
+                   "barrier.txt": BARRIER.replace("node=n2 executed=900 gap=0 fresh=yes running=yes",
+                                                  "node=n2 executed=- gap=- fresh=- running=no wiped=yes")}, []))
+        for files, expected in cases:
+            with self.subTest(files=files):
+                self.tmp.cleanup()
+                run = self.run_of(command=COMMAND + " --activate d1 --activate-after 5:d2", replace=files)
+                self.assertEqual(run["why_not"], expected)
+
     def test_what_is_missing_or_wrong_is_named(self):
         cases = {
             "results.edn": ("{:workload {:valid? false},\n :valid? false}\n", "`:valid? false`"),
             "test-exit": (None, "the test's exit status was not recorded"),
             "run.env": ("label=head\n", "its source is not known"),
             "barrier.txt": (None, "no end-of-run barrier"),
-            "n1/features-genesis.txt": ("no admin socket\n", "some voter's features at genesis are not known"),
+            "n1/features-genesis.txt": ("no admin socket\n", "the features at genesis are not known of n1"),
             "n1/coordd.log": ("this node stopped: release-record-mismatch(7)\n",
                               "a voter stopped on a divergence or a recovery cycle"),
         }
@@ -116,7 +169,7 @@ class ManifestTests(unittest.TestCase):
 
     def test_a_baseline_run_needs_no_voter_of_ours(self):
         run = self.run_of(root="etcd-test/store/etcd", replace={
-            "run.env": "label=etcd, r1\n", "barrier.txt": None, "n1/features-genesis.txt": None})
+            "run.env": "label=etcd, r1\n", "barrier.txt": None, "n1/features-genesis.txt": None, "n2/features-genesis.txt": None})
         self.assertEqual((run["system"], run["why_not"]), ("etcd", []))
 
     def test_the_domains_that_runs_were_provisioned_with_are_no_runs(self):

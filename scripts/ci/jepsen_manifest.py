@@ -26,8 +26,10 @@ to say:
   end-of-run barrier and the voters that stopped on a divergence.
 
 A run is `qualified` only when all of the outcome holds, every fault asked
-for was injected at least once, and nothing the manifest needs is missing;
-`why_not` says what doesn't. It is a record and fails no job: the job's own
+for was injected at least once (a disk-full cell by jepsen_disk_check.py's
+rules), every voter shows its features at genesis and those the test
+activated, and nothing else the manifest needs is missing; `why_not` says
+what doesn't. It is a record and fails no job: the job's own
 steps do that.
 """
 from __future__ import annotations
@@ -44,6 +46,7 @@ import shlex
 import subprocess
 import sys
 
+import jepsen_disk_check
 import jepsen_summary as js
 import jepsen_sweep as sw
 
@@ -64,8 +67,9 @@ SETTINGS = ("SCENARIO", "WORKLOAD", "NEMESIS", "WAN", "WAN_CLIENTS", "TIME_LIMIT
 # A fault, by its flag in the test's command line, and the nemesis
 # operations that inject it.
 NEMESES = {"kill": (":kill",), "pause": (":pause",), "partition": (":start-partition",),
-           "packet": (":start-packet",), "clock": (":bump", ":strobe")}
-CELLS = {"--lag-follower": ":lag-kill", "--wipe-leader": ":wipe-leader", "--fill-disk": ":fill-disk"}
+           "packet": (":start-packet",), "clock": (":bump-clock", ":strobe-clock")}
+CELLS = {"--lag-follower": ":lag-kill", "--wipe-leader": ":wipe-leader", "--fill-disk": ":fill-disk",
+         "--hold-peer-links": ":hold-peers"}
 
 STOP = re.compile(r"this node stopped: ((?:release-record-mismatch|incompatible-admission|recovery-cycle)\([^)]*\))")
 
@@ -146,6 +150,28 @@ def features(store: str) -> dict[str, dict[str, list[str] | str]]:
     return out
 
 
+def voters(store: str, barrier) -> list[str]:
+    """Every voter the run shows: the nodes that left files in its store and
+    those its barrier names."""
+    left = {os.path.basename(p) for p in glob.glob(os.path.join(store, "n*")) if os.path.isdir(p)}
+    return sorted(left | {v["node"] for v in (barrier.voters if barrier else [])})
+
+
+def not_activated(argv: list[str] | None, active: dict, nodes: list[str]) -> list[str]:
+    """The voters that don't show every feature the test activated, at setup
+    (--activate) or under load (--activate-after SECS:FEATURES), in the last
+    status they left. An activation under load that never took hold throws
+    nothing, so only the statuses show it."""
+    asked = [option(argv, "--activate") or "", (option(argv, "--activate-after") or "").partition(":")[2]]
+    wanted = {f for names in asked for f in names.split(",") if f}
+    out = []
+    for node in nodes:
+        known = [got for at in ("end", "late", "start") if isinstance(got := active.get(at, {}).get(node), list)]
+        if not wanted <= set(known[0] if known else ()):
+            out.append(node)
+    return out
+
+
 def took_effect(op) -> bool:
     """Whether a completed nemesis operation did something to a node: not
     one that met an error, or answered that it found nothing to act on
@@ -192,8 +218,9 @@ def load(run: dict, side: str, store: str, client: list) -> None:
     run["latency_ms"] = {k: {"p50": v[0], "p99": v[1]} for k, v in step.latency.items()}
 
 
-def read_run(system: str, store: str, ws: str) -> dict:
-    """One run, and whether it stands as evidence."""
+def read_run(system: str, store: str, ws: str, cluster: str = "") -> dict:
+    """One run, and whether it stands as evidence; `cluster` is how many
+    voters the job's cluster has, when it says."""
     env = read_run_env(store)
     run: dict = {"system": system, "store": os.path.relpath(store, ws), "label": env.get("label"),
                  "source": env.get("source"), "profile": env.get("profile")}
@@ -226,10 +253,18 @@ def read_run(system: str, store: str, ws: str) -> dict:
             why.append(f"{name} was asked for and never injected")
     if system == "tuplesky":
         run["features"] = features(store)
-        at_genesis = run["features"].get("genesis", {})
-        if not at_genesis or any(not isinstance(f, list) for f in at_genesis.values()):
-            why.append("some voter's features at genesis are not known")
         barrier = js.read_barrier(store)
+        nodes = voters(store, barrier)
+        if not nodes or (cluster.isdigit() and len(nodes) != int(cluster)):
+            why.append(f"the run shows {len(nodes)} voters of {cluster or 'an unknown number'}")
+        at_genesis = run["features"].get("genesis", {})
+        if unknown := [n for n in nodes if not isinstance(at_genesis.get(n), list)]:
+            why.append(f"the features at genesis are not known of {', '.join(unknown)}")
+        wiped = {v["node"] for v in barrier.wiped} if barrier else set()
+        if without := not_activated(argv, run["features"], [n for n in nodes if n not in wiped]):
+            why.append(f"the features the test activated are not shown active on {', '.join(without)}")
+        if option(argv, "--fill-disk") not in (None, "0"):
+            why += jepsen_disk_check.check(store)[0]
         if barrier is None:
             run["barrier"] = None
             why.append("no end-of-run barrier")
@@ -280,7 +315,7 @@ def build(ws: str, disk_probe: str | None = None, env=None) -> dict:
         "seed_note": SEED_NOTE,
         "network": {"cluster": "docker containers on one runner", "wan": env.get("WAN") or "none"},
         "host": host(disk_probe),
-        "runs": [read_run(system, store, ws) for system, store in stores(ws)],
+        "runs": [read_run(system, store, ws, env.get("NODES") or "") for system, store in stores(ws)],
     }
 
 
