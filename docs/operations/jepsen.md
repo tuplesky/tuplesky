@@ -1209,9 +1209,10 @@ of lines. `scripts/ci/jepsen_summary.py` reads the test's store
   The `:recovered-leader` checker makes the run invalid when two voters
   hold different states at one position, when the voters reach no common
   position, when leadership doesn't move, when nothing is served after it
-  moves, when another voter leads a later ballot before those operations
-  end (they may then all be its own, not the recovered voter's), or when
-  one of these checks was started and gave no result. A build without the
+  moves, when another voter leads that ballot's number or a later one
+  before those operations end (they may then all be its own, not the
+  recovered voter's), or when one of these checks was started and gave no
+  result, a voter's log that could not be read included. A build without the
   digest request, such as an older `pair-base`, isn't judged on its
   digests; the job fails if this branch's own build says it has none. None of this is a fault, and the operations after the transfer
   count in no throughput, final read or key group. Nor do the voters'

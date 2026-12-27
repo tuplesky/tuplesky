@@ -2107,6 +2107,8 @@ class RecoveredLeaderTests(unittest.TestCase):
         finding = "n1 took the lead on from n2, at ballot 6, before the operations after the transfer ended"
         self.assertEqual(findings, [finding])
         self.assertIn(f"**After the barrier:** {finding} (below).", text)
+        _, findings = self.summarize({"transfer.txt": moved.format("?", "-")})
+        self.assertEqual(findings, ["who led when the operations after the transfer ended was not read from every voter"])
         _, findings = self.summarize({"transfer.txt": moved.format("-", "-")})
         self.assertEqual(findings, [])
 

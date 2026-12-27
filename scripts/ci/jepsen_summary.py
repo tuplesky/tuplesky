@@ -3053,7 +3053,9 @@ def recovered_leader_findings(store: str) -> list[str]:
     if moved and moved["result"] != "moved":
         found.append(f"leadership did not move to {moved.get('target', '-')}")
     elif moved:
-        if moved.get("taken_by", "-") != "-":
+        if moved.get("taken_by") == "?":
+            found.append("who led when the operations after the transfer ended was not read from every voter")
+        elif moved.get("taken_by", "-") != "-":
             found.append(f"{moved['taken_by']} took the lead on from {moved.get('target', '-')}, at ballot "
                          f"{moved.get('taken_ballot', '-')}, before the operations after the transfer ended")
         if moved.get("ok") == "0":
