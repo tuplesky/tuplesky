@@ -2837,6 +2837,47 @@ fn a_page_that_brings_what_a_held_proposal_waits_on_adopts_it() {
     }
 }
 
+/// The same where the second window of a chain brings it. The execution of
+/// the first installs that window, not an event, and the proposal is
+/// adopted with it: here its batch is never durable, so no event follows.
+#[test]
+fn a_window_an_execution_installs_adopts_what_waited_on_it() {
+    let mut cluster = Cluster::new(5, 8);
+    cluster.serve = false;
+    cluster.page_limit = 10;
+    cluster.deaf = vec![4];
+    cluster.down = vec![4];
+    for seq in 1..=20 {
+        cluster.admit(seq);
+        cluster.settle();
+    }
+    cluster.down.clear();
+    let pages = [
+        cluster.page(0, ballot0(), at(0)),
+        cluster.page(0, ballot0(), at(10)),
+    ];
+    let command = cluster.admit(21);
+    cluster.settle();
+    assert!(
+        cluster.follower(4).held().contains_key(&command),
+        "r4 waits on nothing: the test shows nothing"
+    );
+    cluster.ask(4);
+    for page in &pages {
+        cluster.deliver_page(4, 0, page);
+    }
+    assert!(cluster.follower(4).held().contains_key(&command));
+    cluster.held = vec![4];
+    cluster.execute_at_most(4, 10);
+    let f = cluster.follower(4);
+    assert_eq!(f.executed_through(), at(10));
+    assert!(
+        f.held().is_empty(),
+        "still held, with what it waited on here"
+    );
+    assert_eq!(f.table().phase_of(&command), Some(Phase::Accept));
+}
+
 /// The same for an entry of the voter's Sync that waits on another entry,
 /// whose payload the voter lacks and a page brings: it is installed with
 /// the page, not at the next payload or Sync.

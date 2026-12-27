@@ -583,9 +583,8 @@ pub struct Follower {
     sync_reinstall: bool,
     /// A proposal was adopted while Sync entries wait to be installed
     /// (task-d119), or a catch-up window or a Sync entry was installed: the
-    /// entries, and then the held proposals, are examined again at the end
-    /// of the step, or of the next one where no step is running (the batch
-    /// that writes the installation brings one).
+    /// entries and the held proposals are examined again before the step,
+    /// or the execution, ends ([`Follower::examine_waiting`]).
     /// What either unblocks is otherwise examined only when a payload, a
     /// Sync or a proposal next arrives, which in a quiet domain is never.
     sync_examine: bool,
@@ -2401,6 +2400,7 @@ impl Follower {
             && self.early_sync.is_none()
             && self.sync_behind_promise.is_none()
             && !self.sync_reinstall
+            && !self.sync_examine
             && !self.catch_up_reinstall
             && self.unwritten.is_empty()
             && self.payload_unwritten.is_empty()
@@ -3483,6 +3483,7 @@ impl Follower {
             campaign.supply_moved();
             effects.extend(self.advance_campaign());
         }
+        effects.extend(self.examine_waiting());
         effects
     }
 
@@ -4079,6 +4080,8 @@ impl Follower {
         {
             effects.extend(self.retry_sync_behind_execution());
         }
+        // The next window of a page, installed above, is no event's.
+        effects.extend(self.examine_waiting());
         Ok(effects)
     }
 
@@ -7743,15 +7746,10 @@ impl DeterministicMachine for Follower {
             effects.extend(self.retry_sync_behind_execution());
         }
         if !failure {
-            let examine = core::mem::take(&mut self.sync_examine);
-            if core::mem::take(&mut self.sync_reinstall) || examine {
-                effects.extend(self.advance_sync());
+            if core::mem::take(&mut self.sync_reinstall) {
+                self.sync_examine = true;
             }
-            // What the entries installed now unblock among the held
-            // proposals.
-            if examine {
-                effects.extend(self.advance_pending());
-            }
+            effects.extend(self.examine_waiting());
             if core::mem::take(&mut self.catch_up_reinstall) {
                 effects.extend(self.rewrite_window());
             }
@@ -7762,6 +7760,21 @@ impl DeterministicMachine for Follower {
 }
 
 impl Follower {
+    /// Look again at what waits on a command that this step brought here
+    /// (`sync_examine`): the Sync's entries, then the held proposals, until
+    /// neither unblocks the other. Each turn after the first follows an
+    /// installation or an adoption, so there are no more turns than those.
+    /// Every entry point that can bring one ends with this: left to the
+    /// next event, it can be left for good in a quiet domain.
+    fn examine_waiting(&mut self) -> Vec<Effect> {
+        let mut effects = Vec::new();
+        while core::mem::take(&mut self.sync_examine) {
+            effects.extend(self.advance_sync());
+            effects.extend(self.advance_pending());
+        }
+        effects
+    }
+
     fn step_event(&mut self, event: Event) -> Vec<Effect> {
         match event {
             Event::Boot {
