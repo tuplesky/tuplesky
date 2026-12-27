@@ -1359,11 +1359,11 @@ impl Held {
 
 /// A group whose execution led to more than its results asks for its
 /// commit, since what it led to goes out only once that commit is back
-/// (task-d86): here the batch installing the next catch-up window, which
-/// a window's last pulled command leads to (the next page was asked for
-/// and taken while the first window ran). The lagging voter's commits
+/// (task-d86): here the ask for the page after next, which a window's last
+/// pulled command leads to as it installs the next window. That window
+/// itself waits for no commit (#469 review). The lagging voter's commits
 /// are held for an hour and nothing else asks: without the group's ask
-/// the next window would wait that long.
+/// the rest would wait that long.
 #[test]
 fn a_group_that_leads_to_the_next_catch_up_window_is_not_held() {
     let (lagging, handle) = held_follower(2);
@@ -1389,9 +1389,9 @@ fn a_group_that_leads_to_the_next_catch_up_window_is_not_held() {
         w.voters[0].node().machine().executed_through().get(),
         "the lagging voter executed the first command with the others"
     );
-    // Cut off for more than a page.
+    // Cut off for more than two pages.
     w.cut = true;
-    let behind = MAX_CATCH_UP_COMMANDS as u64 + 5;
+    let behind = 2 * MAX_CATCH_UP_COMMANDS as u64 + 5;
     for _ in 0..behind {
         w.submit();
         w.settle();
@@ -1408,8 +1408,8 @@ fn a_group_that_leads_to_the_next_catch_up_window_is_not_held() {
 
     // It asks the leader; the first page fills a window, the second is
     // asked for and taken while the window runs, and the window's last
-    // command leads to the batch installing it, which waits for its
-    // group's commit.
+    // command installs it and leads to the ask for the third, which waits
+    // for its group's commit.
     let out = w
         .lagging
         .node_mut()
@@ -1419,20 +1419,139 @@ fn a_group_that_leads_to_the_next_catch_up_window_is_not_held() {
     w.settle();
     assert_eq!(
         through(&w),
-        start + MAX_CATCH_UP_COMMANDS as u64,
-        "one window executed"
+        start + 2 * MAX_CATCH_UP_COMMANDS as u64,
+        "two windows executed"
     );
     assert_eq!(
         handle.waiting(),
         1,
-        "the group that led to the next window asked for its commit"
+        "the group that led to the next ask asked for its commit"
     );
-    // The commit comes back, the window is installed, and the rest is
+    // The commit comes back, the page is asked for, and the rest is
     // executed.
     while handle.run() {
         w.settle();
     }
     assert_eq!(through(&w), leader);
+}
+
+/// The batches an execution leads to go to the store in the order the
+/// machine made them, not with what is held for the group's commit (#469
+/// review). A follower whose table is full keeps a relayed payload, and
+/// adopts its proposal in the execution that makes room. Held for the
+/// commit, that row at ACCEPT was journaled behind the marker of a newer
+/// ballot's Sync that leaves the command out, and the next report gave it
+/// as an acceptance of that ballot.
+#[test]
+fn an_adoption_an_execution_leads_to_is_no_acceptance_of_a_later_ballot() {
+    use coord_consensus::{Phase, ProtocolMessage, SyncDecision};
+    let (lagging, handle) = held_follower(2);
+    let mut w = Held {
+        voters: (0..2).map(|me| voter(me, CAPACITY)).collect(),
+        lagging,
+        collector: Collector::new(CollectorConfig {
+            quorum: quorum(),
+            max_pending: 1 << 16,
+            max_resolved: 16,
+            max_undelivered_bytes: usize::MAX,
+        }),
+        peers: std::collections::VecDeque::new(),
+        sequence: 0,
+        cut: false,
+    };
+    w.submit();
+    w.settle();
+    w.cut = true;
+    for _ in 0..2 * CAPACITY {
+        w.submit();
+        w.settle();
+    }
+    w.cut = false;
+
+    // One page fills the lagging voter's table past its capacity.
+    let out = w
+        .lagging
+        .node_mut()
+        .request_catch_up(r(0), &ballot())
+        .expect("asked");
+    w.carry(w.lagging.provenance(), out);
+    let (to, from, ask) = w.peers.pop_front().expect("an ask");
+    let page = w.voters[to].on_peer(from, ask).expect("driven");
+    w.carry(w.voters[to].provenance(), page);
+    let (_, from, page) = w.peers.pop_front().expect("a page");
+    w.lagging.on_peer(from, page).expect("driven");
+    // The leader relays one command more, which has no room there.
+    w.voters[0].node_mut().mark_next_relayed();
+    w.submit();
+    let command =
+        CommandId::derive(&retry_key(w.sequence), &logical(w.sequence, 1)).expect("derived");
+    for (to, from, bytes) in core::mem::take(&mut w.peers) {
+        if to == 2 && from.from() == r(0) {
+            w.lagging.on_peer(from, bytes).expect("driven");
+        }
+    }
+    let kept = |w: &Held| {
+        let taken = w.lagging.node().relay_taken_since_start();
+        (taken.kept, taken.kept_taken)
+    };
+    assert_eq!(kept(&w), (1, 0), "the relayed payload was not kept");
+    // The page's commands are executed, and the last ones make the room.
+    // No commit of the projection runs.
+    w.lagging.flush().expect("journaled");
+    w.lagging.execute().expect("handed off");
+    assert_eq!(kept(&w), (1, 1), "the kept payload was not taken");
+
+    // Voter 1 leads a new ballot, whose selection leaves the command out.
+    let next = Ballot {
+        number: ballot().number + 1,
+        leader: r(1),
+        ..ballot()
+    };
+    let campaign = ProtocolMessage::NewLeader {
+        ballot: next,
+        executed: w.lagging.node().machine().executed_through(),
+        store: coord_types::ids::StoreInstanceId(r(1).0),
+    };
+    let sync = ProtocolMessage::Sync(SyncDecision {
+        ballot: next,
+        source_ballot: ballot(),
+        entries: Default::default(),
+        reproposed: Default::default(),
+        counted: Default::default(),
+        nothing: Default::default(),
+    });
+    for message in [campaign, sync] {
+        let from = PeerProvenance::from_local_voter(r(1), inc());
+        w.lagging.on_peer(from, message.encode()).expect("driven");
+        w.lagging.flush().expect("journaled");
+        w.lagging.settle().expect("settled");
+    }
+    // Every commit comes back, and what was held for it goes out.
+    loop {
+        w.settle();
+        if !handle.run() {
+            break;
+        }
+    }
+    let Machine::Follower(f) = w.lagging.node().machine() else {
+        panic!("it follows")
+    };
+    assert_eq!(f.ballots().synced(), next, "the Sync was not installed");
+    let report = f.report(Ballot {
+        number: next.number + 1,
+        ..next
+    });
+    let mut entries = report.entries.iter();
+    assert_eq!(
+        w.lagging.node().machine().executed_through(),
+        w.voters[0].node().machine().executed_through(),
+        "nobody decided the command"
+    );
+    let phase = entries.find(|e| e.command == command).map(|e| e.phase);
+    assert!(
+        phase < Some(Phase::Accept),
+        "an acceptance of the old ballot is reported as the new one's: {phase:?}"
+    );
 }
 
 /// Voter `i` as the wiped-voter schedule runs it: release at execution

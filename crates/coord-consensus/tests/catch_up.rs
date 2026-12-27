@@ -2837,11 +2837,12 @@ fn a_page_that_brings_what_a_held_proposal_waits_on_adopts_it() {
     }
 }
 
-/// The same where the second window of a chain brings it. The execution of
-/// the first installs that window, not an event, and the proposal is
-/// adopted with it: here its batch is never durable, so no event follows.
+/// The same where the second window of a chain brings it, which an
+/// execution installs. The execution itself adopts nothing: a runtime can
+/// withhold what it leads to while later steps' batches go to the journal.
+/// The step that makes the window durable does.
 #[test]
-fn a_window_an_execution_installs_adopts_what_waited_on_it() {
+fn a_window_an_execution_installs_adopts_what_waited_on_it_once_durable() {
     let mut cluster = Cluster::new(5, 8);
     cluster.serve = false;
     cluster.page_limit = 10;
@@ -2867,15 +2868,33 @@ fn a_window_an_execution_installs_adopts_what_waited_on_it() {
         cluster.deliver_page(4, 0, page);
     }
     assert!(cluster.follower(4).held().contains_key(&command));
-    cluster.held = vec![4];
-    cluster.execute_at_most(4, 10);
+    cluster.execute_at_most(4, 9);
+    let last = cluster.follower(4).next_executable().unwrap();
+    let outcome = AppliedOutcome {
+        position: at(10),
+        revision: None,
+        result_digest: Digest32(last.0.0),
+        response: last.0.0.to_vec(),
+    };
+    let effects = cluster.nodes[4]
+        .follower_mut()
+        .applied(last, &outcome)
+        .unwrap();
+    cluster.nodes[4].executed.push(last);
     let f = cluster.follower(4);
-    assert_eq!(f.executed_through(), at(10));
+    assert!(f.catching_up(), "the second window was not installed");
+    assert!(
+        f.held().contains_key(&command),
+        "an execution adopted a proposal"
+    );
+    cluster.handle(4, effects);
+    let refused = cluster.nodes[4].follower_mut().take_rejections();
+    let f = cluster.follower(4);
     assert!(
         f.held().is_empty(),
-        "still held, with what it waited on here"
+        "still held, with what it waited on here: {refused:?}"
     );
-    assert_eq!(f.table().phase_of(&command), Some(Phase::Accept));
+    assert!(f.table().phase_of(&command) >= Some(Phase::Accept));
 }
 
 /// The same for an entry of the voter's Sync that waits on another entry,

@@ -583,8 +583,9 @@ pub struct Follower {
     sync_reinstall: bool,
     /// A proposal was adopted while Sync entries wait to be installed
     /// (task-d119), or a catch-up window or a Sync entry was installed: the
-    /// entries and the held proposals are examined again before the step,
-    /// or the execution, ends ([`Follower::examine_waiting`]).
+    /// entries and the held proposals are examined again at the end of the
+    /// step ([`Follower::examine_waiting`]). One that ends in a failure,
+    /// and an execution, leave it to the next step.
     /// What either unblocks is otherwise examined only when a payload, a
     /// Sync or a proposal next arrives, which in a quiet domain is never.
     sync_examine: bool,
@@ -2368,8 +2369,8 @@ impl Follower {
     /// a pass doesn't read. It commits nothing, so no other command's
     /// dependencies become committed. Everything else a storage event
     /// can set off is ruled out here: the Sync's own row, a report due, a
-    /// Sync held behind rows or a promise, a reinstall owed, and rows to
-    /// write again after a failure.
+    /// Sync held behind rows or a promise, a reinstall owed, entries and held
+    /// proposals to examine again, and rows to write again after a failure.
     ///
     /// Two cases need no clause (#269 review):
     /// - A catch-up window's batch: the window's commands were committed
@@ -4080,8 +4081,11 @@ impl Follower {
         {
             effects.extend(self.retry_sync_behind_execution());
         }
-        // The next window of a page, installed above, is no event's.
-        effects.extend(self.examine_waiting());
+        // What the next window, installed above, unblocks is left to the
+        // step that makes the window durable (`sync_examine` stays set): the
+        // acknowledgement of an adoption made here would wait for the
+        // group's commit of the projection, as every send an execution
+        // leads to does.
         Ok(effects)
     }
 
@@ -7764,8 +7768,11 @@ impl Follower {
     /// (`sync_examine`): the Sync's entries, then the held proposals, until
     /// neither unblocks the other. Each turn after the first follows an
     /// installation or an adoption, so there are no more turns than those.
-    /// Every entry point that can bring one ends with this: left to the
-    /// next event, it can be left for good in a quiet domain.
+    /// Left to the next message, it could be left for good in a quiet
+    /// domain.
+    ///
+    /// Not at the end of [`Follower::applied`], whose sends a runtime can
+    /// withhold (see there).
     fn examine_waiting(&mut self) -> Vec<Effect> {
         let mut effects = Vec::new();
         while core::mem::take(&mut self.sync_examine) {

@@ -3013,8 +3013,21 @@ impl<P: Persistence> Node<P> {
             // group is in the journal (task-d63), a send and everything
             // else until it has materialized. Where the domain activated
             // the release rule, a released result is not held: it goes
-            // out now (task-d90, below).
+            // out now (task-d90, below). Nor is a batch.
             let mut effects = self.machine_mut().applied(command, &outcome)?;
+            if grouping {
+                // The batches go to the store in the order the machine
+                // makes them, this command's own before them. Held with the
+                // rest, one was journaled behind those of later steps: an
+                // adoption of a kept proposal behind the marker of a newer
+                // ballot's Sync that had taken it back, so that the next
+                // report gave it as that ballot's acceptance (#469 review).
+                let (batches, rest) = split_batches(effects);
+                effects = rest;
+                if !batches.is_empty() {
+                    out.absorb(self.carry_out(batches, ballot)?);
+                }
+            }
             if grouping && self.release_at_execution {
                 Self::release_executed(&mut effects, &mut out, self.frontend, &self.release_held)?;
             }
@@ -3413,6 +3426,14 @@ fn split_results(effects: Vec<Effect>) -> (Vec<Effect>, Vec<Effect>) {
     effects
         .into_iter()
         .partition(|effect| matches!(effect, Effect::Released(_) | Effect::Established(_)))
+}
+
+/// The batches among what an execution led to, apart from everything else,
+/// each in its order.
+fn split_batches(effects: Vec<Effect>) -> (Vec<Effect>, Vec<Effect>) {
+    effects
+        .into_iter()
+        .partition(|effect| matches!(effect, Effect::Persist(_)))
 }
 
 /// The batch that journals a floor's rows under its own barrier, and,

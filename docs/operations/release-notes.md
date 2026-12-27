@@ -3,6 +3,26 @@
 What an operator should know about a build before running it. The
 newest entry comes first.
 
+## After alpha-rc1: no old acceptance reported as a new ballot's
+
+A follower with a full command table keeps a proposal that the leader
+relayed to it, and accepts it when an execution makes room. The record of
+that acceptance waited for the group's projection commit. If a new
+leader's selection reached the follower in between and left the command
+out, the record was written after the selection, and the next change of
+leader read it as an acceptance under the new leader. It could then choose
+that command over what the new leader had decided. The record is now
+written in its turn.
+
+- **When it could happen.** At three voters or more, and only with all of
+  these: a follower whose command table is full, a relayed
+  proposal, a change of leader within one projection commit
+  (milliseconds), and then another change of leader. No run is known in
+  which a decided command was lost or reordered.
+- **Upgrading.** Nothing to do, and no format changes. A record that an
+  earlier build wrote so stays until its voter installs its next
+  selection, which can still read it.
+
 ## After alpha-rc1: no fast vote before a voter has its leader's whole selection
 
 task-d150. A follower that has yet to install part of a new leader's Sync
