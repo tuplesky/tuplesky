@@ -1197,9 +1197,8 @@ of lines. `scripts/ci/jepsen_summary.py` reads the test's store
     for up to `--barrier-seconds`. Roots are compared at every position two
     voters passed, in whichever round each did.
   * **Leadership to the last-recovered voter.** That is the voter restarted
-    last or, where none was restarted, the one whose log says most often
-    that it caught up from a peer; never the present leader, so leadership
-    always moves. It is asked to campaign with `SIGUSR1`, as an operator
+    last or, where none was restarted, one whose log says it caught up from
+    a peer; never the present leader, so leadership always moves. It is asked to campaign with `SIGUSR1`, as an operator
     would, and has 60 s to lead a higher ballot. The workload then runs for
     `--transfer-seconds` on keys the run has not used, and the workload's
     own checker judges those operations with the rest. The default is 10 s
@@ -1209,11 +1208,15 @@ of lines. `scripts/ci/jepsen_summary.py` reads the test's store
 
   The `:recovered-leader` checker makes the run invalid when two voters
   hold different states at one position, when the voters reach no common
-  position, when leadership doesn't move, or when nothing is served after
-  it moves. A build without the digest request, such as an older
-  `pair-base`, isn't judged on its digests. None of this is a fault, and
-  the operations after the transfer count in no throughput, final read or
-  key group;
+  position, when leadership doesn't move, when nothing is served after it
+  moves, or when one of these checks was started and gave no result. A
+  build without the digest request, such as an older `pair-base`, isn't
+  judged on its digests; the job fails if this branch's own build says it
+  has none. None of this is a fault, and the operations after the transfer
+  count in no throughput, final read or key group. Nor do the voters'
+  figures (CPU, leaderships, roles) take in what a `coordd.log` holds after
+  `jepsen.tuplesky: end of the measured run`, the line the harness appends
+  before the first digest; only a stop, a panic or a refusal does;
 * the commonest reasons an operation was not `ok`, and the faults in
   order;
 * each node back serving after each fault: the seconds from each

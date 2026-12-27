@@ -95,6 +95,11 @@ MARKERS = (
 # plane's listener is refused that way by design, and says nothing about
 # whether the node can be reached (task-d16 stops logging it).
 SO_FAR = re.compile(r"\((\d+) so far\)")
+# What jepsen.tuplesky.transfer appends to every voter's log before the
+# run's first state digest (#390 row A). The digests, the transfer of
+# leadership and the operations through it follow; their costs, ballots and
+# roles are the harness's doing, not the measured run's.
+END_OF_RUN = "jepsen.tuplesky: end of the measured run"
 ROLE = re.compile(
     r"this voter (leads ballot \d+|follows ballot \d+ led by \w+|is a candidate for ballot \d+)"
 )
@@ -485,7 +490,10 @@ def read_executed_at_end(node_dir) -> str:
 
 
 def parse_voter(lines) -> Voter:
+    """A voter's `coordd.log`. After END_OF_RUN only the MARKERS count: a
+    voter that stops or panics there still did."""
     v = Voter()
+    ended = False
     boot: dict = {}
     # The current boot's counts when the last "Jepsen starting" was seen,
     # or None before it.
@@ -503,7 +511,18 @@ def parse_voter(lines) -> Voter:
             if n > base.get(k, 0):
                 v.after_start[k] = v.after_start.get(k, 0) + n - base.get(k, 0)
 
+    def count_markers(line):
+        for key, needle in MARKERS:
+            if needle in line:
+                so_far = SO_FAR.search(line)
+                n = int(so_far[1]) if so_far else boot.get(key, 0) + 1
+                boot[key] = max(boot.get(key, 0), n)
+
     for line in lines:
+        ended = ended or END_OF_RUN in line
+        if ended:
+            count_markers(line)
+            continue
         if line.startswith("metrics "):
             try:
                 snapshot = json.loads(line[len("metrics "):])
@@ -591,11 +610,7 @@ def parse_voter(lines) -> Voter:
         if "this voter" in line and "ballot" in line:
             for b in BALLOT.findall(line):
                 v.ballot = max(v.ballot or 0, int(b))
-        for key, needle in MARKERS:
-            if needle in line:
-                so_far = SO_FAR.search(line)
-                n = int(so_far[1]) if so_far else boot.get(key, 0) + 1
-                boot[key] = max(boot.get(key, 0), n)
+        count_markers(line)
     for k, n in boot.items():
         v.counts[k] = v.counts.get(k, 0) + n
     if base is not None:
@@ -3417,13 +3432,16 @@ def lead_lines(path: str, delays=()) -> list[tuple[int, datetime.datetime | None
     own: a `metrics` line's is its boot's start plus its uptime, the boot's
     start being its "Jepsen starting" time plus, where `delays` (from
     `boot_delays`, in boot order) has it, the boot's time to its runtime,
-    before which uptime does not count."""
+    before which uptime does not count. Those after END_OF_RUN, the
+    harness's own transfer, are left out."""
     out: list = []
     boot = pending = before = None
     boots = 0
     waiting: list = []  # indexes in out whose next metrics time is unknown
     with open(path, encoding="utf-8", errors="replace") as f:
         for line in f:
+            if END_OF_RUN in line:
+                break
             if STARTING in line:
                 m = re.match(r"(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d) ", line)
                 if m:

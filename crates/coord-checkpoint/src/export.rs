@@ -267,8 +267,10 @@ pub struct StateRoot {
 }
 
 /// The root [`export_shared`] would give `view`'s common state, without
-/// keeping the state: one chunk is held at a time, and neither the chunk
-/// count nor the manifest's frame bounds it, since nothing is sent.
+/// keeping the state: one chunk's rows are held at a time, and neither the
+/// chunk count nor the manifest's frame bounds it, since nothing is sent.
+/// What grows with the state is a descriptor a chunk and, above a retention
+/// floor of zero, the export's index of the versions at or below the floor.
 ///
 /// Replicas that executed the same commands have equal roots at equal
 /// boundaries. Roots at different boundaries say nothing about each other.

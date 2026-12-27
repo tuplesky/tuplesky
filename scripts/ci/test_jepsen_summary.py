@@ -2001,6 +2001,7 @@ class RecoveredLeaderTests(unittest.TestCase):
     def summarize(self, files, log=LOG):
         with tempfile.TemporaryDirectory() as d:
             for name, text in {"jepsen.log": log, "results.edn": RESULTS, **files}.items():
+                os.makedirs(os.path.dirname(os.path.join(d, name)), exist_ok=True)
                 with open(os.path.join(d, name), "w") as f:
                     f.write(text)
             return js.summarize(d, ["n1", "n2"], "Jepsen"), js.recovered_leader_findings(d)
@@ -2017,6 +2018,38 @@ class RecoveredLeaderTests(unittest.TestCase):
         self.assertEqual(before, after)
         ops = js.parse_ops((LOG + self.END_OPS).splitlines(keepends=True))
         self.assertEqual([o.f for o in js.fault_ops(ops)], [":kill", ":kill", ":start"])
+
+    def test_what_the_voters_log_after_the_run_changes_no_figure(self):
+        # The harness's mark, then the digest's walk and the transfer: n2
+        # takes the lead, and both use CPU and establish commands.
+        def metrics(uptime, cpu, fast):
+            used = {"secs": cpu, "nanos": 0}
+            read = json.dumps({"cost": {"Observed": {
+                "executed": fast, "busy": used, "uptime": {"secs": uptime, "nanos": 0}, "established_fast": fast,
+                "cpu": {"Observed": {"loop_thread": used, "process": used}}}}})
+            return f"metrics {read}\n"
+
+        start = ("2026-09-27 10:00:00 Jepsen starting coordd\n"
+                 "coordd domain=tuplesky-harness roles=[Voter] phase=starting votes=true\n")
+        n1 = start + "this voter leads ballot 0\n" + metrics(100, 10, 50)
+        n2 = start + metrics(100, 5, 0)
+        mark = js.END_OF_RUN + "\n"
+        run, _ = self.summarize({"n1/coordd.log": n1, "n2/coordd.log": n2})
+        ended, _ = self.summarize({
+            "n1/coordd.log": n1 + mark + "this voter follows ballot 1 led by 02020202\n" + metrics(120, 30, 50),
+            "n2/coordd.log": n2 + mark + "this voter leads ballot 1\n" + metrics(120, 40, 60),
+        }, LOG + self.END_OPS)
+        self.assertIn("leads ballot 0", run)
+        self.assertEqual(run, ended)
+        # Without the mark, all of it would count.
+        unmarked, _ = self.summarize({
+            "n1/coordd.log": n1, "n2/coordd.log": n2 + "this voter leads ballot 1\n" + metrics(120, 40, 60)})
+        self.assertIn("**Leader changes:** 1 after the first ballot", unmarked)
+        # A voter that stops after the mark is still seen to stop.
+        for text, stopped in ((n1, 0), (n1 + mark + js.MARKERS[0][1] + "\n", 1)):
+            v = js.parse_voter(text.splitlines(keepends=True))
+            self.assertEqual(v.counts.get(js.MARKERS[0][0], 0), stopped)
+            self.assertEqual(v.process_cpu, 10)
 
     def test_one_state_and_a_moved_lead(self):
         same = f"node=n2 position=120 revision=80 root={self.ROOT}"

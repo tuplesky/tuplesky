@@ -286,7 +286,7 @@ impl<'a, V> Bounded<'a, V> {
                 self.exceeded.set(true);
                 Err(EngineError::new(
                     ErrorClass::Limit,
-                    "the checkpoint export ran past its deadline",
+                    "the read of the pinned state ran past its deadline",
                 ))
             }
             _ => Ok(()),

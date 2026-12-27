@@ -1006,9 +1006,10 @@ pub struct Domain<P: Persistence> {
     links: CollectorLinks,
     /// Operators' requests over this node's admin socket (task-d99).
     admin: Option<tokio::sync::mpsc::Receiver<AdminRequest>>,
-    /// The state digest an operator asked for, computed off this thread,
-    /// at most one at a time (task-d152).
-    digesting: Option<std::thread::JoinHandle<()>>,
+    /// Alive while a state digest an operator asked for is computed off
+    /// this thread, at most one at a time (task-d152). Its worker drops it
+    /// before it answers, so whoever has an answer can ask again.
+    digesting: std::sync::Weak<()>,
     /// Lease and private-TTL expiry, where this process votes. A node
     /// that runs no voter schedules nothing: an expiry is a command,
     /// and proposing one is a leader's.
@@ -2059,7 +2060,7 @@ impl<P: Persistence + LocalBaseline> Domain<P> {
             api_traffic: None,
             links: CollectorLinks::new(Vec::new()),
             admin: None,
-            digesting: None,
+            digesting: std::sync::Weak::new(),
             expiry: None,
             asked: None,
             payload_asks_seen: 0,
@@ -2733,7 +2734,7 @@ impl<P: Persistence + LocalBaseline> Domain<P> {
     /// walk at a time, each bounded by [`DIGEST_DEADLINE`], since the
     /// snapshot keeps the engine from reusing pages while it is held.
     fn state_digest(&mut self, reply: tokio::sync::oneshot::Sender<String>) {
-        if self.digesting.as_ref().is_some_and(|t| !t.is_finished()) {
+        if self.digesting.strong_count() > 0 {
             let _ = reply.send("refused: a state digest is already being computed\n".to_owned());
             return;
         }
@@ -2753,6 +2754,8 @@ impl<P: Persistence + LocalBaseline> Domain<P> {
             domain: self.frontend.membership.domain(),
         };
         let deadline = std::time::Instant::now() + DIGEST_DEADLINE;
+        let running = std::sync::Arc::new(());
+        self.digesting = std::sync::Arc::downgrade(&running);
         let worker = std::thread::Builder::new()
             .name("state-digest".into())
             .spawn(move || {
@@ -2760,16 +2763,16 @@ impl<P: Persistence + LocalBaseline> Domain<P> {
                 let root =
                     coord_checkpoint::state_root(view.view(), origin, &limits, Some(deadline));
                 drop(view);
+                drop(running);
                 let _ = reply.send(match root {
                     Ok(root) => format!("ok\n{}", state_digest_text(&root)),
                     Err(e) => format!("refused: the state could not be digested: {e}\n"),
                 });
             });
-        match worker {
-            Ok(worker) => self.digesting = Some(worker),
+        if let Err(e) = worker {
             // The reply went with the closure: the operator's connection
             // closes without an answer, and this says why.
-            Err(e) => eprintln!("this node could not start a state digest: {e}"),
+            eprintln!("this node could not start a state digest: {e}");
         }
     }
 
