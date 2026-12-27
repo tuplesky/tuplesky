@@ -1000,6 +1000,11 @@ pub struct Node<P: Persistence> {
     /// them, exactly, where the log says them only at each doubling. Not
     /// door refusals alone: see [`crate::metrics::Cost::table_full`].
     table_full: u64,
+    /// Campaigns this node's followers refused as `Behind` because their
+    /// selection only re-proposed a dependency of a COMMIT entry
+    /// (task-d125), over the followers it was before its current role:
+    /// a follower's own count starts again at zero when it leads.
+    reproposed_commit_dependency_refusals: u64,
     /// Whether a leader of this node sends its proposal before its batch
     /// is durable, where it may (task-d98). The node's, not the role's:
     /// every leader this node becomes is given it.
@@ -1142,6 +1147,7 @@ impl<P: Persistence> Node<P> {
             owed: Owed::new(),
             resends: coord_consensus::ResendCounts::default(),
             table_full: 0,
+            reproposed_commit_dependency_refusals: 0,
             early_proposal: false,
             early_holders: None,
             early_without_activation: false,
@@ -1590,6 +1596,9 @@ impl<P: Persistence> Node<P> {
         let machine = self.machine.take().expect("a node always holds a machine");
         let (machine, effects) = match machine {
             Machine::Follower(f) => {
+                self.reproposed_commit_dependency_refusals = self
+                    .reproposed_commit_dependency_refusals
+                    .saturating_add(f.reproposed_commit_dependency_refusals());
                 let decision = f.won().cloned().expect("checked above");
                 let quorum = f.quorum().clone();
                 let (mut leader, effects) =
@@ -2300,6 +2309,20 @@ impl<P: Persistence> Node<P> {
     /// held for want of room.
     pub const fn table_full(&self) -> u64 {
         self.table_full
+    }
+
+    /// Campaigns this node refused as `Behind` because the selection only
+    /// re-proposed a dependency of a COMMIT entry (task-d125), since boot,
+    /// over every follower it has been. The log's `Behind` line is the
+    /// same for task-d05's give-up on a dependency no report holds; this
+    /// count tells the two apart.
+    pub fn reproposed_commit_dependency_refusals(&self) -> u64 {
+        let current = match self.machine() {
+            Machine::Follower(f) => f.reproposed_commit_dependency_refusals(),
+            Machine::Leader(_) => 0,
+        };
+        self.reproposed_commit_dependency_refusals
+            .saturating_add(current)
     }
 
     /// The command this replica cannot execute because it does not hold

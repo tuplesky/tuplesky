@@ -750,9 +750,9 @@ it twice.
   that campaigned, as `this voter's machine refused: Behind { missing:
   … }`, with a count of how often it has repeated. That is the same
   line as task-d05's give-up on a dependency no report holds, so the
-  log alone doesn't tell the two apart. The counter that does,
-  `reproposed_commit_dependency_refusals`, is in memory only and not
-  exported. Exporting it is a beta item.
+  log alone doesn't tell the two apart. The metrics line does: its
+  cost reading's `reproposed_commit_dependency_refusals` counts this
+  refusal alone, since the voter started (beta, #390).
 - **To retry, restart the stalled voter.** A voter that gave its
   campaign up as `Behind` doesn't campaign again for the rest of its
   boot. Once a voter holding x committed or executed is back, if the

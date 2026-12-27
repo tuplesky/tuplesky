@@ -756,6 +756,15 @@ pub struct Cost {
     /// machine saw it is [`Offers::refused`].
     #[serde(default)]
     pub table_full: u64,
+    /// Campaigns this voter refused as `Behind` because their selection
+    /// only re-proposed a dependency of a COMMIT entry (task-d125), since
+    /// it started. The log's `Behind` line reads the same for task-d05's
+    /// give-up on a dependency no report holds; a rise here says it was
+    /// task-d125's: a command decided, executed and forgotten by voters
+    /// that are gone, so the domain leads again only once one of them is
+    /// back.
+    #[serde(default)]
+    pub reproposed_commit_dependency_refusals: u64,
     /// Why the domain loop lowered when it did (task-d73): beside
     /// `flushes`, which counts how many events each flush followed.
     #[serde(default)]
