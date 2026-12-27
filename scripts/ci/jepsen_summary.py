@@ -435,9 +435,13 @@ def parse_ops(lines) -> list[Op]:
 
 
 def parse_results(text: str) -> tuple[str, list[str]]:
-    """The top-level `:valid?` of results.edn and Elle's anomaly types."""
+    """The top-level `:valid?` of results.edn and Elle's anomaly types.
+
+    The top level's keys are the ones at column 1, or 0 for the first. Its
+    `:valid?` comes last of up to eight, and anywhere among more, where a
+    comma follows it: Clojure keeps the order of small maps only."""
     valid = "missing"
-    for m in re.finditer(r"^ :valid\? (\S+?)\}*$", text, re.M):
+    for m in re.finditer(r"^[ {]:valid\? ([^\s,}]+)", text, re.M):
         valid = m[1]
     anomalies = []
     for m in re.finditer(r":anomaly-types\s*[\[(]([^\])]*)[\])]", text):

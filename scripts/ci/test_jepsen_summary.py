@@ -105,6 +105,15 @@ class ParseTests(unittest.TestCase):
         self.assertEqual(js.parse_results(RESULTS), ("false", [":G1a", ":lost-update"]))
         self.assertEqual(js.parse_results(""), ("missing", []))
 
+    def test_the_verdict_wherever_the_results_print_it(self):
+        # Nine checkers and more print in no order; a nested verdict is
+        # indented further and is not the run's.
+        nested = " :shims {:resolves 67,\n         :valid? false,\n         :ops 3402}"
+        for text in ("{:perf {:valid? false},\n :valid? true,\n" + nested + "}\n",
+                     "{:valid? true,\n" + nested + "}\n",
+                     "{:perf {:valid? false},\n" + nested + ",\n :valid? true}\n"):
+            self.assertEqual(js.parse_results(text), ("true", []))
+
     def test_process_cpu_sums_each_boots_last_reading(self):
         metrics = next(line for line in VOTER.splitlines() if '"cost"' in line)
         reading = lambda secs: metrics.replace('"process":{"secs":8', f'"process":{{"secs":{secs}')
