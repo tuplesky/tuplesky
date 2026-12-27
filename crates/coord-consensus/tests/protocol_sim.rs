@@ -7017,30 +7017,31 @@ fn seed_4410_decides_both_shapes_as_nothing_at_five_voters_and_the_survivors_lea
 }
 
 /// The selection counter's carry-only control (Astra on #337): in seed
-/// 3212 (row 10, five voters, seed 4410's knobs), the two nothings the
-/// voters left execute are decided by a selection that never leads. The
-/// selection that then leads carries them as marked entries without
-/// deciding them, so it counts them as carried and selects none. Counted
-/// from the Sync's markers, as before, the carried two read as selected.
+/// 7843 (row 10, five voters, seed 4410's knobs; seed 3212 until a page
+/// woke what waits on it, #390), the three nothings the voters left
+/// execute are decided by a selection that never leads. The selection that
+/// then leads carries them as marked entries without deciding them, so it
+/// counts them as carried and selects none. Counted from the Sync's
+/// markers, as before, the carried three read as selected.
 #[test]
-fn seed_3212_leads_with_nothings_it_carried_and_selects_none() {
+fn seed_7843_leads_with_nothings_it_carried_and_selects_none() {
     // Catch-up pinned on, whatever the environment says (Gemini on #338).
-    let stats = match run_knobs_keeping(5, holders_gone_knobs(true, true), 3212, Some(true)) {
+    let stats = match run_knobs_keeping(5, holders_gone_knobs(true, true), 7843, Some(true)) {
         Ok(stats) => stats,
         Err(failed) => panic!("{}", failed.0),
     };
     assert!(
         stats.gone_on.is_some(),
-        "seed 3212 no longer reaches a moment with every holder down: {stats:?}"
+        "seed 7843 no longer reaches a moment with every holder down: {stats:?}"
     );
     assert!(stats.led_after_gone, "no voter led after the mark");
-    assert_eq!(stats.nothing_executed, 2, "not two nothings: {stats:?}");
+    assert_eq!(stats.nothing_executed, 3, "not three nothings: {stats:?}");
     assert_eq!(
         stats.nothing_selected, 0,
         "a selection counted nothings an earlier ballot decided: {stats:?}"
     );
     assert!(
-        stats.nothing_carried >= 2,
+        stats.nothing_carried >= 3,
         "the leading selection carried no nothing: {stats:?}"
     );
 }
