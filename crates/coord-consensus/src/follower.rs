@@ -581,10 +581,13 @@ pub struct Follower {
     /// A failed installation was put back: installation resumes at the
     /// next event that is not a failure.
     sync_reinstall: bool,
-    /// A proposal was adopted while Sync entries wait to be installed:
-    /// they are examined again at the end of the step (task-d119). The
-    /// entry a re-proposal unblocks is otherwise examined only when a
-    /// payload or a Sync next arrives, which in a quiet domain is never.
+    /// A proposal was adopted while Sync entries wait to be installed
+    /// (task-d119), or a catch-up window or a Sync entry was installed: the
+    /// entries, and then the held proposals, are examined again at the end
+    /// of the step, or of the next one where no step is running (the batch
+    /// that writes the installation brings one).
+    /// What either unblocks is otherwise examined only when a payload, a
+    /// Sync or a proposal next arrives, which in a quiet domain is never.
     sync_examine: bool,
     /// A catch-up window whose batch failed is still in hand, with its
     /// commands committed in the table and no row of theirs durable or in
@@ -3056,6 +3059,8 @@ impl Follower {
                 self.learn();
                 return effects;
             }
+            // What is installed here can be what a held proposal waits on.
+            self.sync_examine = true;
             for command in ready {
                 let Some(entry) = self.sync_pending.remove(&command) else {
                     continue;
@@ -4512,6 +4517,12 @@ impl Follower {
             return Vec::new();
         };
         self.pending.insert(barrier, Pending::Adoption(first));
+        // What waited on a command of this window can have its turn now: a
+        // held proposal, or an entry of the Sync. Only a payload, a Sync or
+        // a proposal looked at them again, and in a quiet domain none comes.
+        // A restarted pair stalled so: its leader's first proposal, held
+        // here behind what the page then brought, was never adopted (#390).
+        self.sync_examine = true;
         alloc::vec![Effect::Persist(PersistBatch {
             barrier,
             base: None,

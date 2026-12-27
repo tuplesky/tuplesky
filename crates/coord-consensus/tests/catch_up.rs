@@ -2785,3 +2785,126 @@ fn a_pulled_nothing_installs_without_a_payload_on_its_decided_record_only() {
         "a payload row was written for a nothing"
     );
 }
+
+/// The stall of a restarted pair of voters (#390, CI jobs 151670833912
+/// and 151672497799): the leader's first proposal of its ballot reaches a
+/// voter that lacks the command it follows, and is held. A page then
+/// brings that command, and nothing else arrives: no payload, no Sync, no
+/// other proposal. The voter adopts what it held with the page, not at the
+/// leader's next copy of the proposal. The page ends before the held
+/// command, and no other follower's acknowledgement is heard, as in a
+/// pair, whose leader can't execute the command without this adoption.
+#[test]
+fn a_page_that_brings_what_a_held_proposal_waits_on_adopts_it() {
+    for (seed, missed) in [(1, 1), (2, 3), (3, 20)] {
+        let mut cluster = Cluster::new(seed, 8);
+        cluster.serve = false;
+        cluster.deaf = vec![4];
+        for seq in 1..=3 {
+            cluster.admit(seq);
+            cluster.settle();
+        }
+        let start = cluster.follower(4).executed_through();
+        cluster.down = vec![4];
+        for seq in 4..4 + missed {
+            cluster.admit(seq);
+            cluster.settle();
+        }
+        cluster.down.clear();
+        let page = cluster.page(0, ballot0(), start);
+        let command = cluster.admit(4 + missed);
+        cluster.settle();
+        assert!(
+            cluster.follower(4).held().contains_key(&command),
+            "seed {seed}: r4 waits on nothing: the test shows nothing"
+        );
+        cluster.nodes[4].follower_mut().take_rejections();
+        cluster.ask(4);
+        cluster.deliver_page(4, 0, &page);
+        // Without a tick, so the leader sends nothing again.
+        cluster.settle();
+        let refused = cluster.nodes[4].follower_mut().take_rejections();
+        let f = cluster.follower(4);
+        assert!(
+            f.held().is_empty(),
+            "seed {seed}: still held, with what it waited on here: {refused:?}"
+        );
+        assert!(f.table().phase_of(&command) >= Some(Phase::Accept));
+        assert!(
+            !refused.contains(&FollowerRejection::HeldUnexamined(command)),
+            "seed {seed}: adopted only at another copy of the proposal"
+        );
+    }
+}
+
+/// The same for an entry of the voter's Sync that waits on another entry,
+/// whose payload the voter lacks and a page brings: it is installed with
+/// the page, not at the next payload or Sync.
+#[test]
+fn a_page_that_brings_what_a_sync_entry_waits_on_installs_it() {
+    let mut cluster = Cluster::new(73, 32);
+    cluster.serve = false;
+    // r4 lacks a, and holds x.
+    let a = cluster.admit_to(1, &[0, 1, 2, 3], 9);
+    cluster.unproposed = vec![4];
+    cluster.deaf = vec![4];
+    let x = cluster.admit(2);
+    cluster.down = vec![4];
+    cluster.settle();
+    cluster.nodes[4].inbox.clear();
+    cluster.down.clear();
+    let b1 = Ballot {
+        number: 1,
+        ..ballot0()
+    };
+    let campaign = ProtocolMessage::NewLeader {
+        ballot: b1,
+        executed: ExecutionPosition::ZERO,
+        store: coord_types::ids::StoreInstanceId([0; 16]),
+    };
+    let row = |c: CommandId| {
+        let rows = cluster.dependency_rows(0);
+        rows.into_iter().find(|(held, _)| *held == c).unwrap().1
+    };
+    let entry = |c: CommandId, phase: Phase, deps: Vec<CommandId>| {
+        let entry = coord_consensus::SyncEntry {
+            command: c,
+            phase,
+            deps,
+            path: Digest32([7; 32]),
+            paths: Vec::new(),
+            seqnum: 0,
+            admission: row(c).payload,
+        };
+        (c, entry)
+    };
+    let decision = coord_consensus::SyncDecision {
+        ballot: b1,
+        source_ballot: ballot0(),
+        entries: [
+            entry(a, Phase::Commit, Vec::new()),
+            entry(x, Phase::Accept, vec![a]),
+        ]
+        .into_iter()
+        .collect(),
+        reproposed: Default::default(),
+        counted: Default::default(),
+        nothing: Default::default(),
+    };
+    cluster.deliver(4, r(0), campaign.encode());
+    cluster.deliver(4, r(0), ProtocolMessage::Sync(decision).encode());
+    assert_eq!(cluster.follower(4).quorum().ballot(), b1);
+    assert!(
+        cluster.follower(4).table().phase_of(&x) < Some(Phase::Accept),
+        "x waits on nothing: the test shows nothing"
+    );
+    cluster.page_limit = 1;
+    let page = cluster.page(0, b1, ExecutionPosition::ZERO);
+    assert_eq!(entries_of(&page)[0].command, a);
+    cluster.deliver_page(4, 0, &page);
+    assert_eq!(
+        cluster.follower(4).table().phase_of(&x),
+        Some(Phase::Accept),
+        "x still waits, with a here"
+    );
+}
