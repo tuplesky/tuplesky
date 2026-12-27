@@ -21,8 +21,8 @@ pub struct Owed<E> {
     /// went out as each command executed instead, and only what the leader
     /// records of them is here (task-d90).
     results: VecDeque<(ExecutionPosition, Vec<E>)>,
-    /// Everything else: held until the projection has committed through
-    /// the position (task-d52).
+    /// Everything else but the batches, which are never held (#469): held
+    /// until the projection has committed through the position (task-d52).
     rest: VecDeque<(ExecutionPosition, Vec<E>)>,
 }
 

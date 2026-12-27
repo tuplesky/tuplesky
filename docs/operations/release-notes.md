@@ -3,25 +3,38 @@
 What an operator should know about a build before running it. The
 newest entry comes first.
 
-## After alpha-rc1: no old acceptance reported as a new ballot's
+## After alpha-rc1: a voter's records are written in the order it made them
 
-A follower with a full command table keeps a proposal that the leader
-relayed to it, and accepts it when an execution makes room. The record of
-that acceptance waited for the group's projection commit. If a new
-leader's selection reached the follower in between and left the command
-out, the record was written after the selection, and the next change of
-leader read it as an acceptance under the new leader. It could then choose
-that command over what the new leader had decided. The record is now
-written in its turn.
+What a follower decides as it executes a command was written only after
+the projection's next commit. A record of a later change of leader could
+be written before it. The older record then undid the newer one, in two
+ways:
 
-- **When it could happen.** At three voters or more, and only with all of
-  these: a follower whose command table is full, a relayed
-  proposal, a change of leader within one projection commit
-  (milliseconds), and then another change of leader. No run is known in
-  which a decided command was lost or reordered.
-- **Upgrading.** Nothing to do, and no format changes. A record that an
-  earlier build wrote so stays until its voter installs its next
-  selection, which can still read it.
+- **A promise taken back.** A follower that is behind holds a new leader's
+  selection until it has executed what the selection rests on (task-d147,
+  below). When it then recorded the selection, it could replace the
+  record of a promise it had already given to a still newer candidate.
+  Restarted, it could vote under the leader that it had promised away. It
+  takes a voter that is behind and two changes of leader within
+  milliseconds of each other. No release has this one: task-d147 came
+  after alpha-rc1.
+- **An old acceptance reported as a new leader's.** A follower with a full
+  command table keeps a proposal that the leader relayed to it, and
+  accepts it when an execution makes room. That record could follow the
+  selection of a new leader that left the command out, and the next change
+  of leader read it as accepted under that leader. It takes a full table,
+  a relayed proposal, a change of leader within milliseconds, and then
+  another one. alpha-rc1 has this one.
+
+Either could, at three voters or more, let two leaders decide differently.
+No run is known in which a decided command was lost or reordered. The
+records now go out in the order they were made.
+
+- **Upgrading.** No format changes. The upgrade restarts each voter, and
+  one whose records an earlier build wrote in the wrong order reads them
+  as they are. The next promise it gives replaces a promise taken back,
+  and the next selection it installs replaces an old acceptance. Upgrade
+  while the leader is stable.
 
 ## After alpha-rc1: no fast vote before a voter has its leader's whole selection
 

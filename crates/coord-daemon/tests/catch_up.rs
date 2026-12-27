@@ -1435,16 +1435,9 @@ fn a_group_that_leads_to_the_next_catch_up_window_is_not_held() {
     assert_eq!(through(&w), leader);
 }
 
-/// The batches an execution leads to go to the store in the order the
-/// machine made them, not with what is held for the group's commit (#469
-/// review). A follower whose table is full keeps a relayed payload, and
-/// adopts its proposal in the execution that makes room. Held for the
-/// commit, that row at ACCEPT was journaled behind the marker of a newer
-/// ballot's Sync that leaves the command out, and the next report gave it
-/// as an acceptance of that ballot.
-#[test]
-fn an_adoption_an_execution_leads_to_is_no_acceptance_of_a_later_ballot() {
-    use coord_consensus::{Phase, ProtocolMessage, SyncDecision};
+/// A lagging voter two tables behind the others, with one page of what it
+/// lacks taken and not yet journaled.
+fn a_page_in_hand() -> (Held, coord_storage::ManualHandle<ModelEngine>) {
     let (lagging, handle) = held_follower(2);
     let mut w = Held {
         voters: (0..2).map(|me| voter(me, CAPACITY)).collect(),
@@ -1467,8 +1460,6 @@ fn an_adoption_an_execution_leads_to_is_no_acceptance_of_a_later_ballot() {
         w.settle();
     }
     w.cut = false;
-
-    // One page fills the lagging voter's table past its capacity.
     let out = w
         .lagging
         .node_mut()
@@ -1480,11 +1471,75 @@ fn an_adoption_an_execution_leads_to_is_no_acceptance_of_a_later_ballot() {
     w.carry(w.voters[to].provenance(), page);
     let (_, from, page) = w.peers.pop_front().expect("a page");
     w.lagging.on_peer(from, page).expect("driven");
+    (w, handle)
+}
+
+/// The command of a [`Held`] world's request `sequence`.
+fn command_at(sequence: u64) -> CommandId {
+    CommandId::derive(&retry_key(sequence), &logical(sequence, 1)).expect("derived")
+}
+
+/// A campaign of voter `by` at ballot number `number`, as the lagging voter
+/// hears it.
+fn campaign(w: &mut Held, number: u64, by: u8) -> Ballot {
+    let next = Ballot {
+        number,
+        leader: r(by),
+        ..ballot()
+    };
+    let message = coord_consensus::ProtocolMessage::NewLeader {
+        ballot: next,
+        executed: w.voters[0].node().machine().executed_through(),
+        store: coord_types::ids::StoreInstanceId(r(by).0),
+    };
+    let from = PeerProvenance::from_local_voter(r(by), inc());
+    w.lagging.on_peer(from, message.encode()).expect("driven");
+    next
+}
+
+/// The Sync of `next`, with `entries`, as the lagging voter hears it.
+fn sync_of(w: &mut Held, next: Ballot, entries: Vec<coord_consensus::SyncEntry>) {
+    let sync = coord_consensus::ProtocolMessage::Sync(coord_consensus::SyncDecision {
+        ballot: next,
+        source_ballot: ballot(),
+        entries: entries.into_iter().map(|e| (e.command, e)).collect(),
+        reproposed: Default::default(),
+        counted: Default::default(),
+        nothing: Default::default(),
+    });
+    let from = PeerProvenance::from_local_voter(next.leader, inc());
+    w.lagging.on_peer(from, sync.encode()).expect("driven");
+}
+
+/// Every commit of the projection comes back, and what was held for one
+/// goes out.
+fn commit_all(w: &mut Held, handle: &coord_storage::ManualHandle<ModelEngine>) {
+    loop {
+        w.settle();
+        let store = w.lagging.node_mut().applier_mut().store_mut();
+        coord_storage::Persistence::request_projection_commit(store);
+        w.settle();
+        if !handle.run() {
+            break;
+        }
+    }
+}
+
+/// The batches an execution leads to go to the store in the order the
+/// machine made them, not with what is held for the group's commit (#469
+/// review). A follower whose table is full keeps a relayed payload, and
+/// adopts its proposal in the execution that makes room. Held for the
+/// commit, that row at ACCEPT was journaled behind the marker of a newer
+/// ballot's Sync that leaves the command out, and the next report gave it
+/// as an acceptance of that ballot.
+#[test]
+fn an_adoption_an_execution_leads_to_is_no_acceptance_of_a_later_ballot() {
+    use coord_consensus::Phase;
+    let (mut w, handle) = a_page_in_hand();
     // The leader relays one command more, which has no room there.
     w.voters[0].node_mut().mark_next_relayed();
     w.submit();
-    let command =
-        CommandId::derive(&retry_key(w.sequence), &logical(w.sequence, 1)).expect("derived");
+    let command = command_at(w.sequence);
     for (to, from, bytes) in core::mem::take(&mut w.peers) {
         if to == 2 && from.from() == r(0) {
             w.lagging.on_peer(from, bytes).expect("driven");
@@ -1502,56 +1557,76 @@ fn an_adoption_an_execution_leads_to_is_no_acceptance_of_a_later_ballot() {
     assert_eq!(kept(&w), (1, 1), "the kept payload was not taken");
 
     // Voter 1 leads a new ballot, whose selection leaves the command out.
-    let next = Ballot {
-        number: ballot().number + 1,
-        leader: r(1),
-        ..ballot()
-    };
-    let campaign = ProtocolMessage::NewLeader {
-        ballot: next,
-        executed: w.lagging.node().machine().executed_through(),
-        store: coord_types::ids::StoreInstanceId(r(1).0),
-    };
-    let sync = ProtocolMessage::Sync(SyncDecision {
-        ballot: next,
-        source_ballot: ballot(),
-        entries: Default::default(),
-        reproposed: Default::default(),
-        counted: Default::default(),
-        nothing: Default::default(),
-    });
-    for message in [campaign, sync] {
-        let from = PeerProvenance::from_local_voter(r(1), inc());
-        w.lagging.on_peer(from, message.encode()).expect("driven");
-        w.lagging.flush().expect("journaled");
-        w.lagging.settle().expect("settled");
-    }
-    // Every commit comes back, and what was held for it goes out.
-    loop {
-        w.settle();
-        if !handle.run() {
-            break;
-        }
-    }
+    let next = campaign(&mut w, ballot().number + 1, 1);
+    w.lagging.flush().expect("journaled");
+    sync_of(&mut w, next, Vec::new());
+    w.lagging.flush().expect("journaled");
+    commit_all(&mut w, &handle);
     let Machine::Follower(f) = w.lagging.node().machine() else {
         panic!("it follows")
     };
     assert_eq!(f.ballots().synced(), next, "the Sync was not installed");
+    assert_eq!(
+        f.executed_through(),
+        w.voters[0].node().machine().executed_through(),
+        "nobody decided the command"
+    );
     let report = f.report(Ballot {
         number: next.number + 1,
         ..next
     });
     let mut entries = report.entries.iter();
-    assert_eq!(
-        w.lagging.node().machine().executed_through(),
-        w.voters[0].node().machine().executed_through(),
-        "nobody decided the command"
-    );
     let phase = entries.find(|e| e.command == command).map(|e| e.phase);
     assert!(
         phase < Some(Phase::Accept),
         "an acceptance of the old ballot is reported as the new one's: {phase:?}"
     );
+}
+
+/// The same for a Sync held behind an execution (task-d147), whose marker
+/// that execution leads to. The marker's batch has the promise row as it
+/// stood when the marker was made. Held for the group's commit, it was
+/// journaled behind the row of a newer promise, already sent, and put the
+/// older one back: restarted, the voter could vote in the ballot it had
+/// promised away.
+#[test]
+fn a_sync_an_execution_installs_takes_back_no_later_promise() {
+    use coord_consensus::{Phase, SyncEntry};
+    let (mut w, handle) = a_page_in_hand();
+    // Voter 1's Sync has a command decided after the page's last, which it
+    // leaves out: it is held until the lagging voter has executed that.
+    let last = command_at(w.sequence);
+    let first = campaign(&mut w, ballot().number + 1, 1);
+    let entry = SyncEntry {
+        command: command_at(w.sequence + 1),
+        phase: Phase::Commit,
+        deps: vec![last],
+        path: coord_consensus::empty_path(),
+        paths: Vec::new(),
+        seqnum: 1,
+        admission: Some(Digest32([9; 32])),
+    };
+    sync_of(&mut w, first, vec![entry]);
+    let held = |w: &Held| {
+        let Machine::Follower(f) = w.lagging.node().machine() else {
+            panic!("it follows")
+        };
+        f.sync_execution_wait()
+    };
+    assert_eq!(held(&w), Some((first, last)), "the Sync is not held");
+    w.lagging.execute().expect("handed off");
+    assert_eq!(held(&w), None, "the Sync still waits");
+
+    // Voter 0 campaigns at a higher ballot, and the promise is journaled.
+    let second = campaign(&mut w, first.number + 1, 0);
+    w.lagging.flush().expect("journaled");
+    commit_all(&mut w, &handle);
+    let view = w.lagging.node().applier().read_view().expect("a view");
+    let row = coord_storage::protocol::read_promise(view.view(), ballot().epoch)
+        .expect("read")
+        .expect("a promise row");
+    assert_eq!(row.synced, first, "the Sync's marker was not written");
+    assert_eq!(row.promised, second, "a promise was taken back");
 }
 
 /// Voter `i` as the wiped-voter schedule runs it: release at execution

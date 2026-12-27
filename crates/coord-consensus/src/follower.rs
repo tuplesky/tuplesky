@@ -584,8 +584,8 @@ pub struct Follower {
     /// A proposal was adopted while Sync entries wait to be installed
     /// (task-d119), or a catch-up window or a Sync entry was installed: the
     /// entries and the held proposals are examined again at the end of the
-    /// step ([`Follower::examine_waiting`]). One that ends in a failure,
-    /// and an execution, leave it to the next step.
+    /// step ([`Follower::examine_waiting`]), or of the next one after an
+    /// execution.
     /// What either unblocks is otherwise examined only when a payload, a
     /// Sync or a proposal next arrives, which in a quiet domain is never.
     sync_examine: bool,
@@ -4038,6 +4038,11 @@ impl Follower {
 
     /// The materializer applied `command`: seal and publish the established
     /// result, then learn whatever the new phase enables.
+    ///
+    /// The batches it returns go to the store before those of any later
+    /// step, as every step's do. An adoption or a Sync's marker is among
+    /// them, and written behind a later promise or marker it undoes that
+    /// one (#469). What else it returns a runtime may withhold.
     pub fn applied(
         &mut self,
         command: CommandId,
@@ -4081,11 +4086,9 @@ impl Follower {
         {
             effects.extend(self.retry_sync_behind_execution());
         }
-        // What the next window, installed above, unblocks is left to the
-        // step that makes the window durable (`sync_examine` stays set): the
-        // acknowledgement of an adoption made here would wait for the
-        // group's commit of the projection, as every send an execution
-        // leads to does.
+        // What the next window or a Sync, installed above, unblocks is left
+        // to the next step (`sync_examine` stays set). One comes: each has a
+        // batch, and what becomes of that batch is a step.
         Ok(effects)
     }
 
@@ -7771,8 +7774,11 @@ impl Follower {
     /// Left to the next message, it could be left for good in a quiet
     /// domain.
     ///
-    /// Not at the end of [`Follower::applied`], whose sends a runtime can
-    /// withhold (see there).
+    /// [`Follower::applied`] leaves it to the next step (see there). While a
+    /// promise or a marker is being written the look finds nothing to do,
+    /// and if that row then fails there is no other: what the row's success
+    /// drops or replaces stays held until its next copy comes. `coordd`
+    /// stops on a failed batch.
     fn examine_waiting(&mut self) -> Vec<Effect> {
         let mut effects = Vec::new();
         while core::mem::take(&mut self.sync_examine) {

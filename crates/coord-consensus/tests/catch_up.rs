@@ -2838,9 +2838,8 @@ fn a_page_that_brings_what_a_held_proposal_waits_on_adopts_it() {
 }
 
 /// The same where the second window of a chain brings it, which an
-/// execution installs. The execution itself adopts nothing: a runtime can
-/// withhold what it leads to while later steps' batches go to the journal.
-/// The step that makes the window durable does.
+/// execution installs. The execution itself adopts nothing: the step that
+/// makes the window durable does.
 #[test]
 fn a_window_an_execution_installs_adopts_what_waited_on_it_once_durable() {
     let mut cluster = Cluster::new(5, 8);
