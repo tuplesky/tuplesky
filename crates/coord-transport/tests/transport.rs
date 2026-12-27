@@ -3289,12 +3289,12 @@ async fn a_renewed_identity_is_presented_on_new_handshakes_and_open_ones_are_lef
 
 #[tokio::test(flavor = "multi_thread")]
 async fn frames_being_received_hold_no_more_than_the_receive_budget() {
-    // Each stream's reader holds at most one frame of its class, but
-    // many streams at once each held one: partly arrived frames were
-    // bounded only by how many streams a peer may open (task-d26). A
-    // frame now takes its whole length from the receive budget once its
-    // header is in, and a stream waits for room before reading its
-    // payload; every frame still arrives once the ones ahead are read.
+    // Many streams at once each held a frame of their class, bounded only
+    // by how many streams a peer may open (task-d26). What has partly
+    // arrived is now bounded by its connection's window, and holds none of
+    // the receive budget, so a peer that stops halfway holds nothing that
+    // another waits for (task-d171). A frame takes its length once it is
+    // whole, and every frame still arrives once the ones ahead are taken.
     let f = fixture(&[PeerRole::Voter, PeerRole::Voter]);
     let mut l = limits();
     l.frame_timeout = Duration::from_secs(20);
@@ -3330,11 +3330,14 @@ async fn frames_being_received_hold_no_more_than_the_receive_budget() {
     }
     tokio::time::sleep(Duration::from_millis(500)).await;
     let (held, _) = acceptor.receive_budget();
-    assert!(
-        held <= 1024 * 1024,
-        "{held} bytes of partly arrived frames held"
-    );
+    assert_eq!(held, 0, "frames partly arrived hold budget");
     release.send(()).unwrap();
+    // Whole, two fit the budget, and wait for the runtime under it.
+    let started = std::time::Instant::now();
+    while acceptor.receive_budget().0 < 2 * PAYLOAD {
+        assert!(started.elapsed() < Duration::from_secs(10), "none whole");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
     let mut arrived = 0;
     while arrived < STREAMS {
         match timeout(Duration::from_secs(20), event(&mut acceptor)).await {
@@ -3356,7 +3359,6 @@ async fn frames_being_received_hold_no_more_than_the_receive_budget() {
         peak <= 1024 * 1024,
         "the budget held {peak} bytes at its peak"
     );
-    assert!(peak >= 2 * PAYLOAD, "frames were not received side by side");
 }
 
 /// `n` evidence frames whose payloads say their place.
@@ -4409,20 +4411,14 @@ async fn an_answer_is_read_while_deliveries_wait_for_the_caller() {
     // delivery is read whole and gives its budget back, so its bytes do
     // not sit unread in QUIC's window) (#406 review).
     //
-    // The small budget fits one delivery, and the deliveries stay within
-    // it plus the unary connection's 8 MiB window: 9 of them, 7.9 MiB.
-    // Past that, the budget and the window can wait on each other. A
-    // reader holds the budget for its frame from the frame's header on,
-    // and with the budget full, the window can fill with the bytes of
-    // frames still waiting for it, so the holder's own remaining bytes
-    // cannot arrive until a frame deadline ends it. With 12 (10.5 MiB)
-    // that happened under load (#406 flake). With defaults, the 64
-    // streams a unary connection may open hold at most 56 MiB, within the
-    // 64 MiB budget, so every frame under way holds its share.
+    // Twelve deliveries with a small budget are what #419 met under load:
+    // 10.5 MiB, more than that budget and the unary connection's 8 MiB
+    // window together, so the budget, taken from a frame's header on, and
+    // the window could wait on each other (task-d171).
     let mut small = limits();
     small.budget.receive_bytes = 1024 * 1024;
     small.budget.control_reserve = 0;
-    for (caller, deliveries) in [(small, 9), (limits(), 82)] {
+    for (caller, deliveries) in [(small, 12), (limits(), 82)] {
         let (waited, taken) = answer_behind_deliveries(caller, deliveries).await;
         assert!(
             waited < Duration::from_secs(2),
@@ -4462,4 +4458,440 @@ async fn an_empty_frame_on_a_batched_stream_holds_its_header_until_taken() {
         }
     }
     assert_eq!(acceptor.receive_budget().0, 0);
+}
+
+/// Take `n` peer frames of `len` bytes each from `t`, failing on a close.
+async fn take_frames(t: &mut Transport, n: usize, len: usize) {
+    let mut arrived = 0;
+    while arrived < n {
+        match timeout(Duration::from_secs(20), t.next_event()).await {
+            Ok(Some(TransportEvent::PeerFrame { payload, .. })) => {
+                assert_eq!(payload.len(), len);
+                arrived += 1;
+            }
+            Ok(Some(TransportEvent::Closed { reason, .. })) => {
+                panic!("closed after {arrived} of {n} frames: {reason:?}")
+            }
+            Ok(Some(_)) => {}
+            other => panic!("{arrived} of {n} frames arrived: {other:?}"),
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_frame_under_way_ends_while_others_fill_the_window() {
+    // #419's wait, in the order that always meets it (task-d171). One
+    // frame is half sent and holds what the receiver gives a frame under
+    // way. Then twenty more fill the connection's flow-control window
+    // while they wait behind it, so the first one's rest has no credit
+    // left to arrive on. The receive budget used to be taken from a
+    // frame's header on, so here the budget, which fits one frame, waited
+    // on the window and the window on the budget, until the frame deadline
+    // closed the connection. The runtime takes every frame as it comes.
+    const PAYLOAD: usize = 900 * 1024;
+    const OTHERS: usize = 20;
+    let f = fixture(&[PeerRole::Voter, PeerRole::Voter]);
+    let mut l = limits();
+    l.budget.receive_bytes = 1024 * 1024;
+    l.budget.control_reserve = 0;
+    let mut acceptor = bind_with(&f, 0, l);
+    let (_client, conn, _control) = raw_peer(&f, &mut acceptor, false).await;
+    let frame = evidence_frame(&vec![7u8; PAYLOAD]).unwrap();
+    // Every byte the others can send unread, at 256 KiB a stream, is more
+    // than the control lane's window.
+    assert!(OTHERS as u64 * 256 * 1024 > LaneLimits::CONTROL.receive_window);
+    let mut first = conn.open_uni().await.unwrap();
+    first.write_all(&frame[..PAYLOAD / 2]).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let mut writers = Vec::new();
+    for _ in 0..OTHERS {
+        let mut uni = conn.open_uni().await.unwrap();
+        let frame = frame.clone();
+        writers.push(tokio::spawn(async move {
+            uni.write_all(&frame).await?;
+            uni.finish().unwrap();
+            Ok::<_, quinn::WriteError>(())
+        }));
+    }
+    let rest = async {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        // Its stream fails if the connection was closed over the wait:
+        // the frames taken below say so.
+        let _ = first.write_all(&frame[PAYLOAD / 2..]).await;
+        let _ = first.finish();
+    };
+    tokio::join!(rest, take_frames(&mut acceptor, OTHERS + 1, PAYLOAD));
+    for w in writers {
+        w.await.unwrap().unwrap();
+    }
+    assert_eq!(acceptor.receive_budget().0, 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn many_large_frames_at_once_all_arrive_within_their_window() {
+    // Sixty-four frames of 900 KiB, sent side by side, are fourteen times
+    // the control lane's window. A receiver that read each as its bytes
+    // came, and stopped once the parts it held reached the window, would
+    // stop with every frame begun and none whole (task-d171).
+    const PAYLOAD: usize = 900 * 1024;
+    const FRAMES: usize = 64;
+    let f = fixture(&[PeerRole::Voter, PeerRole::Voter]);
+    let mut acceptor = bind(&f, 0);
+    let (_client, conn, _control) = raw_peer(&f, &mut acceptor, false).await;
+    let frame = evidence_frame(&vec![7u8; PAYLOAD]).unwrap();
+    let mut writers = Vec::new();
+    for _ in 0..FRAMES {
+        let mut uni = conn.open_uni().await.unwrap();
+        let frame = frame.clone();
+        writers.push(tokio::spawn(async move {
+            uni.write_all(&frame).await?;
+            uni.finish().unwrap();
+            Ok::<_, quinn::WriteError>(())
+        }));
+    }
+    take_frames(&mut acceptor, FRAMES, PAYLOAD).await;
+    for w in writers {
+        w.await.unwrap().unwrap();
+    }
+    assert_eq!(acceptor.receive_budget().0, 0);
+}
+
+/// Send `n` frames of `len` bytes from a client on `conn`, each on a
+/// stream of its own, side by side: how many were sent whole, and how many
+/// had their streams refused.
+async fn send_requests(conn: &quinn::Connection, n: usize, len: usize) -> (usize, usize) {
+    let frame = encode_frame(KIND_SESSION_BIND, SESSION_BIND_VERSION, &vec![7u8; len]).unwrap();
+    let mut writers = Vec::new();
+    for _ in 0..n {
+        let (mut send, mut recv) = conn.open_bi().await.unwrap();
+        let frame = frame.clone();
+        writers.push(tokio::spawn(async move {
+            // Refused, the write is stopped and the answer's half reset;
+            // the connection stays.
+            let stopped = send.stopped();
+            let written = tokio::select! {
+                written = send.write_all(&frame) => written.is_ok(),
+                _ = stopped => false,
+            };
+            let _ = send.finish();
+            match recv.read_to_end(16).await {
+                Ok(_) => true,
+                Err(quinn::ReadToEndError::Read(quinn::ReadError::Reset(_))) => false,
+                Err(e) => panic!("{e:?} after {written:?}"),
+            }
+        }));
+    }
+    let mut whole = 0;
+    for w in writers {
+        whole += usize::from(w.await.unwrap());
+    }
+    (whole, n - whole)
+}
+
+/// Take every request `t` emits, ending each one's stream unanswered,
+/// until `stop`: how many, failing on a close.
+async fn take_requests(t: &mut Transport, stop: Arc<tokio::sync::Notify>, len: usize) -> usize {
+    let mut taken = 0;
+    loop {
+        let event = tokio::select! {
+            event = t.next_event() => event,
+            () = stop.notified() => return taken,
+        };
+        match event {
+            Some(TransportEvent::ApiRequest {
+                frame, responder, ..
+            }) => {
+                assert_eq!(frame.payload.len(), len);
+                responder.finish().unwrap();
+                taken += 1;
+            }
+            other => panic!("after {taken} requests: {other:?}"),
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_client_with_a_small_window_sends_many_large_requests() {
+    // A client's window may be the least there is, 256 KiB, one stream's
+    // worth. Its large requests then arrive one at a time, the others
+    // waiting unread in a window widened for them, 60 times its own
+    // (task-d171). QUIC tells of new credit in steps of an eighth of the
+    // whole window, so the widening has to leave more than that step.
+    const LEN: usize = 900 * 1024;
+    const REQUESTS: usize = 60;
+    let f = fixture(&[PeerRole::Voter, PeerRole::Client]);
+    let mut l = limits();
+    l.frame_timeout = Duration::from_secs(10);
+    l.lanes[Lane::Unary.index()].receive_window = 256 * 1024;
+    let mut node = bind_with(&f, 0, l);
+    let (_client, conn, _control) = negotiated_on(
+        &f,
+        &f.ids[1],
+        ALPN_API,
+        &mut node,
+        PeerRole::Client,
+        Lane::Unary,
+        &[],
+    )
+    .await;
+    assert_eq!(node.receive_windows(), 256 * 1024);
+    let stop = Arc::new(tokio::sync::Notify::new());
+    let (sent, taken) = tokio::join!(
+        async {
+            let sent = send_requests(&conn, REQUESTS, LEN).await;
+            stop.notify_one();
+            sent
+        },
+        take_requests(&mut node, stop.clone(), LEN)
+    );
+    assert_eq!((sent, taken), ((REQUESTS, 0), REQUESTS));
+    assert_eq!(node.peer_traffic().refused_no_room, 0);
+    // What was widened is given back.
+    assert_eq!(node.receive_windows(), 256 * 1024);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_clients_frame_with_no_window_to_wait_in_is_refused_and_the_rest_go_on() {
+    // The sum of the windows is a bound (task-d171). Large requests that
+    // would need it passed to wait are refused, each by its own stream,
+    // and at once rather than at the frame deadline; the connection and
+    // the requests with room go on.
+    const LEN: usize = 900 * 1024;
+    const REQUESTS: usize = 20;
+    const WINDOWS: u64 = 2 * 1024 * 1024;
+    let f = fixture(&[PeerRole::Voter, PeerRole::Client]);
+    let mut l = limits();
+    l.max_connections = 4;
+    l.budget.window_bytes = WINDOWS;
+    let mut node = bind_with(&f, 0, l);
+    let (_client, conn, _control) = negotiated_on(
+        &f,
+        &f.ids[1],
+        ALPN_API,
+        &mut node,
+        PeerRole::Client,
+        Lane::Unary,
+        &[],
+    )
+    .await;
+    let stop = Arc::new(tokio::sync::Notify::new());
+    let started = std::time::Instant::now();
+    let (((whole, refused), again), taken) = tokio::join!(
+        async {
+            let first = send_requests(&conn, REQUESTS, LEN).await;
+            assert!(started.elapsed() < Duration::from_secs(2), "refused late");
+            // One alone has a turn at once.
+            let again = send_requests(&conn, 1, LEN).await;
+            stop.notify_one();
+            (first, again)
+        },
+        take_requests(&mut node, stop.clone(), LEN)
+    );
+    assert!(whole >= 2 && refused > 0, "{whole} sent, {refused} refused");
+    assert_eq!(again, (1, 0));
+    assert_eq!(taken, whole + 1);
+    assert_eq!(node.peer_traffic().refused_no_room, refused as u64);
+    assert!(node.receive_windows() <= WINDOWS);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn clients_share_the_windows_and_a_closed_ones_goes_to_the_rest() {
+    const WINDOWS: u64 = 32 * 1024 * 1024;
+    const CLIENTS: usize = 7;
+    let lane = LaneLimits::UNARY.receive_window;
+    let f = fixture(&[PeerRole::Voter, PeerRole::Client]);
+    let mut l = limits();
+    l.max_connections = 8;
+    l.budget.window_bytes = WINDOWS;
+    let mut node = bind_with(&f, 0, l);
+    let mut clients = Vec::new();
+    for _ in 0..CLIENTS {
+        clients.push(
+            negotiated_on(
+                &f,
+                &f.ids[1],
+                ALPN_API,
+                &mut node,
+                PeerRole::Client,
+                Lane::Unary,
+                &[],
+            )
+            .await,
+        );
+        assert!(node.receive_windows() <= WINDOWS);
+    }
+    assert!(node.receive_windows() < CLIENTS as u64 * lane);
+    // All but the last go, one at a time, and it ends with its lane's.
+    let last = clients.pop().unwrap();
+    for (_, conn, _) in &clients {
+        conn.close(0u32.into(), b"");
+        assert!(matches!(
+            event(&mut node).await,
+            TransportEvent::Closed { .. }
+        ));
+    }
+    let started = std::time::Instant::now();
+    while node.connections() > 1 {
+        assert!(started.elapsed() < Duration::from_secs(5));
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    // What is left above the least is offered a quarter at a time.
+    assert!(
+        node.receive_windows() >= 4 * 1024 * 1024 && node.receive_windows() <= lane,
+        "the last client has {}",
+        node.receive_windows()
+    );
+    drop(last);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn frames_waiting_for_budget_go_with_their_connection() {
+    // A frame waits for the receive budget once it is whole (task-d171),
+    // so a peer that sends, closes and dials again could leave more of
+    // them behind each time while the runtime is busy. They end with the
+    // connection, as frames not yet read do.
+    const LEN: usize = 400 * 1024;
+    let f = fixture(&[PeerRole::Voter, PeerRole::Voter]);
+    let mut l = limits();
+    l.budget.receive_bytes = 1024 * 1024;
+    l.budget.control_reserve = 0;
+    let mut acceptor = bind_with(&f, 0, l);
+    let (_client, conn, _control) = raw_peer(&f, &mut acceptor, false).await;
+    let frame = evidence_frame(&vec![7u8; LEN]).unwrap();
+    for _ in 0..8 {
+        let mut uni = conn.open_uni().await.unwrap();
+        uni.write_all(&frame).await.unwrap();
+        uni.finish().unwrap();
+    }
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(acceptor.receive_budget().0, 2 * (LEN + HEADER_LEN));
+    conn.close(0u32.into(), b"");
+    // The close is there before the runtime takes anything.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let mut frames = 0;
+    let mut closed = false;
+    while let Ok(Some(e)) = timeout(Duration::from_millis(500), acceptor.next_event()).await {
+        match e {
+            TransportEvent::PeerFrame { .. } => frames += 1,
+            TransportEvent::Closed { .. } => closed = true,
+            other => panic!("{other:?}"),
+        }
+        // Long enough for a frame left behind to take what this freed.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(closed);
+    assert_eq!(frames, 2, "frames of a closed connection were kept");
+    assert_eq!(acceptor.receive_budget().0, 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_window_narrowed_at_once_leaves_no_credit_behind() {
+    // Frames that wait widen a client's window, here to many times its
+    // own, and QUIC then keeps back up to an eighth of that before it
+    // tells of new credit. When they all go at once, that can be more than
+    // the narrow window has. The frame with the turn still ends, and so do
+    // the ones after it (task-d171).
+    const LEN: usize = 900 * 1024;
+    let f = fixture(&[PeerRole::Voter, PeerRole::Client]);
+    let mut l = limits();
+    l.lanes[Lane::Unary.index()].receive_window = 256 * 1024;
+    let mut node = bind_with(&f, 0, l);
+    let (_client, conn, _control) = negotiated_on(
+        &f,
+        &f.ids[1],
+        ALPN_API,
+        &mut node,
+        PeerRole::Client,
+        Lane::Unary,
+        &[],
+    )
+    .await;
+    let frame = encode_frame(KIND_SESSION_BIND, SESSION_BIND_VERSION, &vec![7u8; LEN]).unwrap();
+    for round in 0..3 {
+        let (mut first, _answer) = conn.open_bi().await.unwrap();
+        first.write_all(&frame[..LEN / 2]).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let mut others = Vec::new();
+        for _ in 0..50 {
+            let (mut send, recv) = conn.open_bi().await.unwrap();
+            // As much as each may hold unread, or as there is credit for.
+            let _ = timeout(Duration::from_millis(5), send.write_all(&frame)).await;
+            others.push((send, recv));
+        }
+        let wide = node.receive_windows();
+        assert!(wide > 8 * 1024 * 1024, "widened to {wide} only");
+        for (send, _) in &mut others {
+            send.reset(0u32.into()).unwrap();
+        }
+        drop(others);
+        first.write_all(&frame[LEN / 2..]).await.unwrap();
+        first.finish().unwrap();
+        match event(&mut node).await {
+            TransportEvent::ApiRequest { frame, .. } => assert_eq!(frame.payload.len(), LEN),
+            other => panic!("round {round}: {other:?}"),
+        }
+        let started = std::time::Instant::now();
+        while node.receive_windows() != 256 * 1024 {
+            assert!(started.elapsed() < Duration::from_secs(5), "still wide");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refused_question_fails_at_once() {
+    // The caller's side of a refusal (task-d171): each question a node has
+    // no window for ends with its stream, well before the caller's own
+    // deadline, and the others are answered.
+    const QUESTIONS: usize = 24;
+    let f = fixture(&[PeerRole::Voter, PeerRole::Client]);
+    let mut l = limits();
+    l.max_connections = 4;
+    l.budget.window_bytes = 2 * 1024 * 1024;
+    let mut node = bind_with(&f, 0, l);
+    let caller = bind(&f, 1);
+    let connection = asked_on(&f, &caller, &node).await;
+    drained(&mut node).await;
+    let question = encode_frame(
+        KIND_SESSION_BIND,
+        SESSION_BIND_VERSION,
+        &vec![7u8; 900 * 1024],
+    )
+    .unwrap();
+    let answer = encode_frame(KIND_SESSION_BIND_ACK, SESSION_BIND_VERSION, b"a").unwrap();
+    let node = tokio::spawn(async move {
+        while let Some(event) = node.next_event().await {
+            match event {
+                TransportEvent::ApiRequest { responder, .. } => {
+                    responder.respond(answer.clone()).await.unwrap();
+                }
+                other => panic!("{other:?}"),
+            }
+        }
+    });
+    let started = std::time::Instant::now();
+    let caller = Arc::new(caller);
+    let asked: Vec<_> = (0..QUESTIONS)
+        .map(|_| {
+            let (caller, question) = (caller.clone(), question.clone());
+            tokio::spawn(async move {
+                caller
+                    .request(connection, question, Duration::from_secs(20))
+                    .await
+            })
+        })
+        .collect();
+    let (mut answered, mut refused) = (0, 0);
+    for asked in asked {
+        match asked.await.unwrap() {
+            Ok(_) => answered += 1,
+            Err(coord_transport::RequestError::Stream(_)) => refused += 1,
+            Err(e) => panic!("{e:?}"),
+        }
+    }
+    assert!(answered >= 2 && refused > 0, "{answered} and {refused}");
+    let took = started.elapsed();
+    assert!(took < Duration::from_secs(3), "refused after {took:?}");
+    assert!(!node.is_finished(), "the connection was closed");
+    node.abort();
 }

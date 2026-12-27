@@ -3,6 +3,28 @@
 What an operator should know about a build before running it. The
 newest entry comes first.
 
+## After alpha-rc1: large frames no longer wait on each other until a connection closes
+
+task-d171. A node's receive budget and a connection's flow-control window
+could wait on each other: a large frame held its share of the budget
+while the rest of its bytes had no room to arrive, until the 10 s frame
+deadline closed the connection. A frame now takes its share only once all
+of it has arrived, and the large frames of one connection take turns.
+
+- **Client windows depend on how many are open.** The receive windows of
+  an endpoint's connections now add up to at most 256 MiB. The first
+  dozen or so clients have the whole 8 MiB, and later ones less, down to
+  256 KiB. A window limits how much one connection can have on its way at
+  a time, so a client that sends large requests over a long link can be
+  slower while many others are connected. Connections between nodes, and
+  those of frontends and collectors, always have their whole window.
+- **A new refusal.** A client that sends many large requests at once, on
+  a node whose windows are used up, can have some of them refused: the
+  request's stream is reset at once and the connection stays open. Such a
+  request never reached the node's loop, but its client can't tell, and
+  treats it as any request without an answer.
+- **Upgrading.** Nothing to do. Nothing changes on the wire.
+
 ## After alpha-rc1: no fast vote before a voter has its leader's whole selection
 
 task-d150. A follower that has yet to install part of a new leader's Sync
@@ -286,7 +308,8 @@ bytes, not only by count (#312 finding 5).
   frames on the control lane.
 - **Receiving.** A request or a peer's frame read off the network keeps
   its share of the 64 MiB receive budget until the node's loop takes it,
-  not only while it is read. Before, the frames waiting for the loop,
+  not only while it is read. (Since task-d171 it takes that share once it
+  has arrived whole.) Before, the frames waiting for the loop,
   up to 1,024 a lane, were counted by number alone. A frame delivered on
   a connection this node dialed is still counted by number, since its
   caller may be waiting for an answer on that connection.
@@ -299,16 +322,8 @@ bytes, not only by count (#312 finding 5).
   by each connection's send window (16 MiB on the watch and bulk lanes)
   times the open connections. A frame sent to several voters is still
   copied once for each of them, and each copy is counted. The receive
-  budget and a connection's flow-control window can wait on each other:
-  a frame takes its share from its header on, and with the budget full,
-  a connection's window can fill with the bytes of frames still waiting
-  for a share, so a frame holding one cannot get the rest of its bytes.
-  The frame deadline (10 s) then ends the wait and closes that
-  connection. The wait can come whenever frames waiting for receive
-  credit fill a connection's window. The 64 MiB budget is shared by
-  every connection's readers and includes the control lane's 2 MiB
-  reserve, so the credit left for one connection can be far less, and
-  no total of frames under way is safe.
+  budget and a connection's flow-control window could wait on each other
+  until the frame deadline; task-d171 fixed that (above).
 
 ## After alpha-rc1: a caller proves its address before it takes a place
 

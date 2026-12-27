@@ -24,17 +24,17 @@ pub struct BudgetLimits {
     pub control_reserve: usize,
     /// Stream opens in flight per destination.
     pub max_opens: usize,
-    /// Bytes of frames being received, across every stream and
-    /// connection (task-d26). A frame's whole length is taken once its
-    /// header arrives, so a stream waits for room before reading its
-    /// payload rather than holding part of it: partly arrived frames no
-    /// longer each hold up to their class limit beside every other. A
-    /// request or a peer frame keeps it until the runtime takes the event
-    /// that carries it (#312 finding 5); a delivery on a connection this
-    /// side dialed gives it back once it is read. An answer
-    /// [`crate::Transport::request`] reads is held under a second budget
-    /// of the same size, apart from this one. The control reserve applies
-    /// to both.
+    /// Bytes of requests and peer frames that arrived whole and wait for
+    /// the runtime, across every stream and connection (task-d26, #312
+    /// finding 5). A frame takes its length once all of it is here
+    /// (task-d171), and keeps it until the runtime takes the event that
+    /// carries it. Until it has it, it counts under its connection's
+    /// window ([`BudgetLimits::window_bytes`]), as does whatever else is
+    /// still arriving. The control reserve applies.
+    ///
+    /// A delivery or an answer on a connection this side dialed takes none
+    /// of it: the runtime may be the caller, waiting for that answer and
+    /// taking no events meanwhile (#406 review).
     pub receive_bytes: usize,
     /// Bytes of frames queued for one destination and not yet admitted
     /// in flight (#312 finding 5). A frame takes its length from this
@@ -46,6 +46,20 @@ pub struct BudgetLimits {
     /// Bytes of frames queued across every destination, as
     /// `queued_bytes` (#312 finding 5).
     pub node_queued_bytes: usize,
+    /// The sum of the connections' receive windows (task-d171): what the
+    /// endpoint's connections may hold in QUIC, received and unread. The
+    /// parts read of frames still arriving are bounded by the same windows
+    /// once more, or by one frame a connection where that is longer.
+    ///
+    /// A connection of another node, a frontend or a collector has its
+    /// lane's whole window ([`crate::LaneLimits::receive_window`]). A
+    /// client's has it while few are open, and less the more there are:
+    /// 256 KiB at the least on the defaults, a quarter of this over
+    /// [`crate::Limits::max_connections`], and never under 64 KiB. A
+    /// quarter or more is kept for widening the windows of connections
+    /// whose large frames wait for one another, and a client's frame that
+    /// finds none of it left is refused, its stream reset.
+    pub window_bytes: u64,
 }
 
 impl Default for BudgetLimits {
@@ -58,6 +72,7 @@ impl Default for BudgetLimits {
             receive_bytes: 64 * 1024 * 1024,
             queued_bytes: 64 * 1024 * 1024,
             node_queued_bytes: 512 * 1024 * 1024,
+            window_bytes: 256 * 1024 * 1024,
         }
     }
 }

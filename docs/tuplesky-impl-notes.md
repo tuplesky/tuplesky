@@ -7366,6 +7366,8 @@ contract needed and a test for each.
     of a frame while waiting for the rest, and QUIC flow control holds
     the sender back meanwhile.
   - The wait counts against the frame deadline.
+  - task-d171 changed this: a frame takes its length once it is whole,
+    and what is still arriving is bounded by the connections' windows.
 - **A historical read streams stored versions.** Building a view
   collected every stored version of every key in a historical range
   before choosing the one at the revision read. That is every obsolete

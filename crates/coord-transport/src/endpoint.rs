@@ -25,12 +25,12 @@ use rustls_pki_types::{CertificateDer, PrivateKeyDer};
 use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, mpsc};
 use tokio::time::{timeout, timeout_at};
 
+use crate::arrive::{Arrivals, Windows};
 use crate::budget::{Budget, BudgetError, BytesPermit, Opens, Resident};
 use crate::config::{ALPN_API, ALPN_PEER, Class, Limits, LocalIdentity, TlsProfile};
 use crate::frames::{
     Admit, CAPABILITY_FRAMES_PER_STREAM, ControlStream, FrameError, FrameStream,
-    KIND_PEER_EVIDENCE, MAX_FRAMES_PER_STREAM, PEER_EVIDENCE_VERSION, read_admitted,
-    read_frame_held, read_frame_within,
+    KIND_PEER_EVIDENCE, MAX_FRAMES_PER_STREAM, PEER_EVIDENCE_VERSION, Reception, read_admitted,
 };
 use crate::gate::{
     AddressPlace, AddressPlaces, BIND_REFUSED, BIND_UNAVAILABLE, BindCheck, BindGate,
@@ -691,6 +691,9 @@ struct Peer {
     /// stream is accepted: QUIC flow control then backs the sender up
     /// instead of this side buffering without limit.
     readers: Arc<Semaphore>,
+    /// The turns of the frames arriving here, and the connection's window
+    /// (task-d171).
+    arrivals: Arrivals,
     /// Whether a stream on this connection may carry several peer
     /// frames: a peer-plane connection whose two ends granted
     /// [`CAPABILITY_FRAMES_PER_STREAM`] (task-d61). Both ends read it
@@ -735,8 +738,23 @@ impl Peer {
         lane: Lane,
         identity: BoundIdentity,
         accepted: bool,
-        limits: &LaneLimits,
+        shared: &Shared,
     ) -> Arc<Peer> {
+        let limits = &shared.limits.lanes[lane.index()];
+        // What the handshake gave the connection: a dialed one its
+        // lane's windows, an accepted one the least it may have.
+        let at_first = if accepted {
+            accepted_limits(&shared.limits)
+        } else {
+            *limits
+        };
+        let arrivals = Arrivals::new(
+            id.0,
+            conn.clone(),
+            at_first.receive_window,
+            at_first.stream_receive_window,
+            shared.windows.clone(),
+        );
         let readers = match class {
             Class::Peer => limits.max_uni_streams,
             Class::Api => limits.max_bidi_streams,
@@ -749,6 +767,7 @@ impl Peer {
             close_reason: Mutex::new(None),
             accepted,
             readers: Arc::new(Semaphore::new(readers.max(1) as usize)),
+            arrivals,
             batched: class == Class::Peer
                 && identity
                     .capabilities
@@ -835,6 +854,7 @@ struct Traffic {
     refused_voter_names: AtomicU64,
     retries: AtomicU64,
     refused_per_address: AtomicU64,
+    refused_no_room: AtomicU64,
     /// QUIC's own counts of the connections already closed (task-d61,
     /// task-d70); those still open are read from the connections
     /// themselves.
@@ -920,6 +940,7 @@ impl Traffic {
             refused_voter_names: load(&self.refused_voter_names),
             retries: load(&self.retries),
             refused_per_address: load(&self.refused_per_address),
+            refused_no_room: load(&self.refused_no_room),
         }
     }
 }
@@ -1187,20 +1208,16 @@ struct Shared {
     peers: Mutex<HashMap<ConnectionId, Arc<Peer>>>,
     links: Mutex<HashMap<LinkKey, Arc<Link>>>,
     node_budget: Arc<Budget>,
-    /// Bytes of frames being received, across every stream (task-d26),
+    /// The connections' shares of the node's receive windows (task-d171;
+    /// [`crate::BudgetLimits::window_bytes`]).
+    windows: Arc<Windows>,
+    /// Bytes of requests and peer frames that arrived whole (task-d171),
     /// held until the runtime takes the event that carries the frame
-    /// (#312 finding 5).
+    /// (task-d26, #312 finding 5).
     receive_budget: Budget,
     /// Bytes of frames queued across every destination and not yet in
     /// flight (#312 finding 5).
     node_queued: Budget,
-    /// Bytes of answers being read by [`Transport::request`], apart from
-    /// `receive_budget` (#406 review): the frames that budget holds wait
-    /// for the runtime, which may be the caller now waiting on this
-    /// answer and taking no events until it comes, so an answer read
-    /// under the same budget could wait on frames only its own caller
-    /// can free. As large as `receive_bytes`, with the same reserve.
-    reply_budget: Budget,
     next: AtomicU64,
     /// What went between this node and its peers (task-d62).
     traffic: Traffic,
@@ -1384,6 +1401,19 @@ impl Shared {
     /// Register a negotiated connection on its link's lane and start the
     /// lane's sender.
     fn register(self: &Arc<Self>, peer: Arc<Peer>) {
+        // Its share of the node's windows (task-d171), given back when it
+        // is deregistered. A client's is held to what is left. What a
+        // client sends on a watch lane is opens and closes, so there it
+        // keeps the least.
+        let lane = self.limits.lanes[peer.lane.index()].receive_window;
+        let client = peer.accepted && peer.identity.role == PeerRole::Client;
+        let window = if client && peer.lane == Lane::Watch {
+            accepted_limits(&self.limits).receive_window.min(lane)
+        } else {
+            lane
+        };
+        peer.arrivals
+            .raise(self.windows.join(peer.id.0, window, !client));
         self.peers.lock().unwrap().insert(peer.id, peer.clone());
         let link = self.link(Self::link_key(&peer));
         // One connection per lane. A second one for the same lane either
@@ -1462,6 +1492,12 @@ impl Shared {
             }
         }
         drop(closed);
+        for (id, window) in self.windows.leave(peer.id.0) {
+            let raised = self.peers.lock().unwrap().get(&ConnectionId(id)).cloned();
+            if let Some(raised) = raised {
+                raised.arrivals.raise(window);
+            }
+        }
         let key = Self::link_key(peer);
         let link = self.links.lock().unwrap().get(&key).cloned();
         if let Some(link) = link {
@@ -1575,7 +1611,7 @@ impl Dialer {
                     lane,
                     identity.clone(),
                     false,
-                    &self.shared.limits.lanes[lane.index()],
+                    &self.shared,
                 );
                 spawn_expiry(&self.shared, &peer, until);
                 self.shared.register(peer.clone());
@@ -1706,6 +1742,16 @@ fn tls_err(e: impl std::fmt::Display) -> TransportError {
 ///
 /// One function for the endpoint's first identity and for every renewed
 /// one, so a renewal cannot quietly serve under a different profile.
+/// What an accepted connection starts with, before its `Hello` names its
+/// lane: the floor of every lane's limits, and the least receive window
+/// ([`crate::BudgetLimits::window_bytes`]).
+fn accepted_limits(limits: &Limits) -> LaneLimits {
+    let mut floor = LaneLimits::floor(&limits.lanes);
+    let least = Windows::floor(limits.budget.window_bytes, limits.max_connections);
+    floor.receive_window = floor.receive_window.min(least);
+    floor
+}
+
 fn server_config(
     provider: &Arc<rustls::crypto::CryptoProvider>,
     roots: &Arc<rustls::RootCertStore>,
@@ -1742,8 +1788,8 @@ fn server_config(
     // Accepted connections start with the floor of every lane's
     // limits (credit can only be raised once advertised); the lane
     // declared in `Hello` raises them to its own.
-    let floor = lane::transport_config(&LaneLimits::floor(&limits.lanes), limits)
-        .map_err(TransportError::Tls)?;
+    let floor =
+        lane::transport_config(&accepted_limits(limits), limits).map_err(TransportError::Tls)?;
     let mut server_config = quinn::ServerConfig::with_crypto(Arc::new(quic_server));
     server_config
         .transport_config(floor)
@@ -1901,12 +1947,15 @@ impl Transport {
                 limits.budget.node_bytes,
                 limits.budget.control_reserve,
             )),
+            windows: Arc::new(Windows::new(
+                limits.budget.window_bytes,
+                limits.max_connections,
+            )),
             receive_budget: Budget::new(limits.budget.receive_bytes, limits.budget.control_reserve),
             node_queued: Budget::new(
                 limits.budget.node_queued_bytes,
                 limits.budget.control_reserve,
             ),
-            reply_budget: Budget::new(limits.budget.receive_bytes, limits.budget.control_reserve),
             next: AtomicU64::new(1),
             traffic: Traffic::default(),
             accept_permits: Arc::new(Semaphore::new(limits.max_connections.max(1))),
@@ -2444,34 +2493,37 @@ impl Transport {
         let _open = timeout_at(until, link.opens.acquire())
             .await
             .map_err(not_admitted)?;
-        let (mut send, mut recv) = timeout_at(until, peer.conn.open_bi())
+        let (mut send, recv) = timeout_at(until, peer.conn.open_bi())
             .await
             .map_err(|_| RequestError::Timeout)?
             .map_err(|e| RequestError::Stream(e.to_string()))?;
+        // A node with no room for the question refuses its stream
+        // (task-d171). A write that waits for credit when that comes is
+        // not always woken by it, so it is watched for.
+        let refused = send.stopped();
         timeout_at(until, async {
-            send.write_all(&frame)
-                .await
-                .map_err(|e| RequestError::Stream(e.to_string()))?;
+            tokio::select! {
+                biased;
+                written = send.write_all(&frame) => written,
+                _ = refused => Err(quinn::WriteError::Stopped(VarInt::from_u32(0))),
+            }
+            .map_err(|e| RequestError::Stream(e.to_string()))?;
             send.finish()
                 .map_err(|e| RequestError::Stream(e.to_string()))
         })
         .await
         .map_err(|_| RequestError::Timeout)??;
         let left = until.saturating_duration_since(tokio::time::Instant::now());
-        // The answer is a frame being received like any other (Codex
-        // review): many small questions must not each hold a class-limit
-        // answer outside a budget. Its own budget, not the one the frames
-        // waiting for the runtime hold (#406 review): this caller may be
-        // the runtime, and takes no event while it waits here.
-        match read_frame_within(
-            &mut recv,
-            left,
-            true,
-            Some((&self.shared.reply_budget, lane)),
-        )
-        .await
-        {
-            Ok(answer) => Ok(answer),
+        // The answer takes its turn among the frames arriving on its
+        // connection, and no receive budget (#406 review): that is held by
+        // frames waiting for the runtime, which may be this caller, and
+        // takes no event while it waits here.
+        let reception = Reception {
+            arrivals: &peer.arrivals,
+            budget: None,
+        };
+        match FrameStream::new(recv).only_frame(left, &reception).await {
+            Ok((answer, _)) => Ok(answer),
             Err(FrameError::Timeout) => Err(RequestError::Timeout),
             Err(FrameError::Wire(e)) => Err(RequestError::Malformed(format!("{e:?}"))),
             Err(e) => Err(RequestError::Stream(format!("{e:?}"))),
@@ -2546,15 +2598,20 @@ impl Transport {
         self.shared.links.lock().unwrap().len()
     }
 
-    /// Bytes of frames being received now, and the most ever (task-d26):
-    /// frames being read, and requests and peer frames waiting for the
-    /// runtime (#312 finding 5). Answers [`Transport::request`] reads are
-    /// held under a budget of their own and are not counted here.
+    /// Bytes of requests and peer frames that arrived whole and wait for
+    /// the runtime now, and the most ever (task-d26, #312 finding 5).
     pub fn receive_budget(&self) -> (usize, usize) {
         (
             self.shared.receive_budget.in_flight(),
             self.shared.receive_budget.peak(),
         )
+    }
+
+    /// The sum of the connections' receive windows now, with what they are
+    /// widened by for frames that wait (task-d171;
+    /// [`crate::BudgetLimits::window_bytes`]).
+    pub fn receive_windows(&self) -> u64 {
+        self.shared.windows.held()
     }
 
     /// Bytes in flight across every destination now, and the most ever.
@@ -3017,7 +3074,7 @@ async fn serve_incoming(shared: Arc<Shared>, incoming: quinn::Incoming) {
                 lane,
                 identity.clone(),
                 true,
-                &shared.limits.lanes[lane.index()],
+                &shared,
             );
             spawn_expiry(&shared, &peer, until);
             shared.register(peer.clone());
@@ -3042,15 +3099,7 @@ async fn serve_incoming(shared: Arc<Shared>, incoming: quinn::Incoming) {
             control,
             unbound: Some((place, deadline)),
         }) => {
-            let peer = Peer::new(
-                id,
-                conn.clone(),
-                class,
-                lane,
-                identity,
-                true,
-                &shared.limits.lanes[lane.index()],
-            );
+            let peer = Peer::new(id, conn.clone(), class, lane, identity, true, &shared);
             peer.hold_unbound(place, shared.limits.lanes[lane.index()]);
             tokio::spawn(watch_control(peer.clone(), control));
             if admit_bind(&shared, &peer, until, deadline).await {
@@ -3111,7 +3160,7 @@ async fn admit_bind(shared: &Arc<Shared>, peer: &Arc<Peer>, until: u64, deadline
         kind: Some(KIND_SESSION_BIND),
         max_len: SESSION_BIND_MAX_FRAME,
     };
-    let frame = match read_admitted(&mut recv, left(), true, admit).await {
+    let frame = match read_admitted(&mut recv, left(), admit).await {
         Ok(frame) if frame.version == SESSION_BIND_VERSION => frame,
         Err(FrameError::Timeout) => {
             peer.refuse_unbound(CloseCode::Timeout, "");
@@ -3324,7 +3373,8 @@ async fn negotiate_incoming(
         Ok(Ok(bytes)) => bytes,
         _ => return Err((CloseReason::Malformed("hello ack".into()), Some(send))),
     };
-    // The lane's stream limits and connection windows apply from here on;
+    // The lane's stream limits and send window apply from here on, and its
+    // receive window once the connection is registered (task-d171);
     // for a connection without a certificate, from its `BindAck`
     // (task-d122). The per-stream receive window stays the handshake's
     // (#312 finding 4).
@@ -3487,13 +3537,19 @@ async fn read_uni(
     permit: tokio::sync::OwnedSemaphorePermit,
 ) {
     let _held = permit;
-    let budget = Some((&shared.receive_budget, peer.lane));
+    let reception = Reception {
+        arrivals: &peer.arrivals,
+        budget: Some((&shared.receive_budget, peer.lane)),
+    };
+    let mut stream = FrameStream::new(recv);
     // A link that granted several frames a stream reads them until the
     // stream ends (task-d61); any other reads exactly one, and a byte
     // after it is a violation, as it always was.
     if !peer.batched {
-        let mut recv = recv;
-        match read_frame_held(&mut recv, shared.limits.frame_timeout, true, budget).await {
+        match stream
+            .only_frame(shared.limits.frame_timeout, &reception)
+            .await
+        {
             Ok((frame, held)) => {
                 let _ = deliver_peer_frame(&shared, &peer, frame, held).await;
             }
@@ -3502,11 +3558,10 @@ async fn read_uni(
         }
         return;
     }
-    let mut stream = FrameStream::new(recv);
     let mut read = 0usize;
     loop {
         match stream
-            .next_frame_held(shared.limits.frame_timeout, budget)
+            .next_frame(shared.limits.frame_timeout, &reception)
             .await
         {
             Ok(Some((frame, held))) => {
@@ -3672,28 +3727,27 @@ const fn client_request(message: &MessageV1) -> bool {
 async fn read_delivery(
     shared: Arc<Shared>,
     peer: Arc<Peer>,
-    mut recv: RecvStream,
+    recv: RecvStream,
     permit: tokio::sync::OwnedSemaphorePermit,
 ) {
     let _reader = permit;
-    // A delivery gives its receive budget back once it is read, and does
-    // not keep it while it waits for the runtime, as a request or a peer
-    // frame does (#406 review). It arrives on a connection this side
-    // dialed, so the runtime waiting on it is the caller, which may be
-    // awaiting an answer on the same connection and taking no events
-    // meanwhile: deliveries held unread would fill the connection's
-    // flow-control window, and the answer could not arrive. Deliveries
-    // stay bounded as before, by the lane's event queue and its readers,
-    // and come only from a node this side chose to dial.
-    match read_frame_within(
-        &mut recv,
-        shared.limits.frame_timeout,
-        true,
-        Some((&shared.receive_budget, peer.lane)),
-    )
-    .await
+    // A delivery takes no receive budget, as a request or a peer frame
+    // does (#406 review). It arrives on a connection this side dialed, so
+    // the runtime waiting on it is the caller, which may be awaiting an
+    // answer on the same connection and taking no events meanwhile:
+    // deliveries that kept their turn for a budget only the runtime frees
+    // would hold the answer back. Deliveries stay bounded as before, by
+    // the lane's event queue and its readers, and come only from a node
+    // this side chose to dial.
+    let reception = Reception {
+        arrivals: &peer.arrivals,
+        budget: None,
+    };
+    match FrameStream::new(recv)
+        .only_frame(shared.limits.frame_timeout, &reception)
+        .await
     {
-        Ok(frame) => {
+        Ok((frame, _)) => {
             shared
                 .emit(TransportEvent::ApiDelivery {
                     connection: peer.id,
@@ -3727,18 +3781,18 @@ async fn read_delivery(
 async fn read_request(
     shared: Arc<Shared>,
     peer: Arc<Peer>,
-    send: SendStream,
-    mut recv: RecvStream,
+    mut send: SendStream,
+    recv: RecvStream,
     permit: tokio::sync::OwnedSemaphorePermit,
 ) {
     let _reader = permit;
-    match read_frame_held(
-        &mut recv,
-        shared.limits.frame_timeout,
-        true,
-        Some((&shared.receive_budget, peer.lane)),
-    )
-    .await
+    let reception = Reception {
+        arrivals: &peer.arrivals,
+        budget: Some((&shared.receive_budget, peer.lane)),
+    };
+    match FrameStream::new(recv)
+        .only_frame(shared.limits.frame_timeout, &reception)
+        .await
     {
         Ok((frame, held)) => {
             let received = Instant::now();
@@ -3848,6 +3902,12 @@ async fn read_request(
                 .await;
         }
         Err(FrameError::Stream(_)) => {}
+        // Refused for now, not for what it is (task-d171): its stream
+        // ends, and the connection goes on.
+        Err(FrameError::NoRoom) => {
+            Traffic::add(&shared.traffic.refused_no_room, 1);
+            let _ = send.reset(VarInt::from_u32(0));
+        }
         Err(e) => {
             let reason = frame_reason(e);
             *peer.close_reason.lock().unwrap() = Some(reason.clone());

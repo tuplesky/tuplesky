@@ -3,7 +3,9 @@
 
 use std::time::Duration;
 
-use crate::budget::BytesPermit;
+use crate::arrive::{Arrivals, NoRoom, Turn};
+use crate::budget::{Budget, BytesPermit};
+use crate::lane::Lane;
 use coord_types::wire_v1::{Frame, FrameReader, HEADER_LEN, WireError, encode_frame};
 use quinn::RecvStream;
 use tokio::time::timeout;
@@ -45,6 +47,10 @@ pub enum FrameError {
     Stream(String),
     /// The frame is larger than the receive budget could ever hold.
     Budget(crate::budget::BudgetError),
+    /// A client's frame had to wait for its turn, and the node had no
+    /// window left for it to wait in (task-d171). Nothing past its header
+    /// was read.
+    NoRoom,
     /// The header named a kind, or a length, the read does not admit
     /// (task-d122). Nothing past the header was read.
     Refused {
@@ -82,133 +88,96 @@ impl Admit {
     }
 }
 
-/// The receive budget a one-frame stream is read under (task-d26), and
+/// What a frame is read under (task-d171): its connection's turns and
+/// window, and the receive budget it takes once it is whole, if any, for
 /// the lane it arrived on.
-pub type ReceiveBudget<'a> = Option<(&'a crate::budget::Budget, crate::lane::Lane)>;
-
-const CHUNK: usize = 16 * 1024;
-
-/// Read exactly one frame from `recv`, within `deadline`. With
-/// `exact_stream`, the stream must end right after the frame.
-pub async fn read_frame(
-    recv: &mut RecvStream,
-    deadline: Duration,
-    exact_stream: bool,
-) -> Result<Frame, FrameError> {
-    read_frame_within(recv, deadline, exact_stream, None).await
+pub(crate) struct Reception<'a> {
+    pub(crate) arrivals: &'a Arrivals,
+    pub(crate) budget: Option<(&'a Budget, Lane)>,
 }
 
-/// [`read_frame`], holding the frame's whole length of `budget` from its
-/// header until it is read (task-d26). The wait for room counts against
-/// the deadline.
-pub async fn read_frame_within(
-    recv: &mut RecvStream,
-    deadline: Duration,
-    exact_stream: bool,
-    budget: ReceiveBudget<'_>,
-) -> Result<Frame, FrameError> {
-    read_frame_held(recv, deadline, exact_stream, budget)
-        .await
-        .map(|(frame, _)| frame)
-}
-
-/// [`read_frame_within`], handing back the frame's hold on `budget` with
-/// it, so the bytes stay counted for as long as the frame is kept, not
-/// only while it is read (#312 finding 5). `None` without a budget.
-pub async fn read_frame_held(
-    recv: &mut RecvStream,
-    deadline: Duration,
-    exact_stream: bool,
-    budget: ReceiveBudget<'_>,
-) -> Result<(Frame, Option<BytesPermit>), FrameError> {
-    timeout(deadline, read_frame_inner(recv, exact_stream, budget, None))
-        .await
-        .map_err(|_| FrameError::Timeout)?
-}
-
-/// [`read_frame`], reading nothing past the header until the header is
-/// one `admit` takes (task-d122), and holding no receive budget: what a
-/// connection that has not bound may send is small and one to a
-/// connection, so it is bounded by `admit` and by the cap on such
-/// connections rather than by the budget every bound reader shares.
-pub async fn read_admitted(
-    recv: &mut RecvStream,
-    deadline: Duration,
-    exact_stream: bool,
-    admit: Admit,
-) -> Result<Frame, FrameError> {
-    timeout(
-        deadline,
-        read_frame_inner(recv, exact_stream, None, Some(admit)),
-    )
-    .await
-    .map_err(|_| FrameError::Timeout)?
-    .map(|(frame, _)| frame)
-}
-
-async fn read_frame_inner(
-    recv: &mut RecvStream,
-    exact_stream: bool,
-    budget: ReceiveBudget<'_>,
-    admit: Option<Admit>,
-) -> Result<(Frame, Option<BytesPermit>), FrameError> {
-    let mut reader = FrameReader::new();
-    let mut buf = vec![0u8; CHUNK];
-    let mut held = None;
-    let mut admitted = admit.is_none();
-    loop {
-        if !admitted && let Some(admit) = admit {
-            admitted = admit.check(&reader)?;
-        }
-        if let (None, Some((budget, lane)), Some(len)) = (&held, budget, reader.pending_frame_len())
-        {
-            let len = len.map_err(FrameError::Wire)?;
-            held = Some(
-                budget
-                    .acquire(lane, len)
-                    .await
-                    .map_err(FrameError::Budget)?,
-            );
-        }
-        // Under a budget, nothing past the header is read before the
-        // frame holds its permit (Codex review): a read of a whole chunk
-        // first would leave each waiting stream holding up to a chunk of
-        // payload the budget never counted.
-        let want = match (&held, budget) {
-            (None, Some(_)) => HEADER_LEN.saturating_sub(reader.pending()).max(1),
-            _ if !admitted => HEADER_LEN.saturating_sub(reader.pending()).max(1),
-            _ => CHUNK,
+impl Reception<'_> {
+    /// Take the budget for a frame of `len` bytes that has arrived whole,
+    /// then give up its turn. The frame's deadline is over by then: what
+    /// is waited for is this node's loop, not the peer. A connection that
+    /// ends meanwhile takes its frame with it, as it takes those not yet
+    /// read, so frames that wait are never more than the open connections
+    /// may hold.
+    async fn hold(&self, len: usize, turn: Turn<'_>) -> Result<Option<BytesPermit>, FrameError> {
+        let _turn = turn;
+        let Some((budget, lane)) = self.budget else {
+            return Ok(None);
         };
-        if let Some(frame) = reader.next_frame().map_err(FrameError::Wire)? {
-            if exact_stream {
-                // Nothing may follow: the reader must be empty and the
-                // stream must end.
-                reader.finish().map_err(|_| FrameError::Trailing)?;
-                match recv.read(&mut buf).await {
-                    Ok(None) => {}
-                    Ok(Some(_)) => return Err(FrameError::Trailing),
-                    Err(e) => return Err(FrameError::Stream(e.to_string())),
-                }
-            }
-            return Ok((frame, held));
-        }
-        match recv.read(&mut buf[..want]).await {
-            Ok(Some(n)) => reader.push(&buf[..n]).map_err(FrameError::Wire)?,
-            Ok(None) => return Err(FrameError::Truncated),
-            Err(e) => return Err(FrameError::Stream(e.to_string())),
+        tokio::select! {
+            biased;
+            held = budget.acquire(lane, len) => held.map(Some).map_err(FrameError::Budget),
+            () = self.arrivals.closed() => Err(FrameError::Stream("connection closed".into())),
         }
     }
 }
 
-/// Frames read one after another from one peer stream, until it ends
-/// (task-d61).
+const CHUNK: usize = crate::arrive::TURN_FREE;
+
+/// Read exactly one frame from `recv`, within `deadline`, and nothing past
+/// its header until the header is one `admit` takes (task-d122). The
+/// stream must end right after the frame. It takes no turn and no receive
+/// budget: what a connection that has not bound may send is small and one
+/// to a connection, so it is bounded by `admit` and by the cap on such
+/// connections rather than by what every bound reader shares.
+pub async fn read_admitted(
+    recv: &mut RecvStream,
+    deadline: Duration,
+    admit: Admit,
+) -> Result<Frame, FrameError> {
+    let read = async {
+        let mut reader = FrameReader::new();
+        let mut buf = vec![0u8; CHUNK];
+        let mut admitted = false;
+        loop {
+            if !admitted {
+                admitted = admit.check(&reader)?;
+            }
+            if let Some(frame) = reader.next_frame().map_err(FrameError::Wire)? {
+                reader.finish().map_err(|_| FrameError::Trailing)?;
+                ended(recv).await?;
+                return Ok(frame);
+            }
+            let want = if admitted {
+                CHUNK
+            } else {
+                HEADER_LEN.saturating_sub(reader.pending()).max(1)
+            };
+            match recv.read(&mut buf[..want]).await {
+                Ok(Some(n)) => reader.push(&buf[..n]).map_err(FrameError::Wire)?,
+                Ok(None) => return Err(FrameError::Truncated),
+                Err(e) => return Err(FrameError::Stream(e.to_string())),
+            }
+        }
+    };
+    timeout(deadline, read)
+        .await
+        .map_err(|_| FrameError::Timeout)?
+}
+
+/// Check that `recv` ends here: nothing may follow a one-frame stream's
+/// frame.
+async fn ended(recv: &mut RecvStream) -> Result<(), FrameError> {
+    match recv.read(&mut [0u8; 1]).await {
+        Ok(None) => Ok(()),
+        Ok(Some(_)) => Err(FrameError::Trailing),
+        Err(e) => Err(FrameError::Stream(e.to_string())),
+    }
+}
+
+/// Frames read from one stream: one after another from a peer stream
+/// until it ends (task-d61), or the only one of a one-frame stream.
 ///
 /// Bytes read past a frame belong to the next one, so the reader lives
-/// with the stream. Under a receive budget it never reads past the frame
-/// it holds a permit for: the next frame's header is read only once the
-/// current frame is complete, and its payload only once it holds its own
-/// permit, so a waiting stream holds no bytes the budget did not count.
-pub struct FrameStream {
+/// with the stream. It never reads past the frame it has a turn for: the
+/// next frame's header is read only once the current frame is complete,
+/// and its payload only once it has its own turn, so a waiting stream
+/// holds no bytes that nothing counts.
+pub(crate) struct FrameStream {
     recv: RecvStream,
     reader: FrameReader,
     buf: Vec<u8>,
@@ -216,7 +185,7 @@ pub struct FrameStream {
 
 impl FrameStream {
     /// Read frames from `recv`.
-    pub fn new(recv: RecvStream) -> Self {
+    pub(crate) fn new(recv: RecvStream) -> Self {
         FrameStream {
             recv,
             reader: FrameReader::new(),
@@ -224,71 +193,95 @@ impl FrameStream {
         }
     }
 
-    /// The next frame within `deadline`, holding its whole length of
-    /// `budget` while it is read; `None` once the stream ends between
-    /// frames. A stream that ends inside a frame is truncated.
-    pub async fn next_frame(
+    /// The next frame, whole within `deadline`, with its hold on the
+    /// receive budget `reception` names, so the bytes stay counted for as
+    /// long as the frame is kept (#312 finding 5); `None` once the stream
+    /// ends between frames. A stream that ends inside a frame is
+    /// truncated. The wait for a turn counts against the deadline, and the
+    /// wait for budget does not.
+    pub(crate) async fn next_frame(
         &mut self,
         deadline: Duration,
-        budget: ReceiveBudget<'_>,
-    ) -> Result<Option<Frame>, FrameError> {
-        self.next_frame_held(deadline, budget)
+        reception: &Reception<'_>,
+    ) -> Result<Option<(Frame, Option<BytesPermit>)>, FrameError> {
+        let arrived = timeout(deadline, self.arrive(reception, false))
             .await
-            .map(|next| next.map(|(frame, _)| frame))
+            .map_err(|_| FrameError::Timeout)??;
+        let Some((frame, len, turn)) = arrived else {
+            return Ok(None);
+        };
+        let held = reception.hold(len, turn).await?;
+        Ok(Some((frame, held)))
     }
 
-    /// [`Self::next_frame`], handing back the frame's hold on `budget`
-    /// with it (#312 finding 5; see [`read_frame_held`]).
-    pub async fn next_frame_held(
-        &mut self,
+    /// The one frame of a one-frame stream, as [`Self::next_frame`]: the
+    /// stream must end right after it.
+    pub(crate) async fn only_frame(
+        mut self,
         deadline: Duration,
-        budget: ReceiveBudget<'_>,
-    ) -> Result<Option<(Frame, Option<BytesPermit>)>, FrameError> {
-        timeout(
-            deadline,
-            Self::inner(&mut self.recv, &mut self.reader, &mut self.buf, budget),
-        )
+        reception: &Reception<'_>,
+    ) -> Result<(Frame, Option<BytesPermit>), FrameError> {
+        let (frame, len, turn) = timeout(deadline, async {
+            let arrived = self
+                .arrive(reception, true)
+                .await?
+                .ok_or(FrameError::Truncated)?;
+            ended(&mut self.recv).await?;
+            Ok(arrived)
+        })
         .await
-        .map_err(|_| FrameError::Timeout)?
+        .map_err(|_| FrameError::Timeout)??;
+        let held = reception.hold(len, turn).await?;
+        Ok((frame, held))
     }
 
-    async fn inner(
-        recv: &mut RecvStream,
-        reader: &mut FrameReader,
-        buf: &mut [u8],
-        budget: ReceiveBudget<'_>,
-    ) -> Result<Option<(Frame, Option<BytesPermit>)>, FrameError> {
-        let mut held = None;
+    /// The next frame, its length and its turn, once it is whole. `only`:
+    /// nothing follows it on its stream.
+    async fn arrive<'a>(
+        &mut self,
+        reception: &Reception<'a>,
+        only: bool,
+    ) -> Result<Option<(Frame, usize, Turn<'a>)>, FrameError> {
+        let mut turn = None;
         loop {
-            // The budget is taken before a complete frame is handed out,
-            // so a frame that is only its header, already whole once the
-            // header is in, holds its length too (#406 review).
-            let len = reader
+            let len = self
+                .reader
                 .pending_frame_len()
                 .transpose()
                 .map_err(FrameError::Wire)?;
-            if let (None, Some((budget, lane)), Some(len)) = (&held, budget, len) {
-                held = Some(
-                    budget
-                        .acquire(lane, len)
+            if let (None, Some(len)) = (&turn, len) {
+                // One the budget could never hold is not read at all.
+                if let Some((budget, lane)) = reception.budget {
+                    budget.check(lane, len).map_err(FrameError::Budget)?;
+                }
+                // What can wait unread: the rest of the frame, or
+                // whatever a stream holds where more frames follow.
+                let unread = if only {
+                    len - self.reader.pending()
+                } else {
+                    usize::MAX
+                };
+                turn = Some(
+                    reception
+                        .arrivals
+                        .turn(len, unread)
                         .await
-                        .map_err(FrameError::Budget)?,
+                        .map_err(|NoRoom| FrameError::NoRoom)?,
                 );
             }
-            if let Some(frame) = reader.next_frame().map_err(FrameError::Wire)? {
-                return Ok(Some((frame, held)));
+            if let Some(frame) = self.reader.next_frame().map_err(FrameError::Wire)? {
+                let (Some(len), Some(turn)) = (len, turn) else {
+                    unreachable!("a whole frame has its header");
+                };
+                return Ok(Some((frame, len, turn)));
             }
-            // Under a budget, the rest of this frame's header, then the
-            // rest of this frame: never into the next one.
-            let want = match (budget, len) {
-                (None, _) => CHUNK,
-                (Some(_), None) => HEADER_LEN - reader.pending(),
-                (Some(_), Some(len)) => len - reader.pending(),
-            };
-            match recv.read(&mut buf[..want.clamp(1, CHUNK)]).await {
-                Ok(Some(n)) => reader.push(&buf[..n]).map_err(FrameError::Wire)?,
+            // The rest of this frame's header, then the rest of this
+            // frame: never into the next one.
+            let want = len.unwrap_or(HEADER_LEN) - self.reader.pending();
+            match self.recv.read(&mut self.buf[..want.clamp(1, CHUNK)]).await {
+                Ok(Some(n)) => self.reader.push(&self.buf[..n]).map_err(FrameError::Wire)?,
                 Ok(None) => {
-                    return match reader.finish() {
+                    return match self.reader.finish() {
                         Ok(()) => Ok(None),
                         Err(_) => Err(FrameError::Truncated),
                     };
