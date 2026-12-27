@@ -151,6 +151,7 @@ on:
       - scripts/ci/jepsen_udp.sh
       - scripts/ci/jepsen_etcd.sh
       - scripts/ci/jepsen_key_groups.py
+      - scripts/ci/jepsen_manifest.py
       - scripts/ci/jepsen_fork_tests
       - scripts/ci/jepsen_fork_snippets/**
       - scripts/ci/jepsen_pairs.py
@@ -730,6 +731,20 @@ jobs:
           # and etcd's alike, and etcd's leader and a follower by call graph
           # (scripts/ci/server_profile.py, through jepsen_bounded.sh).
           if [ "$IN_LEADER_PROFILE" = call-graph ]; then export JEPSEN_SERVER_PROFILE=call-graph; fi
+          # Each TupleSky run draws its operations and faults from a seed
+          # of its own, which its command line in jepsen.log and the
+          # qualification manifest name (jepsen_manifest.py); a jepsen-ref
+          # whose Jepsen takes none draws one it doesn't say.
+          seeded=false
+          if grep -q '"--seed LONG"' ../jepsen/src/jepsen/cli.clj; then seeded=true; fi
+          # What the manifest needs of a run and its store doesn't hold:
+          # its store $1, its label $2, and for TupleSky the commit its
+          # binaries were built from, $3, and its journal profile, $4.
+          run_env() {
+            { echo "label=$2"
+              if [ -n "${3:-}" ]; then echo "source=$3"; echo "profile=$4"; fi
+            } > "$1/run.env"
+          }
           # One test with the binaries in $1, its samples and profile in $2,
           # a call graph when $3 is "graph", at $CONCURRENCY clients (a
           # sweep's step sets it, and the etcd test reads it too).
@@ -741,8 +756,11 @@ jobs:
             unset JEPSEN_LEADER_PROFILE JEPSEN_LEADER_CALLGRAPH
             if [ "$IN_LEADER_PROFILE" != false ]; then export JEPSEN_LEADER_PROFILE="$dir/leader-profile.txt"; fi
             if [ "$IN_LEADER_PROFILE" != false ] && [ "$graph" = graph ]; then export JEPSEN_LEADER_CALLGRAPH=1; fi
+            local seed=()
+            if [ "$seeded" = true ]; then seed=(--seed "$(od -An -N6 -tu8 /dev/urandom | tr -d ' ')"); fi
             "$ci/jepsen_bounded.sh" $((TIME_LIMIT + 1200)) "$RUNNER_TEMP/cluster/nodes" -- \
-              "${common[@]}" --concurrency "$CONCURRENCY" ${STEP_RATE:+--rate "$STEP_RATE"} --bin-dir "$bin" "$@"
+              "${common[@]}" --concurrency "$CONCURRENCY" ${STEP_RATE:+--rate "$STEP_RATE"} --bin-dir "$bin" \
+              ${seed[@]+"${seed[@]}"} "$@"
           }
           # A comparison script's status $1, for the comparison named $2: 3
           # when it left a run out as not qualified (its test failed, was
@@ -777,6 +795,7 @@ jobs:
             # verdict: a run that failed, was cut short or isn't
             # `:valid? true` gives no ratio (jepsen_summary.eligibility).
             echo "$status" > "$store/test-exit"
+            run_env "$store" "etcd, $label"
             cp "$dir"/cpu-samples* "$store"/ 2>/dev/null || true
             python3 "$ci/jepsen_summary.py" "$store" --nodes-file "$RUNNER_TEMP/cluster/nodes" \
               --title "etcd $ETCD_VERSION${ETCD_JEPSEN:+ on Jepsen $ETCD_JEPSEN}${snapshots:+ at --snapshot-count $snapshots}${secure:+ with $secure}: $WORKLOAD, $NEMESIS$TITLE_SUFFIX$STORE_SUFFIX: $label" || true
@@ -810,11 +829,16 @@ jobs:
             fi
             swiftpaxos_previous=$store swiftpaxos_store=$store
             echo "$status" > "$store/test-exit"
+            run_env "$store" "swiftpaxos, $label"
             cp "$dir"/cpu-samples* "$store"/ 2>/dev/null || true
             python3 "$ci/jepsen_summary.py" "$store" --nodes-file "$RUNNER_TEMP/cluster/nodes" \
               --title "SwiftPaxos: register, none, at $clients clients: $label" || true
           }
           head_sha=$(git -C "$GITHUB_WORKSPACE/tuplesky" rev-parse --short HEAD)
+          # The commit each side's binaries were built from: this one,
+          # unless a pair's base is a ref of its own, below.
+          head_source=$(git -C "$GITHUB_WORKSPACE/tuplesky" rev-parse HEAD)
+          base_source=$head_source
           # A key's group of threads in the register workloads: 2n, n the
           # nodes (jepsen_key_groups.py; key 0 alone can hide it).
           key_group=$((2 * $(grep -c . "$RUNNER_TEMP/cluster/nodes")))
@@ -904,7 +928,7 @@ jobs:
             run_one "$GITHUB_WORKSPACE/tuplesky/target/release" "$RUNNER_TEMP" "$graph" \
               ${head_workers[@]+"${head_workers[@]}"} || rc=$?
             store=$(readlink -f store/latest || true)
-            if [ -n "$store" ]; then echo "$rc" > "$store/test-exit"; barriers "head=$store" || rc=1; fi
+            if [ -n "$store" ]; then echo "$rc" > "$store/test-exit"; run_env "$store" head "$head_source" "$PROFILE"; barriers "head=$store" || rc=1; fi
             # One run: the etcd baseline alone, with TLS where the input
             # asks for it (ETCD_HEADLINE), as a sweep's headline is; its
             # side rows need a sweep.
@@ -999,6 +1023,8 @@ jobs:
               fi
               head_bin=$base_bin base_args=(--voter-env "${IN_PAIR_BASE#*+env:}")
               head_sha="$PAIR_BASE_REF at $(git -C "$GITHUB_WORKSPACE/tuplesky-base" rev-parse --short HEAD)"
+              base_source=$(git -C "$GITHUB_WORKSPACE/tuplesky-base" rev-parse HEAD)
+              head_source=$base_source
               base_name="$head_sha with ${IN_PAIR_BASE#*+env:}" ;;
             *)
               # A base from before the admission rate was provisioned
@@ -1007,6 +1033,7 @@ jobs:
                   "$GITHUB_WORKSPACE/tuplesky-base/crates/coord-harness/src/bin/coord-harness.rs"; then
                 echo "::warning::pair-base $IN_PAIR_BASE provisions no admission rate: its frontends admit the daemon's 1000 a second, the head's $ADMISSION_RATE"
               fi
+              base_source=$(git -C "$GITHUB_WORKSPACE/tuplesky-base" rev-parse HEAD)
               base_name="$IN_PAIR_BASE at $(git -C "$GITHUB_WORKSPACE/tuplesky-base" rev-parse --short HEAD)" ;;
           esac
           rc=0 n=0 runs=() previous=""
@@ -1014,7 +1041,7 @@ jobs:
           # when $2 is "graph", named $3 in its summary's title and $4 in
           # the final table.
           one_side() {
-            local side=$1 graph=$2 where=$3 label=$4 dir name store status=0
+            local side=$1 graph=$2 where=$3 label=$4 dir name store source status=0
             n=$((n + 1))
             dir="$RUNNER_TEMP/run-$n"
             local profile=$PROFILE
@@ -1036,10 +1063,10 @@ jobs:
               elif [ -n "$harness_name" ]; then
                 unset "$harness_name"
               fi
-              name=$base_name
+              name=$base_name source=$base_source
             else
               run_one "$head_bin" "$dir" "$graph" ${head_workers[@]+"${head_workers[@]}"} || status=$?
-              name=$head_sha
+              name=$head_sha source=$head_source
             fi
             if [ "$status" != 0 ]; then rc=$status; fi
             store=$(readlink -f store/latest || true)
@@ -1049,6 +1076,7 @@ jobs:
             fi
             previous=$store
             echo "$status" > "$store/test-exit"
+            run_env "$store" "$label" "$source" "$profile"
             cp "$dir"/cpu-samples* "$dir"/leader-profile*.txt "$dir"/follower-profile*.txt "$dir"/transport-profile*.txt "$dir"/materializer-profile*.txt "$dir"/appender-profile*.txt "$store"/ 2>/dev/null || true
             for db in "$store"/n*/domain.redb; do
               [ -e "$db" ] || continue
@@ -1321,6 +1349,27 @@ jobs:
             echo "::error::A voter stopped on a divergence or a recovery cycle (above); the execution order around it is in the step before."
             exit 1
           fi
+      - name: Write the qualification manifest
+        if: always() && env.CPU_MISS != 'true'
+        # What a citation of this job has to say (#312, D; task-d153;
+        # scripts/ci/jepsen_manifest.py): the commits, each run's seed,
+        # features, faults injected, load and outcome, and whether the run
+        # stands as evidence. It records and fails nothing: the steps above
+        # fail the job. After them, so it reads the stores they finished.
+        continue-on-error: true
+        run: |
+          python3 tuplesky/scripts/ci/jepsen_manifest.py --workspace "$GITHUB_WORKSPACE" \
+            --disk-probe "$RUNNER_TEMP/disk-probe.txt" --out "$RUNNER_TEMP/qualification.json"
+      - name: Keep the qualification manifest
+        # An artifact of its own, kept longer than the stores, whose three
+        # days are too short for a manifest a release cites.
+        if: always() && env.CPU_MISS != 'true'
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: qualification
+          path: ${{ runner.temp }}/qualification.json
+          retention-days: 90
+          if-no-files-found: warn
       - name: Pack the Jepsen store
         if: always() && env.CPU_MISS != 'true'
         # Jepsen names each run's directory by its start time, and
