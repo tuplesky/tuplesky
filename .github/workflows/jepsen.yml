@@ -179,7 +179,7 @@ env:
   # Scheduled runs have no inputs; these are the dispatch defaults. The
   # load, faults and network come from the scenario, in each job's first
   # step (scripts/ci/jepsen_scenario.sh); a non-empty input overrides it.
-  JEPSEN_REF: ${{ inputs.jepsen-ref || '0d524a53c9c462bcfab60ec2d270b1714afc0e70' }}
+  JEPSEN_REF: ${{ inputs.jepsen-ref || '3613b4668fad907dd7bb5cf26ff402cb4cbc9257' }}
   SCENARIO: ${{ inputs.scenario || 'faults' }}
   IN_WORKLOAD: ${{ inputs.workload }}
   IN_NEMESIS: ${{ inputs.nemesis }}
