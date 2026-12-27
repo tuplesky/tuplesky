@@ -50,10 +50,20 @@ It prints `{"ready": true, ...}` once bound (or `{"ready": false,
 | `{"f": "lease-revoke", "key": K}` | how many keys it deleted |
 | `{"f": "lease-ttl", "key": K}` | `{"renewals": N, "keys": COUNT}` |
 | `{"f": "lease-read", "key": K, "value": COUNT}` | the `COUNT` keys' values, in one snapshot |
+| `{"f": "group-write", "key": K, "value": [[M, V], ...]}` | the revision that wrote the members of group `K`, a `null` value deleting one |
+| `{"f": "group-list", "key": K}` | `{"revision": R, "items": [[M, V, MOD], ...]}`, in one snapshot |
+| `{"f": "group-watch", "key": K, "value": {"from": R, "ms": MS}}` | `{"from": R, "through": R, "batches": [[R, [[M, V], ...]], ...], "closed": WHY}`, after `MS` milliseconds or when the watch ends |
+| `{"f": "compact", "value": R}` | `R` |
 
 A key names one lease, whose identity comes from the prefix and the key. A
 lease operation that finds no lease, because it ended or was never granted,
 is `fail` with `lease-not-found`.
+
+A group is the keys `[K, M]`, one for each member `M`. A `group-watch`
+reports each whole revision's changes in the order they came, the revision
+it is complete through, and why it ended early: the close's reason, `lost`
+for a connection that broke, `violation: ...` for a message a watch may not
+send, or `null` when its time was up.
 
 Every answer is `{"type": "ok" | "fail" | "info", ...}`, with the request's
 `"id"` echoed. Keys and values are any JSON; a key is stored as the prefix
@@ -578,6 +588,44 @@ even number, two for each lease.
 
 It doesn't cover the private TTL bindings that the Kine operations make
 (Section 6.6), nor a clock that runs fast: the containers share one clock.
+
+`workload: watch` (`jepsen.tuplesky.watch`, task-d156) tests design
+Sections 6.4 and 6.8. There are three groups of 32 keys. Each write changes
+1 to 16 keys of a group in one transaction, and each watch covers a group
+from the voter that its client is bound to, for up to 2 s. A watch goes on
+where the last one on that voter and group ended, as an informer's does, so
+a voter's watches should together make one sequence with no gap through every
+fault. One in four starts at any earlier revision instead. Every 15 s
+history is compacted up to a random revision. After the last fault, every
+voter's watch of every group must reach the last change that anything had
+shown by then.
+
+Every value is written once, so an event names its write. The checker
+reports:
+
+| Error | What it means |
+| --- | --- |
+| `:missed` | a watch left out a change below the revision it said it was complete through |
+| `:unwritten` | a batch wasn't one whole write, or its write had failed or not been asked for yet |
+| `:mismatched`, `:twice` | two answers gave a revision different events, or one write two revisions |
+| `:deletions` | the deletion of a key that was there had no event, or that of one that wasn't had one |
+| `:disordered` | batches out of order, below the watch's start or above what it was complete through |
+| `:compacted` | a watch was refused as compacted with no compaction above its start asked for |
+| `:stale` | a list lacked what had completed before it, or a write got a revision below one already answered |
+| `:bad-list` | a list didn't hold a key's newest version at its revision |
+| `:violation` | the watch's messages broke the protocol, such as one revision inside another |
+| `:unreached` | a voter's final watch stayed open, or was ended where it began, below the group's last change |
+
+A voter answers a watch from what it has applied, so a watch from below a
+completed compaction may still be served for a moment. It then has to be
+complete like any other. The result is `:unknown` when a voter gave no
+conclusive final watch of some group, or nothing was compacted. `:closed`
+counts why watches ended before their time: `compacted`, `slowconsumer` (a
+start more than a queue behind, which resumes), `sourcelost`, or `lost` for
+a connection that broke. `:largest` is the most events one watch gave.
+
+It doesn't cover a watch's previous values (`prev_kv`), single-key watches,
+or a policy change under a watch.
 
 #### The qualification manifest
 

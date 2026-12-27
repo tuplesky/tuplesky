@@ -14,6 +14,11 @@
 //! {"f": "lease-revoke", "key": K}  -> how many keys it deleted
 //! {"f": "lease-ttl",    "key": K}  -> {"renewals": N, "keys": COUNT}
 //! {"f": "lease-read",   "key": K, "value": COUNT} -> the COUNT keys' values
+//! {"f": "group-write", "key": K, "value": [[M, V], ...]} -> the write's revision
+//! {"f": "group-list",  "key": K} -> {"revision": R, "items": [[M, V, MOD], ...]}
+//! {"f": "group-watch", "key": K, "value": {"from": R, "ms": MS}}
+//!     -> {"from": R, "through": R, "batches": [[R, [[M, V], ...]], ...], "closed": WHY}
+//! {"f": "compact", "value": R} -> R
 //! ```
 //!
 //! and every answer is `{"type": "ok", "value": ...}`,
@@ -39,12 +44,26 @@
 //! one snapshot of them, so it sees all of an attach and all of an ending
 //! or none of either. A lease operation that finds no lease, because it
 //! ended or was never granted, is `fail` with `lease-not-found`.
+//!
+//! A group is the keys `[K, M]`, one for each member M. `group-write`
+//! stores its members in one transaction, a `null` deleting one. A
+//! `group-watch` opens a watch of the group from revision R, asking for
+//! progress, and keeps it for MS milliseconds or until it closes. It
+//! reports each complete revision's changes in the order they came
+//! (`null`: deleted), the last revision that the watch says it is
+//! complete through, and why it ended early: the close's reason, `lost`
+//! for a stream or a connection that broke, `violation: ` and what came
+//! where a watch may not send it, or `null` when the time was up. A revision of which only a part came isn't reported.
 
+use std::time::Duration;
+
+use coord_types::ids::KvRevision;
 use coord_types::logical_v1::LogicalRequest;
+use coord_types::wire_v1::EventKindV1;
 use serde_json::{Value, json};
 
 use crate::ops::{self, Answer, Codec, Micro, Verdict};
-use crate::session::Session;
+use crate::session::{Session, Watched};
 
 /// Handle one request line.
 pub async fn handle(session: &mut Session, codec: &Codec, line: &str) -> Value {
@@ -162,8 +181,76 @@ async fn run(session: &mut Session, codec: &Codec, request: &Value) -> Result<Ve
                 Ok(seen.into_iter().map(|s| s.value).collect())
             }))
         }
+        Some("group-write") => {
+            let write = codec.group_write(field(request, "key")?, field(request, "value")?)?;
+            let answer = session.execute(&write).await;
+            Ok(ops::write_verdict(answer, |r| {
+                ops::txn_succeeded(r).map(|ok| ok.then(|| json!(r.revision.get())))
+            }))
+        }
+        Some("group-list") => {
+            let key = field(request, "key")?;
+            let answer = session.execute_read(&codec.group_list(key)).await;
+            Ok(ops::read_verdict(answer, |r| {
+                ops::group_listed(codec, key, r)
+            }))
+        }
+        Some("group-watch") => {
+            let key = field(request, "key")?;
+            let value = field(request, "value")?;
+            let from = revision(&value["from"])?;
+            let time = value["ms"].as_u64().ok_or("a watch's `ms` is a number")?;
+            let (start, end) = codec.group(key);
+            let watched = session
+                .watch(start, end, from, Duration::from_millis(time))
+                .await;
+            Ok(match watched {
+                Ok(watched) => Verdict::Ok(watched_value(codec, key, from, watched)),
+                Err(reason) => Verdict::Fail(reason),
+            })
+        }
+        Some("compact") => {
+            let value = field(request, "value")?;
+            let answer = session.execute(&codec.compact(revision(value)?)).await;
+            Ok(ops::write_verdict(answer, |r| {
+                ops::compacted(r).map(|()| Some(value.clone()))
+            }))
+        }
         _ => Err(format!("unknown function {}", request["f"])),
     }
+}
+
+fn revision(value: &Value) -> Result<KvRevision, String> {
+    value
+        .as_u64()
+        .and_then(|r| KvRevision::new(r).ok())
+        .ok_or_else(|| format!("{value} is not a revision"))
+}
+
+fn watched_value(codec: &Codec, key: &Value, from: KvRevision, watched: Watched) -> Value {
+    let batches: Vec<Value> = watched
+        .batches
+        .into_iter()
+        .map(|(revision, events)| {
+            let events: Vec<Value> = events
+                .into_iter()
+                .map(|e| {
+                    let value = match e.kind {
+                        EventKindV1::Put => ops::decode(e.value.as_slice()),
+                        EventKindV1::Delete => Value::Null,
+                    };
+                    json!([codec.member(key, e.key.as_slice()), value])
+                })
+                .collect();
+            json!([revision, events])
+        })
+        .collect();
+    json!({
+        "from": from.get(),
+        "through": watched.through,
+        "batches": batches,
+        "closed": watched.closed,
+    })
 }
 
 /// A lease operation that changes the lease.

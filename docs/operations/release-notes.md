@@ -3,6 +3,18 @@
 What an operator should know about a build before running it. The
 newest entry comes first.
 
+## After alpha.2: a watch that is far behind catches up
+
+task-d155. A watch that started more than 4,096 matching events behind the
+present (`[limits] max_live_subscriptions`, which also bounds each watch's
+queue) was closed as source-lost with no revision to resume from, on every
+voter alike. A watcher that far behind could only list again.
+
+Such a watch now delivers what fits and closes as a slow consumer, naming
+the last revision it delivered. The client resumes after that revision, as
+it does after any slow-consumer close, and catches up in steps.
+
+- **Upgrading.** Nothing to do. The wire doesn't change.
 ## After alpha.2: large frames no longer wait on each other until a connection closes
 
 task-d171. A node's receive budget and a connection's flow-control window
