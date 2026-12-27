@@ -119,6 +119,11 @@ class ManifestTests(unittest.TestCase):
             "run.env": "label=etcd, r1\n", "barrier.txt": None, "n1/features-genesis.txt": None})
         self.assertEqual((run["system"], run["why_not"]), ("etcd", []))
 
+    def test_the_domains_that_runs_were_provisioned_with_are_no_runs(self):
+        store = self.store()
+        os.makedirs(os.path.join(self.ws, "jepsen/tuplesky/store/tuplesky-runs/1798398097384-95662/n1"))
+        self.assertEqual(jm.stores(self.ws), [("tuplesky", store)])
+
     def test_a_job_with_no_store_still_has_a_manifest(self):
         m = jm.build(self.ws, env={"SCENARIO": "service", "OTHER": "x", "GITHUB_RUN_ID": "5",
                                    "GITHUB_REPOSITORY": "a/b"})

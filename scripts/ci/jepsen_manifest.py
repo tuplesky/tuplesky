@@ -83,10 +83,12 @@ def git_head(path: str) -> str | None:
 
 def stores(ws: str) -> list[tuple[str, str]]:
     """(system, store) for every run, in the order they started (Jepsen
-    names a run's directory by its start time)."""
+    names a run's directory by its start time). `tuplesky-runs` isn't one:
+    it holds the domains that the runs were provisioned with."""
     found = [(system, path) for system, root in ROOTS
              for path in glob.glob(os.path.join(ws, root, "*", "[0-9]*"))
-             if os.path.isdir(path) and not os.path.islink(path)]
+             if os.path.isdir(path) and not os.path.islink(path)
+             and os.path.basename(os.path.dirname(path)) != "tuplesky-runs"]
     return sorted(found, key=lambda x: os.path.basename(x[1]))
 
 
