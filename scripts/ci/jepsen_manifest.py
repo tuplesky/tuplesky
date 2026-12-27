@@ -27,8 +27,8 @@ to say:
 
 A run is `qualified` only when all of the outcome holds, every fault asked
 for was injected at least once (a disk-full cell by jepsen_disk_check.py's
-rules), every voter shows its features at genesis and those the test
-activated, and nothing else the manifest needs is missing; `why_not` says
+rules), every voter has its log, its row at the barrier, its features at
+genesis and those the test activated, and nothing else the manifest needs is missing; `why_not` says
 what doesn't. It is a record and fails no job: the job's own
 steps do that.
 """
@@ -272,9 +272,17 @@ def read_run(system: str, store: str, ws: str, cluster: str = "") -> dict:
             run["barrier"] = {"result": barrier.result, "waited_s": barrier.waited_s, "bound_s": barrier.bound_s,
                               "target": barrier.target, "behind": [v["node"] for v in barrier.behind],
                               "wiped": [v["node"] for v in barrier.wiped]}
-            if barrier.result != "caught-up":
+            if barrier.result != "caught-up" or barrier.behind:
                 why.append("not every voter caught up at the barrier")
+            # A barrier.txt cut short still begins with its result.
+            if unnamed := [n for n in nodes if n not in {v["node"] for v in barrier.voters}]:
+                why.append(f"the barrier has no row for {', '.join(unnamed)}")
+            asked_wipes = 0 if option(argv, "--wipe-leader") in (None, "0") else 1
+            if len(wiped) != asked_wipes:
+                why.append(f"the barrier lists {len(wiped)} wiped voters where the test wipes {asked_wipes}")
         run["stops"] = stops(store)
+        if unread := [n for n in nodes if not read_text(os.path.join(store, n, "coordd.log"))]:
+            why.append(f"no coordd log of {', '.join(unread)}, so nothing shows whether it stopped")
         if run["stops"]:
             why.append("a voter stopped on a divergence or a recovery cycle")
         for name in ("source", "profile", "seed"):

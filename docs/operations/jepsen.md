@@ -561,7 +561,8 @@ are kept three, and its table is in the job summary. It holds:
 
 A run is `qualified` only when all of these hold: the test exited with
 status 0 and says `:valid? true`, every voter caught up at the barrier and
-none stopped on a divergence, every fault it asked for was injected at least
+none stopped on a divergence, every voter left its log and has its row at
+the barrier, every fault it asked for was injected at least
 once, every voter's features at genesis are known, every voter but a wiped
 one ended with the features the test activated, and its commit, profile and
 seed are known. A disk-full run must also have filled the disk and restarted

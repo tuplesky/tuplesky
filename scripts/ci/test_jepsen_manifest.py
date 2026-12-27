@@ -52,7 +52,8 @@ class ManifestTests(unittest.TestCase):
         contents = {"jepsen.log": log + faults, "results.edn": "{:workload {:valid? true},\n :valid? true}\n",
                     "test-exit": "0\n", "run.env": f"label=head\nsource={SOURCE}\nprofile=replay\n",
                     "barrier.txt": BARRIER, "n1/features-genesis.txt": FEATURES,
-                    "n2/features-genesis.txt": FEATURES, "n1/coordd.log": "serving\n"}
+                    "n2/features-genesis.txt": FEATURES, "n1/coordd.log": "serving\n",
+                    "n2/coordd.log": "serving\n"}
         contents.update(files.pop("replace", {}))
         for name, text in contents.items():
             if text is not None:
@@ -71,7 +72,8 @@ class ManifestTests(unittest.TestCase):
         self.assertTrue(run["qualified"])
         self.assertEqual((run["seed"], run["offered_per_s"], run["profile"], run["source"]),
                          (4207849484, 20.0, "replay", SOURCE))
-        self.assertEqual(run["features"]["genesis"], dict.fromkeys(("n1", "n2"), ["early-proposal", "exact-pre-accept"]))
+        self.assertEqual(run["features"]["genesis"],
+                         dict.fromkeys(("n1", "n2"), ["early-proposal", "exact-pre-accept"]))
         self.assertEqual(run["faults"]["injected"], {"kill": 1, "partition": 1})
         # The window ends at the final heal.
         self.assertEqual(run["completed"], 9)
@@ -112,6 +114,31 @@ class ManifestTests(unittest.TestCase):
         [run] = jm.build(self.ws, env={"NODES": "3"})["runs"]
         self.assertIn("the run shows 2 voters of 3", run["why_not"])
 
+    def test_every_voter_must_have_left_its_log(self):
+        for text in (None, ""):
+            for names in (("n2",), ("n1", "n2")):
+                with self.subTest(text=text, names=names):
+                    self.tmp.cleanup()
+                    run = self.run_of(replace={f"{n}/coordd.log": text for n in names})
+                    self.assertEqual(run["stops"], {})
+                    self.assertEqual(run["why_not"], [f"no coordd log of {', '.join(names)}, so nothing shows "
+                                                      "whether it stopped"])
+
+    def test_the_barrier_must_hold_every_voter_to_the_target(self):
+        head, n1, n2 = BARRIER.splitlines(keepends=True)
+        behind = "not every voter caught up at the barrier"
+        cases = ((head, ["the barrier has no row for n1, n2"]), (head + n1, ["the barrier has no row for n2"]),
+                 (head + n1 + n2.replace("gap=0", "gap=4"), [behind]),
+                 (head + n1 + n2.replace("fresh=yes", "fresh=no"), [behind]),
+                 # Cut short within a row.
+                 (head + n1 + "node=n2 executed=900", [behind]),
+                 (head + n1 + n2.replace("gap=0 fresh=yes running=yes", "gap=- fresh=- running=no wiped=yes"),
+                  ["the barrier lists 1 wiped voters where the test wipes 0"]))
+        for text, why in cases:
+            with self.subTest(text=text):
+                self.tmp.cleanup()
+                self.assertEqual(self.run_of(replace={"barrier.txt": text})["why_not"], why)
+
     def test_a_disk_full_run_must_have_filled_the_disk_and_restarted_the_voter(self):
         filled = nemesis(2, "fill-disk", "nil") + nemesis(3, "fill-disk", '{:node "n1", :free-after 0}')
         cleared = nemesis(5, "clear-disk", "nil") + nemesis(6, "clear-disk", '{:node "n1", :exited true}')
@@ -133,16 +160,26 @@ class ManifestTests(unittest.TestCase):
                  ({"n1/features-end.txt": more, "n2/features-late.txt": more, "n2/features-end.txt": "refused\n"}, []),
                  ({"n1/features-end.txt": more}, why),
                  # A restart that lost them.
-                 ({"n1/features-end.txt": more, "n2/features-late.txt": more, "n2/features-end.txt": FEATURES}, why),
-                 # A wiped voter never starts again.
-                 ({"n1/features-end.txt": more,
-                   "barrier.txt": BARRIER.replace("node=n2 executed=900 gap=0 fresh=yes running=yes",
-                                                  "node=n2 executed=- gap=- fresh=- running=no wiped=yes")}, []))
+                 ({"n1/features-end.txt": more, "n2/features-late.txt": more, "n2/features-end.txt": FEATURES}, why))
         for files, expected in cases:
             with self.subTest(files=files):
                 self.tmp.cleanup()
                 run = self.run_of(command=COMMAND + " --activate d1 --activate-after 5:d2", replace=files)
                 self.assertEqual(run["why_not"], expected)
+
+    def test_a_wiped_voter_is_held_to_neither_the_barrier_nor_an_activation(self):
+        more = FEATURES.replace("exact-pre-accept", "exact-pre-accept,d1")
+        wiped = BARRIER.replace("node=n2 executed=900 gap=0 fresh=yes running=yes",
+                                "node=n2 executed=- gap=- fresh=- running=no wiped=yes")
+        command = COMMAND.replace("kill,partition", "none --activate d1 --wipe-leader 3")
+        faults = nemesis(3, "wipe-leader", "nil") + nemesis(4, "wipe-leader", '{:wiped "n2"}')
+        for text, why in ((wiped, []), (BARRIER, ["the features the test activated are not shown active on n2",
+                                                  "the barrier lists 0 wiped voters where the test wipes 1"])):
+            with self.subTest(why=why):
+                self.tmp.cleanup()
+                run = self.run_of(command=command, faults=faults,
+                                  replace={"n1/features-end.txt": more, "barrier.txt": text})
+                self.assertEqual(run["why_not"], why)
 
     def test_what_is_missing_or_wrong_is_named(self):
         cases = {
@@ -169,7 +206,8 @@ class ManifestTests(unittest.TestCase):
 
     def test_a_baseline_run_needs_no_voter_of_ours(self):
         run = self.run_of(root="etcd-test/store/etcd", replace={
-            "run.env": "label=etcd, r1\n", "barrier.txt": None, "n1/features-genesis.txt": None, "n2/features-genesis.txt": None})
+            "run.env": "label=etcd, r1\n", "barrier.txt": None, "n1/features-genesis.txt": None,
+            "n2/features-genesis.txt": None})
         self.assertEqual((run["system"], run["why_not"]), ("etcd", []))
 
     def test_the_domains_that_runs_were_provisioned_with_are_no_runs(self):
