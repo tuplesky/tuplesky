@@ -3,6 +3,39 @@
 What an operator should know about a build before running it. The
 newest entry comes first.
 
+## After alpha-rc1: a voter's records are written in the order it made them
+
+What a follower decides as it executes a command was written only after
+the projection's next commit. A record of a later change of leader could
+be written before it. The older record then undid the newer one, in two
+ways:
+
+- **A promise taken back.** A follower that is behind holds a new leader's
+  selection until it has executed what the selection rests on (task-d147,
+  below). When it then recorded the selection, it could replace the
+  record of a promise it had already given to a still newer candidate.
+  Restarted, it could vote under the leader that it had promised away. It
+  takes a voter that is behind and two changes of leader within
+  milliseconds of each other. No release has this one: task-d147 came
+  after alpha-rc1.
+- **An old acceptance reported as a new leader's.** A follower with a full
+  command table keeps a proposal that the leader relayed to it, and
+  accepts it when an execution makes room. That record could follow the
+  selection of a new leader that left the command out, and the next change
+  of leader read it as accepted under that leader. It takes a full table,
+  a relayed proposal, a change of leader within milliseconds, and then
+  another one. alpha-rc1 has this one.
+
+Either could, at three voters or more, let two leaders decide differently.
+No run is known in which a decided command was lost or reordered. The
+records now go out in the order they were made.
+
+- **Upgrading.** No format changes. The upgrade restarts each voter, and
+  one whose records an earlier build wrote in the wrong order reads them
+  as they are. The next promise it gives replaces a promise taken back,
+  and the next selection it installs replaces an old acceptance. Upgrade
+  while the leader is stable.
+
 ## After alpha-rc1: no fast vote before a voter has its leader's whole selection
 
 task-d150. A follower that has yet to install part of a new leader's Sync

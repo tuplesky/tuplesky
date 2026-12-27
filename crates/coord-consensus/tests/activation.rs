@@ -6001,6 +6001,79 @@ fn a_voter_accepting_under_other_facts_rebinds_to_the_selected_ones() {
     assert!(cluster.nodes[1].follower().missing_payloads().is_empty());
 }
 
+/// A Sync entry that the payload under the selected facts installs is what
+/// the new leader's first proposal can wait on: the proposal is adopted
+/// then, with no other message from the leader (#390).
+#[test]
+fn a_proposal_held_behind_a_sync_entry_is_adopted_once_a_rebind_installs_it() {
+    let mut cluster = Cluster::new(41);
+    // Nothing moves between voters but what the test hands them.
+    cluster.cut = (0..3u8)
+        .flat_map(|a| (0..3u8).map(move |b| (a, b)))
+        .filter(|(a, b)| a != b)
+        .collect();
+    let x = cluster.admit_presented(1, 1, &[1], 9);
+    cluster.admit_presented(1, 1, &[2], 10);
+    cluster.settle();
+    let selected = cluster.nodes[2].follower().payload(&x).unwrap().clone();
+    let next = ballot(1, 2);
+    let decision = SyncDecision {
+        ballot: next,
+        source_ballot: ballot(0, 0),
+        entries: BTreeMap::from([(
+            x,
+            coord_consensus::SyncEntry {
+                command: x,
+                phase: Phase::Accept,
+                deps: vec![],
+                path: coord_consensus::empty_path(),
+                paths: Vec::new(),
+                seqnum: 0,
+                admission: Some(selected.admission_digest()),
+            },
+        )]),
+        reproposed: Default::default(),
+        counted: Default::default(),
+        nothing: Default::default(),
+    };
+    let campaign = ProtocolMessage::NewLeader {
+        ballot: next,
+        executed: cluster.nodes[1].executed_through(),
+        store: coord_types::ids::StoreInstanceId([0; 16]),
+    };
+    for message in [campaign, ProtocolMessage::Sync(decision)] {
+        let effects = cluster.nodes[1].step(peer_event(r(2), message));
+        cluster.handle(1, effects);
+    }
+    let y = cluster.admit_at(2, 2, &[1]);
+    let proposal = coord_consensus::FastAck {
+        replica: r(2),
+        ballot: next,
+        command: y,
+        path: coord_consensus::empty_path(),
+        paths: Vec::new(),
+        deps: vec![x],
+        admission: facts_of(&cluster.nodes[1], &y).unwrap(),
+        seqnum: Some(0),
+    };
+    let payload = ProtocolMessage::PayloadResponse {
+        command: x,
+        payload: selected,
+    };
+    let effects = cluster.nodes[1].step(peer_event(r(2), ProtocolMessage::Proposal(proposal)));
+    cluster.handle(1, effects);
+    assert!(
+        cluster.nodes[1].follower().held().contains_key(&y),
+        "y waits on nothing: the test shows nothing"
+    );
+    let effects = cluster.nodes[1].step(peer_event(r(2), payload));
+    cluster.handle(1, effects);
+    let f = cluster.nodes[1].follower();
+    assert_eq!(f.table().phase_of(&x), Some(Phase::Accept));
+    assert!(f.held().is_empty(), "y is still held, with x installed");
+    assert_eq!(f.table().phase_of(&y), Some(Phase::Accept));
+}
+
 /// The same for a command the voter executed and retired: its record is
 /// gone, and its payload row, where it is still kept, is what it was
 /// executed under (task-d14). Kept means within the window the table
