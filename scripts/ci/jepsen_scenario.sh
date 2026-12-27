@@ -6,6 +6,7 @@
 #   SCENARIO       faults (default), throughput, wan, wan-throughput or
 #                  service
 #   IN_WORKLOAD    TupleSky's and etcd's workload; empty for the scenario's.
+#                  lease is TupleSky's alone (jepsen.tuplesky.lease).
 #                  register-etcd-mix is the register workload drawn as
 #                  etcd's register test's runs draw their own (jepsen.tuplesky's
 #                  --register-mix etcd; with a jepsen-ref from 50b71de2's
@@ -184,6 +185,15 @@ elif [[ $workload == register-etcd-mix:* ]]; then
 elif [ "$workload" = register-swiftpaxos-mix ]; then
   workload=register register_mix=swiftpaxos
 fi
+# TupleSky's own workloads, which neither etcd's test nor SwiftPaxos's has:
+# their jobs skip themselves (jepsen.yml), and neither runs beside.
+case $workload in
+  lease)
+    if [ "${ETCD_BESIDE:-false}" = true ] || [ "${IN_SWIFTPAXOS:-}" = beside ]; then
+      echo "::error::the $workload workload is TupleSky's alone: run nothing beside it" >&2; exit 1
+    fi
+    swiftpaxos=skip IN_SWIFTPAXOS="" ;;
+esac
 nemesis=${IN_NEMESIS:-$nemesis}
 # lag-follower:SECS, alone, is #313 T4's no-traffic cell (jepsen.tuplesky's
 # --lag-follower): one follower killed 10 s into the workload and left down;
