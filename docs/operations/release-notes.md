@@ -3,20 +3,136 @@
 What an operator should know about a build before running it. The
 newest entry comes first.
 
-## After alpha-rc1: no fast vote before a voter has its leader's whole selection
+## v0.1.0-alpha.2
+
+The second alpha, after v0.1.0-alpha.1 (whose code is alpha-rc1's). It
+fixes three safety bugs that alpha.1 has, so move every domain to it,
+those with five voters first.
+
+- **Two safety bugs at five voters.** After several changes of leader, a
+  command that had been decided fast could be decided again in another
+  order, and voters could then execute two histories. The entries "a new
+  leader keeps every command that may have been decided fast" (task-d148)
+  and "no fast vote before a voter has its leader's whole selection"
+  (task-d150) state each. Both were found while proving the protocol,
+  not in a run, and the known histories need five voters.
+- **One at three voters or more.** Around two changes of leader in quick
+  succession, a voter's old acceptance could be read as a new leader's,
+  which could let two leaders decide differently. See "a voter's records
+  are written in the order it made them". No run is known in which a
+  decided command was lost or reordered.
+- **alpha.1's stores don't open.** The store format went from 4 to 6
+  (task-d117). An alpha.2 voter started on an alpha.1 store exits with
+  status 2 and "store format 4 is not this build's (6)", under either
+  journal profile. Move a domain by backup and restore, below.
+- **Defaults that changed.** The journal profile is `replay`, the
+  projection cache is 32 MiB, and `coord-harness` provisions a domain
+  with the batching features on.
+- **Limits lifted.** A client that stops reading no longer stalls the
+  domain, ranges past 10,000 keys are served, a restarted voter asks for
+  catch-up until it is answered, a compaction deletes what is below its
+  floor, and the journal deletes its retired files.
+
+### Upgrading from alpha.1
+
+The domain moves to a new cluster, as the
+[disaster-recovery runbook](https://github.com/tuplesky/tuplesky/blob/v0.1.0-alpha.2/docs/operations/disaster-recovery.md)
+says. The keys, their
+revisions and history, and the kept results of retries come along.
+Sessions and leases don't: clients bind again, a lease is granted again,
+and a key that was attached to one stays without it. Rehearse it on a
+copy first.
+
+1. Stop every client and edge, and give the domain a few seconds to
+   execute what it holds. Then stop every alpha.1 voter cleanly.
+2. On each voter, with **alpha.1's** `coordd`, run
+   `coordd --config <node.toml> backup --out <dir>`. alpha.2's can't read
+   the store. Keep a copy of each voter's state and journal directories.
+3. Compare the backups. Every voter should print the same `position=` on
+   its `recovery_point` line, and `sha256sum <dir>/artifact.manifest`
+   should be the same for all of them. (`root=` differs: it covers the
+   time the backup was taken.) If a position is behind, start the voters
+   again on alpha.1, let it catch up, and go back to step 1. If the
+   positions are equal and the sums are not, the voters hold different
+   histories: don't restore any of them before you know which one your
+   clients saw.
+4. With alpha.2's `coordd`, follow the runbook from its step 1 with one
+   of the backups: `verify` it, sign the successor's genesis with the
+   `restores` entry that `verify` prints, and `restore` every voter into
+   new, empty state and journal directories.
+5. Start the voters on alpha.2, point the clients at the new cluster, and
+   don't start the old one again.
+
+Until step 5, going back is starting alpha.1 on its own directories: a
+start that alpha.2 refused leaves them usable.
+
+The entries marked "alpha.2" below say what changed since alpha.1. Where
+one says what upgrading in place does, it is about a store that a build
+of `main` after alpha.1 wrote at format 6, not one of alpha.1's.
+
+## alpha.2: a voter's records are written in the order it made them
+
+What a follower decides as it executes a command was written only after
+the projection's next commit. A record of a later change of leader could
+be written before it. The older record then undid the newer one, in two
+ways:
+
+- **A promise taken back.** A follower that is behind holds a new leader's
+  selection until it has executed what the selection rests on (task-d147,
+  below). When it then recorded the selection, it could replace the
+  record of a promise it had already given to a still newer candidate.
+  Restarted, it could vote under the leader that it had promised away. It
+  takes a voter that is behind and two changes of leader within
+  milliseconds of each other. alpha.1 doesn't have this one: task-d147
+  came after it.
+- **An old acceptance reported as a new leader's.** A follower with a full
+  command table keeps a proposal that the leader relayed to it, and
+  accepts it when an execution makes room. That record could follow the
+  selection of a new leader that left the command out, and the next change
+  of leader read it as accepted under that leader. It takes a full table,
+  a relayed proposal, a change of leader within milliseconds, and then
+  another one. alpha.1 has this one.
+
+Either could, at three voters or more, let two leaders decide differently.
+No run is known in which a decided command was lost or reordered. The
+records now go out in the order they were made.
+
+- **Upgrading.** Nothing more to do from alpha.1: a restored voter starts
+  a new journal, with none of the old one's records. Upgrading in place
+  from a build of `main` after alpha.1 changes no format, but a voter
+  whose records that build wrote in the wrong order reads them as they
+  are. The next promise it gives replaces a promise taken back, and the
+  next selection it installs replaces an old acceptance. Upgrade while
+  the leader is stable.
+
+## alpha.2: a new leader keeps every command that may have been decided fast
+
+task-d148. When a new leader chooses what to carry over, it drops a
+command that can't have been decided fast. One of the checks read a
+voter's old record of an earlier command, which could name an order that
+no leader gave, and dropped a command that had been decided. The new
+leader then proposed it again in another order. The check is gone.
+
+- **When it could happen.** Five voters, a change of leader, and clients
+  that send again commands the change had left out, then the loss of the
+  new leader.
+- **Upgrading.** Nothing more to do. The case is closed only once every
+  voter runs this build, since any voter may become the leader.
+
+## alpha.2: no fast vote before a voter has its leader's whole selection
 
 task-d150. A follower that has yet to install part of a new leader's Sync
 no longer acknowledges commands as fast. In a rare history of several
 changes of leader in a row, at five voters, such an acknowledgement could
 decide a command that the next change of leader then ordered otherwise.
 
-- **Upgrading.** Nothing to do. The history needs one voter of an earlier
-  build, so the case is closed only once every voter runs this one.
+- **Upgrading.** Nothing more to do. The history needs one voter of an
+  earlier build, so the case is closed only once every voter runs this one.
 - **What it costs.** Shortly after a change of leader, commands take the
   slow path at a follower that waits for something the new leader
   selected. The fast path resumes once it has that.
 
-## After alpha-rc1: survivors lead after losing a forgotten command's executors
+## alpha.2: survivors lead after losing a forgotten command's executors
 
 task-d147. A voter no longer installs a new leader's Sync that carries a
 command at COMMIT after one it leaves out, while that voter hasn't
@@ -50,7 +166,7 @@ command as it was decided.
   are all lost (alpha limit 1) stay as stated: the model and the tests
   check the survivors lead only in seed 507's shape.
 
-## After alpha-rc1: a restart reads only what the voter keeps
+## alpha.2: a restart reads only what the voter keeps
 
 The second step of task-d116. A restarted voter used to read every
 command it ever executed, with its decided record and its payload, build
@@ -81,7 +197,7 @@ restore.
   as not yet installed, and asked peers for its payload for good, since
   the read now leaves that command's record out (review of this step).
 
-## After alpha-rc1: each key's latest commands are kept for the restart
+## alpha.2: each key's latest commands are kept for the restart
 
 The first step of a restart that reads only what it keeps (task-d116).
 Each key's latest executed commands, the ones a restarted voter resumes
@@ -106,7 +222,7 @@ reads them at a restart.
   decided records don't decode, or a kept tail with no record, stops the
   node as a corrupt store, as any other storage failure does.
 
-## After alpha-rc1: a client that stops reading no longer stalls the domain
+## alpha.2: a client that stops reading no longer stalls the domain
 
 Alpha's limit "clients are trusted" is gone (#312 finding 2). A bound
 client that stopped reading its connection used to stall the domain
@@ -138,7 +254,7 @@ loop, and with it the voter's writes, votes and elections, for about
   each. The transport's budgets bound the bytes a node holds, not each
   client's share of them.
 
-## After alpha-rc1: a compaction deletes the versions below its floor
+## alpha.2: a compaction deletes the versions below its floor
 
 A `Compact` used to raise the retention floor and delete nothing, so
 every key version stayed on disk and in the key index, and every boot
@@ -156,8 +272,8 @@ read them all. Each node now collects below the floor in the background
 - **After a crash.** A batch is kept whole or not at all, with the
   commit it rode. A lost batch is planned again from the cursors the
   projection holds. A storage failure stops the node, as before.
-- **Upgrading.** A node from alpha-rc1 collects below the floor its
-  domain already has, a batch a turn, starting at its first boot.
+- **Upgrading.** A node collects below the floor its domain already
+  has, a batch a turn, starting at its first boot.
 - **What to watch.** The `gc` block of the metrics line. `done` is the
   floor under which the last pass found nothing left to delete, with no
   batch out: collection is complete through it (zero until a pass has
@@ -167,7 +283,7 @@ read them all. Each node now collects below the floor in the background
   `collected`, the floor of the newest batch the key index has taken, is
   not progress either: the first batch under a new floor sets it.
 
-## After alpha-rc1: a voter asks for catch-up until a donor answers
+## alpha.2: a voter asks for catch-up until a donor answers
 
 Alpha limit 10 is answered (#312 finding 3, #390, task-d146).
 
@@ -208,7 +324,7 @@ Alpha limit 10 is answered (#312 finding 3, #390, task-d146).
   still counts as keeping up until its frontier stands still for a
   second.
 
-## After alpha-rc1: range reads past 10,000 keys are served
+## alpha.2: range reads past 10,000 keys are served
 
 A range read loads only the rows its page returns and counts the rest
 without loading them (#390). Alpha refused any read of a range holding
@@ -231,8 +347,9 @@ edge.
   transaction that deletes a range, load all of their keys, as alpha
   did: a delete earlier in a transaction can remove keys a later read's
   page would hold.
-- **Upgrading: stop every client, then bring every voter to the same
-  position.** A read that an older build refuses as too large, this
+- **Upgrading in place: stop every client, then bring every voter to the
+  same position.** A domain restored from alpha.1's backup needs none of
+  this. A read that an older build refuses as too large, this
   build answers. The refusal is a recorded result. A voter that executes
   such a command on this build, after the others executed it on the
   older one, records a different result, and its catch-up stops on the
@@ -248,7 +365,7 @@ edge.
      older build, let it catch up, and go back to step 2.
   4. Start every voter on the new build, then the clients.
 
-## After alpha-rc1: the journal deletes the files a checkpoint retired
+## alpha.2: the journal deletes the files a checkpoint retired
 
 A voter's journal directory no longer grows for as long as it runs. Each
 recovery checkpoint retires the journal's prefix it represents, and the
@@ -268,10 +385,10 @@ In alpha-rc1 nothing deleted them.
 - **After a crash.** A purge whose directory sync didn't happen can
   leave some deleted files in place. The journal reads the same records
   over them, and its next open or purge deletes them again.
-- **Upgrading.** A journal alpha-rc1 grew is purged at the first
-  checkpoint after the upgrade, down to the size above.
+- **Upgrading.** A journal that an earlier build grew is purged at the
+  first checkpoint after the upgrade, down to the size above.
 
-## After alpha-rc1: queued frames count against the transport's budgets
+## alpha.2: queued frames count against the transport's budgets
 
 A node's transport now bounds the frames it holds in its queues by
 bytes, not only by count (#312 finding 5).
@@ -310,7 +427,7 @@ bytes, not only by count (#312 finding 5).
   reserve, so the credit left for one connection can be far less, and
   no total of frames under way is safe.
 
-## After alpha-rc1: a caller proves its address before it takes a place
+## alpha.2: a caller proves its address before it takes a place
 
 Alpha's limit on a flood of connections without a client certificate
 is answered (the owner's ruling, 2026-12-13, #390).
@@ -340,7 +457,7 @@ is answered (the owner's ruling, 2026-12-13, #390).
   connections it refuses for their address (`PeerTraffic::retries`,
   `PeerTraffic::refused_per_address`).
 
-## After alpha-rc1: the projection cache defaults to 32 MiB
+## alpha.2: the projection cache defaults to 32 MiB
 
 A voter whose config sets no `[state] cache_bytes` now gives the
 projection's page cache 32 MiB rather than 64 MiB.
@@ -355,7 +472,7 @@ projection's page cache 32 MiB rather than 64 MiB.
   given `--state-cache-bytes` (or `COORD_HARNESS_STATE_CACHE_BYTES`);
   without it the daemon's default stands.
 
-## After alpha-rc1: the replay profile is the default
+## alpha.2: the replay profile is the default
 
 A voter whose config names no journal profile now runs
 `journaled-replay-v1`. Alpha's default was `journaled-strict-v1`.
@@ -383,7 +500,7 @@ A voter whose config names no journal profile now runs
   A domain provisioned before this change has no profile in its configs,
   so it runs replay from its next start unless strict is named.
 
-## After alpha-rc1: the batching features on from genesis
+## alpha.2: the batching features on from genesis
 
 A domain `coord-harness` provisions now starts with `early-proposal`,
 `answer-on-release` and `batched-round` active, beside
@@ -410,7 +527,9 @@ had to activate the first three through `coordctl feature`.
 
 ## Alpha: known limits, in brief
 
-These are the limits alpha ships with. Each has its own entry below.
+These are the limits alpha.2 ships with. Items 10 to 12 are kept for
+their numbers: alpha.1 had those limits, and alpha.2 lifts or narrows
+them. Each has its own entry below.
 
 1. **A decided command whose committed holders are all lost for good.**
    The domain can't elect a leader until a voter holding that command
@@ -418,8 +537,8 @@ These are the limits alpha ships with. Each has its own entry below.
    decided twice. Once such a voter is back, restart any voter that
    gave its campaign up as `Behind`: it doesn't campaign again for the
    rest of its boot. See "a decided command whose executors are all
-   lost". After alpha-rc1, task-d147 removes the stall in the shape
-   the simulator found, once every surviving voter runs it.
+   lost". task-d147 (alpha.2) removes the stall in the shape the
+   simulator found.
 2. **The same command, named only by an acceptance committed nowhere.**
    If every voter that held it committed has executed and forgotten it,
    and only an acceptance at its source ballot still names it, a later
@@ -441,8 +560,11 @@ These are the limits alpha ships with. Each has its own entry below.
    of history wait instead for a confirmation asked after the caller's
    request, so only binds and live output have the 5 s bound (#390,
    task-d145). See "a voter's policy is bounded in staleness".
-5. **History grows without bound.** Nothing reclaims executed history,
-   on disk, in memory or at boot. See "history grows without bound".
+5. **History grows without bound.** A compaction deletes old key
+   versions, and the journal deletes its retired files (both alpha.2).
+   Nothing else reclaims executed history: each command keeps its rows
+   on disk and its identity in memory. See "history grows without
+   bound".
 6. **Restore every voter from the same backup.** A voter restored alone,
    or from an older copy, isn't supported, and nothing catches one
    restored from an older copy. A successor's genesis names the backup
@@ -454,22 +576,22 @@ These are the limits alpha ships with. Each has its own entry below.
    off, and if every selection meets that case, no voter leads until the
    lost storage, or every voter, is restored. See "a command whose
    payload is lost with its holders".
-8. **Durability.** Acknowledged writes survive process crashes and modeled power loss (fsync semantics, tested with fault-injecting storage under the journal and the projection, #210–#212). Not validated with real power cuts, lying storage devices or on-disk bit rot. Damage found in the journal at recovery is refused rather than repaired, and the node recovers from its peers. The projection is derived from the journal: a last projection commit that fails its checksums is rolled back, reported and replayed from the journal; an unreadable projection is rebuilt from the node's own baseline and journal under `replay` (the default after alpha-rc1), and refused under `strict` (alpha's default). No background scrubbing.
+8. **Durability.** Acknowledged writes survive process crashes and modeled power loss (fsync semantics, tested with fault-injecting storage under the journal and the projection, #210–#212). Not validated with real power cuts, lying storage devices or on-disk bit rot. Damage found in the journal at recovery is refused rather than repaired, and the node recovers from its peers. The projection is derived from the journal: a last projection commit that fails its checksums is rolled back, reported and replayed from the journal; an unreadable projection is rebuilt from the node's own baseline and journal under `replay` (the default), and refused under `strict` (alpha.1's default). No background scrubbing.
    See [Alpha: durability](#alpha-durability).
 9. **No rolling upgrade from a build before #320.** Stop every voter,
    then start them all on the new build. See "a voter's policy is
    bounded in staleness".
-10. **A restarted voter that holds no work, and whose catch-up asks all
+10. **Lifted in alpha.2: a restarted voter that holds no work, and whose catch-up asks all
     go unanswered, waits for traffic.** After it starts it asks the
     leader twice, then each other voter in turn, a second apart. If that
     whole round brings no page, no donor has said it holds more, and the
     voter holds no work it can't execute, it stops asking until it does,
     which the next command gives it. In a domain with no writes it stays
     behind until one comes. A voter that holds such work keeps asking.
-    See "a restarted voter's catch-up". Builds after alpha-rc1 ask until
-    a donor answers, and ask again when a link comes back; see "a voter
-    asks for catch-up until a donor answers".
-11. **A flood of connections without a client certificate can turn
+    See "a restarted voter's catch-up". alpha.2 asks until a donor
+    answers, and asks again when a link comes back; see "a voter asks
+    for catch-up until a donor answers".
+11. **Narrowed in alpha.2: a flood of connections without a client certificate can turn
     other certificate-less clients away.** Such connections share 64
     places before they bind. A place is held for at most 5 s while the
     connection sends `Hello` and its `Bind`; once the gate passes the
@@ -478,10 +600,10 @@ These are the limits alpha ships with. Each has its own entry below.
     hold every place, and other clients without a certificate are
     refused while it does. Clients with a certificate,
     and the voters' own traffic, are not affected. See "connections
-    without a client certificate". Builds after alpha-rc1 make a caller
-    prove its address first and limit the places one address holds; see
+    without a client certificate". alpha.2 makes a caller prove its
+    address first and limits the places one address holds; see
     "a caller proves its address before it takes a place".
-12. **A range read over more than 10,000 live keys fails.** It is
+12. **Lifted in alpha.2: a range read over more than 10,000 live keys fails.** It is
     refused as "view too large", whatever its page size, and a
     count-only read is refused the same way: the read loads every live
     key in the range into one view, held to the schema's budget of
@@ -489,9 +611,8 @@ These are the limits alpha ships with. Each has its own entry below.
     type, Kubernetes cannot list or re-list that type through this edge
     (found by T5's certification, #394). A read at an explicit revision
     is also charged the keys live now, so a paged list of a changing
-    range can fail below 10,000 keys. Builds after alpha-rc1 load only
-    the page and count the rest; see "range reads past 10,000 keys are
-    served", and its upgrade steps.
+    range can fail below 10,000 keys. alpha.2 loads only the page
+    and counts the rest; see "range reads past 10,000 keys are served".
 13. **A large frame toward the end that accepted its connection moves
     256 KiB a stream per round trip.** QUIC fixes how much a peer may
     send on each stream before the receiver grants more, and the
@@ -518,24 +639,27 @@ Not in alpha: the multi-domain design (#102).
 
 ## Alpha: history grows without bound (#312 finding 7)
 
-Nothing in `coordd` reclaims executed history. Nothing is deleted, so
-nothing is lost, and each limit below is reached as a refusal, a failed
+Since alpha.2 a compaction deletes the key versions below its floor, and
+the journal deletes its retired files. Nothing in `coordd` reclaims the
+rest of executed history, so each limit below is reached as a refusal, a failed
 start or a stop, not as wrong data. A boot that runs out of memory
 fails the same way at each restart, since boot reads the whole history,
 and a full disk stops the voter.
 
 - **Disk.** Each command keeps one `execution_v1`, one `payload_v1` and
   one `decided_v1` row, plus one event row for each key it changes.
-  Nothing compacts event rows, and the journal's files are never
-  deleted: retiring a prefix drops it from the journal's index only.
-  The floor (task-d27) is off by default (`[floor] enabled = false`),
+  A compaction deletes event rows below its floor; without one they
+  all stay. The floor (task-d27) is off by default (`[floor] enabled = false`),
   and with it on, nothing below it is deleted yet.
 - **Memory.** For each command, an entry in the intake index's executed
   part (19 to 39 B, by the map's fill) and its 32-byte identity in the
   command table's executed history. For each key, about 210 B, and 17 to
   21 B for each further version.
-- **Boot.** A restart reads the whole history: about 26 µs a command
-  (7.9 s at 297,637 commands). Its memory peaks at about 5 KiB a key
+- **Boot.** alpha.2 reads only what the voter keeps, and the identity of
+  every executed command: at 88,762 commands, a voter's step of the boot
+  went from 1.1 s to about 70 ms, and its peak memory from 430 to
+  140 MiB. The readings that follow are alpha.1's, which read the whole
+  history: about 26 µs a command (7.9 s at 297,637 commands). Its memory peaks at about 5 KiB a key
   version (0.87 to 1.09 GiB at about 200,000 key versions on the CI
   runner); a local run at 132,500 commands peaked at about 4.7 KiB a
   command. After a stop by signal or a crash, opening the projection
@@ -547,10 +671,9 @@ and a full disk stops the voter.
 - **The floor.** With it on, a voter refuses to start once its common
   state passes 32 MiB, and says to set `[floor] enabled = false`.
 
-Watch each voter's disk, and its memory at boot. Alpha has no way to
-reclaim history; task-d114, task-d116 and task-d27 are the plan's
-entries that close it. task-d114 has since landed: see the compaction
-entry above.
+Watch each voter's disk, and its memory at boot. task-d114 (compaction)
+and task-d116 (the restart's reads) are in alpha.2. task-d27, which trims
+each command's rows, is the plan's entry that closes the rest.
 
 ## Alpha: restore every voter from the same backup
 
@@ -593,7 +716,7 @@ learner under a new generation isn't built.
 
 ## Alpha: durability
 
-Acknowledged writes survive process crashes and modeled power loss (fsync semantics, tested with fault-injecting storage under the journal and the projection, #210–#212). Not validated with real power cuts, lying storage devices or on-disk bit rot. Damage found in the journal at recovery is refused rather than repaired, and the node recovers from its peers. The projection is derived from the journal: a last projection commit that fails its checksums is rolled back, reported and replayed from the journal; an unreadable projection is rebuilt from the node's own baseline and journal under `replay` (the default after alpha-rc1), and refused under `strict` (alpha's default). No background scrubbing.
+Acknowledged writes survive process crashes and modeled power loss (fsync semantics, tested with fault-injecting storage under the journal and the projection, #210–#212). Not validated with real power cuts, lying storage devices or on-disk bit rot. Damage found in the journal at recovery is refused rather than repaired, and the node recovers from its peers. The projection is derived from the journal: a last projection commit that fails its checksums is rolled back, reported and replayed from the journal; an unreadable projection is rebuilt from the node's own baseline and journal under `replay` (the default), and refused under `strict` (alpha.1's default). No background scrubbing.
 
 What a damaged voter does, case by case (design
 [Section 5.4](../design/tuplesky-design.md#s5-4) and its failure table):
@@ -610,8 +733,8 @@ What a damaged voter does, case by case (design
   or unreadable. A store whose generation selector (`CURRENT`) or
   selected generation directory is missing reads as not initialized,
   under either profile, and the voter refuses to start.
-  Under alpha's default journal profile, `journaled-strict-v1`, the voter
-  refuses to start. Under `journaled-replay-v1`, it discards the
+  Under `journaled-strict-v1`, alpha.1's default, the voter refuses to
+  start. Under `journaled-replay-v1`, alpha.2's, it discards the
   projection, installs its local baseline and replays its own journal
   onto it, then serves. That needs a local checkpoint the voter
   published, readable in its checkpoint directory. Without one, or with
@@ -735,7 +858,7 @@ it twice.
   table of it, so the candidate executed x too. That rests on task-d10's
   window being no wider than the forgetting window. No simulator run has
   reached the shape.
-- **After alpha-rc1: the shape #312 found leads.** A voter now holds a
+- **alpha.2: the shape #312 found leads.** A voter now holds a
   Sync that carries a command at COMMIT after one it leaves out until it
   has executed that one (task-d147), so the survivors keep reporting x
   at the ballot they accepted it in, and lead without it.
@@ -786,7 +909,7 @@ behind voter's frontend, which can't confirm that its store holds what
 the domain committed, refuses binds as stale (see "a voter's policy is
 bounded in staleness").
 
-Builds after alpha-rc1 fix it: a donor with nothing past the ask says
+That was alpha.1. alpha.2 fixes it: a donor with nothing past the ask says
 so, the probe goes on every 10 s until one answers, and a voter probes
 again when a link comes back and once a minute while it holds nothing.
 See "a voter asks for catch-up until a donor answers".
@@ -802,13 +925,13 @@ a bind the gate passes keeps its place until the runtime answers it,
 which can take longer while its session is established. A party that opens
 them as fast as they close can hold every place, and other clients
 without a certificate are refused while it does. Clients that present
-a certificate don't take these places and still connect. Builds after
-alpha-rc1 add QUIC Retry, so a client must prove its address before it
+a certificate don't take these places and still connect. alpha.2
+adds QUIC Retry, so a client must prove its address before it
 takes a place, and a limit of 8 places per address; see "a caller
 proves its address before it takes a place".
 
-Alpha also assumed trusted, authenticated clients: one that stopped
-reading could stall the domain loop. That is fixed after alpha-rc1 (see
+alpha.1 also assumed trusted, authenticated clients: one that stopped
+reading could stall the domain loop. That is fixed in alpha.2 (see
 "a client that stops reading no longer stalls the domain").
 
 ## Alpha: a voter's policy is bounded in staleness (#320)

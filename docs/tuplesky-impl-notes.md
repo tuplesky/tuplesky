@@ -8915,6 +8915,14 @@ thread journals a group and goes on executing while the group commits.
     (`Node::settle`) until the projection has committed through the
     group's last position. The rule is the one task-d47 kept for a
     group materialized on the domain thread.
+  - The batches a group's executions lead to are not held (#469). They
+    go to the store as each command executes, so the journal has every
+    batch in the order the machine made it. Held, one was journaled
+    behind those of later events. An adoption at ACCEPT went behind the
+    marker of a newer ballot's Sync that had taken it back, and was then
+    reported as that ballot's. The marker of a Sync held behind an
+    execution (task-d147) went behind the row of a newer promise, and
+    its own promise row, made earlier, replaced that one.
   - The materializer's waker wakes `coordd`'s loop to take an outcome
     back.
 - **Planning over a group in flight.** The next group is planned over
