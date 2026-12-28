@@ -44,6 +44,16 @@ It prints `{"ready": true, ...}` once bound (or `{"ready": false,
 | `{"f": "write", "key": K, "value": V}` | `V` |
 | `{"f": "cas", "key": K, "value": [OLD, NEW]}` | `[OLD, NEW]`; `fail` when the value is not `OLD` |
 | `{"f": "txn", "value": [["r", K, null], ["append", K, V], ["w", K, V], ...]}` | the micro-operations, reads filled in |
+| `{"f": "lease-grant", "key": K, "value": TTL}` | `TTL`, in seconds; `fail` with `lease-exists` when `K`'s lease was granted before |
+| `{"f": "lease-attach", "key": K, "value": [COUNT, V]}` | `[COUNT, V]`, put at `COUNT` keys of the lease's in one transaction |
+| `{"f": "lease-renew", "key": K}` | the lease's renewal sequence |
+| `{"f": "lease-revoke", "key": K}` | how many keys it deleted |
+| `{"f": "lease-ttl", "key": K}` | `{"renewals": N, "keys": COUNT}` |
+| `{"f": "lease-read", "key": K, "value": COUNT}` | the `COUNT` keys' values, in one snapshot |
+
+A key names one lease, whose identity comes from the prefix and the key. A
+lease operation that finds no lease, because it ended or was never granted,
+is `fail` with `lease-not-found`.
 
 Every answer is `{"type": "ok" | "fail" | "info", ...}`, with the request's
 `"id"` echoed. Keys and values are any JSON; a key is stored as the prefix
@@ -533,6 +543,41 @@ the wait, a read due, a settle's look or another ask, each with its share.
 | `wan` | append | packet | 20/s, 2 clients a node | three regions | 300 s |
 | `wan-throughput` | register | none | unthrottled, 10 clients a node | three regions | 120 s |
 | `service` | wr, about 80% reads, 1,000 uniform keys | none (no SwiftPaxos) | 300/s, 4 clients | the runner's bridge; `wan: regions` for the WAN row | 300 s |
+
+#### TupleSky's own workloads
+
+Neither etcd's test nor the reference's has these, so their jobs skip
+themselves, and nothing runs beside them.
+
+`workload: lease` (`jepsen.tuplesky.lease`, task-d154) tests design
+Sections 7.1 to 7.3. Each key is one lease, granted once with a TTL of 2, 5
+or 10 s. Two clients on two voters renew it, attach three keys to it and
+read it. Half the leases are then revoked, within a TTL of their grant so
+that most are still alive, and the others are left to run out after 5 to
+20 s, while the clients watch them end. An ending is no operation of the
+history's, so the checker compares the operations' times, and reports only
+what no order of events explains. A renewal or an attach that got no answer
+counts as done once a later read shows it was:
+
+| Error | What it means |
+| --- | --- |
+| `:resurrected` | the lease was found alive by an operation that began after another had found it ended |
+| `:early` | it ended less than its TTL after its grant or a successful renewal began, and nobody had asked to revoke it |
+| `:torn`, `:unwritten` | a snapshot had some of its keys and not the others, or a value nobody attached |
+| `:renewals` | a renewal was lost, or a retried one counted twice |
+| `:attached` | a revocation deleted, or a read counted, another number of keys than were attached |
+| `:revoked-twice` | two revocations succeeded |
+| `:outlived` | it was still there at the final reads, at least 20 s after the recovery time |
+
+Late is allowed, because a new leader arms every lease for its full TTL
+again. The result is `:unknown` when no final read reached some lease, or
+when no lease ended by its TTL, since such a run shows nothing about TTLs.
+`:expired-after` has the least and the most seconds from a lease's last
+renewal to the first operation that saw it ended. The clients must be an
+even number, two for each lease.
+
+It doesn't cover the private TTL bindings that the Kine operations make
+(Section 6.6), nor a clock that runs fast: the containers share one clock.
 
 #### The qualification manifest
 
