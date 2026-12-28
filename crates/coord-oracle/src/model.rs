@@ -258,7 +258,9 @@ impl KvModel {
             // not a client's to send, and what they delete when they do
             // apply is modelled where leases are.
             | CanonicalOperation::EstablishLeaseAuthority { .. }
-            | CanonicalOperation::ExpireLease { .. } => ModelResponse {
+            | CanonicalOperation::ExpireLease { .. }
+            // Nor is ending a session, which changes no key.
+            | CanonicalOperation::RetireSession { .. } => ModelResponse {
                 revision: self.revision,
                 outcome: Outcome::Unsupported,
             },

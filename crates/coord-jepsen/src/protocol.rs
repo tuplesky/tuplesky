@@ -19,6 +19,7 @@
 //! {"f": "group-watch", "key": K, "value": {"from": R, "ms": MS}}
 //!     -> {"from": R, "through": R, "batches": [[R, [[M, V], ...]], ...], "closed": WHY}
 //! {"f": "compact", "value": R} -> R
+//! {"f": "session-id", "key": K} -> the session K names, as `coordctl` takes it
 //! ```
 //!
 //! and every answer is `{"type": "ok", "value": ...}`,
@@ -53,7 +54,14 @@
 //! (`null`: deleted), the last revision that the watch says it is
 //! complete through, and why it ended early: the close's reason, `lost`
 //! for a stream or a connection that broke, `violation: ` and what came
-//! where a watch may not send it, or `null` when the time was up. A revision of which only a part came isn't reported.
+//! where a watch may not send it, or `null` when the time was up. A
+//! revision of which only a part came isn't reported.
+//!
+//! Any request may add `"session": {"key": K, "issued": T, "lifetime": S}`
+//! to run in the session that K names instead of the shim's own, under a
+//! credential issued at T (Unix seconds) for S seconds ([`crate::named`]).
+//! Every shim makes the same credential of the same three. A request whose
+//! session can't be bound within 3 s is `fail` with `session-not-open`.
 
 use std::time::Duration;
 
@@ -62,17 +70,28 @@ use coord_types::logical_v1::LogicalRequest;
 use coord_types::wire_v1::EventKindV1;
 use serde_json::{Value, json};
 
+use crate::named::Named;
 use crate::ops::{self, Answer, Codec, Micro, Verdict};
 use crate::session::{Session, Watched};
 
-/// Handle one request line.
-pub async fn handle(session: &mut Session, codec: &Codec, line: &str) -> Value {
+/// Handle one request line, in the session it names or else in the
+/// process's own.
+pub async fn handle(session: &mut Session, named: &mut Named, codec: &Codec, line: &str) -> Value {
     let request: Value = match serde_json::from_str(line) {
         Ok(v) => v,
         Err(e) => return render(None, Verdict::Fail(format!("unparseable request: {e}"))),
     };
+    if request.get("session").is_some() {
+        named.handle(codec, &request).await
+    } else {
+        answer(session, codec, &request).await
+    }
+}
+
+/// Carry out one request in `session`.
+pub async fn answer(session: &mut Session, codec: &Codec, request: &Value) -> Value {
     let id = request.get("id").cloned();
-    let verdict = match run(session, codec, &request).await {
+    let verdict = match run(session, codec, request).await {
         Ok(verdict) => verdict,
         Err(reason) => Verdict::Fail(reason),
     };
@@ -208,6 +227,11 @@ async fn run(session: &mut Session, codec: &Codec, request: &Value) -> Result<Ve
                 Ok(watched) => Verdict::Ok(watched_value(codec, key, from, watched)),
                 Err(reason) => Verdict::Fail(reason),
             })
+        }
+        Some("session-id") => {
+            let session = codec.session(field(request, "key")?);
+            let hex: String = session.0.iter().map(|b| format!("{b:02x}")).collect();
+            Ok(Verdict::Ok(json!(hex)))
         }
         Some("compact") => {
             let value = field(request, "value")?;

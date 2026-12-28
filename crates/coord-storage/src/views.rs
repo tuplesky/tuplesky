@@ -8,7 +8,7 @@ use std::ops::Bound;
 use coord_state::lease::{LeaseRecord, LeaseStatus};
 use coord_state::policy::Authorization;
 use coord_state::view::{HistoricalView, KvEntry, RangeWindow, ReadView};
-use coord_state::{InternalCommand, KvEvent};
+use coord_state::{InternalCommand, KvEvent, SessionRecord};
 use coord_store_api::engine::{Direction, EngineError, ErrorClass, OrderedRead, ScanRequest};
 use coord_store_api::registry::Collection;
 use coord_types::ids::{KvRevision, LeaseId, NamespaceId, PrincipalId, SessionId};
@@ -157,6 +157,7 @@ fn named_leases(op: &CanonicalOperation) -> Vec<LeaseId> {
         | CanonicalOperation::KineDelete(_)
         | CanonicalOperation::ConsumeAdmission
         | CanonicalOperation::EstablishLeaseAuthority { .. }
+        | CanonicalOperation::RetireSession { .. }
         | CanonicalOperation::Compact { .. } => {}
     }
     out
@@ -632,6 +633,71 @@ pub fn active_leases<V: OrderedRead>(
         match page.next {
             Some(next) => after = Some(next),
             None => return Ok(out),
+        }
+    }
+}
+
+/// `session`'s record, or `None` when there is none.
+pub fn session_record<V: OrderedRead>(
+    view: &V,
+    session: &SessionId,
+) -> Result<Option<SessionRecord>, EngineError> {
+    view.get(Collection::SessionV1.id(), &codecs::session_key(session))?
+        .map(|bytes| codecs::decode_session(&bytes))
+        .transpose()
+}
+
+/// One page of the active sessions, in session order.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ActiveSessionPage {
+    /// The sessions, with their records.
+    pub sessions: Vec<(SessionId, SessionRecord)>,
+    /// Where the next page starts after; `None` once every session was
+    /// looked at.
+    pub next: Option<SessionId>,
+}
+
+/// Up to `limit` active sessions after `after`. A retired session keeps
+/// its row, which is passed over.
+pub fn active_sessions_page<V: OrderedRead>(
+    view: &V,
+    after: Option<SessionId>,
+    limit: usize,
+) -> Result<ActiveSessionPage, ViewBuildError> {
+    let mut sessions = Vec::new();
+    let mut last = after;
+    loop {
+        let page = view.scan_page(
+            Collection::SessionV1.id(),
+            &ScanRequest {
+                lower: Bound::Unbounded,
+                upper: Bound::Unbounded,
+                direction: Direction::Forward,
+                resume_after: last.map(|id| codecs::session_key(&id)),
+                max_rows: NonZeroU32::new(256).expect("nonzero"),
+                max_bytes: NonZeroU32::new(1 << 20).expect("nonzero"),
+            },
+        )?;
+        for row in &page.rows {
+            let id = SessionId::from_slice(&row.key)
+                .map_err(|_| EngineError::new(ErrorClass::Corrupt, "session row key"))?;
+            let record = codecs::decode_session(&row.value)?;
+            if record.active {
+                if sessions.len() == limit {
+                    return Ok(ActiveSessionPage {
+                        sessions,
+                        next: last,
+                    });
+                }
+                sessions.push((id, record));
+            }
+            last = Some(id);
+        }
+        if page.exhausted || page.rows.is_empty() {
+            return Ok(ActiveSessionPage {
+                sessions,
+                next: None,
+            });
         }
     }
 }

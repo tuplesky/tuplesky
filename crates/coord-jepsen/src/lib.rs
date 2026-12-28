@@ -12,14 +12,18 @@
 //!   verdicts. Pure.
 //! * [`session`]: the connection, the binding and the SDK, resolving an
 //!   answer that did not arrive before calling it unknown.
+//! * [`named`]: sessions a test names, opens in several processes, lets
+//!   expire or has revoked.
 //! * [`protocol`]: the line protocol the Clojure client speaks.
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
+pub mod named;
 pub mod ops;
 pub mod protocol;
 pub mod session;
 
+pub use named::Named;
 pub use ops::{Answer, Codec, Verdict};
 pub use session::{OpenError, Session, Timing};
 

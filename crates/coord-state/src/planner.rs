@@ -264,7 +264,8 @@ fn request_permissions(
         // interval, and no permission would admit one: what decides is
         // the absence of an admission, checked before planning.
         CanonicalOperation::EstablishLeaseAuthority { .. }
-        | CanonicalOperation::ExpireLease { .. } => Vec::new(),
+        | CanonicalOperation::ExpireLease { .. }
+        | CanonicalOperation::RetireSession { .. } => Vec::new(),
         CanonicalOperation::KineCreate(c) => vec![(Action::Write, KeyInterval::exact(&c.key))],
         CanonicalOperation::KineUpdate(u) => vec![
             (Action::Write, KeyInterval::exact(&u.key)),
@@ -890,7 +891,8 @@ fn plan_operation(
         // only for a command accepted with no admission at all, which
         // nothing a collector submits ever is.
         CanonicalOperation::EstablishLeaseAuthority { .. }
-        | CanonicalOperation::ExpireLease { .. } => {
+        | CanonicalOperation::ExpireLease { .. }
+        | CanonicalOperation::RetireSession { .. } => {
             return Err(fail(Outcome::ErrPermissionDenied));
         }
         CanonicalOperation::Range(r) => {
@@ -1482,7 +1484,7 @@ pub fn plan(
 /// deliberately total in one direction only: every service operation
 /// maps to exactly one internal command, and no other internal command
 /// has an operation that could carry it, so a payload cannot reach
-/// policy administration, trust rules or session retirement.
+/// policy administration or trust rules.
 pub fn service_command(request: &LogicalRequest) -> Option<InternalCommand> {
     match &request.operation {
         CanonicalOperation::EstablishLeaseAuthority { epoch } => {
@@ -1502,6 +1504,10 @@ pub fn service_command(request: &LogicalRequest) -> Option<InternalCommand> {
             generation: *generation,
             expected_renewal_sequence: *expected_renewal_sequence,
             authority_epoch: *authority_epoch,
+        }),
+        CanonicalOperation::RetireSession { session } => Some(InternalCommand::RetireSession {
+            namespace: request.namespace,
+            session: *session,
         }),
         _ => None,
     }

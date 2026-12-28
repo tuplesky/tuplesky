@@ -19,7 +19,7 @@ use std::collections::BTreeMap;
 
 use coord_state::Response;
 use coord_state::plan::{Outcome, RejectionReason};
-use coord_types::ids::{KvRevision, LeaseId, NamespaceId};
+use coord_types::ids::{KvRevision, LeaseId, NamespaceId, SessionId};
 use coord_types::logical_v1::{
     BranchOp, CanonicalOperation, Compare, CompareOperand, CompareResult, CompareTarget,
     DeleteRangeOp, KeyRange, LogicalRequest, PutOp, RangeOp, TxnOp,
@@ -198,12 +198,15 @@ impl Codec {
     /// domain never grants an identity twice, so a key has one lease in
     /// its life.
     pub fn lease(&self, key: &Value) -> LeaseId {
-        // FNV-1a over 128 bits: spread, not secrecy, is all it needs.
-        let mut hash: u128 = 0x6c62_272e_07bb_0142_62b8_2175_6295_c58d;
-        for byte in self.key(key) {
-            hash = (hash ^ u128::from(byte)).wrapping_mul(0x0100_0000_0000_0000_0000_013b);
-        }
-        LeaseId(hash.to_be_bytes())
+        LeaseId(digest(&self.key(key)))
+    }
+
+    /// The session that a Jepsen key names ([`crate::named`]): one per key
+    /// and prefix, as a lease is.
+    pub fn session(&self, key: &Value) -> SessionId {
+        let mut named = self.key(key);
+        named.extend(b"/session");
+        SessionId(digest(&named))
     }
 
     /// Grant `key`'s lease.
@@ -489,6 +492,15 @@ pub fn lease_report(response: &Response) -> Result<Value, String> {
         })),
         other => Err(refused(other)),
     }
+}
+
+/// FNV-1a over 128 bits: spread, not secrecy, is all a name needs.
+fn digest(name: &[u8]) -> [u8; 16] {
+    let mut hash: u128 = 0x6c62_272e_07bb_0142_62b8_2175_6295_c58d;
+    for byte in name {
+        hash = (hash ^ u128::from(*byte)).wrapping_mul(0x0100_0000_0000_0000_0000_013b);
+    }
+    hash.to_be_bytes()
 }
 
 /// A group's snapshot: the domain's revision and each member's value and

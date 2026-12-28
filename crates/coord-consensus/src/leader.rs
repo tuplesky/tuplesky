@@ -2442,9 +2442,9 @@ impl Leader {
     /// submission a collector makes carries a receipt, so a caller can
     /// never reach this planner however it spells its payload.
     ///
-    /// Narrow on purpose. Only the two service operations may travel
+    /// Narrow on purpose. Only the three service operations may travel
     /// this way; anything else is refused here rather than proposed, so
-    /// this is one door for two named actions and not an internal
+    /// this is one door for three named actions and not an internal
     /// command endpoint.
     ///
     /// Safety of the thing itself is not this door's to provide. Every
@@ -2459,6 +2459,7 @@ impl Leader {
                     l.operation,
                     coord_types::logical_v1::CanonicalOperation::EstablishLeaseAuthority { .. }
                         | coord_types::logical_v1::CanonicalOperation::ExpireLease { .. }
+                        | coord_types::logical_v1::CanonicalOperation::RetireSession { .. }
                 )
             }),
             _ => false,

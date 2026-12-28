@@ -71,6 +71,15 @@ enum Command {
         #[command(subcommand)]
         action: StateAction,
     },
+    /// A running domain's sessions (task-d157), through a voter's admin
+    /// socket.
+    Session {
+        /// The voter's admin socket: `<state_directory>/admin.sock`.
+        #[arg(long)]
+        socket: PathBuf,
+        #[command(subcommand)]
+        action: SessionAction,
+    },
 }
 
 #[derive(Subcommand)]
@@ -80,6 +89,21 @@ enum StateAction {
     /// at different positions say nothing about each other. Reads the
     /// whole state, off the voter's serving thread, for up to 60 s.
     Digest,
+}
+
+#[derive(Subcommand)]
+enum SessionAction {
+    /// The sessions that have not been revoked, as this voter's store has
+    /// them: each with its principal and when its credential expires, in
+    /// Unix seconds.
+    List,
+    /// End a session for good. It goes to the leader: a follower refuses
+    /// it and names the leader. Exits 0 once the domain refuses whatever
+    /// the session sends next.
+    Revoke {
+        /// The session, as `list` prints it.
+        session: String,
+    },
 }
 
 #[derive(Subcommand)]
@@ -96,13 +120,16 @@ enum FeatureAction {
     Status,
 }
 
+/// How long a node has to answer its admin socket.
+const ASK_TIMEOUT: Duration = Duration::from_secs(20);
+
 /// `coordctl feature`: one request to the node's admin socket.
 fn feature(socket: &std::path::Path, action: &FeatureAction) -> ! {
     let line = match action {
         FeatureAction::Activate { name } => format!("feature activate {name}"),
         FeatureAction::Status => "feature status".to_owned(),
     };
-    ask(socket, &line, Duration::from_secs(20))
+    print_answer(&ask(socket, &line, ASK_TIMEOUT))
 }
 
 /// `coordctl state`: likewise, with time for the voter to read its state.
@@ -110,19 +137,49 @@ fn state(socket: &std::path::Path, action: &StateAction) -> ! {
     let line = match action {
         StateAction::Digest => "state digest",
     };
-    ask(socket, line, Duration::from_secs(70))
+    print_answer(&ask(socket, line, Duration::from_secs(70)))
 }
 
-/// One request to the node's admin socket: exits 0 with what it answered,
-/// 1 when it refused, 2 when it could not be reached.
-fn ask(socket: &std::path::Path, line: &str, timeout: Duration) -> ! {
-    match coordctl::admin::request(socket, line, timeout) {
-        Ok(answer) if answer.ok => {
-            if !answer.text.is_empty() {
-                println!("{}", answer.text);
+/// Print what the node answered, if anything, and exit 0.
+fn print_answer(text: &str) -> ! {
+    if !text.is_empty() {
+        println!("{text}");
+    }
+    std::process::exit(0);
+}
+
+/// `coordctl session`: a revocation is one request to the node's admin
+/// socket, and a list one for each page.
+fn session(socket: &std::path::Path, action: &SessionAction) -> ! {
+    match action {
+        SessionAction::Revoke { session } => print_answer(&ask(
+            socket,
+            &format!("session revoke {session}"),
+            ASK_TIMEOUT,
+        )),
+        SessionAction::List => {
+            let mut line = "session list".to_owned();
+            loop {
+                let text = ask(socket, &line, ASK_TIMEOUT);
+                let (sessions, more) = coordctl::admin::session_page(&text);
+                for session in sessions {
+                    println!("{session}");
+                }
+                match more {
+                    Some(after) => line = format!("session list {after}"),
+                    None => break,
+                }
             }
-            std::process::exit(0);
         }
+    }
+    std::process::exit(0);
+}
+
+/// What the node at `socket` answers to `line`. A refusal, or a node that
+/// can't be reached, ends the process.
+fn ask(socket: &std::path::Path, line: &str, timeout: Duration) -> String {
+    match coordctl::admin::request(socket, line, timeout) {
+        Ok(answer) if answer.ok => answer.text,
         Ok(answer) => {
             eprintln!("refused: {}", answer.text);
             std::process::exit(1);
@@ -149,6 +206,9 @@ async fn main() {
     }
     if let Command::State { socket, action } = &cli.command {
         state(socket, action);
+    }
+    if let Command::Session { socket, action } = &cli.command {
+        session(socket, action);
     }
     let Some(broker) = cli.broker.clone() else {
         eprintln!("--broker is required for this command");
@@ -254,7 +314,9 @@ async fn main() {
                 .map_err(CliError::Store)
                 .and(result)
         }
-        Command::Feature { .. } | Command::State { .. } => unreachable!("answered above"),
+        Command::Feature { .. } | Command::State { .. } | Command::Session { .. } => {
+            unreachable!("answered above")
+        }
         Command::Status => match store.load() {
             Ok(Some(c)) => {
                 println!("{} store={}", c.summary(), store.name());

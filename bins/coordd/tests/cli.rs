@@ -8813,6 +8813,207 @@ async fn an_operator_activates_a_feature_in_a_running_domain() {
     }
 }
 
+/// An operator ends a session in a running domain with `coordctl session`
+/// (task-d157). The leader refuses to until every voter's build can read
+/// the command, and a follower always. Once the leader says `ok`, the
+/// session's next command changes nothing, through whichever voter it
+/// comes, its credential binds nowhere, and other sessions go on.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_operator_revokes_a_session_in_a_running_domain() {
+    let dir = workspace("revoke");
+    let cluster = three_voters(&dir);
+    for config in &cluster.configs {
+        assert_eq!(run(config, &["init"]).code, Some(0));
+    }
+    let running: Vec<Running> = cluster.configs.iter().map(|c| start(c)).collect();
+    for node in &running {
+        assert!(
+            node.waits_to_say("voters submittable=2 of 2"),
+            "{}",
+            node.said()
+        );
+    }
+    let ended = "72".repeat(16);
+    let victim = Caller::bind(&running[1], &cluster.ca, &cluster.ring, [0x72; 16]).await;
+    let other = Caller::bind(&running[0], &cluster.ca, &cluster.ring, [0x73; 16]).await;
+    let put = |caller: &Caller, sequence, value: &'static [u8]| {
+        let (connection, frame) = (caller.connection.clone(), caller.put(sequence, b"k", value));
+        async move { try_ask(&connection, &frame).await }
+    };
+    let established = |answer: &coord_types::wire_v1::Frame| {
+        matches!(
+            response_of(answer).outcome,
+            coord_types::wire_v1::OutcomeV1::Ok {
+                revision: Some(_),
+                ..
+            }
+        )
+    };
+    let answer = put(&victim, 1, b"1")
+        .await
+        .expect("asked")
+        .expect("answered");
+    assert!(established(&answer), "{:?}", response_of(&answer));
+
+    let revoke = format!("session revoke {ended}");
+    let refused = admin(&dir, 1, &revoke).await;
+    assert!(
+        !refused.ok && refused.text.contains("session-retirement is not active"),
+        "{}",
+        refused.text
+    );
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while !admin(&dir, 1, "feature activate session-retirement")
+        .await
+        .ok
+        || !admin(&dir, 1, "feature status")
+            .await
+            .text
+            .contains("active session-retirement")
+    {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "{}",
+            running[0].said()
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    }
+    let refused = admin(&dir, 2, &revoke).await;
+    assert!(
+        !refused.ok && refused.text.contains("does not lead"),
+        "{}",
+        refused.text
+    );
+    for (session, why) in [
+        ("72", "is not a session"),
+        (&"74".repeat(16), "there is no session"),
+    ] {
+        let refused = admin(&dir, 1, &format!("session revoke {session}")).await;
+        assert!(
+            !refused.ok && refused.text.contains(why),
+            "{}",
+            refused.text
+        );
+    }
+
+    let listed = admin(&dir, 1, "session list").await;
+    let (sessions, more) = coordctl::admin::session_page(&listed.text);
+    assert_eq!((sessions.len(), more), (2, None), "{}", listed.text);
+    assert!(sessions[0].starts_with(&format!("session {ended} principal ")));
+
+    // Every voter has the session before it ends, so one that doesn't
+    // list it later has applied the retirement.
+    let shows = async |n: u8, listed: bool| {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        loop {
+            let sessions = admin(&dir, n, "session list").await;
+            if sessions.ok && sessions.text.contains(&ended) == listed {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "voter {n}, listed {listed}: {}\n{}",
+                sessions.text,
+                running[usize::from(n) - 1].said()
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+    };
+    for n in 1..=3 {
+        shows(n, true).await;
+    }
+
+    // Asked twice at once and once more after: one retirement.
+    let (first, second) = tokio::join!(admin(&dir, 1, &revoke), admin(&dir, 1, &revoke));
+    for answer in [first, second, admin(&dir, 1, &revoke).await] {
+        assert!(answer.ok, "{}\n{}", answer.text, running[0].said());
+    }
+    // Refused, or the connection is closed: never established.
+    let after = put(&victim, 2, b"2").await;
+    if let Ok(Some(answer)) = &after {
+        assert!(!established(answer), "{:?}", response_of(answer));
+    }
+    let listed = admin(&dir, 1, "session list").await;
+    assert!(!listed.text.contains(&ended), "{}", listed.text);
+
+    // Its credential is still good for an hour, and every voter that has
+    // applied the retirement refuses it for good.
+    let token = service_token(&cluster.ring, [0x72; 16]);
+    let bind = coord_session::bind_frame(token.as_bytes()).expect("bind frame");
+    for (n, node) in (1u8..).zip(&running) {
+        shows(n, false).await;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        loop {
+            let (_endpoint, connection, _control, _recv) =
+                Caller::negotiated(node, &cluster.ca).await;
+            let answered = try_ask(&connection, &bind).await;
+            assert!(
+                !matches!(&answered, Ok(Some(_))),
+                "a revoked session was bound: {}",
+                node.said()
+            );
+            // An empty answer comes before the close that says why.
+            let why = tokio::time::timeout(Duration::from_secs(10), connection.closed()).await;
+            match &why {
+                Ok(quinn::ConnectionError::ApplicationClosed(close))
+                    if close.reason[..] == *coord_transport::BIND_REFUSED.as_bytes() =>
+                {
+                    break;
+                }
+                // A voter whose policy isn't fresh says so, and is asked again.
+                Ok(quinn::ConnectionError::ApplicationClosed(close))
+                    if close.reason[..] == *coord_transport::BIND_UNAVAILABLE.as_bytes()
+                        && std::time::Instant::now() < deadline =>
+                {
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                }
+                _ => panic!(
+                    "voter {n} never refused the credential: {why:?}\n{}",
+                    node.said()
+                ),
+            }
+        }
+    }
+
+    // No caller may order one itself, and no voter is even asked.
+    let mut logical = coord_types::logical_v1::LogicalRequest::new(
+        coord_types::ids::NamespaceId(REQUEST_NAMESPACE),
+        coord_types::logical_v1::CanonicalOperation::RetireSession {
+            session: other.session,
+        },
+    );
+    logical.canonicalize();
+    let own = coord_types::wire_v1::MessageV1::Request(
+        coord_types::wire_v1::RequestV1::new(other.invocation(1), &logical, 0, 0).expect("bounded"),
+    )
+    .encode()
+    .expect("bounded");
+    let answer = ask(&other.connection, &own).await.expect("answered");
+    assert!(
+        matches!(
+            response_of(&answer).outcome,
+            coord_types::wire_v1::OutcomeV1::Err {
+                code: coord_collector::codes::NOT_ADMITTED,
+                ..
+            }
+        ),
+        "{:?}",
+        response_of(&answer)
+    );
+
+    let written = put(&other, 1, b"3")
+        .await
+        .expect("asked")
+        .expect("answered");
+    assert!(established(&written), "{:?}", response_of(&written));
+    // Three writes were asked for, and the revoked session's second is not
+    // among those that ran.
+    let coord_types::wire_v1::OutcomeV1::Ok { revision, .. } = response_of(&written).outcome else {
+        unreachable!()
+    };
+    assert_eq!(revision.map(|r| r.get()), Some(2));
+}
+
 /// The survivors of a stopped leader elect one of themselves and go on
 /// serving; the old leader, started again, follows the new one; and what
 /// was established before is still there (task-d01).

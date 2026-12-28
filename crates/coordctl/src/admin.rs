@@ -1,7 +1,7 @@
-//! A node's admin socket (task-d99): `coordctl feature activate` and
-//! `coordctl feature status` reach a running voter through the Unix socket
-//! beside its state, `<state_directory>/admin.sock`. Local only, and only
-//! for whoever its permissions let in, which the node sets to its owner's.
+//! A node's admin socket (task-d99): `coordctl feature` and `coordctl
+//! session` reach a running voter through the Unix socket beside its state,
+//! `<state_directory>/admin.sock`. Local only, and only for whoever its
+//! permissions let in, which the node sets to its owner's.
 //!
 //! One request line, one answer: its first line is `ok` or `refused:` with
 //! the reason, and the rest is what the node said.
@@ -20,6 +20,17 @@ pub struct Answer {
     pub ok: bool,
     /// What it said: the reason it refused, or what it reports.
     pub text: String,
+}
+
+/// One page of `session list`'s answer: its sessions, and what the next
+/// page starts after if there is one.
+pub fn session_page(text: &str) -> (Vec<&str>, Option<&str>) {
+    let mut lines: Vec<&str> = text.lines().collect();
+    let more = lines.last().and_then(|last| last.strip_prefix("more "));
+    if more.is_some() {
+        lines.pop();
+    }
+    (lines, more)
 }
 
 /// Send `line` to the node at `socket` and read its answer.
