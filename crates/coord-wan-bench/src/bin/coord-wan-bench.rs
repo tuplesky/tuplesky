@@ -40,6 +40,10 @@ struct Cli {
     /// Operations measured.
     #[arg(long, default_value_t = 2000)]
     measured_ops: u64,
+    /// Stop offering after this many measured seconds; `--measured-ops`
+    /// still caps the run. Without it the operation count alone ends it.
+    #[arg(long)]
+    measured_seconds: Option<u64>,
     /// Callers, each with its own session and connection.
     #[arg(long, default_value_t = 8)]
     callers: u32,
@@ -85,6 +89,10 @@ struct Cli {
     /// Write the report here instead of standard output.
     #[arg(long)]
     out: Option<PathBuf>,
+    /// Also write when the measured window was open, on this host's clock,
+    /// and the service time over every kind of operation.
+    #[arg(long)]
+    window_out: Option<PathBuf>,
 }
 
 fn main() -> std::process::ExitCode {
@@ -131,6 +139,7 @@ fn drive() -> Result<(), Box<dyn std::error::Error>> {
         arrival_ns: cli.arrival_ns,
         warmup_ops: cli.warmup_ops,
         measured_ops: cli.measured_ops,
+        measured_for: cli.measured_seconds.map(Duration::from_secs),
         callers: cli.callers,
         deadline: Duration::from_millis(cli.deadline_ms),
         workload: Workload {
@@ -151,7 +160,10 @@ fn drive() -> Result<(), Box<dyn std::error::Error>> {
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?;
-    let report = runtime.block_on(run(&cli.dir, spec))?;
+    let (report, window) = runtime.block_on(run(&cli.dir, spec))?;
+    if let Some(path) = &cli.window_out {
+        std::fs::write(path, serde_json::to_string_pretty(&window)?)?;
+    }
     let rendered = serde_json::to_string_pretty(&report)?;
     match cli.out {
         Some(path) => std::fs::write(path, rendered)?,

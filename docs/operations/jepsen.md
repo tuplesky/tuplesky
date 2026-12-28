@@ -636,6 +636,11 @@ counts why watches ended before their time: `compacted`, `slowconsumer` (a
 start more than a queue behind, which resumes), `sourcelost`, or `lost` for
 a connection that broke. `:largest` is the most events one watch gave.
 
+A list may lack a member because a write of unknown outcome deleted it. The
+checker looks for revisions at which such writes explain what all the lists
+lack together. If that search ends at its limit, `:undecided` counts the
+lists that lack something, and the result is `:unknown`.
+
 It doesn't cover a watch's previous values (`prev_kv`), single-key watches,
 or a policy change under a watch.
 
@@ -669,6 +674,45 @@ session.
 
 It doesn't cover a session that rebinds with a newer credential, a change of
 policy, or a clock that is wrong: the containers share one clock.
+
+`workload: restore` (`jepsen.tuplesky.restore`, task-d159) goes through the
+[disaster-recovery runbook](disaster-recovery.md). The clients write and list
+the groups that `watch` uses. Halfway through, under the faults, one voter is
+killed, its store backed up with `coordd backup`, and the voter started
+again. After the barrier and the leadership transfer, every voter is killed
+for good. `coord-harness provision --restores` then makes a successor, a new
+cluster whose genesis names the backup, and `coordd restore` fills its voter
+on each of the same nodes. The clients read every old group on every voter,
+with its history from random revisions on, then write new groups.
+
+The backup names its recovery point, a revision. The successor must hold what
+the old cluster's history had at that revision, and nothing else:
+
+| Error | What it means |
+| --- | --- |
+| `:missing` | a list or a watch lacked a change at or below the recovery point |
+| `:kept` | an answer had a change from above it |
+| `:rewound` | the successor answered with a revision below it, or gave a new write one that isn't above it |
+| `:lease`, `:leased-keys` | the old cluster's lease was still there, or the keys that it held weren't as they were put |
+| `:not-restored`, `:panicked` | the restore failed or the successor didn't come up, or one of its voters panicked |
+
+The errors of `watch` apply too, to each cluster's history and to what the
+two say of one revision. The result is `:unknown` when no write is known to
+be in the backup, when the successor took no write, or when `:unasked` names
+what one of its voters never answered: some old group's list, its history up
+to the recovery point, or what became of the lease. So it is when lists are
+`:undecided`, as for `watch`. `:lost` counts the
+acknowledged writes above the recovery point, which every restore loses. Each
+successor voter's log is kept as `coordd-successor.log`.
+
+It doesn't cover a caller's retry across the restore, or an old cluster that
+is still running: the test stops it, as the runbook asks an operator to.
+
+No workload covers a change of membership or a voter's new key, because a
+running domain can do neither yet. They get one with the code: replacing a
+voter with task-d41, and rotating its key with task-m03. A leaf renewed under
+the same key (task-d02) is tested by `bins/coordd/tests/cli.rs` alone, since
+the harness gives a domain no issuer to renew at.
 
 #### The qualification manifest
 

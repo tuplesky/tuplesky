@@ -7,8 +7,10 @@ TLS and client certificates, on hosts of their own, in one availability zone
 domain meets or beats TLS etcd on the LAN; this asks the same on real hosts.
 
 **Status.** Built and dry-run; never run on AWS. The owner's ruling
-(2026-12-14) is to run it once, only after the LAN reading meets milestone 1,
-and only within a spend cap the owner sets.
+(2026-12-14) is to run it once, and only within a spend cap the owner sets.
+Since 2026-12-28 it also waits for milestone 2 ([etcd-parity.md](etcd-parity.md),
+#481). It still drives both systems with Jepsen's clients, whose etcd side kept
+18 to 38 of 120 clients busy on the LAN; #481 moves it to the light ones first.
 
 ## What a run is
 

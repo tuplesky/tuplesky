@@ -14,6 +14,7 @@ local authoring utilities excluded from the design package.
 | `kubernetes-certification.yml` | `workflow_dispatch`, weekly `schedule` | Storage-profile qualification through Kine; not part of `CI` |
 | `perf-lab.yml` | `workflow_dispatch`, a push to a perf-lab branch that changes it | Builds compared with each other and with TLS etcd under CPU, storage and network limits on Intel, AMD and arm64 runners ([etcd-lab.md](../operations/etcd-lab.md)); a diagnosis, not part of `CI` |
 | `jepsen.yml` | `workflow_dispatch`, weekly `schedule`, `pull_request` touching the Jepsen harness | Jepsen test in a Docker cluster on the runner, through `coord-jepsen`, and an etcd baseline on a second runner ([jepsen.md](../operations/jepsen.md)); not part of `CI` |
+| `etcd-parity.yml` | `workflow_dispatch`, `pull_request` touching the comparison | TupleSky against TLS etcd with the clients on their own CPU ([etcd-parity.md](../operations/etcd-parity.md)); not part of `CI` |
 
 All actions are pinned to commit SHAs. Pull requests run with `contents: read`,
 no secrets and `persist-credentials: false`; `pull_request_target` is not

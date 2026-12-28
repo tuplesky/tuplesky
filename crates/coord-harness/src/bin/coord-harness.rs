@@ -115,6 +115,13 @@ struct Provisioning {
     /// control, never the default (`COORD_HARNESS_FEATURELESS_GENESIS=true`).
     #[arg(long)]
     featureless_genesis: bool,
+    /// Provision the successor of the cluster that this backup directory
+    /// was taken from: a new cluster whose genesis names the backup. Each
+    /// voter's store is then made with
+    /// `coordd restore --dir BACKUP --fencing fencing.json`, never `init`,
+    /// once the old cluster is stopped.
+    #[arg(long, value_name = "BACKUP")]
+    restores: Option<PathBuf>,
 }
 
 /// A `COORD_HARNESS_*` variable: `None` when unset or empty, refused
@@ -371,6 +378,7 @@ fn provision(
         max_admitted_per_second,
         state_cache_bytes,
         featureless_genesis,
+        restores: provisioning.restores,
         listen_any: provisioning.listen_any,
         edge_host: provisioning.edge_host,
         issuer_listen: provisioning.issuer_listen,
