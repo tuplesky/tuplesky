@@ -104,7 +104,8 @@ pub struct Flight<W> {
     /// The position of its last command.
     position: ExecutionPosition,
     batches: Batches,
-    /// Every application in this closed group had its final release.
+    /// Every application in this group had its final release, and none
+    /// changed authorization.
     released: bool,
     /// What the applier keeps of it.
     pub work: W,
@@ -241,6 +242,7 @@ impl<W> Flights<W> {
         requires self.inv(),
         ensures
             r.0 == journaled(self@, number(committed), 0),
+            r.0 <= self@.len(),
             number(r.1) == reached(self@, number(committed), r.0 as int),
     ))]
     pub fn journaled(
@@ -281,32 +283,31 @@ impl<W> Flights<W> {
         (i, through)
     }
 
-    /// Only for a confirmed current read. Stop at the first gap, even if
+    /// For a confirmed read and its output authorization. Stop at the first gap, even if
     /// later groups have already been released. A release is never used
     /// as evidence of persistence by `journaled`.
     #[cfg_attr(verus_keep_ghost, verus_spec(r =>
         requires self.inv(),
         ensures
-            r.0 == readable(self@, number(committed), 0),
+            r.0 == readable(self@, number(committed)),
             number(r.1) == reached(self@, number(committed), r.0 as int),
             r.0 <= self@.len(),
-            forall|i: int| 0 <= i < r.0 ==> eligible(#[trigger] self@[i], number(committed)),
+            forall|i: int| journaled(self@, number(committed), 0) <= i < r.0 ==> (#[trigger] self@[i]).released,
     ))]
     pub fn readable(
         &self,
         committed: Option<ExecutionPosition>,
     ) -> (usize, Option<ExecutionPosition>) {
-        let mut through = committed;
-        let mut n = 0;
+        let (mut n, mut through) = self.journaled(committed);
         #[cfg_attr(verus_keep_ghost, verus_spec(
             invariant
                 self.inv(),
-                n <= self@.len(),
-                readable(self@, number(committed), n as int) == readable(self@, number(committed), 0),
+                0 <= journaled(self@, number(committed), 0) <= n <= self@.len(),
+                released_end(self@, n as int) == readable(self@, number(committed)),
                 number(through) == reached(self@, number(committed), n as int),
-                forall|i: int| 0 <= i < n ==> eligible(#[trigger] self@[i], number(committed)),
+                forall|i: int| journaled(self@, number(committed), 0) <= i < n ==> (#[trigger] self@[i]).released,
             ensures
-                n == readable(self@, number(committed), 0),
+                n == readable(self@, number(committed)),
             decreases self@.len() - n,
         ))]
         while n < self.flights.len() {
@@ -315,7 +316,7 @@ impl<W> Flights<W> {
             proof! {
                 assert(self@[n as int] == group@);
             }
-            if !(group.released || landed(committed, group.position) || group.batches.journaled()) {
+            if !group.released {
                 break;
             }
             if !landed(through, group.position) {

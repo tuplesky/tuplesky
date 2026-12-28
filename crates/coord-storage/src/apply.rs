@@ -312,8 +312,8 @@ type PlanningView<'a, P> =
     GatedView<RecoveryCut<PlanningSnapshot<'a, Snapshot<P>>, LayeredOverlay>>;
 
 /// What a read held at the barrier is planned against
-/// ([`Applier::read_view`]): the projection's snapshot, with the rows of
-/// the journaled groups in flight above it laid over it.
+/// ([`Applier::released_read_view`]): the projection snapshot with
+/// the eligible prefix of groups in flight laid over it.
 pub type ReadView<P> = GatedView<RecoveryCut<Snapshot<P>, LayeredOverlay>>;
 
 /// The snapshot under a command's plan: its own outside a group, or the
@@ -831,7 +831,7 @@ impl<P: Persistence> Applier<P> {
         self.inflight.journaled(self.committed).1
     }
 
-    /// The journal-backed view used for policy decisions (#185,
+    /// The journal-backed view without early execution releases (#185,
     /// lead 17:43), at the execution position it reaches: the
     /// projection's snapshot, with the rows of the groups in flight above
     /// its frontier laid over it, oldest first, as far as every batch of
@@ -883,12 +883,12 @@ impl<P: Persistence> Applier<P> {
         );
     }
 
-    /// For a confirmed leader read only. Also admit the contiguous prefix
-    /// of closed groups already disclosed under release at execution.
-    /// This uses exactly the overlay order and gates of [`Self::read_view`].
-    /// A lost batch refuses both views. Watches, durable accounting and
-    /// local authorization fences must never use this extra visibility.
-    pub fn leader_read_view(&self) -> Result<ReadView<P>, ApplyError> {
+    /// For a confirmed leader read and its output gate. Extend the
+    /// journaled prefix only over closed groups whose every application
+    /// has a final execution release and leaves authorization unchanged.
+    /// A lost batch refuses both views. Watches and durable accounting
+    /// never use this extra visibility.
+    pub fn released_read_view(&self) -> Result<ReadView<P>, ApplyError> {
         self.read_overlay(true)
     }
 
@@ -1052,7 +1052,7 @@ impl<P: Persistence> Applier<P> {
         }
         // Before the plan lands, so that whatever its outcome no context
         // read before a write of its rows is used after it.
-        self.authorizations.get_mut().landing(&plan.mutations);
+        let changes_policy = self.authorizations.get_mut().landing(&plan.mutations);
         if self.group.is_none() {
             let others = self.sharing.then_some(&mut self.foreign);
             return Ok(Landed::Outcome(land_prepared_sharing(
@@ -1081,7 +1081,9 @@ impl<P: Persistence> Applier<P> {
                     let group = self.group.as_mut().expect("checked above");
                     Arc::make_mut(&mut group.own).extend(&updates);
                     group.batches.submit(barrier);
-                    group.coverage = group.coverage.submit();
+                    // The output gate can use the same prefix as the read
+                    // without ever granting from an unjournaled policy.
+                    group.coverage = group.coverage.submit(changes_policy);
                     group.last = Some(pending);
                     ApplyOutcome::Applied(Vec::new())
                 }

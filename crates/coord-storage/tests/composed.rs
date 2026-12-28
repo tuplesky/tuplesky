@@ -1289,7 +1289,7 @@ fn an_applier_that_lost_a_group_refuses_to_be_used() {
     refused(applier.settle().map(drop));
     refused(applier.drain().map(drop));
     refused(applier.read_view().map(drop));
-    refused(applier.leader_read_view().map(drop));
+    refused(applier.released_read_view().map(drop));
     let (command, record) = &commands[0];
     refused(applier.apply(*command, record).map(drop));
 }
@@ -1361,7 +1361,7 @@ fn a_final_release_covers_its_own_application_and_no_other() {
         assert_eq!(applier.readable_through(), Some(expected), "{fault}");
         assert_eq!(
             applier
-                .leader_read_view()
+                .released_read_view()
                 .unwrap()
                 .meta()
                 .frontier

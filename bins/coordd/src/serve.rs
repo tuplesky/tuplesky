@@ -7679,7 +7679,8 @@ impl<S: PolicySource> PolicySource for Fresh<S> {
 }
 
 /// Barriers over the view a read is served from (#281): the projection's
-/// snapshot with the journaled groups still in flight laid over it.
+/// snapshot with journaled groups and any subsequent fully released
+/// groups that leave authorization unchanged laid over it.
 ///
 /// A read's output is reauthorized at a position no older than the one it
 /// was read at. So a session created in a group the projection hasn't
@@ -7699,7 +7700,7 @@ impl<P: Persistence> PolicySource for ReadViewPolicy<'_, P> {
     ) -> Result<AuthorizationBarrier, PolicyError> {
         let view = self
             .applier
-            .read_view()
+            .released_read_view()
             .map_err(|_| PolicyError::Unavailable)?;
         ViewPolicySource {
             view: &view,
