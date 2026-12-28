@@ -995,6 +995,24 @@ new = "                if false {\n"
 fails = ["ballot::BallotState::seal_with"]
 
 [[mutant]]
+name = "seal-of-another-configuration"
+what = "a replica seals for a transition from a configuration it is not in"
+crate = "coord-consensus"
+file = "ballot.rs"
+old = "        if transition.from != self.identity.epoch {\n"
+new = "        if false {\n"
+fails = ["ballot::BallotState::seal_with"]
+
+[[mutant]]
+name = "seal-row-of-another-barrier"
+what = "a seal row's completion is looked up under a barrier it does not wait on"
+crate = "coord-consensus"
+file = "ballot.rs"
+old = "            if self.sealing[i].0 == barrier {\n"
+new = "            if self.sealing[i].0 != barrier {\n"
+fails = ["ballot::BallotState::seal_row"]
+
+[[mutant]]
 name = "seal-at-two-cuts"
 what = "a seal asked for again is written with the promise of now"
 crate = "coord-consensus"
@@ -4081,6 +4099,35 @@ old = """
             }
 """
 new = "            HeadState::Pending(_) => {}\n"
+fails = ["head::StreamHead::reserve"]
+
+[[mutant]]
+name = "head-pending-after-a-failure"
+what = "a batch that failed for certain is still outstanding, and its stream takes no other"
+crate = "coord-journal-api"
+file = "head.rs"
+old = """
+        let p = self.take_pending(barrier)?;
+        self.state = HeadState::Idle;
+        Ok(p)
+"""
+new = """
+        let p = self.take_pending(barrier)?;
+        Ok(p)
+"""
+fails = ["head::StreamHead::fail_definite"]
+
+[[mutant]]
+name = "head-sequence-wraps"
+what = "a batch past the last sequence there is wraps around"
+crate = "coord-journal-api"
+file = "head.rs"
+old = """
+        let Some(last) = first.get().checked_add(u64::from(records.get()) - 1) else {
+            return Err(HeadError::Overflow);
+        };
+"""
+new = "        let last = first.get().wrapping_add(u64::from(records.get()) - 1);\n"
 fails = ["head::StreamHead::reserve"]
 
 [[mutant]]

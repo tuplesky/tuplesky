@@ -506,66 +506,6 @@ mod tests {
         StreamHead::open(StorageStreamId::FIRST, seq(10))
     }
 
-    #[test]
-    fn one_outstanding_batch_per_stream() {
-        let mut h = head();
-        let p = h.reserve(barrier(1), NonZeroU32::new(3).unwrap()).unwrap();
-        assert_eq!((p.first, p.last), (seq(11), seq(13)));
-        assert_eq!(
-            h.reserve(barrier(2), NonZeroU32::new(1).unwrap()),
-            Err(HeadError::BatchOutstanding {
-                barrier: barrier(1)
-            })
-        );
-        assert_eq!(
-            h.complete_durable(barrier(2)),
-            Err(HeadError::NotOutstanding)
-        );
-        h.complete_durable(barrier(1)).unwrap();
-        assert_eq!(h.durable(), seq(13));
-        assert_eq!(h.next_seq(), Ok(seq(14)));
-    }
-
-    #[test]
-    fn definite_failure_releases_without_advancing() {
-        let mut h = head();
-        h.reserve(barrier(1), NonZeroU32::new(2).unwrap()).unwrap();
-        h.fail_definite(barrier(1)).unwrap();
-        assert_eq!(h.durable(), seq(10));
-        let p = h.reserve(barrier(2), NonZeroU32::new(1).unwrap()).unwrap();
-        assert_eq!(p.first, seq(11));
-    }
-
-    #[test]
-    fn indeterminate_failure_blocks_until_reconciled() {
-        let mut h = head();
-        h.reserve(barrier(1), NonZeroU32::new(2).unwrap()).unwrap();
-        h.fail_indeterminate(barrier(1)).unwrap();
-        assert_eq!(
-            h.reserve(barrier(2), NonZeroU32::new(1).unwrap()),
-            Err(HeadError::Uncertain {
-                barrier: barrier(1)
-            })
-        );
-        assert_eq!(
-            h.reconcile(seq(11)),
-            Err(HeadError::PartialBatch { recovered: seq(11) })
-        );
-        assert_eq!(
-            h.reconcile(seq(20)),
-            Err(HeadError::HeadMismatch { recovered: seq(20) })
-        );
-        let mut absent = h;
-        assert!(matches!(
-            absent.reconcile(seq(10)),
-            Ok(Reconciled::Absent(_))
-        ));
-        assert_eq!(absent.durable(), seq(10));
-        assert!(matches!(h.reconcile(seq(12)), Ok(Reconciled::Present(_))));
-        assert_eq!(h.durable(), seq(12));
-        assert_eq!(h.reconcile(seq(12)), Err(HeadError::NotUncertain));
-    }
-
     /// A completion that arrives after `reconcile` settled its batch is
     /// refused, and moves nothing: the batch is no longer outstanding,
     /// whichever way it was settled (Section 17.16.2: never an old
@@ -587,21 +527,5 @@ mod tests {
             assert_eq!(h.durable(), durable, "a late completion moves nothing");
             assert_eq!(h.state(), HeadState::Idle);
         }
-    }
-
-    #[test]
-    fn sequences_never_wrap() {
-        let mut h = StreamHead::open(StorageStreamId::FIRST, LocalJournalSeq::MAX);
-        assert_eq!(h.next_seq(), Err(HeadError::Overflow));
-        assert_eq!(
-            h.reserve(barrier(1), NonZeroU32::new(1).unwrap()),
-            Err(HeadError::Overflow)
-        );
-        let mut near = StreamHead::open(StorageStreamId::FIRST, seq(u64::MAX - 1));
-        assert_eq!(
-            near.reserve(barrier(1), NonZeroU32::new(2).unwrap()),
-            Err(HeadError::Overflow)
-        );
-        assert_eq!(near.state(), HeadState::Idle);
     }
 }
