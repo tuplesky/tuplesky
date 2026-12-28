@@ -3,6 +3,25 @@
 What an operator should know about a build before running it. The
 newest entry comes first.
 
+## After alpha.2: a voter that cannot catch up is marked for replacement
+
+When a voter's catch-up reserve runs its 10 minutes and the voter is
+still behind, the leader marks it for replacement (task-d173, #390).
+
+- **Seeing it.** The leader logs `replace: voter ...` once a minute for
+  each marked voter, with how far behind it is; the metrics line's cost
+  counts them (`replace_marked`); and
+  `coordctl catch-up --socket <state_directory>/admin.sock status`, asked
+  of the leader, prints the reserve's rate, the voters lagging and the
+  voters marked, each with its lag.
+- **What to do.** Restart that voter on faster hardware or a better link,
+  keeping its store and its identity. Do not wipe its store: a voter
+  whose store is lost cannot come back as itself. Replacing a voter with
+  a new one is not in this release.
+- **When it goes.** The mark goes once the voter catches up. It lives at
+  the leader only: after a change of leader, the new leader marks the
+  voter again once its own reserve runs out.
+
 ## After alpha.2: the domain slows while a voter catches up
 
 A leader now slows the domain while a voter that reaches it lags, so the

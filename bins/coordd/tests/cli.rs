@@ -8792,6 +8792,24 @@ async fn an_operator_activates_a_feature_in_a_running_domain() {
         "the restarted voter's release switch is off:\n{}",
         mine.text
     );
+    // `coordctl catch-up status` (task-d173): every voter answers, and
+    // the leader's reserve holds nothing on a domain in step.
+    let mut leaders = 0;
+    for n in 1..=3u8 {
+        let status = admin(&dir, n, "catch-up status").await;
+        assert!(status.ok, "voter {n}: {}", status.text);
+        if status.text.starts_with("reserve ") {
+            leaders += 1;
+            assert_eq!(status.text.trim(), "reserve none", "voter {n}");
+        } else {
+            assert!(
+                status.text.contains("ask the leader"),
+                "voter {n}: {}",
+                status.text
+            );
+        }
+    }
+    assert!(leaders <= 1, "{leaders} voters lead");
     // The restart may have moved leadership: the leader's view is the
     // domain's, wherever it is now.
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
