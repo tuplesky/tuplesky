@@ -100,8 +100,11 @@ struct Track {
     last: (Instant, u64),
     /// Since when it has been behind, and the leader's proposals then.
     behind: Option<(Instant, u64)>,
-    /// Commands a second it executed while behind, smoothed.
-    catch_up: Option<f64>,
+    /// What it executed while behind and over how long, each smoothed
+    /// with the same weights: their quotient is its catch-up rate. Kept
+    /// apart so two reports a moment apart weigh as the moment they
+    /// cover, not as a quarter of the rate (#476 review).
+    catch_up: Option<(f64, f64)>,
     /// When its reserve started, if one runs.
     reserve: Option<Instant>,
     /// Its reserve ran out; none again until it closes its lag.
@@ -268,8 +271,10 @@ impl CatchUpReserve {
         };
         let elapsed = now.saturating_duration_since(at).as_secs_f64();
         if elapsed > 0.0 {
-            let rate = executed.saturating_sub(was) as f64 / elapsed;
-            t.catch_up = Some(t.catch_up.map_or(rate, |r| 0.75 * r + 0.25 * rate));
+            let done = executed.saturating_sub(was) as f64;
+            t.catch_up = Some(t.catch_up.map_or((done, elapsed), |(d, e)| {
+                (0.75 * d + 0.25 * done, 0.75 * e + 0.25 * elapsed)
+            }));
         }
         if t.expired {
             return None;
@@ -306,7 +311,8 @@ impl CatchUpReserve {
             .filter_map(|t| {
                 let otherwise = base.map(f64::from).or(t.measured).unwrap_or(0.0);
                 let floor = otherwise * f64::from(limits.floor) / 100.0;
-                let share = t.catch_up.unwrap_or(0.0) * f64::from(limits.share) / 100.0;
+                let catch_up = t.catch_up.map_or(0.0, |(done, over)| done / over);
+                let share = catch_up * f64::from(limits.share) / 100.0;
                 let mut rate = share.max(floor);
                 if let Some(base) = base {
                     rate = rate.min(f64::from(base));

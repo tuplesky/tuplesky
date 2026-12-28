@@ -559,11 +559,11 @@ fn a_lagging_voter_slows_the_leader_until_it_is_back() {
         vec![ReserveChange::Closed { voter: r(1) }]
     );
     assert_eq!(voter.reserve_reading(at(35)).0, None);
-    // Behind again under a new reserve, then silent: the reading lifts
-    // by the leader's clock with no report or submission (#476 review),
-    // and the tick forgets the voter.
+    // Another voter behind under a new reserve, then silent: the reading
+    // lifts by the leader's clock with no report or submission (#476
+    // review), and the tick forgets the voter.
     for s in (40..=70).step_by(5) {
-        voter.on_progress(&report(ballot(), r(1), 0), at(s));
+        voter.on_progress(&report(ballot(), r(2), 0), at(s));
     }
     assert_eq!(voter.reserve_reading(at(70)).0, Some(10));
     assert_eq!(voter.reserve_reading(at(81)).0, None, "no report for 11 s");
