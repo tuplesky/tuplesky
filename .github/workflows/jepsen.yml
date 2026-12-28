@@ -229,7 +229,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -eu
-          for id in 161649073328 161650066536; do
+          for id in 161649103985; do
             gh api --allow-escape-sequences "repos/$GITHUB_REPOSITORY/actions/jobs/$id/logs" > "$RUNNER_TEMP/$id.txt"
             echo "Run $id"
             python3 - "$RUNNER_TEMP/$id.txt" <<'PY'
