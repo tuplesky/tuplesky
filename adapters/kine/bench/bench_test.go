@@ -246,7 +246,8 @@ func TestAMeasuredTimeEndsTheRunBeforeItsCap(t *testing.T) {
 		MeasuredFor: 100 * time.Millisecond, Deadline: time.Second,
 		Workload: Workload{Prefix: "/", Keyspace: 4, HotKeys: 1, ValueBytes: 1, Mix: Mix{Put: 1}},
 	}
-	report, err := Run(context.Background(), countingArm{}, spec)
+	before := time.Now().UnixNano()
+	report, window, err := Run(context.Background(), countingArm{}, spec)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -256,13 +257,40 @@ func TestAMeasuredTimeEndsTheRunBeforeItsCap(t *testing.T) {
 	if report.Achieved.Completed == 0 || report.Achieved.Completed != report.Achieved.Offered {
 		t.Fatalf("completed %d of %d offered", report.Achieved.Completed, report.Achieved.Offered)
 	}
+	if window.ClosedUnixNs-window.OpenedUnixNs != int64(report.Achieved.WallNs) ||
+		window.OpenedUnixNs < before || window.ClosedUnixNs > time.Now().UnixNano() {
+		t.Fatalf("the window is %+v of a run of %d ns", window, report.Achieved.WallNs)
+	}
+	if window.Service.Count != report.Achieved.Completed {
+		t.Fatalf("%d service times for %d operations", window.Service.Count, report.Achieved.Completed)
+	}
 	spec.MeasuredFor, spec.MeasuredOps = 0, 20
-	report, err = Run(context.Background(), countingArm{}, spec)
+	report, _, err = Run(context.Background(), countingArm{}, spec)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if report.Achieved.Completed != 20 {
 		t.Fatalf("a run of 20 operations completed %d", report.Achieved.Completed)
+	}
+}
+
+// An open loop whose next arrival lies past the window neither waits for it
+// nor ends early: the window is as long as it was asked to be.
+func TestAnArrivalPastTheWindowIsNotWaitedFor(t *testing.T) {
+	started := time.Now()
+	report, _, err := Run(context.Background(), countingArm{}, Spec{
+		Durability: "none", MeasuredOps: 2, Callers: 1, ArrivalNs: uint64(time.Minute),
+		MeasuredFor: 100 * time.Millisecond, Deadline: time.Second,
+		Workload: Workload{Prefix: "/", Keyspace: 4, HotKeys: 1, ValueBytes: 1, Mix: Mix{Put: 1}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if elapsed := time.Since(started); elapsed > 30*time.Second {
+		t.Fatalf("the run took %s", elapsed)
+	}
+	if wall := time.Duration(report.Achieved.WallNs); wall != 100*time.Millisecond || report.Achieved.Offered != 1 {
+		t.Fatalf("offered %d over %s", report.Achieved.Offered, wall)
 	}
 }
 

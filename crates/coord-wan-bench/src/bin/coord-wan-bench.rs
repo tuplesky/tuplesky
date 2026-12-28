@@ -89,6 +89,10 @@ struct Cli {
     /// Write the report here instead of standard output.
     #[arg(long)]
     out: Option<PathBuf>,
+    /// Also write when the measured window was open, on this host's clock,
+    /// and the service time over every kind of operation.
+    #[arg(long)]
+    window_out: Option<PathBuf>,
 }
 
 fn main() -> std::process::ExitCode {
@@ -156,7 +160,10 @@ fn drive() -> Result<(), Box<dyn std::error::Error>> {
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?;
-    let report = runtime.block_on(run(&cli.dir, spec))?;
+    let (report, window) = runtime.block_on(run(&cli.dir, spec))?;
+    if let Some(path) = &cli.window_out {
+        std::fs::write(path, serde_json::to_string_pretty(&window)?)?;
+    }
     let rendered = serde_json::to_string_pretty(&report)?;
     match cli.out {
         Some(path) => std::fs::write(path, rendered)?,

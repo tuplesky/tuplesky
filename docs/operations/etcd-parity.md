@@ -39,10 +39,17 @@ Every run has a fresh cluster and a warm-up that isn't measured. A pair is one
 run of each side. Which side goes first alternates, so a runner that speeds up
 or slows down over the job moves both.
 
-A run counts only if every operation completed, at least 90% of the callers
-were busy on average, the client's CPU was under 90% busy, the window lasted,
-and no server died. A run that doesn't count makes the job red and leaves the
-reading without a verdict. A low ratio never does.
+A run counts only if every operation offered completed, at least 90% of the
+callers were busy on average, the client's CPU was under 90% busy, the window
+lasted, and no server died. CPU is read between the times the client itself
+opened and closed its window, so neither the warm-up nor its reporting is in
+it. p50 and p99 are over every operation of a run, whatever its kind.
+
+A run that doesn't count, or left no record, makes the job red and leaves the
+reading without a verdict. A low ratio never does. Only a plan that covers all
+the milestone asks for gets a verdict: both loads at 1, 30 and 120 callers,
+three pairs, 60 s, `replay`, on a disk. Anything less shows its ratios and says
+what it lacks.
 
 ## Running it
 

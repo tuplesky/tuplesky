@@ -81,6 +81,7 @@ func run() error {
 	scanLimit := flag.Int64("scan-limit", 64, "rows a scan asks for")
 	observe := flag.Bool("observe-events", true, "watch beside the callers and report event delay separately from acknowledgement")
 	out := flag.String("out", "", "where to write the report")
+	windowOut := flag.String("window-out", "", "also write when the measured window was open, on this host's clock, and the service time over every kind of operation")
 	flag.Parse()
 
 	var h harness
@@ -157,7 +158,7 @@ func run() error {
 	if *arm == "etcd" {
 		endpoint, voters = *endpoints, len(members)
 	}
-	report, err := bench.Run(context.Background(), driven, bench.Spec{
+	report, window, err := bench.Run(context.Background(), driven, bench.Spec{
 		Label:      name,
 		Seed:       *seed,
 		Durability: *durability,
@@ -185,6 +186,15 @@ func run() error {
 	})
 	if err != nil {
 		return err
+	}
+	if *windowOut != "" {
+		encoded, err := json.MarshalIndent(window, "", "  ")
+		if err != nil {
+			return err
+		}
+		if err := os.WriteFile(*windowOut, append(encoded, '\n'), 0o600); err != nil {
+			return err
+		}
 	}
 	encoded, err := json.MarshalIndent(report, "", "  ")
 	if err != nil {

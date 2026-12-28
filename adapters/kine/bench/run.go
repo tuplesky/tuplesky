@@ -103,16 +103,40 @@ type sample struct {
 	answer   Answer
 }
 
-// Run drives one arm and reports what happened.
-func Run(ctx context.Context, arm Arm, spec Spec) (*RunV1, error) {
+// Window is when a run's measured window was open, and every measured
+// operation's service time in one distribution. It is written beside the
+// report, whose shape is frozen, for a reader that joins the run with what it
+// sampled on this host meanwhile. `coord-wan-bench` writes the same.
+type Window struct {
+	// OpenedUnixNs is when it opened, on this host's clock.
+	OpenedUnixNs int64 `json:"opened_unix_ns"`
+	// ClosedUnixNs is when it closed, the report's wall_ns later.
+	ClosedUnixNs int64 `json:"closed_unix_ns"`
+	// Service is sent to answered, over every kind of operation.
+	Service *Percentiles `json:"service"`
+}
+
+// admit is when to stop waiting for an arrival, and whether it is still
+// offered. One scheduled at or past the time the window closes is not, and is
+// not waited for beyond that. A zero closing time closes nothing: the
+// operation count alone ends the run.
+func admit(scheduled, closes time.Time) (time.Time, bool) {
+	if closes.IsZero() || scheduled.Before(closes) {
+		return scheduled, true
+	}
+	return closes, false
+}
+
+// Run drives one arm and reports what happened, and when.
+func Run(ctx context.Context, arm Arm, spec Spec) (*RunV1, *Window, error) {
 	if spec.Durability == "" {
-		return nil, errors.New("a run has no headline without a named durability; pass -durability")
+		return nil, nil, errors.New("a run has no headline without a named durability; pass -durability")
 	}
 	if spec.MeasuredOps == 0 {
-		return nil, errors.New("a run measures at least one operation")
+		return nil, nil, errors.New("a run measures at least one operation")
 	}
 	if spec.Callers <= 0 {
-		return nil, errors.New("a run needs at least one caller")
+		return nil, nil, errors.New("a run needs at least one caller")
 	}
 
 	callers := make([]Caller, 0, spec.Callers)
@@ -124,7 +148,7 @@ func Run(ctx context.Context, arm Arm, spec Spec) (*RunV1, error) {
 	for i := 0; i < spec.Callers; i++ {
 		caller, err := arm.Caller(i)
 		if err != nil {
-			return nil, fmt.Errorf("caller %d: %w", i, err)
+			return nil, nil, fmt.Errorf("caller %d: %w", i, err)
 		}
 		callers = append(callers, caller)
 	}
@@ -133,7 +157,7 @@ func Run(ctx context.Context, arm Arm, spec Spec) (*RunV1, error) {
 	if spec.ObserveEvents {
 		w, err := arm.Watch(ctx, spec.Workload.Prefix)
 		if err != nil {
-			return nil, fmt.Errorf("watch: %w", err)
+			return nil, nil, fmt.Errorf("watch: %w", err)
 		}
 		watcher = w
 		defer watcher.Close()
@@ -181,6 +205,8 @@ func Run(ctx context.Context, arm Arm, spec Spec) (*RunV1, error) {
 	startedAt := origin.Unix()
 	measuredStart := origin
 	var offered uint64
+	// When the time limit closed the window, if it did.
+	var closedByTime time.Time
 
 	go func() {
 		for index := uint64(0); index < total; index++ {
@@ -188,12 +214,19 @@ func Run(ctx context.Context, arm Arm, spec Spec) (*RunV1, error) {
 			scheduled := time.Now()
 			if openLoop {
 				scheduled = origin.Add(time.Duration(spec.ArrivalNs * index))
-				if wait := time.Until(scheduled); wait > 0 {
-					time.Sleep(wait)
-				}
 			}
-			if measured && offered > 0 && spec.MeasuredFor > 0 &&
-				scheduled.Sub(measuredStart) >= spec.MeasuredFor {
+			// The first measured arrival opens the window, so it is
+			// always offered.
+			var closes time.Time
+			if offered > 0 && spec.MeasuredFor > 0 {
+				closes = measuredStart.Add(spec.MeasuredFor)
+			}
+			until, offer := admit(scheduled, closes)
+			if openLoop {
+				time.Sleep(time.Until(until))
+			}
+			if !offer {
+				closedByTime = closes
 				break
 			}
 			if measured && offered == 0 {
@@ -222,6 +255,7 @@ func Run(ctx context.Context, arm Arm, spec Spec) (*RunV1, error) {
 		paths[kind] = &pathAcc{refusals: map[string]uint64{}}
 	}
 	var completed, refused, unknown uint64
+	var service Samples
 	writes := map[int64]time.Time{}
 	measuredEnd := origin
 	for s := range samples {
@@ -233,6 +267,7 @@ func Run(ctx context.Context, arm Arm, spec Spec) (*RunV1, error) {
 			continue
 		}
 		acc.samples++
+		service.Add(s.service)
 		acc.queue.Add(s.queue)
 		acc.service.Add(s.service)
 		acc.whole.Add(s.whole)
@@ -253,6 +288,11 @@ func Run(ctx context.Context, arm Arm, spec Spec) (*RunV1, error) {
 		}
 	}
 
+	// A window that its time limit closed lasted that long, or until the
+	// last of its work was answered.
+	if closedByTime.After(measuredEnd) {
+		measuredEnd = closedByTime
+	}
 	wall := measuredEnd.Sub(measuredStart)
 	if wall <= 0 {
 		wall = time.Nanosecond
@@ -309,7 +349,12 @@ func Run(ctx context.Context, arm Arm, spec Spec) (*RunV1, error) {
 		}
 	}
 	report.Events = observedEvents(watcher, writes)
-	return report, nil
+	window := &Window{
+		OpenedUnixNs: measuredStart.UnixNano(),
+		ClosedUnixNs: measuredStart.Add(wall).UnixNano(),
+		Service:      service.Percentiles().Observed,
+	}
+	return report, window, nil
 }
 
 // observedEvents joins the writes this run acknowledged with the events

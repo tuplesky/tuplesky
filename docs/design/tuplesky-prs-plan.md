@@ -3808,12 +3808,12 @@ A run is `qualified` when its test and its barrier passed, no voter stopped on a
 **Why (#481).** Milestone 1 was read from Jepsen's register test, whose clients share the servers' CPUs. etcd's client there kept 18 to 38 of 120 callers busy, so etcd ran at 1,300 to 2,700 completed operations a second, where it batches little. With one light client for both sides on a CPU of its own, etcd completed 1.5 to 2.4 times as many operations as `main` `af5c0536` in short local runs. The owner set milestone 2 on that comparison (December 28): match TLS etcd, with a checkpoint at 0.75x, before any paid benchmark.
 
 **Implement.**
-- **One shape of load for both.** `kine-bench -arm etcd` drives etcd itself with `coord-wan-bench`'s operations: an unconditional put, a linearizable read, and the contended transaction that writes on both branches. The edge arm can't stand in, since its writes carry a revision the caller read. Both benches take a measured time (`--measured-seconds`), so a faster side isn't measured for less of it.
+- **One shape of load for both.** `kine-bench -arm etcd` drives etcd itself with `coord-wan-bench`'s operations: an unconditional put, a linearizable read, and the contended transaction that writes on both branches. The edge arm can't stand in, since its writes carry a revision the caller read. Both benches take a measured time (`--measured-seconds`), so a faster side isn't measured for less of it, and write when their window was open beside the frozen report (`--window-out`).
 - **The comparison.** `scripts/ci/etcd_parity.py`: five members on three CPUs, the client on the fourth, a fresh cluster a run, pairs that alternate which side goes first, and a summary with each cell's ratio, latency and servers' CPU per operation.
-- **What counts.** A run with an operation that didn't complete, callers idle, a client CPU at its limit, a short window or a lost server doesn't count and turns the job red. A ratio never does.
+- **What counts.** A run with an operation that didn't complete, callers idle, a client CPU at its limit, a short window or a lost server doesn't count and turns the job red. A ratio never does, and only a plan that covers all the milestone asks for gets a verdict.
 - **The workflow.** `etcd-parity`, dispatched for a reading; short on a pull request that touches it.
 
-**Acceptance:** the reducer's tests (both benches' reports read alike, the window without the warm-up, each rule alone, the verdict's states, ratios taken pair by pair), the etcd arm's shapes and its callers' spread, and a run ended by its time in both benches. A dispatched reading on two CPU models recorded in #481.
+**Acceptance:** the reducer's tests (both benches' reports read alike, the window without the warm-up or the client's reporting, each rule alone, the verdict's states, none for a short plan or a missing pair, ratios taken pair by pair), the etcd arm's shapes and its callers' spread, and a run ended by its time in both benches. A dispatched reading on two CPU models recorded in #481.
 
 **Not here.** Any optimization, and the AWS benchmark's use of these clients, which follows in #481.
 

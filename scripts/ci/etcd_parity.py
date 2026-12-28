@@ -21,15 +21,16 @@ its caveats.
 A run counts only if all of these hold; otherwise it is marked and the command
 fails, because a ratio over it would describe the harness:
 
-* every operation completed (none refused, none unknown);
+* every operation offered completed (none refused, unknown or abandoned);
 * the callers were busy: their mean number of operations in flight is at least
   90% of them;
 * the client CPUs had room: under 90% busy, so the client was not the limit;
 * the measured window lasted at least 90% of the time asked for;
 * every server process was alive at the end.
 
-The ratios never fail the command. What they mean for the milestone is the
-summary's verdict, and what follows from it is the owner's.
+The ratios never fail the command. A plan that covers all the milestone asks
+for gets the summary's verdict, and what follows from it is the owner's. A
+smaller one gets its ratios and no verdict.
 """
 
 from __future__ import annotations
@@ -60,6 +61,13 @@ TARGET = 1.0  # completions against etcd's, at every load past one caller
 CHECKPOINT = 0.75  # where the owner decides on protocol changes
 LATENCY_TARGET = 1.25  # p50 at one caller, over etcd's
 
+# What a reading of the milestone covers. Anything less shows its ratios only.
+MILESTONE_CELLS = [(load, callers) for load in LOADS for callers in (1, 30, 120)]
+MILESTONE_PAIRS = 3
+MILESTONE_SECONDS = 60
+NO_FILESYSTEM = "an unnamed filesystem"
+NOT_A_DISK = ("tmpfs", "ramfs", NO_FILESYSTEM)
+
 BUSY_CALLERS = 0.9
 CLIENT_CPU = 0.9
 WINDOW = 0.9
@@ -78,43 +86,40 @@ def observed(value):
     return value
 
 
-def read_bench(report: dict) -> dict:
-    """What either bench's report says of a run, in one shape."""
-    achieved = report["achieved"]
+def read_bench(report: dict, window: dict) -> dict:
+    """What either bench's report and measured window say of a run, in one
+    shape."""
+    achieved, service = report["achieved"], window["service"]
     wall = achieved["wall_ns"] / 1e9
-    in_flight = 0.0
     paths = {}
     for name, path in report["paths"].items():
-        service = observed(path["service"])
-        if not service:
-            continue
-        in_flight += service["count"] * service["mean_ns"] / 1e9
         kind = "contended" if name in ("contended-transaction", "compare-and-swap") else name
-        paths[kind] = {"p50_ms": service["p50_ns"] / 1e6, "p99_ms": service["p99_ns"] / 1e6}
+        if times := observed(path["service"]):
+            paths[kind] = {"p50_ms": times["p50_ns"] / 1e6, "p99_ms": times["p99_ns"] / 1e6}
     return {
         "callers": report["schedule"]["callers"],
+        "opened": window["opened_unix_ns"] / 1e9,
+        "closed": window["closed_unix_ns"] / 1e9,
         "wall_s": wall,
         "ops_per_s": achieved["completed"] / wall if wall else 0.0,
-        "not_completed": achieved["refused"] + achieved["unknown"],
-        "busy_callers": in_flight / wall if wall else 0.0,
+        # An abandoned operation is in no outcome's count.
+        "not_completed": max(abs(achieved["offered"] - achieved["completed"]),
+                             achieved["refused"] + achieved["unknown"]),
+        "busy_callers": service["count"] * service["mean_ns"] / 1e9 / wall if wall else 0.0,
+        "p50_ms": service["p50_ns"] / 1e6,
+        "p99_ms": service["p99_ns"] / 1e6,
         "paths": paths,
     }
 
 
-def window(samples: list[dict], wall_s: float) -> tuple[dict, dict]:
-    """The samples that bracket the measured window: it ends with the last
-    sample, taken as the client exits, and began `wall_s` before that. The
-    first sample inside it opens the reading, so the warm-up is never in it."""
-    end = samples[-1]
-    inside = [s for s in samples[:-1] if s["t"] >= end["t"] - wall_s]
-    if not inside:
-        raise ValueError("no sample falls inside the measured window")
-    return inside[0], end
-
-
-def read_cpu(samples: list[dict], wall_s: float, client_cpus: list[int]) -> dict:
-    """The servers' cores and the client CPUs' busy share over the window."""
-    first, last = window(samples, wall_s)
+def read_cpu(samples: list[dict], opened: float, closed: float, client_cpus: list[int]) -> dict:
+    """The servers' cores and the client CPUs' busy share, from the first
+    sample inside the measured window to the last. The warm-up comes before
+    it, and the client's sorting and reporting after."""
+    inside = [s for s in samples if opened <= s["t"] <= closed]
+    if len(inside) < 2:
+        raise ValueError("fewer than two CPU samples fall inside the measured window")
+    first, last = inside[0], inside[-1]
     seconds = last["t"] - first["t"]
     used = sum(last["servers"].get(pid, 0.0) - first["servers"].get(pid, 0.0) for pid in last["servers"])
 
@@ -152,9 +157,41 @@ def problems(run: dict, seconds: float) -> list[str]:
 # --- the summary -----------------------------------------------------------
 
 
+def planned(facts: dict, runs: list[dict]) -> list[dict]:
+    """Every run the plan names, in its order. One that left no record is
+    there with that as its problem, so it can't go unnoticed."""
+    kept = {(r["pair"], r["load"], r["callers"], r["side"]): r for r in runs}
+    out = []
+    for pair, load, callers, side in facts["plan"]:
+        missing = {"name": f"{pair}-{load}-{callers}-{side}", "pair": pair, "load": load, "callers": callers,
+                   "side": side, "problems": ["it left no record"]}
+        out.append(kept.get((pair, load, callers, side), missing))
+    return out
+
+
+def shortfalls(facts: dict) -> list[str]:
+    """What keeps the plan from being a reading of the milestone."""
+    plan = [tuple(entry) for entry in facts["plan"]]
+    found = []
+    pairs = min(len({p for p, *cell, _ in plan if tuple(cell) == wanted}) for wanted in MILESTONE_CELLS)
+    if pairs < MILESTONE_PAIRS:
+        found.append(f"{pairs} pairs at some load and caller count of the milestone's, not {MILESTONE_PAIRS}")
+    loads = list(dict.fromkeys(load for _, load, _, _ in plan))
+    callers = list(dict.fromkeys(count for _, _, count, _ in plan))
+    if plan != list(schedule(loads, callers, max((p for p, *_ in plan), default=0))):
+        found.append("the pairs do not alternate which side goes first")
+    if facts["seconds"] < MILESTONE_SECONDS:
+        found.append(f"{facts['seconds']:g} s a run, not {MILESTONE_SECONDS}")
+    if facts["profile"] != "replay":
+        found.append(f"the {facts['profile']} profile, not replay")
+    if facts["filesystem"] in NOT_A_DISK:
+        found.append(f"state on {facts['filesystem']}, not a disk")
+    return found
+
+
 def cells(runs: list[dict]) -> list[dict]:
-    """Each load and caller count, its pairs' ratios and each side's means.
-    A pair with a run that does not count gives no ratio."""
+    """Each load and caller count of the planned runs, its pairs' ratios and
+    each side's means. A pair with a run that does not count gives no ratio."""
     out = []
     keys = sorted({(r["load"], r["callers"]) for r in runs}, key=lambda k: (list(LOADS).index(k[0]), k[1]))
     for load, callers in keys:
@@ -169,10 +206,6 @@ def cells(runs: list[dict]) -> list[dict]:
             values = list(values)
             return sum(values) / len(values) if values else None
 
-        def p50(run):
-            kinds = run["paths"].values()
-            return mean(path["p50_ms"] for path in kinds)
-
         ratios = [p["tuplesky"]["ops_per_s"] / p["etcd"]["ops_per_s"] for p in pairs]
         out.append({
             "load": load,
@@ -181,15 +214,12 @@ def cells(runs: list[dict]) -> list[dict]:
             "asked": len({r["pair"] for r in mine}),
             "ratio": mean(ratios),
             "ratio_range": [min(ratios), max(ratios)] if ratios else None,
-            "p50_ratio": mean(p50(p["tuplesky"]) / p50(p["etcd"]) for p in pairs),
+            "p50_ratio": mean(p["tuplesky"]["p50_ms"] / p["etcd"]["p50_ms"] for p in pairs),
             "sides": {
                 side: {
-                    "ops_per_s": mean(p[side]["ops_per_s"] for p in pairs),
                     "cpu_us_per_op": mean(p[side]["server_cores"] * 1e6 / p[side]["ops_per_s"] for p in pairs),
-                    "p50_ms": mean(p50(p[side]) for p in pairs),
-                    "p99_ms": mean(max(k["p99_ms"] for k in p[side]["paths"].values()) for p in pairs),
-                    "client_busy": mean(p[side]["client_busy"] for p in pairs),
-                    "server_busy": mean(p[side]["server_busy"] for p in pairs),
+                    **{key: mean(p[side][key] for p in pairs)
+                       for key in ("ops_per_s", "p50_ms", "p99_ms", "client_busy", "server_busy")},
                 }
                 for side in SIDES
             },
@@ -197,18 +227,17 @@ def cells(runs: list[dict]) -> list[dict]:
     return out
 
 
-def verdict(table: list[dict]) -> dict:
-    """Where the reading stands against the milestone. A cell short of a pair
-    leaves it undecided: a target is met by every cell, read in full."""
-    if not table or any(c["pairs"] < c["asked"] for c in table):
-        return {"state": "incomplete", "lowest": None, "latency": None}
-    loaded = [c["ratio"] for c in table if c["callers"] > 1]
-    single = [c["p50_ratio"] for c in table if c["callers"] == 1]
-    lowest = min(loaded) if loaded else None
-    latency = max(single) if single else None
-    if lowest is None or latency is None:
-        state = "incomplete"
-    elif lowest >= TARGET and latency <= LATENCY_TARGET:
+def verdict(facts: dict, table: list[dict]) -> dict:
+    """Where the reading stands against the milestone. Only a plan that covers
+    all the milestone asks for has one, and only when every pair counted."""
+    if shortfalls(facts):
+        return {"state": "partial"}
+    if any(c["pairs"] < c["asked"] for c in table):
+        return {"state": "incomplete"}
+    mine = [c for c in table if (c["load"], c["callers"]) in MILESTONE_CELLS]
+    lowest = min(c["ratio"] for c in mine if c["callers"] > 1)
+    latency = max(c["p50_ratio"] for c in mine if c["callers"] == 1)
+    if lowest >= TARGET and latency <= LATENCY_TARGET:
         state = "met"
     elif lowest >= CHECKPOINT:
         state = "checkpoint"
@@ -221,29 +250,31 @@ STATES = {
     "met": "**This reading meets milestone 2's target.** The milestone needs it on two CPU models.",
     "checkpoint": "**At or past the 0.75x checkpoint, short of the target.** The owner decides on protocol changes here.",
     "below": "**Below the 0.75x checkpoint.**",
-    "incomplete": "**No verdict:** a cell is missing, or a pair has a run that does not count.",
+    "incomplete": "**No verdict:** a run does not count or left no record.",
+    "partial": "**Not a reading of the milestone**, so no verdict:",
 }
 
 
 def render(facts: dict, runs: list[dict]) -> str:
     table = cells(runs)
-    outcome = verdict(table)
+    outcome = verdict(facts, table)
     lines = [
         f"## TupleSky against etcd {facts['etcd']} with TLS, clients on their own CPUs",
         "",
         STATES[outcome["state"]],
         "",
     ]
-    if outcome["lowest"] is not None:
+    if outcome["state"] == "partial":
+        lines += [*(f"- {reason}" for reason in shortfalls(facts)), ""]
+    if "lowest" in outcome:
         lines.append(f"- Lowest throughput ratio past one caller: {outcome['lowest']:.2f}x (target {TARGET:.2f}x)")
-    if outcome["latency"] is not None:
         lines.append(f"- Highest p50 ratio at one caller: {outcome['latency']:.2f}x (target {LATENCY_TARGET:.2f}x or less)")
     lines += [
         "",
         f"`{facts['commit']}`, {facts['profile']} profile, {facts['cpu']}. Servers on CPUs {facts['server_cpus']}, "
         f"client on {facts['client_cpus']}. {facts['seconds']:g} s a run, state on {facts['filesystem']}. "
-        "Ratios are the mean of the pairs', TupleSky over etcd. p50 is the mean over the kinds of operation, p99 the "
-        "highest of them. CPU is the five servers' together.",
+        "Ratios are the mean of the pairs', TupleSky over etcd. p50 and p99 are over every operation of a run. "
+        "CPU is the five servers' together.",
         "",
         "| Load | Callers | Pairs | Throughput ratio (range) | ops/s | p50 (ms) | p99 (ms) | Servers' CPU per op (µs) "
         "| Server CPUs busy | Client CPUs busy |",
@@ -271,14 +302,14 @@ def render(facts: dict, runs: list[dict]) -> str:
 
 def summarize(out: Path) -> int:
     facts = json.loads((out / "facts.json").read_text())
-    runs = [json.loads(p.read_text()) for p in sorted(out.glob("runs/*.json"))]
+    runs = planned(facts, [json.loads(p.read_text()) for p in sorted(out.glob("runs/*.json"))])
     text = render(facts, runs)
     (out / "summary.md").write_text(text)
     print(text)
     if path := os.environ.get("GITHUB_STEP_SUMMARY"):
         with open(path, "a") as summary:
             summary.write(text)
-    return 1 if not runs or any(r["problems"] for r in runs) else 0
+    return 1 if any(r["problems"] for r in runs) else 0
 
 
 # --- running ---------------------------------------------------------------
@@ -306,7 +337,7 @@ def schedule(loads, callers, pairs):
 
 class Sampler(threading.Thread):
     """Reads each server's CPU seconds and each CPU's total and idle time,
-    twice a second."""
+    twice a second, on the clock the clients name their window by."""
 
     def __init__(self, pids):
         super().__init__(daemon=True)
@@ -327,7 +358,7 @@ class Sampler(threading.Thread):
                 # user to steal; guest time is already in user's.
                 times = [int(t) / self.tick for t in times[:8]]
                 cpus[name[3:]] = [sum(times), times[3] + times[4]]
-        self.samples.append({"t": time.monotonic(), "servers": servers, "cpus": cpus})
+        self.samples.append({"t": time.time(), "servers": servers, "cpus": cpus})
 
     def run(self):
         while not self.over.wait(0.5):
@@ -336,7 +367,6 @@ class Sampler(threading.Thread):
     def finish(self):
         self.over.set()
         self.join()
-        self.sample()
         return self.samples
 
 
@@ -373,6 +403,11 @@ def stop(processes, pids=()):
             process.wait()
 
 
+def window_file(report: Path) -> Path:
+    """Where a client writes its measured window, beside its report."""
+    return report.with_suffix(".window.json")
+
+
 class TupleSky:
     def __init__(self, args, state: Path, logs: Path):
         self.args, self.state, self.logs = args, state, logs
@@ -399,7 +434,7 @@ class TupleSky:
                 "--frontends", str(MEMBERS), "--mix", LOADS[load][0], "--keyspace", str(KEYSPACE),
                 "--hot-keys", str(HOT_KEYS), "--value-bytes", str(VALUE_BYTES),
                 "--warmup-ops", str(self.args.warmup_ops), "--measured-ops", "1000000000",
-                "--measured-seconds", str(seconds), "--out", out]
+                "--measured-seconds", str(seconds), "--out", out, "--window-out", window_file(out)]
 
     def down(self):
         stop(self.processes, self.pids)
@@ -461,7 +496,7 @@ class Etcd:
                 "-callers", str(callers), "-mix", LOADS[load][1], "-keyspace", str(KEYSPACE),
                 "-hot-keys", str(HOT_KEYS), "-value-bytes", str(VALUE_BYTES),
                 "-warmup-ops", str(self.args.warmup_ops), "-measured-ops", "1000000000",
-                "-measured-seconds", str(seconds), "-out", out]
+                "-measured-seconds", str(seconds), "-out", out, "-window-out", window_file(out)]
 
     def down(self):
         stop(self.processes)
@@ -494,8 +529,8 @@ def one(args, out: Path, pair, load, callers, side) -> dict:
         samples = sampler.finish()
         if client.returncode:
             raise RuntimeError(f"the client failed: {(logs / 'client.log').read_text()[-400:]}")
-        run |= read_bench(json.loads(report.read_text()))
-        run |= read_cpu(samples, run["wall_s"], parse_cpus(args.client_cpus))
+        run |= read_bench(json.loads(report.read_text()), json.loads(window_file(report).read_text()))
+        run |= read_cpu(samples, run["opened"], run["closed"], parse_cpus(args.client_cpus))
         run["servers_lost"] = sum(not alive(pid) for pid in system.pids)
         run["problems"] = problems(run, args.seconds)
     except (RuntimeError, ValueError, OSError, KeyError, subprocess.SubprocessError) as error:
@@ -521,7 +556,7 @@ def facts_of(args) -> dict:
         "etcd": text_of(args.etcd_bin / "etcd", "--version").partition("\n")[0].rpartition(" ")[2] or "(unknown)",
         "cpu": f"{model} ({os.cpu_count()} CPUs)",
         "kernel": os.uname().release,
-        "filesystem": text_of("findmnt", "-n", "-o", "FSTYPE", "-T", args.state) or "an unnamed filesystem",
+        "filesystem": text_of("findmnt", "-n", "-o", "FSTYPE", "-T", args.state) or NO_FILESYSTEM,
         "profile": args.profile,
         "server_cpus": args.server_cpus,
         "client_cpus": args.client_cpus,
@@ -541,8 +576,8 @@ def run_all(args) -> int:
         raise SystemExit(f"etcd_parity.py: {out} already holds a reading")
     (out / "runs").mkdir(parents=True)
     args.state.mkdir(parents=True, exist_ok=True)
-    (out / "facts.json").write_text(json.dumps(facts_of(args), indent=2) + "\n")
     plan = list(schedule(args.loads, args.callers, args.pairs))
+    (out / "facts.json").write_text(json.dumps(facts_of(args) | {"plan": plan}, indent=2) + "\n")
     for index, (pair, load, callers, side) in enumerate(plan, 1):
         run = one(args, out, pair, load, callers, side)
         (out / "runs" / f"{index:03}.json").write_text(json.dumps(run, indent=2) + "\n")

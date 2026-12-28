@@ -19,10 +19,11 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use coord_harness::domain::Provisioned;
 use coord_harness::issuer::Minter;
-use coord_store_bench::measure::{ProcessCounters, Samples};
+use coord_store_bench::measure::{Percentiles, ProcessCounters, Samples};
 use coord_types::ids::NamespaceId;
 use coord_types::logical_v1::LogicalRequest;
 use rand_core::SeedableRng;
+use serde::Serialize;
 
 use crate::caller::{Answer, Caller, CallerError};
 use crate::report::{
@@ -62,6 +63,20 @@ pub struct RunSpec {
     /// Which voter's frontend each caller reaches; they are distributed
     /// round-robin over this many.
     pub frontends: u32,
+}
+
+/// When a run's measured window was open, and every measured operation's
+/// service time in one distribution. It is written beside the report, whose
+/// shape is frozen, for a reader that joins the run with what it sampled on
+/// this host meanwhile.
+#[derive(Clone, Copy, Debug, Serialize)]
+pub struct MeasuredWindow {
+    /// When it opened, on this host's clock, in nanoseconds since the epoch.
+    pub opened_unix_ns: u64,
+    /// When it closed, `wall_ns` later. Draining and reporting come after.
+    pub closed_unix_ns: u64,
+    /// Sent to answered, over every measured operation of any kind.
+    pub service: Percentiles,
 }
 
 /// What stopped a run.
@@ -106,6 +121,7 @@ struct Sample {
     queue_ns: u64,
     service_ns: u64,
     whole_ns: u64,
+    completed: Instant,
     answer: Answer,
 }
 
@@ -124,14 +140,25 @@ fn namespace_of(provisioned: &Provisioned) -> Result<NamespaceId, RunError> {
     Ok(NamespaceId(out))
 }
 
-/// Whether a window opened at `opened` has been open for `limit` at `now`.
-/// Without a limit it never is: the operation count alone ends the run.
-fn window_over(opened: Instant, now: Instant, limit: Option<Duration>) -> bool {
-    limit.is_some_and(|limit| now.saturating_duration_since(opened) >= limit)
+/// When to stop waiting for an arrival, and whether it is still offered. One
+/// scheduled at or past the time the window closes is not, and is not waited
+/// for beyond that. Without a closing time every arrival is offered: the
+/// operation count alone ends the run.
+fn admit(scheduled: Instant, closes: Option<Instant>) -> (Instant, bool) {
+    match closes {
+        Some(closes) if scheduled >= closes => (closes, false),
+        _ => (scheduled, true),
+    }
+}
+
+/// When a window ended that its time limit closed at `closes`: then, or at
+/// the last acknowledgement if work was still outstanding.
+fn window_end(closes: Instant, last_acknowledged: Option<Instant>) -> Instant {
+    last_acknowledged.map_or(closes, |last| last.max(closes))
 }
 
 /// Drive one run against the domain provisioned in `dir`.
-pub async fn run(dir: &Path, mut spec: RunSpec) -> Result<WanRunV1, RunError> {
+pub async fn run(dir: &Path, mut spec: RunSpec) -> Result<(WanRunV1, MeasuredWindow), RunError> {
     if spec.durability.trim().is_empty() {
         return Err(RunError::Refused(
             "a run has no headline without a named durability; pass --durability".into(),
@@ -204,6 +231,7 @@ pub async fn run(dir: &Path, mut spec: RunSpec) -> Result<WanRunV1, RunError> {
                     whole_ns: completed
                         .saturating_duration_since(arrival.scheduled)
                         .as_nanos() as u64,
+                    completed,
                     answer,
                 });
             }
@@ -221,6 +249,8 @@ pub async fn run(dir: &Path, mut spec: RunSpec) -> Result<WanRunV1, RunError> {
     let origin = Instant::now();
     let mut measured_started = origin;
     let mut offered = 0u64;
+    // When the time limit closed the window, if it did.
+    let mut closed_by_time = None;
     // The resource reading is taken again when the measured window
     // opens, so the delta is over the same window as the latencies. In
     // an open loop the scheduling loop is the run: reading the counters
@@ -234,13 +264,21 @@ pub async fn run(dir: &Path, mut spec: RunSpec) -> Result<WanRunV1, RunError> {
         } else {
             Instant::now()
         };
+        // The first measured arrival opens the window, so it is always
+        // offered.
+        let closes = spec
+            .measured_for
+            .filter(|_| offered > 0)
+            .and_then(|limit| measured_started.checked_add(limit));
+        let (until, offer) = admit(scheduled, closes);
         if open_loop {
             let now = Instant::now();
-            if scheduled > now {
-                tokio::time::sleep(scheduled - now).await;
+            if until > now {
+                tokio::time::sleep(until - now).await;
             }
         }
-        if measured && offered > 0 && window_over(measured_started, scheduled, spec.measured_for) {
+        if !offer {
+            closed_by_time = closes;
             break;
         }
         if measured && offered == 0 {
@@ -267,9 +305,10 @@ pub async fn run(dir: &Path, mut spec: RunSpec) -> Result<WanRunV1, RunError> {
         let _ = worker.await;
     }
     let after = ProcessCounters::read();
-    let wall_ns = Instant::now()
-        .saturating_duration_since(measured_started)
-        .as_nanos() as u64;
+    let drained = Instant::now();
+    let drained_unix = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default();
 
     let mut paths: BTreeMap<Kind, (Samples, Samples, Samples, BTreeMap<String, u64>)> =
         BTreeMap::new();
@@ -277,11 +316,15 @@ pub async fn run(dir: &Path, mut spec: RunSpec) -> Result<WanRunV1, RunError> {
     let mut refused = 0u64;
     let mut unknown = 0u64;
     let mut seen = 0u64;
+    let mut service = Samples::new();
+    let mut last_acknowledged = None;
     while let Some(sample) = samples_rx.recv().await {
         if !sample.measured {
             continue;
         }
         seen += 1;
+        service.push(sample.service_ns);
+        last_acknowledged = last_acknowledged.max(Some(sample.completed));
         let entry = paths.entry(sample.kind).or_insert_with(|| {
             (
                 Samples::new(),
@@ -300,6 +343,17 @@ pub async fn run(dir: &Path, mut spec: RunSpec) -> Result<WanRunV1, RunError> {
             Answer::Unknown => unknown += 1,
         }
     }
+
+    let ended = closed_by_time.map_or(drained, |closes| window_end(closes, last_acknowledged));
+    let wall_ns = ended.saturating_duration_since(measured_started).as_nanos() as u64;
+    let opened_unix_ns = drained_unix
+        .saturating_sub(drained.saturating_duration_since(measured_started))
+        .as_nanos() as u64;
+    let window = MeasuredWindow {
+        opened_unix_ns,
+        closed_unix_ns: opened_unix_ns.saturating_add(wall_ns),
+        service: service.summary(),
+    };
 
     let per_second = |count: u64| -> Measured<u64> {
         if wall_ns == 0 {
@@ -324,7 +378,7 @@ pub async fn run(dir: &Path, mut spec: RunSpec) -> Result<WanRunV1, RunError> {
         ));
     }
 
-    Ok(WanRunV1 {
+    let report = WanRunV1 {
         format: WAN_RUN_FORMAT_V1,
         label: spec.label,
         started_at,
@@ -367,7 +421,8 @@ pub async fn run(dir: &Path, mut spec: RunSpec) -> Result<WanRunV1, RunError> {
         resources: before.since(&after, 0),
         server: ServerSide::unreadable(),
         caveats,
-    })
+    };
+    Ok((report, window))
 }
 
 /// The arrival channel, in whichever shape the loop calls for.
@@ -403,22 +458,31 @@ impl Receiver {
 mod tests {
     use std::time::{Duration, Instant};
 
-    use super::window_over;
+    use super::{admit, window_end};
 
+    /// An arrival past the window's end is not offered, and the wait for it
+    /// stops at the end however far off it was scheduled.
     #[test]
-    fn a_window_ends_at_its_limit_and_never_without_one() {
+    fn a_window_closes_at_its_limit_and_never_without_one() {
         let opened = Instant::now();
-        let limit = Some(Duration::from_secs(2));
-        assert!(!window_over(
-            opened,
-            opened + Duration::from_millis(1999),
-            limit
-        ));
-        assert!(window_over(opened, opened + Duration::from_secs(2), limit));
-        assert!(!window_over(
-            opened,
-            opened + Duration::from_secs(3600),
-            None
-        ));
+        let closes = opened + Duration::from_secs(1);
+        let last = closes - Duration::from_nanos(1);
+        assert_eq!(admit(last, Some(closes)), (last, true));
+        assert_eq!(admit(closes, Some(closes)), (closes, false));
+        let far = opened + Duration::from_secs(10);
+        assert_eq!(admit(far, Some(closes)), (closes, false));
+        assert_eq!(admit(far, None), (far, true));
+    }
+
+    /// A window that time closed lasted that long even if the work was
+    /// answered early, and longer if some was still outstanding.
+    #[test]
+    fn a_window_closed_by_time_lasts_until_its_work_is_answered() {
+        let closes = Instant::now() + Duration::from_secs(1);
+        let early = closes - Duration::from_millis(900);
+        let late = closes + Duration::from_millis(5);
+        assert_eq!(window_end(closes, Some(early)), closes);
+        assert_eq!(window_end(closes, Some(late)), late);
+        assert_eq!(window_end(closes, None), closes);
     }
 }
