@@ -167,7 +167,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: jepsen-${{ github.ref }}
+  group: verify-policy-prefix-${{ github.ref }}
   cancel-in-progress: false
 
 env:
@@ -224,7 +224,7 @@ jobs:
     # reject the function that lost the guard. The weekly full run proves
     # them again under ten Z3 seeds. Verus has a Rust toolchain of its own,
     # which no other job installs and no build uses.
-    name: proofs (Verus, alpha.2 optimization)
+    name: proofs (Verus, output authorization)
     env:
       CARGO_INCREMENTAL: "0"
       RUSTFLAGS: "-D warnings"
@@ -256,7 +256,7 @@ jobs:
       - name: Verify the tools' versions
         run: cargo xtask check-tools --proofs
       - name: Check the proofs, what they assume and what they must reject
-        run: python3 scripts/ci/check_proofs.py --seeds 2
+        run: python3 scripts/ci/check_proofs.py
       - name: Measure proof against code, and the solver's time
         run: python3 scripts/ci/check_proofs.py measure
 

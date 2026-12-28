@@ -223,8 +223,9 @@ impl<P: Persistence> PolicySource for StorePolicySource<'_, P> {
 /// Barriers read from a view the caller already holds.
 ///
 /// A read is served over a view that can be ahead of the store's
-/// committed snapshot: the snapshot with the journaled groups the
-/// projection hasn't committed laid over it. Its output is reauthorized
+/// committed snapshot. It includes journaled groups and may include
+/// fully released groups that leave authorization unchanged. At the
+/// same voter, the output is reauthorized
 /// against that same view, so the barrier is at a position no older than
 /// the one the output was read at. Read from the committed snapshot
 /// instead, a session created in a group still in flight is one this

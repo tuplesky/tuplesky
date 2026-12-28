@@ -8500,7 +8500,7 @@ name = "read-crosses-gap"
 what = "a group past the durable prefix is read even though it missed a release"
 crate = "coord-storage"
 file = "apply/flights.rs"
-old = "if !(group.released || landed(committed, group.position) || group.batches.journaled())"
+old = "if !group.released"
 new = "if false"
 fails = ["apply::flights::Flights::<W>::readable"]
 
@@ -8530,3 +8530,12 @@ file = "apply/released.rs"
 old = "            && result.result_digest() == digest"
 new = ""
 fails = ["apply::released::Coverage::release"]
+
+[[mutant]]
+name = "read-unlogged-policy"
+what = "authorization changes are visible before their journal barriers"
+crate = "coord-storage"
+file = "apply/released.rs"
+old = "Self::Complete if !changes_policy => Self::Pending,"
+new = "Self::Complete => Self::Pending,"
+fails = ["apply::released::Coverage::submit"]

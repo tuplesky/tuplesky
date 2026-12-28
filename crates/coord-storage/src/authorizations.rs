@@ -223,17 +223,25 @@ impl AuthorizationCache {
 
     /// Drop the contexts that read a row `mutations`, about to land,
     /// write: a written session's own, or all of them for a rule.
-    pub(crate) fn landing(&mut self, mutations: &[Mutation]) {
+    /// Return whether the batch touches any authorization row, even if
+    /// the corresponding context was never cached. Such a batch cannot
+    /// be visible to a read or its output gate ahead of journal durability.
+    pub(crate) fn landing(&mut self, mutations: &[Mutation]) -> bool {
+        let mut changed = false;
         for mutation in mutations {
             match writes_authorization(mutation) {
                 Writes::Nothing => {}
-                Writes::Session(session) => self.forget(session),
+                Writes::Session(session) => {
+                    changed = true;
+                    self.forget(session);
+                }
                 Writes::Rules => {
                     self.clear();
-                    return;
+                    return true;
                 }
             }
         }
+        changed
     }
 
     /// Drop `session`'s contexts, in every namespace.
@@ -446,6 +454,11 @@ mod tests {
                 revision: revision(),
             },
         ];
+        let mut cache = AuthorizationCache::default();
+        assert!(!cache.landing(&nothing));
+        for mutation in [session_write(S), policy_write(), trust_write()] {
+            assert!(cache.landing(&[nothing[0].clone(), mutation]));
+        }
         for mutation in &nothing {
             assert_eq!(
                 writes_authorization(mutation),

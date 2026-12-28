@@ -23,18 +23,18 @@ pub(super) enum Coverage {
     Complete,
     /// The latest batch still needs its own release.
     Pending,
-    /// A prior batch missed its release. Only journal durability can help.
+    /// A batch missed its release or changed authorization. Wait for the journal.
     Blocked,
 }
 
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 impl Coverage {
     #[cfg_attr(verus_keep_ghost, verus_spec(r =>
-        ensures r == if self == Self::Complete { Self::Pending } else { Self::Blocked },
+        ensures r == if self == Self::Complete && !changes_policy { Self::Pending } else { Self::Blocked },
     ))]
-    pub(super) fn submit(self) -> Self {
+    pub(super) fn submit(self, changes_policy: bool) -> Self {
         match self {
-            Self::Complete => Self::Pending,
+            Self::Complete if !changes_policy => Self::Pending,
             _ => Self::Blocked,
         }
     }

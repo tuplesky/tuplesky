@@ -1289,8 +1289,102 @@ fn an_applier_that_lost_a_group_refuses_to_be_used() {
     refused(applier.settle().map(drop));
     refused(applier.drain().map(drop));
     refused(applier.read_view().map(drop));
+    refused(applier.released_read_view().map(drop));
     let (command, record) = &commands[0];
     refused(applier.apply(*command, record).map(drop));
+}
+
+/// A closed group may advance only the confirmed leader read view, and
+/// only as a whole. A valid group behind a hole cannot cover that hole.
+#[test]
+fn a_final_release_covers_its_own_application_and_no_other() {
+    use coord_core::capability::{EstablishedRecord, EstablishedResult, ReleasedResult};
+
+    for fault in [
+        "none",
+        "absent",
+        "speculative",
+        "command",
+        "position",
+        "digest",
+        "revision",
+    ] {
+        let mut applier = journaled();
+        let commands = group_workload();
+        support::stage_all(applier.store_mut(), &commands);
+        let (appender, _appends) = coord_storage::ManualAppender::new();
+        let (materializer, _commits) = coord_storage::ManualMaterializer::new();
+        let store = applier.store_mut().store_mut();
+        store.pipeline_journal(Box::new(appender)).unwrap();
+        store.pipeline(Box::new(materializer)).unwrap();
+        let base = applier.store().application_base();
+        let epoch = base.configuration;
+        let mut ends = Vec::new();
+        for range in [0..1, 1..3, 3..4] {
+            assert!(applier.begin_group());
+            for i in range {
+                let (command, record) = &commands[i];
+                let applied = applier.apply(*command, record).unwrap();
+                let mut result = EstablishedRecord {
+                    command: *command,
+                    epoch,
+                    ballot: Ballot {
+                        epoch,
+                        number: 0,
+                        leader: REPLICA,
+                    },
+                    position: applied.position,
+                    revision: applied.revision,
+                    result_digest: applied.result_digest,
+                    fast_path: false,
+                };
+                if i == 1 {
+                    match fault {
+                        "absent" => continue,
+                        "command" => result.command = commands[0].0,
+                        "position" => result.position = ends[0],
+                        "digest" => result.result_digest.0[0] ^= 1,
+                        "revision" => result.revision = None,
+                        _ => {}
+                    }
+                }
+                let release = ReleasedResult::from_gate(
+                    EstablishedResult::restore(result).unwrap(),
+                    applied.response,
+                    i == 1 && fault == "speculative",
+                );
+                applier.note_release(*command, &release);
+            }
+            ends.push(applier.hand_off_group().unwrap().unwrap());
+        }
+        let expected = if fault == "none" { ends[2] } else { ends[0] };
+        assert_eq!(applier.readable_through(), Some(expected), "{fault}");
+        assert_eq!(
+            applier
+                .released_read_view()
+                .unwrap()
+                .meta()
+                .frontier
+                .execution_position,
+            expected,
+            "{fault}"
+        );
+        assert_eq!(
+            applier
+                .read_view()
+                .unwrap()
+                .meta()
+                .frontier
+                .execution_position,
+            base.execution_position
+        );
+        assert!(
+            applier
+                .journaled_through()
+                .is_none_or(|p| p <= base.execution_position)
+        );
+        assert!(applier.store().appending());
+    }
 }
 
 /// A group handed off while its append is out may be lost after that. The
