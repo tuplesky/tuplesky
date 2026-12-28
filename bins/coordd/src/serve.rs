@@ -2340,6 +2340,9 @@ impl<P: Persistence + LocalBaseline> Domain<P> {
                 }
             },
             table_full: voter.node().table_full(),
+            reproposed_commit_dependency_refusals: voter
+                .node()
+                .reproposed_commit_dependency_refusals(),
             flush_causes: self.flush_causes,
             busy,
             uptime: now.saturating_duration_since(self.started),
