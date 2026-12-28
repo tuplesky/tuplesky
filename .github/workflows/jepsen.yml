@@ -229,14 +229,14 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -eu
-          for id in 161988288427; do
+          for id in 162003431466; do
             gh api --allow-escape-sequences "repos/$GITHUB_REPOSITORY/actions/jobs/$id/logs" > "$RUNNER_TEMP/$id.txt"
             echo "Run $id"
             python3 - "$RUNNER_TEMP/$id.txt" <<'PY'
           import re,sys
           for raw in open(sys.argv[1], errors="replace"):
               line=re.sub(r"\x1b\[[0-9;]*[A-Za-z]", "", raw).rstrip().split(" ",1)[-1]
-              if line.startswith(("SLOT ", "STALL ", "CELL ", "RuntimeError:", "AssertionError:", "subprocess.CalledProcessError:", "device-mapper:", "Command failed", "FileNotFoundError:", "PermissionError:", "Traceback (most recent", "::error::", "##[error]", "**Verdict:", "**Throughput:")):
+              if line.startswith(("## TupleSky", "## etcd", "**Verdict", "**Throughput", "**Barrier", "**Against etcd", "**Runner CPU", "**Voters behind", "**Head against base", "**Key groups", "**Failures", "**Shim", "**Read p99", "**Backpressure", "**Client", "**Faults", "|", "Write barriers are on", "After the remount:", "CPU model:", "Filesystem under", "fdatasync ", "n1 mounted", "n5 mounted", "::error::", "  :crash {")) and len(line)<2400:
                   print(line)
           PY
           done
