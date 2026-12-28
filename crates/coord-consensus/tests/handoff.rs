@@ -13,8 +13,8 @@
 
 use coord_consensus::handoff::{
     Evidence, HandoffError, InstallRecord, Stage, Stance, StanceError, StanceLedger, StanceRecord,
-    TerminalCertificate, TerminalReport, TerminalReportError, Transition, activate, cancel, resume,
-    seal, select_terminal, stances_of,
+    TerminalCertificate, TerminalReport, Transition, activate, cancel, resume, seal,
+    select_terminal, stances_of,
 };
 use coord_consensus::quorum::EpochVoters;
 use coord_types::identity::Digest32;

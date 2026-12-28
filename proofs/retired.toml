@@ -255,6 +255,7 @@ file = "crates/coord-consensus/tests/graph.rs"
 properties = ["S1"]
 proof = [
     "crates/coord-consensus/src/commands.rs::CommandTable::release",
+    "crates/coord-consensus/src/commands.rs::KeyState::release",
     "crates/coord-consensus/src/commands.rs::CommandTable::anchor",
     "crates/coord-consensus/src/commands.rs::CommandTable::reclaim",
     "crates/coord-consensus/src/commands.rs::CommandTable::full_after_reclaim",
