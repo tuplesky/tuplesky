@@ -484,6 +484,16 @@ impl Responder {
             .map_err(|e| SendError::Stream(e.to_string()))
     }
 
+    /// Ends when the peer stops the stream: nobody reads what would be
+    /// written on it from then on. A subscription that has nothing to
+    /// write learns of that only here. The connection closing doesn't end
+    /// it, since [`TransportEvent::Closed`] says that for all its streams.
+    pub async fn stopped(&self) {
+        if self.send.stopped().await.is_err() {
+            std::future::pending().await
+        }
+    }
+
     /// [`Responder::admit`] by `until`, or not at all (#312 finding 2).
     ///
     /// The deadline passing ends the wait for room, and so does the peer

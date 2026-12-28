@@ -14,6 +14,11 @@ Such a watch now delivers what fits and closes as a slow consumer, naming
 the last revision it delivered. The client resumes after that revision, as
 it does after any slow-consumer close, and catches up in steps.
 
+A watch whose client stops its stream is now forgotten at once. With
+nothing to write to it, a voter used to keep it, and its stream, until the
+connection closed. A client that gave up on many quiet watches could then
+open no more streams on that connection.
+
 - **Upgrading.** Nothing to do. The wire doesn't change.
 ## After alpha.2: large frames no longer wait on each other until a connection closes
 

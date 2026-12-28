@@ -3615,11 +3615,11 @@ A run is `qualified` when its test and its barrier passed, no voter stopped on a
 **Prerequisites:** task-13.  
 **Design:** Sections 6.4, 6.8.
 
-**Implement:** `coordd` replays a watch's history into the watch's queue at once, and closed the watch as source-lost, naming no revision, when the queue (4,096 events by default) couldn't hold it. Every voter answered alike, so a watcher further behind than that could never resume, though its history was all there. A replay now stops at the last revision that fits, and the watch closes as a slow consumer once that is delivered, with the revision to resume after. A revision larger than the whole queue is taken when the queue is empty, so every resume gets further.
+**Implement:** `coordd` replays a watch's history into the watch's queue at once, and closed the watch as source-lost, naming no revision, when the queue (4,096 events by default) couldn't hold it. Every voter answered alike, so a watcher further behind than that could never resume, though its history was all there. A replay now stops at the last revision that fits, and the watch closes as a slow consumer once that is delivered, with the revision to resume after. A replay's first revision is always taken, even one larger than the whole queue or with live ones queued before it, so every resume gets further. The task also has a voter forget a watch whose client stopped its stream while there was nothing to write (#473 review).
 
-**Acceptance:** `a_replay_longer_than_the_queue_catches_up_by_resuming` reads every revision once, in order, over several watches of the hub, one revision being larger than the queue. `a_watch_far_behind_catches_up_in_steps` does it through a running domain, 6,000 events behind.
+**Acceptance:** `a_replay_longer_than_the_queue_catches_up_by_resuming` reads every revision once, in order, over several watches of the hub, one revision being larger than the queue. `a_watch_far_behind_catches_up_in_steps` does it through a running domain, 6,000 events behind. `watches_stopped_on_a_quiet_domain_are_forgotten` opens three times as many watches on one connection as it may have streams, stopping each.
 
-**Review boundary:** Where a replay stops and what the close says. The wire, live delivery and the queue's bound don't change. The replay still reads its history on the domain's loop.
+**Review boundary:** Where a replay stops, what the close says, and when a watch nobody reads is dropped. The wire, live delivery and the queue's bound don't change. The replay still reads its history on the domain's loop.
 
 <a id="task-d156"></a>
 ### task-d156: Test watch replay and compaction under Jepsen

@@ -322,9 +322,13 @@ impl WatchHub {
     ///
     /// On `QueueFull` nothing is recorded: the caller drains the queue and
     /// retries the same revision, or ends the replay there
-    /// ([`WatchHub::replay_short`]). A revision larger than the whole
-    /// queue is taken when nothing is queued, so a replay that starts at
-    /// it always gets past it.
+    /// ([`WatchHub::replay_short`]).
+    ///
+    /// A revision with nothing replayed queued before it is always taken,
+    /// so a replay always gets past the one it starts at. One larger than
+    /// the whole queue is then alone in it. Live batches that leave it no
+    /// room can't be drained before it, so they are dropped, and the watch
+    /// closes as a slow consumer after what is replayed.
     pub fn replay_stored(
         &self,
         id: WatchId,
@@ -356,10 +360,15 @@ impl WatchHub {
             watcher.processed_through = revision;
             return Ok(());
         }
-        if watcher.queued_events > 0
-            && watcher.queued_events + matching.len() > watcher.spec.queue_capacity
-        {
-            return Err(ReplayError::QueueFull);
+        if watcher.queued_events + matching.len() > watcher.spec.queue_capacity {
+            if !watcher.replay.is_empty() {
+                return Err(ReplayError::QueueFull);
+            }
+            if !watcher.live.is_empty() {
+                watcher.live.clear();
+                watcher.queued_events = 0;
+                watcher.closed.get_or_insert(CloseReason::SlowConsumer);
+            }
         }
         // The cursor advances only once the batch is accepted, so a paced
         // retry of the same revision is in order, not `OutOfOrder`.

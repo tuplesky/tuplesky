@@ -607,19 +607,20 @@ reports:
 | --- | --- |
 | `:missed` | a watch left out a change below the revision it said it was complete through |
 | `:unwritten` | a batch wasn't one whole write, or its write had failed or not been asked for yet |
-| `:mismatched`, `:twice` | two answers gave a revision different events, or one write two revisions |
+| `:mismatched`, `:twice` | two answers gave a revision different events, two writes got one revision, or one write two |
 | `:deletions` | the deletion of a key that was there had no event, or that of one that wasn't had one |
 | `:disordered` | batches out of order, below the watch's start or above what it was complete through |
 | `:compacted` | a watch was refused as compacted with no compaction above its start asked for |
 | `:stale` | a list lacked what had completed before it, or a write got a revision below one already answered |
 | `:bad-list` | a list didn't hold a key's newest version at its revision |
-| `:violation` | the watch's messages broke the protocol, such as one revision inside another |
+| `:violation` | the watch's messages broke the protocol: one revision inside another, or anything at or below the revision it had said it was complete through |
 | `:unreached` | a voter's final watch stayed open, or was ended where it began, below the group's last change |
 
 A voter answers a watch from what it has applied, so a watch from below a
 completed compaction may still be served for a moment. It then has to be
 complete like any other. The result is `:unknown` when a voter gave no
-conclusive final watch of some group, or nothing was compacted. `:closed`
+conclusive final watch of some group, or nothing was compacted. A final
+watch that broke, or that the voter ended where it began, isn't conclusive. `:closed`
 counts why watches ended before their time: `compacted`, `slowconsumer` (a
 start more than a queue behind, which resumes), `sourcelost`, or `lost` for
 a connection that broke. `:largest` is the most events one watch gave.

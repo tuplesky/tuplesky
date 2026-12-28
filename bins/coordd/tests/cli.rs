@@ -2663,6 +2663,40 @@ async fn open_watch(
     recv
 }
 
+/// A client that stops a watch's stream on a quiet domain has the watch
+/// forgotten: nothing is written that could fail, so it would stay for as
+/// long as its connection does, and with it its stream. More watches than
+/// a connection may have streams, one after the other, then wouldn't be
+/// opened (#473 review).
+#[tokio::test(flavor = "multi_thread")]
+async fn watches_stopped_on_a_quiet_domain_are_forgotten() {
+    let watches = 3 * u64::from(coord_transport::LaneLimits::UNARY.max_bidi_streams);
+    let dir = workspace("quiet-watches");
+    let ca = credentials(&dir, 1, coord_types::wire_v1::PeerRole::Voter);
+    genesis_of(&dir, 1, Some(&ca.node_spki));
+    let ring = sts_keys(&dir);
+    let path = config_only(&dir);
+    assert_eq!(run(&path, &["init"]).code, Some(0));
+    let daemon = start(&path);
+    let caller = Caller::bind(&daemon, &ca, &ring, [0x79; 16]).await;
+    ask(&caller.connection, &caller.put(1, b"w", b"v"))
+        .await
+        .expect("the daemon answered the write");
+
+    for watch_id in 1..=watches {
+        // From a revision that never comes, so with no progress to report.
+        let mut recv = tokio::time::timeout(
+            Duration::from_secs(5),
+            open_watch(&caller.connection, watch_id, b"w", 1000, true),
+        )
+        .await
+        .unwrap_or_else(|_| panic!("no stream for watch {watch_id} of {watches}"));
+        let sent = tokio::time::timeout(Duration::from_millis(10), recv.read(&mut [0; 1])).await;
+        assert!(sent.is_err(), "a quiet watch was sent {sent:?}");
+        recv.stop(0u32.into()).expect("stopped");
+    }
+}
+
 /// A watch opened on a cut-off follower replays nothing of its history
 /// until a cut (#312 finding 1, task-d145).
 ///
