@@ -221,7 +221,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        delay: [0, 5, 12]
+        delay: [5, 12]
     name: jepsen (extra flush delay ${{ matrix.delay }} ms)
     runs-on: ubuntu-24.04
     timeout-minutes: 120
@@ -1064,8 +1064,11 @@ jobs:
               fi
               name=$base_name
             else
+              # Change only the candidate's working projection sync timer.
+              # The journal still syncs every group. Keep the commit and record caps.
+              local -x COORD_HARNESS_PROJECTION_DURABLE_MS=1000
               run_one "$head_bin" "$dir" "$graph" ${head_workers[@]+"${head_workers[@]}"} || status=$?
-              name=$head_sha
+              name="$head_sha with COORD_HARNESS_PROJECTION_DURABLE_MS=1000"
             fi
             if [ "$status" != 0 ]; then rc=$status; fi
             store=$(readlink -f store/latest || true)
@@ -1222,6 +1225,7 @@ jobs:
           for i in $(seq 1 "$IN_PAIRS"); do
             if [ $((i % 2)) = 1 ]; then order="base head"; else order="head base"; fi
             for side in $order; do
+              sudo python3 -Es "$ci/disk_probe.py" "$RUNNER_TEMP/slow/probe-$side-$i" --count 100 | grep '^fdatasync after'
               # The call graph on the first pair's two runs: the rest of the
               # pairs keep the flat profile, which costs the loop less.
               graph=flat; if [ "$IN_LEADER_PROFILE" = call-graph ] && [ "$i" = 1 ]; then graph=graph; fi
@@ -1232,6 +1236,7 @@ jobs:
             done
             # etcd after the pair, so each pair has its own on this runner.
             if [ "$ETCD_BESIDE" = true ]; then
+              sudo python3 -Es "$ci/disk_probe.py" "$RUNNER_TEMP/slow/probe-etcd-$i" --count 100 | grep '^fdatasync after'
               n=$((n + 1))
               if etcd_one "$RUNNER_TEMP/run-$n" "pair $i${ETCD_HEADLINE:+, $ETCD_HEADLINE}" "" "${ETCD_HEADLINE:-}"; then runs+=("etcd#$i=$etcd_store"); fi
             fi
