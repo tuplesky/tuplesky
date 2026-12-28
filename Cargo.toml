@@ -114,7 +114,10 @@ rustls-pki-types = { version = "=1.15.1", default-features = false, features = [
 tokio = { version = "=1.53.3", default-features = false, features = ["rt-multi-thread", "macros", "net", "time", "sync", "io-util"] }
 # coordd's global allocator (task-d60): size-class heaps with thread-local
 # caches, for the many small short-lived allocations every voter's loop makes.
-mimalloc = { version = "=0.1.52", default-features = false }
+# `no_thp`: its arenas ask for no transparent huge pages. With them a voter's
+# resident memory was 1.6 times as large for 1% less CPU
+# (docs/operations/etcd-lab.md).
+mimalloc = { version = "=0.1.52", default-features = false, features = ["no_thp"] }
 tikv-jemallocator = { version = "=0.6.1", features = ["profiling"] }
 # Test certificates only (never a production dependency edge).
 rcgen = { version = "=0.14.10", default-features = false, features = ["aws_lc_rs", "x509-parser"] }
