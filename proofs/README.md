@@ -1592,6 +1592,9 @@ covers it (task-d143). A test goes only if all of this is so:
 - **Nothing is lost that only it noticed.** Of the changes that the test failed
   on, each is rejected by Verus or fails a test that stays. One of them is a
   mutant of `proofs.toml`, so the job checks that it still is.
+- **Success is still asked for.** Where a contract allows a refusal without
+  saying when, as that of `handoff::resume` does, tests that stay get each
+  success it can return.
 
 Tests of what is listed above as not covered stay, and so do the tests of
 progress, budgets and cost, `model.rs`, `differential.rs` and the simulator's
@@ -1599,7 +1602,8 @@ rows. `leader.rs` and `follower.rs` have no contracts, so the tests that drive a
 whole replica stay: they check that the machines call what is proved as its
 contracts ask.
 
-To take out another, add its entry; `check_proofs.py retired` checks the names.
+To take out another, add its entry; `check_proofs.py retired` checks the names,
+and that each test that remains is one that always runs.
 If a proof or a mutant named there goes, the entry needs another, or the test
 comes back.
 

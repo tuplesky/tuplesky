@@ -497,17 +497,19 @@ file = "crates/a/tests/t.rs"
 properties = ["S3"]
 proof = ["crates/a/src/t/proof.rs::theorem"]
 premises = "None."
-remains = ["crates/a/src/t.rs::kept"]
+remains = ["crates/a/src/t.rs::tests::kept"]
 tests = [{ name = "gone", checked = "A thing.", control = "m" }]
 """
 
-    def errors(self, toml: str, tests: str = "fn helper() {}\n") -> list[str]:
+    KEPT = "#[cfg(test)]\nmod tests {\n    /// Why.\n    #[test]\n    fn kept() {}\n}\n"
+
+    def errors(self, toml: str, tests: str = "fn helper() {}\n", source: str = KEPT) -> list[str]:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             for name, text in {
                 "proofs/retired.toml": toml,
                 "crates/a/tests/t.rs": tests,
-                "crates/a/src/t.rs": "#[test]\nfn kept() {}\n",
+                "crates/a/src/t.rs": source,
                 "crates/a/src/t/proof.rs": "proof fn theorem<T>(x: T) {}\n// fn remark()\n",
             }.items():
                 (root / name).parent.mkdir(parents=True, exist_ok=True)
@@ -528,7 +530,7 @@ tests = [{ name = "gone", checked = "A thing.", control = "m" }]
         for old, new, said in [
             ("::theorem", "::remark", "proof crates/a/src/t/proof.rs::remark is not there"),
             ("proof.rs::theorem", "other.rs::theorem", "is not there"),
-            ("::kept", "::lost", "remains crates/a/src/t.rs::lost is not there"),
+            ("::kept", "::lost", "remains crates/a/src/t.rs::tests::lost is not there"),
             ('"m"', '"n"', "no mutant n of a"),
             ('"m"', '"other"', "no mutant other of a"),
             ('"S3"', '"S10"', "no property S10"),
@@ -540,6 +542,31 @@ tests = [{ name = "gone", checked = "A thing.", control = "m" }]
                 found = self.errors(self.GROUP.replace(old, new))
                 self.assertEqual(len(found), 1)
                 self.assertIn(said, found[0])
+
+    def test_a_function_is_named_by_the_type_it_is_of(self):
+        source = self.KEPT + "impl<T> A<T> {\n    fn new(x: T) {}\n}\nimpl B {\n    fn new() {}\n}\n"
+        proof = "crates/a/src/t/proof.rs::theorem"
+        for name, said in [("A<T>::new", None), ("B::new", None), ("new", "is not there"), ("C::new", "is not there")]:
+            with self.subTest(name=name):
+                found = self.errors(self.GROUP.replace(proof, f"crates/a/src/t.rs::{name}"), source=source)
+                self.assertEqual([said in e for e in found], [] if said is None else [True])
+        twice = source + "impl B {\n    #[cfg(any())]\n    fn new() {}\n}\n"
+        found = self.errors(self.GROUP.replace(proof, "crates/a/src/t.rs::B::new"), source=twice)
+        self.assertIn("names 2 functions", found[0])
+
+    def test_what_remains_must_be_a_test_that_runs(self):
+        for old, new in [
+            ("#[test]\n", ""),
+            ("#[test]\n", "#[test]\n    #[ignore = \"slow\"]\n"),
+            ("#[test]\n", "#[test]\n    #[cfg(any())]\n"),
+            ("#[test]\n", '#[cfg_attr(feature = "f", test)]\n'),
+            ("#[cfg(test)]\n", '#[cfg(all(test, feature = "f"))]\n'),
+            ("#[cfg(test)]\n", '#![cfg(feature = "f")]\nuse a::b;\n#[cfg(test)]\n'),
+        ]:
+            with self.subTest(new=new):
+                self.assertNotEqual(self.KEPT, source := self.KEPT.replace(old, new))
+                self.assertIn("not a test that always runs", self.errors(self.GROUP, source=source)[0])
+        self.assertEqual(self.errors(self.GROUP, source=self.KEPT.replace("#[test]", "#[tokio::test]")), [])
 
     def test_a_test_listed_twice_fails(self):
         self.assertIn("listed twice", self.errors(self.GROUP + self.GROUP)[0])

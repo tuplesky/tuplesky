@@ -171,7 +171,8 @@ check-tools --proofs` and runs `scripts/ci/check_proofs.py`, which fails if:
   or trusted body has changed;
 * `proofs/retired.toml`, the table of the tests that a proof replaced
   (task-d143), names a test that is still there, a proof or a remaining test
-  that is not, or a control that is no mutant of `proofs.toml`;
+  that is not, a remaining test that is ignored or runs only under some
+  condition, or a control that is no mutant of `proofs.toml`;
 * `verusfmt` would change a file with a `verus!` region;
 * Verus does not prove a crate `proofs/proofs.toml` names, under
   `--no-cheating`;
