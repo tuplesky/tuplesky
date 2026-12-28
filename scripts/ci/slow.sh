@@ -7,11 +7,16 @@ img=$(mktemp "$RUNNER_TEMP/slow-XXXXXX")
 mnt="$RUNNER_TEMP/slow"
 mkdir "$mnt"
 sudo modprobe dm-delay
-truncate -s 6G "$img"
-loop=$(sudo losetup --find --show "$img")
+# Allocate the backing extents now. Bypass the second page cache,
+# retaining the guest's ext4 journal, both sets of barriers and dm-delay.
+test "$(findmnt -no TARGET -T "$img")" = "$(findmnt -no TARGET -T /var/lib/docker)"
+fallocate -l 6G "$img"
+loop=$(sudo losetup --direct-io=on --find --show "$img")
+test "$(cat /sys/block/"$(basename "$loop")"/loop/dio)" = 1
+echo "Loop direct I/O enabled"
 n=$(sudo blockdev --getsz "$loop")
 map="delay-$GITHUB_RUN_ID"
-sudo mkfs.ext4 -q -E lazy_itable_init=0,lazy_journal_init=0 "$loop"
+sudo mkfs.ext4 -q -E nodiscard,lazy_itable_init=0,lazy_journal_init=0 "$loop"
 echo "0 $n delay $loop 0 0 $loop 0 0 $loop 0 $delay" | sudo dmsetup create "$map"
 sudo dmsetup table "$map"
 sudo mount -o barrier /dev/mapper/"$map" "$mnt"
