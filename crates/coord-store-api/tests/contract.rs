@@ -308,6 +308,47 @@ fn encode_is_postcards_encoding() {
     }
 }
 
+/// A torn or altered header must have the same interpretation on both
+/// sides of an upgrade. The original decoder deserialized an owned Vec.
+#[test]
+fn borrowed_and_owned_postcard_decoders_agree_on_damaged_rows() {
+    fn compare(bytes: &[u8]) {
+        let original = postcard::take_from_bytes::<StoreEnvelopeV1>(bytes)
+            .ok()
+            .filter(|(row, rest)| rest.is_empty() && row.payload.len() <= MAX_ENVELOPE_PAYLOAD)
+            .map(|(row, _)| row);
+        let borrowed = StoreEnvelopeV1::decode_ref(bytes)
+            .ok()
+            .map(|row| StoreEnvelopeV1 {
+                record_kind: row.record_kind,
+                schema_version: row.schema_version,
+                payload: row.payload.to_vec(),
+            });
+        assert_eq!(original, borrowed, "{bytes:?}");
+    }
+
+    for length in [0, 1, 127, 128, 300] {
+        let mut bytes = StoreEnvelopeV1 {
+            record_kind: u16::MAX,
+            schema_version: 128,
+            payload: vec![0x5a; length],
+        }
+        .encode()
+        .unwrap();
+        for end in 0..=bytes.len() {
+            compare(&bytes[..end]);
+        }
+        for i in 0..bytes.len() - length {
+            let saved = bytes[i];
+            for byte in u8::MIN..=u8::MAX {
+                bytes[i] = byte;
+                compare(&bytes);
+            }
+            bytes[i] = saved;
+        }
+    }
+}
+
 /// `encode_value` encodes a value in place after the header: the bytes are
 /// the envelope of the value's own encoding, and a value over the payload
 /// limit is refused as the envelope would be.
