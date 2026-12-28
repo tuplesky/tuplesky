@@ -3,6 +3,23 @@
 What an operator should know about a build before running it. The
 newest entry comes first.
 
+## After alpha.2: strict holds projection commits too
+
+Under either journal profile a projection commit now waits for 32
+records or 5 ms, or less when something that reads the projection asks
+(task-d86, #390). Before, only replay held them.
+
+- **Durability is unchanged.** Under strict each commit the hold lets
+  out is still durable, and held records are already in the journal,
+  replayed after a crash before the voter serves.
+- **Why.** On the Jepsen runner it cut strict voters' CPU per operation
+  by 2 to 21% and the materializer's by 26 to 42%, with the same p50 at
+  low load.
+- **Upgrade.** A node that names strict gets the hold on its next
+  start. `projection_commit_records = 0` in `[journal]` turns it off.
+- **Rust callers.** `JournaledError::HoldUnderStrict` is gone; a match
+  on it drops that arm.
+
 ## v0.1.0-alpha.2
 
 The second alpha, after v0.1.0-alpha.1 (whose code is alpha-rc1's). It
@@ -495,14 +512,6 @@ A voter whose config names no journal profile now runs
 - **Keeping strict.** Name it: `[journal] profile =
   "journaled-strict-v1"`. Switching either way needs nothing beyond a
   restart; no answer is lost across one.
-- **Strict holds projection commits too (task-d86, #390).** Under
-  either profile a projection commit now waits for 32 records or 5 ms,
-  or less when something that reads the projection asks. Under strict
-  each commit it lets out is still durable, and held records are in the
-  journal, replayed after a crash. On the runner it cut strict voters'
-  CPU per operation by 2 to 21%. A node that names strict gets it on its
-  next start; `projection_commit_records = 0` in `[journal]` turns it
-  off.
 - **`coord-harness`** writes the profile into every voter's config
   (`--journal-profile`, default `replay`) and records it in `harness.json`.
   A domain provisioned before this change has no profile in its configs,
