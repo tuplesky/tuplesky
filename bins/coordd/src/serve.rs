@@ -3132,9 +3132,43 @@ impl<P: Persistence + LocalBaseline> Domain<P> {
                     self.on_transport(transport, event, &clock);
                 }
                 Some(Arrived::Peer(event)) => {
-                    self.peer_streak = self.peer_streak.saturating_add(1);
-                    self.since_flush = self.since_flush.saturating_add(1);
-                    self.on_peer_plane(transport, event);
+                    self.take_peer(transport, event);
+                    // Votes often arrive together on the leader. Spend only
+                    // the rest of this run's budget, one authenticated event
+                    // at a time. No waiting to fill a batch, and no change
+                    // to which lane or which plane would be polled first.
+                    let remaining = coord_daemon::peer_budget::remaining(
+                        self.peer_streak,
+                        self.since_flush,
+                        PEER_BEFORE_API,
+                        FLUSH_EVENTS,
+                    );
+                    for _ in 0..remaining {
+                        let now = std::time::Instant::now();
+                        if !self.can_take_peer()
+                            || wake.is_some_and(|due| due <= now)
+                            || self.hand_off_due(hold, now)
+                        {
+                            break;
+                        }
+                        if self.renew() {
+                            return;
+                        }
+                        // A release can contradict this node's record.
+                        // Check it before another frame can answer a caller.
+                        if let Some(mismatch) = self.settle_from_records() {
+                            say_diverged(&self.divergence(&mismatch));
+                            return;
+                        }
+                        let Some(next) = self
+                            .plane
+                            .as_mut()
+                            .and_then(|p| p.transport.try_control_event())
+                        else {
+                            break;
+                        };
+                        self.take_peer(transport, next);
+                    }
                 }
                 None => return,
             }
@@ -5763,6 +5797,30 @@ impl<P: Persistence + LocalBaseline> Domain<P> {
             }
             TransportEvent::Connected { .. } => self.links_moved = true,
         }
+    }
+
+    /// Charge each peer event exactly once, including one taken without
+    /// another poll of the runtime.
+    fn take_peer(&mut self, api: &Transport, event: TransportEvent) {
+        self.peer_streak = self.peer_streak.saturating_add(1);
+        self.since_flush = self.since_flush.saturating_add(1);
+        self.on_peer_plane(api, event);
+    }
+
+    /// Hand control back to the full loop on a link change, a stop, a full
+    /// journal group or a leadership change. The machine's stop signals
+    /// are normally copied into the domain by the next turn.
+    fn can_take_peer(&self) -> bool {
+        matches!(&self.backing, Backing::Voting(v)
+            if v.leads() && v.node().lowers_in_groups()
+                && v.node().machine().halted().is_none()
+                && v.node().machine().recovery_cycle().is_none()
+                && v.node().machine().catch_up_divergence().is_none())
+            && !self.links_moved
+            && self.stopping.is_none()
+            && self.answered_otherwise.is_none()
+            && self.queued() < FLUSH_QUEUED
+            && self.plane.as_ref().is_some_and(|p| p.transport.has_event())
     }
 
     /// One event from the peer plane.
@@ -9775,6 +9833,26 @@ unserved_order_above=25 unserved_no_snapshot=26 unserved_first_row=27";
         );
         for refused in ["", "0", "1001", "140ms", "-1", "0.5"] {
             assert_eq!(super::initial_rtt(refused), None, "{refused:?}");
+        }
+    }
+
+    #[test]
+    fn draining_ready_votes_stops_at_the_first_budget() {
+        for streak in (1..=PEER_BEFORE_API + 1).chain([u32::MAX]) {
+            for events in (1..=FLUSH_EVENTS + 1).chain([u32::MAX]) {
+                let extra = coord_daemon::peer_budget::remaining(
+                    streak,
+                    events,
+                    PEER_BEFORE_API,
+                    FLUSH_EVENTS,
+                );
+                let must_yield = |n| {
+                    poll_api_first(streak.saturating_add(n))
+                        || flush_due(0, false, true, events.saturating_add(n))
+                };
+                assert!((0..extra).all(|n| !must_yield(n)));
+                assert!(must_yield(extra));
+            }
         }
     }
 

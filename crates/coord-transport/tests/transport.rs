@@ -3403,6 +3403,48 @@ async fn linked(a: Limits, b: Limits) -> (Fixture, Transport, Transport) {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn draining_control_preserves_provenance_order_and_other_lanes() {
+    let (f, a, mut b) = linked(limits(), limits()).await;
+    assert!(b.try_control_event().is_none());
+    connect_lane(&a, &b, &f.ids[1], Lane::Bulk).await;
+    let sent = a.send_many(dest(1, Lane::Control), DOMAIN, numbered(3));
+    assert!(sent.iter().all(Result::is_ok));
+    for expected in said(3) {
+        let frame = timeout(Duration::from_secs(5), async {
+            loop {
+                if let Some(event) = b.try_control_event() {
+                    break event;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        let TransportEvent::PeerFrame {
+            provenance,
+            payload,
+            lane,
+            ..
+        } = frame
+        else {
+            panic!("expected a control frame");
+        };
+        assert_eq!(provenance.from(), r(0));
+        assert_eq!(provenance.incarnation(), inc(1));
+        assert_eq!(lane, Lane::Control);
+        assert_eq!(payload, expected);
+    }
+    assert!(b.try_control_event().is_none());
+    assert!(matches!(
+        event(&mut b).await,
+        TransportEvent::Connected {
+            lane: Lane::Bulk,
+            ..
+        }
+    ));
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn an_acknowledgement_cadence_asked_of_a_peer_still_delivers() {
     // task-d70: both ends ask the other to acknowledge after eight
     // packets or two milliseconds, then at the default and with nothing

@@ -126,6 +126,7 @@ measured = [
     { file = "crates/coord-daemon/src/reads/rounds/proof.rs" },
     { file = "crates/coord-daemon/src/reads/wait.rs" },
     { file = "crates/coord-daemon/src/reads/wait/proof.rs" },
+    { file = "crates/coord-daemon/src/peer_budget.rs" },
     { file = "crates/coord-daemon/src/peer_store/rows.rs" },
     { file = "crates/coord-daemon/src/peer_store/rows/proof.rs" },
     { file = "crates/coord-storage/src/apply/flights.rs" },
@@ -8483,3 +8484,12 @@ file = "link.rs"
 old = "    t.all_on(cfg, b, c, path) && ((t.b(b).acc)(c).contains(leader) || (t.b(b).path)(leader, c)\n        == path)\n"
 new = "    t.all_on(cfg, b, c, path)\n"
 fails = ["link::theorem_a_fast_decision_is_recorded"]
+
+[[mutant]]
+name = "peer-drain-overruns-flush"
+what = "a leader spends the entire peer budget even when a flush is due sooner"
+crate = "coord-daemon"
+file = "peer_budget.rs"
+old = "flush_limit.saturating_sub(events)"
+new = "flush_limit"
+fails = ["peer_budget::remaining"]

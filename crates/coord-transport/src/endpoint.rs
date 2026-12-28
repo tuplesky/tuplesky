@@ -2114,6 +2114,14 @@ impl Transport {
         emitted.map(|e| e.event)
     }
 
+    /// Take one already queued control event without waiting for it.
+    pub fn try_control_event(&mut self) -> Option<TransportEvent> {
+        self.events[Lane::Control.index()]
+            .try_recv()
+            .ok()
+            .map(|e| e.event)
+    }
+
     /// Whether an event is waiting to be taken (task-d115, lever 8). A
     /// loop holding work for the runtime hands it off once none is,
     /// rather than taking another pass to find out.
