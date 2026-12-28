@@ -521,6 +521,7 @@ fn a_lagging_voter_slows_the_leader_until_it_is_back() {
         voter.on_progress(&report(ballot(), r(0), 0), at(s));
     }
     assert!(voter.take_reserve_changes().is_empty());
+    assert_eq!(voter.progress_counts(), (0, 0), "neither was read");
     assert_eq!(voter.reserve().map(|r| r.started()), Some(0));
     // Replica 1 is behind, executing nothing, for 30 s.
     for s in (0..=30).step_by(5) {

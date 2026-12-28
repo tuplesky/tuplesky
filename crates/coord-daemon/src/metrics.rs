@@ -789,6 +789,14 @@ pub struct Cost {
     /// Submissions dropped at the reserve's rate, since it started.
     #[serde(default)]
     pub reserve_limited: u64,
+    /// Voters' progress reports this voter read while it led the ballot
+    /// they named, since it started: what the reserve is kept from.
+    #[serde(default)]
+    pub progress_reports: u64,
+    /// Progress reports refused: not from the collector beside the voter
+    /// named, or undecodable.
+    #[serde(default)]
+    pub progress_reports_refused: u64,
     /// Why the domain loop lowered when it did (task-d73): beside
     /// `flushes`, which counts how many events each flush followed.
     #[serde(default)]

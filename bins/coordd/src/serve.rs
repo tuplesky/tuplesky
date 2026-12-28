@@ -2363,6 +2363,8 @@ impl<P: Persistence + LocalBaseline> Domain<P> {
                 .reserve()
                 .map_or(0, coord_daemon::reserve::CatchUpReserve::expired),
             reserve_limited: voter.reserve_reading(std::time::Instant::now()).1,
+            progress_reports: voter.progress_counts().0,
+            progress_reports_refused: voter.progress_counts().1,
             flush_causes: self.flush_causes,
             busy,
             uptime: now.saturating_duration_since(self.started),
@@ -4996,14 +4998,14 @@ impl<P: Persistence + LocalBaseline> Domain<P> {
             return;
         };
         let Ok(progress) = coord_collector::decode_progress(frame) else {
-            self.frontend.counts.unserved += 1;
+            voter.refuse_progress();
             return;
         };
         let membership = &self.frontend.membership;
         if !reported_by_its_voter(collector_of, &progress, |node| {
             membership.voter_incarnation(node)
         }) {
-            self.frontend.counts.unserved += 1;
+            voter.refuse_progress();
             return;
         }
         let now = std::time::Instant::now();

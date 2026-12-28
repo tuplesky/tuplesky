@@ -582,6 +582,8 @@ fn a_rendered_snapshot_carries_no_secret_or_key_shaped_text() {
             reserves_started: 3,
             reserves_expired: 1,
             reserve_limited: 44,
+            progress_reports: 120,
+            progress_reports_refused: 2,
             flush_causes: FlushCauses {
                 idle: 5000,
                 events: 40,
@@ -717,6 +719,8 @@ fn a_rendered_snapshot_carries_no_secret_or_key_shaped_text() {
         ("reserves_started", serde_json::Value::from(3)),
         ("reserves_expired", serde_json::Value::from(1)),
         ("reserve_limited", serde_json::Value::from(44)),
+        ("progress_reports", serde_json::Value::from(120)),
+        ("progress_reports_refused", serde_json::Value::from(2)),
     ] {
         assert_eq!(fields.remove(field), Some(value), "{field} is on the line");
     }

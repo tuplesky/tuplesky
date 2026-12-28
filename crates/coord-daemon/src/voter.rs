@@ -177,6 +177,9 @@ pub struct Voter<P: Persistence> {
     reserve_limited: u64,
     /// What the reserve changed, kept for the log.
     reserve_changes: Vec<crate::reserve::ReserveChange>,
+    /// Progress reports read while leading, and refused (task-d172).
+    progress_read: u64,
+    progress_refused: u64,
     /// The stores of Syncs this voter learned from their durable rows
     /// rather than from its synchronized selection, a superseded Sync's
     /// (Astra on #326's five-voter case, again on #327), kept until the
@@ -251,6 +254,8 @@ impl<P: Persistence> Voter<P> {
             reserve_rate: None,
             reserve_limited: 0,
             reserve_changes: Vec::new(),
+            progress_read: 0,
+            progress_refused: 0,
         }
     }
 
@@ -301,6 +306,7 @@ impl<P: Persistence> Voter<P> {
         {
             return;
         }
+        self.progress_read += 1;
         let entered = self.node.machine().entered();
         let executed = self.node.machine().executed_through().get();
         self.follow_reserve(now);
@@ -325,6 +331,18 @@ impl<P: Persistence> Voter<P> {
         if self.reserve.is_some() {
             self.follow_reserve(now);
         }
+    }
+
+    /// Count a progress report refused before it was read: not from the
+    /// collector beside the voter it names, or undecodable.
+    pub const fn refuse_progress(&mut self) {
+        self.progress_refused += 1;
+    }
+
+    /// Progress reports read while this voter led a ballot they named,
+    /// and refused, since it started (task-d172).
+    pub const fn progress_counts(&self) -> (u64, u64) {
+        (self.progress_read, self.progress_refused)
     }
 
     /// What the reserve changed since the last call, for the log: a

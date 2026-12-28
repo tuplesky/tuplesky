@@ -22,7 +22,9 @@ long as the load lasted, and the domain ran one fault short.
 - **Reading it.** The leader logs `catch-up reserve:` lines as one
   starts, closes or runs out. The metrics line's cost carries
   `reserve_per_second`, `reserves_started`, `reserves_expired` and
-  `reserve_limited` (submissions dropped at the reserve's rate).
+  `reserve_limited` (submissions dropped at the reserve's rate), and the
+  leader counts the progress reports it read (`progress_reports`) and
+  refused (`progress_reports_refused`).
 - **Turning it off.** `[limits] catch_up_reserve = false`.
 - **Mixed versions.** Voters report their progress to the leader on a
   capability that both ends must know (`0x0021`). Under a leader of an
