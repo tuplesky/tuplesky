@@ -221,7 +221,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        delay: [0, 5, 12]
+        delay: [25]
     name: jepsen (extra flush delay ${{ matrix.delay }} ms)
     runs-on: ubuntu-24.04
     timeout-minutes: 120
