@@ -3035,7 +3035,7 @@ impl<P: Persistence> Node<P> {
                 }
             }
             if grouping && self.release_at_execution {
-                Self::release_executed(&mut effects, &mut out, self.frontend, &self.release_held)?;
+                self.release_executed(command, &mut effects, &mut out)?;
             }
             self.release_held.remove(&command);
             self.release.applied(&command, std::time::Instant::now());
@@ -3083,22 +3083,25 @@ impl<P: Persistence> Node<P> {
     ///
     /// Only where the domain activated the rule
     /// ([`Node::set_release_at_execution`]), and never for a command in
-    /// `held`, which this node held unexecuted when the rule was switched
+    /// `release_held`, which this node held unexecuted when the rule was switched
     /// on: its result waits for its group, as it would have.
     fn release_executed(
+        &mut self,
+        command: CommandId,
         effects: &mut Vec<Effect>,
         out: &mut Outbound,
-        frontend: PeerId,
-        held: &std::collections::BTreeSet<CommandId>,
     ) -> Result<(), DriveError> {
         let mut rest = Vec::with_capacity(effects.len());
         for effect in effects.drain(..) {
-            match (&effect, frontend_frame(&effect, frontend)) {
+            match (&effect, frontend_frame(&effect, self.frontend)) {
                 (Effect::Released(released), Some(frame))
-                    if !held.contains(&released.established().command()) =>
+                    if !self
+                        .release_held
+                        .contains(&released.established().command()) =>
                 {
                     out.frontend
                         .push(frame.map_err(|e| DriveError::Encode(format!("{e:?}")))?);
+                    self.applier.note_release(command, released);
                 }
                 _ => rest.push(effect),
             }

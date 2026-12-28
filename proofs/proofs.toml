@@ -130,6 +130,7 @@ measured = [
     { file = "crates/coord-daemon/src/peer_store/rows.rs" },
     { file = "crates/coord-daemon/src/peer_store/rows/proof.rs" },
     { file = "crates/coord-storage/src/apply/flights.rs" },
+    { file = "crates/coord-storage/src/apply/released.rs" },
     { file = "crates/coord-storage/src/apply/flights/proof.rs" },
     { file = "crates/coord-daemon/src/node/owed.rs" },
     { file = "crates/coord-daemon/src/node/owed/proof.rs" },
@@ -8493,3 +8494,30 @@ file = "peer_budget.rs"
 old = "flush_limit.saturating_sub(events)"
 new = "flush_limit"
 fails = ["peer_budget::remaining"]
+
+[[mutant]]
+name = "read-crosses-gap"
+what = "a group past the durable prefix is read even though it missed a release"
+crate = "coord-storage"
+file = "apply/flights.rs"
+old = "if !(group.released || landed(committed, group.position) || group.batches.journaled())"
+new = "if false"
+fails = ["apply::flights::Flights::<W>::readable"]
+
+[[mutant]]
+name = "read-speculative"
+what = "a speculative result is accepted as a final release"
+crate = "coord-storage"
+file = "apply/released.rs"
+old = "Self::Pending if matching && !speculative =>"
+new = "Self::Pending if matching =>"
+fails = ["apply::released::Coverage::release"]
+
+[[mutant]]
+name = "read-missed-release"
+what = "a later release can make up for a missing one"
+crate = "coord-storage"
+file = "apply/released.rs"
+old = "_ => Self::Blocked,"
+new = "_ => Self::Pending,"
+fails = ["apply::released::Coverage::submit"]

@@ -13,6 +13,8 @@
 //! application is irrevocable, and no watch event precedes it.
 
 mod flights;
+mod released;
+use released::Coverage;
 
 use coord_consensus::{AppliedOutcome, PayloadRecordV1};
 use coord_core::capability::{AdmissionFacts, AdmissionPurpose};
@@ -255,6 +257,7 @@ struct Group<V> {
     /// keeps the batches in order and the projection takes them in that
     /// order, so this one materialized means all of them did.
     last: Option<Pending>,
+    coverage: Coverage,
     /// Watch publications owed once the group has materialized, in order.
     publications: Vec<Publication>,
     /// The projection's snapshot every command of the group is planned
@@ -278,6 +281,7 @@ impl<V> Default for Group<V> {
             own: Arc::default(),
             batches: Batches::new(),
             last: None,
+            coverage: Coverage::Complete,
             publications: Vec::new(),
             snapshot: std::cell::OnceCell::new(),
         }
@@ -711,6 +715,7 @@ impl<P: Persistence> Applier<P> {
         self.inflight.hand_off(
             position,
             group.batches,
+            group.coverage == Coverage::Complete,
             InFlight {
                 own: group.own,
                 publications: group.publications,
@@ -856,12 +861,48 @@ impl<P: Persistence> Applier<P> {
     /// them may be read, and neither may a barrier the gate reads from
     /// this view.
     pub fn read_view(&self) -> Result<ReadView<P>, ApplyError> {
+        self.read_overlay(false)
+    }
+
+    /// The leader has passed this command through the activated execution
+    /// release gate. A retry without a new batch cannot cover a later row.
+    pub fn note_release(
+        &mut self,
+        command: CommandId,
+        release: &coord_core::capability::ReleasedResult,
+    ) {
+        let Some(group) = &mut self.group else { return };
+        let Some(last) = &group.last else { return };
+        let result = release.established();
+        let matching = result.command() == command
+            && result.position() == last.position
+            && result.result_digest() == last.result_digest
+            && result.revision() == last.revision;
+        group.coverage = group.coverage.release(matching, release.speculative());
+    }
+
+    /// For a confirmed leader read only. Also admit the contiguous prefix
+    /// of closed groups already disclosed under release at execution.
+    pub fn leader_read_view(&self) -> Result<ReadView<P>, ApplyError> {
+        self.read_overlay(true)
+    }
+
+    /// The frontier used for suppressing redundant pins of a behind view.
+    pub fn readable_through(&self) -> Option<coord_types::ids::ExecutionPosition> {
+        self.inflight.readable(self.committed).1
+    }
+
+    fn read_overlay(&self, released: bool) -> Result<ReadView<P>, ApplyError> {
         self.usable()?;
         let (view, meta, gate) = self.store.reader().snapshot()?.into_parts();
         let committed = meta.frontier.execution_position;
-        let (journaled, through) = self.inflight.journaled(Some(committed));
+        let (readable, through) = if released {
+            self.inflight.readable(Some(committed))
+        } else {
+            self.inflight.journaled(Some(committed))
+        };
         let mut overlay = LayeredOverlay::default();
-        for flight in self.inflight.iter().take(journaled) {
+        for flight in self.inflight.iter().take(readable) {
             if flight.position() > committed {
                 overlay.push(Arc::clone(&flight.work.own));
             }
@@ -1035,6 +1076,7 @@ impl<P: Persistence> Applier<P> {
                     let group = self.group.as_mut().expect("checked above");
                     Arc::make_mut(&mut group.own).extend(&updates);
                     group.batches.submit(barrier);
+                    group.coverage = group.coverage.submit();
                     group.last = Some(pending);
                     ApplyOutcome::Applied(Vec::new())
                 }

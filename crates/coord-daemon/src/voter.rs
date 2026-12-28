@@ -136,7 +136,7 @@ pub struct Voter<P: Persistence> {
     fenced_at: Option<Ballot>,
     /// The reads this voter holds as a leader (task-d50).
     reads: ReadBarrier,
-    /// The projection's completed frontier and the journaled position
+    /// The projection's completed frontier and the readable position
     /// read just before the last view taken for due reads, when that view
     /// was behind one of them (task-d58; #185, lead 17:43). While both
     /// still read exactly this, a new view would show what that one did.
@@ -1210,31 +1210,21 @@ impl<P: Persistence> Voter<P> {
         // projection is mid-commit, or quarantined) holds them all again,
         // as a view behind their position does.
         //
-        // The view is the projection's snapshot with the journaled groups
-        // in flight laid over it (`Applier::read_view`; #185, lead 17:43):
-        // what a command planned there reads, and what a release has
-        // already disclosed. So a read is answerable once its index is in
-        // the journal, not once the projection has committed that far,
-        // and it asks for no commit: the reads' asks were what cut the
-        // leader's held commits short, 71% of them at 120 callers and 98%
-        // at 30.
-        //
-        // A read can still be due before it is answerable: its index in
-        // the group still open, or in one whose append is still out.
-        // Between the two every pump would take a view only to find it
-        // behind. So once one was behind, none is taken again until the
-        // projection's completed frontier or the journaled position has
-        // moved from what it read before that one: nothing else changes
-        // what the view shows. Moved either way, as a reattached
-        // projection's could, a new view is taken.
+        // Start with the gated projection. A closed group above it can
+        // also be read if its batches are journaled (#185), or if every
+        // batch passed the activated final release gate (Section 4.5).
+        // Neither path asks the materializer for a commit. An open group,
+        // or a missing release before its append, still holds the read.
+        // After a miss, pin again only when the projection or the end of
+        // that contiguous prefix changes, including on a hand-off.
         let reaches = (
             self.node.applier().store().reader().completed(),
-            self.node.applier().journaled_through(),
+            self.node.applier().readable_through(),
         );
         let gated = if due.is_empty() || self.reads_behind_at == Some(reaches) {
             None
         } else {
-            self.node.applier().read_view().ok()
+            self.node.applier().leader_read_view().ok()
         };
         let mut again = Vec::new();
         for held in due {

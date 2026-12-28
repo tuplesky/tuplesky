@@ -104,6 +104,8 @@ pub struct Flight<W> {
     /// The position of its last command.
     position: ExecutionPosition,
     batches: Batches,
+    /// Every application in this closed group had its final release.
+    released: bool,
     /// What the applier keeps of it.
     pub work: W,
 }
@@ -144,17 +146,24 @@ impl<W> Flights<W> {
             batches.inv(),
         ensures
             final(self).inv(),
-            final(self)@ == old(self)@.push(Group { position: position@, batches: batches@ }),
+            final(self)@ == old(self)@.push(Group { position: position@, batches: batches@, released }),
     ))]
-    pub fn hand_off(&mut self, position: ExecutionPosition, batches: Batches, work: W) {
+    pub fn hand_off(
+        &mut self,
+        position: ExecutionPosition,
+        batches: Batches,
+        released: bool,
+        work: W,
+    ) {
         self.flights.push_back(Flight {
             position,
             batches,
+            released,
             work,
         });
         #[cfg(verus_keep_ghost)]
         proof! {
-            assert(self@ =~= old(self)@.push(Group { position: position@, batches: batches@ }));
+            assert(self@ =~= old(self)@.push(Group { position: position@, batches: batches@, released }));
         }
     }
 
@@ -270,6 +279,51 @@ impl<W> Flights<W> {
             i += 1;
         }
         (i, through)
+    }
+
+    /// Only for a confirmed current read. Stop at the first gap, even if
+    /// later groups have already been released. A release is never used
+    /// as evidence of persistence by `journaled`.
+    #[cfg_attr(verus_keep_ghost, verus_spec(r =>
+        requires self.inv(),
+        ensures
+            r.0 == readable(self@, number(committed), 0),
+            number(r.1) == reached(self@, number(committed), r.0 as int),
+            r.0 <= self@.len(),
+            forall|i: int| 0 <= i < r.0 ==> eligible(#[trigger] self@[i], number(committed)),
+    ))]
+    pub fn readable(
+        &self,
+        committed: Option<ExecutionPosition>,
+    ) -> (usize, Option<ExecutionPosition>) {
+        let mut through = committed;
+        let mut n = 0;
+        #[cfg_attr(verus_keep_ghost, verus_spec(
+            invariant
+                self.inv(),
+                n <= self@.len(),
+                readable(self@, number(committed), n as int) == readable(self@, number(committed), 0),
+                number(through) == reached(self@, number(committed), n as int),
+                forall|i: int| 0 <= i < n ==> eligible(#[trigger] self@[i], number(committed)),
+            ensures
+                n == readable(self@, number(committed), 0),
+            decreases self@.len() - n,
+        ))]
+        while n < self.flights.len() {
+            let group = &self.flights[n];
+            #[cfg(verus_keep_ghost)]
+            proof! {
+                assert(self@[n as int] == group@);
+            }
+            if !(group.released || landed(committed, group.position) || group.batches.journaled()) {
+                break;
+            }
+            if !landed(through, group.position) {
+                through = Some(group.position);
+            }
+            n += 1;
+        }
+        (n, through)
     }
 
     /// Take the oldest, if the projection has committed `through` it.

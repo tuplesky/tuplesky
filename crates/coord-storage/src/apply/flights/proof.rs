@@ -29,6 +29,7 @@ pub ghost struct Barriers {
 pub ghost struct Group {
     pub position: u64,
     pub batches: Barriers,
+    pub released: bool,
 }
 
 impl Barriers {
@@ -82,7 +83,7 @@ impl<W> View for Flight<W> {
     type V = Group;
 
     open(in crate::apply::flights) spec fn view(&self) -> Group {
-        Group { position: self.position@, batches: self.batches@ }
+        Group { position: self.position@, batches: self.batches@, released: self.released }
     }
 }
 
@@ -138,6 +139,22 @@ pub open spec fn journaled(groups: Seq<Group>, committed: Option<u64>, from: int
     if 0 <= from < groups.len() && (at_most(groups[from].position, committed)
         || groups[from].batches.journaled()) {
         journaled(groups, committed, from + 1)
+    } else {
+        from
+    }
+}
+
+/// This group's rows are visible to a confirmed read. The release
+/// bit is immaterial to every journal and landing predicate.
+pub open spec fn eligible(g: Group, committed: Option<u64>) -> bool {
+    at_most(g.position, committed) || g.batches.journaled() || g.released
+}
+
+pub open spec fn readable(groups: Seq<Group>, committed: Option<u64>, from: int) -> int
+    decreases groups.len() - from,
+{
+    if 0 <= from < groups.len() && eligible(groups[from], committed) {
+        readable(groups, committed, from + 1)
     } else {
         from
     }
@@ -222,7 +239,7 @@ pub ghost enum Move {
     /// The next command is executed in the open group.
     Execute(Execution),
     /// The open group is handed off.
-    HandOff,
+    HandOff(bool),
     /// A batch gets into the journal.
     Append(BarrierId),
     /// The applier hears a storage fact.
@@ -252,7 +269,7 @@ impl Applied {
                 &&& forall|i: int|
                     0 <= i < self.log.len() ==> (#[trigger] self.log[i]).position < new.position
             },
-            Move::HandOff => self.last is Some,
+            Move::HandOff(_) => self.last is Some,
             Move::Append(_) => true,
             Move::Note(StorageEvent::JournalDurable { barrier_id, .. }) => self.journal.contains(
                 barrier_id,
@@ -273,8 +290,10 @@ impl Applied {
                 last: Some(new.position),
                 ..self
             },
-            Move::HandOff => Applied {
-                groups: self.groups.push(Group { position: self.last->0, batches: self.open }),
+            Move::HandOff(released) => Applied {
+                groups: self.groups.push(
+                    Group { position: self.last->0, batches: self.open, released },
+                ),
                 open: Barriers::empty(),
                 last: None,
                 ..self
@@ -386,7 +405,7 @@ proof fn lemma_stays_accounted(now: Applied, m: Move, i: int)
     if !now.journal.contains(now.log[i].barrier) {
         if now.open_awaits(i) {
             match m {
-                Move::HandOff => {
+                Move::HandOff(_) => {
                     assert(now.log[i].position <= now.log.last().position);
                     assert(next.awaits(i, now.groups.len() as int));
                 },

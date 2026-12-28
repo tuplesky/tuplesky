@@ -769,13 +769,17 @@ fn a_read_held_at_the_barrier_is_served_over_the_held_commit_without_asking_for_
     );
 }
 
-/// What a read is served over is what a release has disclosed: a group
-/// whose journal append is still out is not laid over the projection
-/// (#185, lead 17:43). The read waits for the append, and is served once
-/// it is back, with the projection still holding none of the put and no
-/// commit asked for.
 #[test]
 fn a_read_whose_group_is_still_being_journaled_waits_for_the_append_and_not_the_commit() {
+    outstanding_append(false);
+}
+
+#[test]
+fn a_confirmed_read_sees_a_final_execution_release_before_the_append_returns() {
+    outstanding_append(true);
+}
+
+fn outstanding_append(release: bool) {
     use coord_storage::Persistence as _;
     let (mut voter, handle) = held_lone_leader();
     let (appender, appends) = coord_storage::ManualAppender::new();
@@ -792,6 +796,7 @@ fn a_read_whose_group_is_still_being_journaled_waits_for_the_append_and_not_the_
         .store()
         .materialized_through()
         .unwrap();
+    voter.node_mut().set_release_at_execution(release);
     submit_put(&mut voter);
     // The put's record is journaled and taken back, so the leader learns
     // it; then it executes, and its group is handed off with its own
@@ -808,6 +813,9 @@ fn a_read_whose_group_is_still_being_journaled_waits_for_the_append_and_not_the_
     assert!(voter.node().can_execute(), "the put is learned");
     assert_eq!(voter.node().executed, 0);
     voter.flush().expect("staged and journaled");
+    let t0 = MonotonicMillis::ZERO;
+    let out = voter.on_read(&read(2), Origin::Connection(9), t0);
+    assert!(out.reads.is_empty(), "an open group is never visible");
     voter.finish().expect("handed off");
     assert_eq!(voter.node().executed, 1);
     assert!(
@@ -815,18 +823,38 @@ fn a_read_whose_group_is_still_being_journaled_waits_for_the_append_and_not_the_
         "the group's append is still out"
     );
 
-    let t0 = MonotonicMillis::ZERO;
-    let out = voter.on_read(&read(2), Origin::Connection(9), t0);
-    assert!(
-        out.reads.is_empty(),
-        "a read is not served over a group the journal does not hold yet"
+    let out = voter.pump_reads(t0);
+    let early = if release {
+        Some(served_k1(&out))
+    } else {
+        assert!(out.reads.is_empty(), "no release, wait for the append");
+        None
+    };
+    let applier = voter.node().applier();
+    assert_eq!(
+        applier
+            .read_view()
+            .unwrap()
+            .meta()
+            .frontier
+            .execution_position,
+        base,
+        "an ordinary policy view stays behind the append"
     );
-
+    assert!(applier.journaled_through().is_none_or(|p| p <= base));
     while appends.run() {
         voter.settle().expect("settled");
     }
     let out = voter.pump_reads(t0);
-    served_k1(&out);
+    if let Some(bytes) = early {
+        assert!(out.reads.is_empty(), "the append cannot answer twice");
+        assert_eq!(
+            served_k1(&voter.on_read(&read(3), Origin::Connection(9), t0)),
+            bytes
+        );
+    } else {
+        served_k1(&out);
+    }
     voter.settle().expect("settled");
     assert_eq!(handle.waiting(), 0, "the read asked for no commit");
     assert_eq!(
