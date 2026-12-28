@@ -556,7 +556,8 @@ read it. Half the leases are then revoked, within a TTL of their grant so
 that most are still alive, and the others are left to run out after 5 to
 20 s, while the clients watch them end. An ending is no operation of the
 history's, so the checker compares the operations' times, and reports only
-what no order of events explains:
+what no order of events explains. A renewal or an attach that got no answer
+counts as done once a later read shows it was:
 
 | Error | What it means |
 | --- | --- |
