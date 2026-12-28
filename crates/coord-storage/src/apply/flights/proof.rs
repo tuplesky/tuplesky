@@ -144,20 +144,20 @@ pub open spec fn journaled(groups: Seq<Group>, committed: Option<u64>, from: int
     }
 }
 
-/// This group's rows are visible to a confirmed read. The release
-/// bit is immaterial to every journal and landing predicate.
-pub open spec fn eligible(g: Group, committed: Option<u64>) -> bool {
-    at_most(g.position, committed) || g.batches.journaled() || g.released
-}
-
-pub open spec fn readable(groups: Seq<Group>, committed: Option<u64>, from: int) -> int
+/// Only closed, fully released groups with unchanged authorization can
+/// extend the journaled prefix. A later journal event cannot fill a gap.
+pub open spec fn released_end(groups: Seq<Group>, from: int) -> int
     decreases groups.len() - from,
 {
-    if 0 <= from < groups.len() && eligible(groups[from], committed) {
-        readable(groups, committed, from + 1)
+    if 0 <= from < groups.len() && groups[from].released {
+        released_end(groups, from + 1)
     } else {
         from
     }
+}
+
+pub open spec fn readable(groups: Seq<Group>, committed: Option<u64>) -> int {
+    released_end(groups, journaled(groups, committed, 0))
 }
 
 /// The position that the first `n` of `groups` reach.
@@ -520,6 +520,60 @@ pub proof fn theorem_what_is_said_to_be_journaled_is(
             let g = choose|g: int| #[trigger] now.awaits(i, g);
             assert(g >= n);
         }
+    }
+}
+
+proof fn lemma_released_end(groups: Seq<Group>, from: int)
+    requires
+        0 <= from <= groups.len(),
+    ensures
+        from <= released_end(groups, from) <= groups.len(),
+        forall|i: int| from <= i < released_end(groups, from) ==> (#[trigger] groups[i]).released,
+    decreases groups.len() - from,
+{
+    if from < groups.len() && groups[from].released {
+        lemma_released_end(groups, from + 1);
+    }
+}
+
+/// Through a confirmed read's frontier, every execution not in the
+/// journal belongs to a closed group with final releases. An open group,
+/// a later released group beyond a gap, or a failed append alone cannot
+/// provide this justification. The separate journal theorem above holds
+/// for either value of the release flag on every hand-off.
+pub proof fn theorem_readable_execution_has_evidence(
+    committed: Option<u64>,
+    moves: Seq<Move>,
+    i: int,
+)
+    requires
+        run(Applied::begins(committed), moves) is Some,
+    ensures
+        ({
+            let now = run(Applied::begins(committed), moves)->0;
+            let n = readable(now.groups, now.committed);
+            0 <= i < now.log.len() && at_most(
+                now.log[i].position,
+                reached(now.groups, now.committed, n),
+            ) ==> now.journal.contains(now.log[i].barrier) || exists|g: int|
+                0 <= g < n && #[trigger] now.awaits(i, g) && now.groups[g].released
+        }),
+{
+    let now = run(Applied::begins(committed), moves)->0;
+    lemma_run(committed, moves);
+    let n = readable(now.groups, now.committed);
+    let j = journaled(now.groups, now.committed, 0);
+    lemma_journaled(now.groups, now.committed, 0);
+    lemma_released_end(now.groups, j);
+    lemma_reached(now.groups, now.committed, n);
+    if 0 <= i < now.log.len() && at_most(now.log[i].position, reached(now.groups, now.committed, n))
+        && !now.journal.contains(now.log[i].barrier) {
+        assert(now.accounted(i));
+        assert(!now.open_awaits(i));
+        let g = choose|g: int| #[trigger] now.awaits(i, g);
+        assert(g < n);
+        assert(g >= j);
+        assert(now.groups[g].released);
     }
 }
 

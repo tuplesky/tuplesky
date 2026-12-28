@@ -1224,7 +1224,7 @@ impl<P: Persistence> Voter<P> {
         let gated = if due.is_empty() || self.reads_behind_at == Some(reaches) {
             None
         } else {
-            self.node.applier().leader_read_view().ok()
+            self.node.applier().released_read_view().ok()
         };
         let mut again = Vec::new();
         for held in due {

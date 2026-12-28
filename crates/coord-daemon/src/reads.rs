@@ -4,11 +4,10 @@
 //! follows instead of ordering it. The leader takes the read's index
 //! (its ballot's next sequence number) when the read arrives, confirms
 //! its ballot with a round started after that, waits until everything
-//! it proposed below the index has executed and its projection has
-//! materialized through what it had executed then, and plans the read
-//! over one snapshot of that state. Anything else is a refusal, and a
-//! refused read is ordered by its frontend instead: the barrier never
-//! answers with anything weaker.
+//! it proposed below the index has executed, and plans the read over
+//! one gated view reaching that execution position. Beyond the journal
+//! this includes only closed groups with final releases and unchanged
+//! authorization. A refusal goes back to the ordered path.
 //!
 //! [`ReadBarrier`] is the bookkeeping, with no machine and no store in
 //! it, so every rule it applies is tested here on its own. The voter

@@ -510,7 +510,7 @@ The argument:
   So under both profiles the journal is the record of every released result, and the projection's commit adds nothing to its durability.
 - **Order.** Nothing is released before the command and its predecessors are learned, so the result is the one every replica, and every later leader, computes from the same history. Recovery puts every learned command ahead of a new ballot's first proposal.
 - **Reads.** Section 6.3's proof needs only that W was learned and proposed before its response completed. It does not use when the response left.
-  - A barrier read waits for its leader's projection through the position the leader had executed. W is executed before its result is planned, so a read after W's response waits for W's materialization; it does not return older state.
+  - A barrier read waits for a view covering the position the leader executed through (Section 6.3). W executes before its result goes out, so that view includes W even while the projection trails the journal.
   - An ordered read is planned over the in-flight groups.
   - A follower serves no current read.
 - **What the projection's commit still gives** is the state's visibility to the node's own local reads. Those are where a released, unmaterialized result can be asked for again, and each waits rather than answering older or `Unknown`:
@@ -948,8 +948,12 @@ The leader read barrier serves a Range without an explicit revision, and a trans
 1. **Routing.** The frontend sends the read to the leader of the ballot it follows (`ReadV1`, below). A frontend that follows no voter's ballot sends it as an ordered command.
 2. **Read index.** When the read arrives, the leader records its read index: the next sequence number of its ballot. A leader that has proposed nothing in its ballot, or is not leading, refuses.
 3. **Confirmation.** The leader asks every voter whether its promise is still the leader's ballot. The round is started after the read arrived, and one round answers every read that arrived before it started. The round confirms once a slow quorum, the leader included, answers yes. A voter answers yes only while its promise is that ballot with no higher promise in flight.
-4. **Execution point.** The leader waits until every proposal of its ballot below the read index is executed, and until its projection has materialized through the position it had executed when that held.
+4. **Execution point.** The leader waits until every proposal of its ballot below the read index has executed. It records the execution position reached at that point and waits for one gated view covering at least that position.
 5. **Evaluation.** The leader plans the read with the ordinary planner over one gated snapshot at or past that position. It answers with the same response bytes the ordered path would record. The frontend's output gate authorizes them as it authorizes any read output.
+
+The view starts at the gated projection snapshot. The leader overlays closed execution groups above its frontier in order, using the same application rows the ordered planner uses. It stops at the first group without evidence. First it takes the journaled prefix. Each further group must leave authorization unchanged and every application in it must have passed the activated release-at-execution gate (Section 4.5). That requires a final release for the current command with the same position, revision and result digest. A speculative release, an application held across activation or an open group cannot extend the readable prefix on that basis.
+
+This uses the recovery argument for releasing an executed result. Durable votes already bind the learned history and its inputs. Re-execution therefore reproduces the state seen by the read if a crash loses the local application append. The read never counts a release as a journal acknowledgment. Establishment and forgetting still wait for the journal, watches wait for materialization, and the output gate at the same voter uses the same prefix rule as the read. A change to a session, permission or trust rule holds its entire group and all later groups behind the journal. A lost group makes both kinds of view unavailable.
 
 A leader that is deposed, a round that does not confirm in time, a deadline, or a view the planner refuses each return the request to the ordered path. The answer is never a weaker one.
 

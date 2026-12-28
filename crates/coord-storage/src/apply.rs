@@ -14,7 +14,6 @@
 
 mod flights;
 mod released;
-use released::Coverage;
 
 use coord_consensus::{AppliedOutcome, PayloadRecordV1};
 use coord_core::capability::{AdmissionFacts, AdmissionPurpose};
@@ -37,6 +36,7 @@ use coord_state::KvEvent;
 use coord_store_api::engine::{CollectionId, OrderedRead, RowPage, ScanRequest, SnapshotSource};
 
 use self::flights::{Batches, Flights, lost};
+use self::released::Coverage;
 use crate::authorizations::{AuthorizationCache, AuthorizationCacheStats};
 use crate::cut::{CutOverlay, LayeredOverlay, RecoveryCut};
 use crate::lowering::ExecutionFrontier;
@@ -257,6 +257,7 @@ struct Group<V> {
     /// keeps the batches in order and the projection takes them in that
     /// order, so this one materialized means all of them did.
     last: Option<Pending>,
+    /// Tracks the final release for every row-producing application.
     coverage: Coverage,
     /// Watch publications owed once the group has materialized, in order.
     publications: Vec<Publication>,
@@ -311,8 +312,8 @@ type PlanningView<'a, P> =
     GatedView<RecoveryCut<PlanningSnapshot<'a, Snapshot<P>>, LayeredOverlay>>;
 
 /// What a read held at the barrier is planned against
-/// ([`Applier::read_view`]): the projection's snapshot, with the rows of
-/// the journaled groups in flight above it laid over it.
+/// ([`Applier::released_read_view`]): the projection snapshot with
+/// the eligible prefix of groups in flight laid over it.
 pub type ReadView<P> = GatedView<RecoveryCut<Snapshot<P>, LayeredOverlay>>;
 
 /// The snapshot under a command's plan: its own outside a group, or the
@@ -830,7 +831,7 @@ impl<P: Persistence> Applier<P> {
         self.inflight.journaled(self.committed).1
     }
 
-    /// The view a read held at the barrier is planned against (#185,
+    /// The journal-backed view without early execution releases (#185,
     /// lead 17:43), at the execution position it reaches: the
     /// projection's snapshot, with the rows of the groups in flight above
     /// its frontier laid over it, oldest first, as far as every batch of
@@ -873,17 +874,21 @@ impl<P: Persistence> Applier<P> {
     ) {
         let Some(group) = &mut self.group else { return };
         let Some(last) = &group.last else { return };
-        let result = release.established();
-        let matching = result.command() == command
-            && result.position() == last.position
-            && result.result_digest() == last.result_digest
-            && result.revision() == last.revision;
-        group.coverage = group.coverage.release(matching, release.speculative());
+        group.coverage = group.coverage.release(
+            command,
+            last.position,
+            last.result_digest,
+            last.revision,
+            release,
+        );
     }
 
-    /// For a confirmed leader read only. Also admit the contiguous prefix
-    /// of closed groups already disclosed under release at execution.
-    pub fn leader_read_view(&self) -> Result<ReadView<P>, ApplyError> {
+    /// For a confirmed leader read and its output gate. Extend the
+    /// journaled prefix only over closed groups whose every application
+    /// has a final execution release and leaves authorization unchanged.
+    /// A lost batch refuses both views. Watches and durable accounting
+    /// never use this extra visibility.
+    pub fn released_read_view(&self) -> Result<ReadView<P>, ApplyError> {
         self.read_overlay(true)
     }
 
@@ -1047,7 +1052,7 @@ impl<P: Persistence> Applier<P> {
         }
         // Before the plan lands, so that whatever its outcome no context
         // read before a write of its rows is used after it.
-        self.authorizations.get_mut().landing(&plan.mutations);
+        let changes_policy = self.authorizations.get_mut().landing(&plan.mutations);
         if self.group.is_none() {
             let others = self.sharing.then_some(&mut self.foreign);
             return Ok(Landed::Outcome(land_prepared_sharing(
@@ -1076,7 +1081,9 @@ impl<P: Persistence> Applier<P> {
                     let group = self.group.as_mut().expect("checked above");
                     Arc::make_mut(&mut group.own).extend(&updates);
                     group.batches.submit(barrier);
-                    group.coverage = group.coverage.submit();
+                    // The output gate can use the same prefix as the read
+                    // without ever granting from an unjournaled policy.
+                    group.coverage = group.coverage.submit(changes_policy);
                     group.last = Some(pending);
                     ApplyOutcome::Applied(Vec::new())
                 }

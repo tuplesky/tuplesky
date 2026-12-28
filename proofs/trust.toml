@@ -1109,6 +1109,7 @@ why = "`Applier` holds the open group's batches and the groups handed off in pri
 "Flights<W>::lose" = "self.inv()"
 "Flights<W>::note" = "old(self).inv()"
 "Flights<W>::journaled" = "self.inv()"
+"Flights<W>::readable" = "self.inv()"
 "Flights<W>::land" = "old(self).inv()"
 
 [[trust]]
