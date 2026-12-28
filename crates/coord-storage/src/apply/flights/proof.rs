@@ -523,4 +523,60 @@ pub proof fn theorem_what_is_said_to_be_journaled_is(
     }
 }
 
+proof fn lemma_readable(groups: Seq<Group>, committed: Option<u64>, from: int)
+    requires
+        0 <= from <= groups.len(),
+    ensures
+        from <= readable(groups, committed, from) <= groups.len(),
+        forall|i: int|
+            from <= i < readable(groups, committed, from) ==> eligible(
+                #[trigger] groups[i],
+                committed,
+            ),
+    decreases groups.len() - from,
+{
+    if from < groups.len() && eligible(groups[from], committed) {
+        lemma_readable(groups, committed, from + 1);
+    }
+}
+
+/// Through a confirmed read's frontier, every execution not in the
+/// journal belongs to a closed group with final releases. An open group,
+/// a later released group beyond a gap, or a failed append alone cannot
+/// provide this justification. The separate journal theorem above holds
+/// for either value of the release flag on every hand-off.
+pub proof fn theorem_readable_execution_has_evidence(
+    committed: Option<u64>,
+    moves: Seq<Move>,
+    i: int,
+)
+    requires
+        run(Applied::begins(committed), moves) is Some,
+    ensures
+        ({
+            let now = run(Applied::begins(committed), moves)->0;
+            let n = readable(now.groups, now.committed, 0);
+            0 <= i < now.log.len() && at_most(
+                now.log[i].position,
+                reached(now.groups, now.committed, n),
+            ) ==> now.journal.contains(now.log[i].barrier) || exists|g: int|
+                0 <= g < n && #[trigger] now.awaits(i, g) && now.groups[g].released
+        }),
+{
+    let now = run(Applied::begins(committed), moves)->0;
+    lemma_run(committed, moves);
+    let n = readable(now.groups, now.committed, 0);
+    lemma_readable(now.groups, now.committed, 0);
+    lemma_reached(now.groups, now.committed, n);
+    if 0 <= i < now.log.len() && at_most(now.log[i].position, reached(now.groups, now.committed, n))
+        && !now.journal.contains(now.log[i].barrier) {
+        assert(now.accounted(i));
+        assert(!now.open_awaits(i));
+        let g = choose|g: int| #[trigger] now.awaits(i, g);
+        assert(g < n);
+        assert(eligible(now.groups[g], now.committed));
+        assert(now.groups[g].released);
+    }
+}
+
 } // verus!

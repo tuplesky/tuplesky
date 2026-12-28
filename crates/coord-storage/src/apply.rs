@@ -14,7 +14,6 @@
 
 mod flights;
 mod released;
-use released::Coverage;
 
 use coord_consensus::{AppliedOutcome, PayloadRecordV1};
 use coord_core::capability::{AdmissionFacts, AdmissionPurpose};
@@ -37,6 +36,7 @@ use coord_state::KvEvent;
 use coord_store_api::engine::{CollectionId, OrderedRead, RowPage, ScanRequest, SnapshotSource};
 
 use self::flights::{Batches, Flights, lost};
+use self::released::Coverage;
 use crate::authorizations::{AuthorizationCache, AuthorizationCacheStats};
 use crate::cut::{CutOverlay, LayeredOverlay, RecoveryCut};
 use crate::lowering::ExecutionFrontier;
@@ -257,6 +257,7 @@ struct Group<V> {
     /// keeps the batches in order and the projection takes them in that
     /// order, so this one materialized means all of them did.
     last: Option<Pending>,
+    /// Tracks the final release for every row-producing application.
     coverage: Coverage,
     /// Watch publications owed once the group has materialized, in order.
     publications: Vec<Publication>,
@@ -830,7 +831,7 @@ impl<P: Persistence> Applier<P> {
         self.inflight.journaled(self.committed).1
     }
 
-    /// The view a read held at the barrier is planned against (#185,
+    /// The journal-backed view used for policy decisions (#185,
     /// lead 17:43), at the execution position it reaches: the
     /// projection's snapshot, with the rows of the groups in flight above
     /// its frontier laid over it, oldest first, as far as every batch of
@@ -884,6 +885,9 @@ impl<P: Persistence> Applier<P> {
 
     /// For a confirmed leader read only. Also admit the contiguous prefix
     /// of closed groups already disclosed under release at execution.
+    /// This uses exactly the overlay order and gates of [`Self::read_view`].
+    /// A lost batch refuses both views. Watches, durable accounting and
+    /// local authorization fences must never use this extra visibility.
     pub fn leader_read_view(&self) -> Result<ReadView<P>, ApplyError> {
         self.read_overlay(true)
     }

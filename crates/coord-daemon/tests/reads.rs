@@ -771,15 +771,20 @@ fn a_read_held_at_the_barrier_is_served_over_the_held_commit_without_asking_for_
 
 #[test]
 fn a_read_whose_group_is_still_being_journaled_waits_for_the_append_and_not_the_commit() {
-    outstanding_append(false);
+    outstanding_append(false, false);
 }
 
 #[test]
 fn a_confirmed_read_sees_a_final_execution_release_before_the_append_returns() {
-    outstanding_append(true);
+    outstanding_append(true, false);
 }
 
-fn outstanding_append(release: bool) {
+#[test]
+fn activation_does_not_expose_an_already_learned_command_before_its_append() {
+    outstanding_append(false, true);
+}
+
+fn outstanding_append(release: bool, activate_after_learning: bool) {
     use coord_storage::Persistence as _;
     let (mut voter, handle) = held_lone_leader();
     let (appender, appends) = coord_storage::ManualAppender::new();
@@ -812,6 +817,9 @@ fn outstanding_append(release: bool) {
     }
     assert!(voter.node().can_execute(), "the put is learned");
     assert_eq!(voter.node().executed, 0);
+    if activate_after_learning {
+        voter.node_mut().set_release_at_execution(true);
+    }
     voter.flush().expect("staged and journaled");
     let t0 = MonotonicMillis::ZERO;
     let out = voter.on_read(&read(2), Origin::Connection(9), t0);
