@@ -525,6 +525,14 @@ pub struct JournalConfig {
     /// commit (task-d86), under either profile. Zero holds nothing.
     #[serde(default = "projection_commit_ms")]
     pub projection_commit_ms: u64,
+    /// Milliseconds at most the records of executed commands wait for the
+    /// append of an acceptance, to share its sync, when nothing else is to
+    /// be journaled ([`coord_storage::AppendHold`]). Anything that waits
+    /// for one of them sends it at once. Zero holds nothing: each
+    /// execution's append goes out as soon as the journal is free, and the
+    /// next command's acceptance waits for its sync.
+    #[serde(default = "append_hold_ms")]
+    pub append_hold_ms: u64,
 }
 
 impl JournalConfig {
@@ -544,6 +552,15 @@ impl JournalConfig {
             )
         })
     }
+
+    /// How long an append of executions alone is held for a larger one,
+    /// or `None` where [`JournalConfig::append_hold_ms`] is zero.
+    pub fn append_hold(&self) -> Option<coord_storage::AppendHold> {
+        (self.append_hold_ms > 0).then(|| coord_storage::AppendHold {
+            records: APPEND_HOLD_RECORDS,
+            wait: std::time::Duration::from_millis(self.append_hold_ms),
+        })
+    }
 }
 
 fn projection_commit_records() -> u32 {
@@ -552,6 +569,15 @@ fn projection_commit_records() -> u32 {
 
 fn projection_commit_ms() -> u64 {
     5
+}
+
+/// The records of executions that wait for an acceptance's append, at
+/// most: a journal group's worth goes out by itself.
+const APPEND_HOLD_RECORDS: core::num::NonZeroU32 =
+    core::num::NonZeroU32::new(32).expect("not zero");
+
+fn append_hold_ms() -> u64 {
+    20
 }
 
 fn projection_durable_commits() -> u32 {

@@ -4034,6 +4034,9 @@ impl<P: Persistence + LocalBaseline> Domain<P> {
         // A held projection commit goes out at its bound on a quiet
         // domain too, and nothing arrives to say it is due (task-d86).
         let held_commit = self.backing.applier().store().projection_commit_due();
+        // Executions whose append is held for a larger one are journaled at
+        // its bound: the flush after the wake takes them.
+        let held_append = self.backing.applier().store().append_due();
         // An operator waiting for a session's end is answered from what
         // the store shows next, or told that nothing was confirmed.
         let retirements = self
@@ -4059,6 +4062,7 @@ impl<P: Persistence + LocalBaseline> Domain<P> {
             fenced,
             durable_projection,
             held_commit,
+            held_append,
         ]
         .into_iter()
         .flatten()
@@ -8036,18 +8040,21 @@ impl Recency {
     }
 
     /// Whether to ask for a projection commit (#320): an answer still
-    /// reaching gives a position the journal already holds through
-    /// `journaled`, so it waits only on the projection commit that
-    /// carries it, which a hold for a larger commit (task-d86) can keep
-    /// back for the hold's whole wait. Asked once a position: a commit
+    /// reaching gives a position this voter has executed through and
+    /// whose records are in the journal or, where results are released at
+    /// execution, on their way to it
+    /// ([`Applier::readable_through`]). So it waits only on their append,
+    /// which an append hold can keep back, and on the projection commit
+    /// that carries them, which a hold for a larger commit (task-d86) can,
+    /// each for its whole wait. Asked once a position: a commit
     /// asked for carries every record submitted by then (task-d86),
     /// this one among them.
-    fn wants_commit(&mut self, journaled: Option<coord_types::ids::ExecutionPosition>) -> bool {
-        let Some(furthest) = journaled.and_then(|journaled| {
+    fn wants_commit(&mut self, executed: Option<coord_types::ids::ExecutionPosition>) -> bool {
+        let Some(furthest) = executed.and_then(|executed| {
             self.reaching
                 .iter()
                 .map(|&(_, position)| position)
-                .filter(|&position| position <= journaled)
+                .filter(|&position| position <= executed)
                 .max()
         }) else {
             return false;
@@ -8108,7 +8115,7 @@ fn reach_projected<P: Persistence>(
 /// read held at the barrier asks for one: the policy reads the
 /// committed projection, and nothing else would end the hold.
 fn ask_commit_reaching<P: Persistence>(recency: &mut Recency, applier: &mut Applier<P>) {
-    if recency.wants_commit(applier.journaled_through()) {
+    if recency.wants_commit(applier.readable_through()) {
         applier
             .store_mut()
             .request_projection_commit_for(coord_storage::AskCause::Other);
@@ -12635,6 +12642,71 @@ unserved_order_above=25 unserved_no_snapshot=26 unserved_first_row=27";
                     .projection_commit_due(),
                 None
             );
+        }
+
+        /// The loop wakes when a held append is due, and owes a flush then
+        /// and not before: with no write coming, nothing else sends the
+        /// execution's record to the journal. Owed one while it is held,
+        /// the loop would flush, move nothing, and flush again.
+        #[tokio::test]
+        async fn the_loop_wakes_when_a_held_append_is_due_and_flushes_it() {
+            let wait = Duration::from_secs(1);
+            let started = Instant::now();
+            let (mut leader, _commits) = held_leader(Duration::from_secs(3600));
+            let (appender, appends) = coord_storage::ManualAppender::new();
+            let store = leader.node_mut().applier_mut().store_mut().store_mut();
+            store
+                .pipeline_journal(Box::new(appender))
+                .expect("nothing out yet");
+            store.hold_appends(coord_storage::AppendHold {
+                records: std::num::NonZeroU32::MAX,
+                wait,
+            });
+            leader.node_mut().set_release_at_execution(true);
+            let mut collector = collector();
+            let Submitted::FanOut(fan_out) = collector
+                .submit(MonotonicMillis::ZERO, &admitted(1))
+                .expect("submitted")
+            else {
+                panic!("not new work")
+            };
+            leader
+                .on_submission(
+                    PeerRole::Frontend,
+                    &frame(&fan_out.frame),
+                    Origin::Connection(7),
+                )
+                .expect("driven")
+                .expect("admitted");
+            for _ in 0..8 {
+                leader.flush().expect("flushed");
+                leader.finish().expect("handed off");
+                while appends.run() {
+                    leader.settle().expect("settled");
+                }
+                if leader.node().executed == 1 {
+                    break;
+                }
+            }
+            assert_eq!(leader.node().executed, 1);
+            let due = leader.append_due().expect("the execution is held");
+            assert!(due >= started + wait);
+            assert!(!leader.owes_flush(), "it is owed nothing yet");
+
+            let mut domain = domain(leader, collector);
+            assert_eq!(
+                domain.next_deadline(),
+                Some(due),
+                "the loop wakes at the held append's due time"
+            );
+            while Instant::now() < due {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            let leader = voter(&mut domain);
+            assert!(leader.owes_flush());
+            leader.flush().expect("lent");
+            assert!(appends.waiting(), "the flush at the due time lends it");
+            assert_eq!(leader.append_due(), None);
         }
 
         /// A policy allowance for the tests that let it run out: long

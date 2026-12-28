@@ -244,6 +244,36 @@ pub struct CommitHold {
     pub wait: Duration,
 }
 
+/// How long an append that would carry nothing but executed commands'
+/// records waits for one that something waits on.
+///
+/// A voter journals a command twice: its acceptance, which its vote waits
+/// for, and its execution, which nothing on the command's own path does
+/// once results are released at execution (task-d90). The appender writes
+/// one group at a time, so an execution's sync of its own is one the next
+/// command's acceptance queues behind: with one caller, every command
+/// waited for two. Held, the execution's record goes in the next
+/// acceptance's group, under its sync.
+///
+/// It changes when the append goes out and nothing else: the records, their
+/// order and what each barrier reports are as they were. Only a queue of
+/// executions waits. One protocol transition or a checkpoint pointer in it
+/// sends the group at once, and so does an ask ([`JournaledStore::request_append`],
+/// or one for a projection commit), since a record is journaled before it
+/// is projected.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AppendHold {
+    /// Queued executions at which the append goes out whatever the time.
+    pub records: NonZeroU32,
+    /// The longest a queued execution waits for its append to go out.
+    pub wait: Duration,
+}
+
+/// The bytes of queued executions past which an append is not held
+/// ([`AppendHold`]): well below any queue's bound, so a hold is never what
+/// fills one.
+const APPEND_HOLD_BYTES: usize = 256 * 1024;
+
 /// What a replay-backed projection has committed since it was last
 /// durable (task-j06).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -769,6 +799,9 @@ struct Domain<E: LocalEngine> {
     gate: Arc<Frontier>,
     queue: VecDeque<Transition>,
     queued_bytes: usize,
+    /// Since when the queue has held something: what an [`AppendHold`]'s
+    /// `wait` is counted from.
+    queued_since: Option<Instant>,
     /// The sealed records of the outstanding batch, kept so an uncertain
     /// outcome can be reconciled without re-sealing anything.
     inflight: Vec<Durable>,
@@ -1112,6 +1145,9 @@ impl<E: LocalEngine> Domain<E> {
     fn dequeue(&mut self) {
         if let Some(submission) = self.queue.pop_front() {
             self.queued_bytes = self.queued_bytes.saturating_sub(submission.bytes);
+            if self.queue.is_empty() {
+                self.queued_since = None;
+            }
             // Sealed now: the head has reserved its sequences (each seal
             // reserves before it dequeues), so the ask that named it
             // reaches the group's last.
@@ -1171,6 +1207,7 @@ impl<E: LocalEngine> Domain<E> {
             .collect();
         self.queue.clear();
         self.queued_bytes = 0;
+        self.queued_since = None;
         self.queued_frontier = self.journaled_frontier;
         events
     }
@@ -1223,6 +1260,14 @@ pub struct JournaledStore<J: JournalEngine, E: LocalEngine> {
     /// Hand-offs that held a domain's records rather than lend them
     /// (task-d86; diagnostic).
     holds: u64,
+    /// How long an append of executions alone waits for another.
+    append_hold: Option<AppendHold>,
+    /// Whether results are released at execution, so that nothing waits
+    /// for an execution's record as such and [`AppendHold`] applies.
+    executions_wait: bool,
+    /// Something waits for what is queued now to be journaled: the next
+    /// append goes out whatever the hold says.
+    append_asked: bool,
     /// What times a publication's steps on the calling thread (task-d66).
     thread_clock: Option<ThreadClock>,
 }
@@ -1428,6 +1473,9 @@ impl<J: JournalEngine, E: LocalEngine> JournaledStore<J, E> {
             profile: ProjectionProfile::Strict,
             hold: None,
             holds: 0,
+            append_hold: None,
+            executions_wait: false,
+            append_asked: false,
             thread_clock: None,
             journal: Some(journal),
             appender: None,
@@ -1707,6 +1755,7 @@ impl<J: JournalEngine, E: LocalEngine> JournaledStore<J, E> {
             gate,
             queue: VecDeque::new(),
             queued_bytes: 0,
+            queued_since: None,
             inflight: Vec::new(),
             pending: Vec::new(),
             pending_meta: None,
@@ -2846,6 +2895,9 @@ impl<J: JournalEngine, E: LocalEngine> JournaledStore<J, E> {
         state.queued_bytes += bytes;
         state.queued_frontier = advanced;
         state.queue.push_back(transition);
+        if self.append_hold.is_some() {
+            state.queued_since.get_or_insert_with(Instant::now);
+        }
         Ok(())
     }
 
@@ -2932,6 +2984,9 @@ impl<J: JournalEngine, E: LocalEngine> JournaledStore<J, E> {
         }
         state.queue = kept;
         state.queued_bytes = state.queue.iter().map(|s| s.bytes).sum();
+        if state.queue.is_empty() {
+            state.queued_since = None;
+        }
         state.queued_frontier = frontier;
         Ok(refused)
     }
@@ -3246,6 +3301,8 @@ impl<J: JournalEngine, E: LocalEngine> JournaledStore<J, E> {
         if sealed.is_empty() {
             return Ok(None);
         }
+        // What did not fit is asked for still.
+        self.append_asked &= self.domains.values().any(|d| !d.queue.is_empty());
         Ok(Some((group, sealed, retires)))
     }
 
@@ -3539,6 +3596,9 @@ impl<J: JournalEngine, E: LocalEngine> JournaledStore<J, E> {
             };
             report.absorb(self.take_append(done)?);
         }
+        if self.append_held() {
+            return Ok(report);
+        }
         let sealed = match self.seal_group() {
             Ok(sealed) => sealed,
             Err(e) => {
@@ -3630,6 +3690,82 @@ impl<J: JournalEngine, E: LocalEngine> JournaledStore<J, E> {
     /// out and its outcome has not been taken (task-d54).
     pub fn appending(&self) -> bool {
         self.appending.is_some()
+    }
+
+    /// Hold an append of executions alone as `hold` says ([`AppendHold`]).
+    /// It applies where appends leave the caller's thread
+    /// ([`JournaledStore::pipeline_journal`]) and to
+    /// [`JournaledStore::append`] alone: a caller that journals on its own
+    /// thread waits for what it queued.
+    ///
+    /// And only while results are released at execution
+    /// ([`JournaledStore::hold_executions`]): without that a command's
+    /// result waits for its execution's record.
+    pub fn hold_appends(&mut self, hold: AppendHold) {
+        self.append_hold = Some(hold);
+    }
+
+    /// Whether results are released at execution (task-d90), so that an
+    /// [`AppendHold`] applies. Off until told.
+    pub fn hold_executions(&mut self, on: bool) {
+        self.executions_wait = on;
+    }
+
+    /// Have what is queued now go out with the next append, whatever a
+    /// hold says ([`AppendHold`]): for a caller about to act on what the
+    /// journal holds, or that needs the room. It waits for nothing.
+    pub fn request_append(&mut self) {
+        self.append_asked = self.domains.values().any(|d| !d.queue.is_empty());
+    }
+
+    /// When an append held for a larger group goes out ([`AppendHold`]):
+    /// `None` when nothing is held, because nothing is queued or because
+    /// the next [`JournaledStore::append`] takes it. A caller that appends
+    /// on events alone calls it at this time too, since nothing arrives to
+    /// say a hold has run out.
+    pub fn append_due(&self) -> Option<Instant> {
+        let hold = self.append_hold?;
+        if !self.executions_wait
+            || self.append_asked
+            || self.appender.is_none()
+            || self.appending.is_some()
+        {
+            return None;
+        }
+        let mut due: Option<Instant> = None;
+        for state in self.domains.values() {
+            if state
+                .checkpoint
+                .as_ref()
+                .is_some_and(|q| matches!(q.stage, QueuedStage::Waiting))
+            {
+                return None;
+            }
+            // One with nothing queued has no time.
+            let Some(since) = state.queued_since else {
+                if state.queue.is_empty() {
+                    continue;
+                }
+                return None;
+            };
+            if state.queue.len() >= hold.records.get() as usize
+                || state.queued_bytes > APPEND_HOLD_BYTES
+                || state
+                    .queue
+                    .iter()
+                    .any(|s| !matches!(s.kind, TransitionKind::Application { .. }))
+            {
+                return None;
+            }
+            let at = since + hold.wait;
+            due = Some(due.map_or(at, |d| d.min(at)));
+        }
+        due
+    }
+
+    /// Whether [`JournaledStore::append`] would hold what is queued.
+    pub fn append_held(&self) -> bool {
+        self.append_due().is_some_and(|due| due > Instant::now())
     }
 
     /// Whether journal appends leave the caller's thread
@@ -4129,6 +4265,8 @@ impl<J: JournalEngine, E: LocalEngine> JournaledStore<J, E> {
     /// [`JournaledStore::request_projection_commit`], saying who asks, for
     /// the count of what ended each hold (task-d86).
     pub fn request_projection_commit_for(&mut self, cause: AskCause) {
+        // A record is journaled before it is projected.
+        self.request_append();
         if self.hold.is_none() {
             return;
         }

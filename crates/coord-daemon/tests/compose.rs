@@ -1217,6 +1217,15 @@ fn the_replay_profile_is_the_default_and_its_cadence_is_bounded() {
         assert_eq!(parsed.journal.projection_commit_hold(), None, "{field} = 0");
     }
 
+    // The append hold: on by default, and zero turns it off.
+    assert_eq!(
+        replay.journal.append_hold().map(|hold| hold.wait),
+        Some(std::time::Duration::from_millis(20))
+    );
+    let zero = named.replace("[journal]\n", "[journal]\nappend_hold_ms = 0\n");
+    let parsed = Config::parse(&zero).expect("zero is allowed");
+    assert_eq!(parsed.journal.append_hold(), None);
+
     for field in [
         "projection_durable_commits",
         "projection_durable_records",

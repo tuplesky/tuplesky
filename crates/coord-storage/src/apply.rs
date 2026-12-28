@@ -221,6 +221,9 @@ pub struct Applier<P: Persistence> {
     /// ([`Applier::note_journaled`]). Every use after it is refused
     /// ([`ApplyError::AfterGroupLost`]).
     lost: bool,
+    /// Whether results go out as their commands execute
+    /// ([`Applier::release_at_execution`]).
+    release_at_execution: bool,
 }
 
 /// What a group handed off to a pipelined store's materializer (task-d52)
@@ -234,6 +237,10 @@ struct InFlight {
     own: Arc<CutOverlay>,
     /// Watch publications owed once it has materialized, in order.
     publications: Vec<Publication>,
+    /// Whether its results went out as its commands executed, so that a
+    /// read may see them before the group is in the journal
+    /// ([`Applier::release_at_execution`]).
+    disclosed: bool,
 }
 
 /// Commands applied as one group: planned one after another, each over
@@ -257,6 +264,9 @@ struct Group<V> {
     last: Option<Pending>,
     /// Watch publications owed once the group has materialized, in order.
     publications: Vec<Publication>,
+    /// It holds a command whose result waits for the group's journaling
+    /// ([`Applier::withhold_group`]).
+    withheld: bool,
     /// The projection's snapshot every command of the group is planned
     /// over, pinned by the first plan (task-d115): one read view a group,
     /// each table opened once in it, not one a command.
@@ -279,6 +289,7 @@ impl<V> Default for Group<V> {
             batches: Batches::new(),
             last: None,
             publications: Vec::new(),
+            withheld: false,
             snapshot: std::cell::OnceCell::new(),
         }
     }
@@ -308,7 +319,7 @@ type PlanningView<'a, P> =
 
 /// What a read held at the barrier is planned against
 /// ([`Applier::read_view`]): the projection's snapshot, with the rows of
-/// the journaled groups in flight above it laid over it.
+/// the groups in flight above it that a release may disclose laid over it.
 pub type ReadView<P> = GatedView<RecoveryCut<Snapshot<P>, LayeredOverlay>>;
 
 /// The snapshot under a command's plan: its own outside a group, or the
@@ -402,6 +413,7 @@ impl<P: Persistence> Applier<P> {
             opened,
             authorizations: std::cell::RefCell::default(),
             lost: false,
+            release_at_execution: false,
         })
     }
 
@@ -714,6 +726,7 @@ impl<P: Persistence> Applier<P> {
             InFlight {
                 own: group.own,
                 publications: group.publications,
+                disclosed: self.release_at_execution && !group.withheld,
             },
         );
         let handed = self.store.hand_off()?;
@@ -825,16 +838,67 @@ impl<P: Persistence> Applier<P> {
         self.inflight.journaled(self.committed).1
     }
 
+    /// Whether the domain releases a result as its command executes
+    /// (task-d90, `ReleaseAtExecution`), not once its group is in the
+    /// journal. Then a group handed off from here on may be read from its
+    /// hand-off ([`Applier::read_view`]), and its append may wait for one
+    /// that something waits on ([`crate::journaled::AppendHold`]).
+    pub fn release_at_execution(&mut self, on: bool) {
+        self.release_at_execution = on;
+        self.store.hold_executions(on);
+    }
+
+    /// The open group holds a command whose result waits for the group to
+    /// be in the journal, although the domain releases at execution (one
+    /// the node held unexecuted when the rule was switched on): so does
+    /// every read of the group.
+    pub fn withhold_group(&mut self) {
+        if let Some(group) = self.group.as_mut() {
+            group.withheld = true;
+            self.store.request_append();
+        }
+    }
+
+    /// How many of the oldest groups in flight a read may see, if the
+    /// projection has committed through `committed`, and the position they
+    /// reach: those in the journal, and past them those whose results
+    /// went out at execution.
+    fn readable(
+        &self,
+        committed: Option<coord_types::ids::ExecutionPosition>,
+    ) -> (usize, Option<coord_types::ids::ExecutionPosition>) {
+        let (mut readable, mut through) = self.inflight.journaled(committed);
+        for flight in self.inflight.iter().skip(readable) {
+            if !flight.work.disclosed {
+                break;
+            }
+            readable += 1;
+            through = through.max(Some(flight.position()));
+        }
+        (readable, through)
+    }
+
+    /// The execution position [`Applier::read_view`] reaches:
+    /// [`Applier::journaled_through`], or further where results are
+    /// released at execution.
+    pub fn readable_through(&self) -> Option<coord_types::ids::ExecutionPosition> {
+        self.readable(self.committed).1
+    }
+
     /// The view a read held at the barrier is planned against (#185,
     /// lead 17:43), at the execution position it reaches: the
     /// projection's snapshot, with the rows of the groups in flight above
-    /// its frontier laid over it, oldest first, as far as every batch of
-    /// theirs is in the journal.
+    /// its frontier laid over it, oldest first, as far as their results
+    /// may be released.
     ///
-    /// - **What it shows** is what [`Applier::journaled_through`] already
-    ///   lets a group's results go out at (design Section 4.5): executed,
-    ///   decided commands whose outcome is in the journal. A read served
-    ///   over it discloses nothing a release has not.
+    /// - **What it shows** is what a release may already disclose (design
+    ///   Section 4.5): executed, decided commands whose outcome is in the
+    ///   journal ([`Applier::journaled_through`]), or, where the domain
+    ///   releases at execution, those handed off since it does
+    ///   ([`Applier::release_at_execution`]). A read served over it
+    ///   discloses nothing a release has not, and rests on what one does:
+    ///   there, on recovery reproducing the decision (task-d90), not on
+    ///   this voter's journal.
     /// - **What it reads** is what a command planned at that position
     ///   reads: the same snapshot and the same rows laid over it, as
     ///   [`Applier::begin_group`] lays them. So the read is answered as
@@ -859,9 +923,9 @@ impl<P: Persistence> Applier<P> {
         self.usable()?;
         let (view, meta, gate) = self.store.reader().snapshot()?.into_parts();
         let committed = meta.frontier.execution_position;
-        let (journaled, through) = self.inflight.journaled(Some(committed));
+        let (readable, through) = self.readable(Some(committed));
         let mut overlay = LayeredOverlay::default();
-        for flight in self.inflight.iter().take(journaled) {
+        for flight in self.inflight.iter().take(readable) {
             if flight.position() > committed {
                 overlay.push(Arc::clone(&flight.work.own));
             }
