@@ -1729,6 +1729,7 @@ impl<P: Persistence> Node<P> {
             return;
         }
         self.release_at_execution = on;
+        self.applier.release_at_execution(on);
         self.release_held = if on {
             self.machine().unexecuted()
         } else {
@@ -3006,6 +3007,7 @@ impl<P: Persistence> Node<P> {
             // application batch is never refused as the queue is full.
             if self.grouped && self.applier.store().queued() >= GROUP_QUEUE_ROOM {
                 out.absorb(self.close_group(&mut held, ballot)?);
+                self.applier.store_mut().request_append();
                 out.absorb(self.flush(ballot)?);
             }
             let grouping = self.grouped && self.applier.begin_group();
@@ -3023,6 +3025,7 @@ impl<P: Persistence> Node<P> {
                     // submitted.
                     Err(coord_storage::ApplyError::GroupFull) => {
                         out.absorb(self.close_group(&mut held, ballot)?);
+                        self.applier.store_mut().request_append();
                         out.absorb(self.flush(ballot)?);
                         continue;
                     }
@@ -3071,7 +3074,11 @@ impl<P: Persistence> Node<P> {
             if grouping && self.release_at_execution {
                 Self::release_executed(&mut effects, &mut out, self.frontend, &self.release_held)?;
             }
-            self.release_held.remove(&command);
+            // A command held to its group's release is one no read may see
+            // before then either.
+            if self.release_held.remove(&command) {
+                self.applier.withhold_group();
+            }
             self.release.applied(&command, std::time::Instant::now());
             self.stamp_learned();
             // At a floor boundary the view is exactly the command's: the
@@ -3255,12 +3262,15 @@ impl<P: Persistence> Node<P> {
     /// the journal reaches, and a group out is in no frontier until it is
     /// taken back.
     pub fn flush_journaled(&mut self, ballot: &Ballot) -> Result<Outbound, DriveError> {
+        // Executions held for a larger append are queued too.
+        self.applier.store_mut().request_append();
         let mut out = self.flush(ballot)?;
         while self.applier.store().appending() {
             let mut next = Vec::new();
             self.lower_once(&mut next, Lowering::Await)?;
             self.unreleased = true;
             out.absorb(self.carry_out(next, ballot)?);
+            self.applier.store_mut().request_append();
             out.absorb(self.flush(ballot)?);
         }
         if self.applier.pipelined() {

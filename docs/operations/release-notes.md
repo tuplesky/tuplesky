@@ -3,6 +3,24 @@
 What an operator should know about a build before running it. The
 newest entry comes first.
 
+## After alpha.2: one journal sync a write at low load
+
+A voter journals each write twice, once when it accepts it and once when it
+has executed it. At low load each had a sync of its own, so the next write
+waited for two, and a read after a write for one. The execution's record now
+waits for the next write's and shares its sync, and a read no longer waits
+for it.
+
+- **What to expect.** On a disk whose sync takes 5 ms, one caller's writes
+  took 6.3 ms at the median, from 11.3, and its reads after writes 0.5 ms,
+  from 5.1. Loads that keep the journal busy already shared syncs, and
+  change little.
+- **When.** Once the domain has activated `release-at-execution`. Until then
+  a result waits for the execution's record, and nothing is held.
+- **Turning it off.** `append_hold_ms = 0` in `[journal]`. The default, 20,
+  is the longest a record waits when no write comes and nothing asks for
+  it.
+
 ## After alpha.2: a voter that cannot catch up is marked for replacement
 
 When a voter's catch-up reserve runs its 10 minutes and the voter is

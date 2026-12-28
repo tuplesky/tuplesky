@@ -754,6 +754,12 @@ pub fn open_storage_with(
             })?;
     }
 
+    // An append of executions alone waits for an acceptance's, whose sync
+    // it then shares, once the domain releases results at execution.
+    if let Some(hold) = config.journal.append_hold() {
+        store.hold_appends(hold);
+    }
+
     let checkpoint_root = root_path(&config.state_directory, &config.state.checkpoints);
     let (mut generation, pending) = match found {
         Found::Opened(generation, pending) => {
