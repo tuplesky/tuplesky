@@ -3,6 +3,34 @@
 What an operator should know about a build before running it. The
 newest entry comes first.
 
+## After alpha.2: the domain slows while a voter catches up
+
+A leader now slows the domain while a voter that reaches it lags, so the
+voter can close its gap (task-d172, #390). Before, a voter that fell
+behind a domain admitting faster than it executes stayed behind for as
+long as the load lasted, and the domain ran one fault short.
+
+- **When.** A voter more than a command table (1,000 commands) behind the
+  leader for 30 s. The leader admits new commands at 80% of the rate that
+  voter catches up at, never below a quarter of the domain's rate
+  (`limits.max_domain_admitted_per_second`, or with none set, what it
+  admitted while the voter fell behind). Callers see more retries.
+- **For how long.** Until the voter is back within a table, at most 10
+  minutes. A voter still behind then gets no reserve again until it
+  catches up, and the leader logs that the domain runs one fault short:
+  replace that voter's host or disk.
+- **Reading it.** The leader logs `catch-up reserve:` lines as one
+  starts, closes or runs out. The metrics line's cost carries
+  `reserve_per_second`, `reserves_started`, `reserves_expired` and
+  `reserve_limited` (submissions dropped at the reserve's rate), and the
+  leader counts the progress reports it read (`progress_reports`) and
+  refused (`progress_reports_refused`).
+- **Turning it off.** `[limits] catch_up_reserve = false`.
+- **Mixed versions.** Voters report their progress to the leader on a
+  capability that both ends must know (`0x0021`). Under a leader of an
+  older build, nothing is reported and nothing slows; an older voter
+  reports nothing to a newer leader, which never slows for it.
+
 ## After alpha.2: an operator can revoke a session
 
 task-d157. Nothing in a running domain could end a session before its

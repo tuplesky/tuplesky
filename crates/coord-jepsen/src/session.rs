@@ -493,6 +493,7 @@ impl Session {
                     role: PeerRole::Voter,
                     replica: Some(self.target.replica),
                     incarnation: Some(ReplicaIncarnation::new(1).expect("one is positive")),
+                    collector_of: None,
                     capabilities: Vec::new(),
                 },
             ),

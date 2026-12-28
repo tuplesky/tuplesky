@@ -32,6 +32,11 @@ pub struct BoundIdentity {
     pub replica: Option<ReplicaId>,
     /// Incarnation for peer roles.
     pub incarnation: Option<ReplicaIncarnation>,
+    /// The node and incarnation a collector's certificate names (task-d172):
+    /// the voter it submits for, beside it. `None` for every other role,
+    /// and where no binder reads it. Kept apart from `replica`, which
+    /// names a peer the transport links to by it.
+    pub collector_of: Option<(ReplicaId, ReplicaIncarnation)>,
     /// Capabilities granted.
     pub capabilities: Vec<u16>,
 }

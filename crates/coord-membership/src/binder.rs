@@ -174,6 +174,10 @@ impl IdentityBinder for PeerBinder {
             role: identity.role,
             replica: peer.then_some(identity.node),
             incarnation: peer.then_some(identity.incarnation),
+            collector_of: identity
+                .role
+                .may_submit_for_clients()
+                .then_some((identity.node, identity.incarnation)),
             capabilities: hello.capabilities.as_slice().to_vec(),
         })
     }

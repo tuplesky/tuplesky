@@ -886,6 +886,7 @@ impl Node {
             role: bound.role,
             replica: bound.replica,
             incarnation: bound.incarnation,
+            collector_of: bound.collector_of,
             capabilities: granted,
         };
         let limits = self.limits.lanes[lane.index()];
@@ -960,6 +961,7 @@ impl Node {
             role: expected.role,
             replica: expected.replica,
             incarnation: expected.incarnation,
+            collector_of: expected.collector_of,
             capabilities: ack.capabilities.as_slice().to_vec(),
         };
         let class = role_class(local_role);

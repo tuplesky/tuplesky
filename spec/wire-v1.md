@@ -185,9 +185,18 @@ violation. Where it is not granted, a peer stream carries exactly one
 frame, and a byte after it is a violation. The capability is never
 offered or granted on the API plane.
 
+Progress reports (task-d172): on the API plane, a collector's `Hello`
+offers capability `0x0021` and a voter grants it in `HelloAck` when it
+offers it too. Where it is granted, the collector may send a `Freshness`
+frame at version 2, a progress report, on that connection; where it is
+not, it never does, because an endpoint built before task-d172 closes
+the connection on a `Freshness` frame of any version but 1. The
+capability is never offered or granted on the peer plane.
+
 | Capability | Meaning | Plane |
 |---|---|---|
 | `0x0020` | several peer-evidence frames on one stream, at most 256 | peer |
+| `0x0021` | `Freshness` at version 2: a voter's progress report to its leader | API |
 
 ## Collector frames (task-33)
 
@@ -204,7 +213,7 @@ kind at the collector boundary, like peer evidence.
 | Evidence | `0x0700` | voter to collector | Opaque `coord-consensus` protocol message (`LeaderReply`, `FastAck`, `SlowAck`, `Refused`); collector-evidence class limit |
 | Read | `0x0107` | frontend to the leader it follows | `ReadV1 { ballot, request: RequestV1 }` (postcard): a Range without an explicit revision, for the leader read barrier (task-d50); API class limit |
 | ReadAnswer | `0x0702` | leader to frontend | `ReadAnswerV1 { retry_key, ballot, outcome: Served { response } \| Refused { reason } }` (postcard), `reason` one of `NotLeading`, `NothingProposed`, `Expired`, `NotServable`, `Busy`; collector-evidence class limit |
-| Freshness | `0x0108` | a voter's frontend to the leader of the ballot it follows | `FreshnessAskV1 { ballot, ask }` (postcard), version 1: the voter asks whether its policy is current (#320). The leader holds it as it holds a `Read` and answers once a round started after it arrived has confirmed its ballot and everything it proposed below its read index has executed; API class limit |
+| Freshness | `0x0108` | a voter's frontend to the leader of the ballot it follows | `FreshnessAskV1 { ballot, ask }` (postcard), version 1: the voter asks whether its policy is current (#320). The leader holds it as it holds a `Read` and answers once a round started after it arrived has confirmed its ballot and everything it proposed below its read index has executed; API class limit. Version 2, only where the connection was granted `0x0021`: `ProgressV1 { replica, ballot, executed }` (postcard), sent beside an ask, how far the asking voter has executed. Nothing answers it. A leader reads it only while it leads `ballot`, and only from a collector whose certificate names `replica` at its current voter incarnation (task-d172) |
 | FreshnessAnswer | `0x0703` | leader to the asking voter | `FreshnessAnswerV1 { ballot, ask, outcome: Through { position } \| Refused { reason } }` (postcard), version 1: `position` is the `ExecutionPosition` the leader had executed through then, `reason` as `ReadAnswer`'s; collector-evidence class limit. Taken only by a voter, and only from the voter it asked. A leader holds an ask at most 1 s, then refuses it `Expired`; it holds 256 at once and 4 from one connection or its own voter, and refuses past either `Busy`. An endpoint built before #320 does not know `0x0108` and closes the connection on it, so a voter with the bound under such a leader stays stale (fails closed) |
 
 A relayed command's proposal (task-d102) is the peer message

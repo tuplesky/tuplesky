@@ -477,6 +477,49 @@ async fn first_frame_ending(
     }
 }
 
+/// A collector's link to a voter is granted progress reports beside its
+/// freshness asks (task-d172), and the collector can tell: it sends them
+/// only where this holds, so a voter of an older build, which closes the
+/// connection on a freshness frame of a version it does not know, never
+/// gets one. A link between voters is not granted it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_collectors_link_is_granted_progress_reports_and_a_voters_is_not() {
+    let f = fixture(&[PeerRole::Voter, PeerRole::Voter, PeerRole::Frontend]);
+    let mut a = bind(&f, 0);
+    let mut b = bind(&f, 1);
+    let frontend = bind(&f, 2);
+    let progress = coord_types::wire_v1::CAPABILITY_FRESHNESS_PROGRESS;
+    assert!(
+        !frontend.grants(r(0), inc(1), Lane::Unary, progress),
+        "no link yet"
+    );
+    frontend
+        .connect(
+            a.local_addr().unwrap(),
+            &f.ids[0].name,
+            PeerRole::Frontend,
+            None,
+            Lane::Unary,
+            f.ids[0].expected(),
+        )
+        .await
+        .expect("the collector connected");
+    drained(&mut a).await;
+    assert!(frontend.grants(r(0), inc(1), Lane::Unary, progress));
+    assert!(
+        !frontend.grants(r(0), inc(1), Lane::Bulk, progress),
+        "no such lane"
+    );
+    connect_lane(&a, &b, &f.ids[1], Lane::Control).await;
+    drained(&mut a).await;
+    drained(&mut b).await;
+    assert!(a.linked(r(1), inc(1), Lane::Control));
+    assert!(
+        !a.grants(r(1), inc(1), Lane::Control, progress),
+        "voters never send them"
+    );
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn malformed_frames_and_mismatches_fail_closed() {
     let f = fixture(&[PeerRole::Voter, PeerRole::Voter, PeerRole::Frontend]);
@@ -2006,6 +2049,7 @@ impl coord_transport::IdentityBinder for BindsAnyRole {
             role: *role,
             replica: Some(*replica),
             incarnation: Some(*incarnation),
+            collector_of: None,
             capabilities: hello.capabilities.as_slice().to_vec(),
         })
     }

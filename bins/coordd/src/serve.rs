@@ -2359,6 +2359,16 @@ impl<P: Persistence + LocalBaseline> Domain<P> {
             domain_rate_limited: voter
                 .domain_rate()
                 .map_or(0, coord_daemon::domain_rate::DomainRate::refused),
+            reserve_per_second: voter.reserve_reading(std::time::Instant::now()).0,
+            reserves_started: voter
+                .reserve()
+                .map_or(0, coord_daemon::reserve::CatchUpReserve::started),
+            reserves_expired: voter
+                .reserve()
+                .map_or(0, coord_daemon::reserve::CatchUpReserve::expired),
+            reserve_limited: voter.reserve_reading(std::time::Instant::now()).1,
+            progress_reports: voter.progress_counts().0,
+            progress_reports_refused: voter.progress_counts().1,
             flush_causes: self.flush_causes,
             busy,
             uptime: now.saturating_duration_since(self.started),
@@ -4111,6 +4121,11 @@ impl<P: Persistence + LocalBaseline> Domain<P> {
             }
         }
         out.absorb(voter.follow_machine()?);
+        // The catch-up reserve runs by this voter's clock, reported to or
+        // not (task-d172).
+        let at = std::time::Instant::now();
+        voter.tick_reserve(at);
+        log_reserve(voter, at);
         // Freshness (#320): stamp what the committed projection has
         // reached, and ask the leader of the ballot this voter follows
         // again when an ask is due.
@@ -4140,20 +4155,40 @@ impl<P: Persistence + LocalBaseline> Domain<P> {
                                 _ => false,
                             }
                         }
-                        // Over the link to its leader, as a read goes.
+                        // Over the link to its leader, as a read goes,
+                        // with how far this voter has executed where the
+                        // leader reads it (task-d172): the leader keeps a
+                        // catch-up reserve from these.
                         Ok(bytes) => self
                             .frontend
                             .membership
                             .voter_incarnation(&ballot.leader)
                             .is_some_and(|incarnation| {
-                                fanout::PeerFanOut::fan_out(
-                                    api,
-                                    &[(ballot.leader, incarnation)],
-                                    self.frontend.membership.domain(),
-                                    &bytes,
-                                )
-                                .iter()
-                                .all(Result::is_ok)
+                                let domain = self.frontend.membership.domain();
+                                let target = [(ballot.leader, incarnation)];
+                                let sent =
+                                    fanout::PeerFanOut::fan_out(api, &target, domain, &bytes)
+                                        .iter()
+                                        .all(Result::is_ok);
+                                if api.grants(
+                                    ballot.leader,
+                                    incarnation,
+                                    coord_transport::Lane::Unary,
+                                    coord_types::wire_v1::CAPABILITY_FRESHNESS_PROGRESS,
+                                ) && let Ok(progress) =
+                                    coord_collector::progress_frame(&coord_collector::ProgressV1 {
+                                        replica: voter.provenance().from(),
+                                        ballot,
+                                        executed: voter.node().machine().executed_through(),
+                                    })
+                                {
+                                    // Best effort: a report lost here is
+                                    // sent again on the next ask.
+                                    let _ = fanout::PeerFanOut::fan_out(
+                                        api, &target, domain, &progress,
+                                    );
+                                }
+                                sent
                             }),
                         Err(_) => false,
                     };
@@ -5044,6 +5079,33 @@ impl<P: Persistence + LocalBaseline> Domain<P> {
         self.carry(api, out, provenance);
     }
 
+    /// A voter's report of how far it has executed, sent beside its
+    /// freshness ask to this voter as the leader it follows (task-d172).
+    /// Read only from the replica the connection is bound to.
+    fn on_remote_progress(
+        &mut self,
+        collector_of: Option<(ReplicaId, coord_types::ids::ReplicaIncarnation)>,
+        frame: &Frame,
+    ) {
+        let Backing::Voting(voter) = &mut self.backing else {
+            return;
+        };
+        let Ok(progress) = coord_collector::decode_progress(frame) else {
+            voter.refuse_progress();
+            return;
+        };
+        let membership = &self.frontend.membership;
+        if !reported_by_its_voter(collector_of, &progress, |node| {
+            membership.voter_incarnation(node)
+        }) {
+            voter.refuse_progress();
+            return;
+        }
+        let now = std::time::Instant::now();
+        voter.on_progress(&progress, now);
+        log_reserve(voter, now);
+    }
+
     /// The answer to a freshness ask this voter sent, from the voter
     /// `provenance` names (#320): it stamps once the committed
     /// projection reaches the position it gives.
@@ -5779,6 +5841,16 @@ impl<P: Persistence + LocalBaseline> Domain<P> {
                     drop(responder);
                     return;
                 }
+                // A voter's progress report for this voter as the leader
+                // it follows (task-d172): read, never answered.
+                if frame.kind == KIND_FRESHNESS
+                    && frame.version == coord_collector::VERSION_PROGRESS
+                    && is_collector(identity.role)
+                {
+                    self.on_remote_progress(identity.collector_of, &frame);
+                    drop(responder);
+                    return;
+                }
                 // A voter's freshness ask for this voter as the leader it
                 // follows (#320): answered on the link, as a read is.
                 if frame.kind == KIND_FRESHNESS && is_collector(identity.role) {
@@ -6478,6 +6550,7 @@ async fn dial(
         role: coord_types::wire_v1::PeerRole::Voter,
         replica: Some(peer.replica),
         incarnation: Some(peer.incarnation),
+        collector_of: None,
         capabilities: Vec::new(),
     };
     let mut failed = Vec::new();
@@ -6817,6 +6890,59 @@ fn reads(counts: &coord_daemon::reads::ReadCounts) -> coord_daemon::metrics::Rea
         waited: counts.waited,
         snapshots: counts.snapshots,
         behind: counts.behind,
+    }
+}
+
+/// Whether a progress report came from the collector beside the voter it
+/// names (task-d172): the connection's collector certificate names that
+/// node, at the incarnation the membership holds for it as a voter now. A
+/// connection with no such name, a report for another node, or a
+/// collector of a replaced generation is not read.
+fn reported_by_its_voter(
+    collector_of: Option<(ReplicaId, coord_types::ids::ReplicaIncarnation)>,
+    progress: &coord_collector::ProgressV1,
+    current: impl Fn(&ReplicaId) -> Option<coord_types::ids::ReplicaIncarnation>,
+) -> bool {
+    collector_of.is_some_and(|(node, incarnation)| {
+        node == progress.replica && current(&node) == Some(incarnation)
+    })
+}
+
+/// Log what the catch-up reserve changed (task-d172), each with the rate
+/// it holds the domain to afterwards, which another voter's reserve may
+/// still set.
+fn log_reserve<P: Persistence>(voter: &mut Voter<P>, now: std::time::Instant) {
+    let changes = voter.take_reserve_changes();
+    if changes.is_empty() {
+        return;
+    }
+    let rate = voter.reserve_reading(now).0;
+    for change in changes {
+        println!("coordd: catch-up reserve: {}", reserve_line(change, rate));
+    }
+}
+
+/// One reserve change, and the rate the domain is held to after it.
+fn reserve_line(change: coord_daemon::reserve::ReserveChange, rate: Option<u32>) -> String {
+    use coord_daemon::reserve::ReserveChange;
+    let held = rate.map_or_else(
+        || "no reserve holds the domain now".to_owned(),
+        |r| format!("the domain is held to {r} new commands a second"),
+    );
+    match change {
+        ReserveChange::Started { voter, behind } => format!(
+            "voter {} is {behind} commands behind; {held}",
+            coord_daemon::feature::hex(&voter)
+        ),
+        ReserveChange::Closed { voter } => format!(
+            "voter {} caught up; {held}",
+            coord_daemon::feature::hex(&voter)
+        ),
+        ReserveChange::Expired { voter, behind } => format!(
+            "voter {} still {behind} commands behind after the reserve's bound, and runs \
+             behind until it catches up or is replaced; {held}",
+            coord_daemon::feature::hex(&voter)
+        ),
     }
 }
 
@@ -8273,6 +8399,75 @@ fn linked_voter(identity: &coord_transport::BoundIdentity) -> Option<ReplicaId> 
 
 #[cfg(test)]
 mod tests {
+    /// A progress report is read only from the collector beside the voter
+    /// it names, at that voter's current generation (task-d172, #476
+    /// review): not from a connection whose certificate names no node, nor
+    /// for another node, nor from a collector of a replaced generation.
+    #[test]
+    fn a_progress_report_is_read_only_from_its_voters_collector() {
+        let inc = |i: u64| ReplicaIncarnation::new(i).unwrap();
+        let progress = coord_collector::ProgressV1 {
+            replica: ReplicaId([1; 16]),
+            ballot: coord_types::ids::Ballot {
+                epoch: coord_types::ids::ConfigurationEpoch::new(1).unwrap(),
+                number: 0,
+                leader: ReplicaId([0; 16]),
+            },
+            executed: coord_types::ids::ExecutionPosition::new(9).unwrap(),
+        };
+        let current = |node: &ReplicaId| (*node == ReplicaId([1; 16])).then(|| inc(2));
+        assert!(super::reported_by_its_voter(
+            Some((ReplicaId([1; 16]), inc(2))),
+            &progress,
+            current
+        ));
+        for (what, collector_of) in [
+            ("no node named", None),
+            ("another node", Some((ReplicaId([2; 16]), inc(2)))),
+            ("a replaced generation", Some((ReplicaId([1; 16]), inc(1)))),
+        ] {
+            assert!(
+                !super::reported_by_its_voter(collector_of, &progress, current),
+                "{what}"
+            );
+        }
+        // A node the membership holds as no voter.
+        assert!(!super::reported_by_its_voter(
+            Some((ReplicaId([1; 16]), inc(2))),
+            &progress,
+            |_| None
+        ));
+    }
+
+    /// The reserve's log line names the rate the domain is held to after
+    /// the change, which another voter's reserve may still set (#476
+    /// review), and never says "full rate" while one does.
+    #[test]
+    fn a_reserve_line_names_the_rate_after_it() {
+        use coord_daemon::reserve::ReserveChange;
+        let closed = ReserveChange::Closed {
+            voter: ReplicaId([1; 16]),
+        };
+        let line = super::reserve_line(closed, Some(400));
+        assert!(
+            line.contains("caught up; the domain is held to 400"),
+            "{line}"
+        );
+        let line = super::reserve_line(closed, None);
+        assert!(line.ends_with("no reserve holds the domain now"), "{line}");
+        let line = super::reserve_line(
+            ReserveChange::Expired {
+                voter: ReplicaId([1; 16]),
+                behind: 5000,
+            },
+            Some(800),
+        );
+        assert!(
+            line.contains("5000 commands behind") && line.contains("held to 800"),
+            "{line}"
+        );
+    }
+
     /// Only a link bound as a voter is a voter's new link (#272 review):
     /// one bound as anything else names no voter, whatever replica its
     /// certificate carries.
@@ -8284,6 +8479,7 @@ mod tests {
             role,
             replica: Some(ReplicaId([1; 16])),
             incarnation: Some(ReplicaIncarnation::new(1).unwrap()),
+            collector_of: None,
             capabilities: Vec::new(),
         };
         assert_eq!(
@@ -12108,6 +12304,7 @@ unserved_order_above=25 unserved_no_snapshot=26 unserved_first_row=27";
                                 role,
                                 replica: Some(named),
                                 incarnation: Some(inc()),
+                                collector_of: None,
                                 capabilities: Vec::new(),
                             },
                             provenance: Some(provenance),
