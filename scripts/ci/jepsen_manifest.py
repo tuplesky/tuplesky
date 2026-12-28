@@ -23,7 +23,8 @@ to say:
 * the faults asked for and how many of each the nemesis injected;
 * the offered and the achieved load;
 * the outcome: the test's exit status, `:valid?`, the anomalies, the
-  end-of-run barrier and the voters that stopped on a divergence.
+  end-of-run barrier, how the voters' state digests compared and the voters
+  that stopped on a divergence.
 
 A run is `qualified` only when all of the outcome holds, every fault asked
 for was injected at least once (a disk-full cell by jepsen_disk_check.py's
@@ -218,9 +219,12 @@ def load(run: dict, side: str, store: str, client: list) -> None:
     run["latency_ms"] = {k: {"p50": v[0], "p99": v[1]} for k, v in step.latency.items()}
 
 
-def read_run(system: str, store: str, ws: str, cluster: str = "") -> dict:
-    """One run, and whether it stands as evidence; `cluster` is how many
-    voters the job's cluster has, when it says."""
+def read_run(system: str, store: str, ws: str, settings=None) -> dict:
+    """One run, and whether it stands as evidence. Of the job's settings,
+    NODES says how many voters its cluster has and IN_PAIR_BASE what a
+    pair's runs were compared with."""
+    settings = settings or {}
+    cluster = settings.get("NODES") or ""
     env = read_run_env(store)
     run: dict = {"system": system, "store": os.path.relpath(store, ws), "label": env.get("label"),
                  "source": env.get("source"), "profile": env.get("profile")}
@@ -280,6 +284,13 @@ def read_run(system: str, store: str, ws: str, cluster: str = "") -> dict:
             asked_wipes = 0 if option(argv, "--wipe-leader") in (None, "0") else 1
             if len(wiped) != asked_wipes:
                 why.append(f"the barrier lists {len(wiped)} wiped voters where the test wipes {asked_wipes}")
+        run["digests"] = {head["at"]: head["result"] for head, *_ in js.read_digests(store) if "at" in head}
+        # The job's rule (jepsen.yml's barriers): a build that gives no
+        # digest is a failure in the head alone, and not in a pair whose
+        # +env: may start the head's binaries as an older build's.
+        if "unsupported" in run["digests"].values() and (run["label"] or "").startswith("head") \
+                and "+env:" not in (settings.get("IN_PAIR_BASE") or ""):
+            why.append("this build gave no state digest, so the voters' states were not compared")
         run["stops"] = stops(store)
         if unread := [n for n in nodes if not read_text(os.path.join(store, n, "coordd.log"))]:
             why.append(f"no coordd log of {', '.join(unread)}, so nothing shows whether it stopped")
@@ -323,7 +334,7 @@ def build(ws: str, disk_probe: str | None = None, env=None) -> dict:
         "seed_note": SEED_NOTE,
         "network": {"cluster": "docker containers on one runner", "wan": env.get("WAN") or "none"},
         "host": host(disk_probe),
-        "runs": [read_run(system, store, ws, env.get("NODES") or "") for system, store in stores(ws)],
+        "runs": [read_run(system, store, ws, env) for system, store in stores(ws)],
     }
 
 
