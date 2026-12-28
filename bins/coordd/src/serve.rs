@@ -2355,6 +2355,14 @@ impl<P: Persistence + LocalBaseline> Domain<P> {
             domain_rate_limited: voter
                 .domain_rate()
                 .map_or(0, coord_daemon::domain_rate::DomainRate::refused),
+            reserve_per_second: voter.reserve_reading().0,
+            reserves_started: voter
+                .reserve()
+                .map_or(0, coord_daemon::reserve::CatchUpReserve::started),
+            reserves_expired: voter
+                .reserve()
+                .map_or(0, coord_daemon::reserve::CatchUpReserve::expired),
+            reserve_limited: voter.reserve_reading().1,
             flush_causes: self.flush_causes,
             busy,
             uptime: now.saturating_duration_since(self.started),
@@ -4064,20 +4072,40 @@ impl<P: Persistence + LocalBaseline> Domain<P> {
                                 _ => false,
                             }
                         }
-                        // Over the link to its leader, as a read goes.
+                        // Over the link to its leader, as a read goes,
+                        // with how far this voter has executed where the
+                        // leader reads it (task-d172): the leader keeps a
+                        // catch-up reserve from these.
                         Ok(bytes) => self
                             .frontend
                             .membership
                             .voter_incarnation(&ballot.leader)
                             .is_some_and(|incarnation| {
-                                fanout::PeerFanOut::fan_out(
-                                    api,
-                                    &[(ballot.leader, incarnation)],
-                                    self.frontend.membership.domain(),
-                                    &bytes,
-                                )
-                                .iter()
-                                .all(Result::is_ok)
+                                let domain = self.frontend.membership.domain();
+                                let target = [(ballot.leader, incarnation)];
+                                let sent =
+                                    fanout::PeerFanOut::fan_out(api, &target, domain, &bytes)
+                                        .iter()
+                                        .all(Result::is_ok);
+                                if api.grants(
+                                    ballot.leader,
+                                    incarnation,
+                                    coord_transport::Lane::Unary,
+                                    coord_types::wire_v1::CAPABILITY_FRESHNESS_PROGRESS,
+                                ) && let Ok(progress) =
+                                    coord_collector::progress_frame(&coord_collector::ProgressV1 {
+                                        replica: voter.provenance().from(),
+                                        ballot,
+                                        executed: voter.node().machine().executed_through(),
+                                    })
+                                {
+                                    // Best effort: a report lost here is
+                                    // sent again on the next ask.
+                                    let _ = fanout::PeerFanOut::fan_out(
+                                        api, &target, domain, &progress,
+                                    );
+                                }
+                                sent
                             }),
                         Err(_) => false,
                     };
@@ -4951,6 +4979,52 @@ impl<P: Persistence + LocalBaseline> Domain<P> {
         self.carry(api, out, provenance);
     }
 
+    /// A voter's report of how far it has executed, sent beside its
+    /// freshness ask to this voter as the leader it follows (task-d172).
+    /// Read only from the replica the connection is bound to.
+    fn on_remote_progress(&mut self, from: Option<ReplicaId>, frame: &Frame) {
+        let Backing::Voting(voter) = &mut self.backing else {
+            return;
+        };
+        let Ok(progress) = coord_collector::decode_progress(frame) else {
+            self.frontend.counts.unserved += 1;
+            return;
+        };
+        if from.is_some_and(|from| from != progress.replica) {
+            self.frontend.counts.unserved += 1;
+            return;
+        }
+        match voter.on_progress(&progress, std::time::Instant::now()) {
+            Some(coord_daemon::reserve::ReserveChange::Started {
+                voter: lagging,
+                behind,
+            }) => {
+                println!(
+                    "coordd: catch-up reserve: voter {} is {behind} commands behind; \
+                     the domain's rate drops while it catches up",
+                    coord_daemon::feature::hex(&lagging)
+                );
+            }
+            Some(coord_daemon::reserve::ReserveChange::Closed { voter: caught }) => {
+                println!(
+                    "coordd: catch-up reserve: voter {} caught up; full rate again",
+                    coord_daemon::feature::hex(&caught)
+                );
+            }
+            Some(coord_daemon::reserve::ReserveChange::Expired {
+                voter: lagging,
+                behind,
+            }) => {
+                println!(
+                    "coordd: catch-up reserve: voter {} still {behind} commands behind \
+                     after the reserve's bound; full rate again, the domain runs one fault short",
+                    coord_daemon::feature::hex(&lagging)
+                );
+            }
+            None => {}
+        }
+    }
+
     /// The answer to a freshness ask this voter sent, from the voter
     /// `provenance` names (#320): it stamps once the committed
     /// projection reaches the position it gives.
@@ -5683,6 +5757,16 @@ impl<P: Persistence + LocalBaseline> Domain<P> {
                 // follows (task-d50): answered on the link, like evidence.
                 if frame.kind == KIND_READ && is_collector(identity.role) {
                     self.on_remote_read(transport, &frame, connection);
+                    drop(responder);
+                    return;
+                }
+                // A voter's progress report for this voter as the leader
+                // it follows (task-d172): read, never answered.
+                if frame.kind == KIND_FRESHNESS
+                    && frame.version == coord_collector::VERSION_PROGRESS
+                    && is_collector(identity.role)
+                {
+                    self.on_remote_progress(identity.replica, &frame);
                     drop(responder);
                     return;
                 }

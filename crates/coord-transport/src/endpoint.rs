@@ -12,11 +12,11 @@ use std::time::{Duration, Instant};
 use coord_core::event::PeerProvenance;
 use coord_types::ids::{ClusterId, DomainId, ReplicaId, ReplicaIncarnation};
 use coord_types::wire_v1::{
-    BoundedBytes, BoundedVec, COLLECTOR_FRESHNESS_VERSION, COLLECTOR_READ_VERSION,
-    COLLECTOR_SUBMIT_VERSIONS, CloseV1, Frame, HelloAckV1, HelloV1, KIND_COLLECTOR_FRESHNESS,
-    KIND_COLLECTOR_READ, KIND_COLLECTOR_SUBMIT, KIND_SESSION_BIND, KIND_SESSION_BIND_ACK,
-    KindRange, MAX_REASON_BYTES, MessageKind, MessageV1, PeerRole, SESSION_BIND_MAX_FRAME,
-    SESSION_BIND_VERSION, decode,
+    BoundedBytes, BoundedVec, CAPABILITY_FRESHNESS_PROGRESS, COLLECTOR_FRESHNESS_PROGRESS_VERSION,
+    COLLECTOR_FRESHNESS_VERSION, COLLECTOR_READ_VERSION, COLLECTOR_SUBMIT_VERSIONS, CloseV1, Frame,
+    HelloAckV1, HelloV1, KIND_COLLECTOR_FRESHNESS, KIND_COLLECTOR_READ, KIND_COLLECTOR_SUBMIT,
+    KIND_SESSION_BIND, KIND_SESSION_BIND_ACK, KindRange, MAX_REASON_BYTES, MessageKind, MessageV1,
+    PeerRole, SESSION_BIND_MAX_FRAME, SESSION_BIND_VERSION, decode,
 };
 use quinn::crypto::rustls::{QuicClientConfig, QuicServerConfig};
 use quinn::{RecvStream, SendStream, VarInt};
@@ -1701,6 +1701,11 @@ impl Dialer {
         if role_class(local_role) == Class::Peer && shared.limits.stream_frames > 1 {
             capabilities.push(CAPABILITY_FRAMES_PER_STREAM);
         }
+        // Progress reports beside freshness asks, on the API plane
+        // (task-d172): offered by every build that reads them.
+        if role_class(local_role) == Class::Api {
+            capabilities.push(CAPABILITY_FRESHNESS_PROGRESS);
+        }
         capabilities.sort_unstable();
         capabilities.dedup();
         let hello = MessageV1::Hello(HelloV1 {
@@ -2545,6 +2550,34 @@ impl Transport {
         }
     }
 
+    /// Whether the connection holding `lane` of the link to `replica` at
+    /// `incarnation` was granted `capability` in its `HelloAck`: false
+    /// where no connection holds the lane. A frame that needs the
+    /// capability goes only where this is true (task-d172).
+    pub fn grants(
+        &self,
+        replica: ReplicaId,
+        incarnation: ReplicaIncarnation,
+        lane: Lane,
+        capability: u16,
+    ) -> bool {
+        let link = self
+            .shared
+            .links
+            .lock()
+            .unwrap()
+            .get(&LinkKey::Replica(replica, incarnation))
+            .cloned();
+        link.is_some_and(|link| {
+            link.lanes[lane.index()]
+                .lock()
+                .unwrap()
+                .peer
+                .as_ref()
+                .is_some_and(|peer| peer.identity.capabilities.contains(&capability))
+        })
+    }
+
     /// Whether a connection currently holds `lane` of the link to
     /// `replica` at `incarnation`.
     ///
@@ -3373,6 +3406,7 @@ async fn negotiate_incoming(
                 || (*c == CAPABILITY_FRAMES_PER_STREAM
                     && class == Class::Peer
                     && shared.limits.stream_frames > 1)
+                || (*c == CAPABILITY_FRESHNESS_PROGRESS && class == Class::Api)
         })
         .collect();
     granted.push(lane.capability());
@@ -3861,7 +3895,9 @@ async fn read_request(
                 // has a use for.
                 if !peer.identity.role.may_submit_for_clients() {
                     Some(CloseReason::Rejected("freshness".into()))
-                } else if frame.version != COLLECTOR_FRESHNESS_VERSION {
+                } else if frame.version != COLLECTOR_FRESHNESS_VERSION
+                    && frame.version != COLLECTOR_FRESHNESS_PROGRESS_VERSION
+                {
                     Some(CloseReason::Malformed(format!(
                         "freshness frame version {}",
                         frame.version

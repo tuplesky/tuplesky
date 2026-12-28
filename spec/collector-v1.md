@@ -101,6 +101,16 @@ allowance (#320). A leader built before #320 closes the connection on
 `0x0108`, so a voter with the bound under it stays stale: a domain
 moves its voters to a build with the bound together.
 
+Beside each ask it sends over a link to its leader, a voter's frontend
+sends a progress report (task-d172): `Freshness` at version 2,
+`ProgressV1 { replica, ballot, executed }`, how far the voter has
+executed. It sends one only where the link was granted capability
+`0x0021` (`spec/wire-v1.md`), so a leader of an older build never gets
+one, and a lost report is sent again with the next ask. Nothing answers
+it. The leader reads a report only while it leads the report's ballot,
+and only from the replica the connection is bound to, and keeps a
+catch-up reserve from them (`docs/design/tuplesky-design.md` 13.1).
+
 ## Admission
 
 A request enters through the admission interface with the connection's

@@ -1368,6 +1368,11 @@ fn main() -> ExitCode {
         )
         .map(|mut v| {
             v.set_domain_rate(config.limits.max_domain_admitted_per_second);
+            v.set_reserve(config.limits.catch_up_reserve.then(|| {
+                coord_daemon::reserve::ReserveLimits::with_table(
+                    config.limits.command_table_capacity as u64,
+                )
+            }));
             v
         })
         .and_then(|v| keep_floor(&placed, &config, v))
