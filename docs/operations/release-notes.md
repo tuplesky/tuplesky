@@ -3,6 +3,20 @@
 What an operator should know about a build before running it. The
 newest entry comes first.
 
+## After alpha.2: ask a voter for its state's digest
+
+`coordctl state --socket <admin.sock> digest` prints the position a running
+voter's state is at and the root of everything replicated there
+(task-d152). Voters at one position must print one root; at different
+positions the roots say nothing about each other. Use it to check that a
+restarted or restored voter holds what the others hold, for instance before
+moving leadership to it.
+
+The voter goes on serving while a thread of its own reads the state. It
+computes one digest at a time and gives one up after 60 s, saying so. An
+older `coordd` refuses the request, and an older `coordctl` doesn't know
+it. No store or wire format changes.
+
 ## v0.1.0-alpha.2
 
 The second alpha, after v0.1.0-alpha.1 (whose code is alpha-rc1's). It
