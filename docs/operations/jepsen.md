@@ -534,6 +534,46 @@ the wait, a read due, a settle's look or another ask, each with its share.
 | `wan-throughput` | register | none | unthrottled, 10 clients a node | three regions | 120 s |
 | `service` | wr, about 80% reads, 1,000 uniform keys | none (no SwiftPaxos) | 300/s, 4 clients | the runner's bridge; `wan: regions` for the WAN row | 300 s |
 
+#### The qualification manifest
+
+Each `jepsen` job writes `qualification.json` (#312, D; task-d153;
+`scripts/ci/jepsen_manifest.py`), what a citation of the job has to say. It
+is an artifact of its own, `qualification`, kept 90 days where the stores
+are kept three, and its table is in the job summary. It holds:
+
+* the commits checked out of TupleSky, a pair's base, the Jepsen fork and
+  the etcd test, and for each run the commit its binaries were built from,
+  which in a pair is its side's;
+* the settings the job resolved, the runner's CPU, memory and kernel, and
+  its disk's idle `fdatasync` latency;
+* for each run, its command line as Jepsen logged it, its journal profile,
+  and the features every voter had active at genesis and after each later
+  activation;
+* its seed. The job gives every TupleSky run a `--seed` of its own. It
+  fixes the operations and faults Jepsen draws, not when they interleave,
+  so the same seed doesn't repeat a run, and a run is still its history;
+* the faults it asked for and how many of each the nemesis injected. One
+  that found nothing to act on (a pause of no voter, a wipe with no leader
+  named) counts as none;
+* the offered and the achieved load, and the latency by kind;
+* the outcome: the test's exit status, `:valid?`, the anomalies, the
+  end-of-run barrier, how the voters' state digests compared, and the voters
+  that stopped on a divergence.
+
+A run is `qualified` only when all of these hold: the test exited with
+status 0 and says `:valid? true`, every voter caught up at the barrier and
+none stopped on a divergence, every voter left its log and has its row at
+the barrier, every fault it asked for was injected at least
+once, every voter's features at genesis are known, every voter but a wiped
+one ended with the features the test activated, and its commit, profile and
+seed are known. A disk-full run must also have filled the disk and restarted
+the voter (`scripts/ci/jepsen_disk_check.py`), and a head's voters must have
+given their state digests, by the rule that fails the job. `why_not` lists what doesn't
+hold. The manifest is a record and fails no job, since the job's
+other steps do that, so read `qualified` before citing a green run. The
+`etcd-baseline` and `swiftpaxos-baseline` jobs write none; a baseline run
+beside TupleSky in the same job has its row.
+
 #### Comparison shapes
 
 `throughput` and the append sweeps are the extremes: register,
