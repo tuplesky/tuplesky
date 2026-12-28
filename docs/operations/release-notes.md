@@ -9,7 +9,7 @@ task-d171. A node's receive budget and a connection's flow-control window
 could wait on each other: a large frame held its share of the budget
 while the rest of its bytes had no room to arrive, until the 10 s frame
 deadline closed the connection. A frame now takes its share only once all
-of it has arrived, and the large frames of one connection take turns.
+of it has arrived, and the frames of one connection take turns.
 
 - **Client windows depend on how many are open.** The receive windows of
   an endpoint's connections now add up to at most 256 MiB. The first
@@ -18,7 +18,7 @@ of it has arrived, and the large frames of one connection take turns.
   a time, so a client that sends large requests over a long link can be
   slower while many others are connected. Connections between nodes, and
   those of frontends and collectors, always have their whole window.
-- **A new refusal.** A client that sends many large requests at once, on
+- **A new refusal.** A client that sends more at once than its window, on
   a node whose windows are used up, can have some of them refused: the
   request's stream is reset at once and the connection stays open. Such a
   request never reached the node's loop, but its client can't tell, and

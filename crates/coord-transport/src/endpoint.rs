@@ -30,7 +30,7 @@ use crate::budget::{Budget, BudgetError, BytesPermit, Opens, Resident};
 use crate::config::{ALPN_API, ALPN_PEER, Class, Limits, LocalIdentity, TlsProfile};
 use crate::frames::{
     Admit, CAPABILITY_FRAMES_PER_STREAM, ControlStream, FrameError, FrameStream,
-    KIND_PEER_EVIDENCE, MAX_FRAMES_PER_STREAM, PEER_EVIDENCE_VERSION, Reception, read_admitted,
+    KIND_PEER_EVIDENCE, MAX_FRAMES_PER_STREAM, PEER_EVIDENCE_VERSION, read_admitted,
 };
 use crate::gate::{
     AddressPlace, AddressPlaces, BIND_REFUSED, BIND_UNAVAILABLE, BindCheck, BindGate,
@@ -799,6 +799,9 @@ impl Peer {
             return;
         };
         lane::apply_to_connection(&self.conn, &unbound.lane);
+        if self.lane != Lane::Watch {
+            self.arrivals.promote(unbound.lane.receive_window);
+        }
         drop(unbound);
         self.bound.notify_one();
     }
@@ -1404,10 +1407,11 @@ impl Shared {
         // Its share of the node's windows (task-d171), given back when it
         // is deregistered. A client's is held to what is left. What a
         // client sends on a watch lane is opens and closes, so there it
-        // keeps the least.
+        // keeps the least. One that has not bound keeps it too, until its
+        // `BindAck` (`Peer::mark_bound`): the runtime may yet refuse it.
         let lane = self.limits.lanes[peer.lane.index()].receive_window;
         let client = peer.accepted && peer.identity.role == PeerRole::Client;
-        let window = if client && peer.lane == Lane::Watch {
+        let window = if client && (peer.lane == Lane::Watch || peer.is_unbound()) {
             accepted_limits(&self.limits).receive_window.min(lane)
         } else {
             lane
@@ -2518,11 +2522,8 @@ impl Transport {
         // connection, and no receive budget (#406 review): that is held by
         // frames waiting for the runtime, which may be this caller, and
         // takes no event while it waits here.
-        let reception = Reception {
-            arrivals: &peer.arrivals,
-            budget: None,
-        };
-        match FrameStream::new(recv).only_frame(left, &reception).await {
+        let answer = FrameStream::new(recv, &peer.arrivals, None);
+        match answer.only_frame(left).await {
             Ok((answer, _)) => Ok(answer),
             Err(FrameError::Timeout) => Err(RequestError::Timeout),
             Err(FrameError::Wire(e)) => Err(RequestError::Malformed(format!("{e:?}"))),
@@ -3433,6 +3434,18 @@ async fn serve(shared: Arc<Shared>, peer: Arc<Peer>) {
                 },
             }
         }
+        // This side dialed: streams the peer opens carry its output to
+        // us, never requests of ours to serve. Each waits for its reader
+        // once its header says how much of the window it may fill.
+        if peer.class == Class::Api && !peer.accepted {
+            match peer.conn.accept_bi().await {
+                Ok((_send, recv)) => {
+                    tokio::spawn(read_delivery(shared.clone(), peer.clone(), recv));
+                }
+                Err(e) => break e,
+            }
+            continue;
+        }
         // A reader permit is taken before the stream is accepted, so a
         // stalled consumer stops acceptance rather than growing a backlog.
         let permit = peer
@@ -3449,7 +3462,7 @@ async fn serve(shared: Arc<Shared>, peer: Arc<Peer>) {
                 }
                 Err(e) => break e,
             },
-            Class::Api if peer.accepted => match peer.conn.accept_bi().await {
+            Class::Api => match peer.conn.accept_bi().await {
                 Ok((send, recv)) => {
                     tokio::spawn(read_request(
                         shared.clone(),
@@ -3458,14 +3471,6 @@ async fn serve(shared: Arc<Shared>, peer: Arc<Peer>) {
                         recv,
                         permit,
                     ));
-                }
-                Err(e) => break e,
-            },
-            // This side dialed: streams the peer opens carry its output
-            // to us, never requests of ours to serve.
-            Class::Api => match peer.conn.accept_bi().await {
-                Ok((_send, recv)) => {
-                    tokio::spawn(read_delivery(shared.clone(), peer.clone(), recv, permit));
                 }
                 Err(e) => break e,
             },
@@ -3537,19 +3542,16 @@ async fn read_uni(
     permit: tokio::sync::OwnedSemaphorePermit,
 ) {
     let _held = permit;
-    let reception = Reception {
-        arrivals: &peer.arrivals,
-        budget: Some((&shared.receive_budget, peer.lane)),
-    };
-    let mut stream = FrameStream::new(recv);
+    let mut stream = FrameStream::new(
+        recv,
+        &peer.arrivals,
+        Some((&shared.receive_budget, peer.lane)),
+    );
     // A link that granted several frames a stream reads them until the
     // stream ends (task-d61); any other reads exactly one, and a byte
     // after it is a violation, as it always was.
     if !peer.batched {
-        match stream
-            .only_frame(shared.limits.frame_timeout, &reception)
-            .await
-        {
+        match stream.only_frame(shared.limits.frame_timeout).await {
             Ok((frame, held)) => {
                 let _ = deliver_peer_frame(&shared, &peer, frame, held).await;
             }
@@ -3560,10 +3562,7 @@ async fn read_uni(
     }
     let mut read = 0usize;
     loop {
-        match stream
-            .next_frame(shared.limits.frame_timeout, &reception)
-            .await
-        {
+        match stream.next_frame(shared.limits.frame_timeout).await {
             Ok(Some((frame, held))) => {
                 read += 1;
                 if read > MAX_FRAMES_PER_STREAM {
@@ -3724,13 +3723,7 @@ const fn client_request(message: &MessageV1) -> bool {
 
 /// Read one frame the peer delivered on an API connection this side
 /// dialed, and hand it to the runtime as it arrived.
-async fn read_delivery(
-    shared: Arc<Shared>,
-    peer: Arc<Peer>,
-    recv: RecvStream,
-    permit: tokio::sync::OwnedSemaphorePermit,
-) {
-    let _reader = permit;
+async fn read_delivery(shared: Arc<Shared>, peer: Arc<Peer>, recv: RecvStream) {
     // A delivery takes no receive budget, as a request or a peer frame
     // does (#406 review). It arrives on a connection this side dialed, so
     // the runtime waiting on it is the caller, which may be awaiting an
@@ -3739,15 +3732,37 @@ async fn read_delivery(
     // would hold the answer back. Deliveries stay bounded as before, by
     // the lane's event queue and its readers, and come only from a node
     // this side chose to dial.
-    let reception = Reception {
-        arrivals: &peer.arrivals,
-        budget: None,
+    let mut stream = FrameStream::new(recv, &peer.arrivals, None);
+    // With every reader waiting for that queue, one more delivery stays
+    // unread past its header. The window is widened for it, as for a frame
+    // that waits for its turn, so that it does not hold an answer back
+    // either (#470 review). It waits as long as the caller does, outside
+    // the frame deadline. The streams the node may have open bound how
+    // many wait so.
+    let read = async {
+        let unread = stream.header(shared.limits.frame_timeout).await?;
+        let reader = match peer.readers.try_acquire() {
+            Ok(reader) => reader,
+            Err(_) => {
+                let _waits = peer
+                    .arrivals
+                    .wait(unread)
+                    .map_err(|crate::arrive::NoRoom| FrameError::NoRoom)?;
+                tokio::select! {
+                    reader = peer.readers.acquire() => {
+                        reader.expect("reader semaphore never closes")
+                    }
+                    () = peer.arrivals.closed() => {
+                        return Err(FrameError::Stream("connection closed".into()));
+                    }
+                }
+            }
+        };
+        let (frame, _) = stream.only_frame(shared.limits.frame_timeout).await?;
+        Ok((frame, reader))
     };
-    match FrameStream::new(recv)
-        .only_frame(shared.limits.frame_timeout, &reception)
-        .await
-    {
-        Ok((frame, _)) => {
+    match read.await {
+        Ok((frame, _reader)) => {
             shared
                 .emit(TransportEvent::ApiDelivery {
                     connection: peer.id,
@@ -3786,12 +3801,9 @@ async fn read_request(
     permit: tokio::sync::OwnedSemaphorePermit,
 ) {
     let _reader = permit;
-    let reception = Reception {
-        arrivals: &peer.arrivals,
-        budget: Some((&shared.receive_budget, peer.lane)),
-    };
-    match FrameStream::new(recv)
-        .only_frame(shared.limits.frame_timeout, &reception)
+    let budget = Some((&shared.receive_budget, peer.lane));
+    match FrameStream::new(recv, &peer.arrivals, budget)
+        .only_frame(shared.limits.frame_timeout)
         .await
     {
         Ok((frame, held)) => {

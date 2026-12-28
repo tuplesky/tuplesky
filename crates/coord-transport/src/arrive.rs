@@ -13,7 +13,9 @@
 //!   longer than that. A frame waits for its turn, in order, with nothing
 //!   but its header read. One with a turn is read to its end as its bytes
 //!   arrive, and takes the node's receive budget only once it is whole, so
-//!   no budget is held for bytes still to come.
+//!   no budget is held for bytes still to come. It keeps its turn until it
+//!   has that budget, so a whole frame is always counted by one or the
+//!   other.
 //! - **Room for what waits.** The bytes of frames waiting for a turn sit
 //!   unread in the window. Before they could fill more than about half of
 //!   it, the window is widened for them, so the frames with a turn always
@@ -22,22 +24,30 @@
 //! Stopping at the window alone would not do: with many large frames sent
 //! side by side, every one would be begun and none whole.
 //!
-//! A frame of at most [`TURN_FREE`] bytes needs no turn: it is one read,
-//! and the streams a connection may open bound how many there are.
+//! Frames of at most [`SMALL`] bytes have a quarter of the turns to
+//! themselves, so a small request does not wait behind large ones.
 //!
 //! **What a connection holds.** Read parts of at most its window (or one
 //! frame), and unread bytes of at most its window as widened. [`Windows`]
 //! bounds the sum of those. A client's frame that would need more room
 //! than is left is refused at its header, and its stream reset.
+//!
+//! **Credit is not taken back.** What QUIC told a sender it may send, it
+//! may send, whatever the window is set to afterwards. A narrower window
+//! only keeps back what later reads would have told of. So a widened window
+//! narrows as its bytes are read, by no more than was read, and until then
+//! it is kept, counted, and used again by the next frames that wait
+//! ([`Arrivals::read`]).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::{Arc, Mutex};
 
 use quinn::VarInt;
-use tokio::sync::{Semaphore, SemaphorePermit};
+use tokio::sync::oneshot;
 
-/// The longest frame that is read without a turn: one read's worth.
-pub(crate) const TURN_FREE: usize = 16 * 1024;
+/// The longest frame that takes its turn among the small ones: one read's
+/// worth.
+pub(crate) const SMALL: usize = 16 * 1024;
 
 /// The least window a connection starts with and keeps, whatever
 /// [`BudgetLimits::window_bytes`](crate::BudgetLimits::window_bytes) and
@@ -50,29 +60,58 @@ const LEAST_WINDOW: u64 = 64 * 1024;
 /// Half of its own is for the frames with a turn. A quarter of what waits
 /// comes on top, because QUIC tells the sender of new credit only once an
 /// eighth of the whole window has been read: in a window much wider than
-/// the part the frames with a turn have of it, it would never tell. That
-/// also covers a window narrowed again, all at once or by steps: the
-/// sender has credit left when it is, and the next read tells it of more
-/// by the narrower window's eighth.
+/// the part the frames with a turn have of it, it would never tell.
 fn needed(window: u64, waiting: u64) -> u64 {
     window.max(window / 2 + waiting + waiting / 4)
+}
+
+/// The turns of a connection's small frames, or of its large ones.
+#[derive(Default)]
+struct Line {
+    /// Bytes of the frames that have a turn.
+    in_turn: u64,
+    /// The frames that wait for one, first come first.
+    waiting: VecDeque<InLine>,
+}
+
+struct InLine {
+    ticket: u64,
+    len: u64,
+    /// What it may hold unread meanwhile.
+    unread: u64,
+    turn: oneshot::Sender<()>,
+}
+
+impl Line {
+    /// Whether a frame of `len` may have a turn beside those that have
+    /// one, within `room`. Longer than that, it goes alone.
+    fn fits(&self, len: u64, room: u64) -> bool {
+        self.in_turn == 0 || self.in_turn + len <= room
+    }
 }
 
 struct State {
     /// The connection's window, without any widening.
     window: u64,
-    /// What frames waiting for a turn may hold unread.
+    /// What frames that wait may hold unread.
     waiting: u64,
-    /// The window QUIC was last told.
+    /// The window QUIC has: what the frames that wait need, or more where
+    /// it was widened for ones since gone and not read back yet.
     told: u64,
+    /// Credit the sender may still have beyond `told`: what the last read
+    /// narrowed the window by, which the next one makes good.
+    owed: u64,
+    /// The turns: small frames have a quarter of the window, large ones
+    /// the rest.
+    lines: [Line; 2],
+    /// The next ticket in a line.
+    ticket: u64,
 }
 
 /// The arriving frames of one connection.
 pub(crate) struct Arrivals {
     id: u64,
     conn: quinn::Connection,
-    /// Bytes of the frames that have a turn, up to the window.
-    turns: Semaphore,
     /// The most one stream holds unread: its flow-control window.
     stream_window: u64,
     windows: Arc<Windows>,
@@ -96,26 +135,38 @@ impl Arrivals {
         Arrivals {
             id,
             conn,
-            turns: Semaphore::new(permits(window)),
             stream_window,
             windows,
             state: Mutex::new(State {
                 window,
                 waiting: 0,
                 told: window,
+                owed: 0,
+                lines: Default::default(),
+                ticket: 0,
             }),
         }
     }
 
-    /// Raise the connection's window to `window`. It is never lowered:
-    /// QUIC cannot take back what it has told the sender.
+    /// Raise the connection's window to `window`. Its own is never
+    /// lowered.
     pub(crate) fn raise(&self, window: u64) {
         let mut state = self.state.lock().unwrap();
         if window > state.window {
-            self.turns
-                .add_permits(permits(window) - permits(state.window));
             state.window = window;
-            self.settle(&mut state);
+            self.admit(&mut state);
+            // What it had been widened by counts for its own now.
+            let due = needed(window, state.waiting).max(state.told);
+            self.windows.set(self.id, due + state.owed - window);
+            self.tell(&mut state, due);
+        }
+    }
+
+    /// Give the connection, held at the least until now, its share of
+    /// `lane`, the window of its lane.
+    pub(crate) fn promote(&self, lane: u64) {
+        if let Some(window) = self.windows.promote(self.id, lane) {
+            self.raise(window);
         }
     }
 
@@ -123,24 +174,83 @@ impl Arrivals {
     /// `unread` is the most of its stream that can wait unread meanwhile,
     /// but for the stream's own window.
     pub(crate) async fn turn(&self, len: usize, unread: usize) -> Result<Turn<'_>, NoRoom> {
-        if len <= TURN_FREE {
-            return Ok(Turn { _bytes: None });
-        }
-        // Longer than the window, a frame takes all of it, and goes alone.
-        let n = len.min(permits(self.state.lock().unwrap().window)) as u32;
-        let bytes = match self.turns.try_acquire_many(n) {
-            Ok(bytes) => bytes,
-            Err(_) => {
-                let _waits = self.wait((unread as u64).min(self.stream_window))?;
-                self.turns
-                    .acquire_many(n)
-                    .await
-                    .expect("turns semaphore never closes")
+        let line = usize::from(len > SMALL);
+        let len = len as u64;
+        let mut waits = {
+            let mut state = self.state.lock().unwrap();
+            let room = room(state.window, line);
+            let turns = &mut state.lines[line];
+            if turns.waiting.is_empty() && turns.fits(len, room) {
+                turns.in_turn += len;
+                return Ok(Turn {
+                    arrivals: self,
+                    line,
+                    len,
+                });
+            }
+            let unread = (unread as u64).min(self.stream_window);
+            self.widen(&mut state, unread)?;
+            let ticket = state.ticket;
+            state.ticket += 1;
+            let (turn, given) = oneshot::channel();
+            state.lines[line].waiting.push_back(InLine {
+                ticket,
+                len,
+                unread,
+                turn,
+            });
+            WaitsInLine {
+                arrivals: self,
+                line,
+                ticket,
+                len,
+                given,
+                taken: false,
             }
         };
+        (&mut waits.given)
+            .await
+            .expect("a frame in line is given its turn");
+        waits.taken = true;
         Ok(Turn {
-            _bytes: Some(bytes),
+            arrivals: self,
+            line,
+            len,
         })
+    }
+
+    /// Make room for a frame that waits for something other than a turn
+    /// with up to `unread` bytes unread, for as long as the guard is kept.
+    pub(crate) fn wait(&self, unread: usize) -> Result<Waits<'_>, NoRoom> {
+        let unread = (unread as u64).min(self.stream_window);
+        self.widen(&mut self.state.lock().unwrap(), unread)?;
+        Ok(Waits {
+            arrivals: self,
+            unread,
+        })
+    }
+
+    /// Say that `n` bytes of a stream were read. They make good what the
+    /// window was last narrowed by, and one wider than it need be is
+    /// narrowed by them: QUIC then keeps the credit of as many of the next
+    /// ones.
+    ///
+    /// Bytes dropped with a stream that ended early are not known here, so
+    /// a window widened for them stays wide until as many were read. That
+    /// counts too much, never too little.
+    pub(crate) fn read(&self, n: usize) {
+        let mut state = self.state.lock().unwrap();
+        let spare = state.told - needed(state.window, state.waiting);
+        if state.owed == 0 && spare == 0 {
+            return;
+        }
+        state.owed = state.owed.saturating_sub(n as u64);
+        let by = spare.min(n as u64);
+        state.owed += by;
+        let due = state.told - by;
+        self.tell(&mut state, due);
+        self.windows
+            .set(self.id, state.told + state.owed - state.window);
     }
 
     /// Ends when the connection has.
@@ -148,26 +258,41 @@ impl Arrivals {
         self.conn.closed().await;
     }
 
-    /// Make room for `unread` bytes more to wait in the window.
-    fn wait(&self, unread: u64) -> Result<Waits<'_>, NoRoom> {
-        let mut state = self.state.lock().unwrap();
-        let needed = needed(state.window, state.waiting + unread);
-        if !self.windows.widen(self.id, needed - state.window) {
-            return Err(NoRoom);
+    /// Count `unread` bytes more as waiting, in a window wide enough.
+    fn widen(&self, state: &mut State, unread: u64) -> Result<(), NoRoom> {
+        let due = needed(state.window, state.waiting + unread);
+        if due > state.told {
+            let by = due + state.owed - state.window;
+            if !self.windows.widen(self.id, by) {
+                return Err(NoRoom);
+            }
+            self.tell(state, due);
         }
         state.waiting += unread;
-        self.tell(&mut state, needed);
-        Ok(Waits {
-            arrivals: self,
-            unread,
-        })
+        Ok(())
     }
 
-    /// Bring the window in step with less waiting, or with a wider window.
-    fn settle(&self, state: &mut State) {
-        let needed = needed(state.window, state.waiting);
-        self.windows.narrow(self.id, needed - state.window);
-        self.tell(state, needed);
+    /// Give a turn to each frame first in its line that fits.
+    fn admit(&self, state: &mut State) {
+        for line in 0..state.lines.len() {
+            let room = room(state.window, line);
+            let turns = &mut state.lines[line];
+            while let Some(first) = turns.waiting.front()
+                && turns.fits(first.len, room)
+                && let Some(first) = turns.waiting.pop_front()
+            {
+                turns.in_turn += first.len;
+                state.waiting -= first.unread;
+                // It gives a turn back that it did not get to take.
+                let _ = first.turn.send(());
+            }
+        }
+    }
+
+    fn give_back(&self, line: usize, len: u64) {
+        let mut state = self.state.lock().unwrap();
+        state.lines[line].in_turn -= len;
+        self.admit(&mut state);
     }
 
     /// Tell QUIC the window, under the state's lock, so two changes reach
@@ -182,28 +307,66 @@ impl Arrivals {
     }
 }
 
-/// Permits for `window` bytes; a turn is taken as a `u32` of them.
-fn permits(window: u64) -> usize {
-    window.min(u64::from(u32::MAX >> 3)) as usize
+/// What the frames of `line` with a turn may come to together, of a
+/// connection's `window`.
+fn room(window: u64, line: usize) -> u64 {
+    let small = window / 4;
+    if line == 0 { small } else { window - small }
 }
 
 /// A frame's turn: held while it is read, and until it has its receive
 /// budget where it takes one.
 pub(crate) struct Turn<'a> {
-    _bytes: Option<SemaphorePermit<'a>>,
+    arrivals: &'a Arrivals,
+    line: usize,
+    len: u64,
 }
 
-/// A frame waiting for its turn, and what its stream may hold unread.
-struct Waits<'a> {
+impl Drop for Turn<'_> {
+    fn drop(&mut self) {
+        self.arrivals.give_back(self.line, self.len);
+    }
+}
+
+/// A frame waiting in line for its turn.
+struct WaitsInLine<'a> {
+    arrivals: &'a Arrivals,
+    line: usize,
+    ticket: u64,
+    len: u64,
+    given: oneshot::Receiver<()>,
+    taken: bool,
+}
+
+impl Drop for WaitsInLine<'_> {
+    fn drop(&mut self) {
+        if self.taken {
+            return;
+        }
+        let mut state = self.arrivals.state.lock().unwrap();
+        let waiting = &mut state.lines[self.line].waiting;
+        match waiting.iter().position(|w| w.ticket == self.ticket) {
+            Some(at) => {
+                if let Some(gone) = waiting.remove(at) {
+                    state.waiting -= gone.unread;
+                }
+            }
+            // Given its turn, and gone before it took it.
+            None => state.lines[self.line].in_turn -= self.len,
+        }
+        self.arrivals.admit(&mut state);
+    }
+}
+
+/// A frame that waits, and what its stream may hold unread.
+pub(crate) struct Waits<'a> {
     arrivals: &'a Arrivals,
     unread: u64,
 }
 
 impl Drop for Waits<'_> {
     fn drop(&mut self) {
-        let mut state = self.arrivals.state.lock().unwrap();
-        state.waiting -= self.unread;
-        self.arrivals.settle(&mut state);
+        self.arrivals.state.lock().unwrap().waiting -= self.unread;
     }
 }
 
@@ -305,6 +468,17 @@ impl Windows {
         raised
     }
 
+    /// Give connection `id`, which joined with the least, its share of
+    /// `lane`: its window, unless it has left.
+    fn promote(&self, id: u64, lane: u64) -> Option<u64> {
+        let mut shares = self.shares.lock().unwrap();
+        let left = self.left_above_floor(&shares);
+        let share = shares.get_mut(&id)?;
+        share.lane = share.lane.max(lane);
+        share.window += (share.lane - share.window).min(left / 4);
+        Some(share.window)
+    }
+
     /// Widen connection `id`'s window by `by` in all, if there is room for
     /// it or it is not a client's. One already gone has nothing to widen.
     fn widen(&self, id: u64, by: u64) -> bool {
@@ -322,8 +496,8 @@ impl Windows {
         true
     }
 
-    /// Connection `id`'s window needs widening by only `by` now.
-    fn narrow(&self, id: u64, by: u64) {
+    /// Connection `id`'s window is wider than its own by `by` now.
+    fn set(&self, id: u64, by: u64) {
         if let Some(share) = self.shares.lock().unwrap().get_mut(&id) {
             share.widened = by;
         }
@@ -364,7 +538,19 @@ impl Windows {
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
+    use coord_transport_testkit::TestCa;
+    use coord_types::ids::{ReplicaId, ReplicaIncarnation};
+    use coord_types::wire_v1::PeerRole;
+    use quinn::crypto::rustls::{QuicClientConfig, QuicServerConfig};
+    use tokio::task::JoinSet;
+    use tokio::time::{sleep, timeout};
+
     use super::*;
+    use crate::budget::Budget;
+    use crate::frames::{FrameStream, evidence_frame};
+    use crate::lane::Lane;
 
     const KIB: u64 = 1024;
     const MIB: u64 = 1024 * KIB;
@@ -444,13 +630,259 @@ mod tests {
         assert!(widened >= 3, "{widened} clients had room");
         // As much as it has already is not more, and less gives room back.
         assert!(windows.widen(1, 20 * MIB));
-        windows.narrow(1, 0);
+        windows.set(1, 0);
         assert!(windows.widen(200, 20 * MIB));
         assert!(!windows.widen(201, 20 * MIB));
         assert!(windows.widen(0, 20 * MIB), "a node's was held to the rest");
         // One already gone.
         windows.leave(200);
         assert!(windows.widen(200, 20 * MIB));
-        windows.narrow(200, MIB);
+        windows.set(200, MIB);
+    }
+
+    #[test]
+    fn a_connection_held_at_the_least_takes_its_share_when_promoted() {
+        let windows = Windows::new(BYTES, 256);
+        assert_eq!(windows.join(1, windows.floor, false), windows.floor);
+        // What others leave is not for it yet.
+        windows.join(2, LANE, false);
+        assert_eq!(windows.leave(2), []);
+        assert_eq!(windows.promote(1, LANE), Some(LANE));
+        assert_eq!(windows.promote(3, LANE), None);
+        assert_eq!(windows.held(), LANE);
+    }
+
+    /// A sender and the connection it sends on, with its arrivals.
+    struct Pair {
+        sender: quinn::Connection,
+        node: quinn::Connection,
+        arrivals: Arc<Arrivals>,
+        windows: Arc<Windows>,
+        _endpoints: [quinn::Endpoint; 2],
+    }
+
+    async fn pair(window: u64) -> Pair {
+        const STREAM: u32 = 16 * 1024 * 1024;
+        let ca = TestCa::new();
+        let incarnation = ReplicaIncarnation::new(1).unwrap();
+        let id = ca.issue("node", ReplicaId([1; 16]), incarnation, PeerRole::Voter);
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+        let tls = rustls::ServerConfig::builder_with_provider(provider.clone())
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(id.chain, id.key)
+            .unwrap();
+        let mut config =
+            quinn::ServerConfig::with_crypto(Arc::new(QuicServerConfig::try_from(tls).unwrap()));
+        let mut transport = quinn::TransportConfig::default();
+        transport
+            .receive_window(VarInt::from_u64(window).unwrap())
+            .stream_receive_window(STREAM.into());
+        config.transport_config(Arc::new(transport));
+        let any = "127.0.0.1:0".parse().unwrap();
+        let server = quinn::Endpoint::server(config, any).unwrap();
+        let tls = rustls::ClientConfig::builder_with_provider(provider)
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .unwrap()
+            .with_root_certificates(ca.roots())
+            .with_no_client_auth();
+        let mut client = quinn::Endpoint::client(any).unwrap();
+        client.set_default_client_config(quinn::ClientConfig::new(Arc::new(
+            QuicClientConfig::try_from(tls).unwrap(),
+        )));
+        let dial = client
+            .connect(server.local_addr().unwrap(), "node")
+            .unwrap();
+        let (sender, node) = tokio::join!(dial, async { server.accept().await.unwrap().await });
+        let (sender, node) = (sender.unwrap(), node.unwrap());
+        let windows = Arc::new(Windows::new(BYTES, 256));
+        assert_eq!(windows.join(1, window, false), window);
+        let arrivals = Arc::new(Arrivals::new(
+            1,
+            node.clone(),
+            window,
+            u64::from(STREAM),
+            windows.clone(),
+        ));
+        Pair {
+            sender,
+            node,
+            arrivals,
+            windows,
+            _endpoints: [client, server],
+        }
+    }
+
+    impl Pair {
+        /// How much the sender can send on a stream that nobody reads.
+        async fn credit(&self) -> (quinn::SendStream, u64) {
+            let mut probe = self.sender.open_uni().await.unwrap();
+            let mut sent = 0;
+            while let Ok(n) = timeout(Duration::from_millis(300), probe.write(&[0; 4096])).await {
+                sent += n.unwrap() as u64;
+            }
+            (probe, sent)
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_windows_credit_is_counted_until_it_is_used_and_is_used_again() {
+        // What a sender may send is no more than what is counted for its
+        // connection, also after a window was widened for frames that
+        // waited, narrowed, and widened again (#470 review).
+        const WINDOW: u64 = 256 * KIB;
+        let pair = pair(WINDOW).await;
+        let frame = evidence_frame(&[7; 200 * 1024]).unwrap();
+        let mut widest = 0;
+        for wave in 0..3 {
+            let mut first = pair.sender.open_uni().await.unwrap();
+            first.write_all(&frame[..1000]).await.unwrap();
+            let mut frames = JoinSet::new();
+            for _ in 0..11 {
+                let (sender, frame) = (pair.sender.clone(), frame.clone());
+                if !frames.is_empty() {
+                    tokio::spawn(async move {
+                        let mut send = sender.open_uni().await.unwrap();
+                        send.write_all(&frame).await.unwrap();
+                        send.finish().unwrap();
+                        let _ = send.stopped().await;
+                    });
+                }
+                let recv = pair.node.accept_uni().await.unwrap();
+                let arrivals = pair.arrivals.clone();
+                frames.spawn(async move {
+                    FrameStream::new(recv, &arrivals, None)
+                        .only_frame(Duration::from_secs(10))
+                        .await
+                        .map(|_| ())
+                        .unwrap();
+                });
+            }
+            sleep(Duration::from_millis(200)).await;
+            let wide = pair.windows.held();
+            assert!(wide > 8 * WINDOW, "widened to {wide} only");
+            if wave == 0 {
+                widest = wide;
+            }
+            assert!(wide <= widest + SMALL as u64, "{widest}, then {wide}");
+            first.write_all(&frame[1000..]).await.unwrap();
+            first.finish().unwrap();
+            while let Some(read) = frames.join_next().await {
+                read.unwrap();
+            }
+
+            let (mut probe, credit) = pair.credit().await;
+            let held = pair.windows.held();
+            assert!(credit >= WINDOW * 3 / 4, "{credit} is no window");
+            assert!(credit <= held, "wave {wave}: {credit} sent, {held} counted");
+            // Read, it makes good what the wave left.
+            probe.finish().unwrap();
+            let mut recv = pair.node.accept_uni().await.unwrap();
+            while let Some(chunk) = recv.read_chunk(SMALL, true).await.unwrap() {
+                pair.arrivals.read(chunk.bytes.len());
+            }
+        }
+        assert!(pair.windows.held() <= WINDOW + SMALL as u64);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn frames_in_line_take_turns_within_a_window_raised_meanwhile() {
+        // Six frames of 900 KiB wait behind a window of 320 KiB when a
+        // closed connection's share raises it to 2,352 KiB. Two of them
+        // fit, not as many as the narrow window took them for
+        // (#470 review).
+        const LEN: usize = 900 * 1024;
+        let pair = pair(320 * KIB).await;
+        let turns = |pair: &Pair| pair.arrivals.state.lock().unwrap().lines[1].in_turn;
+        let first = pair.arrivals.turn(LEN, LEN).await.unwrap();
+        let mut others = JoinSet::new();
+        for _ in 0..5 {
+            let arrivals = pair.arrivals.clone();
+            others.spawn(async move {
+                let turn = arrivals.turn(LEN, LEN).await.unwrap();
+                sleep(Duration::from_millis(50)).await;
+                drop(turn);
+            });
+        }
+        sleep(Duration::from_millis(100)).await;
+        assert_eq!(turns(&pair), LEN as u64);
+        for window in [2352 * KIB, 4 * MIB] {
+            pair.arrivals.raise(window);
+            let in_turn = turns(&pair);
+            assert!(in_turn <= window, "{in_turn} in a window of {window}");
+        }
+        assert_eq!(turns(&pair), 3 * LEN as u64);
+        drop(first);
+        while let Some(done) = others.join_next().await {
+            done.unwrap();
+            assert!(turns(&pair) <= 4 * MIB);
+        }
+        let state = pair.arrivals.state.lock().unwrap();
+        assert_eq!((state.waiting, state.lines[1].in_turn), (0, 0));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_frame_that_leaves_the_line_gives_its_place_to_the_next() {
+        let pair = pair(256 * KIB).await;
+        let arrivals = pair.arrivals.clone();
+        let len = 200 * 1024;
+        let first = arrivals.turn(len, len).await.unwrap();
+        let mut second = Box::pin(arrivals.turn(len, len));
+        let mut third = Box::pin(arrivals.turn(len, len));
+        let soon = Duration::from_millis(20);
+        assert!(timeout(soon, &mut second).await.is_err());
+        assert!(timeout(soon, &mut third).await.is_err());
+        // A small one waits for neither.
+        drop(arrivals.turn(1000, 1000).await.unwrap());
+        // One gives up in line; another had its turn and never took it.
+        drop(first);
+        drop(second);
+        let third = timeout(soon, third).await.expect("the third's turn");
+        let mut fourth = Box::pin(arrivals.turn(len, len));
+        assert!(timeout(soon, &mut fourth).await.is_err());
+        drop(fourth);
+        drop(third);
+        let state = arrivals.state.lock().unwrap();
+        assert_eq!((state.waiting, state.lines[1].in_turn), (0, 0));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn small_frames_waiting_for_budget_stay_within_the_window_too() {
+        // Whole frames that wait for the receive budget are held by
+        // nothing but their turns. Forty of 12 KiB are nearly twice the
+        // window (#470 review).
+        const WINDOW: u64 = 256 * KIB;
+        const FRAMES: u64 = 40;
+        let pair = pair(WINDOW).await;
+        let budget = Arc::new(Budget::new(64 * 1024, 0));
+        // The runtime takes nothing.
+        let stalled = budget.acquire(Lane::Unary, 64 * 1024).await.unwrap();
+        let frame = evidence_frame(&[7; 12 * 1024]).unwrap();
+        let mut frames = JoinSet::new();
+        for _ in 0..FRAMES {
+            let mut send = pair.sender.open_uni().await.unwrap();
+            send.write_all(&frame).await.unwrap();
+            send.finish().unwrap();
+            let recv = pair.node.accept_uni().await.unwrap();
+            let (arrivals, budget) = (pair.arrivals.clone(), budget.clone());
+            frames.spawn(async move {
+                FrameStream::new(recv, &arrivals, Some((&budget, Lane::Unary)))
+                    .only_frame(Duration::from_secs(10))
+                    .await
+                    .map(|_| ())
+                    .unwrap();
+            });
+        }
+        sleep(Duration::from_millis(200)).await;
+        let (_probe, credit) = pair.credit().await;
+        let unread = pair.windows.held().saturating_sub(credit);
+        let read = (FRAMES * frame.len() as u64).saturating_sub(unread);
+        assert!(read <= WINDOW, "{read} bytes read, and none of the budget");
+        drop(stalled);
+        while let Some(arrived) = frames.join_next().await {
+            arrived.unwrap();
+        }
+        assert_eq!(budget.in_flight(), 0);
     }
 }

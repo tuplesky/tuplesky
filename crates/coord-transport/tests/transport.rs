@@ -4326,13 +4326,10 @@ async fn a_stalled_destination_is_refused_at_its_queued_bytes_and_control_keeps_
     assert_eq!(a.node_queued().0, 0);
 }
 
-/// `deliveries` of 900 KiB to a caller bound with `limits` that takes
-/// none of them, then a 200 KiB answer to its question: how long the
-/// answer took, and the deliveries the caller then takes.
-async fn answer_behind_deliveries(
-    limits_of_caller: Limits,
-    deliveries: usize,
-) -> (Duration, usize) {
+/// Deliveries of these lengths to a caller bound with `limits_of_caller`
+/// that takes none of them, then a 200 KiB answer to its question: how
+/// long the answer took, and the deliveries the caller then takes.
+async fn answer_behind(limits_of_caller: Limits, deliveries: &[usize]) -> (Duration, usize) {
     let f = fixture(&[PeerRole::Voter, PeerRole::Client]);
     let mut node = bind(&f, 0);
     let mut caller = bind_with(&f, 1, limits_of_caller);
@@ -4341,16 +4338,20 @@ async fn answer_behind_deliveries(
         TransportEvent::Connected { connection, .. } => connection,
         other => panic!("{other:?}"),
     };
-    let delivery = encode_frame(
-        KIND_SESSION_BIND_ACK,
-        SESSION_BIND_VERSION,
-        &vec![1u8; 900 * 1024],
-    )
-    .unwrap();
     let mut sent = 0;
     let started = std::time::Instant::now();
-    while sent < deliveries {
-        match node.send(Destination::Connection(at_node), DOMAIN, delivery.clone()) {
+    while sent < deliveries.len() {
+        // A longer one goes once those before it have arrived.
+        if sent > 0 && deliveries[sent] > deliveries[sent - 1] {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+        }
+        let delivery = encode_frame(
+            KIND_SESSION_BIND_ACK,
+            SESSION_BIND_VERSION,
+            &vec![1u8; deliveries[sent]],
+        )
+        .unwrap();
+        match node.send(Destination::Connection(at_node), DOMAIN, delivery) {
             Ok(()) => sent += 1,
             Err(SendError::QueueFull { .. }) => {
                 assert!(started.elapsed() < Duration::from_secs(20), "{sent} sent");
@@ -4389,10 +4390,10 @@ async fn answer_behind_deliveries(
     let answer = answered.expect("the answer was read");
     assert_eq!(answer.payload.len(), 200 * 1024);
     let mut taken = 0;
-    while taken < deliveries {
+    while taken < deliveries.len() {
         match timeout(Duration::from_secs(10), event(&mut caller)).await {
             Ok(TransportEvent::ApiDelivery { frame, .. }) => {
-                assert_eq!(frame.payload.len(), 900 * 1024);
+                assert!(deliveries.contains(&frame.payload.len()));
                 taken += 1;
             }
             Ok(_) => {}
@@ -4419,13 +4420,35 @@ async fn an_answer_is_read_while_deliveries_wait_for_the_caller() {
     small.budget.receive_bytes = 1024 * 1024;
     small.budget.control_reserve = 0;
     for (caller, deliveries) in [(small, 12), (limits(), 82)] {
-        let (waited, taken) = answer_behind_deliveries(caller, deliveries).await;
+        let (waited, taken) = answer_behind(caller, &vec![900 * 1024; deliveries]).await;
         assert!(
             waited < Duration::from_secs(2),
             "behind {deliveries} deliveries the answer waited {waited:?}"
         );
         assert_eq!(taken, deliveries);
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_answer_is_read_while_a_delivery_waits_for_a_reader() {
+    // The caller's event queue takes one event and it has four readers.
+    // Small deliveries fill both, and each reader waits for the queue. One
+    // more, of 900 KiB, then has no reader, and fills the connection's
+    // window with bytes nobody reads. The answer still comes, though the
+    // caller takes no event until it has it (#470 review).
+    let mut caller = limits();
+    caller.event_queue = 1;
+    let unary = &mut caller.lanes[Lane::Unary.index()];
+    unary.max_bidi_streams = 4;
+    unary.receive_window = 256 * 1024;
+    let mut deliveries = vec![1024; 5];
+    deliveries.push(900 * 1024);
+    let (waited, taken) = answer_behind(caller, &deliveries).await;
+    assert!(
+        waited < Duration::from_secs(2),
+        "the answer waited {waited:?}"
+    );
+    assert_eq!(taken, deliveries.len());
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -4646,8 +4669,10 @@ async fn a_client_with_a_small_window_sends_many_large_requests() {
     );
     assert_eq!((sent, taken), ((REQUESTS, 0), REQUESTS));
     assert_eq!(node.peer_traffic().refused_no_room, 0);
-    // What was widened is given back.
-    assert_eq!(node.receive_windows(), 256 * 1024);
+    // What was widened is given back as it is read, but for what the last
+    // read narrowed it by.
+    let left = node.receive_windows();
+    assert!(left <= (256 + 16) * 1024, "{left} still held");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -4785,12 +4810,14 @@ async fn frames_waiting_for_budget_go_with_their_connection() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_window_narrowed_at_once_leaves_no_credit_behind() {
+async fn frames_given_up_while_they_wait_leave_a_window_that_is_used_again() {
     // Frames that wait widen a client's window, here to many times its
-    // own, and QUIC then keeps back up to an eighth of that before it
-    // tells of new credit. When they all go at once, that can be more than
-    // the narrow window has. The frame with the turn still ends, and so do
-    // the ones after it (task-d171).
+    // own, and QUIC keeps back up to an eighth of that before it tells of
+    // new credit, which can be more than the window itself has. When they
+    // are all given up at once, the frame with the turn still ends, and so
+    // do the ones after it. The window stays wide until as much was read,
+    // and what waits next uses it again: it does not add up
+    // (task-d171, #470 review).
     const LEN: usize = 900 * 1024;
     let f = fixture(&[PeerRole::Voter, PeerRole::Client]);
     let mut l = limits();
@@ -4807,6 +4834,7 @@ async fn a_window_narrowed_at_once_leaves_no_credit_behind() {
     )
     .await;
     let frame = encode_frame(KIND_SESSION_BIND, SESSION_BIND_VERSION, &vec![7u8; LEN]).unwrap();
+    let mut widest = 0;
     for round in 0..3 {
         let (mut first, _answer) = conn.open_bi().await.unwrap();
         first.write_all(&frame[..LEN / 2]).await.unwrap();
@@ -4820,6 +4848,10 @@ async fn a_window_narrowed_at_once_leaves_no_credit_behind() {
         }
         let wide = node.receive_windows();
         assert!(wide > 8 * 1024 * 1024, "widened to {wide} only");
+        if round == 0 {
+            widest = wide;
+        }
+        assert!(wide <= widest + 1024 * 1024, "{widest}, then {wide}");
         for (send, _) in &mut others {
             send.reset(0u32.into()).unwrap();
         }
@@ -4830,12 +4862,20 @@ async fn a_window_narrowed_at_once_leaves_no_credit_behind() {
             TransportEvent::ApiRequest { frame, .. } => assert_eq!(frame.payload.len(), LEN),
             other => panic!("round {round}: {other:?}"),
         }
-        let started = std::time::Instant::now();
-        while node.receive_windows() != 256 * 1024 {
-            assert!(started.elapsed() < Duration::from_secs(5), "still wide");
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
     }
+    // Read as much, and it has its own window again.
+    let stop = Arc::new(tokio::sync::Notify::new());
+    let (sent, _) = tokio::join!(
+        async {
+            let sent = send_requests(&conn, 40, LEN).await;
+            stop.notify_one();
+            sent
+        },
+        take_requests(&mut node, stop.clone(), LEN)
+    );
+    assert_eq!(sent, (40, 0));
+    let left = node.receive_windows();
+    assert!(left <= (256 + 16) * 1024, "{left} still held");
 }
 
 #[tokio::test(flavor = "multi_thread")]

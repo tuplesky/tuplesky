@@ -57,8 +57,10 @@ pub struct BudgetLimits {
     /// 256 KiB at the least on the defaults, a quarter of this over
     /// [`crate::Limits::max_connections`], and never under 64 KiB. A
     /// quarter or more is kept for widening the windows of connections
-    /// whose large frames wait for one another, and a client's frame that
-    /// finds none of it left is refused, its stream reset.
+    /// whose frames wait for one another, and a client's frame that finds
+    /// none of it left is refused, its stream reset. A widened window
+    /// counts until its bytes were read, since a sender keeps the credit it
+    /// was told of.
     pub window_bytes: u64,
 }
 
