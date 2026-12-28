@@ -1201,15 +1201,15 @@ fn the_replay_profile_is_the_default_and_its_cadence_is_bounded() {
     assert_eq!(replay.journal.projection_durable_ms, 100);
     // The commit hold (task-d86): on under either profile, and zero
     // turns it off rather than being refused.
-    assert_eq!(replay.journal.projection_commit_records, 32);
-    assert_eq!(replay.journal.projection_commit_ms, 5);
+    assert_eq!(replay.journal.projection_commit_records, 128);
+    assert_eq!(replay.journal.projection_commit_ms, 20);
     assert_eq!(
         replay.journal.projection_commit_hold(),
-        Some((32, std::time::Duration::from_millis(5)))
+        Some((128, std::time::Duration::from_millis(20)))
     );
     assert_eq!(
         strict.journal.projection_commit_hold(),
-        Some((32, std::time::Duration::from_millis(5)))
+        Some((128, std::time::Duration::from_millis(20)))
     );
     for field in ["projection_commit_records", "projection_commit_ms"] {
         let zero = named.replace("[journal]\n", &format!("[journal]\n{field} = 0\n"));
