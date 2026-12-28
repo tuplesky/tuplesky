@@ -1130,6 +1130,41 @@ fn the_seal_report_waits_for_an_acceptance_batch_still_in_flight() {
     assert_eq!(released.iter().filter(|e| is_seal_report(e)).count(), 1);
 }
 
+/// task-d170: `Leader::entered` counts the commands a client's
+/// submission entered the table as, not the service's own commands, nor
+/// a submission presented again (Astra on #474).
+#[test]
+fn entered_counts_clients_new_commands_alone() {
+    let mut leader = booted();
+    let mut logical = LogicalRequest::new(
+        NamespaceId([5; 16]),
+        CanonicalOperation::EstablishLeaseAuthority {
+            epoch: LeaseAuthorityEpoch::new(1).unwrap(),
+        },
+    );
+    logical.canonicalize();
+    let key = RetryKey {
+        session_id: SessionId([0; 16]),
+        client_instance_id: ClientInstanceId([0; 16]),
+        ..retry_key(1)
+    };
+    let service = MessageV1::Request(RequestV1::new(key, &logical, 0, 0).unwrap())
+        .encode()
+        .unwrap();
+    assert!(!leader.propose_service(&service).is_empty());
+    assert_eq!(
+        leader.entered(),
+        0,
+        "the service's command isn't a submission"
+    );
+    let (event, command) = admitted(2, 1, 1);
+    leader.step(event.clone());
+    assert!(leader.proposal(&command).is_some());
+    assert_eq!(leader.entered(), 1);
+    leader.step(event);
+    assert_eq!(leader.entered(), 1, "presented again, it isn't new");
+}
+
 /// A service command whose proposal never reached the other voters is
 /// proposed to them again when its scheduler presents it again.
 ///

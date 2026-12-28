@@ -15,8 +15,10 @@ new rate is kept once, by the leader.
   same rate on every voter: the one that leads keeps it.
 - **Past the rate.** The leader drops a submission of a new command, as
   it does one its full table has no room for, and the caller's client
-  retries it after its deadline. A retry of a command already proposed
-  goes through and takes nothing.
+  retries it after its deadline. A retry of a command already proposed,
+  or decided, goes through and takes nothing. Each voter's bucket starts
+  full when it leads, so a change of leader can let a second burst
+  through.
 - **What a reading shows.** The `admission` line now ends in
   `domain_per_second=` (the rate, or `none`), and the metrics line's
   cost counts `domain_rate_limited`, the submissions dropped. A parser of

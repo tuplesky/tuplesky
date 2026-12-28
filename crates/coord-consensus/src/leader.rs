@@ -588,9 +588,10 @@ pub struct Leader {
     /// (task-d60, step 3): the voter files where its evidence is owed
     /// under it instead of decoding the request a second time.
     admitted: Option<CommandId>,
-    /// Commands this leader proposed from submissions, since it began
-    /// leading: each one a submission entered its table as. The domain's
-    /// admission rate takes a token for each (task-d170).
+    /// Commands this leader proposed from clients' submissions, since it
+    /// began leading: each one a submission entered its table as. The
+    /// service's own commands (`propose_service`) aren't counted. The
+    /// domain's admission rate takes a token for each (task-d170).
     entered: u64,
     /// Whether the next admitted request's command is marked as answered
     /// on the leader's release alone once it is derived (task-d100, step
@@ -2421,9 +2422,10 @@ impl Leader {
         self.admitted
     }
 
-    /// Commands this leader proposed from submissions since it began
-    /// leading: one for each submission that entered its table as a new
-    /// command (task-d170).
+    /// Commands this leader proposed from clients' submissions since it
+    /// began leading: one for each submission that entered its table as
+    /// a new command (task-d170). The service's own commands aren't
+    /// counted.
     pub const fn entered(&self) -> u64 {
         self.entered
     }
@@ -2532,6 +2534,9 @@ impl Leader {
     }
 
     fn propose(&mut self, frame: &[u8], admission: Option<AdmissionFacts>) -> Vec<Effect> {
+        // A client's submission, not one of the service's own commands
+        // (`propose_service`): only those count as entered (task-d170).
+        let submitted = admission.is_some();
         let Some(boot) = self.boot else {
             return Vec::new();
         };
@@ -2653,7 +2658,9 @@ impl Leader {
             alloc::vec![CONSERVATIVE_KEY.to_vec()],
         ) {
             Entered::Took(init) => {
-                self.entered += 1;
+                if submitted {
+                    self.entered += 1;
+                }
                 init
             }
             Entered::Full => {

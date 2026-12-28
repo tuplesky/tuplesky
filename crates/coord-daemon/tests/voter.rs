@@ -465,8 +465,10 @@ fn a_leader_drops_new_commands_past_the_domain_rate_and_not_retries() {
     assert_eq!((rate.per_second(), rate.refused()), (2, 1));
     // A retry of one it holds reaches the machine: no new proposal, and
     // not counted as refused.
+    assert_eq!(voter.node().machine().entered(), 2);
     serve(&mut voter, 1);
     assert_eq!(voter.domain_rate().map(|r| r.refused()), Some(1));
+    assert_eq!(voter.node().machine().entered(), 2, "no new proposal");
     assert!(voter.node().machine().holds_payload(&command_of(1)));
     // No rate: the third goes through.
     voter.set_domain_rate(None);
