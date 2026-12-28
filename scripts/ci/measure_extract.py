@@ -5,7 +5,7 @@ import sys
 table=False
 for raw in sys.stdin:
     line=re.sub(r"\x1b\[[0-9;]*[A-Za-z]", "", raw).rstrip().split(" ",1)[-1]
-    if line.startswith(('STALL ', 'CELL ', 'SLOT ', 'PIN ', 'CPU model:', 'Filesystem under','fdatasync ', 'Write barriers are on',
+    if line.startswith(('STALL ', 'Loop direct I/O enabled', 'CELL ', 'SLOT ', 'PIN ', 'CPU model:', 'Filesystem under','fdatasync ', 'Write barriers are on',
                         'n1 mounted','n5 mounted','## TupleSky', '## etcd ', '**Verdict', '**Throughput','**Barrier','**Runner CPU',
                         '::error::', '##[error]', 'OSError:', 'RuntimeError:', 'AssertionError:', 'PermissionError:')):
         print(line)
