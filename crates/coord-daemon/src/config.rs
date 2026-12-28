@@ -564,11 +564,11 @@ impl JournalConfig {
 }
 
 fn projection_commit_records() -> u32 {
-    32
+    128
 }
 
 fn projection_commit_ms() -> u64 {
-    5
+    20
 }
 
 /// The records of executions that wait for an acceptance's append, at

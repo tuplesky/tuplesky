@@ -21,6 +21,19 @@ for it.
   is the longest a record waits when no write comes and nothing asks for
   it.
 
+## After alpha.2: larger projection commits
+
+A projection commit now waits for 128 records or 20 ms, or less when
+something that reads the projection asks. It was 32 and 5.
+
+- **What to expect.** Less CPU a write under load: 10% less with writes only
+  at 120 callers. Latency and memory stay as they were.
+- **What can be up to 20 ms behind** the journal, from 5: a catch-up page
+  served, a retained result read by a retry, a watch's replay. Reads and open
+  watches ask for what they need, as before.
+- **The old hold:** `projection_commit_records = 32` and
+  `projection_commit_ms = 5` in `[journal]`.
+
 ## After alpha.2: a voter that cannot catch up is marked for replacement
 
 When a voter's catch-up reserve runs its 10 minutes and the voter is
