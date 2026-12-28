@@ -443,6 +443,7 @@ pub struct JournalRecordV1 {
     /// [`Self::seal`], and at [`Self::decode`] as the bytes decoded. A
     /// function of the fields above, so it never disagrees with them.
     encoded_len: usize,
+    bytes: Arc<Vec<u8>>,
 }
 
 fn digest_of(
@@ -654,25 +655,38 @@ impl JournalRecordV1 {
             &draft.predecessor,
             &draft.body,
         )?;
-        let body_bytes = encode_body(&draft.body)?;
+        // The same postcard fields as RecordWireRefV1 in order. Reserve
+        // the common case once, and digest the exact body we append.
+        let mut bytes = Vec::with_capacity(1024);
+        let header = (format, &draft.origin, draft.seq, draft.predecessor);
+        postcard::serialize_with_flavor(&header, Append(&mut bytes))
+            .map_err(|_| RecordError::TooLarge)?;
+        let start = bytes.len();
+        postcard::serialize_with_flavor(&draft.body, Append(&mut bytes))
+            .map_err(|_| RecordError::TooLarge)?;
         let digest = digest_of(
             format,
             &draft.origin,
             draft.seq,
             &draft.predecessor,
-            &body_bytes,
+            &bytes[start..],
         );
-        let mut record = JournalRecordV1 {
+        postcard::serialize_with_flavor(&digest, Append(&mut bytes))
+            .map_err(|_| RecordError::TooLarge)?;
+        let record = JournalRecordV1 {
             format,
             origin: draft.origin,
             seq: draft.seq,
             predecessor: draft.predecessor,
             body: Arc::new(draft.body),
             digest,
-            encoded_len: 0,
+            encoded_len: bytes.len(),
+            bytes: Arc::new(bytes),
         };
-        record.encoded_len = postcard::experimental::serialized_size(&record.wire())
-            .map_err(|_| RecordError::TooLarge)?;
+        debug_assert_eq!(
+            postcard::to_allocvec(&record.wire()).as_ref(),
+            Ok(record.bytes.as_ref())
+        );
         if record.encoded_len > MAX_RECORD_BYTES {
             return Err(RecordError::TooLarge);
         }
@@ -816,13 +830,7 @@ impl JournalRecordV1 {
     /// the record was made, rather than grown a field at a time. On an
     /// error `buf` is left as it was.
     pub fn encode_into(&self, buf: &mut Vec<u8>) -> Result<(), RecordError> {
-        let start = buf.len();
-        buf.reserve(self.encoded_len);
-        postcard::serialize_with_flavor(&self.wire(), Append(buf)).map_err(|_| {
-            buf.truncate(start);
-            RecordError::TooLarge
-        })?;
-        debug_assert_eq!(buf.len() - start, self.encoded_len);
+        buf.extend_from_slice(self.bytes.as_slice());
         Ok(())
     }
 
@@ -878,6 +886,7 @@ impl JournalRecordV1 {
             predecessor: wire.predecessor,
             body: Arc::new(wire.body),
             digest: wire.digest,
+            bytes: Arc::new(bytes.to_vec()),
             encoded_len: bytes.len(),
         };
         let canonical = postcard::experimental::serialized_size(&record.wire())

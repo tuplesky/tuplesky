@@ -1079,7 +1079,7 @@ impl<P: Persistence> Applier<P> {
             match crate::materialize::submit(&mut self.store, batch, kind)? {
                 Submitted::Accepted => {
                     let group = self.group.as_mut().expect("checked above");
-                    Arc::make_mut(&mut group.own).extend(&updates);
+                    Arc::make_mut(&mut group.own).extend_owned(updates);
                     group.batches.submit(barrier);
                     // The output gate can use the same prefix as the read
                     // without ever granting from an unjournaled policy.

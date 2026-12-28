@@ -221,7 +221,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        cell: [stall, severe]
+        cell: [stall, cpu, net]
     name: jepsen profile ${{ matrix.cell }}
     runs-on: ubuntu-24.04
     timeout-minutes: 120

@@ -1512,12 +1512,9 @@ fn main() -> ExitCode {
     // on the address it reported.
     let api_socket = listeners.take_api();
     let peer_socket = listeners.take_peer();
-    // The runtime's worker count is the configuration's if it sets one,
-    // and tokio's (a worker a core) otherwise (task-d91).
-    let mut builder = tokio::runtime::Builder::new_multi_thread();
-    if let Some(workers) = config.runtime.worker_threads {
-        builder.worker_threads(workers.get());
-    }
+    // CPU experiment only. The same thread polls the domain and QUIC.
+    // The journal and materializer retain their own threads and wakes.
+    let mut builder = tokio::runtime::Builder::new_current_thread();
     let runtime = match builder.enable_all().build() {
         Ok(r) => r,
         Err(e) => {

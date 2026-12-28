@@ -44,7 +44,7 @@ use crate::view::GatedView;
 /// leave it). `None` is a tombstone.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct CutOverlay {
-    rows: BTreeMap<(CollectionId, Vec<u8>), Option<Vec<u8>>>,
+    rows: BTreeMap<CollectionId, BTreeMap<Vec<u8>, Option<Vec<u8>>>>,
 }
 
 impl CutOverlay {
@@ -59,11 +59,15 @@ impl CutOverlay {
     /// (the planning view, task-d47). A journal record's updates go through
     /// [`CutOverlay::extend_assigned`].
     pub fn extend(&mut self, updates: &[StoreUpdate]) {
+        self.extend_owned(updates.to_vec());
+    }
+
+    pub(crate) fn extend_owned(&mut self, updates: Vec<StoreUpdate>) {
         for update in updates {
-            self.rows.insert(
-                (update.collection, update.key.clone()),
-                update.value.clone(),
-            );
+            self.rows
+                .entry(update.collection)
+                .or_default()
+                .insert(update.key, update.value);
         }
     }
 
@@ -87,26 +91,31 @@ impl CutOverlay {
                 .map_err(|_| EngineError::new(ErrorClass::Limit, "a record of too many updates"))?;
             let rows = &self.rows;
             let assigned = assigner.assign(seq, ordinal, update, |collection, key| {
-                match rows.get(&(collection, key.to_vec())) {
+                match rows.get(&collection).and_then(|r| r.get(key)) {
                     Some(value) => Ok(value.clone()),
                     None => base.get(collection, key),
                 }
             })?;
             match assigned {
                 Assigned::AsIs => {
-                    self.rows.insert(
-                        (update.collection, update.key.clone()),
-                        update.value.clone(),
-                    );
+                    self.rows
+                        .entry(update.collection)
+                        .or_default()
+                        .insert(update.key.clone(), update.value.clone());
                 }
                 Assigned::Key(key) => {
                     self.rows
-                        .insert((update.collection, key), update.value.clone());
+                        .entry(update.collection)
+                        .or_default()
+                        .insert(key, update.value.clone());
                 }
                 Assigned::Skip => {}
                 Assigned::Writes(writes) => {
                     for write in writes {
-                        self.rows.insert((write.collection, write.key), write.value);
+                        self.rows
+                            .entry(write.collection)
+                            .or_default()
+                            .insert(write.key, write.value);
                     }
                 }
             }
@@ -116,14 +125,17 @@ impl CutOverlay {
 
     /// Lay `later`'s rows over these, a key `later` holds winning.
     pub fn absorb(&mut self, later: &CutOverlay) {
-        for (key, value) in &later.rows {
-            self.rows.insert(key.clone(), value.clone());
+        for (id, rows) in &later.rows {
+            let out = self.rows.entry(*id).or_default();
+            for (key, value) in rows {
+                out.insert(key.clone(), value.clone());
+            }
         }
     }
 
     /// Rows held (diagnostic).
     pub fn len(&self) -> usize {
-        self.rows.len()
+        self.rows.values().map(BTreeMap::len).sum()
     }
 
     /// Whether the overlay adds nothing to the snapshot.
@@ -140,10 +152,11 @@ impl CutOverlay {
     ) -> VecDeque<(Vec<u8>, Option<Vec<u8>>)> {
         let mut selected: Vec<(Vec<u8>, Option<Vec<u8>>)> = self
             .rows
-            .range((collection, Vec::new())..)
-            .take_while(|((c, _), _)| *c == collection)
-            .filter(|((_, key), _)| request.contains(key) && request.past_cursor(key))
-            .map(|((_, key), value)| (key.clone(), value.clone()))
+            .get(&collection)
+            .into_iter()
+            .flatten()
+            .filter(|(key, _)| request.contains(key) && request.past_cursor(key))
+            .map(|(key, value)| (key.clone(), value.clone()))
             .collect();
         if request.direction == Direction::Reverse {
             selected.reverse();
@@ -177,7 +190,7 @@ impl Overlay for CutOverlay {
     }
 
     fn row(&self, collection: CollectionId, key: &[u8]) -> Option<Option<Vec<u8>>> {
-        self.rows.get(&(collection, key.to_vec())).cloned()
+        self.rows.get(&collection)?.get(key).cloned()
     }
 
     fn in_scan_order(
@@ -258,11 +271,10 @@ impl Overlay for LayeredOverlay {
     }
 
     fn row(&self, collection: CollectionId, key: &[u8]) -> Option<Option<Vec<u8>>> {
-        let key = (collection, key.to_vec());
         self.layers
             .iter()
             .rev()
-            .find_map(|layer| layer.rows.get(&key).cloned())
+            .find_map(|layer| layer.rows.get(&collection)?.get(key).cloned())
     }
 
     fn in_scan_order(
@@ -278,11 +290,12 @@ impl Overlay for LayeredOverlay {
                 // winning; then the request's direction.
                 let mut merged: BTreeMap<&[u8], &Option<Vec<u8>>> = BTreeMap::new();
                 for layer in many {
-                    for ((_, key), value) in layer
+                    for (key, value) in layer
                         .rows
-                        .range((collection, Vec::new())..)
-                        .take_while(|((c, _), _)| *c == collection)
-                        .filter(|((_, key), _)| request.contains(key) && request.past_cursor(key))
+                        .get(&collection)
+                        .into_iter()
+                        .flatten()
+                        .filter(|(key, _)| request.contains(key) && request.past_cursor(key))
                     {
                         merged.insert(key.as_slice(), value);
                     }
