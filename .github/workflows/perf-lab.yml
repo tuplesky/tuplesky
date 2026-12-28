@@ -161,11 +161,15 @@ jobs:
               disk="$RUNNER_TEMP/state"
               lab mixed-30-disk --callers 30 --ops 30000 --state "$disk"
               lab writes-120-disk --callers 120 --ops 40000 --mix put=100 --state "$disk"
-              scripts/bench/slow-disk.sh up "$RUNNER_TEMP/slow" 5
-              lab mixed-30-flush5 --callers 30 --ops 15000 --state "$RUNNER_TEMP/slow/state"
-              lab mixed-120-flush5 --callers 120 --ops 40000 --state "$RUNNER_TEMP/slow/state"
-              lab writes-120-flush5 --callers 120 --ops 30000 --mix put=100 --state "$RUNNER_TEMP/slow/state"
-              lab mixed-1-flush5 --callers 1 --ops 500 --warmup 50 --state "$RUNNER_TEMP/slow/state"
+              lab mixed-1-disk --callers 1 --ops 2000 --warmup 200 --state "$disk"
+              # A disk of its own for each server, as on separate hosts: on one
+              # they would share, a server's flush would wait for the others'.
+              for i in 1 2 3 4 5; do scripts/bench/slow-disk.sh up "$RUNNER_TEMP/slow/$i" 5 1G; done
+              slow="--disks $RUNNER_TEMP/slow"
+              lab mixed-30-flush5 --callers 30 --ops 15000 $slow
+              lab mixed-120-flush5 --callers 120 --ops 40000 $slow
+              lab writes-120-flush5 --callers 120 --ops 30000 --mix put=100 $slow
+              lab mixed-1-flush5 --callers 1 --ops 500 --warmup 50 $slow
               ;;
             network)
               lab mixed-30-rtt40 --callers 30 --ops 6000 --warmup 500 --rtt-ms 40
