@@ -8,9 +8,10 @@
 //! nobody read. So a frame that holds something others wait for must never
 //! need window that the bytes of those others fill. Two rules see to that:
 //!
-//! - **Turns.** The frames of one connection that are read past their
-//!   headers are, together, no longer than its window. A frame longer than
-//!   three quarters of it has its turn with no other large one. A frame waits for its turn, in order, with nothing
+//! - **Turns.** Of the frames of one connection that are read past their
+//!   headers, the small ones, of at most [`SMALL`] bytes, come to no more
+//!   than a quarter of its window, and the large ones to no more than the
+//!   rest, or are one frame longer than that. A frame waits for its turn, in order, with nothing
 //!   but its header read. One with a turn is read to its end as its bytes
 //!   arrive, and takes the node's receive budget only once it is whole, so
 //!   no budget is held for bytes still to come. It keeps its turn until it
@@ -24,9 +25,8 @@
 //! Stopping at the window alone would not do: with many large frames sent
 //! side by side, every one would be begun and none whole.
 //!
-//! Frames of at most [`SMALL`] bytes have a quarter of the window to
-//! themselves, so a small request does not wait behind large ones, however
-//! long those are. In one line, or under one sum, it would wait for as many
+//! The small ones have their quarter to themselves, so a small request does
+//! not wait behind large ones, however long those are. In one line, or under one sum, it would wait for as many
 //! as came before it, and could meet its deadline there.
 //!
 //! **What a connection holds.** Read parts of at most its window, or of
@@ -417,7 +417,8 @@ struct Share {
 ///   than a quarter of that: the first dozen have it whole, and later ones
 ///   less and less. What a closed connection had goes to those that have
 ///   less than their lane's.
-/// - **The rest**, a quarter or more, widens windows while frames wait for
+/// - **The rest**, a quarter or more where the least windows fit in the
+///   first, and before what nodes take past the half, widens windows while frames wait for
 ///   a turn ([`Arrivals::turn`]).
 ///
 /// Only the connections of other nodes, frontends and collectors can take

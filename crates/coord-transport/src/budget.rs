@@ -60,7 +60,8 @@ pub struct BudgetLimits {
     /// endpoint for which that comes to more than this is not bound
     /// ([`crate::TransportError::WindowsTooSmall`]). The first kinds always
     /// get what they need, and alone can take the sum past this. A
-    /// quarter or more is kept for widening the windows of connections
+    /// quarter or more, at the default limits and before what the first
+    /// kinds take, is kept for widening the windows of connections
     /// whose frames wait for one another, and a client's frame that finds
     /// none of it left is refused, its stream reset. A widened window
     /// counts until its bytes were read, since a sender keeps the credit it
