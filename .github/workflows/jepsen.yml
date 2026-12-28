@@ -221,7 +221,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        cell: [stall, severe]
+        cell: [long]
     name: jepsen profile ${{ matrix.cell }}
     runs-on: ubuntu-24.04
     timeout-minutes: 120
@@ -485,7 +485,7 @@ jobs:
         # device under it with its write cache, and an fdatasync's latency
         # there while the disk is idle (scripts/ci/disk_probe.py). Run for
         # tmpfs too, so every job says what disk its runner has.
-        if: matrix.cell != 'stall' && matrix.cell != 'severe'
+        if: matrix.cell != 'stall' && matrix.cell != 'long'
         continue-on-error: true
         run: |
           root=$(docker info -f '{{.DockerRootDir}}' 2>/dev/null || echo /var/lib/docker)
@@ -493,7 +493,7 @@ jobs:
           sudo rmdir "$root/tuplesky-disk-probe" || true
           { echo "**Runner's disk** (store $STORE; Docker's data root $root):"; echo; sed 's/^/- /' "$RUNNER_TEMP/disk-probe.txt"; echo; } >> "$GITHUB_STEP_SUMMARY"
       - name: Set up a private delayed-flush filesystem for all three systems
-        if: matrix.cell == 'stall' || matrix.cell == 'severe'
+        if: matrix.cell == 'stall' || matrix.cell == 'long'
         env:
           DELAY_MS: 5
         run: |
@@ -531,7 +531,7 @@ jobs:
           jepsen/tuplesky/docker/up.sh --nodes "$NODES" --dir "$RUNNER_TEMP/cluster" \
             ${up[@]+"${up[@]}"}
       - name: Check every node's storage mount
-        if: matrix.cell == 'stall' || matrix.cell == 'severe'
+        if: matrix.cell == 'stall' || matrix.cell == 'long'
         run: |
           for node in n{1..5}; do
             source=$(docker inspect --format '{{range .Mounts}}{{if eq .Destination "/opt"}}{{.Source}}{{end}}{{end}}' "$node")

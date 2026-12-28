@@ -86,7 +86,7 @@ fi
 
 rc=0
 stall_pid=""
-if [ "${CELL:-}" = stall ] || [ "${CELL:-}" = severe ]; then
+if [ "${CELL:-}" = stall ] || [ "${CELL:-}" = long ]; then
   export JEPSEN_CLOCK_MARKER="${JEPSEN_CPU_SAMPLES}.start"
   test ! -e "$JEPSEN_CLOCK_MARKER"
   sudo python3 -Es "$(dirname "$0")/stall_trace.py" "$JEPSEN_CLOCK_MARKER" "$GITHUB_RUN_ID" "$TIME_LIMIT" "$RUNNER_TEMP/pause.so" "$CELL" &

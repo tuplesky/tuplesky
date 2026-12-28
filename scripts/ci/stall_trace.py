@@ -10,12 +10,11 @@ import time
 # Window starts and lengths in ms, repeated on an absolute clock.
 CYCLE = [(400, 93), (1100, 459), (2060, 93), (2790, 459), (3950, 93)]
 
-SEVERE = [(200,459), (800,459), (1400,459), (2000,459), (2500,93),
-          (2700,459), (3300,459), (3900,459), (4480,93)]
+LONG = [(200 + i * 700, 459) for i in range(7)]
 
 def schedule(seconds, cell):
-    assert cell in ('stall', 'severe')
-    cycle = CYCLE if cell == 'stall' else SEVERE
+    assert cell in ('stall', 'long')
+    cycle = CYCLE if cell == 'stall' else LONG
     assert seconds > 0 and seconds % 5 == 0
     return [(t + offset, length) for t in range(0, seconds*1000, 5000) for offset, length in cycle]
 
