@@ -505,17 +505,28 @@ def functions_named(code: str, path: str) -> list[re.Match]:
     return [f for f in re.finditer(rf"\bfn\s+{name}\b", code) if path_of(code, f.start(), name) == path]
 
 
+def inner_attributes(code: str, at: int) -> str:
+    """The attributes at ``at``, the start of a file or of an item's body,
+    that are on what they are in: ``#![...]``."""
+    end = at
+    while attribute := re.compile(r"\s*#\s*!\s*(\[)").match(code, end):
+        end = balanced(code, attribute.start(1))
+    return code[at:end]
+
+
 def runs_as_a_test(code: str, function: re.Match) -> bool:
     """Whether ``function`` is a test that every run of its crate's tests
     runs: nothing ignores it, and no condition but ``cfg(test)`` is on it, on
     a module it is in, or on the file."""
-    attributes, at = "", code.index("{", function.end()) + 1
+    at = code.index("{", function.end()) + 1
+    attributes = inner_attributes(code, 0)
     while True:
         item, start, end = enclosing_item(code, at)
         if (item, start, end) == ("module", 0, len(code)):
             break
-        attributes, at = attributes + code[start:attributes_end(code, start)], start
-    attributes += "".join(re.findall(r"#\s*!\s*\[[^\n]*", code))
+        opening = attributes_end(code, start)
+        attributes += code[start:opening] + inner_attributes(code, code.index("{", opening) + 1)
+        at = start
     conditions = re.sub(r"\bcfg\s*\(\s*test\s*\)", "", attributes)
     return bool(re.search(r"#\s*\[\s*(?:\w+::)*test\b", attributes)) and not re.search(
         r"\b(?:ignore|cfg|cfg_attr)\b", conditions

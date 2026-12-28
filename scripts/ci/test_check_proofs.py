@@ -562,11 +562,14 @@ tests = [{ name = "gone", checked = "A thing.", control = "m" }]
             ("#[test]\n", '#[cfg_attr(feature = "f", test)]\n'),
             ("#[cfg(test)]\n", '#[cfg(all(test, feature = "f"))]\n'),
             ("#[cfg(test)]\n", '#![cfg(feature = "f")]\nuse a::b;\n#[cfg(test)]\n'),
+            ("mod tests {\n", 'mod tests {\n    #![cfg(\n        feature = "f"\n    )]\n    use a::b;\n'),
         ]:
             with self.subTest(new=new):
                 self.assertNotEqual(self.KEPT, source := self.KEPT.replace(old, new))
                 self.assertIn("not a test that always runs", self.errors(self.GROUP, source=source)[0])
-        self.assertEqual(self.errors(self.GROUP, source=self.KEPT.replace("#[test]", "#[tokio::test]")), [])
+        beside = 'mod other {\n    #![cfg(feature = "f")]\n}\n'
+        for source in (self.KEPT.replace("#[test]", "#[tokio::test]"), beside + self.KEPT):
+            self.assertEqual(self.errors(self.GROUP, source=source), [])
 
     def test_a_test_listed_twice_fails(self):
         self.assertIn("listed twice", self.errors(self.GROUP + self.GROUP)[0])
