@@ -43,12 +43,12 @@ fn decode<T: for<'de> Deserialize<'de>>(
     bytes: &[u8],
     what: &'static str,
 ) -> Result<T, EngineError> {
-    let env = StoreEnvelopeV1::decode(bytes)?;
+    let env = StoreEnvelopeV1::decode_ref(bytes)?;
     if env.record_kind != kind || env.schema_version != 1 {
         return Err(corrupt(what));
     }
     let (value, rest): (T, &[u8]) =
-        postcard::take_from_bytes(&env.payload).map_err(|_| corrupt(what))?;
+        postcard::take_from_bytes(env.payload).map_err(|_| corrupt(what))?;
     if !rest.is_empty() {
         return Err(corrupt(what));
     }

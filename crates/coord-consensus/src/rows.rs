@@ -88,11 +88,11 @@ pub fn encode_promise(record: &PromiseRecordV1) -> Result<Vec<u8>, EngineError> 
 
 /// Decode the promise row.
 pub fn decode_promise(bytes: &[u8]) -> Result<PromiseRecordV1, EngineError> {
-    let env = StoreEnvelopeV1::decode(bytes)?;
+    let env = StoreEnvelopeV1::decode_ref(bytes)?;
     if env.record_kind != PROMISE_KIND || env.schema_version != 1 {
         return Err(EngineError::new(ErrorClass::Corrupt, "promise record"));
     }
-    let (record, rest): (PromiseRecordV1, &[u8]) = postcard::take_from_bytes(&env.payload)
+    let (record, rest): (PromiseRecordV1, &[u8]) = postcard::take_from_bytes(env.payload)
         .map_err(|_| EngineError::new(ErrorClass::Corrupt, "promise record"))?;
     if !rest.is_empty() {
         return Err(EngineError::new(ErrorClass::Corrupt, "promise record"));
@@ -129,11 +129,11 @@ pub fn encode_dependency(record: &CommandRecord) -> Result<Vec<u8>, EngineError>
 
 /// Decode a dependency row.
 pub fn decode_dependency(bytes: &[u8]) -> Result<CommandRecord, EngineError> {
-    let env = StoreEnvelopeV1::decode(bytes)?;
+    let env = StoreEnvelopeV1::decode_ref(bytes)?;
     if env.record_kind != DEPENDENCY_KIND || env.schema_version != 1 {
         return Err(EngineError::new(ErrorClass::Corrupt, "dependency record"));
     }
-    let (record, rest): (CommandRecord, &[u8]) = postcard::take_from_bytes(&env.payload)
+    let (record, rest): (CommandRecord, &[u8]) = postcard::take_from_bytes(env.payload)
         .map_err(|_| EngineError::new(ErrorClass::Corrupt, "dependency record"))?;
     if !rest.is_empty() {
         return Err(EngineError::new(ErrorClass::Corrupt, "dependency record"));
@@ -266,8 +266,12 @@ fn envelope<T: Serialize>(
 /// Open an envelope of `kind`, returning its schema version and payload.
 /// The payload layout of a schema version is fixed once written, so a
 /// reader decides by version which decoder to run rather than guessing.
-fn open(kind: u16, bytes: &[u8], what: &'static str) -> Result<(u16, Vec<u8>), EngineError> {
-    let env = StoreEnvelopeV1::decode(bytes)?;
+fn open<'a>(
+    kind: u16,
+    bytes: &'a [u8],
+    what: &'static str,
+) -> Result<(u16, &'a [u8]), EngineError> {
+    let env = StoreEnvelopeV1::decode_ref(bytes)?;
     if env.record_kind != kind {
         return Err(EngineError::new(ErrorClass::Corrupt, what));
     }
@@ -295,7 +299,7 @@ fn unwrap<T: for<'de> Deserialize<'de>>(
     if version != 1 {
         return Err(EngineError::new(ErrorClass::Corrupt, what));
     }
-    decode_exact(&payload, what)
+    decode_exact(payload, what)
 }
 
 /// Encode a payload row.
@@ -525,9 +529,9 @@ pub fn encode_sync(record: &SyncRecordV1) -> Result<Vec<u8>, EngineError> {
 pub fn decode_sync(bytes: &[u8]) -> Result<SyncRecordV1, EngineError> {
     let (version, payload) = open(SYNC_KIND, bytes, "sync record")?;
     match version {
-        SYNC_SCHEMA_VERSION => decode_exact(&payload, "sync record"),
+        SYNC_SCHEMA_VERSION => decode_exact(payload, "sync record"),
         4 => {
-            let SyncRecordV4 { decision } = decode_exact(&payload, "sync record")?;
+            let SyncRecordV4 { decision } = decode_exact(payload, "sync record")?;
             Ok(SyncRecordV1 {
                 decision: SyncDecision {
                     ballot: decision.ballot,
@@ -540,7 +544,7 @@ pub fn decode_sync(bytes: &[u8]) -> Result<SyncRecordV1, EngineError> {
             })
         }
         3 => {
-            let SyncRecordV3 { decision } = decode_exact(&payload, "sync record")?;
+            let SyncRecordV3 { decision } = decode_exact(payload, "sync record")?;
             Ok(SyncRecordV1 {
                 decision: SyncDecision {
                     ballot: decision.ballot,

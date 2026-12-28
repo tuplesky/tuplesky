@@ -190,11 +190,11 @@ fn encode<T: Serialize>(value: &T) -> Result<Vec<u8>, EngineError> {
 }
 
 fn decode<T: for<'de> Deserialize<'de>>(bytes: &[u8]) -> Result<T, EngineError> {
-    let env = coord_store_api::envelope::StoreEnvelopeV1::decode(bytes)?;
+    let env = coord_store_api::envelope::StoreEnvelopeV1::decode_ref(bytes)?;
     if env.record_kind != GC_RECORD_KIND || env.schema_version != 1 {
         return Err(EngineError::new(ErrorClass::Corrupt, "gc cursor record"));
     }
-    let (v, rest): (T, &[u8]) = postcard::take_from_bytes(&env.payload)
+    let (v, rest): (T, &[u8]) = postcard::take_from_bytes(env.payload)
         .map_err(|_| EngineError::new(ErrorClass::Corrupt, "gc cursor decode"))?;
     if !rest.is_empty() {
         return Err(EngineError::new(ErrorClass::Corrupt, "gc cursor trailing"));

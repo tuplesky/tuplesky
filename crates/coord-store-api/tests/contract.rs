@@ -291,11 +291,19 @@ fn encode_is_postcards_encoding() {
                 schema_version,
                 payload: (0..len).map(|i| (i * 31 % 251) as u8).collect(),
             };
+            let bytes = env.encode().unwrap();
             assert_eq!(
-                env.encode().unwrap(),
+                bytes,
                 postcard::to_allocvec(&env).unwrap(),
                 "{len} {record_kind} {schema_version}"
             );
+            let borrowed = StoreEnvelopeV1::decode_ref(&bytes).unwrap();
+            assert_eq!(borrowed.record_kind, record_kind);
+            assert_eq!(borrowed.schema_version, schema_version);
+            assert_eq!(borrowed.payload, env.payload);
+            let tail = &bytes[bytes.len() - len..];
+            assert!(std::ptr::eq(borrowed.payload, tail));
+            assert_eq!(StoreEnvelopeV1::decode(&bytes).unwrap(), env);
         }
     }
 }
@@ -351,6 +359,22 @@ fn envelope_and_stamp_round_trip_and_reject_corruption() {
         payload: vec![0; coord_store_api::envelope::MAX_ENVELOPE_PAYLOAD + 1],
     };
     assert_eq!(huge.encode().unwrap_err().class, ErrorClass::Limit);
+    let oversized = postcard::to_allocvec(&huge).unwrap();
+    for bad in [
+        &oversized[..],
+        &trailing,
+        &bytes[..bytes.len() - 1],
+        &[7, 1, 0xff],
+    ] {
+        assert_eq!(
+            StoreEnvelopeV1::decode_ref(bad).unwrap_err().class,
+            ErrorClass::Corrupt
+        );
+        assert_eq!(
+            StoreEnvelopeV1::decode(bad).unwrap_err().class,
+            ErrorClass::Corrupt
+        );
+    }
 
     let seq = LocalJournalSeq::new(9).unwrap();
     let stamp = AppliedStamp::new(StoreSeq::from_journal(seq), Digest32([3; 32]));

@@ -34,6 +34,18 @@ pub struct StoreEnvelopeV1 {
     pub payload: Vec<u8>,
 }
 
+/// A checked envelope whose payload is a slice of the original row.
+/// The inner decoder still checks the record kind, version and payload.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+pub struct EnvelopeRef<'a> {
+    /// Record kind within the collection.
+    pub record_kind: u16,
+    /// Schema version of the payload.
+    pub schema_version: u16,
+    /// The exact payload, excluding the length prefix.
+    pub payload: &'a [u8],
+}
+
 impl StoreEnvelopeV1 {
     /// Encode; fails on oversized payloads.
     ///
@@ -76,7 +88,20 @@ impl StoreEnvelopeV1 {
 
     /// Decode exactly; trailing bytes and oversized payloads are corruption.
     pub fn decode(bytes: &[u8]) -> Result<Self, EngineError> {
-        let (env, rest): (StoreEnvelopeV1, &[u8]) = postcard::take_from_bytes(bytes)
+        let env = Self::decode_ref(bytes)?;
+        Ok(Self {
+            record_kind: env.record_kind,
+            schema_version: env.schema_version,
+            payload: env.payload.to_vec(),
+        })
+    }
+
+    /// Check the entire envelope before allocating anything for its payload.
+    /// Postcard encodes a sequence of bytes and a borrowed byte slice with
+    /// exactly the same length prefix. Reading the slice lets callers parse
+    /// nested records in place, even on the recovery and retry paths.
+    pub fn decode_ref(bytes: &[u8]) -> Result<EnvelopeRef<'_>, EngineError> {
+        let (env, rest): (EnvelopeRef<'_>, &[u8]) = postcard::take_from_bytes(bytes)
             .map_err(|_| EngineError::new(ErrorClass::Corrupt, "envelope decode failed"))?;
         if !rest.is_empty() {
             return Err(EngineError::new(
@@ -173,14 +198,14 @@ impl AppliedStamp {
 
     /// Decode from an envelope value; wrong kind/version is corruption.
     pub fn from_envelope(bytes: &[u8]) -> Result<Self, EngineError> {
-        let env = StoreEnvelopeV1::decode(bytes)?;
+        let env = StoreEnvelopeV1::decode_ref(bytes)?;
         if env.record_kind != STAMP_RECORD_KIND || env.schema_version != STAMP_SCHEMA_VERSION {
             return Err(EngineError::new(
                 ErrorClass::Corrupt,
                 "unexpected stamp record kind or version",
             ));
         }
-        let (stamp, rest): (AppliedStamp, &[u8]) = postcard::take_from_bytes(&env.payload)
+        let (stamp, rest): (AppliedStamp, &[u8]) = postcard::take_from_bytes(env.payload)
             .map_err(|_| EngineError::new(ErrorClass::Corrupt, "stamp decode failed"))?;
         if !rest.is_empty() {
             return Err(EngineError::new(

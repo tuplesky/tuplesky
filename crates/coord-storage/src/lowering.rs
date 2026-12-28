@@ -84,14 +84,14 @@ impl ExecutionFrontier {
     }
 
     fn decode(bytes: &[u8]) -> Result<Self, EngineError> {
-        let env = StoreEnvelopeV1::decode(bytes)?;
+        let env = StoreEnvelopeV1::decode_ref(bytes)?;
         if env.record_kind != FRONTIER_RECORD_KIND || env.schema_version != 1 {
             return Err(EngineError::new(
                 coord_store_api::engine::ErrorClass::Corrupt,
                 "unexpected frontier record",
             ));
         }
-        let (f, rest): (ExecutionFrontier, &[u8]) = postcard::take_from_bytes(&env.payload)
+        let (f, rest): (ExecutionFrontier, &[u8]) = postcard::take_from_bytes(env.payload)
             .map_err(|_| {
                 EngineError::new(
                     coord_store_api::engine::ErrorClass::Corrupt,
