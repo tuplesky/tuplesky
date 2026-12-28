@@ -4152,6 +4152,9 @@ impl<P: Persistence + LocalBaseline> Domain<P> {
         if self
             .replace_said
             .is_none_or(|said| at.saturating_duration_since(said) >= REPLACE_EVERY)
+            // Look for a mark before building a whole reading each turn
+            // (#479 review); the reading checks the ballot.
+            && voter.reserve().is_some_and(|r| !r.replace().is_empty())
             && let Some(reading) = voter.catch_up_reading(at)
             && !reading.replace.is_empty()
         {

@@ -167,6 +167,16 @@ fn print_answer(text: &str) -> ! {
     std::process::exit(0);
 }
 
+/// `coordctl catch-up`: one request to the node's admin socket (#479
+/// review: the answer was dropped and the command went on to want a
+/// broker).
+fn catch_up(socket: &std::path::Path, action: &CatchUpAction) -> ! {
+    let line = match action {
+        CatchUpAction::Status => "catch-up status",
+    };
+    print_answer(&ask(socket, line, ASK_TIMEOUT))
+}
+
 /// `coordctl session`: a revocation is one request to the node's admin
 /// socket, and a list one for each page.
 fn session(socket: &std::path::Path, action: &SessionAction) -> ! {
@@ -229,12 +239,8 @@ async fn main() {
     if let Command::Session { socket, action } = &cli.command {
         session(socket, action);
     }
-    if let Command::CatchUp {
-        socket,
-        action: CatchUpAction::Status,
-    } = &cli.command
-    {
-        ask(socket, "catch-up status", Duration::from_secs(20));
+    if let Command::CatchUp { socket, action } = &cli.command {
+        catch_up(socket, action);
     }
     let Some(broker) = cli.broker.clone() else {
         eprintln!("--broker is required for this command");
