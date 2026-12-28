@@ -7192,7 +7192,9 @@ impl Follower {
             ProtocolMessage::Sync(decision) => Some(decision.ballot),
             ProtocolMessage::Committed { ballot, .. }
             | ProtocolMessage::ProposalFrame { ballot, .. } => Some(*ballot),
-            ProtocolMessage::Proposal(p) => Some(p.ballot),
+            ProtocolMessage::Proposal(p) | ProtocolMessage::RelayedProposal { vote: p, .. } => {
+                Some(p.ballot)
+            }
             _ => None,
         };
         if let Some(ballot) = heard {

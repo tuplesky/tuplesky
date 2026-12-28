@@ -2312,11 +2312,13 @@ impl<P: Persistence> Node<P> {
         self.table_full
     }
 
-    /// Campaigns this node refused as `Behind` because the selection only
-    /// re-proposed a dependency of a COMMIT entry (task-d125), since boot,
-    /// over every follower it has been. The log's `Behind` line is the
-    /// same for task-d05's give-up on a dependency no report holds; this
-    /// count tells the two apart.
+    /// Selections this node's campaigns refused as `Behind` because they
+    /// only re-proposed a dependency of a COMMIT entry (task-d125), since
+    /// boot, over every follower it has been: each refusal counted, the
+    /// ones a campaign then waits on among them. The log's `Behind` line
+    /// is the same for task-d05's give-up on a dependency no report holds;
+    /// a count that keeps rising while the domain has no leader is
+    /// task-d125's stall.
     pub fn reproposed_commit_dependency_refusals(&self) -> u64 {
         let current = match self.machine() {
             Machine::Follower(f) => f.reproposed_commit_dependency_refusals(),

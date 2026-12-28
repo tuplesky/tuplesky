@@ -2483,8 +2483,8 @@ fn deliver_report(node: &mut Follower, report: &RecoveryReport) {
 }
 
 /// A campaign that hasn't bound is given up on hearing from the leader of
-/// a later ballot of its epoch: its commit frontier, a proposal or its
-/// Sync (#390, row 6). That leader holds a quorum of promises, so nothing
+/// a later ballot of its epoch: its commit frontier, a proposal (in a
+/// frame, alone, or relayed with its payload) or its Sync (#390, row 6). That leader holds a quorum of promises, so nothing
 /// the campaign proposes can be accepted by a quorum; before, it went on
 /// waiting for payloads and reports and could bind a ballot that couldn't
 /// win (protocol_sim seeds 20/5/755, 20/3/704 and 19/5/928).
@@ -2543,6 +2543,37 @@ fn a_campaign_is_given_up_on_hearing_from_a_later_ballots_leader() {
         proposals: Vec::new(),
     };
     let effects = cluster.nodes[2].step(peer_event(r(1), frame));
+    cluster.handle(2, effects);
+    assert!(cluster.nodes[2].follower().campaign_state().is_none());
+    let r2 = cluster.nodes[2].follower_mut().take_rejections();
+    assert!(
+        r2.contains(&FollowerRejection::CampaignSuperseded {
+            ballot: mine,
+            by: later,
+        }),
+        "{r2:?}"
+    );
+    // So does a relayed proposal on its own, as a batch of one relayed
+    // command goes out (Astra on #472).
+    let (mut cluster, mine) = start();
+    let (command, payload) = payload_rows(&cluster.nodes[2].storage)
+        .into_iter()
+        .next()
+        .expect("a payload row");
+    let relay = ProtocolMessage::RelayedProposal {
+        vote: coord_consensus::FastAck {
+            replica: r(1),
+            ballot: later,
+            command,
+            deps: vec![],
+            paths: Vec::new(),
+            path: coord_consensus::empty_path(),
+            admission: payload.admission_digest(),
+            seqnum: Some(0),
+        },
+        payload,
+    };
+    let effects = cluster.nodes[2].step(peer_event(r(1), relay));
     cluster.handle(2, effects);
     assert!(cluster.nodes[2].follower().campaign_state().is_none());
     let r2 = cluster.nodes[2].follower_mut().take_rejections();

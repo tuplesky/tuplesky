@@ -19,9 +19,11 @@ win.
   is left to finish, and is found lost there, as before.
 - **A counter on the metrics line.** The cost reading's
   `reproposed_commit_dependency_refusals` counts task-d125's `Behind`
-  refusal of a re-proposed commit's dependency, since the voter started.
-  The log line for it is the same as task-d05's give-up, so this is the
-  way to tell the two apart. A reader of older lines gets 0.
+  refusal of a re-proposed commit's dependency, since the voter started,
+  including refusals a campaign then waited out. The log line for it is
+  the same as task-d05's give-up. A count that keeps rising while the
+  domain has no leader is task-d125's stall; one rise alone isn't. A
+  reader of older lines gets 0.
 - **Upgrading.** Nothing to do. No store or wire format changes.
 
 ## After alpha.2: large frames no longer wait on each other until a connection closes
