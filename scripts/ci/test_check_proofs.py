@@ -491,6 +491,60 @@ f6;
         self.assertIn("differs `Outbox::release` is not what proofs/trust.toml says it is", errors[0])
 
 
+class RetiredTests(unittest.TestCase):
+    GROUP = """[[retired]]
+file = "crates/a/tests/t.rs"
+properties = ["S3"]
+proof = ["crates/a/src/t/proof.rs::theorem"]
+premises = "None."
+remains = ["crates/a/src/t.rs::kept"]
+tests = [{ name = "gone", checked = "A thing.", control = "m" }]
+"""
+
+    def errors(self, toml: str, tests: str = "fn helper() {}\n") -> list[str]:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for name, text in {
+                "proofs/retired.toml": toml,
+                "crates/a/tests/t.rs": tests,
+                "crates/a/src/t.rs": "#[test]\nfn kept() {}\n",
+                "crates/a/src/t/proof.rs": "proof fn theorem<T>(x: T) {}\n// fn remark()\n",
+            }.items():
+                (root / name).parent.mkdir(parents=True, exist_ok=True)
+                (root / name).write_text(text)
+            return cp.retired_errors(root, [{"name": "m", "crate": "a"}, {"name": "other", "crate": "b"}])
+
+    def test_a_retired_test_with_what_stands_in_for_it_passes(self):
+        self.assertEqual(self.errors(self.GROUP), [])
+
+    def test_a_retired_test_that_is_still_there_fails(self):
+        self.assertIn("still there", self.errors(self.GROUP, "#[test]\nfn gone() {}\n")[0])
+        self.assertEqual(self.errors(self.GROUP, "// fn gone()\n"), [])
+
+    def test_a_retired_test_whose_whole_file_went_passes(self):
+        self.assertEqual(self.errors(self.GROUP.replace("tests/t.rs", "tests/no.rs")), [])
+
+    def test_each_missing_stand_in_fails(self):
+        for old, new, said in [
+            ("::theorem", "::remark", "proof crates/a/src/t/proof.rs::remark is not there"),
+            ("proof.rs::theorem", "other.rs::theorem", "is not there"),
+            ("::kept", "::lost", "remains crates/a/src/t.rs::lost is not there"),
+            ('"m"', '"n"', "no mutant n of a"),
+            ('"m"', '"other"', "no mutant other of a"),
+            ('"S3"', '"S10"', "no property S10"),
+            ('["S3"]', "[]", "no property none"),
+            ('"None."', '" "', "its proof and its premises"),
+            ('["crates/a/src/t/proof.rs::theorem"]', "[]", "its proof and its premises"),
+        ]:
+            with self.subTest(new=new, said=said):
+                found = self.errors(self.GROUP.replace(old, new))
+                self.assertEqual(len(found), 1)
+                self.assertIn(said, found[0])
+
+    def test_a_test_listed_twice_fails(self):
+        self.assertIn("listed twice", self.errors(self.GROUP + self.GROUP)[0])
+
+
 class MutantTests(unittest.TestCase):
     def test_a_mutants_text_must_occur_once(self):
         mutant = {"name": "m", "file": "f.rs", "old": "a", "new": "b"}

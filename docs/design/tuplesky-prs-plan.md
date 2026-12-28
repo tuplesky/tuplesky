@@ -3412,6 +3412,11 @@ The purge threshold stays the engine's default, 1 GiB of append files.
 
 **Review boundary:** Tests and CI. No change to code.
 
+**Part 1: the tests of one module.** The table is [`proofs/retired.toml`](../../proofs/retired.toml), and the proof job checks it. 64 tests are out: of the outbox, the journal's head and frontiers, ballots and seals, floors, handoffs, paths and the command table, the ledger, and a selection. The rows of a proposal, a seal and a Sync, which only candidates decoded, have a round-trip test of their own.
+- **How they were chosen:** each of about 3,500 small changes to the code was run against the 265 candidates of the December estimate and against every other test. A test left if Verus rejects each change that only the candidates noticed, or a test that stays notices it.
+- **Side by side:** v0.1.0-alpha.2 is the release. task-d140's and task-d142's proofs were on main by December 26. The weekly sweep ran beside them on December 27 (run 52101487488) with task-d121's rule off, and passed. The sweep with the rule on had not run beside them yet, so no simulator run is retired in this part.
+- **Next:** the tests that drive a whole replica, of which only those go whose every catch is another test's too, and then the simulator's sweep.
+
 <a id="task-d144"></a>
 ### task-d144: Name the backup in a restored successor's genesis, so `init` refuses beside restored voters
 

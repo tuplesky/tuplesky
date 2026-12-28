@@ -326,46 +326,6 @@ mod tests {
     }
 
     #[test]
-    fn frontiers_keep_c_le_m_le_j() {
-        assert_eq!(
-            Frontiers::recovered(seq(5), seq(6), seq(1)),
-            Err(FrontierError::Inconsistent)
-        );
-        assert_eq!(
-            Frontiers::recovered(seq(5), seq(3), seq(4)),
-            Err(FrontierError::Inconsistent)
-        );
-        let mut f = Frontiers::recovered(seq(5), seq(3), seq(1)).unwrap();
-        assert_eq!(
-            f.advance_materialized(seq(6)),
-            Err(FrontierError::MaterializeOutOfRange)
-        );
-        assert_eq!(
-            f.advance_materialized(seq(3)),
-            Err(FrontierError::MaterializeOutOfRange)
-        );
-        assert_eq!(
-            f.publish_checkpoint(seq(4)),
-            Err(FrontierError::CheckpointOutOfRange)
-        );
-        assert_eq!(
-            f.publish_checkpoint(LocalJournalSeq::ZERO),
-            Err(FrontierError::CheckpointOutOfRange)
-        );
-        assert_eq!(
-            f.advance_durable(seq(5)),
-            Err(FrontierError::DurableNotAdvancing)
-        );
-        f.advance_durable(seq(8)).unwrap();
-        f.advance_materialized(seq(8)).unwrap();
-        f.publish_checkpoint(seq(8)).unwrap();
-        assert_eq!(f.reclaimable_through(), seq(8));
-        assert_eq!(f, Frontiers::recovered(seq(8), seq(8), seq(8)).unwrap());
-        // The frontier tracks no execution position or revision.
-        assert_eq!(Frontiers::EMPTY.durable(), LocalJournalSeq::ZERO);
-    }
-
-    #[test]
     fn applied_frontier_maps_one_to_one_to_store_seq() {
         let f = AppliedFrontier {
             materialized: seq(42),

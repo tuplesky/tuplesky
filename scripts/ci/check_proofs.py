@@ -9,6 +9,10 @@ In order, stopping at nothing and failing if anything failed:
   assumptions, so changing one already listed shows too. Verus runs with
   ``--no-cheating``, which refuses an assumption outside an item marked
   ``verus::trusted``; those items are listed here too.
+* ``retired``: every test that ``proofs/retired.toml`` says a proof replaced
+  (task-d143) is gone, and what stands in for it is there: the functions that
+  prove it, the tests that remain, and a mutant of ``proofs/proofs.toml`` as
+  its control.
 * ``format``: ``verusfmt`` leaves every file with a ``verus!`` region as it
   is (rustfmt leaves those regions alone).
 * ``verify``: Verus proves every crate that ``proofs/proofs.toml`` names.
@@ -40,7 +44,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
-STEPS = ("trust", "format", "verify", "mutants")
+STEPS = ("trust", "retired", "format", "verify", "mutants")
 
 # Reading the sources.
 
@@ -494,6 +498,43 @@ def trust_errors(root: Path) -> list[str]:
 # Running the tools.
 
 
+def functions_in(path: Path) -> set[str]:
+    """The names of the functions that ``path`` has, comments and literals aside."""
+    return set(re.findall(r"\bfn\s+(\w+)", code_only(path.read_text(encoding="utf-8")))) if path.is_file() else set()
+
+
+def retired_errors(root: Path, mutants: list[dict]) -> list[str]:
+    """What is wrong with ``proofs/retired.toml``. ``proof`` and ``remains``
+    name a function as ``file::name``, the file from the root."""
+    errors, seen = [], set()
+    controls = {m["name"]: m["crate"] for m in mutants}
+    functions = functools.cache(lambda file: functions_in(root / file))
+
+    def missing(name: str) -> bool:
+        file, _, function = name.rpartition("::")
+        return function not in functions(file)
+
+    for group in tomllib.loads((root / "proofs" / "retired.toml").read_text(encoding="utf-8"))["retired"]:
+        file, crate = group["file"], Path(group["file"]).parts[1]
+        if not group["proof"] or not group["premises"].strip():
+            errors.append(f"retired.toml: {file}: an entry names its proof and its premises")
+        for property_ in group["properties"] or ["none"]:
+            if not re.fullmatch(r"S[1-9]", property_):
+                errors.append(f"retired.toml: {file}: no property {property_} in TIP-0002 (S1 to S9)")
+        for kind in ("proof", "remains"):
+            errors += [f"retired.toml: {file}: {kind} {name} is not there" for name in group[kind] if missing(name)]
+        for test in group["tests"]:
+            name = f"{file}::{test['name']}"
+            if name in seen:
+                errors.append(f"retired.toml: {name} is listed twice")
+            seen.add(name)
+            if not missing(name):
+                errors.append(f"retired.toml: {name} is listed as retired and is still there")
+            if controls.get(test["control"]) != crate:
+                errors.append(f"retired.toml: {name}: no mutant {test['control']} of {crate} in proofs.toml")
+    return errors
+
+
 def run(argv: list[str], **kwargs) -> subprocess.CompletedProcess:
     return subprocess.run(argv, capture_output=True, text=True, check=False, **kwargs)
 
@@ -915,7 +956,7 @@ def measure(root: Path, config: dict, crates: list[Crate]) -> None:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("steps", nargs="*", metavar="step", help=f"{', '.join(STEPS)} (default: these four) or measure")
+    parser.add_argument("steps", nargs="*", metavar="step", help=f"{', '.join(STEPS)} (default: these) or measure")
     parser.add_argument("--seeds", type=int, default=0, help="also verify with Z3 seeds 1 to N")
     parser.add_argument("--only", action="append", help="mutant name(s) to run; default all")
     args = parser.parse_args()
@@ -933,6 +974,8 @@ def main() -> int:
     for step in steps:
         if step == "trust":
             found = trust_errors(ROOT)
+        elif step == "retired":
+            found = retired_errors(ROOT, config["mutant"])
         elif step == "format":
             found = format_errors(ROOT)
         elif step == "verify":
