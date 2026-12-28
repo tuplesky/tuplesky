@@ -873,12 +873,13 @@ impl<P: Persistence> Applier<P> {
     ) {
         let Some(group) = &mut self.group else { return };
         let Some(last) = &group.last else { return };
-        let result = release.established();
-        let matching = result.command() == command
-            && result.position() == last.position
-            && result.result_digest() == last.result_digest
-            && result.revision() == last.revision;
-        group.coverage = group.coverage.release(matching, release.speculative());
+        group.coverage = group.coverage.release(
+            command,
+            last.position,
+            last.result_digest,
+            last.revision,
+            release,
+        );
     }
 
     /// For a confirmed leader read only. Also admit the contiguous prefix

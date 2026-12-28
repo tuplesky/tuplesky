@@ -8521,3 +8521,12 @@ file = "apply/released.rs"
 old = "_ => Self::Blocked,"
 new = "_ => Self::Pending,"
 fails = ["apply::released::Coverage::submit"]
+
+[[mutant]]
+name = "read-other-result"
+what = "the release disagrees with this application's result"
+crate = "coord-storage"
+file = "apply/released.rs"
+old = "            && result.result_digest() == digest"
+new = ""
+fails = ["apply::released::Coverage::release"]
