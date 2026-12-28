@@ -217,7 +217,31 @@ env:
   LEIN_SHA256: f83e3de252cb09d301f18f1912acffa807b54c1c9a96772ae63847a946032bd4
 
 jobs:
+  read-tables:
+    if: github.ref == 'refs/heads/perf/alpha2-validation'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      actions: read
+    steps:
+      - name: Collect qualification tables from the completed runs
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          for id in 161988288427; do
+            gh api --allow-escape-sequences "repos/$GITHUB_REPOSITORY/actions/jobs/$id/logs" > "$RUNNER_TEMP/$id.txt"
+            echo "Run $id"
+            python3 - "$RUNNER_TEMP/$id.txt" <<'PY'
+          import re,sys
+          for raw in open(sys.argv[1], errors="replace"):
+              line=re.sub(r"\x1b\[[0-9;]*[A-Za-z]", "", raw).rstrip().split(" ",1)[-1]
+              if line.startswith(("SLOT ", "STALL ", "CELL ", "RuntimeError:", "AssertionError:", "subprocess.CalledProcessError:", "device-mapper:", "Command failed", "FileNotFoundError:", "PermissionError:", "Traceback (most recent", "::error::", "##[error]", "**Verdict:", "**Throughput:")):
+                  print(line)
+          PY
+          done
   jepsen:
+    if: github.ref != 'refs/heads/perf/alpha2-validation'
     name: jepsen (docker cluster)
     runs-on: ubuntu-24.04
     timeout-minutes: 120
