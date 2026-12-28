@@ -62,7 +62,7 @@ on:
         # and the no-traffic cell (45480058610, 45482504015, 45484606315,
         # 45486698038).
         description: Branch, tag or commit of tuplesky/jepsen to run
-        default: 937199f44d3539a97a581ee3285a7305233291d3
+        default: d220492140d5fd863cddfc2877d0729202f1f33a
       scenario:
         description: "faults (kill, pause, partition at 20/s), throughput (no faults, unthrottled, register), wan (three simulated regions, packet faults), wan-throughput, or service (wr at about 80% reads, 1000 uniform keys, 300/s from 4 clients, no faults; etcd at the same rate)"
         type: choice
@@ -182,7 +182,7 @@ env:
   # Scheduled runs have no inputs; these are the dispatch defaults. The
   # load, faults and network come from the scenario, in each job's first
   # step (scripts/ci/jepsen_scenario.sh); a non-empty input overrides it.
-  JEPSEN_REF: ${{ inputs.jepsen-ref || '937199f44d3539a97a581ee3285a7305233291d3' }}
+  JEPSEN_REF: ${{ inputs.jepsen-ref || 'd220492140d5fd863cddfc2877d0729202f1f33a' }}
   SCENARIO: ${{ inputs.scenario || 'faults' }}
   IN_WORKLOAD: ${{ inputs.workload }}
   IN_NEMESIS: ${{ inputs.nemesis }}
