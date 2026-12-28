@@ -95,6 +95,11 @@ MARKERS = (
 # plane's listener is refused that way by design, and says nothing about
 # whether the node can be reached (task-d16 stops logging it).
 SO_FAR = re.compile(r"\((\d+) so far\)")
+# What jepsen.tuplesky.transfer appends to every voter's log before the
+# run's first state digest (#390 row A). The digests, the transfer of
+# leadership and the operations through it follow; their costs, ballots and
+# roles are the harness's doing, not the measured run's.
+END_OF_RUN = "jepsen.tuplesky: end of the measured run"
 ROLE = re.compile(
     r"this voter (leads ballot \d+|follows ballot \d+ led by \w+|is a candidate for ballot \d+)"
 )
@@ -396,8 +401,13 @@ def parse_time(ts: str) -> datetime.datetime:
 
 
 def parse_ops(lines) -> list[Op]:
-    """The operations Jepsen logged, in log order."""
+    """The operations Jepsen logged, in log order, but for the clients'
+    after the run's leadership transfer (jepsen.tuplesky.transfer, #390
+    row A): those come after the workload, its final reads and the barrier,
+    so they belong to no throughput window, final read or key group. The
+    store's transfer.txt counts them."""
     ops = []
+    transferred = False
     for line in lines:
         line = line.rstrip("\n")
         m = FILE_LINE.match(line) or CONSOLE_LINE.match(line)
@@ -405,6 +415,10 @@ def parse_ops(lines) -> list[Op]:
             continue
         parts = m["msg"].split("\t")
         if len(parts) < 4 or not parts[1].startswith(":"):
+            continue
+        if parts[0] == ":nemesis":
+            transferred = transferred or parts[2] == ":transfer"
+        elif transferred:
             continue
         ops.append(
             Op(
@@ -421,9 +435,13 @@ def parse_ops(lines) -> list[Op]:
 
 
 def parse_results(text: str) -> tuple[str, list[str]]:
-    """The top-level `:valid?` of results.edn and Elle's anomaly types."""
+    """The top-level `:valid?` of results.edn and Elle's anomaly types.
+
+    The top level's keys are the ones at column 1, or 0 for the first. Its
+    `:valid?` comes last of up to eight, and anywhere among more, where a
+    comma follows it: Clojure keeps the order of small maps only."""
     valid = "missing"
-    for m in re.finditer(r"^ :valid\? (\S+?)\}*$", text, re.M):
+    for m in re.finditer(r"^[ {]:valid\? ([^\s,}]+)", text, re.M):
         valid = m[1]
     anomalies = []
     for m in re.finditer(r":anomaly-types\s*[\[(]([^\])]*)[\])]", text):
@@ -476,7 +494,10 @@ def read_executed_at_end(node_dir) -> str:
 
 
 def parse_voter(lines) -> Voter:
+    """A voter's `coordd.log`. After END_OF_RUN only the MARKERS count: a
+    voter that stops or panics there still did."""
     v = Voter()
+    ended = False
     boot: dict = {}
     # The current boot's counts when the last "Jepsen starting" was seen,
     # or None before it.
@@ -494,7 +515,18 @@ def parse_voter(lines) -> Voter:
             if n > base.get(k, 0):
                 v.after_start[k] = v.after_start.get(k, 0) + n - base.get(k, 0)
 
+    def count_markers(line):
+        for key, needle in MARKERS:
+            if needle in line:
+                so_far = SO_FAR.search(line)
+                n = int(so_far[1]) if so_far else boot.get(key, 0) + 1
+                boot[key] = max(boot.get(key, 0), n)
+
     for line in lines:
+        ended = ended or END_OF_RUN in line
+        if ended:
+            count_markers(line)
+            continue
         if line.startswith("metrics "):
             try:
                 snapshot = json.loads(line[len("metrics "):])
@@ -582,11 +614,7 @@ def parse_voter(lines) -> Voter:
         if "this voter" in line and "ballot" in line:
             for b in BALLOT.findall(line):
                 v.ballot = max(v.ballot or 0, int(b))
-        for key, needle in MARKERS:
-            if needle in line:
-                so_far = SO_FAR.search(line)
-                n = int(so_far[1]) if so_far else boot.get(key, 0) + 1
-                boot[key] = max(boot.get(key, 0), n)
+        count_markers(line)
     for k, n in boot.items():
         v.counts[k] = v.counts.get(k, 0) + n
     if base is not None:
@@ -2903,8 +2931,10 @@ def leader_loop_split(path: str, top: int = 25) -> list[str]:
 # reads and so must not count as the final heal or end a throughput window;
 # and --activate-after's feature activation (jepsen.tuplesky.db), asked
 # under load on its own schedule and deferred while a voter is down, which
-# heals nothing and must not end the window either (a wipe run's above all).
-NOT_FAULTS = {":barrier", ":activate"}
+# heals nothing and must not end the window either (a wipe run's above all);
+# and what follows the barrier, the voters' state digests and the transfer
+# of leadership (jepsen.tuplesky.transfer).
+NOT_FAULTS = {":barrier", ":activate", ":digests", ":transfer"}
 
 
 def fault_ops(ops: list[Op]) -> list[Op]:
@@ -2951,15 +2981,7 @@ class Barrier:
 
 def read_barrier(store: str) -> Barrier | None:
     """The store's barrier.txt, or None for a run without a barrier."""
-    path = os.path.join(store, "barrier.txt")
-    if not os.path.exists(path):
-        return None
-    fields = []
-    with open(path, encoding="utf-8", errors="replace") as f:
-        for line in f:
-            pairs = dict(w.split("=", 1) for w in line.split() if "=" in w)
-            if pairs:
-                fields.append(pairs)
+    fields = read_fields(os.path.join(store, "barrier.txt"))
     if not fields or "result" not in fields[0]:
         return None
     head = fields[0]
@@ -2988,6 +3010,108 @@ def barrier_section(b: Barrier | None) -> list[str]:
                    f"| {v.get('fresh', '-')} | {running} |")
     out.append("")
     return out
+
+
+def read_fields(path: str) -> list[dict[str, str]]:
+    """A file of `key=value` lines as a dict a line; [] without one."""
+    if not os.path.exists(path):
+        return []
+    with open(path, encoding="utf-8", errors="replace") as f:
+        lines = [dict(w.split("=", 1) for w in line.split() if "=" in w) for line in f]
+    return [fields for fields in lines if fields]
+
+
+def read_digests(store: str) -> list[list[dict[str, str]]]:
+    """The digests-barrier.txt and digests-transfer.txt of a store that has
+    them (jepsen.tuplesky.transfer), each a head line and what follows."""
+    found = [read_fields(os.path.join(store, f"digests-{at}.txt")) for at in ("barrier", "transfer")]
+    return [f for f in found if f and "result" in f[0]]
+
+
+def read_transfer(store: str) -> dict[str, str]:
+    """transfer.txt: the transfer, and how the operations after it ended;
+    {} for a run that moved no leadership."""
+    fields = {}
+    for line in read_fields(os.path.join(store, "transfer.txt")):
+        fields.update(line)
+    return fields if "result" in fields else {}
+
+
+def recovered_leader_findings(store: str) -> list[str]:
+    """What fails a run after its barrier, as the :recovered-leader checker
+    judges it: two states at one position, voters that reached no common
+    one, leadership that didn't move or went on to another voter while the
+    clients ran, nothing served after it."""
+    found = []
+    for head, *_ in read_digests(store):
+        when = "after the transfer" if head.get("at") == "transfer" else "at the barrier"
+        if head["result"] == "differ":
+            found.append(f"voters hold different states at one position, {when}")
+        elif head["result"] == "apart":
+            found.append(f"the voters did not all answer with a digest at one position, {when}")
+    moved = read_transfer(store)
+    if moved and moved["result"] != "moved":
+        found.append(f"leadership did not move to {moved.get('target', '-')}")
+    elif moved:
+        if moved.get("taken_by") == "?":
+            found.append("who led when the operations after the transfer ended was not read from every voter")
+        elif moved.get("taken_by", "-") != "-":
+            found.append(f"{moved['taken_by']} took the lead on from {moved.get('target', '-')}, at ballot "
+                         f"{moved.get('taken_ballot', '-')}, before the operations after the transfer ended")
+        if moved.get("ok") == "0":
+            found.append(f"no operation was served after leadership moved to {moved.get('target', '-')}")
+    return found
+
+
+WHY_NEXT = {"restarted-last": "restarted last", "caught-up": "caught up from a peer",
+            "none-recovered": "nobody had recovered"}
+
+
+def recovered_leader_section(store: str) -> list[str]:
+    """The digests and the transfer, a line each, and every voter's answer
+    where the digests did not agree; [] for a jepsen-ref without them."""
+    out = []
+    moved = read_transfer(store)
+    for head, *rows in read_digests(store):
+        after = head.get("at") == "transfer"
+        if after and moved:
+            out += [transfer_line(moved), ""]
+            moved = {}
+        name = "State digests after the transfer" if after else "State digests"
+        voters = [r for r in rows if "node" in r]
+        if head["result"] == "agree" and voters:
+            out += [f"**{name}:** every voter has one state at position {voters[0].get('position', '-')} "
+                    f"(`{voters[0].get('root', '-')[:16]}`), {head.get('waited_s', '?')} s after they were asked.", ""]
+            continue
+        if head["result"] == "unsupported":
+            out += [f"**{name}:** not compared; this build has no `coordctl state digest` (task-d152).", ""]
+            continue
+        out += [f"**{name}: {'they differ' if head['result'] == 'differ' else 'no common position'}** "
+                f"({head.get('waited_s', '?')} s of {head.get('bound_s', '?')} s).", "",
+                "| Voter | Position | Revision | Root | Why none |", "| --- | --- | --- | --- | --- |"]
+        out += [f"| {v['node']} | {v.get('position', '-')} | {v.get('revision', '-')} "
+                f"| `{v.get('root', '-')[:16]}` | {v.get('why', '-').replace('|', '/')} |" for v in voters]
+        out.append("")
+        differs = [r for r in rows if "differs_at" in r]
+        if differs:
+            out += ["Different roots at one position: "
+                    + "; ".join(f"{r['differs_at']}: `{r.get('root', '-')[:16]}` from {r.get('voters', '-')}"
+                                for r in differs), ""]
+    if moved:
+        out += [transfer_line(moved), ""]
+    return out
+
+
+def transfer_line(moved: dict[str, str]) -> str:
+    """One line for transfer.txt."""
+    target = moved.get("target", "-")
+    if moved["result"] != "moved":
+        return (f"**Leadership transfer: not moved.** {target} was asked to lead after {moved.get('from', '-')} "
+                f"and did not in {moved.get('waited_s', '?')} s.")
+    return (f"**Leadership transfer:** {target} ({WHY_NEXT.get(moved.get('why', ''), moved.get('why', '-'))}) took "
+            f"the lead from {moved.get('from', '-')} in {moved.get('waited_s', '?')} s, ballot "
+            f"{moved.get('ballot_before', '-')} to {moved.get('ballot_after', '-')}; then {moved.get('ok', '?')} `ok`, "
+            f"{moved.get('fail', '?')} `fail`, {moved.get('info', '?')} `info` on fresh keys.")
 
 
 def node_of(op: Op, nodes: list[str]) -> str:
@@ -3311,13 +3435,16 @@ def lead_lines(path: str, delays=()) -> list[tuple[int, datetime.datetime | None
     own: a `metrics` line's is its boot's start plus its uptime, the boot's
     start being its "Jepsen starting" time plus, where `delays` (from
     `boot_delays`, in boot order) has it, the boot's time to its runtime,
-    before which uptime does not count."""
+    before which uptime does not count. Those after END_OF_RUN, the
+    harness's own transfer, are left out."""
     out: list = []
     boot = pending = before = None
     boots = 0
     waiting: list = []  # indexes in out whose next metrics time is unknown
     with open(path, encoding="utf-8", errors="replace") as f:
         for line in f:
+            if END_OF_RUN in line:
+                break
             if STARTING in line:
                 m = re.match(r"(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d) ", line)
                 if m:
@@ -3563,6 +3690,10 @@ def summarize(store: str, nodes: list[str], title: str, profile: str | None = No
         out.append("")
         out.append("**Barrier: not every voter caught up** with the clients stopped: "
                    + ", ".join(v["node"] for v in barrier.behind) + " (below).")
+    findings = recovered_leader_findings(store)
+    if findings:
+        out.append("")
+        out.append("**After the barrier:** " + "; ".join(findings) + " (below).")
     if anomalies:
         out.append("")
         out.append("**Anomalies:** " + ", ".join(f"`{a}`" for a in anomalies))
@@ -3684,6 +3815,7 @@ def summarize(store: str, nodes: list[str], title: str, profile: str | None = No
                 out.append("")
 
         out.extend(barrier_section(read_barrier(store)))
+        out.extend(recovered_leader_section(store))
         out.extend(disk_section(nemesis, start))
 
         fails = collections.Counter(reason(o) for o in done if o.type != "ok" and o.error)

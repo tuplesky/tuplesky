@@ -209,11 +209,7 @@ impl<V: OrderedRead> Pinned<V> {
     ) -> Result<Written, BaselineError> {
         let started = Instant::now();
         let (chunks, abandoned) = {
-            let bounded = Bounded {
-                view: self.view.view(),
-                deadline,
-                exceeded: Cell::new(false),
-            };
+            let bounded = Bounded::new(self.view.view(), deadline);
             let chunks =
                 images.stream_chunks(&bounded, self.origin, self.represented, limits, || {
                     bounded.check().map_err(LocalError::from)
@@ -269,20 +265,28 @@ pub struct QueuedPointer {
 ///
 /// `export_local` reads a page at a time, so a read that refuses ends
 /// the export within a page of the deadline.
-struct Bounded<'a, V> {
+pub(crate) struct Bounded<'a, V> {
     view: &'a V,
     deadline: Option<Instant>,
     exceeded: Cell<bool>,
 }
 
-impl<V> Bounded<'_, V> {
+impl<'a, V> Bounded<'a, V> {
+    pub(crate) const fn new(view: &'a V, deadline: Option<Instant>) -> Self {
+        Bounded {
+            view,
+            deadline,
+            exceeded: Cell::new(false),
+        }
+    }
+
     fn check(&self) -> Result<(), EngineError> {
         match self.deadline {
             Some(deadline) if Instant::now() > deadline => {
                 self.exceeded.set(true);
                 Err(EngineError::new(
                     ErrorClass::Limit,
-                    "the checkpoint export ran past its deadline",
+                    "the read of the pinned state ran past its deadline",
                 ))
             }
             _ => Ok(()),
@@ -342,6 +346,12 @@ pub trait LocalBaseline {
     /// already covers everything the projection has materialized, and
     /// an image of it would select the same state and retire nothing.
     fn pin_local(&mut self) -> Result<Option<Pinned<Self::View>>, BaselineError>;
+
+    /// Pin a snapshot of what the projection has materialized, with the
+    /// recovery map at its stamp, for reading alone: nothing is published
+    /// from it (task-d152). It may be read on another thread, and holding
+    /// it holds the engine's pages as [`Pinned`]'s does.
+    fn pin_state(&self) -> Result<GatedView<Self::View>, BaselineError>;
 
     /// Steps 3 and 4 for an image [`Pinned::write`] wrote: append the
     /// pointer and retire the prefix. Step 5 is [`reclaim_local`]'s, and
@@ -480,6 +490,14 @@ where
             represented,
             pin: started.elapsed(),
         }))
+    }
+
+    fn pin_state(&self) -> Result<GatedView<Self::View>, BaselineError> {
+        let reader = self
+            .store()
+            .reader(self.domain())
+            .ok_or(BaselineError::Unattached)?;
+        Ok(reader.recovery_snapshot()?)
     }
 
     fn finish_local(&mut self, written: Written) -> Result<Publication, BaselineError> {
