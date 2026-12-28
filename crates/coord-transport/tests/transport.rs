@@ -4729,7 +4729,7 @@ async fn windows_too_small_for_every_connection_are_refused_at_bind() {
         let local = f.ids[0].local(&f.ca, CLUSTER, DOMAIN, vec![1, 2]);
         Transport::bind("127.0.0.1:0".parse().unwrap(), local, f.binder.clone(), l)
     };
-    match bind(l.clone()) {
+    match bind(l) {
         Err(TransportError::WindowsTooSmall { bytes, connections }) => {
             assert_eq!((bytes, connections), (1024 * 1024, 256));
         }
