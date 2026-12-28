@@ -75,6 +75,7 @@ measured = [
     { file = "crates/coord-consensus/src/submission.rs" },
     { file = "crates/coord-consensus/src/submission/proof.rs" },
     { file = "crates/coord-consensus/src/submission/proof/facts.rs" },
+    { file = "crates/coord-consensus/src/leader/frame_waits.rs" },
     { file = "crates/coord-consensus/src/leader/voting.rs" },
     { file = "crates/coord-consensus/src/leader/voting/proof.rs" },
     { file = "crates/coord-consensus/src/leader/release.rs" },
@@ -8539,3 +8540,30 @@ file = "apply/released.rs"
 old = "Self::Complete if !changes_policy => Self::Pending,"
 new = "Self::Complete => Self::Pending,"
 fails = ["apply::released::Coverage::submit"]
+
+[[mutant]]
+name = "frame-swapped-follower"
+what = "combining a turn with a different recipient gives the wrong follower permission to send early"
+crate = "coord-consensus"
+file = "leader/frame_waits.rs"
+old = "turn[i].0 != next[i].0 || next[i].1.len() > 1"
+new = "next[i].1.len() > 1"
+fails = ["leader::frame_waits::combine"]
+
+[[mutant]]
+name = "frame-drops-next-wait"
+what = "sharing the encoded frame loses the last proposal's prerequisite"
+crate = "coord-consensus"
+file = "leader/frame_waits.rs"
+old = "include(&mut turn[j].1, next[j].1[0]);"
+new = "let _ = next[j].1[0];"
+fails = ["leader::frame_waits::combine"]
+
+[[mutant]]
+name = "frame-drops-old-wait"
+what = "a new prerequisite replaces the earlier ones instead of joining them"
+crate = "coord-consensus"
+file = "leader/frame_waits.rs"
+old = "waits.push(barrier);"
+new = "waits.clear(); waits.push(barrier);"
+fails = ["leader::frame_waits::include"]

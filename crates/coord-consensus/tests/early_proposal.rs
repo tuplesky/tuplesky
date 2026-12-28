@@ -410,3 +410,49 @@ fn an_early_proposal_goes_only_to_a_follower_known_to_hold_the_activation() {
     let effects = leader.step(event);
     assert!(proposals(&effects).is_empty(), "{effects:?}");
 }
+
+/// The two admissions name different activation holders. Only r4 can
+/// take both proposals before the first sync. The remaining followers
+/// need the first, the second, or both barriers. All get the same bytes.
+#[test]
+fn shared_frames_keep_each_voters_own_waits() {
+    let (mut leader, seq) = ready(5, true);
+    leader.set_batch_frames(true);
+    leader.set_early_holders(Some([r(1), r(4)].into_iter().collect()));
+    let (first, a) = admitted(seq);
+    let x = batch(&leader.step(first));
+    leader.set_early_holders(Some([r(2), r(4)].into_iter().collect()));
+    let (second, b) = admitted(seq + 1);
+    let y = batch(&leader.step(second));
+    let mut bytes = None;
+    let mut check = |effects: Vec<Effect>, expected: Vec<(u8, Vec<BarrierId>)>| {
+        let mut got = Vec::new();
+        for effect in effects {
+            if let Effect::SendWhenDurable {
+                requires,
+                to,
+                frame,
+                ..
+            } = effect
+                && let Ok(ProtocolMessage::ProposalFrame { proposals, .. }) =
+                    ProtocolMessage::decode(&frame)
+            {
+                assert_eq!(
+                    proposals.iter().map(|p| p.command).collect::<Vec<_>>(),
+                    [a, b]
+                );
+                assert_eq!(bytes.get_or_insert_with(|| frame.clone()), &frame);
+                got.push((to.replica.0[0], requires));
+            }
+        }
+        got.sort_unstable();
+        assert_eq!(got, expected);
+    };
+    check(leader.cut_frames(), vec![(4, vec![])]);
+    check(leader.step(durable(x, seq)), vec![(2, vec![x])]);
+    check(
+        leader.step(durable(y, seq + 1)),
+        vec![(1, vec![y]), (3, vec![x, y])],
+    );
+    assert!(leader.cut_frames().is_empty());
+}

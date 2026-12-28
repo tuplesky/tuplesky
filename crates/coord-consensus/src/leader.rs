@@ -71,6 +71,7 @@ use crate::submission::{self, Entered, Presented, Submitted};
 use crate::summary::DurableLedger;
 use crate::vote::{FastAck, MissedFast, MissedLog, SlowAck, Vote, VoteError, VoteSet};
 
+mod frame_waits;
 mod history;
 pub(crate) mod proposals;
 mod release;
@@ -394,13 +395,14 @@ impl SentBytes {
     }
 }
 
-/// A follower's proposals of this turn, waiting for the turn to end
-/// (task-d102): the frame [`Leader::cut_frames`] sends it.
+/// One turn of proposals, before splitting at the wire limit. The
+/// proposal bytes are common to all destinations. Each voter keeps
+/// its own prerequisites, including when only some can be sent early.
 #[derive(Clone, Debug)]
 struct QueuedFrame {
     context: coord_core::effect::EffectContext,
     ballot: Ballot,
-    requires: Vec<BarrierId>,
+    sends: Vec<(ReplicaId, Vec<BarrierId>)>,
     proposals: Vec<FramedProposal>,
 }
 
@@ -694,8 +696,8 @@ pub struct Leader {
     /// `Feature::BatchedRound` is active and it lowers its persists in
     /// groups.
     batch_frames: bool,
-    /// Each follower's proposals of this turn, while `batch_frames`.
-    frames: BTreeMap<ReplicaId, QueuedFrame>,
+    /// Proposals waiting for this turn's end.
+    frames: Option<QueuedFrame>,
     /// What the fresh proposals and the frontier cost, by kind.
     sent_bytes: SentBytes,
     /// Marked commands this leader executed and was sent again as exact
@@ -794,7 +796,7 @@ impl Leader {
             early_ready: false,
             early_holders: None,
             batch_frames: false,
-            frames: BTreeMap::new(),
+            frames: None,
             sent_bytes: SentBytes::default(),
             release_again: Vec::new(),
             config,
@@ -962,7 +964,7 @@ impl Leader {
             early_ready: false,
             early_holders: None,
             batch_frames: false,
-            frames: BTreeMap::new(),
+            frames: None,
             sent_bytes: SentBytes::default(),
             release_again: Vec::new(),
         };
@@ -2086,7 +2088,7 @@ impl Leader {
 
     /// Whether proposals wait for [`Leader::cut_frames`].
     pub fn frames_queued(&self) -> bool {
-        !self.frames.is_empty()
+        self.frames.is_some()
     }
 
     /// What this leader sent of its fresh proposals and its frontier.
@@ -2101,84 +2103,97 @@ impl Leader {
     /// proposals wait on, which in a turn's group are durable together.
     /// The node calls it where its loop lowers the turn's persists.
     pub fn cut_frames(&mut self) -> Vec<Effect> {
-        if self.frames.is_empty() {
+        let Some(queued) = self.frames.take() else {
             return Vec::new();
-        }
-        for (voter, queued) in core::mem::take(&mut self.frames) {
-            self.publish_frame(voter, queued);
-        }
+        };
+        self.publish_frame(queued);
         self.release()
     }
 
     fn queue_frame(
         &mut self,
-        voter: ReplicaId,
         context: coord_core::effect::EffectContext,
         ballot: Ballot,
-        requires: Vec<BarrierId>,
+        sends: Vec<(ReplicaId, Vec<BarrierId>)>,
         entry: FramedProposal,
     ) {
-        // A frame is of one ballot and one context: a change between two
-        // proposals sends what was queued under the first.
-        if self
-            .frames
-            .get(&voter)
-            .is_some_and(|q| q.context != context || q.ballot != ballot)
-            && let Some(queued) = self.frames.remove(&voter)
-        {
-            self.publish_frame(voter, queued);
+        if sends.is_empty() {
+            return;
         }
-        let queued = self.frames.entry(voter).or_insert_with(|| QueuedFrame {
+        // Only combine proposals for the very same recipients in the
+        // same context. A mismatch leaves all prior waits intact.
+        if let Some(q) = &mut self.frames
+            && q.context == context
+            && q.ballot == ballot
+            && frame_waits::combine(&mut q.sends, &sends)
+        {
+            q.proposals.push(entry);
+            return;
+        }
+        if let Some(queued) = self.frames.take() {
+            self.publish_frame(queued);
+        }
+        self.frames = Some(QueuedFrame {
             context,
             ballot,
-            requires: Vec::new(),
-            proposals: Vec::new(),
+            sends,
+            proposals: alloc::vec![entry],
         });
-        for barrier in requires {
-            if !queued.requires.contains(&barrier) {
-                queued.requires.push(barrier);
-            }
-        }
-        queued.proposals.push(entry);
     }
 
-    fn publish_frame(&mut self, voter: ReplicaId, queued: QueuedFrame) {
+    fn publish_frame(&mut self, queued: QueuedFrame) {
         let QueuedFrame {
             context,
             ballot,
-            requires,
+            sends,
             proposals,
         } = queued;
-        let mut chunk: Vec<FramedProposal> = Vec::new();
+        let mut chunk = Vec::new();
         let mut size = 0usize;
+        let mut encoded = Vec::new();
         for entry in proposals {
             let len = postcard::experimental::serialized_size(&entry).unwrap_or(usize::MAX);
             if !chunk.is_empty() && size.saturating_add(len) > MAX_PROPOSAL_FRAME_BYTES {
-                self.send_frame(
-                    voter,
-                    context,
-                    ballot,
-                    &requires,
-                    core::mem::take(&mut chunk),
-                );
+                encoded.push(self.encode_chunk(ballot, core::mem::take(&mut chunk)));
                 size = 0;
             }
             size = size.saturating_add(len);
             chunk.push(entry);
         }
         if !chunk.is_empty() {
-            self.send_frame(voter, context, ballot, &requires, chunk);
+            encoded.push(self.encode_chunk(ballot, chunk));
+        }
+        // Preserve the outbox's voter-major order. Every split waits for
+        // the whole turn's requirements for that voter, just as before.
+        for (voter, requires) in sends {
+            for (count, payload_bytes, frame) in &encoded {
+                if *count > 1 {
+                    self.sent_bytes.frames += 1;
+                    self.sent_bytes.framed += count;
+                }
+                self.sent_bytes.proposals += count;
+                self.sent_bytes.proposal_bytes += (frame.len() - payload_bytes) as u64;
+                self.sent_bytes.payload_bytes += *payload_bytes as u64;
+                if let Some(outbox) = self.outbox.as_mut() {
+                    outbox.publish(PendingSend {
+                        context,
+                        requires: requires.clone(),
+                        to: PeerId {
+                            replica: voter,
+                            incarnation: ReplicaIncarnation::ZERO,
+                        },
+                        frame: frame.clone(),
+                    });
+                }
+            }
         }
     }
 
-    fn send_frame(
-        &mut self,
-        voter: ReplicaId,
-        context: coord_core::effect::EffectContext,
+    fn encode_chunk(
+        &self,
         ballot: Ballot,
-        requires: &[BarrierId],
         mut chunk: Vec<FramedProposal>,
-    ) {
+    ) -> (u64, usize, Vec<u8>) {
         let count = chunk.len() as u64;
         let alone = if chunk.len() == 1 { chunk.pop() } else { None };
         let message = if let Some(entry) = alone {
@@ -2188,30 +2203,13 @@ impl Leader {
                 None => ProtocolMessage::Proposal(vote),
             }
         } else {
-            self.sent_bytes.frames += 1;
-            self.sent_bytes.framed += count;
             ProtocolMessage::ProposalFrame {
                 replica: self.config.identity.replica,
                 ballot,
                 proposals: chunk,
             }
         };
-        let payload_bytes = message_payload_bytes(&message);
-        let frame = message.encode();
-        self.sent_bytes.proposals += count;
-        self.sent_bytes.proposal_bytes += (frame.len() - payload_bytes) as u64;
-        self.sent_bytes.payload_bytes += payload_bytes as u64;
-        if let Some(outbox) = self.outbox.as_mut() {
-            outbox.publish(PendingSend {
-                context,
-                requires: requires.to_vec(),
-                to: PeerId {
-                    replica: voter,
-                    incarnation: ReplicaIncarnation::ZERO,
-                },
-                frame,
-            });
-        }
+        (count, message_payload_bytes(&message), message.encode())
     }
 
     /// Drop `command`'s mark unless this leader's table holds it: the
@@ -2733,9 +2731,7 @@ impl Leader {
                 _ => None,
             };
             if let Some(entry) = FramedProposal::of(proposal.clone(), payload) {
-                for (voter, requires) in sends {
-                    self.queue_frame(voter, context, ballot, requires, entry.clone());
-                }
+                self.queue_frame(context, ballot, sends, entry);
             }
         } else if let Some(outbox) = self.outbox.as_mut() {
             // Encoded once for every voter it goes to (task-d61).
