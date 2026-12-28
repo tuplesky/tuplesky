@@ -89,8 +89,11 @@ pub fn step(ingress: Ingress, retry_key: Option<RetryKey>) -> Step {
         // A node whose policy may be stale refused before it read the
         // credential (#320 follow-up), so saying so tells the caller
         // nothing about its token: only that it should keep it and bind
-        // again, here later or at another node.
-        Ingress::Rejected(BindError::Stale) => Step::Close {
+        // again, here later or at another node. The same for a token that
+        // verified when the node can't say yet whether its session exists,
+        // as while another connection is establishing it: told it was
+        // refused, the caller would drop a credential that is good.
+        Ingress::Rejected(BindError::Stale | BindError::Unavailable) => Step::Close {
             code: CloseCode::Rejected,
             reason: coord_transport::BIND_UNAVAILABLE,
         },

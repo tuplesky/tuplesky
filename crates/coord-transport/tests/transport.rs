@@ -12,8 +12,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use coord_transport::{
-    ALPN_API, ALPN_PEER, BudgetLimits, Class, CloseCode, CloseReason, Destination, Lane,
-    LaneLimits, Limits, RequestError, SendError, Transport, TransportError, TransportEvent,
+    ALPN_API, ALPN_PEER, BIND_REFUSED, BudgetLimits, Class, CloseCode, CloseReason, Destination,
+    Lane, LaneLimits, Limits, RequestError, SendError, Transport, TransportError, TransportEvent,
     evidence_frame,
 };
 use coord_transport_testkit::{TestBinder, TestCa, TestIdentity};
@@ -1467,6 +1467,38 @@ async fn an_answer_above_its_class_limit_is_refused_as_a_bound() {
 
     assert!(
         matches!(answered, Err(RequestError::Malformed(_))),
+        "{answered:?}"
+    );
+}
+
+/// A connection that the far end closes instead of answering fails the
+/// request with the reason it closed with: a session whose credential is
+/// refused and one that this node cannot check yet both end so, and the
+/// caller does something else for each.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_request_whose_connection_is_closed_on_it_says_why() {
+    let f = fixture(&[PeerRole::Voter, PeerRole::Client]);
+    let mut node = bind(&f, 0);
+    let caller = bind(&f, 1);
+    let connection = asked_on(&f, &caller, &node).await;
+    drained(&mut node).await;
+
+    let question = encode_frame(KIND_SESSION_BIND, SESSION_BIND_VERSION, b"ask").unwrap();
+    let answered = tokio::join!(
+        caller.request(connection, question, Duration::from_secs(5)),
+        async {
+            loop {
+                if let TransportEvent::ApiRequest { connection, .. } = event(&mut node).await {
+                    node.disconnect(connection, CloseCode::Rejected, BIND_REFUSED);
+                    return;
+                }
+            }
+        }
+    )
+    .0;
+
+    assert!(
+        matches!(&answered, Err(RequestError::Stream(why)) if why.contains(BIND_REFUSED)),
         "{answered:?}"
     );
 }

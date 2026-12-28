@@ -28,6 +28,7 @@ mod membership;
 mod peers;
 mod redial;
 mod renewal;
+mod retire;
 mod serve;
 mod store;
 
@@ -1595,7 +1596,9 @@ fn main() -> ExitCode {
         // node schedules nothing: it proposes no commands, and an
         // expiry is a command like any other.
         if voting {
-            domain = domain.with_expiry(crate::leases::Expiry::new(cluster_id, domain_id));
+            domain = domain
+                .with_expiry(crate::leases::Expiry::new(cluster_id, domain_id))
+                .with_retirements(crate::retire::Retirements::new(cluster_id, domain_id));
         }
         // Every role renews the same way: a collector or an observer asks
         // for exactly the leaf it has, and is refused anything that would

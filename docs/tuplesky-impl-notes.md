@@ -11,6 +11,9 @@ Add an entry when a workaround outlives the change that introduced it, or
 when a future reader would otherwise reasonably ask "why is it done this
 strange way?".
 
+A test that an entry names and that is no longer there was replaced by a
+proof: [`proofs/retired.toml`](../proofs/retired.toml) says which.
+
 ## etcd client panics on a progress notify after a watch cancel
 
 **Where:** `adapters/kine/backend/watch_test.go`, the synchronization

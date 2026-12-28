@@ -19,7 +19,7 @@ use std::process::ExitCode;
 use std::time::Duration;
 
 use clap::Parser;
-use coord_jepsen::{Codec, Session, Timing, protocol};
+use coord_jepsen::{Codec, Named, Session, Timing, protocol};
 use serde_json::json;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::net::unix::pipe;
@@ -90,6 +90,7 @@ async fn serve(cli: Cli) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    let mut named = Named::new(cli.dir, cli.voter - 1, cli.instance, timing);
     let codec = Codec {
         namespace: session.namespace,
         prefix: cli.prefix,
@@ -125,7 +126,7 @@ async fn serve(cli: Cli) -> ExitCode {
         if line.trim().is_empty() {
             continue;
         }
-        let answer = protocol::handle(&mut session, &codec, &line).await;
+        let answer = protocol::handle(&mut session, &mut named, &codec, &line).await;
         if stdout
             .write_all(format!("{answer}\n").as_bytes())
             .await

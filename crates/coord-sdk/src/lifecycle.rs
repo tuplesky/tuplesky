@@ -369,9 +369,10 @@ impl<P: CredentialProvider> Client<P> {
 
     /// The frontend could not bind now (the connection closed as
     /// `Rejected` with the reason "bind unavailable": its policy may be
-    /// behind the domain's). It said so before it read the credential,
-    /// so the cached credential is kept and the next connect, here later
-    /// or at another frontend, presents it again (#320 follow-up).
+    /// behind the domain's, or the session isn't decided yet). Nothing
+    /// refused the credential, so the cached one is kept and the next
+    /// connect, here later or at another frontend, presents it again
+    /// (#320 follow-up).
     pub fn binding_unavailable(&mut self, connection: ConnectionId) {
         self.pool.closed(connection);
     }

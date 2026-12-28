@@ -4506,22 +4506,6 @@ pub(crate) mod tests {
         }
     }
 
-    /// A placeholder restored as executed is history, not a placeholder:
-    /// the execution row says the command ran here, whatever left a Sync
-    /// row naming it and no row of its own (#303).
-    #[test]
-    fn a_placeholder_restored_as_executed_is_history() {
-        let mut table = CommandTable::restore(Some(64), Vec::new());
-        table.expect(id(3)).unwrap();
-        // A placeholder has no phase to answer: it has bound nothing.
-        assert_eq!(table.phase_of(&id(3)), None);
-        assert!(table.record(&id(3)).is_some());
-        table.restore_executed(&id(3));
-        assert_eq!(table.phase_of(&id(3)), Some(Phase::Executed));
-        assert!(table.record(&id(3)).is_none(), "the placeholder stayed");
-        assert_eq!(table.undecided().count(), 0);
-    }
-
     /// task-d139: so is a placeholder a row left past START. Kept as it
     /// was, it hid the execution: the command had no phase, and what
     /// depends on it was refused at commit and never became ready.
@@ -4695,55 +4679,6 @@ pub(crate) mod tests {
         assert_eq!(table.ready().count(), 10);
         assert_eq!(table.waiting.len(), 0);
         assert_eq!(next(&table), Some(id(2)));
-    }
-
-    /// A record committed with every dependency executed is ready at its
-    /// commit; one committed behind a dependency is ready once that
-    /// executes.
-    #[test]
-    fn a_commit_is_ready_with_its_dependencies_executed() {
-        let mut table = CommandTable::new();
-        let key = || vec![b"k".to_vec()];
-        let a = id(1);
-        let b = id(2);
-        table.initialize(a, Digest32([1; 32]), key()).unwrap();
-        let deps = table.initialize(b, Digest32([2; 32]), key()).unwrap().deps;
-        assert_eq!(deps, vec![a]);
-        table.accept(a, Vec::new()).unwrap();
-        table.accept(b, vec![a]).unwrap();
-        table.commit(a).unwrap();
-        table.commit(b).unwrap();
-        assert_eq!(next(&table), Some(a));
-        assert_eq!(table.unexecuted_records(), 2);
-        table.execute(a).unwrap();
-        assert_eq!(next(&table), Some(b));
-        table.execute(b).unwrap();
-        assert_eq!(next(&table), None);
-        assert!(!table.holds_unexecuted());
-        // Retired, the records leave no waiter or ready entry behind.
-        assert_eq!(table.reclaim(), 2);
-        assert_eq!((table.ready.len(), table.waiting.len()), (0, 0));
-    }
-
-    /// A record restored at COMMIT without its payload is not ready, and
-    /// its payload starts it again at PRE-ACCEPT: it is ready only once
-    /// committed again.
-    #[test]
-    fn a_payload_reaching_a_restored_commit_starts_it_again() {
-        let a = id(1);
-        let mut table =
-            CommandTable::restore(None, [(a, record(Phase::Commit, Vec::new(), false))]);
-        assert_eq!(next(&table), None);
-        assert!(!table.holds_unexecuted());
-        table
-            .initialize_beyond_capacity(a, Digest32([1; 32]), Vec::new())
-            .unwrap();
-        assert_eq!(table.phase_of(&a), Some(Phase::PreAccept));
-        assert_eq!(next(&table), None);
-        assert!(table.holds_unexecuted());
-        table.accept(a, Vec::new()).unwrap();
-        table.commit(a).unwrap();
-        assert_eq!(next(&table), Some(a));
     }
 
     /// The unexecuted count follows a released record and a record

@@ -1014,6 +1014,9 @@ pub struct Domain<P: Persistence> {
     /// that runs no voter schedules nothing: an expiry is a command,
     /// and proposing one is a leader's.
     expiry: Option<crate::leases::Expiry>,
+    /// Sessions operators asked this node to end while it leads
+    /// (task-d157), where this process votes.
+    retirements: Option<crate::retire::Retirements>,
     /// When this node last asked for a payload it lacks, and how many
     /// payload transfers a peer had answered it with by then. A time
     /// and not a turn count: a domain with nothing else happening takes
@@ -2071,6 +2074,7 @@ impl<P: Persistence + LocalBaseline> Domain<P> {
             admin: None,
             digesting: std::sync::Weak::new(),
             expiry: None,
+            retirements: None,
             asked: None,
             payload_asks_seen: 0,
             resent: None,
@@ -2695,13 +2699,18 @@ impl<P: Persistence + LocalBaseline> Domain<P> {
         self
     }
 
-    /// One operator's request (task-d99): `feature activate <name>`,
-    /// `feature status` or `state digest` (task-d152). The answer's first
-    /// line is `ok` or `refused:` with the reason.
+    /// One operator's request: `feature activate <name>` or `feature
+    /// status` (task-d99), `state digest` (task-d152), `session list
+    /// [<after>]` or `session revoke <session>` (task-d157). The answer's
+    /// first line is `ok` or `refused:` with the reason.
     fn on_admin(&mut self, api: &Transport, request: AdminRequest) {
         let words: Vec<&str> = request.line.split_whitespace().collect();
         if words == ["state", "digest"] {
             self.state_digest(request.reply);
+            return;
+        }
+        if let ["session", "revoke", session] = words[..] {
+            self.revoke_session(session, request.reply);
             return;
         }
         let answer = match (&mut self.backing, words.as_slice()) {
@@ -2744,8 +2753,17 @@ impl<P: Persistence + LocalBaseline> Domain<P> {
                     },
                 }
             }
-            _ => "refused: expected `feature activate <name>`, `feature status` or \
-                  `state digest`\n"
+            (Backing::Voting(voter), ["session", "list"]) => {
+                session_list_text(voter.node().applier().store(), None)
+            }
+            (Backing::Voting(voter), ["session", "list", after]) => {
+                match crate::retire::parse(after) {
+                    Some(after) => session_list_text(voter.node().applier().store(), Some(after)),
+                    None => format!("refused: {after} is not a session\n"),
+                }
+            }
+            _ => "refused: expected `feature activate <name>`, `feature status`, \
+                  `state digest`, `session list` or `session revoke <session>`\n"
                 .to_owned(),
         };
         let _ = request.reply.send(answer);
@@ -2799,6 +2817,51 @@ impl<P: Persistence + LocalBaseline> Domain<P> {
             // closes without an answer, and this says why.
             eprintln!("this node could not start a state digest: {e}");
         }
+    }
+
+    /// End a session (task-d157): the leader's to order, once every voter's
+    /// build can read the command. The next turn proposes it, and answers
+    /// `reply` when this node's store shows the session ended.
+    fn revoke_session(&mut self, session: &str, reply: tokio::sync::oneshot::Sender<String>) {
+        use crate::retire::Standing;
+        use coord_types::formats::Feature;
+
+        let refused = match (&self.backing, &mut self.retirements) {
+            (Backing::Voting(voter), Some(retirements)) => {
+                let node = voter.node();
+                let ballot = node.machine().active();
+                if !voter.leads() {
+                    coord_daemon::feature::ActivateRefusal::NotLeader {
+                        leader: ballot.leader,
+                    }
+                    .to_string()
+                } else if !node
+                    .features()
+                    .is_some_and(|f| f.active().contains(&Feature::SessionRetirement))
+                {
+                    format!(
+                        "{} is not active: once every voter runs this build, \
+                         `coordctl feature activate {}`",
+                        Feature::SessionRetirement.name(),
+                        Feature::SessionRetirement.name()
+                    )
+                } else {
+                    match crate::retire::parse(session) {
+                        None => format!("{session} is not a session"),
+                        Some(id) => match crate::retire::standing(node.applier().store(), &id) {
+                            None => "this voter's store cannot be read".to_owned(),
+                            Some(Standing::Unknown) => format!("there is no session {session}"),
+                            Some(Standing::Active | Standing::Retired) => {
+                                retirements.ask(id, std::time::Instant::now(), reply);
+                                return;
+                            }
+                        },
+                    }
+                }
+            }
+            _ => "this node does not vote".to_owned(),
+        };
+        let _ = reply.send(format!("refused: {refused}\n"));
     }
 
     /// Submit to the other voters over `links`.
@@ -3732,6 +3795,12 @@ impl<P: Persistence + LocalBaseline> Domain<P> {
         }
     }
 
+    /// End sessions for operators from this node's leader (task-d157).
+    pub fn with_retirements(mut self, retirements: crate::retire::Retirements) -> Self {
+        self.retirements = Some(retirements);
+        self
+    }
+
     /// Schedule lease and private-TTL expiry from this node's leader.
     pub fn with_expiry(mut self, expiry: crate::leases::Expiry) -> Self {
         self.expiry = Some(expiry);
@@ -3868,8 +3937,15 @@ impl<P: Persistence + LocalBaseline> Domain<P> {
         // A held projection commit goes out at its bound on a quiet
         // domain too, and nothing arrives to say it is due (task-d86).
         let held_commit = self.backing.applier().store().projection_commit_due();
+        // An operator waiting for a session's end is answered from what
+        // the store shows next, or told that nothing was confirmed.
+        let retirements = self
+            .retirements
+            .as_ref()
+            .and_then(crate::retire::Retirements::next_deadline);
         [
             expiry,
+            retirements,
             parked,
             reoffer,
             redial,
@@ -4298,6 +4374,23 @@ impl<P: Persistence + LocalBaseline> Domain<P> {
             let frames = expiry.due(voter.node().applier().store(), applied);
             for frame in frames {
                 out.absorb(voter.propose_service(&frame)?);
+            }
+        }
+        // A session an operator asked to end is ordered the same way, and
+        // the operator is answered once this store shows it.
+        if let Some(retirements) = self.retirements.as_mut() {
+            if voter.leads() {
+                let frames = {
+                    let store = voter.node().applier().store();
+                    retirements.due(std::time::Instant::now(), |session| {
+                        crate::retire::standing(store, session)
+                    })
+                };
+                for frame in frames {
+                    out.absorb(voter.propose_service(&frame)?);
+                }
+            } else {
+                retirements.stand_down();
             }
         }
         let provenance = voter.provenance();
@@ -7003,6 +7096,46 @@ fn state_digest_text(root: &coord_checkpoint::StateRoot) -> String {
         root.boundary.lease_authority.get(),
         root.rows,
     )
+}
+
+/// The most sessions one answer lists.
+const SESSIONS_LISTED: usize = 1_000;
+
+/// `session list`'s answer: the active sessions as `store` has them, and
+/// `more <after>` when there are more than one answer holds.
+fn session_list_text<P: Persistence>(
+    store: &P,
+    after: Option<coord_types::ids::SessionId>,
+) -> String {
+    use std::fmt::Write as _;
+
+    let Ok(gated) = store.reader().snapshot() else {
+        return "refused: this voter's store cannot be read\n".to_owned();
+    };
+    let page = coord_storage::views::active_sessions_page(gated.view(), after, SESSIONS_LISTED);
+    let page = match page {
+        Ok(page) => page,
+        Err(e) => return format!("refused: this voter's store cannot be read: {e:?}\n"),
+    };
+    let mut out = String::from("ok\n");
+    for (id, record) in page.sessions {
+        let principal: String = record
+            .principal
+            .0
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        let _ = writeln!(
+            out,
+            "session {} principal {principal} expires {}",
+            crate::retire::hex(&id),
+            record.expires_at
+        );
+    }
+    if let Some(after) = page.next {
+        let _ = writeln!(out, "more {}", crate::retire::hex(&after));
+    }
+    out
 }
 
 /// `coordctl feature status`'s text.
@@ -11362,7 +11495,7 @@ unserved_order_above=25 unserved_no_snapshot=26 unserved_first_row=27";
                     );
                     assert_eq!(
                         close.reason.as_ref(),
-                        coord_transport::BIND_REFUSED.as_bytes()
+                        coord_transport::BIND_UNAVAILABLE.as_bytes()
                     );
                 }
                 other => panic!("not closed by the application: {other:?}"),

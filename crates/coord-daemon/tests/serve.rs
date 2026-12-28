@@ -55,8 +55,9 @@ fn a_binding_is_acknowledged_and_its_stream_ends() {
 /// All of them close as `Rejected` and say no more. Whether a token was
 /// wrong, absent or merely late is not something an unbound caller is
 /// entitled to distinguish, and the reason crosses the wire. The one
-/// other reason, "bind unavailable", is a stale node's, given before it
-/// read the token (#320 follow-up): it says nothing about the token.
+/// other reason, "bind unavailable", tells the caller to keep its token:
+/// a stale node gives it before it reads the token (#320 follow-up), and
+/// a fresh one for a good token whose session isn't decided yet.
 #[test]
 fn a_connection_without_a_live_binding_stops_being_served() {
     for (ingress, reason) in [
@@ -72,6 +73,15 @@ fn a_connection_without_a_live_binding_stops_being_served() {
         // read the credential (#320 follow-up), so it can say so without
         // saying anything about the token: the caller keeps it.
         (Ingress::Rejected(BindError::Stale), "bind unavailable"),
+        (
+            Ingress::Rejected(BindError::Unavailable),
+            "bind unavailable",
+        ),
+        (
+            Ingress::Rejected(BindError::SessionDisagrees),
+            "bind refused",
+        ),
+        (Ingress::Rejected(BindError::NotEstablished), "bind refused"),
     ] {
         let decided = step(ingress, Some(key(1)));
         assert_eq!(

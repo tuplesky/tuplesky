@@ -1,0 +1,409 @@
+# The tests that a proof replaced (task-d143, TIP-0002 Section 6.5). A test is
+# taken out only with an entry here, and `check_proofs.py retired` reads them.
+#
+# Each entry is some tests of one file: `properties` are TIP-0002's (Section
+# 4.1) that they bear on, `proof` the theorems and the contracts that cover
+# them, `premises` what those take as given and who gives it, and `remains` the
+# tests that still check the premises, or what no proof covers. Of each test,
+# `checked` is what it asked, and `control` a mutant of `proofs.toml` that the
+# test failed on and that the proof must reject, as the proof job checks for
+# every mutant there.
+#
+# How the tests were chosen: each change that a tool could make to the code of
+# coord-core, coord-journal-api and coord-consensus (operators, conditions,
+# constants, statements left out) was run against each test. A test stays if it
+# is the only one to notice a change that Verus accepts. It also stays if it
+# checks what README.md lists as not covered: cost, progress, encodings, order
+# of retirement. And where a contract allows a refusal without saying when, as
+# `handoff::resume`'s does, tests that stay get each success it can return.
+#
+# The release they ran beside the proofs for (Section 6.5) is v0.1.0-alpha.2
+# (57c51187, Dec 28). The proofs of task-d140 (#460, #461) and task-d142 (#462,
+# #463) were on main by Dec 26, and the weekly sweep of Dec 27 (run
+# 52101487488, at 0964f944, which has all of them) passed, as did CI on main
+# from then to the release.
+#
+# `proof` and `remains` name a function by its file and its path in it: the
+# type or the module it is in, then its name.
+
+[[retired]]
+file = "crates/coord-core/tests/barriers.rs"
+properties = ["S3"]
+proof = [
+    "crates/coord-core/src/outbox.rs::Outbox::release",
+    "crates/coord-core/src/outbox/proof.rs::Outbox::walked",
+    "crates/coord-core/src/outbox/proof.rs::walk_is_one",
+    "crates/coord-core/src/outbox/proof.rs::failed_then_durable",
+]
+premises = "The caller reports each barrier's completion and the journal's cut as they happened, with this boot's identity. The journal's tests and the kept tests on boots and restarts check that."
+remains = [
+    "crates/coord-core/tests/barriers.rs::wrong_boot_completion_never_authorizes",
+    "crates/coord-consensus/tests/ballot.rs::promise_reply_waits_for_the_row_and_every_batch_before_the_cut",
+    "crates/coord-consensus/tests/ballot.rs::a_same_boot_election_fences_obsolete_vote_callbacks",
+]
+tests = [
+    { name = "two_barrier_effect_cannot_release_after_one", checked = "a send that requires two barriers waits for both", control = "barriers-unchecked" },
+    { name = "release_requires_the_context_journal_sequence", checked = "a send waits until the journal is durable through the sequence it names", control = "cut-unchecked" },
+    { name = "duplicate_and_failed_completions", checked = "a completion that comes twice releases once, and a failure refuses the send, also when the barrier is reported durable later", control = "failed-barrier-sent" },
+    { name = "obsolete_ballot_completion_updates_bookkeeping_but_never_authorizes", checked = "a barrier of an obsolete ballot is recorded as durable, and its send is dropped", control = "obsolete-ballot-sent" },
+]
+
+[[retired]]
+file = "crates/coord-core/tests/barriers.rs"
+properties = ["S7"]
+proof = ["crates/coord-core/src/capability.rs::EstablishedResult::establish"]
+premises = "The evidence is true, which is the learner's to prove."
+remains = ["crates/coord-core/tests/barriers.rs::established_result_deserialization_revalidates"]
+tests = [
+    { name = "established_result_requires_consistent_evidence", checked = "a result is established only from evidence of one command, at one position, whose closure names each predecessor once", control = "closure-repeats" },
+]
+
+[[retired]]
+file = "crates/coord-core/src/outbox.rs"
+properties = ["S3"]
+proof = [
+    "crates/coord-core/src/outbox.rs::Outbox::is_durable",
+    "crates/coord-core/src/outbox.rs::Outbox::observe",
+    "crates/coord-core/src/outbox/proof.rs::seen_after",
+]
+premises = "None beside those of the release: the set of durable barriers is a ghost of the calls themselves."
+remains = ["crates/coord-core/src/outbox.rs::tests::durable_barriers_completed_in_order_are_not_kept_one_by_one"]
+tests = [
+    { name = "the_durable_floors_answer_as_the_set_of_every_durable_barrier", checked = "the floor of each lane and what is kept above it answer as a set of every durable barrier does, in random runs", control = "failed-under-floor-is-durable" },
+]
+
+[[retired]]
+file = "crates/coord-journal-api/src/head.rs"
+properties = ["S3"]
+proof = [
+    "crates/coord-journal-api/src/head.rs::StreamHead::reserve",
+    "crates/coord-journal-api/src/head.rs::StreamHead::fail_definite",
+    "crates/coord-journal-api/src/head.rs::StreamHead::reconcile",
+    "crates/coord-journal-api/src/head/proof.rs::theorem_durable_is_not_reserved_again",
+]
+premises = "An append reported as failed for certain left nothing behind, and `reconcile` is given the head that is on disk. Both are the journal's to give."
+remains = ["crates/coord-journal-api/src/head.rs::tests::a_completion_after_reconcile_settled_its_batch_is_refused"]
+tests = [
+    { name = "one_outstanding_batch_per_stream", checked = "a stream reserves nothing while a batch is outstanding, and completes only that one", control = "head-two-batches" },
+    { name = "definite_failure_releases_without_advancing", checked = "after an append that failed for certain, its sequences are reserved again", control = "head-pending-after-a-failure" },
+    { name = "indeterminate_failure_blocks_until_reconciled", checked = "after an append whose outcome is unknown, nothing is reserved until the head is reconciled, at one end of the batch or the other", control = "head-reserved-while-uncertain" },
+    { name = "sequences_never_wrap", checked = "a batch past the last sequence is refused", control = "head-sequence-wraps" },
+]
+
+[[retired]]
+file = "crates/coord-journal-api/src/frontier.rs"
+properties = ["S3", "S8"]
+proof = [
+    "crates/coord-journal-api/src/frontier/proof.rs::theorem_in_order",
+    "crates/coord-journal-api/src/frontier/proof.rs::theorem_none_goes_back",
+]
+premises = "The journal and the store advance each frontier only to what they hold."
+remains = ["crates/coord-journal-api/src/frontier.rs::tests::applied_frontier_maps_one_to_one_to_store_seq"]
+tests = [
+    { name = "frontiers_keep_c_le_m_le_j", checked = "checkpointed is at most materialized, which is at most durable, and none goes back", control = "frontier-checkpoint-ahead" },
+]
+
+[[retired]]
+file = "crates/coord-consensus/tests/ballot.rs"
+properties = ["S3"]
+proof = [
+    "crates/coord-consensus/src/ballot.rs::BallotState::check_candidate",
+    "crates/coord-consensus/src/ballot.rs::BallotState::refuses_behind",
+    "crates/coord-consensus/src/ballot.rs::BallotState::mark_synced",
+    "crates/coord-consensus/src/ballot/proof.rs::theorem_admitted_is_above",
+    "crates/coord-consensus/src/ballot/proof.rs::theorem_promises_stand",
+]
+premises = "After a restart the replica is given the promise that its row holds. The rows and frames themselves are the codec's."
+remains = [
+    "crates/coord-consensus/tests/ballot.rs::promise_reply_waits_for_the_row_and_every_batch_before_the_cut",
+    "crates/coord-consensus/tests/ballot.rs::a_promise_is_not_repeated_below_one_in_flight",
+    "crates/coord-consensus/tests/ballot.rs::every_in_flight_promise_completes_independently",
+    "crates/coord-consensus/tests/ballot.rs::a_promise_durable_out_of_order_still_bounds_a_new_ballot",
+]
+tests = [
+    { name = "old_messages_cannot_lower_a_recovered_promise", checked = "a replica restarted from its promise refuses that ballot and those below it", control = "same-ballot-twice" },
+    { name = "wrong_configuration_identity_never_votes", checked = "a ballot of another configuration, and a replica that does not vote, promise nothing", control = "stranger-elected" },
+    { name = "a_ballot_refused_as_behind_fences_the_ballots_below_it", checked = "a ballot refused as behind is a bound for the next ones, as a promise is (task-d10)", control = "refusal-forgotten" },
+    { name = "the_synchronized_ballot_never_regresses_or_leaves_the_epoch", checked = "a delayed Sync does not lower the synchronized ballot", control = "sync-goes-back" },
+]
+
+[[retired]]
+file = "crates/coord-consensus/tests/ballot.rs"
+properties = ["S6"]
+proof = [
+    "crates/coord-consensus/src/ballot.rs::BallotState::seal_with",
+    "crates/coord-consensus/src/ballot.rs::BallotState::seal_row",
+    "crates/coord-consensus/src/ballot.rs::BallotState::on_storage",
+    "crates/coord-consensus/src/ballot/proof.rs::theorem_fenced_admits_nothing",
+    "crates/coord-consensus/src/ballot/proof.rs::theorem_promises_stand",
+]
+premises = "A seal's row is read back at a restart, and its encoding is the codec's."
+remains = [
+    "crates/coord-consensus/tests/ballot.rs::the_seal_report_waits_for_the_row_and_every_batch_before_the_cut",
+    "crates/coord-consensus/tests/ballot.rs::a_seal_retried_before_its_row_lands_is_the_same_seal",
+    "crates/coord-consensus/src/rows.rs::tests::a_proposal_a_seal_and_a_sync_come_back_as_they_were_written",
+    "crates/coord-storage/tests/journaled.rs::a_seal_is_recovered_from_its_row_and_the_cut_sees_it_before_the_projection",
+]
+tests = [
+    { name = "a_sealed_configuration_admits_no_ballot_and_a_restart_comes_back_sealed", checked = "a replica that sealed admits no ballot, before and after a restart", control = "ballot-past-a-seal" },
+    { name = "a_competing_initiator_does_not_get_a_second_seal", checked = "a replica that sealed for one transition repeats that seal and refuses another", control = "second-seal" },
+    { name = "a_failed_seal_row_leaves_the_replica_unsealed", checked = "where the seal's row fails, the replica is not sealed and says so", control = "seal-row-of-another-barrier" },
+    { name = "a_seal_binds_its_own_configuration_and_only_a_voter_writes_one", checked = "a seal for another epoch's transition, or at a replica that does not vote, is refused", control = "seal-of-another-configuration" },
+]
+
+[[retired]]
+file = "crates/coord-consensus/tests/ballot.rs"
+properties = ["S1"]
+proof = ["crates/coord-consensus/src/commands.rs::CommandTable::initialize_bounded"]
+premises = "The command is not history already: the leader and the follower ask before they start one."
+remains = [
+    "crates/coord-consensus/tests/graph.rs::backpressure_refuses_new_work_without_deleting_unresolved_acceptance",
+    "crates/coord-consensus/tests/protocol_sim.rs::row_1_fill_capacity_and_fail_the_leader",
+]
+tests = [
+    { name = "initialization_publishes_atomically_and_placeholders_are_invisible", checked = "a command is there with its payload, dependencies and keys at once, a second payload does not replace the first, and a placeholder is not reported as a record", control = "table-payload-replaced" },
+]
+
+[[retired]]
+file = "crates/coord-consensus/tests/floor.rs"
+properties = ["S6"]
+proof = [
+    "crates/coord-consensus/src/floor/proof.rs::theorem_one_floor",
+    "crates/coord-consensus/src/floor/proof.rs::theorem_discovery_reaches_every_floor",
+    "crates/coord-consensus/src/floor/proof.rs::theorem_history",
+    "crates/coord-consensus/src/floor.rs::ActivatedFloor::admits_voter",
+    "crates/coord-consensus/src/floor.rs::Discovered::certified",
+]
+premises = "A voter's readiness is durable before it is sent, a restarted voter begins from the one it wrote, and a recovery has a majority's answers before it calls `discover`. The daemon gives the first two and coord-checkpoint the third."
+remains = [
+    "crates/coord-consensus/tests/floor.rs::a_permanently_absent_voter_does_not_stop_the_floor",
+    "crates/coord-daemon/tests/floor.rs::a_restarted_voter_reads_back_its_promise_and_its_floor",
+    "crates/coord-daemon/tests/floor.rs::an_own_promise_whose_batch_failed_counts_for_nothing",
+    "crates/coord-checkpoint/tests/trim.rs::a_recovery_honours_the_highest_floor_a_majority_reports_and_refuses_a_narrower_read",
+]
+tests = [
+    { name = "every_world_of_the_floor_protocol_holds_the_four_properties", checked = "one floor at a position, never below one certified, found by every majority, in each world of three to five voters", control = "floor-two-subjects" },
+    { name = "removing_a_rule_produces_the_counterexample_it_exists_for", checked = "three rules of the floor, each taken out of a model of it, now taken out of the code", control = "floor-admits-below" },
+    { name = "a_floor_binds_its_own_configuration_and_fences_what_it_covers", checked = "readiness counts for its own epoch and voters, and what is at or below a floor held is refused", control = "floor-ready-without-a-vote" },
+    { name = "a_majority_read_binds_the_position_even_when_it_cannot_name_the_image", checked = "a majority's answers give the position, and name an image only with a majority ready for it", control = "floor-identified-by-few" },
+]
+
+[[retired]]
+file = "crates/coord-consensus/tests/handoff.rs"
+properties = ["S6"]
+proof = [
+    "crates/coord-consensus/src/handoff/proof.rs::theorem_seal_or_cancel",
+    "crates/coord-consensus/src/handoff/proof.rs::theorem_one_seal",
+    "crates/coord-consensus/src/handoff/proof.rs::theorem_one_terminal",
+    "crates/coord-consensus/src/handoff/proof.rs::theorem_one_stage",
+    "crates/coord-consensus/src/handoff/proof.rs::theorem_history",
+    "crates/coord-consensus/src/handoff.rs::activate",
+]
+premises = "An old voter's stance, its refusals and its terminal report are durable before they are sent, and are read back whole. Nothing in the workspace writes them yet. `resume` and `activate` may refuse where the proof is silent, so that a coordinator gets a stage for each kind of evidence is for the tests that remain."
+remains = [
+    "crates/coord-consensus/tests/handoff.rs::accumulating_evidence_never_moves_the_stage_backwards",
+    "crates/coord-consensus/tests/handoff.rs::a_single_fence_refuses_a_cancellation",
+    "crates/coord-consensus/tests/handoff.rs::a_transition_refused_or_not_authorized_resumes_at_stable",
+    "crates/coord-consensus/tests/handoff.rs::a_sealed_voter_finishes_the_transition_it_sealed",
+    "crates/coord-checkpoint/tests/handoff.rs::a_majority_of_sealed_voters_agreeing_is_the_certificate",
+    "crates/coord-checkpoint/tests/handoff.rs::a_certificate_is_proved_only_by_voters_that_sealed",
+    "crates/coord-checkpoint/tests/handoff.rs::a_majority_of_the_successor_activates_and_a_minority_does_not",
+    "crates/coord-checkpoint/tests/handoff.rs::every_phase_of_the_handoff_resumes_from_the_rows_and_reuses_its_decisions",
+    "crates/coord-checkpoint/tests/handoff.rs::one_absent_old_voter_does_not_stop_the_handoff",
+]
+tests = [
+    { name = "every_world_of_the_handoff_resumes_from_evidence_and_never_clears_a_fence", checked = "from every set of records, a coordinator resumes at the stage they justify, and no fence is cleared", control = "handoff-fence-cleared" },
+    { name = "removing_a_handoff_rule_produces_the_counterexample_it_exists_for", checked = "five rules of the handoff, each taken out of a model of it, now taken out of the code", control = "handoff-mixed-roots" },
+    { name = "a_certificate_counts_only_the_configuration_the_transition_names", checked = "a certificate counts the voters of the configuration it is of, and of no other", control = "handoff-another-successor" },
+    { name = "a_cancelled_transition_is_not_resurrected_by_a_late_seal", checked = "a voter that refused a transition refuses its late seal, also after another one", control = "handoff-tombstone-dropped" },
+    { name = "a_terminal_report_is_made_once_and_only_after_the_voters_seal", checked = "a voter reports one terminal root, and only once it sealed", control = "handoff-second-report" },
+]
+
+[[retired]]
+file = "crates/coord-consensus/tests/graph.rs"
+properties = ["S4"]
+proof = [
+    "crates/coord-consensus/src/graph.rs::PathLog::append",
+    "crates/coord-consensus/src/graph.rs::PathLog::sync",
+    "crates/coord-consensus/src/graph.rs::PathLog::remove",
+    "crates/coord-consensus/src/graph.rs::Position::is_above",
+    "crates/coord-consensus/src/graph/proof.rs::theorem_path_is_evidence",
+    "crates/coord-consensus/src/graph/proof.rs::theorem_synchronized_head",
+    "crates/coord-consensus/src/commands.rs::CommandTable::follow_keys",
+    "crates/coord-consensus/src/commands.rs::CommandTable::record_leader_path",
+]
+premises = "BLAKE3 has no collisions. Every command names the one conservative key."
+remains = [
+    "crates/coord-consensus/tests/graph.rs::direct_set_equality_differs_from_full_path_evidence",
+    "crates/coord-consensus/tests/graph.rs::an_orphan_is_set_aside_at_the_first_synchronization_past_it",
+    "crates/coord-consensus/tests/graph.rs::a_command_retired_while_pending_is_set_aside",
+    "crates/coord-consensus/tests/graph.rs::a_leaders_own_log_keeps_no_suffix",
+    "crates/coord-consensus/tests/graph.rs::a_released_set_aside_command_leaves_the_counts",
+]
+tests = [
+    { name = "leader_synchronization_aligns_follower_paths", checked = "a follower that took commands in another order has the leader's path once it is synchronized", control = "table-leader-path-held-synced" },
+    { name = "a_command_left_behind_a_synchronization_is_set_aside", checked = "a command that a synchronization passed over is out of the head", control = "passed-over-not-kept" },
+    { name = "a_command_installed_decided_is_not_appended", checked = "a command that arrives decided is not in the pending log (task-d67)", control = "table-installed-in-the-log" },
+    { name = "positions_are_ballot_scoped", checked = "a position of a later ballot is above every one of an earlier ballot (task-d68)", control = "numbers-across-ballots" },
+    { name = "a_leaders_path_follows_the_tails_it_anchors_after", checked = "a new leader's paths begin at a digest of the recovered tails, so they differ from those of a replica that has other tails", control = "table-anchor-keeps-one-tail" },
+    { name = "applied_synchronizations_are_not_taken_for_early_evidence", checked = "a synchronization that came before its command is held and applied once", control = "held-order-dropped" },
+    { name = "a_released_command_leaves_the_path_log", checked = "after a release the next command's path is that of a replica that never held the released one (task-d24)", control = "released-in-head" },
+]
+
+[[retired]]
+file = "crates/coord-consensus/tests/graph.rs"
+properties = ["S1"]
+proof = [
+    "crates/coord-consensus/src/commands.rs::CommandTable::release",
+    "crates/coord-consensus/src/commands.rs::KeyState::release",
+    "crates/coord-consensus/src/commands.rs::CommandTable::anchor",
+    "crates/coord-consensus/src/commands.rs::CommandTable::reclaim",
+    "crates/coord-consensus/src/commands.rs::CommandTable::full_after_reclaim",
+    "crates/coord-consensus/src/commands.rs::CommandTable::phase_of",
+    "crates/coord-consensus/src/commands/proof.rs::theorem_decided_stays_decided",
+    "crates/coord-consensus/src/commands/proof.rs::theorem_next_on_a_key_depends_on_the_last",
+    "crates/coord-consensus/src/commands/proof.rs::theorem_ready_is_exact",
+]
+premises = "The table's maps are maps. A command that is history is not started again, and a command's keys are distinct, both of which its callers owe (`trust.toml`)."
+remains = [
+    "crates/coord-consensus/tests/graph.rs::a_hot_key_keeps_working_after_its_executed_predecessor_is_retired",
+    "crates/coord-consensus/tests/graph.rs::a_reclaim_retires_in_the_order_commands_executed",
+    "crates/coord-consensus/tests/graph.rs::backpressure_refuses_new_work_without_deleting_unresolved_acceptance",
+    "crates/coord-consensus/tests/protocol_sim.rs::row_1_fill_capacity_and_fail_the_leader",
+]
+tests = [
+    { name = "duplicate_and_reordered_messages_converge", checked = "messages that come twice or in another order leave the same table", control = "table-initialize-not-the-tail" },
+    { name = "a_dependency_retired_before_its_proposal_arrives_is_still_executed", checked = "a command that waits on one retired here is not held up by it", control = "table-retired-unknown" },
+    { name = "a_full_table_reclaims_what_it_executed_and_nothing_else", checked = "a full table makes room of what executed, and of nothing else", control = "table-refuses-before-reclaim" },
+    { name = "the_command_after_a_reclaim_still_depends_on_the_last_one", checked = "a key's next command depends on the last one, also once that one is retired (#99)", control = "table-retire-drops-the-tail" },
+    { name = "a_keys_latest_tombstone_outlives_the_bound", checked = "the tombstone of a key's last command is kept however many retire after it (task-d06)", control = "table-bury-drops-a-tail" },
+    { name = "a_command_anchored_at_every_committed_tail_follows_the_last_one", checked = "a command that follows several recovered tails is the only tail afterwards", control = "table-initialize-not-the-tail" },
+    { name = "releasing_the_latest_command_hands_the_key_back_to_its_predecessor", checked = "after a release the next command depends on what the released one did, and nothing decided is released (task-d24)", control = "table-release-drops-the-chain" },
+]
+
+[[retired]]
+file = "crates/coord-consensus/tests/graph.rs"
+properties = ["S8"]
+proof = [
+    "crates/coord-consensus/src/commands.rs::CommandTable::retire",
+    "crates/coord-consensus/src/commands.rs::CommandTable::forgotten",
+    "crates/coord-consensus/src/commands/proof.rs::theorem_forgotten_is_durably_past",
+    "crates/coord-consensus/src/commands/proof.rs::theorem_decided_stays_decided",
+    "crates/coord-consensus/src/graph.rs::ClosureCursor::step",
+]
+premises = "The node tells the table the truth about which executions are durable, and a restart restores every executed command before one is retired."
+remains = [
+    "crates/coord-consensus/tests/graph.rs::history_on_distinct_keys_is_forgotten_past_the_window",
+    "crates/coord-consensus/tests/graph.rs::an_executions_closure_stops_at_what_already_executed",
+    "crates/coord-consensus/tests/graph.rs::closure_traversal_is_exact_and_incremental",
+    "crates/coord-consensus/src/commands.rs::tests::a_restored_execution_is_kept_until_later_ones_are_durable_once_replayed",
+]
+tests = [
+    { name = "an_executed_command_is_answered_for_long_after_its_tombstone_went", checked = "a command that executed here is known to have, long after its record and its tombstone went", control = "table-retire-leaves-no-history" },
+    { name = "a_command_retired_early_is_forgotten_only_a_table_of_executions_later", checked = "a command is forgotten only once it is out of the last retirements that the table keeps and as many others as the table has room for executed durably after it, whatever the order they retired in", control = "table-forgotten-recent" },
+    { name = "a_command_is_forgotten_only_once_its_execution_is_durable", checked = "a command whose execution is not durable is not forgotten", control = "table-forgotten-undurable" },
+    { name = "a_closure_stops_at_history_older_than_the_tombstones", checked = "a closure stops at a command that executed before the tombstones began, and does not fail on it (#98)", control = "root-in-its-closure" },
+]
+
+[[retired]]
+file = "crates/coord-consensus/tests/nothing.rs"
+properties = ["S5"]
+proof = [
+    "crates/coord-consensus/src/commands.rs::CommandTable::decided_nothing",
+    "crates/coord-consensus/src/commands.rs::CommandTable::retire",
+]
+premises = "The caller asks the table before it answers a submission."
+remains = [
+    "crates/coord-consensus/tests/nothing.rs::a_carried_nothing_is_checked_against_the_candidates_executions",
+]
+tests = [
+    { name = "a_nothing_is_decided_from_commit_on_and_its_tombstone_outlives_the_record", checked = "a nothing counts as decided from COMMIT on, also once it is retired, and an accepted one does not", control = "table-retired-nothing-lost" },
+]
+
+[[retired]]
+file = "crates/coord-consensus/tests/nothing_rule.rs"
+properties = ["S2"]
+proof = [
+    "crates/coord-consensus/src/recovery.rs::select_counted",
+    "crates/coord-consensus/src/recovery/selection.rs::selected",
+    "crates/coord-consensus/src/recovery/selection.rs::theorem_a_slow_decision_survives",
+]
+premises = "The reports say what the voters hold (`H(reports)`), which the system proof has of every history of its model and the simulator asks of every selection."
+remains = [
+    "crates/coord-consensus/tests/nothing_rule.rs::an_execution_at_the_candidate_keeps_the_rule_off_in_the_payload_and_behind_shapes",
+    "crates/coord-consensus/tests/nothing_rule.rs::an_acceptance_whose_payload_no_report_holds_is_decided_as_nothing",
+    "crates/coord-consensus/tests/nothing_rule.rs::an_unheld_acceptance_below_the_source_no_entry_waits_on_is_left_out",
+    "crates/coord-consensus/tests/protocol_sim.rs::row_9_repeated_interrupted_elections",
+]
+tests = [
+    { name = "a_nothing_at_the_source_is_carried_and_one_below_it_is_reproposed", checked = "an acceptance of a nothing is carried from the source ballot and from no lower one", control = "selection-takes-an-acceptance-below" },
+    { name = "the_candidates_executions_keep_the_rule_off_or_are_read_first", checked = "a command that the candidate executed is not decided as nothing, nor proposed again without its row", control = "selection-proposes-the-rowless-again" },
+]
+
+[[retired]]
+file = "crates/coord-consensus/src/recovery.rs"
+properties = ["S2"]
+proof = [
+    "crates/coord-consensus/src/recovery.rs::decide_nothing",
+    "crates/coord-consensus/src/recovery.rs::waited_on",
+    "crates/coord-consensus/src/recovery/selection.rs::may_be_nothing",
+    "crates/coord-consensus/src/recovery/order/proof.rs::left_by_order",
+    "crates/coord-consensus/src/recovery/fast.rs::theorem_a_fast_decision_survives",
+]
+premises = "`FastDecision::recorded` and `in_order`, which the system proof has of every history of its model. The simulator and `model.rs` ask both of every selection they make."
+remains = [
+    "crates/coord-consensus/src/recovery.rs::tests::known_gap_a_fast_candidate_behind_a_dependency_no_report_holds_is_reproposed",
+    "crates/coord-consensus/src/recovery.rs::tests::known_gap_under_the_rule_decides_nothing_and_counts_the_selection_kept_off",
+    "crates/coord-consensus/src/recovery.rs::tests::a_gap_that_would_leave_two_conflicting_entries_unordered_keeps_the_rule_off",
+    "crates/coord-consensus/src/recovery.rs::tests::the_rule_changes_no_drop_of_the_order_check",
+    "crates/coord-consensus/src/recovery.rs::tests::a_drop_behind_an_unreported_command_keeps_the_rule_off_in_every_shape",
+]
+tests = [
+    { name = "an_entry_at_commit_or_executed_is_never_decided_as_nothing", checked = "an entry at COMMIT is not decided as nothing, whatever the reports hold of its payload", control = "nothing-for-a-commit" },
+    { name = "a_dependency_of_a_commit_entry_is_never_decided_as_nothing", checked = "nor is a command that such an entry waits on", control = "nothing-for-a-commits-gap" },
+    { name = "a_fast_decision_after_an_acceptance_is_kept_under_the_rule", checked = "a fast decision after an acceptance is kept where the rule decides a dependency of the acceptance as nothing (task-d123)", control = "nothing-waits-on-accepted" },
+    { name = "a_fast_candidate_behind_a_dependency_its_member_never_held_is_kept", checked = "a candidate is kept behind a command proposed again that its member never held", control = "order-beside-what-is-before" },
+    { name = "a_fast_candidate_behind_a_dependency_only_the_candidate_decided_is_reproposed", checked = "a candidate behind a command that only the new leader decided is proposed again, where it could not have been decided", control = "order-an-entry-awaited" },
+    { name = "a_fast_candidate_behind_a_dependency_the_candidate_executed_after_a_is_kept", checked = "and it is kept where the new leader's own executions put it after the other", control = "order-executed-backwards" },
+    { name = "a_candidate_beside_an_adopted_command_that_follows_the_same_unheld_dependency_is_reproposed", checked = "a candidate is proposed again where a command adopted beside it follows the same command that no report holds", control = "order-conflict-over-other-keys" },
+]
+
+[[retired]]
+file = "crates/coord-consensus/src/commands.rs"
+properties = ["S1"]
+proof = [
+    "crates/coord-consensus/src/commands.rs::CommandTable::restore_executed",
+    "crates/coord-consensus/src/commands.rs::CommandTable::commit",
+    "crates/coord-consensus/src/commands.rs::CommandTable::first_unexecuted",
+    "crates/coord-consensus/src/commands/proof.rs::theorem_ready_is_exact",
+]
+premises = "Whoever restores a table gives it rows that hold no executed command without a payload, and calls `restore_executed` for every executed one."
+remains = [
+    "crates/coord-consensus/src/commands.rs::tests::a_placeholder_past_start_restored_as_executed_is_history",
+    "crates/coord-consensus/src/commands.rs::tests::a_payload_reaching_a_restored_accept_starts_it_again",
+    "crates/coord-consensus/src/commands.rs::tests::the_dependency_a_record_waits_on_wakes_it",
+]
+tests = [
+    { name = "a_placeholder_restored_as_executed_is_history", checked = "a placeholder whose command executed here is history, and holds nothing up (#303)", control = "table-restored-execution-hidden" },
+    { name = "a_commit_is_ready_with_its_dependencies_executed", checked = "a committed command is ready once its dependencies executed, and not before", control = "table-ready-behind-a-dependency" },
+    { name = "a_payload_reaching_a_restored_commit_starts_it_again", checked = "a command restored at COMMIT without its payload is ready only once it is committed again with one", control = "table-commit-not-examined" },
+]
+
+[[retired]]
+file = "crates/coord-consensus/src/summary.rs"
+properties = ["S2"]
+proof = [
+    "crates/coord-consensus/src/summary.rs::LedgerSlab::remove_at",
+    "crates/coord-consensus/src/summary.rs::LedgerSlab::apply_durable",
+    "crates/coord-consensus/src/summary/pages.rs::ReportAssembler::take",
+    "crates/coord-consensus/src/summary/pages/proof.rs::ReportAssembler::theorem_the_report_cut_is_the_one_assembled",
+]
+premises = "The ledger's index is a map. A page's digest names its content."
+remains = [
+    "crates/coord-consensus/src/summary.rs::tests::the_digests_bind_the_store",
+    "crates/coord-consensus/src/summary.rs::tests::a_ledger_that_grows_is_swept_at_a_bounded_cost_per_record",
+]
+tests = [
+    { name = "the_ledger_slab_answers_as_the_two_maps_did_and_stays_dense", checked = "the slab and its index answer as two ordered maps do, in random runs (task-d128)", control = "ledger-slab-moved-slot-lost" },
+    { name = "pages_of_one_report_from_two_stores_are_inconsistent", checked = "pages of one report that name two stores are refused", control = "report-page-of-another-store" },
+]

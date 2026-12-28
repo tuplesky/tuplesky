@@ -239,9 +239,14 @@ pub enum BindError {
     /// immutable and its retirement permanent, so this binding admits
     /// nothing.
     SessionDisagrees,
-    /// Replicated policy could not be read, or the establishment this
-    /// binding needed did not happen. Nothing is bound; the caller may
-    /// present the credential again.
+    /// The domain decided this credential's establishment and created no
+    /// session: its trust rule is disabled or has moved on, or the command
+    /// was refused. Presenting the credential again gets the same answer.
+    NotEstablished,
+    /// Whether the session exists is not known yet: replicated policy
+    /// could not be read, or its establishment is still undecided. The
+    /// credential verified and nothing is bound; the caller keeps it and
+    /// presents it again.
     Unavailable,
     /// This node's policy may be behind the domain's (#312, #320), so it
     /// binds nothing now. The node said so before it read the credential,

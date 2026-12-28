@@ -27,6 +27,8 @@ impl Feature {
             Feature::BatchedRoundPrepared => 11,
             Feature::DecidedNothing => 12,
             Feature::DecidedNothingPrepared => 13,
+            Feature::SessionRetirement => 14,
+            Feature::SessionRetirementPrepared => 15,
         }
     }
 }
@@ -46,6 +48,8 @@ pub open spec fn every_feature() -> Seq<Feature> {
         Feature::BatchedRoundPrepared,
         Feature::DecidedNothing,
         Feature::DecidedNothingPrepared,
+        Feature::SessionRetirement,
+        Feature::SessionRetirementPrepared,
     ]
 }
 

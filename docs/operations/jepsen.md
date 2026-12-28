@@ -54,6 +54,7 @@ It prints `{"ready": true, ...}` once bound (or `{"ready": false,
 | `{"f": "group-list", "key": K}` | `{"revision": R, "items": [[M, V, MOD], ...]}`, in one snapshot |
 | `{"f": "group-watch", "key": K, "value": {"from": R, "ms": MS}}` | `{"from": R, "through": R, "batches": [[R, [[M, V], ...]], ...], "closed": WHY}`, after `MS` milliseconds or when the watch ends |
 | `{"f": "compact", "value": R}` | `R` |
+| `{"f": "session-id", "key": K}` | the identity of the session that `K` names, as `coordctl session revoke` takes it |
 
 A key names one lease, whose identity comes from the prefix and the key. A
 lease operation that finds no lease, because it ended or was never granted,
@@ -64,6 +65,15 @@ reports each whole revision's changes in the order they came, the revision
 it is complete through, and why it ended early: the close's reason, `lost`
 for a connection that broke, `violation: ...` for a message a watch may not
 send, or `null` when its time was up.
+
+Any request may have `"session": {"key": K, "issued": T, "lifetime": S}`. It
+then runs in the session that `K` names instead of the shim's own, on a
+credential issued at `T` (Unix seconds) for `S` seconds. Every shim makes the
+same credential of the same three, so several processes can use one session,
+each on its own voter. When the session can't be bound within 3 s the answer
+is `fail` with `session-not-open: ` and the reason. `bind refused` means that
+the session or its credential has ended, and `bind unavailable` that this
+voter can't tell yet.
 
 Every answer is `{"type": "ok" | "fail" | "info", ...}`, with the request's
 `"id"` echoed. Keys and values are any JSON; a key is stored as the prefix
@@ -448,7 +458,8 @@ Every run, with or without `features`, checks what the voters start with
 (jepsen.tuplesky's genesis check, task-d121). The domain's signed genesis
 names the replicated features active at every voter from its first boot.
 The harness's genesis names `early-proposal`, `release-at-execution`,
-`answer-on-release`, `batched-round` and `decided-nothing`; alpha-rc1's
+`answer-on-release`, `batched-round`, `decided-nothing` and
+`session-retirement`; alpha-rc1's
 named only `release-at-execution` and `decided-nothing`, and a build
 before task-d121 names none. Asking `features` to activate one the
 genesis already named is answered as already active, so a cell that
@@ -627,6 +638,37 @@ a connection that broke. `:largest` is the most events one watch gave.
 
 It doesn't cover a watch's previous values (`prev_kv`), single-key watches,
 or a policy change under a watch.
+
+`workload: session` (`jepsen.tuplesky.session`, task-d158) tests design
+Section 9.2: a session ends when an operator revokes it (task-d157) or its
+credential runs out. Each key is one session and the register it writes. Two
+clients on two voters share the session, with a credential of 10 s, 20 s or
+an hour. They use it for 5 to 15 s. Then one of them has it revoked with
+`coordctl session revoke` while the other goes on, or both go on until the
+credential has run out. Both keep asking for 8 s more, and once every fault
+has healed, all clients ask again. They read the registers through their
+own sessions too, so an effect shows even when the session was told that it
+was refused. The checker reports:
+
+| Error | What it means |
+| --- | --- |
+| `:after-revocation` | the session's write was acknowledged although it began after a revocation had completed, or its read more than 5 s after (`max_policy_staleness_millis`). A refusal that only a revocation explains shows that one with no answer had completed |
+| `:after-expiry` | an operation was acknowledged although its credential had run out when it began |
+| `:effect` | a read found a write that began after either end |
+| `:refused-early` | the session was refused as ended, with nobody having asked to revoke it and more than 5 s left on its credential |
+| `:unwritten`, `:stale` | a read found a value nobody wrote, or missed a write that its answer or an earlier read had shown |
+
+The 5 s of `:refused-early` is the error that a voter allows its own clock: a
+credential that may have run out has. Clients date the credentials and judge
+their ends by the control node's clock, with a second to spare. The result is
+`:unknown` when some register had no final read, or when no session was seen
+refused after a revocation, or none after an expiry.
+`:longest-after-revocation` is the longest that a revoked session still had
+a read answered, in seconds. The clients must be an even number, two for each
+session.
+
+It doesn't cover a session that rebinds with a newer credential, a change of
+policy, or a clock that is wrong: the containers share one clock.
 
 #### The qualification manifest
 

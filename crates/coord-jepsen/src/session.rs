@@ -26,6 +26,7 @@
 use std::net::SocketAddr;
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
 use coord_harness::domain::Provisioned;
@@ -295,6 +296,11 @@ async fn resolve(address: &str, by: Instant) -> Result<SocketAddr, OpenError> {
     .ok_or_else(|| OpenError(format!("`{address}` resolves to nothing")))
 }
 
+/// Sessions this process has opened. Each counts its requests from one, so
+/// each is a client instance of its own, also when it opens a session that
+/// this process had open before.
+static OPENED: AtomicU32 = AtomicU32::new(0);
+
 impl Session {
     /// Dial voter `voter` (zero-based) of the domain provisioned in `dir`
     /// and bind a fresh session on it. `instance` distinguishes this
@@ -321,6 +327,22 @@ impl Session {
     pub async fn open_minted(
         provisioned: &Provisioned,
         minter: &Minter,
+        voter: usize,
+        instance: u16,
+        timing: Timing,
+    ) -> Result<Session, OpenError> {
+        let (token, session) = minter
+            .mint_token()
+            .ok_or_else(|| OpenError("the harness could not sign a token".into()))?;
+        let session = SessionId(session);
+        Session::open_with(provisioned, token, session, voter, instance, timing).await
+    }
+
+    /// [`Session::open_minted`], with the credential `token` of `session`.
+    pub async fn open_with(
+        provisioned: &Provisioned,
+        token: String,
+        session: SessionId,
         voter: usize,
         instance: u16,
         timing: Timing,
@@ -383,20 +405,13 @@ impl Session {
         )
         .map_err(|e| material("endpoint", e))?;
 
-        let (token, session) = minter
-            .mint_token()
-            .ok_or_else(|| OpenError("the harness could not sign a token".into()))?;
         let mut instance_id = [0u8; 16];
         instance_id[..2].copy_from_slice(&instance.to_be_bytes());
-        instance_id[2..].copy_from_slice(&session[..14]);
+        instance_id[2..6].copy_from_slice(&OPENED.fetch_add(1, Ordering::Relaxed).to_be_bytes());
+        instance_id[6..].copy_from_slice(&session.0[..10]);
         let client = Client::new(
             coord_sdk::ClientConfig::default(),
-            coord_sdk::ClientInstance::new(
-                cluster,
-                domain,
-                SessionId(session),
-                ClientInstanceId(instance_id),
-            ),
+            coord_sdk::ClientInstance::new(cluster, domain, session, ClientInstanceId(instance_id)),
             StaticProvider::new(coord_sdk::Credential::new(token.into_bytes(), u64::MAX)),
         );
         let mut this = Session {
@@ -407,7 +422,7 @@ impl Session {
             timing,
             started: Instant::now(),
             namespace,
-            session: SessionId(session),
+            session,
             connects: 0,
             stats: Stats::default(),
             watches: 0,
@@ -415,15 +430,20 @@ impl Session {
         // A voter whose policy is not yet confirmed fresh refuses a bind
         // as unavailable (#320): "not yet", not "no". So the opening
         // dials and binds again, as a request's reconnect does, until
-        // its deadline.
+        // its deadline. A credential refused for itself won't bind later.
+        let mut why: Option<String> = None;
         loop {
             match this.connect(by).await {
                 Ok(()) => return Ok(this),
+                Err(e) if e.contains(coord_transport::BIND_REFUSED) => return Err(OpenError(e)),
                 Err(e) => {
                     let left = by.saturating_duration_since(Instant::now());
                     if left.is_zero() {
-                        return Err(OpenError(e));
+                        // The last attempt was cut short: the one before
+                        // says more.
+                        return Err(OpenError(why.unwrap_or(e)));
                     }
+                    why = Some(e);
                     tokio::time::sleep(Duration::from_millis(250).min(left)).await;
                 }
             }
@@ -527,6 +547,12 @@ impl Session {
         }
     }
 
+    /// Whether this session has a connection it is bound on, as far as its
+    /// last operation could tell.
+    pub const fn connected(&self) -> bool {
+        self.connection.is_some()
+    }
+
     /// Drop the current connection: the SDK re-queues what it had on it.
     fn lost(&mut self) {
         if let Some(connection) = self.connection.take() {
@@ -541,9 +567,9 @@ impl Session {
     /// Carry `request` to an answer: established, refused before
     /// submission, or unknown once the budget is spent.
     ///
-    /// An unknown outcome keeps its identity bound, so a later session
-    /// of the same instance could still resolve it; the caller reports
-    /// it `info`.
+    /// An unknown outcome keeps its identity bound, but no later session
+    /// is of the same instance to resolve it; the caller reports it
+    /// `info`.
     pub async fn execute(&mut self, request: &LogicalRequest) -> Answer {
         let deadline = self.deadline();
         self.carry(request, false, deadline).await

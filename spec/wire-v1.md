@@ -349,11 +349,13 @@ An API-class connection carries no session until its first frame after
 The frontend verifies the token locally against the STS's published keys
 under its clock health; a rejected binding closes the connection with
 code `2`. The reason tells a client whether to keep its token. "bind
-unavailable" is a node whose policy may be behind the domain's (#320):
-it refuses before it reads the token, so the reason says nothing about
-the token, and a client keeps it and binds again later or at another
-frontend. Every other refusal is "bind refused", and a client drops the
-token and exchanges for a new one. The close may follow an empty
+unavailable" is a node that can't decide now: its policy may be behind
+the domain's (#320), which it says before it reads the token, or the
+token verified and the domain hasn't decided its session yet, as while
+another connection is creating it (task-d161). A client keeps the token
+and binds again later or at another frontend. Every other refusal is
+"bind refused", and a client drops the token and exchanges for a new
+one. The close may follow an empty
 answer stream, so a client reads the connection's close as well as the
 stream. A later `Bind` on the same connection (rebind) must carry the
 same session: it refreshes validity, never identity or ceiling. Nothing
