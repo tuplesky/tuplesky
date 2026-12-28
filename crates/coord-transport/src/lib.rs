@@ -55,7 +55,8 @@ pub use config::{
 };
 pub use endpoint::{
     CloseCode, CloseReason, ConnectionId, Destination, Dialer, PathReading, Refused, RequestError,
-    Responder, SendError, TrafficReader, Transport, TransportError, TransportEvent, WakeHold,
+    Responder, SendError, Subscription, TrafficReader, Transport, TransportError, TransportEvent,
+    WakeHold,
 };
 pub use frames::{
     Admit, CAPABILITY_FRAMES_PER_STREAM, FrameError, KIND_PEER_EVIDENCE, MAX_FRAMES_PER_STREAM,
