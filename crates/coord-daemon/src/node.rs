@@ -175,6 +175,15 @@ impl Machine {
         }
     }
 
+    /// Commands this machine proposed from submissions since it began
+    /// leading (task-d170); a follower proposes none.
+    pub fn entered(&self) -> u64 {
+        match self {
+            Machine::Leader(l) => l.entered(),
+            Machine::Follower(_) => 0,
+        }
+    }
+
     /// Mark the command the next admitted request becomes as answered by
     /// its collector on the leader's release alone (task-d100, step A),
     /// once the machine derives it; see `Leader::mark_next_admitted`.

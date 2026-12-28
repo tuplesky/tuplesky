@@ -164,6 +164,9 @@ pub struct Voter<P: Persistence> {
     /// none of its business (Codex on #326). At boot this is `None`, so
     /// the Sync it synchronized to is learned again.
     learned_sync: Option<Ballot>,
+    /// The domain's admission rate, kept while this voter leads
+    /// (task-d170).
+    domain_rate: Option<crate::domain_rate::DomainRate>,
     /// The stores of Syncs this voter learned from their durable rows
     /// rather than from its synchronized selection, a superseded Sync's
     /// (Astra on #326's five-voter case, again on #327), kept until the
@@ -232,7 +235,22 @@ impl<P: Persistence> Voter<P> {
             held_peers: crate::peer_store::HeldFrames::default(),
             learned_sync: None,
             counted_unsettled: Vec::new(),
+            domain_rate: None,
         }
+    }
+
+    /// Bound the new commands this voter proposes while it leads to
+    /// `per_second` (task-d170): the domain's admission rate, which no
+    /// frontend's own bound sets for the domain as a whole. `None` is no
+    /// bound.
+    pub fn set_domain_rate(&mut self, per_second: Option<u32>) {
+        self.domain_rate = per_second.map(crate::domain_rate::DomainRate::new);
+    }
+
+    /// The domain's admission rate this voter keeps when it leads, if one
+    /// is set (task-d170).
+    pub const fn domain_rate(&self) -> Option<&crate::domain_rate::DomainRate> {
+        self.domain_rate.as_ref()
     }
 
     /// The identity this voter's evidence reaches a collector under.
@@ -893,6 +911,20 @@ impl<P: Persistence> Voter<P> {
         } else {
             command_of(&admitted.frame)
         };
+        // The domain's admission rate (task-d170): a leader with no token
+        // left drops a submission of a command its table doesn't know, as
+        // it drops one its full table has no room for, and the caller
+        // retries it. One it knows is answered as before.
+        let leads = self.node.machine().leads();
+        if let Some(rate) = self.domain_rate.as_mut().filter(|_| leads)
+            && !rate.allows(std::time::Instant::now())
+            && !command_of(&admitted.frame)
+                .is_some_and(|c| known_to(self.node.machine().table(), &c))
+        {
+            rate.refuse();
+            return Ok(Ok(Outbound::default()));
+        }
+        let entered_before = self.node.machine().entered();
         // A submission sent as answered on the release alone (task-d100,
         // step A) marks its command as the machine derives it, so the
         // proposal or acknowledgement this step leads to already knows
@@ -909,6 +941,9 @@ impl<P: Persistence> Voter<P> {
             self.node.mark_next_relayed();
         }
         let out = self.node.on_event(Event::Admitted(admitted), &self.ballot);
+        if let Some(rate) = self.domain_rate.as_mut() {
+            rate.take(self.node.machine().entered().saturating_sub(entered_before));
+        }
         let command = early.or_else(|| self.node.machine().admitted());
         #[cfg(debug_assertions)]
         debug_assert_eq!(command, expected, "the machine's command is the frame's");
@@ -1513,6 +1548,14 @@ impl<P: Persistence> Voter<P> {
     }
 }
 
+/// Whether `table` knows `command` as more than a placeholder: entered,
+/// retired, or decided as nothing (task-d170). A submission of it is a
+/// retry, or a relay's ask for evidence, that a leader answers without a
+/// new proposal, so the domain's admission rate lets it through.
+fn known_to(table: &coord_consensus::CommandTable, command: &CommandId) -> bool {
+    table.is_initialized(command) || table.retired(command) || table.decided_nothing(command)
+}
+
 /// The command a request frame is the submission of.
 ///
 /// Derived from the request's own identity, exactly as the machine
@@ -1609,5 +1652,33 @@ fn push_answer(out: &mut Outbound, origin: Origin, answer: &ReadAnswerV1) {
 fn push_freshness(out: &mut Outbound, origin: Origin, answer: &FreshnessAnswerV1) {
     if let Ok(frame) = freshness_answer_frame(answer) {
         out.reads.push((origin, frame));
+    }
+}
+
+#[cfg(test)]
+mod domain_rate_tests {
+    use coord_consensus::{CommandTable, NOTHING_ADMISSION};
+    use coord_types::CommandId;
+
+    /// task-d170 (Astra on #474): a command decided as nothing, held or
+    /// retired, is known, so a retry of it reaches the machine and gets
+    /// its `DecidedNothing` answer; one never seen is not.
+    #[test]
+    fn a_command_decided_as_nothing_is_known() {
+        let c = CommandId(coord_types::identity::Digest32([3; 32]));
+        let mut table = CommandTable::new();
+        assert!(!super::known_to(&table, &c), "never seen");
+        table
+            .initialize(c, NOTHING_ADMISSION, vec![b"k".to_vec()])
+            .expect("room");
+        assert!(super::known_to(&table, &c), "entered as nothing");
+        table.accept(c, Vec::new()).expect("accepted");
+        table.commit(c).expect("committed");
+        assert!(table.decided_nothing(&c));
+        assert!(super::known_to(&table, &c), "decided as nothing");
+        assert!(!super::known_to(
+            &table,
+            &CommandId(coord_types::identity::Digest32([4; 32]))
+        ));
     }
 }

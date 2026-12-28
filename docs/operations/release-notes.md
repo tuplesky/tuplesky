@@ -21,6 +21,28 @@ open no more streams on that connection.
 
 - **Upgrading.** Nothing to do. The wire doesn't change.
 
+## After alpha.2: one admission rate for the whole domain
+
+`limits.max_domain_admitted_per_second` bounds the new commands a domain
+admits a second, however many frontends serve it (task-d170, #390).
+`limits.max_admitted_per_second` still bounds each frontend alone, so
+three frontends at its default of 1,000 admit up to 3,000 a second; the
+new rate is kept once, by the leader.
+
+- **Not set by default.** Nothing changes until a node names it. Name the
+  same rate on every voter: the one that leads keeps it.
+- **Past the rate.** The leader drops a submission of a new command, as
+  it does one its full table has no room for, and the caller's client
+  retries it after its deadline. A retry of a command already proposed,
+  or decided, goes through and takes nothing. Each voter's bucket starts
+  full when it leads, so a change of leader can let a second burst
+  through.
+- **What a reading shows.** The `admission` line now ends in
+  `domain_per_second=` (the rate, or `none`), and the metrics line's
+  cost counts `domain_rate_limited`, the submissions dropped. A parser of
+  the admission line that expects exactly five fields needs the sixth.
+- **Upgrading.** Nothing to do. No store or wire format changes.
+
 ## After alpha.2: a campaign gives up when a later leader is heard
 
 Alpha limit 3 is gone (task-d160, #390). A voter that began a campaign
