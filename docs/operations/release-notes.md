@@ -11,13 +11,14 @@ while the rest of its bytes had no room to arrive, until the 10 s frame
 deadline closed the connection. A frame now takes its share only once all
 of it has arrived, and the frames of one connection take turns.
 
-- **Client windows depend on how many are open.** The receive windows of
-  an endpoint's connections now add up to at most 256 MiB. The first
-  dozen or so clients have the whole 8 MiB, and later ones less, down to
-  256 KiB. A window limits how much one connection can have on its way at
+- **Client windows depend on how many are open.** Clients get their
+  receive windows from 256 MiB an endpoint, by default, after what the
+  other connections take of it. The first dozen or so clients have the
+  whole 8 MiB, and later ones less, down to 256 KiB. A window limits how much one connection can have on its way at
   a time, so a client that sends large requests over a long link can be
   slower while many others are connected. Connections between nodes, and
-  those of frontends and collectors, always have their whole window.
+  those of frontends and collectors, always have their whole window and
+  what they need beyond it, so they can take the total above 256 MiB.
 - **A new refusal.** A client that sends more at once than its window, on
   a node whose windows are used up, can have some of them refused: the
   request's stream is reset at once and the connection stays open. Such a

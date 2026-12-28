@@ -4720,6 +4720,27 @@ async fn a_clients_frame_with_no_window_to_wait_in_is_refused_and_the_rest_go_on
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn windows_too_small_for_every_connection_are_refused_at_bind() {
+    // Clients alone would take the sum past its bound (#470 review).
+    let f = fixture(&[PeerRole::Voter]);
+    let mut l = limits();
+    l.budget.window_bytes = 1024 * 1024;
+    let bind = |l| {
+        let local = f.ids[0].local(&f.ca, CLUSTER, DOMAIN, vec![1, 2]);
+        Transport::bind("127.0.0.1:0".parse().unwrap(), local, f.binder.clone(), l)
+    };
+    match bind(l.clone()) {
+        Err(TransportError::WindowsTooSmall { bytes, connections }) => {
+            assert_eq!((bytes, connections), (1024 * 1024, 256));
+        }
+        Err(e) => panic!("{e:?}"),
+        Ok(_) => panic!("bound"),
+    }
+    l.max_connections = 16;
+    assert!(bind(l).is_ok());
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn clients_share_the_windows_and_a_closed_ones_goes_to_the_rest() {
     const WINDOWS: u64 = 32 * 1024 * 1024;
     const CLIENTS: usize = 7;

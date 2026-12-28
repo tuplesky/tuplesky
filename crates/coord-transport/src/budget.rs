@@ -49,13 +49,17 @@ pub struct BudgetLimits {
     /// The sum of the connections' receive windows (task-d171): what the
     /// endpoint's connections may hold in QUIC, received and unread. The
     /// parts read of frames still arriving are bounded by the same windows
-    /// once more, or by one frame a connection where that is longer.
+    /// once more, or, on a connection where a frame is longer than three
+    /// quarters of its window, by that frame and a quarter of the window.
     ///
     /// A connection of another node, a frontend or a collector has its
     /// lane's whole window ([`crate::LaneLimits::receive_window`]). A
     /// client's has it while few are open, and less the more there are:
     /// 256 KiB at the least on the defaults, a quarter of this over
-    /// [`crate::Limits::max_connections`], and never under 64 KiB. A
+    /// [`crate::Limits::max_connections`], and never under 64 KiB: an
+    /// endpoint for which that comes to more than this is not bound
+    /// ([`crate::TransportError::WindowsTooSmall`]). The first kinds always
+    /// get what they need, and alone can take the sum past this. A
     /// quarter or more is kept for widening the windows of connections
     /// whose frames wait for one another, and a client's frame that finds
     /// none of it left is refused, its stream reset. A widened window

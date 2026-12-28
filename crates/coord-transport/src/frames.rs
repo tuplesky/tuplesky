@@ -286,13 +286,13 @@ impl<'a> FrameStream<'a> {
     /// false at the stream's end.
     async fn fill(&mut self, len: usize) -> Result<bool, FrameError> {
         let want = (len - self.reader.pending()).clamp(1, CHUNK);
-        match self.recv.read(&mut self.buf[..want]).await {
-            Ok(Some(n)) => {
-                self.arrivals.read(n);
+        let buf = &mut self.buf[..want];
+        match self.arrivals.read(&mut self.recv, buf).await {
+            Ok(0) => Ok(false),
+            Ok(n) => {
                 self.reader.push(&self.buf[..n]).map_err(FrameError::Wire)?;
                 Ok(true)
             }
-            Ok(None) => Ok(false),
             Err(e) => Err(FrameError::Stream(e.to_string())),
         }
     }

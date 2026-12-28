@@ -9,8 +9,8 @@
 //! need window that the bytes of those others fill. Two rules see to that:
 //!
 //! - **Turns.** The frames of one connection that are read past their
-//!   headers are, together, no longer than its window, or are one frame
-//!   longer than that. A frame waits for its turn, in order, with nothing
+//!   headers are, together, no longer than its window. A frame longer than
+//!   three quarters of it has its turn with no other large one. A frame waits for its turn, in order, with nothing
 //!   but its header read. One with a turn is read to its end as its bytes
 //!   arrive, and takes the node's receive budget only once it is whole, so
 //!   no budget is held for bytes still to come. It keeps its turn until it
@@ -24,11 +24,14 @@
 //! Stopping at the window alone would not do: with many large frames sent
 //! side by side, every one would be begun and none whole.
 //!
-//! Frames of at most [`SMALL`] bytes have a quarter of the turns to
-//! themselves, so a small request does not wait behind large ones.
+//! Frames of at most [`SMALL`] bytes have a quarter of the window to
+//! themselves, so a small request does not wait behind large ones, however
+//! long those are. In one line, or under one sum, it would wait for as many
+//! as came before it, and could meet its deadline there.
 //!
-//! **What a connection holds.** Read parts of at most its window (or one
-//! frame), and unread bytes of at most its window as widened. [`Windows`]
+//! **What a connection holds.** Read parts of at most its window, or of
+//! one long frame and a quarter of the window in small ones, and unread
+//! bytes of at most its window as widened. [`Windows`]
 //! bounds the sum of those. A client's frame that would need more room
 //! than is left is refused at its header, and its stream reset.
 //!
@@ -36,13 +39,15 @@
 //! may send, whatever the window is set to afterwards. A narrower window
 //! only keeps back what later reads would have told of. So a widened window
 //! narrows as its bytes are read, by no more than was read, and until then
-//! it is kept, counted, and used again by the next frames that wait
-//! ([`Arrivals::read`]).
+//! it is kept, counted, and used again by the next frames that wait. A read
+//! and its account are one step ([`Arrivals::read`]).
 
 use std::collections::{BTreeMap, VecDeque};
+use std::future::poll_fn;
 use std::sync::{Arc, Mutex};
+use std::task::{Poll, ready};
 
-use quinn::VarInt;
+use quinn::{ReadError, RecvStream, VarInt};
 use tokio::sync::oneshot;
 
 /// The longest frame that takes its turn among the small ones: one read's
@@ -230,25 +235,44 @@ impl Arrivals {
         })
     }
 
-    /// Say that `n` bytes of a stream were read. They make good what the
-    /// window was last narrowed by, and one wider than it need be is
-    /// narrowed by them: QUIC then keeps the credit of as many of the next
-    /// ones.
+    /// Read from `recv` into `buf`: how many bytes, none at the stream's
+    /// end.
+    ///
+    /// They make good what the window was last narrowed by, and one wider
+    /// than it need be is narrowed by them: QUIC then keeps the credit of
+    /// as many of the next ones. QUIC counts them as they are read, so that
+    /// happens under the state's lock: two reads done before either was
+    /// accounted for would both be taken to make good what only the second
+    /// narrowed the window by (#470 review).
     ///
     /// Bytes dropped with a stream that ended early are not known here, so
     /// a window widened for them stays wide until as many were read. That
     /// counts too much, never too little.
-    pub(crate) fn read(&self, n: usize) {
-        let mut state = self.state.lock().unwrap();
+    pub(crate) async fn read(
+        &self,
+        recv: &mut RecvStream,
+        buf: &mut [u8],
+    ) -> Result<usize, ReadError> {
+        poll_fn(|cx| {
+            let mut state = self.state.lock().unwrap();
+            let n = ready!(recv.poll_read(cx, buf))?;
+            self.account(&mut state, n as u64);
+            Poll::Ready(Ok(n))
+        })
+        .await
+    }
+
+    /// Account for `n` bytes just read.
+    fn account(&self, state: &mut State, n: u64) {
         let spare = state.told - needed(state.window, state.waiting);
         if state.owed == 0 && spare == 0 {
             return;
         }
-        state.owed = state.owed.saturating_sub(n as u64);
-        let by = spare.min(n as u64);
+        state.owed = state.owed.saturating_sub(n);
+        let by = spare.min(n);
         state.owed += by;
         let due = state.told - by;
-        self.tell(&mut state, due);
+        self.tell(state, due);
         self.windows
             .set(self.id, state.told + state.owed - state.window);
     }
@@ -414,6 +438,11 @@ impl Windows {
             connections: connections.max(1) as u64,
             shares: Mutex::new(BTreeMap::new()),
         }
+    }
+
+    /// Whether the least windows of `connections` fit in `bytes`.
+    pub(crate) fn suffices(bytes: u64, connections: usize) -> bool {
+        Self::floor(bytes, connections).saturating_mul(connections.max(1) as u64) <= bytes
     }
 
     /// The window an accepted connection starts with, and the least one it
@@ -605,6 +634,20 @@ mod tests {
     }
 
     #[test]
+    fn clients_alone_stay_within_the_least_bound_that_suffices() {
+        assert!(!Windows::suffices(MIB, 256));
+        assert!(!Windows::suffices(16 * MIB - 1, 256));
+        assert!(Windows::suffices(16 * MIB, 256));
+        assert!(Windows::suffices(BYTES, 256));
+        let windows = Windows::new(16 * MIB, 256);
+        for id in 0..256 {
+            assert_eq!(windows.join(id, LANE, false), 64 * KIB);
+        }
+        assert!(!windows.widen(0, 1));
+        assert_eq!(windows.held(), 16 * MIB);
+    }
+
+    #[test]
     fn a_window_smaller_than_the_floor_is_kept() {
         let windows = Windows::new(BYTES, 256);
         assert_eq!(windows.join(1, 4096, false), 4096);
@@ -779,11 +822,79 @@ mod tests {
             // Read, it makes good what the wave left.
             probe.finish().unwrap();
             let mut recv = pair.node.accept_uni().await.unwrap();
-            while let Some(chunk) = recv.read_chunk(SMALL, true).await.unwrap() {
-                pair.arrivals.read(chunk.bytes.len());
-            }
+            let mut buf = vec![0; SMALL];
+            while pair.arrivals.read(&mut recv, &mut buf).await.unwrap() > 0 {}
         }
         assert!(pair.windows.held() <= WINDOW + SMALL as u64);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn streams_read_at_the_same_time_do_not_make_good_the_same_credit() {
+        // Eight streams are read at once while their connection's window
+        // narrows. Then it is widened again as far, and the sender still
+        // has no more than what is counted (#470 review).
+        const WINDOW: u64 = 256 * KIB;
+        const READERS: usize = 8;
+        const LEN: usize = 256 * 1024;
+        let pair = pair(WINDOW).await;
+        for round in 0..6 {
+            let waits = pair.arrivals.wait(2 * READERS * LEN).unwrap();
+            let mut streams = Vec::new();
+            for _ in 0..READERS {
+                let mut send = pair.sender.open_uni().await.unwrap();
+                send.write_all(&vec![7; LEN]).await.unwrap();
+                send.finish().unwrap();
+                streams.push(pair.node.accept_uni().await.unwrap());
+            }
+            drop(waits);
+            let start = Arc::new(tokio::sync::Barrier::new(READERS));
+            let mut readers = JoinSet::new();
+            for mut recv in streams {
+                let (arrivals, start) = (pair.arrivals.clone(), start.clone());
+                readers.spawn(async move {
+                    let mut buf = vec![0; SMALL];
+                    start.wait().await;
+                    while arrivals.read(&mut recv, &mut buf).await.unwrap() > 0 {}
+                });
+            }
+            while let Some(read) = readers.join_next().await {
+                read.unwrap();
+            }
+            let _waits = pair.arrivals.wait(2 * READERS * LEN).unwrap();
+            let (mut probe, credit) = pair.credit().await;
+            let held = pair.windows.held();
+            assert!(
+                credit <= held,
+                "round {round}: {credit} sent, {held} counted"
+            );
+            probe.finish().unwrap();
+            let mut recv = pair.node.accept_uni().await.unwrap();
+            let mut buf = vec![0; SMALL];
+            while pair.arrivals.read(&mut recv, &mut buf).await.unwrap() > 0 {}
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn small_frames_beside_a_long_one_have_a_quarter_of_the_window() {
+        // A long frame has the large ones' turns alone. Small ones go on
+        // beside it, and take no more than their quarter (#470 review).
+        let pair = pair(256 * KIB).await;
+        let arrivals = &pair.arrivals;
+        let soon = Duration::from_millis(20);
+        for long in [240 * 1024, 900 * 1024] {
+            let first = arrivals.turn(long, long).await.unwrap();
+            assert!(timeout(soon, arrivals.turn(20_000, 0)).await.is_err());
+            let mut small = Vec::new();
+            while let Ok(turn) = timeout(soon, arrivals.turn(12 * 1024, 0)).await {
+                small.push(turn.unwrap());
+            }
+            assert_eq!(small.len(), 5);
+            let state = arrivals.state.lock().unwrap();
+            assert_eq!(state.lines[1].in_turn, long as u64);
+            assert!(state.lines[0].in_turn <= 64 * KIB);
+            drop(state);
+            drop((first, small));
+        }
     }
 
     #[tokio::test(flavor = "multi_thread")]

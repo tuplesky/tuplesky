@@ -651,6 +651,16 @@ pub enum TransportError {
     Rejected(CloseReason),
     /// The dialing role may not open that lane.
     LaneNotAdmitted(Lane),
+    /// The receive windows allowed
+    /// ([`BudgetLimits::window_bytes`](crate::BudgetLimits::window_bytes))
+    /// do not give every connection allowed
+    /// ([`Limits::max_connections`]) its least one of 64 KiB (task-d171).
+    WindowsTooSmall {
+        /// What is allowed.
+        bytes: u64,
+        /// For how many connections.
+        connections: usize,
+    },
     /// The credential this endpoint would present has reached its end.
     /// Nothing is dialled under it: a handshake under an expired leaf is
     /// one the far end should refuse, and one it did not would be
@@ -1867,6 +1877,10 @@ impl Transport {
         binder: Arc<dyn IdentityBinder>,
         limits: Limits,
     ) -> Result<Transport, TransportError> {
+        let (bytes, connections) = (limits.budget.window_bytes, limits.max_connections);
+        if !Windows::suffices(bytes, connections) {
+            return Err(TransportError::WindowsTooSmall { bytes, connections });
+        }
         let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
         let server_config = server_config(
             &provider,
