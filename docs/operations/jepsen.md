@@ -534,6 +534,44 @@ the wait, a read due, a settle's look or another ask, each with its share.
 | `wan-throughput` | register | none | unthrottled, 10 clients a node | three regions | 120 s |
 | `service` | wr, about 80% reads, 1,000 uniform keys | none (no SwiftPaxos) | 300/s, 4 clients | the runner's bridge; `wan: regions` for the WAN row | 300 s |
 
+#### The qualification manifest
+
+Each `jepsen` job writes `qualification.json` (#312, D; task-d153;
+`scripts/ci/jepsen_manifest.py`), what a citation of the job has to say. It
+is an artifact of its own, `qualification`, kept 90 days where the stores
+are kept three, and its table is in the job summary. It holds:
+
+* the commits checked out of TupleSky, a pair's base, the Jepsen fork and
+  the etcd test, and for each run the commit its binaries were built from,
+  which in a pair is its side's;
+* the settings the job resolved, the runner's CPU, memory and kernel, and
+  its disk's idle `fdatasync` latency;
+* for each run, its command line as Jepsen logged it, its journal profile,
+  and the features every voter had active at genesis and after each later
+  activation;
+* its seed. The job gives every TupleSky run a `--seed` of its own. It
+  fixes the operations and faults Jepsen draws, not when they interleave,
+  so the same seed doesn't repeat a run, and a run is still its history;
+* the faults it asked for and how many of each the nemesis injected. One
+  that found nothing to act on (a pause of no voter, a wipe with no leader
+  named) counts as none;
+* the offered and the achieved load, and the latency by kind;
+* the outcome: the test's exit status, `:valid?`, the anomalies, the
+  end-of-run barrier, and the voters that stopped on a divergence.
+
+A run is `qualified` only when all of these hold: the test exited with
+status 0 and says `:valid? true`, every voter caught up at the barrier and
+none stopped on a divergence, every voter left its log and has its row at
+the barrier, every fault it asked for was injected at least
+once, every voter's features at genesis are known, every voter but a wiped
+one ended with the features the test activated, and its commit, profile and
+seed are known. A disk-full run must also have filled the disk and restarted
+the voter (`scripts/ci/jepsen_disk_check.py`). `why_not` lists what doesn't
+hold. The manifest is a record and fails no job, since the job's
+other steps do that, so read `qualified` before citing a green run. The
+`etcd-baseline` and `swiftpaxos-baseline` jobs write none; a baseline run
+beside TupleSky in the same job has its row.
+
 #### Comparison shapes
 
 `throughput` and the append sweeps are the extremes: register,
@@ -1185,6 +1223,40 @@ of lines. `scripts/ci/jepsen_summary.py` reads the test's store
   fill counts as a fault's start; the cleanup is no final heal, so the
   throughput runs to the last operation. etcd and SwiftPaxos are as for
   `lag-follower`;
+* what follows the barrier (#390 row A, `jepsen.tuplesky.transfer`), from
+  the store's `digests-barrier.txt`, `transfer.txt` and
+  `digests-transfer.txt`:
+  * **State digests.** One position says how many commands a voter
+    executed, not what they left behind, so every voter is asked for
+    `coordctl state digest` (task-d152): the position its state is at and
+    the root of everything replicated there. Voters at one position must
+    give one root. Digests at different positions can't be compared, so
+    voters still moving are asked again until all answer at one position,
+    for up to `--barrier-seconds`. Roots are compared at every position two
+    voters passed, in whichever round each did.
+  * **Leadership to the last-recovered voter.** That is the voter restarted
+    last or, where none was restarted, one whose log says it caught up from
+    a peer; never the present leader, so leadership always moves. It is asked to campaign with `SIGUSR1`, as an operator
+    would, and has 60 s to lead a higher ballot. The workload then runs for
+    `--transfer-seconds` on keys the run has not used, and the workload's
+    own checker judges those operations with the rest. The default is 10 s
+    for a run that kills, wipes, fills, cuts off or pauses a voter, and no
+    transfer for one without faults.
+  * **The digests again**, after what that voter ordered.
+
+  The `:recovered-leader` checker makes the run invalid when two voters
+  hold different states at one position, when the voters reach no common
+  position, when leadership doesn't move, when nothing is served after it
+  moves, when another voter leads that ballot's number or a later one
+  before those operations end (they may then all be its own, not the
+  recovered voter's), or when one of these checks was started and gave no
+  result, a voter's log that could not be read included. A build without the
+  digest request, such as an older `pair-base`, isn't judged on its
+  digests; the job fails if this branch's own build says it has none. None of this is a fault, and the operations after the transfer
+  count in no throughput, final read or key group. Nor do the voters'
+  figures (CPU, leaderships, roles) take in what a `coordd.log` holds after
+  `jepsen.tuplesky: end of the measured run`, the line the harness appends
+  before the first digest; only a stop, a panic or a refusal does;
 * the commonest reasons an operation was not `ok`, and the faults in
   order;
 * each node back serving after each fault: the seconds from each

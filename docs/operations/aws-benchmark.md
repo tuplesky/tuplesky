@@ -72,9 +72,9 @@ its tables into the job summary (#312, D):
 
 * the commits of TupleSky, the Jepsen fork and the etcd test, and the etcd
   version the run resolved;
-* the settings the steps ran with, each run's features at genesis, and the
-  seed: there is none, since Jepsen draws its operations from the JVM's
-  unseeded randomness, so a run is its history, kept in its store;
+* the settings the steps ran with, and each run's features at genesis and
+  its seed, which fixes the operations Jepsen draws and not when they
+  interleave, so a run is still its history, kept in its store;
 * each host's region, zone, instance type, image, CPU, memory, kernel, the
   filesystem under `/opt` and its idle `fdatasync` latency
   (`disk_probe.py`), and the round trips between every two nodes;

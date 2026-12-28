@@ -16,7 +16,8 @@ def op(ts, worker, kind, f):
 
 def history(ops_per_s):
     """Two workers over 10 s, from 12:00:00, ok reads at ops_per_s overall."""
-    lines = []
+    lines = ["2026-12-14 12:00:00,000{GMT}\tINFO\t[main] jepsen.core: Command line:\n",
+             "lein run test --rate 0 --seed 11\n"]
     n = int(ops_per_s * 10)
     for i in range(n):
         t = dt.datetime(2026, 12, 14, 12, 0, 0) + dt.timedelta(seconds=10 * i / n)
@@ -95,7 +96,7 @@ class ManifestTests(unittest.TestCase):
         self.assertEqual([r["eligible"] for r in m["runs"]], [True, True, True, False])
         self.assertIn(":valid? false", m["runs"][3]["why_not"])
         self.assertEqual(m["settings"], {"SCENARIO": "throughput", "ETCD_VERSION": "3.6.6"})
-        self.assertTrue(m["seed"].startswith("none"))
+        self.assertEqual([r["seed"] for r in m["runs"]], [11] * 4)
         self.assertEqual(m["verdict"]["baseline"], "etcd-tls")
         [v] = m["verdict"]["steps"]
         # The ineligible head and the plain etcd row are left out.

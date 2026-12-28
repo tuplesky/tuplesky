@@ -200,6 +200,16 @@ class JepsenWorkflowTests(unittest.TestCase):
                 ws.interpolate(v, c)
             self.assertNotIn("${{", step["run"], name)
 
+    def test_a_run_without_inputs_tests_the_dispatch_default_fork_commit(self):
+        with open(JEPSEN_YML, encoding="utf-8") as f:
+            workflow = ws.yaml.safe_load(f)
+        # YAML 1.1 reads the key `on` as true.
+        inputs = workflow[True]["workflow_dispatch"]["inputs"]
+        self.assertEqual(
+            ws.interpolate(workflow["env"]["JEPSEN_REF"], ctx()),
+            inputs["jepsen-ref"]["default"],
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
