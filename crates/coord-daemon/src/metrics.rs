@@ -797,6 +797,10 @@ pub struct Cost {
     /// named, or undecodable.
     #[serde(default)]
     pub progress_reports_refused: u64,
+    /// Voters this leader has marked for replacement (task-d173): each ran
+    /// its catch-up reserve out and has not caught up since.
+    #[serde(default)]
+    pub replace_marked: u64,
     /// Why the domain loop lowered when it did (task-d73): beside
     /// `flushes`, which counts how many events each flush followed.
     #[serde(default)]
