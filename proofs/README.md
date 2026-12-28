@@ -1053,7 +1053,8 @@ when it leaves. The follower's side is in `follower/durability.rs`, the leader's
   (`lands_as`).
 - **What a learning pass commits** (`commit_learned_where`). Only commands at ACCEPT that may
   commit and that the votes counted here have learned, each after its dependencies. When it
-  stops, no such command is left. It says which the fast predicate learned.
+  stops, no such command is left of those it was given to look at, which is every command at
+  ACCEPT unless its caller lists some. It says which the fast predicate learned.
 - **A leader commits nothing over a volatile proposal** (`learn`). Its proposal is its fast
   vote, so what it proposed commits only once the proposal's batch is durable.
 - **Which proposals leave early** (`proposal_sends`). A proposal goes to each other voter once
@@ -1064,6 +1065,10 @@ when it leaves. The follower's side is in `follower/durability.rs`, the leader's
 
 Not covered:
 
+- **That a learning pass is given every command it could commit.** The leader and the follower
+  list the commands at ACCEPT whose votes decide them, and a pass looks at those. One missing
+  from the list commits later, at the next pass over every command, and nothing commits that
+  should not. Debug builds check at every pass that the list misses none.
 - **A batch that fails alone.** A failure can leave rows that name a command whose own rows
   are gone, and `theorem_a_batch_leaves_nothing_owed` says nothing of that. `coordd`'s journal
   fails every batch behind the one that failed. The voter stops if an execution's was among
