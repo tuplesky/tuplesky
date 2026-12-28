@@ -21,7 +21,10 @@
 //! Each write has the stream's one deadline across its admission and its
 //! write, and ends at once when the connection closes. A write that fails
 //! ends the worker, and the loop forgets the subscription at its next
-//! pass: nobody is left to deliver to.
+//! pass: nobody is left to deliver to. So does a consumer that stops the
+//! stream while the worker waits for a batch: on a quiet domain none may
+//! come, and the watch would stay until its connection closed (#473
+//! review).
 //!
 //! Workers are bounded by what they serve: one per live watch, each a
 //! stream the connection's lane allows, holding at most the two batches
@@ -54,6 +57,9 @@ pub trait WatchStream: Send + 'static {
     /// a frame that was not ends the subscription.
     fn push(&mut self, frame: &[u8]) -> impl Future<Output = bool> + Send;
 
+    /// Ends when the consumer has stopped the stream.
+    fn stopped(&mut self) -> impl Future<Output = ()> + Send;
+
     /// End the stream orderly, having written what there was.
     fn finish(self);
 }
@@ -61,6 +67,10 @@ pub trait WatchStream: Send + 'static {
 impl WatchStream for coord_transport::Responder {
     async fn push(&mut self, frame: &[u8]) -> bool {
         coord_transport::Responder::push(self, frame).await.is_ok()
+    }
+
+    async fn stopped(&mut self) {
+        coord_transport::Responder::stopped(self).await;
     }
 
     fn finish(self) {
@@ -71,7 +81,8 @@ impl WatchStream for coord_transport::Responder {
 /// What the workers tell the loop.
 #[derive(Default)]
 struct Shared {
-    /// Watches whose write failed, by key and worker.
+    /// Watches whose write failed or whose consumer stopped the stream,
+    /// by key and worker.
     lost: Mutex<Vec<(Key, u64)>>,
     /// Frames written onto watch streams.
     written: AtomicU64,
@@ -194,8 +205,8 @@ impl Deliveries {
         self.backlog && !self.live.is_empty()
     }
 
-    /// The live watches whose write failed since the last look, no longer
-    /// live: each subscription is to be forgotten.
+    /// The live watches lost since the last look, no longer live: each
+    /// subscription is to be forgotten.
     pub fn take_lost(&mut self) -> Vec<Key> {
         let reported =
             std::mem::take(&mut *self.shared.lost.lock().unwrap_or_else(|e| e.into_inner()));
@@ -257,6 +268,7 @@ impl Deliveries {
 /// the stream orderly once the loop lets go. A write that fails ends it
 /// at once: the failed write has already reset the stream
 /// ([`coord_transport::Responder::push`]), so dropping it ends nothing more.
+/// So does the consumer stopping the stream, which ended it.
 async fn deliver(
     mut stream: impl WatchStream,
     mut batches: mpsc::Receiver<Batch>,
@@ -265,19 +277,29 @@ async fn deliver(
     wake: Arc<Notify>,
     lost_as: (Key, u64),
 ) {
-    while let Some(frames) = batches.recv().await {
+    let lost = || {
+        shared
+            .lost
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(lost_as);
+        wake.notify_one();
+    };
+    loop {
+        let next = tokio::select! {
+            biased;
+            next = batches.recv() => next,
+            () = stream.stopped() => return lost(),
+        };
+        let Some(frames) = next else {
+            break;
+        };
         if wanted.swap(false, Ordering::SeqCst) {
             wake.notify_one();
         }
         for frame in &frames {
             if !stream.push(frame).await {
-                shared
-                    .lost
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .push(lost_as);
-                wake.notify_one();
-                return;
+                return lost();
             }
             shared.written.fetch_add(1, Ordering::Relaxed);
         }
@@ -300,6 +322,8 @@ mod tests {
         stalled: Arc<AtomicBool>,
         /// Pushes fail.
         broken: Arc<AtomicBool>,
+        /// The consumer stopped the stream.
+        stopped: Arc<AtomicBool>,
     }
 
     impl WatchStream for Probe {
@@ -312,6 +336,12 @@ mod tests {
             }
             self.frames.lock().unwrap().push(frame.to_vec());
             true
+        }
+
+        async fn stopped(&mut self) {
+            while !self.stopped.load(Ordering::SeqCst) {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
         }
 
         fn finish(self) {
@@ -412,6 +442,25 @@ mod tests {
         );
         out.room((1, 8)).expect("room").send(vec![b"y".to_vec()]);
         until(|| new.frames.lock().unwrap().len() == 1).await;
+    }
+
+    /// A consumer that stops its stream while there is nothing to write is
+    /// reported lost, and wakes the loop (#473 review).
+    #[tokio::test]
+    async fn a_stream_stopped_while_idle_reports_the_watch_lost() {
+        let mut out = Deliveries::default();
+        let probe = Probe::default();
+        out.start((1, 7), probe.clone());
+        out.room((1, 7)).expect("room").send(vec![b"a".to_vec()]);
+        until(|| probe.frames.lock().unwrap().len() == 1).await;
+        let wake = out.wake();
+        let woken = wake.notified();
+        probe.stopped.store(true, Ordering::SeqCst);
+        tokio::time::timeout(Duration::from_secs(5), woken)
+            .await
+            .expect("the worker woke the loop");
+        assert_eq!(out.take_lost(), vec![(1, 7)]);
+        assert!(out.is_empty());
     }
 
     /// Each pass starts after the watch the last one stopped at, so a

@@ -136,6 +136,63 @@ impl Codec {
         }))
     }
 
+    /// The keys `[key, _]`, which is every member of the group `key`, as a
+    /// start and an exclusive end. A JSON array's text goes on after its
+    /// first element with a comma.
+    pub fn group(&self, key: &Value) -> (Vec<u8>, Vec<u8>) {
+        let mut start = format!("{}[{key}", self.prefix).into_bytes();
+        let mut end = start.clone();
+        start.push(b',');
+        end.push(b',' + 1);
+        (start, end)
+    }
+
+    /// The member of the group `key` that a domain key names.
+    pub fn member(&self, key: &Value, domain_key: &[u8]) -> Option<Value> {
+        let text = domain_key.strip_prefix(self.prefix.as_bytes())?;
+        match serde_json::from_slice(text).ok()? {
+            Value::Array(mut parts) if parts.len() == 2 && parts[0] == *key => parts.pop(),
+            _ => None,
+        }
+    }
+
+    /// Put each `[member, value]` of `writes` into the group `key`, a
+    /// `null` value deleting the member, in one transaction.
+    pub fn group_write(&self, key: &Value, writes: &Value) -> Result<LogicalRequest, String> {
+        let success = writes
+            .as_array()
+            .ok_or("a group's writes are a list")?
+            .iter()
+            .map(|write| match write.as_array().map(Vec::as_slice) {
+                Some([member, value]) => Ok(store(
+                    self.key(&Value::Array(vec![key.clone(), member.clone()])),
+                    value,
+                )),
+                _ => Err(format!("a group's write is [member, value], not {write}")),
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(self.request(CanonicalOperation::Txn(TxnOp {
+            compares: Vec::new(),
+            success,
+            failure: Vec::new(),
+        })))
+    }
+
+    /// Read the whole group `key` in one snapshot.
+    pub fn group_list(&self, key: &Value) -> LogicalRequest {
+        let (start, end) = self.group(key);
+        self.request(CanonicalOperation::Range(RangeOp {
+            range: KeyRange::interval(start, end),
+            limit: 0,
+            ..exact(Vec::new())
+        }))
+    }
+
+    /// Discard history below `revision`.
+    pub fn compact(&self, revision: KvRevision) -> LogicalRequest {
+        self.request(CanonicalOperation::Compact { revision })
+    }
+
     /// The lease of a Jepsen key: one per key and prefix, so every client
     /// of a test names the same one and no two tests share any. A
     /// domain never grants an identity twice, so a key has one lease in
@@ -434,6 +491,36 @@ pub fn lease_report(response: &Response) -> Result<Value, String> {
     }
 }
 
+/// A group's snapshot: the domain's revision and each member's value and
+/// modification revision.
+pub fn group_listed(codec: &Codec, key: &Value, response: &Response) -> Result<Value, String> {
+    let Outcome::Range { items, more, .. } = &response.outcome else {
+        return Err(refused(&response.outcome));
+    };
+    if *more {
+        return Err("a group's list came back in part".into());
+    }
+    let items: Vec<Value> = items
+        .iter()
+        .map(|item| {
+            json!([
+                codec.member(key, &item.key),
+                decode(&item.entry.value),
+                item.entry.mod_revision.get()
+            ])
+        })
+        .collect();
+    Ok(json!({"revision": response.revision.get(), "items": items}))
+}
+
+/// Whether an established compaction ran.
+pub fn compacted(response: &Response) -> Result<(), String> {
+    match &response.outcome {
+        Outcome::Compacted => Ok(()),
+        other => Err(refused(other)),
+    }
+}
+
 /// One micro-operation of an Elle transaction.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Micro {
@@ -630,10 +717,37 @@ mod tests {
             c.lease_revoke(&json!(1)),
             c.lease_ttl(&json!(1)),
             c.lease_attach(&json!(1), 3, &json!(7)),
+            c.group_write(&json!(1), &json!([[0, 5], [2, null]]))
+                .unwrap(),
+            c.group_list(&json!(1)),
+            c.compact(rev(3)),
         ] {
             request.validate().expect("valid");
             assert!(request.operation.is_canonical());
         }
+    }
+
+    #[test]
+    fn a_groups_range_holds_its_members_and_no_other_keys() {
+        let c = codec();
+        let (start, end) = c.group(&json!(1));
+        for (key, inside) in [
+            (json!([1, 0]), true),
+            (json!([1, 12]), true),
+            (json!([1, "a"]), true),
+            (json!([12, 0]), false),
+            (json!([2, 0]), false),
+            (json!(1), false),
+        ] {
+            let key = c.key(&key);
+            assert_eq!(start <= key && key < end, inside, "{key:?}");
+            assert_eq!(c.member(&json!(1), &key).is_some(), inside, "{key:?}");
+        }
+        assert_eq!(
+            c.member(&json!(1), &c.key(&json!([1, 12]))),
+            Some(json!(12))
+        );
+        assert!(c.group_write(&json!(1), &json!([[1]])).is_err());
     }
 
     #[test]

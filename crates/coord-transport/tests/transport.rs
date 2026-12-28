@@ -1270,6 +1270,118 @@ async fn a_caller_asks_a_question_and_reads_the_answer_on_the_same_stream() {
     );
 }
 
+/// A subscription reads what its node pushes, frame by frame, until the
+/// node ends the stream; a wait that finds nothing loses nothing; and a
+/// subscriber that goes away is one the node's next writes fail for.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_subscription_reads_each_frame_its_node_pushes_until_the_end() {
+    let f = fixture(&[PeerRole::Voter, PeerRole::Client]);
+    let mut node = bind(&f, 0);
+    let caller = bind(&f, 1);
+    let connection = asked_on(&f, &caller, &node).await;
+    drained(&mut node).await;
+    let open = |text: &[u8]| encode_frame(KIND_SESSION_BIND, SESSION_BIND_VERSION, text).unwrap();
+    let push = |text: &[u8]| encode_frame(KIND_SESSION_BIND_ACK, SESSION_BIND_VERSION, text);
+    let wait = Duration::from_secs(5);
+
+    let mut subscription = caller
+        .subscribe(connection, open(b"follow"), wait)
+        .await
+        .expect("the question was written");
+    let asked = |node: Transport| async {
+        let mut node = node;
+        loop {
+            if let TransportEvent::ApiRequest { responder, .. } = event(&mut node).await {
+                return (node, responder);
+            }
+        }
+    };
+    let (node, mut responder) = asked(node).await;
+    assert!(matches!(
+        subscription.next(Duration::from_millis(50)).await,
+        Err(RequestError::Timeout)
+    ));
+    for text in [&b"one"[..], b"two", b""] {
+        responder.push(&push(text).unwrap()).await.unwrap();
+    }
+    for text in [&b"one"[..], b"two", b""] {
+        let frame = subscription.next(wait).await.unwrap().expect("a frame");
+        assert_eq!(frame.payload, text);
+    }
+    responder.finish().unwrap();
+    assert!(subscription.next(wait).await.unwrap().is_none());
+
+    // One the subscriber drops: the node's pushes fail before long.
+    let subscription = caller
+        .subscribe(connection, open(b"follow"), wait)
+        .await
+        .expect("the question was written");
+    let (_node, mut responder) = asked(node).await;
+    drop(subscription);
+    tokio::time::timeout(wait, async {
+        while responder.push(&push(b"more").unwrap()).await.is_ok() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the node writes on to nobody");
+}
+
+/// A subscriber that doesn't come for its frames holds back neither the
+/// other answers on its connection (task-d171) nor, in the end, itself.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_subscriber_that_is_behind_holds_no_other_answer_back() {
+    const FRAMES: usize = 5;
+    const LEN: usize = 900 * 1024;
+    let f = fixture(&[PeerRole::Voter, PeerRole::Client]);
+    let mut node = bind(&f, 0);
+    let mut caller = limits();
+    caller.lanes[Lane::Unary.index()].receive_window = 256 * 1024;
+    let caller = bind_with(&f, 1, caller);
+    let connection = asked_on(&f, &caller, &node).await;
+    drained(&mut node).await;
+    let open = |text: &[u8]| encode_frame(KIND_SESSION_BIND, SESSION_BIND_VERSION, text).unwrap();
+    let answer =
+        |len| encode_frame(KIND_SESSION_BIND_ACK, SESSION_BIND_VERSION, &vec![1u8; len]).unwrap();
+    let wait = Duration::from_secs(5);
+
+    let mut subscription = caller
+        .subscribe(connection, open(b"follow"), wait)
+        .await
+        .expect("the question was written");
+    let TransportEvent::ApiRequest { mut responder, .. } = event(&mut node).await else {
+        panic!("not the subscription");
+    };
+    let frame = answer(LEN);
+    let pushes = tokio::spawn(async move {
+        for _ in 0..FRAMES {
+            responder.push(&frame).await.unwrap();
+        }
+        responder.finish().unwrap();
+    });
+    tokio::time::sleep(Duration::from_millis(500)).await;
+
+    let started = std::time::Instant::now();
+    let (answered, ()) = tokio::join!(caller.request(connection, open(b"q"), wait), async {
+        let TransportEvent::ApiRequest { responder, .. } = event(&mut node).await else {
+            panic!("not the question");
+        };
+        responder.respond(answer(200 * 1024)).await.unwrap();
+    });
+    assert_eq!(answered.unwrap().payload.len(), 200 * 1024);
+    let waited = started.elapsed();
+    assert!(
+        waited < Duration::from_secs(2),
+        "the answer waited {waited:?}"
+    );
+    for _ in 0..FRAMES {
+        let frame = subscription.next(wait).await.unwrap().expect("a frame");
+        assert_eq!(frame.payload.len(), LEN);
+    }
+    assert!(subscription.next(wait).await.unwrap().is_none());
+    pushes.await.unwrap();
+}
+
 /// An answer above its kind's class limit is refused as a bound, not
 /// truncated.
 ///
