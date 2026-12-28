@@ -987,8 +987,9 @@ pub struct Node<P: Persistence> {
     /// Whether a [`Node::flush`] is running: its rounds lower what they
     /// persist rather than leave it queued.
     flushing: bool,
-    /// What the commands of a staged execution group led to, carried out
-    /// once [`Node::finish`] has materialized the group (task-d47).
+    /// What the commands of a staged execution group led to besides
+    /// batches, carried out once [`Node::finish`] has materialized the
+    /// group (task-d47).
     staged: Vec<Effect>,
     /// What groups handed to a pipelined store led to, until it may go out.
     owed: Owed<Effect>,
@@ -2938,8 +2939,9 @@ impl<P: Persistence> Node<P> {
 
     fn run_executions(&mut self, ballot: &Ballot, stage: bool) -> Result<Outbound, DriveError> {
         let mut out = Outbound::default();
-        // What the commands of an open group led to: carried out once the
-        // group has materialized, never before (task-d47).
+        // What the commands of an open group led to besides batches:
+        // carried out once the group has materialized, never before
+        // (task-d47).
         let mut held: Vec<Effect> = core::mem::take(&mut self.staged);
         loop {
             let Some(command) = self.machine().next_executable() else {
@@ -3036,8 +3038,25 @@ impl<P: Persistence> Node<P> {
             // group is in the journal (task-d63), a send and everything
             // else until it has materialized. Where the domain activated
             // the release rule, a released result is not held: it goes
-            // out now (task-d90, below).
+            // out now (task-d90, below). Nor is a batch.
             let mut effects = self.machine_mut().applied(command, &outcome)?;
+            if grouping {
+                // The batches go to the store in the order the machine
+                // makes them, this command's own before them. Held with the
+                // rest, one was journaled behind those of later steps
+                // (#469 review):
+                // - an adoption of a kept proposal, behind the marker of a
+                //   newer ballot's Sync that had taken it back. The next
+                //   report gave it as that ballot's acceptance.
+                // - the marker of a Sync held behind the execution, behind
+                //   the row of a newer promise. The marker's batch has the
+                //   promise as it was before, so it took the newer one back.
+                let (batches, rest) = split_batches(effects);
+                effects = rest;
+                if !batches.is_empty() {
+                    out.absorb(self.carry_out(batches, ballot)?);
+                }
+            }
             if grouping && self.release_at_execution {
                 Self::release_executed(&mut effects, &mut out, self.frontend, &self.release_held)?;
             }
@@ -3120,7 +3139,8 @@ impl<P: Persistence> Node<P> {
     /// then (task-d63): a voter forgets only executions its journal holds
     /// (task-d90, point 2). Where the domain activated the release rule,
     /// its results have gone out already, as each command executed
-    /// ([`Node::release_executed`]). Everything else it led to is held
+    /// ([`Node::release_executed`]). The batches it led to went to the
+    /// store as each command executed. Everything else it led to is held
     /// until the projection has committed through it ([`Node::settle`]). Execution
     /// goes on meanwhile, planning over the groups in flight. Past
     /// `PIPELINE_RECORDS` owed it waits for them.
@@ -3436,6 +3456,14 @@ fn split_results(effects: Vec<Effect>) -> (Vec<Effect>, Vec<Effect>) {
     effects
         .into_iter()
         .partition(|effect| matches!(effect, Effect::Released(_) | Effect::Established(_)))
+}
+
+/// The batches among what an execution led to, apart from everything else,
+/// each in its order.
+fn split_batches(effects: Vec<Effect>) -> (Vec<Effect>, Vec<Effect>) {
+    effects
+        .into_iter()
+        .partition(|effect| matches!(effect, Effect::Persist(_)))
 }
 
 /// The batch that journals a floor's rows under its own barrier, and,

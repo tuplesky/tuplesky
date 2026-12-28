@@ -593,10 +593,13 @@ pub struct Follower {
     /// A failed installation was put back: installation resumes at the
     /// next event that is not a failure.
     sync_reinstall: bool,
-    /// A proposal was adopted while Sync entries wait to be installed:
-    /// they are examined again at the end of the step (task-d119). The
-    /// entry a re-proposal unblocks is otherwise examined only when a
-    /// payload or a Sync next arrives, which in a quiet domain is never.
+    /// A proposal was adopted while Sync entries wait to be installed
+    /// (task-d119), or a catch-up window or a Sync entry was installed: the
+    /// entries and the held proposals are examined again at the end of the
+    /// step ([`Follower::examine_waiting`]), or of the next one after an
+    /// execution.
+    /// What either unblocks is otherwise examined only when a payload, a
+    /// Sync or a proposal next arrives, which in a quiet domain is never.
     sync_examine: bool,
     /// A catch-up window whose batch failed is still in hand, with its
     /// commands committed in the table and no row of theirs durable or in
@@ -2378,8 +2381,8 @@ impl Follower {
     /// a pass doesn't read. It commits nothing, so no other command's
     /// dependencies become committed. Everything else a storage event
     /// can set off is ruled out here: the Sync's own row, a report due, a
-    /// Sync held behind rows or a promise, a reinstall owed, and rows to
-    /// write again after a failure.
+    /// Sync held behind rows or a promise, a reinstall owed, entries and held
+    /// proposals to examine again, and rows to write again after a failure.
     ///
     /// Two cases need no clause (#269 review):
     /// - A catch-up window's batch: the window's commands were committed
@@ -2410,6 +2413,7 @@ impl Follower {
             && self.early_sync.is_none()
             && self.sync_behind_promise.is_none()
             && !self.sync_reinstall
+            && !self.sync_examine
             && !self.catch_up_reinstall
             && self.unwritten.is_empty()
             && self.payload_unwritten.is_empty()
@@ -3068,6 +3072,8 @@ impl Follower {
                 self.learn();
                 return effects;
             }
+            // What is installed here can be what a held proposal waits on.
+            self.sync_examine = true;
             for command in ready {
                 let Some(entry) = self.sync_pending.remove(&command) else {
                     continue;
@@ -3490,6 +3496,7 @@ impl Follower {
             campaign.supply_moved();
             effects.extend(self.advance_campaign());
         }
+        effects.extend(self.examine_waiting());
         effects
     }
 
@@ -4043,6 +4050,11 @@ impl Follower {
 
     /// The materializer applied `command`: seal and publish the established
     /// result, then learn whatever the new phase enables.
+    ///
+    /// The batches it returns go to the store before those of any later
+    /// step, as every step's do. An adoption or a Sync's marker is among
+    /// them, and written behind a later promise or marker it undoes that
+    /// one (#469). What else it returns a runtime may withhold.
     pub fn applied(
         &mut self,
         command: CommandId,
@@ -4086,6 +4098,9 @@ impl Follower {
         {
             effects.extend(self.retry_sync_behind_execution());
         }
+        // What the next window or a Sync, installed above, unblocks is left
+        // to the next step (`sync_examine` stays set). One comes: each has a
+        // batch, and what becomes of that batch is a step.
         Ok(effects)
     }
 
@@ -4524,6 +4539,12 @@ impl Follower {
             return Vec::new();
         };
         self.pending.insert(barrier, Pending::Adoption(first));
+        // What waited on a command of this window can have its turn now: a
+        // held proposal, or an entry of the Sync. Only a payload, a Sync or
+        // a proposal looked at them again, and in a quiet domain none comes.
+        // A restarted pair stalled so: its leader's first proposal, held
+        // here behind what the page then brought, was never adopted (#390).
+        self.sync_examine = true;
         alloc::vec![Effect::Persist(PersistBatch {
             barrier,
             base: None,
@@ -7791,15 +7812,10 @@ impl DeterministicMachine for Follower {
             effects.extend(self.retry_sync_behind_execution());
         }
         if !failure {
-            let examine = core::mem::take(&mut self.sync_examine);
-            if core::mem::take(&mut self.sync_reinstall) || examine {
-                effects.extend(self.advance_sync());
+            if core::mem::take(&mut self.sync_reinstall) {
+                self.sync_examine = true;
             }
-            // What the entries installed now unblock among the held
-            // proposals.
-            if examine {
-                effects.extend(self.advance_pending());
-            }
+            effects.extend(self.examine_waiting());
             if core::mem::take(&mut self.catch_up_reinstall) {
                 effects.extend(self.rewrite_window());
             }
@@ -7810,6 +7826,27 @@ impl DeterministicMachine for Follower {
 }
 
 impl Follower {
+    /// Look again at what waits on a command that this step brought here
+    /// (`sync_examine`): the Sync's entries, then the held proposals, until
+    /// neither unblocks the other. Each turn after the first follows an
+    /// installation or an adoption, so there are no more turns than those.
+    /// Left to the next message, it could be left for good in a quiet
+    /// domain.
+    ///
+    /// [`Follower::applied`] leaves it to the next step (see there). While a
+    /// promise or a marker is being written the look finds nothing to do,
+    /// and if that row then fails there is no other: what the row's success
+    /// drops or replaces stays held until its next copy comes. `coordd`
+    /// stops on a failed batch.
+    fn examine_waiting(&mut self) -> Vec<Effect> {
+        let mut effects = Vec::new();
+        while core::mem::take(&mut self.sync_examine) {
+            effects.extend(self.advance_sync());
+            effects.extend(self.advance_pending());
+        }
+        effects
+    }
+
     fn step_event(&mut self, event: Event) -> Vec<Effect> {
         match event {
             Event::Boot {

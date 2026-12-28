@@ -344,7 +344,11 @@ again.
   ballot 1`. Voter 1, restarted, is told of the new ballot when the leader
   sees its link return and says `this voter follows ballot 1`. To move
   leadership on purpose, send `SIGUSR1` to the voter that should lead
-  (`kill -USR1 "$(cat /opt/tuplesky/n2/coordd.pid)"`). A frontend running
+  (`kill -USR1 "$(cat /opt/tuplesky/n2/coordd.pid)"`). To check first that
+  it holds what the others hold, run
+  `coordctl state --socket /opt/tuplesky/nN/admin.sock digest` on
+  each voter's host: voters at one `position` must print one `root`, and a
+  voter at a lower one is still catching up. A frontend running
   without a voter beside it keeps counting evidence under the genesis ballot
   and establishes nothing after an election; every voter here runs its own
   frontend, and Kine can be pointed at any of them.

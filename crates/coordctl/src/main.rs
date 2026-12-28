@@ -1,5 +1,5 @@
 //! `coordctl`: login, refresh, logout and status, and a running node's
-//! feature activation (task-d99).
+//! feature activation (task-d99) and state digest (task-d152).
 
 use std::path::PathBuf;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -12,7 +12,7 @@ use coordctl::{
 #[derive(Parser)]
 #[command(name = "coordctl", about = "TupleSky operator CLI")]
 struct Cli {
-    /// Broker base URL (every command but `feature`).
+    /// Broker base URL (every command but `feature` and `state`).
     #[arg(long)]
     broker: Option<String>,
     /// Registered client identifier.
@@ -62,6 +62,24 @@ enum Command {
         #[command(subcommand)]
         action: FeatureAction,
     },
+    /// A running voter's replicated state (task-d152), through its admin
+    /// socket.
+    State {
+        /// The voter's admin socket: `<state_directory>/admin.sock`.
+        #[arg(long)]
+        socket: PathBuf,
+        #[command(subcommand)]
+        action: StateAction,
+    },
+}
+
+#[derive(Subcommand)]
+enum StateAction {
+    /// The position this voter's state is at and the digest of everything
+    /// replicated there. Voters at one position must print one root; roots
+    /// at different positions say nothing about each other. Reads the
+    /// whole state, off the voter's serving thread, for up to 60 s.
+    Digest,
 }
 
 #[derive(Subcommand)]
@@ -84,7 +102,21 @@ fn feature(socket: &std::path::Path, action: &FeatureAction) -> ! {
         FeatureAction::Activate { name } => format!("feature activate {name}"),
         FeatureAction::Status => "feature status".to_owned(),
     };
-    match coordctl::admin::request(socket, &line, Duration::from_secs(20)) {
+    ask(socket, &line, Duration::from_secs(20))
+}
+
+/// `coordctl state`: likewise, with time for the voter to read its state.
+fn state(socket: &std::path::Path, action: &StateAction) -> ! {
+    let line = match action {
+        StateAction::Digest => "state digest",
+    };
+    ask(socket, line, Duration::from_secs(70))
+}
+
+/// One request to the node's admin socket: exits 0 with what it answered,
+/// 1 when it refused, 2 when it could not be reached.
+fn ask(socket: &std::path::Path, line: &str, timeout: Duration) -> ! {
+    match coordctl::admin::request(socket, line, timeout) {
         Ok(answer) if answer.ok => {
             if !answer.text.is_empty() {
                 println!("{}", answer.text);
@@ -114,6 +146,9 @@ async fn main() {
     let cli = Cli::parse();
     if let Command::Feature { socket, action } = &cli.command {
         feature(socket, action);
+    }
+    if let Command::State { socket, action } = &cli.command {
+        state(socket, action);
     }
     let Some(broker) = cli.broker.clone() else {
         eprintln!("--broker is required for this command");
@@ -219,7 +254,7 @@ async fn main() {
                 .map_err(CliError::Store)
                 .and(result)
         }
-        Command::Feature { .. } => unreachable!("answered above"),
+        Command::Feature { .. } | Command::State { .. } => unreachable!("answered above"),
         Command::Status => match store.load() {
             Ok(Some(c)) => {
                 println!("{} store={}", c.summary(), store.name());

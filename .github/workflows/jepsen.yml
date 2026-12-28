@@ -36,6 +36,9 @@ on:
       jepsen-ref:
         # The default is a commit, not a branch, so a push to the fork
         # never changes what an undispatched run tests: tuplesky/jepsen's
+        # claude/project-thread-wwvgdf at 4d3369a: the voters' state
+        # digests compared after the barrier and leadership moved to the
+        # last-recovered voter (#390 row A, task-d152), on
         # claude/fill-disk at 0d524a5: --fill-disk, the disk-full cell, on
         # claude/wipe-leader at cb9d2db: --wipe-leader, #313 T9's wipe
         # cell, which wipes only a leader a voter's log names, and a wiped
@@ -57,7 +60,7 @@ on:
         # and the no-traffic cell (45480058610, 45482504015, 45484606315,
         # 45486698038).
         description: Branch, tag or commit of tuplesky/jepsen to run
-        default: 0d524a53c9c462bcfab60ec2d270b1714afc0e70
+        default: 4d3369abca574aa4134020c07e362cd71b29720b
       scenario:
         description: "faults (kill, pause, partition at 20/s), throughput (no faults, unthrottled, register), wan (three simulated regions, packet faults), wan-throughput, or service (wr at about 80% reads, 1000 uniform keys, 300/s from 4 clients, no faults; etcd at the same rate)"
         type: choice
@@ -151,6 +154,7 @@ on:
       - scripts/ci/jepsen_udp.sh
       - scripts/ci/jepsen_etcd.sh
       - scripts/ci/jepsen_key_groups.py
+      - scripts/ci/jepsen_manifest.py
       - scripts/ci/jepsen_fork_tests
       - scripts/ci/jepsen_fork_snippets/**
       - scripts/ci/jepsen_pairs.py
@@ -176,7 +180,7 @@ env:
   # Scheduled runs have no inputs; these are the dispatch defaults. The
   # load, faults and network come from the scenario, in each job's first
   # step (scripts/ci/jepsen_scenario.sh); a non-empty input overrides it.
-  JEPSEN_REF: ${{ inputs.jepsen-ref || '0d524a53c9c462bcfab60ec2d270b1714afc0e70' }}
+  JEPSEN_REF: ${{ inputs.jepsen-ref || '4d3369abca574aa4134020c07e362cd71b29720b' }}
   SCENARIO: ${{ inputs.scenario || 'faults' }}
   IN_WORKLOAD: ${{ inputs.workload }}
   IN_NEMESIS: ${{ inputs.nemesis }}
@@ -730,6 +734,20 @@ jobs:
           # and etcd's alike, and etcd's leader and a follower by call graph
           # (scripts/ci/server_profile.py, through jepsen_bounded.sh).
           if [ "$IN_LEADER_PROFILE" = call-graph ]; then export JEPSEN_SERVER_PROFILE=call-graph; fi
+          # Each TupleSky run draws its operations and faults from a seed
+          # of its own, which its command line in jepsen.log and the
+          # qualification manifest name (jepsen_manifest.py); a jepsen-ref
+          # whose Jepsen takes none draws one it doesn't say.
+          seeded=false
+          if grep -q '"--seed LONG"' ../jepsen/src/jepsen/cli.clj; then seeded=true; fi
+          # What the manifest needs of a run and its store doesn't hold:
+          # its store $1, its label $2, and for TupleSky the commit its
+          # binaries were built from, $3, and its journal profile, $4.
+          run_env() {
+            { echo "label=$2"
+              if [ -n "${3:-}" ]; then echo "source=$3"; echo "profile=$4"; fi
+            } > "$1/run.env"
+          }
           # One test with the binaries in $1, its samples and profile in $2,
           # a call graph when $3 is "graph", at $CONCURRENCY clients (a
           # sweep's step sets it, and the etcd test reads it too).
@@ -741,8 +759,11 @@ jobs:
             unset JEPSEN_LEADER_PROFILE JEPSEN_LEADER_CALLGRAPH
             if [ "$IN_LEADER_PROFILE" != false ]; then export JEPSEN_LEADER_PROFILE="$dir/leader-profile.txt"; fi
             if [ "$IN_LEADER_PROFILE" != false ] && [ "$graph" = graph ]; then export JEPSEN_LEADER_CALLGRAPH=1; fi
+            local seed=()
+            if [ "$seeded" = true ]; then seed=(--seed "$(od -An -N6 -tu8 /dev/urandom | tr -d ' ')"); fi
             "$ci/jepsen_bounded.sh" $((TIME_LIMIT + 1200)) "$RUNNER_TEMP/cluster/nodes" -- \
-              "${common[@]}" --concurrency "$CONCURRENCY" ${STEP_RATE:+--rate "$STEP_RATE"} --bin-dir "$bin" "$@"
+              "${common[@]}" --concurrency "$CONCURRENCY" ${STEP_RATE:+--rate "$STEP_RATE"} --bin-dir "$bin" \
+              ${seed[@]+"${seed[@]}"} "$@"
           }
           # A comparison script's status $1, for the comparison named $2: 3
           # when it left a run out as not qualified (its test failed, was
@@ -777,6 +798,7 @@ jobs:
             # verdict: a run that failed, was cut short or isn't
             # `:valid? true` gives no ratio (jepsen_summary.eligibility).
             echo "$status" > "$store/test-exit"
+            run_env "$store" "etcd, $label"
             cp "$dir"/cpu-samples* "$store"/ 2>/dev/null || true
             python3 "$ci/jepsen_summary.py" "$store" --nodes-file "$RUNNER_TEMP/cluster/nodes" \
               --title "etcd $ETCD_VERSION${ETCD_JEPSEN:+ on Jepsen $ETCD_JEPSEN}${snapshots:+ at --snapshot-count $snapshots}${secure:+ with $secure}: $WORKLOAD, $NEMESIS$TITLE_SUFFIX$STORE_SUFFIX: $label" || true
@@ -810,11 +832,16 @@ jobs:
             fi
             swiftpaxos_previous=$store swiftpaxos_store=$store
             echo "$status" > "$store/test-exit"
+            run_env "$store" "swiftpaxos, $label"
             cp "$dir"/cpu-samples* "$store"/ 2>/dev/null || true
             python3 "$ci/jepsen_summary.py" "$store" --nodes-file "$RUNNER_TEMP/cluster/nodes" \
               --title "SwiftPaxos: register, none, at $clients clients: $label" || true
           }
           head_sha=$(git -C "$GITHUB_WORKSPACE/tuplesky" rev-parse --short HEAD)
+          # The commit each side's binaries were built from: this one,
+          # unless a pair's base is a ref of its own, below.
+          head_source=$(git -C "$GITHUB_WORKSPACE/tuplesky" rev-parse HEAD)
+          base_source=$head_source
           # A key's group of threads in the register workloads: 2n, n the
           # nodes (jepsen_key_groups.py; key 0 alone can hide it).
           key_group=$((2 * $(grep -c . "$RUNNER_TEMP/cluster/nodes")))
@@ -861,7 +888,10 @@ jobs:
           # the caught-up check below holds the restarted voter; anything
           # less proves nothing and fails the job (jepsen_disk_check.py). A
           # voter still running at the cleanup is warned: the full disk
-          # never stopped it within the hold.
+          # never stopped it within the hold. This branch's build has the
+          # state digest (task-d152), so its run may not say its voters'
+          # states were not compared; another ref's build (a base, or the
+          # head of a +env pair) may.
           barriers() {
             local r label store bad=0 warned=0 wiped
             for r in "$@"; do
@@ -893,6 +923,11 @@ jobs:
                 echo "::error::$label: not every voter reached the highest executed position at the barrier: $(awk '/^node=/ && !/ wiped=yes/ && !(/ fresh=yes/ && / gap=0 /) {sub(/^node=/, ""); printf "%s%s", sep, $0; sep="; "}' "$store/barrier.txt") ($(head -n 1 "$store/barrier.txt"))"
                 bad=1
               fi
+              if [[ $label == head* && $IN_PAIR_BASE != *+env:* ]] \
+                && grep -qs '^result=unsupported ' "$store"/digests-*.txt; then
+                echo "::error::$label: this build's coordctl or coordd gave no state digest, so the voters' states were not compared"
+                bad=1
+              fi
             done
             return $bad
           }
@@ -904,7 +939,7 @@ jobs:
             run_one "$GITHUB_WORKSPACE/tuplesky/target/release" "$RUNNER_TEMP" "$graph" \
               ${head_workers[@]+"${head_workers[@]}"} || rc=$?
             store=$(readlink -f store/latest || true)
-            if [ -n "$store" ]; then echo "$rc" > "$store/test-exit"; barriers "head=$store" || rc=1; fi
+            if [ -n "$store" ]; then echo "$rc" > "$store/test-exit"; run_env "$store" head "$head_source" "$PROFILE"; barriers "head=$store" || rc=1; fi
             # One run: the etcd baseline alone, with TLS where the input
             # asks for it (ETCD_HEADLINE), as a sweep's headline is; its
             # side rows need a sweep.
@@ -999,6 +1034,8 @@ jobs:
               fi
               head_bin=$base_bin base_args=(--voter-env "${IN_PAIR_BASE#*+env:}")
               head_sha="$PAIR_BASE_REF at $(git -C "$GITHUB_WORKSPACE/tuplesky-base" rev-parse --short HEAD)"
+              base_source=$(git -C "$GITHUB_WORKSPACE/tuplesky-base" rev-parse HEAD)
+              head_source=$base_source
               base_name="$head_sha with ${IN_PAIR_BASE#*+env:}" ;;
             *)
               # A base from before the admission rate was provisioned
@@ -1007,6 +1044,7 @@ jobs:
                   "$GITHUB_WORKSPACE/tuplesky-base/crates/coord-harness/src/bin/coord-harness.rs"; then
                 echo "::warning::pair-base $IN_PAIR_BASE provisions no admission rate: its frontends admit the daemon's 1000 a second, the head's $ADMISSION_RATE"
               fi
+              base_source=$(git -C "$GITHUB_WORKSPACE/tuplesky-base" rev-parse HEAD)
               base_name="$IN_PAIR_BASE at $(git -C "$GITHUB_WORKSPACE/tuplesky-base" rev-parse --short HEAD)" ;;
           esac
           rc=0 n=0 runs=() previous=""
@@ -1014,7 +1052,7 @@ jobs:
           # when $2 is "graph", named $3 in its summary's title and $4 in
           # the final table.
           one_side() {
-            local side=$1 graph=$2 where=$3 label=$4 dir name store status=0
+            local side=$1 graph=$2 where=$3 label=$4 dir name store source status=0
             n=$((n + 1))
             dir="$RUNNER_TEMP/run-$n"
             local profile=$PROFILE
@@ -1036,10 +1074,10 @@ jobs:
               elif [ -n "$harness_name" ]; then
                 unset "$harness_name"
               fi
-              name=$base_name
+              name=$base_name source=$base_source
             else
               run_one "$head_bin" "$dir" "$graph" ${head_workers[@]+"${head_workers[@]}"} || status=$?
-              name=$head_sha
+              name=$head_sha source=$head_source
             fi
             if [ "$status" != 0 ]; then rc=$status; fi
             store=$(readlink -f store/latest || true)
@@ -1049,6 +1087,7 @@ jobs:
             fi
             previous=$store
             echo "$status" > "$store/test-exit"
+            run_env "$store" "$label" "$source" "$profile"
             cp "$dir"/cpu-samples* "$dir"/leader-profile*.txt "$dir"/follower-profile*.txt "$dir"/transport-profile*.txt "$dir"/materializer-profile*.txt "$dir"/appender-profile*.txt "$store"/ 2>/dev/null || true
             for db in "$store"/n*/domain.redb; do
               [ -e "$db" ] || continue
@@ -1321,6 +1360,29 @@ jobs:
             echo "::error::A voter stopped on a divergence or a recovery cycle (above); the execution order around it is in the step before."
             exit 1
           fi
+      - name: Write the qualification manifest
+        if: always() && env.CPU_MISS != 'true'
+        # What a citation of this job has to say (#312, D; task-d153;
+        # scripts/ci/jepsen_manifest.py): the commits, each run's seed,
+        # features, faults injected, load and outcome, and whether the run
+        # stands as evidence. It records and fails nothing: the steps above
+        # fail the job. After them, so it reads the stores they finished.
+        continue-on-error: true
+        run: |
+          python3 tuplesky/scripts/ci/jepsen_manifest.py --workspace "$GITHUB_WORKSPACE" \
+            --disk-probe "$RUNNER_TEMP/disk-probe.txt" --out "$RUNNER_TEMP/qualification.json"
+      - name: Keep the qualification manifest
+        # An artifact of its own, kept longer than the stores, whose three
+        # days are too short for a manifest a release cites.
+        # A failed upload fails no job either.
+        if: always() && env.CPU_MISS != 'true'
+        continue-on-error: true
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: qualification
+          path: ${{ runner.temp }}/qualification.json
+          retention-days: 90
+          if-no-files-found: warn
       - name: Pack the Jepsen store
         if: always() && env.CPU_MISS != 'true'
         # Jepsen names each run's directory by its start time, and

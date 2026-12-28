@@ -17,9 +17,9 @@ $GITHUB_STEP_SUMMARY when set:
 * the settings the steps ran with (scenario, workload, faults, network,
   time limit, clients, rate, journal profile, checkpoint interval,
   features asked and each run's features at genesis, workers, store, the
-  etcd baseline), and that there is no seed to give: Jepsen draws its
-  operations from the JVM's unseeded randomness, so a run is its history,
-  kept in its store;
+  etcd baseline), and each TupleSky run's seed, which fixes what Jepsen
+  draws and not when it interleaves, so a run is still its history, kept in
+  its store;
 * the hosts: where each ran (region, zone, instance type and image), its
   CPU, memory, kernel and system, the filesystem its stores sat on and its
   idle fdatasync latency, and the round trips between them;
@@ -48,12 +48,11 @@ import statistics
 import subprocess
 import sys
 
+import jepsen_manifest as jm
 import jepsen_summary as js
 import jepsen_sweep as sw
 
 USER_HZ = 100
-SEED_NOTE = ("none: Jepsen draws its operations from the JVM's unseeded randomness, so a run is its "
-             "history, kept in its store (jepsen.log, history.edn)")
 
 
 def git_head(path: str) -> str:
@@ -164,7 +163,8 @@ def read_run(system: str, store: str, samples: dict, ws: str, labels: dict | Non
     if not os.path.exists(log):
         return run
     with open(log, encoding="utf-8", errors="replace") as f:
-        ops = js.parse_ops(f.readlines())
+        lines = f.readlines()
+    ops = js.parse_ops(lines)
     client = [o for o in ops if not o.process.startswith(":")]
     if not client:
         return run
@@ -182,10 +182,9 @@ def read_run(system: str, store: str, samples: dict, ws: str, labels: dict | Non
     known = [c for c in cores.values() if c is not None]
     if known and step.completed and len(known) == len(cores) and step.window_s:
         run["servers_cpu_ms_per_op"] = round(sum(known) * step.window_s * 1000 / step.completed, 4)
-    features = os.path.join(store, "features-genesis.txt")
-    if os.path.exists(features):
-        with open(features, encoding="utf-8", errors="replace") as f:
-            run["features_at_genesis"] = f.read().strip()[:2000]
+    run["seed"] = jm.seed(jm.command_line(lines))
+    if at_genesis := jm.features(store).get("genesis"):
+        run["features_at_genesis"] = at_genesis
     return run
 
 
@@ -260,7 +259,7 @@ def build(a) -> dict:
             "etcd_version": env.get("ETCD_VERSION", ""),
         },
         "settings": {k: env[k] for k in SETTINGS if k in env},
-        "seed": SEED_NOTE,
+        "seed_note": jm.SEED_NOTE,
         "network": {"shape": (plan or {}).get("shape", a.cluster),
                     "regions": [r["name"] for r in (plan or {}).get("regions", [])],
                     "round_trips": rtt},
