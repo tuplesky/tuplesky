@@ -209,6 +209,17 @@ struct ReleaseAgain {
     executed_by: coord_types::ids::ExecutionPosition,
 }
 
+/// What a leader's catch-up reserve holds now (task-d172, task-d173).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CatchUpReading {
+    /// The rate the reserve holds the domain to, if one runs.
+    pub rate: Option<u32>,
+    /// The voters a reserve runs for, each with its lag.
+    pub lagging: Vec<(ReplicaId, u64)>,
+    /// The voters marked for replacement.
+    pub replace: Vec<(ReplicaId, crate::reserve::Replace)>,
+}
+
 impl<P: Persistence> Voter<P> {
     /// A voter over `node`, taking local submissions from `ingress` and
     /// voting at `ballot`.
@@ -284,6 +295,26 @@ impl<P: Persistence> Voter<P> {
             .filter(|_| ballot.is_some() && self.reserve_ballot == ballot)
             .and_then(|r| r.rate(self.domain_per_second(), now));
         (rate, self.reserve_limited)
+    }
+
+    /// The reserve as this voter keeps it now, if it leads the ballot it
+    /// was kept under: the voters a reserve runs for, each with its lag,
+    /// and the voters marked for replacement (task-d173).
+    pub fn catch_up_reading(&self, now: std::time::Instant) -> Option<CatchUpReading> {
+        let ballot = self.leading().map(|l| l.ballot);
+        let reserve = self
+            .reserve
+            .as_ref()
+            .filter(|_| ballot.is_some() && self.reserve_ballot == ballot)?;
+        Some(CatchUpReading {
+            rate: reserve.rate(self.domain_per_second(), now),
+            lagging: reserve.lagging(now),
+            replace: reserve
+                .replace()
+                .iter()
+                .map(|(voter, mark)| (*voter, *mark))
+                .collect(),
+        })
     }
 
     fn domain_per_second(&self) -> Option<u32> {

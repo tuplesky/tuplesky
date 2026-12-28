@@ -116,11 +116,25 @@ struct Track {
     measured: Option<f64>,
 }
 
+/// A voter marked for replacement (task-d173): its reserve ran its bound
+/// without it closing its lag.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Replace {
+    /// When its reserve ran out, by the leader's clock.
+    pub since: Instant,
+    /// Commands it was behind at its last report.
+    pub behind: u64,
+}
+
 /// The leader's catch-up reserve.
 #[derive(Clone, Debug)]
 pub struct CatchUpReserve {
     limits: ReserveLimits,
     voters: BTreeMap<ReplicaId, Track>,
+    /// Voters marked for replacement (task-d173). Kept while this replica
+    /// leads the ballot, through a voter's silence, until it closes its
+    /// lag.
+    replace: BTreeMap<ReplicaId, Replace>,
     started: u64,
     expired: u64,
 }
@@ -131,6 +145,7 @@ impl CatchUpReserve {
         CatchUpReserve {
             limits,
             voters: BTreeMap::new(),
+            replace: BTreeMap::new(),
             started: 0,
             expired: 0,
         }
@@ -155,6 +170,16 @@ impl CatchUpReserve {
     /// ballot.
     pub fn clear(&mut self) {
         self.voters.clear();
+        self.replace.clear();
+    }
+
+    /// The voters marked for replacement (task-d173): each ran its
+    /// reserve out without closing its lag, and has not closed it since.
+    /// A voter behind what its peers can still send it (task-d32's case)
+    /// makes no progress under its reserve, so it is marked the same way,
+    /// at the reserve's bound.
+    pub const fn replace(&self) -> &BTreeMap<ReplicaId, Replace> {
+        &self.replace
     }
 
     /// The voters a reserve now runs for, each with its lag.
@@ -190,6 +215,13 @@ impl CatchUpReserve {
             .retain(|_, t| now.saturating_duration_since(t.last.0) <= limits.stale);
         for (voter, t) in &mut self.voters {
             if let Some(change) = Self::expire(&limits, *voter, t, now) {
+                self.replace.insert(
+                    *voter,
+                    Replace {
+                        since: now,
+                        behind: t.lag,
+                    },
+                );
                 ended.push(change);
             }
         }
@@ -239,6 +271,12 @@ impl CatchUpReserve {
             lag,
             measured: None,
         };
+        // A voter marked for replacement takes no reserve again until it
+        // closes its lag, silent in between or not (task-d173).
+        let fresh = Track {
+            expired: self.replace.contains_key(&voter),
+            ..fresh
+        };
         let t = self.voters.entry(voter).or_insert(fresh);
         if stale_before {
             // Back from a partition: it starts over.
@@ -254,7 +292,11 @@ impl CatchUpReserve {
         }
         t.last = (now, executed);
         t.lag = lag;
+        if let Some(mark) = self.replace.get_mut(&voter) {
+            mark.behind = lag;
+        }
         if lag <= limits.lag {
+            self.replace.remove(&voter);
             // Closed only where a reserve ran: a voter back before its
             // reserve started changed nothing in the domain (#476 review).
             let had = t.reserve.is_some() || t.expired;
@@ -281,7 +323,16 @@ impl CatchUpReserve {
         }
         if t.reserve.is_some() {
             let ended = Self::expire(&limits, voter, t, now);
-            self.expired += u64::from(ended.is_some());
+            if ended.is_some() {
+                self.expired += 1;
+                self.replace.insert(
+                    voter,
+                    Replace {
+                        since: now,
+                        behind: lag,
+                    },
+                );
+            }
             return ended;
         }
         if now.saturating_duration_since(since) < limits.behind_for {
@@ -541,5 +592,51 @@ mod tests {
         ));
         assert_eq!(reserve.rate(Some(2000), at(30_000)), Some(640));
         assert_eq!(reserve.lagging(at(30_000)), vec![(r(10), 50_000)]);
+    }
+
+    /// A voter whose reserve runs out is marked for replacement (task-d173):
+    /// the mark stays through its silence, takes it no new reserve when it
+    /// comes back still behind, follows its lag, and goes once it closes
+    /// its lag; a new ballot drops it.
+    #[test]
+    fn a_reserve_run_out_marks_its_voter_for_replacement() {
+        let t0 = Instant::now();
+        let at = |s: u64| t0 + Duration::from_secs(s);
+        let mut reserve = CatchUpReserve::new(limits());
+        for s in (0..=625).step_by(5) {
+            reserve.report(r(11), 0, 5000, 0, at(s));
+        }
+        assert!(reserve.replace().is_empty(), "not before the bound");
+        assert_eq!(reserve.tick(at(631)).len(), 1);
+        assert_eq!(
+            reserve.replace().get(&r(11)),
+            Some(&Replace {
+                since: at(631),
+                behind: 5000
+            })
+        );
+        // Silent for a minute: forgotten by the reserve, still marked.
+        assert!(reserve.tick(at(700)).is_empty());
+        assert!(reserve.replace().contains_key(&r(11)));
+        // Back, further behind: no new reserve however long, the mark
+        // follows its lag.
+        for s in (700..=760).step_by(5) {
+            assert_eq!(reserve.report(r(11), 0, 9000, 0, at(s)), None);
+        }
+        assert_eq!(reserve.started(), 1);
+        assert_eq!(reserve.replace()[&r(11)].behind, 9000);
+        // Caught up: the mark goes.
+        assert_eq!(
+            reserve.report(r(11), 9000, 9000, 0, at(765)),
+            Some(ReserveChange::Closed { voter: r(11) })
+        );
+        assert!(reserve.replace().is_empty());
+        // Marked again, then a new ballot: nothing is kept.
+        for s in (800..=1430).step_by(5) {
+            reserve.report(r(12), 0, 5000, 0, at(s));
+        }
+        assert!(reserve.replace().contains_key(&r(12)));
+        reserve.clear();
+        assert!(reserve.replace().is_empty());
     }
 }

@@ -1,5 +1,6 @@
 //! `coordctl`: login, refresh, logout and status, and a running node's
-//! feature activation (task-d99) and state digest (task-d152).
+//! feature activation (task-d99), state digest (task-d152) and catch-up
+//! status (task-d173).
 
 use std::path::PathBuf;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -12,7 +13,8 @@ use coordctl::{
 #[derive(Parser)]
 #[command(name = "coordctl", about = "TupleSky operator CLI")]
 struct Cli {
-    /// Broker base URL (every command but `feature` and `state`).
+    /// Broker base URL (every command but `feature`, `state` and
+    /// `catch-up`).
     #[arg(long)]
     broker: Option<String>,
     /// Registered client identifier.
@@ -80,6 +82,23 @@ enum Command {
         #[command(subcommand)]
         action: SessionAction,
     },
+    /// A leader's catch-up reserve (task-d172) and the voters it marked
+    /// for replacement (task-d173), through its admin socket.
+    CatchUp {
+        /// The voter's admin socket: `<state_directory>/admin.sock`.
+        #[arg(long)]
+        socket: PathBuf,
+        #[command(subcommand)]
+        action: CatchUpAction,
+    },
+}
+
+#[derive(Subcommand)]
+enum CatchUpAction {
+    /// The rate the reserve holds the domain to, the voters it runs for,
+    /// and the voters marked for replacement, each with its lag. Only the
+    /// leader keeps a reserve: ask it.
+    Status,
 }
 
 #[derive(Subcommand)]
@@ -210,6 +229,13 @@ async fn main() {
     if let Command::Session { socket, action } = &cli.command {
         session(socket, action);
     }
+    if let Command::CatchUp {
+        socket,
+        action: CatchUpAction::Status,
+    } = &cli.command
+    {
+        ask(socket, "catch-up status", Duration::from_secs(20));
+    }
     let Some(broker) = cli.broker.clone() else {
         eprintln!("--broker is required for this command");
         std::process::exit(2);
@@ -314,7 +340,10 @@ async fn main() {
                 .map_err(CliError::Store)
                 .and(result)
         }
-        Command::Feature { .. } | Command::State { .. } | Command::Session { .. } => {
+        Command::Feature { .. }
+        | Command::State { .. }
+        | Command::Session { .. }
+        | Command::CatchUp { .. } => {
             unreachable!("answered above")
         }
         Command::Status => match store.load() {

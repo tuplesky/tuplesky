@@ -1010,6 +1010,9 @@ pub struct Domain<P: Persistence> {
     /// this thread, at most one at a time (task-d152). Its worker drops it
     /// before it answers, so whoever has an answer can ask again.
     digesting: std::sync::Weak<()>,
+    /// When the voters marked for replacement were last named in the log
+    /// (task-d173): once a minute while any is.
+    replace_said: Option<std::time::Instant>,
     /// Lease and private-TTL expiry, where this process votes. A node
     /// that runs no voter schedules nothing: an expiry is a command,
     /// and proposing one is a leader's.
@@ -2073,6 +2076,7 @@ impl<P: Persistence + LocalBaseline> Domain<P> {
             links: CollectorLinks::new(Vec::new()),
             admin: None,
             digesting: std::sync::Weak::new(),
+            replace_said: None,
             expiry: None,
             retirements: None,
             asked: None,
@@ -2369,6 +2373,9 @@ impl<P: Persistence + LocalBaseline> Domain<P> {
             reserve_limited: voter.reserve_reading(std::time::Instant::now()).1,
             progress_reports: voter.progress_counts().0,
             progress_reports_refused: voter.progress_counts().1,
+            replace_marked: voter
+                .catch_up_reading(std::time::Instant::now())
+                .map_or(0, |r| r.replace.len() as u64),
             flush_causes: self.flush_causes,
             busy,
             uptime: now.saturating_duration_since(self.started),
@@ -2701,8 +2708,9 @@ impl<P: Persistence + LocalBaseline> Domain<P> {
 
     /// One operator's request: `feature activate <name>` or `feature
     /// status` (task-d99), `state digest` (task-d152), `session list
-    /// [<after>]` or `session revoke <session>` (task-d157). The answer's
-    /// first line is `ok` or `refused:` with the reason.
+    /// [<after>]` or `session revoke <session>` (task-d157), `catch-up
+    /// status` (task-d173). The answer's first line is `ok` or `refused:`
+    /// with the reason.
     fn on_admin(&mut self, api: &Transport, request: AdminRequest) {
         let words: Vec<&str> = request.line.split_whitespace().collect();
         if words == ["state", "digest"] {
@@ -2711,6 +2719,20 @@ impl<P: Persistence + LocalBaseline> Domain<P> {
         }
         if let ["session", "revoke", session] = words[..] {
             self.revoke_session(session, request.reply);
+            return;
+        }
+        if words == ["catch-up", "status"] {
+            let answer = match &self.backing {
+                Backing::Serving(_) => "refused: this node does not vote\n".to_owned(),
+                Backing::Voting(voter) => {
+                    let now = std::time::Instant::now();
+                    format!(
+                        "ok\n{}",
+                        catch_up_status_text(voter.catch_up_reading(now).as_ref(), now)
+                    )
+                }
+            };
+            let _ = request.reply.send(answer);
             return;
         }
         let answer = match (&mut self.backing, words.as_slice()) {
@@ -2763,7 +2785,8 @@ impl<P: Persistence + LocalBaseline> Domain<P> {
                 }
             }
             _ => "refused: expected `feature activate <name>`, `feature status`, \
-                  `state digest`, `session list` or `session revoke <session>`\n"
+                  `state digest`, `session list`, `session revoke <session>` \
+                  or `catch-up status`\n"
                 .to_owned(),
         };
         let _ = request.reply.send(answer);
@@ -4126,6 +4149,17 @@ impl<P: Persistence + LocalBaseline> Domain<P> {
         let at = std::time::Instant::now();
         voter.tick_reserve(at);
         log_reserve(voter, at);
+        if self
+            .replace_said
+            .is_none_or(|said| at.saturating_duration_since(said) >= REPLACE_EVERY)
+            && let Some(reading) = voter.catch_up_reading(at)
+            && !reading.replace.is_empty()
+        {
+            for line in replace_lines(&reading, at) {
+                println!("coordd: {line}");
+            }
+            self.replace_said = Some(at);
+        }
         // Freshness (#320): stamp what the committed projection has
         // reached, and ask the leader of the ballot this voter follows
         // again when an ask is due.
@@ -6893,6 +6927,65 @@ fn reads(counts: &coord_daemon::reads::ReadCounts) -> coord_daemon::metrics::Rea
     }
 }
 
+/// How often the voters marked for replacement are named in the log.
+const REPLACE_EVERY: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// The log's lines for the voters marked for replacement (task-d173).
+fn replace_lines(
+    reading: &coord_daemon::voter::CatchUpReading,
+    now: std::time::Instant,
+) -> Vec<String> {
+    reading
+        .replace
+        .iter()
+        .map(|(voter, mark)| {
+            format!(
+                "replace: voter {} ran its catch-up reserve out {} s ago and is {} commands \
+                 behind; the domain runs one fault short until it catches up. Restart it on \
+                 faster hardware or a better link, keeping its store",
+                coord_daemon::feature::hex(voter),
+                now.saturating_duration_since(mark.since).as_secs(),
+                mark.behind
+            )
+        })
+        .collect()
+}
+
+/// `coordctl catch-up status`'s text (task-d173): this voter's view, the
+/// domain's where it leads.
+pub fn catch_up_status_text(
+    reading: Option<&coord_daemon::voter::CatchUpReading>,
+    now: std::time::Instant,
+) -> String {
+    use coord_daemon::feature::hex;
+    use std::fmt::Write as _;
+    let Some(reading) = reading else {
+        return "this voter does not lead, or keeps no catch-up reserve: ask the leader\n"
+            .to_owned();
+    };
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "reserve {}",
+        reading
+            .rate
+            .map_or_else(|| "none".to_owned(), |r| format!("{r}/s"))
+    );
+    for (voter, behind) in &reading.lagging {
+        let _ = writeln!(out, "voter {} lagging behind {behind}", hex(voter));
+    }
+    for (voter, mark) in &reading.replace {
+        let _ = writeln!(
+            out,
+            "voter {} replace behind {} since {} s",
+            hex(voter),
+            mark.behind,
+            now.saturating_duration_since(mark.since).as_secs()
+        );
+    }
+    out
+}
+
 /// Whether a progress report came from the collector beside the voter it
 /// names (task-d172): the connection's collector certificate names that
 /// node, at the incarnation the membership holds for it as a voter now. A
@@ -8437,6 +8530,46 @@ mod tests {
             &progress,
             |_| None
         ));
+    }
+
+    /// `coordctl catch-up status` names the reserve's rate, the voters it
+    /// runs for and the voters marked for replacement (task-d173), and a
+    /// voter that keeps no reserve sends the operator to the leader; the
+    /// log names each marked voter with what to do.
+    #[test]
+    fn catch_up_status_names_lagging_and_marked_voters() {
+        use coord_daemon::reserve::Replace;
+        use coord_daemon::voter::CatchUpReading;
+        let now = std::time::Instant::now();
+        let reading = CatchUpReading {
+            rate: Some(640),
+            lagging: vec![(ReplicaId([1; 16]), 5000)],
+            replace: vec![(
+                ReplicaId([2; 16]),
+                Replace {
+                    since: now - std::time::Duration::from_secs(90),
+                    behind: 9000,
+                },
+            )],
+        };
+        let text = super::catch_up_status_text(Some(&reading), now);
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines[0], "reserve 640/s");
+        assert!(lines[1].starts_with("voter 0101") && lines[1].ends_with("lagging behind 5000"));
+        assert!(
+            lines[2].starts_with("voter 0202")
+                && lines[2].ends_with("replace behind 9000 since 90 s"),
+            "{text}"
+        );
+        assert!(super::catch_up_status_text(None, now).contains("ask the leader"));
+        let said = super::replace_lines(&reading, now);
+        assert_eq!(said.len(), 1);
+        assert!(
+            said[0].contains("90 s ago") && said[0].contains("9000 commands behind"),
+            "{}",
+            said[0]
+        );
+        assert!(said[0].contains("Restart it on faster hardware or a better link"));
     }
 
     /// The reserve's log line names the rate the domain is held to after

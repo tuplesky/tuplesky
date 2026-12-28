@@ -575,6 +575,51 @@ fn a_lagging_voter_slows_the_leader_until_it_is_back() {
     );
 }
 
+/// A voter whose reserve runs out is marked for replacement (task-d173),
+/// and the leader's reading names it, ended by the leader's clock with no
+/// report; a voter that does not lead names nothing.
+#[test]
+fn a_leader_marks_a_voter_whose_reserve_ran_out() {
+    use coord_collector::ProgressV1;
+    use coord_daemon::reserve::{ReserveChange, ReserveLimits};
+    use coord_types::ids::ExecutionPosition;
+    use std::time::{Duration, Instant};
+
+    let boot = BootId([7; 16]);
+    let mut voter = leader(boot, IngressBudget::default());
+    voter.set_domain_rate(Some(40));
+    voter.set_reserve(Some(ReserveLimits {
+        lag: 0,
+        ..ReserveLimits::with_table(0)
+    }));
+    let report = ProgressV1 {
+        replica: r(1),
+        ballot: ballot(),
+        executed: ExecutionPosition::new(0).unwrap(),
+    };
+    let t0 = Instant::now();
+    let at = |s: u64| t0 + Duration::from_secs(s);
+    for s in (0..=625).step_by(5) {
+        voter.on_progress(&report, at(s));
+    }
+    voter.tick_reserve(at(631));
+    let changes = voter.take_reserve_changes();
+    assert!(
+        matches!(
+            changes.as_slice(),
+            [ReserveChange::Started { .. }, ReserveChange::Expired { .. }]
+        ),
+        "{changes:?}"
+    );
+    let reading = voter.catch_up_reading(at(631)).expect("it leads");
+    assert_eq!(reading.rate, None, "the reserve ended");
+    assert_eq!(
+        reading.replace.iter().map(|(v, _)| *v).collect::<Vec<_>>(),
+        vec![r(1)]
+    );
+    assert!(follower(boot).catch_up_reading(at(631)).is_none());
+}
+
 /// A voter remembers which collector submitted each command, so its
 /// evidence can go back to the one that is waiting for it.
 ///
