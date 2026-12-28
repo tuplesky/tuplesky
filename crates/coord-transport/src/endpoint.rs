@@ -2723,6 +2723,11 @@ async fn sender_loop(shared: Arc<Shared>, link: Arc<Link>, peer: Arc<Peer>) {
         Duration::ZERO
     };
     let mut open: Option<OpenStream> = None;
+    // Reuse only the two small arrays of descriptors. They grow at most
+    // to the stream frame limit. On all exits from a send, including
+    // partial writes and lost credit, drop the contents before waiting.
+    let mut batch: Vec<Queued> = Vec::new();
+    let mut chunks: Vec<bytes::Bytes> = Vec::new();
     loop {
         // The room left on the open stream; a whole stream's otherwise.
         let (room_frames, room_bytes) = match &open {
@@ -2732,12 +2737,13 @@ async fn sender_loop(shared: Arc<Shared>, link: Arc<Link>, peer: Arc<Peer>) {
             ),
             None => (most_frames, most_bytes),
         };
-        let (mut batch, rotate) = {
+        batch.clear();
+        chunks.clear();
+        let (bytes, rotate) = {
             let mut state = link.lanes[idx].lock().unwrap();
             if state.peer.as_ref().is_none_or(|p| p.id != peer.id) {
                 return;
             }
-            let mut batch: Vec<Queued> = Vec::new();
             let mut bytes = 0;
             let mut rotate = false;
             while batch.len() < room_frames {
@@ -2762,7 +2768,7 @@ async fn sender_loop(shared: Arc<Shared>, link: Arc<Link>, peer: Arc<Peer>) {
                 rotate = true;
             }
             state.stats.queued = state.queue.len();
-            (batch, rotate)
+            (bytes, rotate)
         };
         if rotate {
             // The next frame does not fit the open stream: the next
@@ -2792,7 +2798,6 @@ async fn sender_loop(shared: Arc<Shared>, link: Arc<Link>, peer: Arc<Peer>) {
         }
         let picked = Instant::now();
         let frames = batch.len() as u64;
-        let bytes: usize = batch.iter().map(|q| q.frame.len()).sum();
         let Ok(dest_permit) = acquire_finishing(&link.budget, lane, bytes, &mut open).await else {
             continue;
         };
@@ -2867,10 +2872,7 @@ async fn sender_loop(shared: Arc<Shared>, link: Arc<Link>, peer: Arc<Peer>) {
         // leave the write pending forever and stall this lane's sender
         // behind it. One write for the batch: the frames go to QUIC as
         // they are, without being copied together.
-        let mut chunks: Vec<bytes::Bytes> = batch
-            .into_iter()
-            .map(|q| bytes::Bytes::from(q.frame))
-            .collect();
+        chunks.extend(batch.drain(..).map(|q| bytes::Bytes::from(q.frame)));
         let written = timeout(
             shared.limits.frame_timeout,
             stream.send.write_all_chunks(&mut chunks),
