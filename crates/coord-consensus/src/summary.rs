@@ -1704,7 +1704,7 @@ impl HistoryMaps {
 
 #[cfg(test)]
 mod tests {
-    use super::pages::{page_digest, report_digest};
+    use super::pages::report_digest;
     use super::*;
     use crate::Phase;
     use coord_types::identity::Digest32;
@@ -1903,80 +1903,6 @@ mod tests {
     /// sweeps, each paid for by the executions since the last, and once
     /// the backlog has drained the ledger is back under the threshold.
     /// Counting growth alone, the ledger held all 2,000 for good.
-    /// task-d128 (#403 review): the ledger's slab against the two
-    /// ordered maps it replaced, over random completions, removals,
-    /// forgets and sweeps. After every step its records, their order,
-    /// its count and each command's sequence agree, every slot is
-    /// reached through the index, and no slot is a hole.
-    #[test]
-    fn the_ledger_slab_answers_as_the_two_maps_did_and_stays_dense() {
-        use alloc::collections::BTreeMap;
-        let all = rows(0, 48);
-        let mut slab = LedgerSlab::new();
-        let mut records: BTreeMap<CommandId, CommandRecord> = BTreeMap::new();
-        let mut sequences: BTreeMap<CommandId, LocalJournalSeq> = BTreeMap::new();
-        let mut state = 0x9e37_79b9_7f4a_7c15_u64;
-        let mut next = move || {
-            state ^= state << 13;
-            state ^= state >> 7;
-            state ^= state << 17;
-            state
-        };
-        for step in 0..20_000u64 {
-            let (c, r) = all[(next() % 48) as usize].clone();
-            let seq = LocalJournalSeq::new(1 + next() % 4_000).unwrap();
-            match next() % 8 {
-                0..=3 => {
-                    let record = (next() % 3 != 0).then_some(r);
-                    if sequences.get(&c).is_none_or(|seen| *seen <= seq) {
-                        sequences.insert(c, seq);
-                        match &record {
-                            Some(r) => records.insert(c, r.clone()),
-                            None => records.remove(&c),
-                        };
-                    }
-                    slab.apply_durable(c, seq, record);
-                }
-                4 => {
-                    records.insert(c, r.clone());
-                    slab.set_record(c, r);
-                }
-                5 | 6 => {
-                    records.remove(&c);
-                    sequences.remove(&c);
-                    slab.remove(&c);
-                }
-                _ => {
-                    let cut = next() % 48;
-                    records.retain(|c, _| number(c) >= cut);
-                    sequences.retain(|c, _| number(c) >= cut);
-                    slab.retain(&|c: &CommandId| number(c) >= cut);
-                }
-            }
-            assert!(
-                slab.sorted()
-                    .into_iter()
-                    .map(|(c, r)| (*c, r.clone()))
-                    .eq(records.clone()),
-                "step {step}: records"
-            );
-            assert_eq!(slab.len(), records.len(), "step {step}");
-            let held: alloc::collections::BTreeSet<CommandId> =
-                records.keys().chain(sequences.keys()).copied().collect();
-            assert_eq!(
-                slab.slots(),
-                held.len(),
-                "step {step}: a hole or a stray slot"
-            );
-            for c in &held {
-                let &at = slab.index.get(c).expect("indexed");
-                let slot = &slab.slots[at];
-                assert_eq!(slot.command, *c, "step {step}: index");
-                assert_eq!(slot.sequence, sequences.get(c).copied(), "step {step}");
-            }
-        }
-    }
-
     #[test]
     fn a_drained_backlog_is_reclaimed_by_its_executions() {
         const CAPACITY: u64 = 8;
@@ -2038,35 +1964,6 @@ mod tests {
 
     const STORE_A: StoreInstanceId = StoreInstanceId([0xa1; 16]);
     const STORE_B: StoreInstanceId = StoreInstanceId([0xb2; 16]);
-
-    /// Pages of one report from two stores are refused as inconsistent,
-    /// even with the report's own digest and each page's digest intact
-    /// (task-d121, C1; review on #326): the store is one of the things
-    /// every page of a transfer must agree on.
-    #[test]
-    fn pages_of_one_report_from_two_stores_are_inconsistent() {
-        let (_, pages) = two_pages(STORE_A);
-        // The second page as another store would send it, with the same
-        // snapshot and a digest that verifies.
-        let mut moved = pages[1].clone();
-        moved.store = STORE_B;
-        moved.digest = page_digest(
-            &moved.replica,
-            &moved.store,
-            &moved.ballot,
-            &moved.committed_ballot,
-            moved.page,
-            moved.total,
-            &moved.snapshot,
-            &moved.entries,
-        );
-        let mut assembler = ReportAssembler::new(pages[0].ballot);
-        assert_eq!(assembler.accept(pages[0].clone()), Ok(()));
-        assert_eq!(assembler.accept(moved), Err(PageError::Inconsistent));
-        // The control: the page as its store sent it completes the report.
-        assert_eq!(assembler.accept(pages[1].clone()), Ok(()));
-        assert_eq!(assembler.complete().len(), 1);
-    }
 
     /// The store is bound into the digests (task-d121, C1; review on
     /// #326): a page relabelled with another store fails its digest, and

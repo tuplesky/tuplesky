@@ -68,25 +68,25 @@ must be re-checked against the paper text at the task-19 review.
 | Source handler / rule | Rule | Rust item | Test |
 |---|---|---|---|
 | `handleNewLeader`: `r.ballot >= msg.Ballot -> return` | Only a strictly higher ballot is promised; a promise in flight already bounds later requests | `BallotState::on_new_leader` -> `PromiseRejection::NotHigher` | `tests/ballot.rs::promise_reply_waits_for_the_row_and_every_batch_before_the_cut` |
-| `handleNewLeader`: `r.ballot = msg.Ballot` (volatile) | `[EXT]` the promise is a durable row (`protocol_v1`, `PromiseRecordV1`) written before the reply; recovered at boot | `rows::promise_update`, `BallotState::recover`, `coord_storage::protocol::read_promise` | `tests/ballot.rs::old_messages_cannot_lower_a_recovered_promise` |
+| `handleNewLeader`: `r.ballot = msg.Ballot` (volatile) | `[EXT]` the promise is a durable row (`protocol_v1`, `PromiseRecordV1`) written before the reply; recovered at boot | `rows::promise_update`, `BallotState::recover`, `coord_storage::protocol::read_promise` | `tests/ballot.rs::promise_reply_waits_for_the_row_and_every_batch_before_the_cut`; proved: `proofs/README.md`, "What is proved of ballots" |
 | `MNewLeaderAckN` sent right after state change | `[EXT]` the reply requires the promise row and every batch submitted before the cut (Section 4.8) | `PromiseEffects::reply.requires` through the logical outbox | same as first row |
 | `MNewLeaderAckN.Cballot` | The synchronized ballot travels with the promise | `ProtocolMessage::Promise::synced`, `BallotState::mark_synced` | same |
-| `MNewLeader.Replica` is the candidate, ballot leader derived from it | The ballot's leader must be the sender | `PromiseRejection::LeaderMismatch` | `tests/ballot.rs::wrong_configuration_identity_never_votes` |
+| `MNewLeader.Replica` is the candidate, ballot leader derived from it | The ballot's leader must be the sender | `PromiseRejection::LeaderMismatch` | proved: `proofs/README.md`, "What is proved of ballots" |
 | `MNewLeader` carries only the ballot; any voter promises a higher one | `[EXT]` it also carries the candidate's executed position, and a voter more than a table ahead refuses with `PromiseRefused` naming its own; the candidate abandons until it has executed that far, and the refuser's next campaign goes above the refused ballot (task-d10) | `BallotState::refuses_behind`, `ProtocolMessage::PromiseRefused`, `FollowerRejection::{CampaignRefused, BehindVoters}` | `tests/activation.rs::a_candidate_a_table_behind_is_refused_and_follows_the_voter_that_refused` |
 | (no epochs in the prototype) | `[EXT]` a ballot of another epoch, a non-voter sender or a non-voting role never votes (Section 10) | `PromiseRejection::{WrongEpoch, NotAVoter, NotVoting}` | same |
 | `stopDescs` / `repchan.stop` during recovery | `[EXT]` vote-producing callbacks completing after a same-boot election update bookkeeping but never send (Section 4.8) | `coord_core::outbox::Outbox::release` with `BallotState::promised` | `tests/ballot.rs::a_same_boot_election_fences_obsolete_vote_callbacks` |
-| `getCmdDescSeq` / `getDepAndHashes` / `keyInfo` | Initialization binds payload, computes dependencies and publishes the index in one transition; a descriptor without payload is a placeholder invisible to lookups and guards (Section 4.7) | `CommandTable::{expect, initialize, conflicts, phase_of}` | `tests/ballot.rs::initialization_publishes_atomically_and_placeholders_are_invisible` |
+| `getCmdDescSeq` / `getDepAndHashes` / `keyInfo` | Initialization binds payload, computes dependencies and publishes the index in one transition; a descriptor without payload is a placeholder invisible to lookups and guards (Section 4.7) | `CommandTable::{expect, initialize, conflicts, phase_of}` | proved: `proofs/README.md`, "What is proved of the command table" |
 
 ## Dependency graph and path evidence (task-21)
 
 | Source handler / rule | Rule | Rust item | Test |
 |---|---|---|---|
 | `HashLog.Append` (`swift/dpath.go`) | Per-key hash chain over commands in local order; the head is the path evidence a fast acknowledgement carries | `graph::PathLog::append`, `chain`, `CommandRecord::{paths, path}` | `tests/graph.rs::direct_set_equality_differs_from_full_path_evidence` |
-| `HashLog.Update` / `recordLeaderHash` / `updateLogs` / `pendingUpd` | The leader's sequence number and digest synchronize the follower's prefix; early leader evidence is applied at the append; the head is recomputed over the pending suffix (no compression). `[EXT]` (task-d67, task-d68) a synchronization sets aside the suffix commands pre-accepted before its command, and the whole suffix when its command is not in it; its position is the ballot that numbered it and the number, so a new ballot's first proposal moves it and a Sync's entry never does; a leader synchronizes its own proposals as it makes them | `PathLog::{sync, hold, append, install}`, `graph::Position`, `CommandTable::{record_leader_path, synchronize_own}` | `tests/graph.rs::{leader_synchronization_aligns_follower_paths, an_orphan_is_set_aside_at_the_first_synchronization_past_it, positions_are_ballot_scoped}` |
+| `HashLog.Update` / `recordLeaderHash` / `updateLogs` / `pendingUpd` | The leader's sequence number and digest synchronize the follower's prefix; early leader evidence is applied at the append; the head is recomputed over the pending suffix (no compression). `[EXT]` (task-d67, task-d68) a synchronization sets aside the suffix commands pre-accepted before its command, and the whole suffix when its command is not in it; its position is the ballot that numbered it and the number, so a new ballot's first proposal moves it and a Sync's entry never does; a leader synchronizes its own proposals as it makes them | `PathLog::{sync, hold, append, install}`, `graph::Position`, `CommandTable::{record_leader_path, synchronize_own}` | `tests/graph.rs::an_orphan_is_set_aside_at_the_first_synchronization_past_it`; proved: `proofs/README.md`, "What is proved of the graph" |
 | `SHashesEq` (per-key set equality of checksums) | Combined evidence independent of key listing order | `graph::combined_path` | direct-set test |
 | client `accept`: checksum equality, not `Dep.Equals` | Direct-set equality is not path equality: equal `deps` with different prefixes yield different evidence and no fast path. Path equality is not set equality either: fast learning needs both (task-d34; the client `accept` row under *Normal operation*) | `vote::VoteSet::learned_by` (path and `same_set`) | direct-set test; `tests/model.rs::a_fast_acknowledgement_with_the_leaders_path_and_other_dependencies_decides_nothing` |
 | `deliver`: waits until every `desc.dep` is delivered (direct only) | `[EXT]` exact transitive closure, budgeted per turn (Section 18.2), stopping on a placeholder/unknown dependency | `graph::ClosureCursor::step`, `CommandTable::{closure_start, closure_step}` | `tests/graph.rs::closure_traversal_is_exact_and_incremental` |
-| `descPool` / `MaxDescRoutines` / `HISTORY_SIZE` | `[EXT]` bounded capacity refuses new work; unresolved acceptance is never evicted; only executed records retire, and a full table retires them before it refuses anything, so the capacity bounds outstanding work rather than a replica's lifetime | `CommandTable::{with_capacity, reclaim, retire}`, `InitError::Backpressure`, `RetireError` | `tests/graph.rs::{backpressure_refuses_new_work_without_deleting_unresolved_acceptance, a_full_table_reclaims_what_it_executed_and_nothing_else}`, `tests/activation.rs::a_cluster_serves_past_its_table_capacity` |
+| `descPool` / `MaxDescRoutines` / `HISTORY_SIZE` | `[EXT]` bounded capacity refuses new work; unresolved acceptance is never evicted; only executed records retire, and a full table retires them before it refuses anything, so the capacity bounds outstanding work rather than a replica's lifetime | `CommandTable::{with_capacity, reclaim, retire}`, `InitError::Backpressure`, `RetireError` | `tests/graph.rs::backpressure_refuses_new_work_without_deleting_unresolved_acceptance`, `tests/activation.rs::a_cluster_serves_past_its_table_capacity`; proved: `proofs/README.md`, "What is proved of the command table" |
 | `history[]` (volatile) | `[EXT]` required dependency state is a `protocol_v1` row per command (Section 5.2) | `rows::{dependency_key, dependency_update, decode_dependency}` | `tests/graph.rs::dependency_rows_round_trip` |
 
 ## Leader proposal handlers (task-22)
@@ -110,7 +110,7 @@ must be re-checked against the paper text at the task-19 review.
 | `fastAckFromLeader`: `afterPropagate.Call` (waits for `desc.propose`) | A leader proposal before the payload is held; the placeholder is invisible to lookups and guards | `Follower::on_proposal` -> `CommandTable::expect`, `HeldProposal` | `tests/follower.rs::a_proposal_before_the_payload_is_held_against_an_invisible_placeholder` |
 | `fastAckFromLeader`: `desc.phase = ACCEPT`, `desc.dep = dep` when `neq`; `TODO` guard | Adoption of the leader's order requires every dependency at least ACCEPT (explicit guard); the adopted order is persisted before the slow acknowledgement | `Follower::advance_pending` -> `CommandTable::accept`, `dependency_update` | same, and `tests/follower.rs::equal_direct_dependencies_are_not_learning_and_guards_are_explicit` |
 | `MLightSlowAck` after adoption (`sendSlowAck`) | The slow acknowledgement goes to the leader and the frontend requiring the adoption batch. `[EXT: narrower]` (task-d74, Section 4.3): not to the other voters, which learn from the leader's commit frontier, announced in the step that moves it | `ProtocolMessage::SlowAck`, `Follower::publish_to_leader_and_frontend`, `Leader::announce_advanced` | proposal-before-payload test |
-| `recordLeaderHash` on the leader's `MFastAck` | `[EXT: stricter]` (task-d34, F7): the leader's per-key path digests synchronize the follower's logs only when the follower takes the order as its own, at adoption or at a Sync's installation, not when the proposal arrives. Counterexample to the source rule: the leader orders cz, c0, c1; a follower that never held cz pre-accepted c0 and, aligned on c0's proposal, pre-accepts c1 with the leader's path over its own history. With the leader absent, recovery cannot rebuild the fast decision's ancestors from that follower's records and refuses the decided command. A command pre-accepted before one the log is then aligned to is left behind it, pre-accepted without it: the head is off every leader path until that command is aligned too or retired. A new leader's log is re-anchored at the recovered tails it anchors its first proposal after. Cost: fast-path rate when payloads reach a member in another order than the leader's proposals, and after a leader change | `FastAck::paths`, `CommandTable::record_leader_path`, `Follower::advance_pending` | `tests/follower.rs::conflict_arrival_permutations_converge_on_the_leader_order`, `tests/follower.rs::a_proposal_that_is_not_adopted_leaves_the_path_log_alone`, `tests/graph.rs::a_command_left_behind_a_synchronization_keeps_the_head_off_the_leaders`, `tests/graph.rs::a_leaders_path_follows_the_tails_it_anchors_after` |
+| `recordLeaderHash` on the leader's `MFastAck` | `[EXT: stricter]` (task-d34, F7): the leader's per-key path digests synchronize the follower's logs only when the follower takes the order as its own, at adoption or at a Sync's installation, not when the proposal arrives. Counterexample to the source rule: the leader orders cz, c0, c1; a follower that never held cz pre-accepted c0 and, aligned on c0's proposal, pre-accepts c1 with the leader's path over its own history. With the leader absent, recovery cannot rebuild the fast decision's ancestors from that follower's records and refuses the decided command. A command pre-accepted before one the log is then aligned to is left behind it, pre-accepted without it: the head is off every leader path until that command is aligned too or retired. A new leader's log is re-anchored at the recovered tails it anchors its first proposal after. Cost: fast-path rate when payloads reach a member in another order than the leader's proposals, and after a leader change | `FastAck::paths`, `CommandTable::record_leader_path`, `Follower::advance_pending` | `tests/follower.rs::conflict_arrival_permutations_converge_on_the_leader_order`, `tests/follower.rs::a_proposal_that_is_not_adopted_leaves_the_path_log_alone`, `tests/graph.rs::an_orphan_is_set_aside_at_the_first_synchronization_past_it`; proved: `proofs/README.md`, "What is proved of the graph" |
 | `commonCaseFastAck`: `msg.Ballot != r.ballot -> return`; leader identity by `r.leader()` | A proposal from a non-leader or another ballot is foreign | `FollowerRejection::ForeignProposal` | same |
 | (volatile descriptors) | `[EXT]` after a crash the table is rebuilt from durable dependency rows; a durable vote is a fact, an undurable one was never sent (Section 4.7) | `CommandTable::restore`, `Follower::recover` | `tests/follower.rs::a_crash_between_state_and_vote_preserves_the_learning_obligation` |
 | `acceptFastAndSlowAck` dep equality | Equal direct dependencies are collected as evidence, never acted on; learning is task-24, and since task-d19 equal dependencies do not make a fast acknowledgement count as an adoption | `Follower::collect` -> `VoteSet` | equal-direct-deps test |
@@ -441,36 +441,12 @@ with the guard enforced and deliberately removed. Frozen results live in
   (violation at the leader-evidence step) and removed (the oracle finds a
   command committed while its dependency is below ACCEPT).
 
-`crates/coord-consensus/tests/floor.rs` (task-52) does the same for the
-checkpoint floor: every assignment of a readiness script to each of
-three, four and five voters, every certification those promises allow,
-and every majority read of them.
-
-* `floor_scenarios.json`: the worlds explored, what was certified, the
-  positions at which two subjects were both certified (none) and the
-  majority reads that discovered less than a certified floor (none);
-* `floor_counterexamples.json`: the three rules removed one at a time --
-  a voter ready for two subjects at one position (two majorities certify
-  different state at one executed prefix), a recovery that reads one
-  report instead of a majority (it misses the floor), and possession
-  counted as readiness (a signer crashes and votes from a baseline the
-  cluster has forgotten below).
-
-`crates/coord-consensus/tests/handoff.rs` (task-54) runs the transition
-to every point at which a coordinator can die -- every assignment of a
-stance script to each of three old voters, crossed with how much the
-coordinator made durable -- and asks `resume` where to carry on.
-
-* `handoff_scenarios.json`: the worlds explored, how many resumed at
-  each stage, the worlds in which a fence was cleared (none) and the
-  worlds in which a seal and a cancellation both certified (none);
-* `handoff_counterexamples.json`: five rules removed one at a time -- a
-  voter reversing its stance (a fence cleared by a retry), a terminal
-  certificate selected before the fence (binding a state the old
-  configuration can still move past), mixed terminal roots merged (a
-  history nobody agreed on), a minority of the successor activating (a
-  successor serving while most of it holds nothing), and an
-  installation of another root counting.
+The checkpoint floor (task-52) and the sealed handoff (task-54) had such
+models too, with what they explored and the rules they took out frozen
+beside these. Verus now proves both for every run (`proofs/README.md`,
+"What is proved of floors" and "of handoffs"), and the rules are taken out
+of the code itself, as mutants that the proof has to reject.
+`proofs/retired.toml` says which proof replaced which test.
 
 ## Not claimed
 

@@ -642,7 +642,7 @@ mod tests {
     use coord_store_api::envelope::MAX_ENVELOPE_PAYLOAD;
     use coord_types::ids::{
         ClientInstanceId, ClusterId, DomainId, KvRevision, LeaseId, NamespaceId, PrincipalId,
-        ReplicaId, RequestSequence, SessionId, TrustRuleId,
+        ReplicaId, ReplicaIncarnation, RequestSequence, SessionId, StoreInstanceId, TrustRuleId,
     };
     use coord_types::logical_v1::{
         BranchOp, CanonicalOperation, KeyRange, LogicalRequest, PutOp, RangeOp, TxnOp, limits,
@@ -795,6 +795,115 @@ mod tests {
             .encode()
             .is_err()
         );
+    }
+
+    /// Every field, key and table of a row the updates write, and what a
+    /// reader refuses. The proofs take rows as they are given (task-d143):
+    /// that a proposal, a seal and a Sync come back as they were written
+    /// is this test's to show.
+    #[test]
+    fn a_proposal_a_seal_and_a_sync_come_back_as_they_were_written() {
+        let epoch = ConfigurationEpoch::new(7).unwrap();
+        let ballot = |number, leader| Ballot {
+            epoch,
+            number,
+            leader: ReplicaId([leader; 16]),
+        };
+        let command = |i| CommandId::from_canonical(&retry_key(i), &[]);
+        // An epoch's rows: the epoch, the row's tag, and what names the row
+        // among those of its tag.
+        let keyed = |tag: u8, rest: &[&[u8]]| {
+            let mut key = alloc::vec![0, 0, 0, 0, 0, 0, 0, 7, tag];
+            rest.iter().for_each(|part| key.extend_from_slice(part));
+            key
+        };
+        // The value under a key of `protocol_v1`.
+        let written = |update: StoreUpdate, key: Vec<u8>| {
+            assert_eq!(update.collection, Collection::ProtocolV1.id());
+            assert_eq!(update.key, key);
+            update.value.expect("a row")
+        };
+        let corrupt = |refused: EngineError| assert_eq!(refused.class, ErrorClass::Corrupt);
+        // A row of another kind or version, or with bytes after its record.
+        let altered = |row: &[u8], alter: fn(&mut StoreEnvelopeV1)| {
+            let mut envelope = StoreEnvelopeV1::decode(row).unwrap();
+            alter(&mut envelope);
+            envelope.encode().unwrap()
+        };
+        let alterations: [fn(&mut StoreEnvelopeV1); 3] = [
+            |row| row.record_kind = PAYLOAD_KIND,
+            |row| row.schema_version = SYNC_SCHEMA_VERSION + 1,
+            |row| row.payload.push(0),
+        ];
+
+        let proposal = ProposalRecordV1 {
+            ballot: ballot(3, 9),
+            seqnum: 11,
+            deps: alloc::vec![command(2), command(1)],
+            path: Digest32([5; 32]),
+        };
+        let row = written(
+            proposal_update(epoch, &command(4), &proposal).unwrap(),
+            keyed(PROPOSAL_TAG, &[command(4).as_bytes()]),
+        );
+        assert_eq!(decode_proposal(&row).unwrap(), proposal);
+        for alter in alterations {
+            corrupt(decode_proposal(&altered(&row, alter)).unwrap_err());
+        }
+
+        let seal = SealRecordV1 {
+            transition: crate::handoff::Transition {
+                from: epoch,
+                to: ConfigurationEpoch::new(8).unwrap(),
+                subject: Digest32([6; 32]),
+            },
+            at: ballot(4, 8),
+        };
+        let row = written(seal_update(epoch, &seal).unwrap(), keyed(SEAL_TAG, &[]));
+        assert_eq!(decode_seal(&row).unwrap(), seal);
+        for alter in alterations {
+            corrupt(decode_seal(&altered(&row, alter)).unwrap_err());
+        }
+
+        let entry = |i, phase, admission| crate::recovery::SyncEntry {
+            command: command(i),
+            phase,
+            deps: alloc::vec![command(i + 1)],
+            path: Digest32([7; 32]),
+            paths: alloc::vec![(alloc::vec![1, 2], Digest32([8; 32]))],
+            seqnum: i,
+            admission,
+        };
+        let accepted = entry(5, crate::phase::Phase::Accept, None);
+        let committed = entry(6, crate::phase::Phase::Commit, Some(Digest32([9; 32])));
+        let sync = SyncRecordV1 {
+            decision: SyncDecision {
+                ballot: ballot(0x0102, 3),
+                source_ballot: ballot(2, 1),
+                entries: [accepted, committed].map(|e| (e.command, e)).into(),
+                reproposed: [command(8), command(9)].into(),
+                counted: [(
+                    ReplicaId([3; 16]),
+                    crate::recovery::CountedStore {
+                        incarnation: ReplicaIncarnation::new(2).unwrap(),
+                        store: StoreInstanceId([4; 16]),
+                    },
+                )]
+                .into(),
+                nothing: [command(9)].into(),
+            },
+        };
+        let update = sync_update(epoch, &sync).unwrap();
+        // What a candidate binds is the same row.
+        assert_eq!(bounded_sync_update(epoch, &sync.decision).unwrap(), update);
+        let row = written(
+            update,
+            keyed(SYNC_TAG, &[&[0, 0, 0, 0, 0, 0, 1, 2], &[3; 16]]),
+        );
+        assert_eq!(decode_sync(&row).unwrap(), sync);
+        for alter in alterations {
+            corrupt(decode_sync(&altered(&row, alter)).unwrap_err());
+        }
     }
 
     /// Transactions of as many operations as one may have, whose keys,

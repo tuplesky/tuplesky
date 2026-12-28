@@ -1,4 +1,4 @@
-# The Verus proofs (task-d137 to task-d140, task-d142)
+# The Verus proofs (task-d137 to task-d140, task-d142, task-d143)
 
 [Verus](https://github.com/verus-lang/verus) proves, for every input and
 every order of calls, that a function keeps the contract written on it. This
@@ -7,8 +7,9 @@ changes they must reject. The plan entries are
 [task-d137](../docs/design/tuplesky-prs-plan.md#task-d137),
 [task-d138](../docs/design/tuplesky-prs-plan.md#task-d138),
 [task-d139](../docs/design/tuplesky-prs-plan.md#task-d139),
-[task-d140](../docs/design/tuplesky-prs-plan.md#task-d140) and
-[task-d142](../docs/design/tuplesky-prs-plan.md#task-d142); TIP-0002 has the
+[task-d140](../docs/design/tuplesky-prs-plan.md#task-d140),
+[task-d142](../docs/design/tuplesky-prs-plan.md#task-d142) and
+[task-d143](../docs/design/tuplesky-prs-plan.md#task-d143); TIP-0002 has the
 rest of the programme
 ([docs/tip-0002-verification.md](../docs/tip-0002-verification.md)). The
 bounded checks beside them, with Kani, are in [kani.md](kani.md).
@@ -17,6 +18,7 @@ bounded checks beside them, with Kani, are in [kani.md](kani.md).
 | --- | --- |
 | [`proofs.toml`](proofs.toml) | The crates proved, and the mutants the proofs must reject. |
 | [`trust.toml`](trust.toml) | Every assumption, and every precondition left to code Verus does not check. CI compares it with the sources, their text included. |
+| [`retired.toml`](retired.toml) | The tests that a proof replaced, each with its proof, the premises, the tests that remain and a mutant. |
 | [`laws.rs`](../crates/coord-types/src/laws.rs) | The laws of a derived `==` and a derived order, as macros for any crate; [`laws/trusted.rs`](../crates/coord-types/src/laws/trusted.rs) is all they assume. |
 | [`ids/proof.rs`](../crates/coord-types/src/ids/proof.rs) | Those laws for each identifier, counter and digest. |
 | [`capability/proof.rs`](../crates/coord-core/src/capability/proof.rs) | What a sealed result says. |
@@ -1580,6 +1582,31 @@ Not covered:
   command pass for more reasons than on one key.
 - **Fast decisions under C1**, which no voter runs.
 
+## Which tests a proof replaced
+
+[`retired.toml`](retired.toml) lists every test taken out because a proof
+covers it (task-d143). A test goes only if all of this is so:
+
+- **A proof covers what it asked**, and says which TIP-0002 property that is.
+- **The premises are written down**, and tests that check them remain.
+- **Nothing is lost that only it noticed.** Of the changes that the test failed
+  on, each is rejected by Verus or fails a test that stays. One of them is a
+  mutant of `proofs.toml`, so the job checks that it still is.
+- **Success is still asked for.** Where a contract allows a refusal without
+  saying when, as that of `handoff::resume` does, tests that stay get each
+  success it can return.
+
+Tests of what is listed above as not covered stay, and so do the tests of
+progress, budgets and cost, `model.rs`, `differential.rs` and the simulator's
+rows. `leader.rs` and `follower.rs` have no contracts, so the tests that drive a
+whole replica stay: they check that the machines call what is proved as its
+contracts ask.
+
+To take out another, add its entry; `check_proofs.py retired` checks the names,
+and that each test that remains is one that always runs.
+If a proof or a mutant named there goes, the entry needs another, or the test
+comes back.
+
 ## How the source is written
 
 The contracts are attributes that only Verus reads
@@ -1616,7 +1643,7 @@ there.
 python3 scripts/ci/install_tools.py --proofs   # verus, verus-z3 and verusfmt into ~/.cargo/bin
 rustup toolchain install 1.100.1 --profile minimal
 cargo xtask check-tools --proofs
-python3 scripts/ci/check_proofs.py              # trust, format, verify, mutants
+python3 scripts/ci/check_proofs.py              # trust, retired, format, verify, mutants
 python3 scripts/ci/check_proofs.py verify       # about 100 seconds on 4 cores
 python3 scripts/ci/check_proofs.py measure      # proof lines to the code lines they cover, the slowest functions
 ```
