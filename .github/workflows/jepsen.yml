@@ -218,7 +218,11 @@ env:
 
 jobs:
   jepsen:
-    name: jepsen (docker cluster)
+    strategy:
+      fail-fast: false
+      matrix:
+        delay: [0, 5, 12]
+    name: jepsen (extra flush delay ${{ matrix.delay }} ms)
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     env:
@@ -468,12 +472,25 @@ jobs:
         # device under it with its write cache, and an fdatasync's latency
         # there while the disk is idle (scripts/ci/disk_probe.py). Run for
         # tmpfs too, so every job says what disk its runner has.
+        if: matrix.delay == 0
         continue-on-error: true
         run: |
           root=$(docker info -f '{{.DockerRootDir}}' 2>/dev/null || echo /var/lib/docker)
           sudo python3 -E -s tuplesky/scripts/ci/disk_probe.py "$root/tuplesky-disk-probe" | tee "$RUNNER_TEMP/disk-probe.txt"
           sudo rmdir "$root/tuplesky-disk-probe" || true
           { echo "**Runner's disk** (store $STORE; Docker's data root $root):"; echo; sed 's/^/- /' "$RUNNER_TEMP/disk-probe.txt"; echo; } >> "$GITHUB_STEP_SUMMARY"
+      - name: Set up a private delayed-flush filesystem for all three systems
+        if: matrix.delay != 0
+        env:
+          DELAY_MS: ${{ matrix.delay }}
+        run: |
+          test "$STORE" = disk-barrier
+          test "$NODES" = 5
+          test -z "$FILL_DISK"
+          bash tuplesky/scripts/ci/slow.sh
+          sudo python3 -Es tuplesky/scripts/ci/disk_probe.py "$RUNNER_TEMP/slow/probe-dir" --count 250 | tee "$RUNNER_TEMP/disk-probe.txt"
+          echo "STORE_SUFFIX=, private ext4, write barriers on, dm-delay $DELAY_MS ms on flush" >> "$GITHUB_ENV"
+          sed -i 's|docker run -d --name|docker run -d --volume "$RUNNER_TEMP/slow/$node:/opt" --name|' jepsen/tuplesky/docker/up.sh
       - name: Stand the cluster up
         # With store tmpfs, /opt, which holds each voter's binary and store
         # (/opt/tuplesky), is a tmpfs. Not /opt/tuplesky itself: the test
@@ -499,6 +516,15 @@ jobs:
           fi
           jepsen/tuplesky/docker/up.sh --nodes "$NODES" --dir "$RUNNER_TEMP/cluster" \
             ${up[@]+"${up[@]}"}
+      - name: Check every node's storage mount
+        if: matrix.delay != 0
+        run: |
+          for node in n{1..5}; do
+            source=$(docker inspect --format '{{range .Mounts}}{{if eq .Destination "/opt"}}{{.Source}}{{end}}{{end}}' "$node")
+            echo "$node mounted $source at /opt"
+            test "$source" = "$RUNNER_TEMP/slow/$node"
+            test "$(findmnt -n -o SOURCE -T "$source")" = "/dev/mapper/delay-$GITHUB_RUN_ID"
+          done
       - name: Read the nodes' CPU quota
         # Each node container's cgroup CPU limit and its throttling so far
         # (cgroup v2's cpu.max and cpu.stat): a quota would hold a voter's
@@ -1356,7 +1382,7 @@ jobs:
         if: always() && env.CPU_MISS != 'true'
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
-          name: jepsen-store-${{ env.SCENARIO }}-${{ env.WORKLOAD }}
+          name: jepsen-store-${{ matrix.delay }}-${{ env.SCENARIO }}-${{ env.WORKLOAD }}
           path: |
             ${{ runner.temp }}/jepsen-store.tgz
             ${{ runner.temp }}/jepsen-store-etcd.tgz
