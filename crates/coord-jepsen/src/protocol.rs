@@ -8,6 +8,12 @@
 //! {"f": "cas",   "key": K, "value": [OLD, NEW]} -> [OLD, NEW], or fail
 //! {"f": "txn",   "value": [["r", K, null], ["append", K, V], ["w", K, V], ...]}
 //!                                               -> the micro-operations, reads filled in
+//! {"f": "lease-grant",  "key": K, "value": TTL}        -> TTL, in seconds
+//! {"f": "lease-attach", "key": K, "value": [COUNT, V]} -> [COUNT, V]
+//! {"f": "lease-renew",  "key": K}  -> the lease's renewal sequence
+//! {"f": "lease-revoke", "key": K}  -> how many keys it deleted
+//! {"f": "lease-ttl",    "key": K}  -> {"renewals": N, "keys": COUNT}
+//! {"f": "lease-read",   "key": K, "value": COUNT} -> the COUNT keys' values
 //! ```
 //!
 //! and every answer is `{"type": "ok", "value": ...}`,
@@ -27,7 +33,14 @@
 //! and the transaction is atomic at the second's execution point. The
 //! guard failing is an established result in which nothing was written:
 //! `fail`.
+//!
+//! A key has one lease, granted once. `lease-attach` puts V at each of
+//! COUNT keys of the lease's own in one transaction, and `lease-read` is
+//! one snapshot of them, so it sees all of an attach and all of an ending
+//! or none of either. A lease operation that finds no lease, because it
+//! ended or was never granted, is `fail` with `lease-not-found`.
 
+use coord_types::logical_v1::LogicalRequest;
 use serde_json::{Value, json};
 
 use crate::ops::{self, Answer, Codec, Micro, Verdict};
@@ -105,8 +118,58 @@ async fn run(session: &mut Session, codec: &Codec, request: &Value) -> Result<Ve
                 .collect::<Result<Vec<_>, _>>()?;
             Ok(txn(session, codec, &mops).await)
         }
+        Some("lease-grant") => {
+            let ttl = field(request, "value")?
+                .as_u64()
+                .and_then(|ttl| u32::try_from(ttl).ok())
+                .ok_or("a lease's TTL is a number of seconds")?;
+            let grant = codec.lease_grant(field(request, "key")?, ttl);
+            Ok(lease_write(session, &grant).await)
+        }
+        Some("lease-renew") => {
+            let renew = codec.lease_renew(field(request, "key")?);
+            Ok(lease_write(session, &renew).await)
+        }
+        Some("lease-revoke") => {
+            let revoke = codec.lease_revoke(field(request, "key")?);
+            Ok(lease_write(session, &revoke).await)
+        }
+        Some("lease-ttl") => {
+            let ttl = codec.lease_ttl(field(request, "key")?);
+            let answer = session.execute_read(&ttl).await;
+            Ok(ops::read_verdict(answer, ops::lease_report))
+        }
+        Some("lease-attach") => {
+            let key = field(request, "key")?;
+            let value = field(request, "value")?;
+            let Some([count, put]) = value.as_array().map(Vec::as_slice) else {
+                return Err(format!("an attach's value is [count, value], not {value}"));
+            };
+            let count = count.as_u64().ok_or("an attach's count is a number")?;
+            let answer = session.execute(&codec.lease_attach(key, count, put)).await;
+            Ok(ops::write_verdict(answer, |r| {
+                ops::txn_succeeded(r).map(|ok| ok.then(|| value.clone()))
+            }))
+        }
+        Some("lease-read") => {
+            let count = field(request, "value")?
+                .as_u64()
+                .ok_or("a lease read's value is how many keys to read")?;
+            let keys = ops::leased_keys(field(request, "key")?, count);
+            let answer = session.execute_read(&codec.read(&keys)).await;
+            Ok(ops::read_verdict(answer, |r| {
+                let seen = ops::snapshot(r, keys.len())?;
+                Ok(seen.into_iter().map(|s| s.value).collect())
+            }))
+        }
         _ => Err(format!("unknown function {}", request["f"])),
     }
+}
+
+/// A lease operation that changes the lease.
+async fn lease_write(session: &mut Session, request: &LogicalRequest) -> Verdict {
+    let answer = session.execute(request).await;
+    ops::write_verdict(answer, |r| ops::lease_report(r).map(Some))
 }
 
 async fn txn(session: &mut Session, codec: &Codec, mops: &[Micro]) -> Verdict {

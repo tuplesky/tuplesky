@@ -191,6 +191,82 @@ async fn each_operation_does_what_its_line_says() {
     assert_eq!(refused["type"], "fail");
 }
 
+/// A lease through the line protocol: granted once, attached to its keys in
+/// one step, renewed, and ended by a revocation or by its TTL, which take
+/// every attached key at once and for good.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_lease_ends_with_its_keys_by_revocation_or_by_its_ttl() {
+    let dir = workspace("leases");
+    let provisioned = provision(&Plan::loopback(dir.clone(), 3, 0)).expect("provisioned");
+    coord_harness::run::initialize(&binary(), &provisioned).expect("initialized");
+    let _daemons = coord_harness::run::start_all(&binary(), &provisioned).expect("started");
+    meshed(&provisioned);
+    // Leases have an owner, the principal, and every shim is the same one.
+    let minter = coord_harness::issuer::Minter::of(&provisioned).expect("minter");
+    let mut session = Session::open_minted(&provisioned, &minter, 1, 1, timing())
+        .await
+        .expect("bound");
+    let mut other = Session::open_minted(&provisioned, &minter, 2, 2, timing())
+        .await
+        .expect("bound");
+    let codec = Codec {
+        namespace: session.namespace,
+        prefix: "jepsen-test/".into(),
+    };
+    let ok = |value: Value| json!({"type": "ok", "value": value});
+    let fail = |error: &str| json!({"type": "fail", "error": error});
+    let op = |f: &str, key: u64, value: Value| json!({"f": f, "key": key, "value": value});
+
+    for (n, (line, answer)) in [
+        (op("lease-renew", 1, Value::Null), fail("lease-not-found")),
+        (op("lease-grant", 1, json!(60)), ok(json!(60))),
+        (op("lease-grant", 1, json!(60)), fail("lease-exists")),
+        (op("lease-attach", 1, json!([3, 7])), ok(json!([3, 7]))),
+        (op("lease-renew", 1, Value::Null), ok(json!(1))),
+        (op("lease-renew", 1, Value::Null), ok(json!(2))),
+        (
+            op("lease-ttl", 1, Value::Null),
+            ok(json!({"renewals": 2, "keys": 3})),
+        ),
+        (op("lease-read", 1, json!(3)), ok(json!([7, 7, 7]))),
+        (op("lease-revoke", 1, Value::Null), ok(json!(3))),
+        (op("lease-read", 1, json!(3)), ok(json!([null, null, null]))),
+        (op("lease-ttl", 1, Value::Null), fail("lease-not-found")),
+        (op("lease-renew", 1, Value::Null), fail("lease-not-found")),
+        (
+            op("lease-attach", 1, json!([3, 8])),
+            fail("lease-not-found"),
+        ),
+        (op("lease-grant", 1, json!(60)), fail("lease-exists")),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let by = if n % 2 == 0 { &mut session } else { &mut other };
+        assert_eq!(ask(by, &codec, line.clone()).await, answer, "{n}: {line}");
+    }
+
+    // One nobody renews ends by itself, no sooner than its TTL after the
+    // grant was asked for.
+    let asked = std::time::Instant::now();
+    let grant = ask(&mut session, &codec, op("lease-grant", 2, json!(2))).await;
+    assert_eq!(grant, ok(json!(2)));
+    let attach = ask(&mut session, &codec, op("lease-attach", 2, json!([2, 1]))).await;
+    assert_eq!(attach, ok(json!([2, 1])));
+    loop {
+        let read = ask(&mut session, &codec, op("lease-read", 2, json!(2))).await;
+        if read == ok(json!([null, null])) {
+            assert!(asked.elapsed() >= Duration::from_secs(2), "expired early");
+            break;
+        }
+        assert_eq!(read, ok(json!([1, 1])));
+        assert!(asked.elapsed() < Duration::from_secs(60), "never expired");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let ttl = ask(&mut session, &codec, op("lease-ttl", 2, Value::Null)).await;
+    assert_eq!(ttl, fail("lease-not-found"));
+}
+
 /// With the session's frontend gone, a write is `info` and a read is
 /// `fail`: nothing the shim cannot vouch for is reported as not having
 /// happened, and nothing that cannot have happened is reported as

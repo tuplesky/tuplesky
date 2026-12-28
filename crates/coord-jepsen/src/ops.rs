@@ -19,12 +19,12 @@ use std::collections::BTreeMap;
 
 use coord_state::Response;
 use coord_state::plan::{Outcome, RejectionReason};
-use coord_types::ids::{KvRevision, NamespaceId};
+use coord_types::ids::{KvRevision, LeaseId, NamespaceId};
 use coord_types::logical_v1::{
     BranchOp, CanonicalOperation, Compare, CompareOperand, CompareResult, CompareTarget,
     DeleteRangeOp, KeyRange, LogicalRequest, PutOp, RangeOp, TxnOp,
 };
-use serde_json::Value;
+use serde_json::{Value, json};
 
 /// How an operation ended, in Jepsen's terms.
 #[derive(Clone, Debug, PartialEq)]
@@ -136,6 +136,68 @@ impl Codec {
         }))
     }
 
+    /// The lease of a Jepsen key: one per key and prefix, so every client
+    /// of a test names the same one and no two tests share any. A
+    /// domain never grants an identity twice, so a key has one lease in
+    /// its life.
+    pub fn lease(&self, key: &Value) -> LeaseId {
+        // FNV-1a over 128 bits: spread, not secrecy, is all it needs.
+        let mut hash: u128 = 0x6c62_272e_07bb_0142_62b8_2175_6295_c58d;
+        for byte in self.key(key) {
+            hash = (hash ^ u128::from(byte)).wrapping_mul(0x0100_0000_0000_0000_0000_013b);
+        }
+        LeaseId(hash.to_be_bytes())
+    }
+
+    /// Grant `key`'s lease.
+    pub fn lease_grant(&self, key: &Value, ttl_seconds: u32) -> LogicalRequest {
+        self.request(CanonicalOperation::LeaseGrant {
+            lease_id: self.lease(key),
+            ttl_seconds,
+        })
+    }
+
+    /// Renew `key`'s lease.
+    pub fn lease_renew(&self, key: &Value) -> LogicalRequest {
+        self.request(CanonicalOperation::LeaseKeepAlive {
+            lease_id: self.lease(key),
+        })
+    }
+
+    /// Revoke `key`'s lease.
+    pub fn lease_revoke(&self, key: &Value) -> LogicalRequest {
+        self.request(CanonicalOperation::LeaseRevoke {
+            lease_id: self.lease(key),
+        })
+    }
+
+    /// Read `key`'s lease and the keys attached to it.
+    pub fn lease_ttl(&self, key: &Value) -> LogicalRequest {
+        self.request(CanonicalOperation::LeaseTimeToLive {
+            lease_id: self.lease(key),
+            keys: true,
+        })
+    }
+
+    /// Put `value` at each of `key`'s `count` leased keys, all attached to
+    /// its lease, in one transaction.
+    pub fn lease_attach(&self, key: &Value, count: u64, value: &Value) -> LogicalRequest {
+        let lease = self.lease(key);
+        self.request(CanonicalOperation::Txn(TxnOp {
+            compares: Vec::new(),
+            success: leased_keys(key, count)
+                .iter()
+                .map(|k| {
+                    BranchOp::Put(PutOp {
+                        lease: Some(lease),
+                        ..put(self.key(k), value)
+                    })
+                })
+                .collect(),
+            failure: Vec::new(),
+        }))
+    }
+
     /// Write `writes` if and only if no key in `observed` has been
     /// modified since it was read at the given modification revision
     /// (zero: absent).
@@ -161,6 +223,13 @@ impl Codec {
             failure: Vec::new(),
         }))
     }
+}
+
+/// The Jepsen names of the `count` keys that `key`'s lease holds.
+pub fn leased_keys(key: &Value, count: u64) -> Vec<Value> {
+    (0..count)
+        .map(|i| Value::Array(vec![key.clone(), i.into()]))
+        .collect()
 }
 
 fn exact(key: Vec<u8>) -> RangeOp {
@@ -256,6 +325,8 @@ fn refused(outcome: &Outcome) -> String {
         Outcome::ErrRejected { reason } => format!("rejected-{reason:?}").to_lowercase(),
         Outcome::ErrSessionInvalid => "session-invalid".into(),
         Outcome::ErrPermissionDenied => "permission-denied".into(),
+        Outcome::ErrLeaseNotFound => "lease-not-found".into(),
+        Outcome::ErrLeaseExists => "lease-exists".into(),
         other => {
             let name = format!("{other:?}");
             name.split([' ', '{', '('])
@@ -335,6 +406,30 @@ pub fn txn_succeeded(response: &Response) -> Result<bool, String> {
 pub fn put_applied(response: &Response) -> Result<(), String> {
     match &response.outcome {
         Outcome::Put { .. } | Outcome::Delete { .. } => Ok(()),
+        other => Err(refused(other)),
+    }
+}
+
+/// What an established lease operation reports: a grant its TTL, a
+/// renewal its sequence, a revocation how many keys it deleted, and a read
+/// the renewals so far and how many keys are attached. A lease that is not
+/// there, whether it ended or was never granted, is the refusal
+/// `lease-not-found`.
+pub fn lease_report(response: &Response) -> Result<Value, String> {
+    match &response.outcome {
+        Outcome::LeaseGranted { ttl_seconds, .. } => Ok(json!(ttl_seconds)),
+        Outcome::LeaseKeptAlive {
+            renewal_sequence, ..
+        } => Ok(json!(renewal_sequence)),
+        Outcome::LeaseRevoked { deleted } => Ok(json!(deleted)),
+        Outcome::LeaseTimeToLive {
+            renewal_sequence,
+            keys,
+            ..
+        } => Ok(json!({
+            "renewals": renewal_sequence,
+            "keys": keys.as_ref().map(Vec::len),
+        })),
         other => Err(refused(other)),
     }
 }
@@ -476,7 +571,6 @@ mod tests {
     use super::*;
     use coord_state::plan::RangeItem;
     use coord_state::view::KvEntry;
-    use serde_json::json;
 
     fn codec() -> Codec {
         Codec {
@@ -531,10 +625,44 @@ mod tests {
             c.write(&json!(1), &json!(3)),
             c.cas(&json!(1), &json!(3), &json!(4)),
             c.guarded_write(&observed, &writes),
+            c.lease_grant(&json!(1), 5),
+            c.lease_renew(&json!(1)),
+            c.lease_revoke(&json!(1)),
+            c.lease_ttl(&json!(1)),
+            c.lease_attach(&json!(1), 3, &json!(7)),
         ] {
             request.validate().expect("valid");
             assert!(request.operation.is_canonical());
         }
+    }
+
+    #[test]
+    fn a_key_has_one_lease_and_no_two_keys_or_tests_share_one() {
+        let c = codec();
+        let other = Codec {
+            prefix: "jepsen/2/".into(),
+            ..codec()
+        };
+        assert_eq!(c.lease(&json!(1)), c.lease(&json!(1)));
+        assert_ne!(c.lease(&json!(1)), c.lease(&json!(2)));
+        assert_ne!(c.lease(&json!(1)), other.lease(&json!(1)));
+    }
+
+    #[test]
+    fn a_lease_that_is_not_there_is_a_refusal_with_its_own_name() {
+        let answer = |outcome| write_verdict(established(outcome), |r| lease_report(r).map(Some));
+        assert_eq!(
+            answer(Outcome::ErrLeaseNotFound),
+            Verdict::Fail("lease-not-found".into())
+        );
+        assert_eq!(
+            answer(Outcome::ErrLeaseExists),
+            Verdict::Fail("lease-exists".into())
+        );
+        assert_eq!(
+            answer(Outcome::LeaseRevoked { deleted: 3 }),
+            Verdict::Ok(json!(3))
+        );
     }
 
     #[test]
