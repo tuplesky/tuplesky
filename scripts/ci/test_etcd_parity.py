@@ -86,24 +86,25 @@ class Reading(unittest.TestCase):
 class Cpu(unittest.TestCase):
     @staticmethod
     def sample(t, servers, client_idle):
-        return {"t": t, "servers": {"7": servers}, "cpus": {"0": [t, 0.0], "3": [t, client_idle]}}
+        # CPU 0 is the servers' and full, 3 the client's, and 4 nobody's and idle.
+        return {"t": t, "servers": {"7": servers}, "cpus": {"0": [t, 0.0], "3": [t, client_idle], "4": [t, t]}}
 
     def test_the_cpu_is_read_over_the_measured_window_alone(self):
         # The warm-up, up to t = 10, burns 50 s of server CPU and none of the client's.
         samples = [self.sample(0, 0, 0), self.sample(5, 50, 5), self.sample(10, 50, 10), self.sample(15, 60, 14),
                    self.sample(20, 70, 18)]
-        cpu = parity.read_cpu(samples, 9.9, 20.1, [3])
+        cpu = parity.read_cpu(samples, 9.9, 20.1, [0], [3])
         self.assertAlmostEqual(cpu["server_cores"], 2.0)
         self.assertAlmostEqual(cpu["client_busy"], 0.2)
         self.assertAlmostEqual(cpu["server_busy"], 1.0)
         # Then the client sorts its samples: its CPU is full, the servers' idle.
         after = [self.sample(21, 70, 18), self.sample(25, 70, 18)]
-        self.assertEqual(parity.read_cpu(samples + after, 9.9, 20.1, [3]), cpu)
+        self.assertEqual(parity.read_cpu(samples + after, 9.9, 20.1, [0], [3]), cpu)
 
     def test_a_window_with_fewer_than_two_samples_is_refused(self):
         samples = [self.sample(0, 0, 0), self.sample(5, 0, 0), self.sample(9, 0, 0)]
         with self.assertRaises(ValueError):
-            parity.read_cpu(samples, 4, 8, [3])
+            parity.read_cpu(samples, 4, 8, [0], [3])
 
 
 class WhatCounts(unittest.TestCase):
@@ -193,6 +194,13 @@ class Schedule(unittest.TestCase):
     def test_cpus_are_named_as_taskset_names_them(self):
         self.assertEqual(parity.parse_cpus("0-2,5"), [0, 1, 2, 5])
 
+    def test_a_load_or_caller_count_named_twice_is_refused(self):
+        for repeated in (["--callers", "30,1,30"], ["--loads", "mixed,mixed"]):
+            errors = io.StringIO()
+            with self.subTest(repeated), contextlib.redirect_stderr(errors), self.assertRaises(SystemExit):
+                parity.main(["run", "/nowhere", "--etcd-bin", "/nowhere", *repeated])
+            self.assertIn("names a value twice", errors.getvalue())
+
     def test_a_shared_cpu_is_refused(self):
         with tempfile.TemporaryDirectory() as out, self.assertRaisesRegex(SystemExit, "must not share"):
             parity.main(["run", f"{out}/r", "--etcd-bin", out, "--server-cpus", "0-3", "--client-cpus", "3"])
@@ -240,6 +248,13 @@ class Summary(unittest.TestCase):
         code, text = self.summarize(facts(), reading(facts())[1:])
         self.assertEqual(code, 1)
         self.assertIn("- 1-mixed-1-tuplesky: it left no record", text)
+
+    def test_a_second_record_does_not_hide_a_failed_one(self):
+        runs = reading(facts())
+        failed = runs[0] | {"problems": ["the client CPUs were 95% busy"]}
+        code, text = self.summarize(facts(), [failed] + runs)
+        self.assertEqual(code, 1)
+        self.assertIn("- 1-mixed-1-tuplesky: the client CPUs were 95% busy; it left more than one record", text)
 
 
 if __name__ == "__main__":

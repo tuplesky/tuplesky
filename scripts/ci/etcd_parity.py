@@ -112,8 +112,9 @@ def read_bench(report: dict, window: dict) -> dict:
     }
 
 
-def read_cpu(samples: list[dict], opened: float, closed: float, client_cpus: list[int]) -> dict:
-    """The servers' cores and the client CPUs' busy share, from the first
+def read_cpu(samples: list[dict], opened: float, closed: float, server_cpus: list[int],
+             client_cpus: list[int]) -> dict:
+    """The servers' cores and each side's CPUs' busy share, from the first
     sample inside the measured window to the last. The warm-up comes before
     it, and the client's sorting and reporting after."""
     inside = [s for s in samples if opened <= s["t"] <= closed]
@@ -130,7 +131,6 @@ def read_cpu(samples: list[dict], opened: float, closed: float, client_cpus: lis
             idle += last["cpus"][str(cpu)][1] - first["cpus"][str(cpu)][1]
         return 1 - idle / total if total else 0.0
 
-    server_cpus = [int(cpu) for cpu in last["cpus"] if int(cpu) not in client_cpus]
     return {
         "server_cores": used / seconds,
         "client_busy": busy(client_cpus),
@@ -159,8 +159,14 @@ def problems(run: dict, seconds: float) -> list[str]:
 
 def planned(facts: dict, runs: list[dict]) -> list[dict]:
     """Every run the plan names, in its order. One that left no record is
-    there with that as its problem, so it can't go unnoticed."""
-    kept = {(r["pair"], r["load"], r["callers"], r["side"]): r for r in runs}
+    there with that as its problem, and so is one that left several, so
+    neither can go unnoticed."""
+    kept = {}
+    for one in runs:
+        key = (one["pair"], one["load"], one["callers"], one["side"])
+        if key in kept:
+            one = one | {"problems": [*kept[key]["problems"], *one["problems"], "it left more than one record"]}
+        kept[key] = one
     out = []
     for pair, load, callers, side in facts["plan"]:
         missing = {"name": f"{pair}-{load}-{callers}-{side}", "pair": pair, "load": load, "callers": callers,
@@ -530,7 +536,8 @@ def one(args, out: Path, pair, load, callers, side) -> dict:
         if client.returncode:
             raise RuntimeError(f"the client failed: {(logs / 'client.log').read_text()[-400:]}")
         run |= read_bench(json.loads(report.read_text()), json.loads(window_file(report).read_text()))
-        run |= read_cpu(samples, run["opened"], run["closed"], parse_cpus(args.client_cpus))
+        run |= read_cpu(samples, run["opened"], run["closed"], parse_cpus(args.server_cpus),
+                        parse_cpus(args.client_cpus))
         run["servers_lost"] = sum(not alive(pid) for pid in system.pids)
         run["problems"] = problems(run, args.seconds)
     except (RuntimeError, ValueError, OSError, KeyError, subprocess.SubprocessError) as error:
@@ -588,7 +595,14 @@ def run_all(args) -> int:
 
 
 def listed(kind):
-    return lambda text: [kind(part) for part in text.split(",")]
+    """A comma-separated argument. A value named twice is refused: its runs
+    would share a name, and one's record would stand for both."""
+    def parse(text):
+        values = [kind(part) for part in text.split(",")]
+        if len(set(values)) < len(values):
+            raise argparse.ArgumentTypeError(f"`{text}` names a value twice")
+        return values
+    return parse
 
 
 def load_name(text: str) -> str:
