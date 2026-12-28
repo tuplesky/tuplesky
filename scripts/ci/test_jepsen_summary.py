@@ -105,6 +105,15 @@ class ParseTests(unittest.TestCase):
         self.assertEqual(js.parse_results(RESULTS), ("false", [":G1a", ":lost-update"]))
         self.assertEqual(js.parse_results(""), ("missing", []))
 
+    def test_the_verdict_wherever_the_results_print_it(self):
+        # Nine checkers and more print in no order; a nested verdict is
+        # indented further and is not the run's.
+        nested = " :shims {:resolves 67,\n         :valid? false,\n         :ops 3402}"
+        for text in ("{:perf {:valid? false},\n :valid? true,\n" + nested + "}\n",
+                     "{:valid? true,\n" + nested + "}\n",
+                     "{:perf {:valid? false},\n" + nested + ",\n :valid? true}\n"):
+            self.assertEqual(js.parse_results(text), ("true", []))
+
     def test_process_cpu_sums_each_boots_last_reading(self):
         metrics = next(line for line in VOTER.splitlines() if '"cost"' in line)
         reading = lambda secs: metrics.replace('"process":{"secs":8', f'"process":{{"secs":{secs}')
@@ -1975,6 +1984,139 @@ class PartitionsTest(unittest.TestCase):
         os.remove(os.path.join(self.dir.name, "cpu-samples-nodes.csv"))
         text = js.summarize(self.dir.name, ["n1", "n2", "n3"], "TupleSky")
         self.assertIn("| n2 | 10 | 10.0 | - | - | - | 1.0 |", text)
+
+
+class RecoveredLeaderTests(unittest.TestCase):
+    """#390 row A: the voters' state digests after the barrier, and
+    leadership moved to the last-recovered voter."""
+
+    ROOT = "ab" * 32
+    OTHER = "cd" * 32
+
+    # What a run logs after its final reads: the digests, the transfer, a
+    # client operation under the new leader, and the digests again.
+    END_OPS = "".join(
+        [
+            file_line("10:02:06", "jepsen nemesis", ":nemesis\t:info\t:digests\t:barrier"),
+            file_line("10:02:07", "jepsen nemesis", ":nemesis\t:info\t:digests\t{:result :agree}"),
+            file_line("10:02:07", "jepsen nemesis", ":nemesis\t:info\t:transfer\tnil"),
+            file_line("10:02:09", "jepsen nemesis", ":nemesis\t:info\t:transfer\t{:result :moved}"),
+            file_line("10:02:10", "jepsen worker 0", "0\t:invoke\t:read\t[1000000000 nil]"),
+            file_line("10:02:11", "jepsen worker 0", "0\t:ok\t:read\t[1000000000 nil]"),
+            file_line("10:02:20", "jepsen nemesis", ":nemesis\t:info\t:digests\t:transfer"),
+        ]
+    )
+
+    def summarize(self, files, log=LOG):
+        with tempfile.TemporaryDirectory() as d:
+            for name, text in {"jepsen.log": log, "results.edn": RESULTS, **files}.items():
+                os.makedirs(os.path.dirname(os.path.join(d, name)), exist_ok=True)
+                with open(os.path.join(d, name), "w") as f:
+                    f.write(text)
+            return js.summarize(d, ["n1", "n2"], "Jepsen"), js.recovered_leader_findings(d)
+
+    def digests(self, at, result, n2):
+        return (f"result={result} at={at} bound_s=60 waited_s=1.2 leader=n1\n"
+                f"node=n1 position=120 revision=80 root={self.ROOT}\n{n2}\n")
+
+    def test_the_end_of_a_run_changes_no_count(self):
+        # Neither the digests nor the transfer is a fault, and the
+        # operation after it is no final read and ends no window.
+        before, _ = self.summarize({})
+        after, _ = self.summarize({}, LOG + self.END_OPS)
+        self.assertEqual(before, after)
+        ops = js.parse_ops((LOG + self.END_OPS).splitlines(keepends=True))
+        self.assertEqual([o.f for o in js.fault_ops(ops)], [":kill", ":kill", ":start"])
+
+    def test_what_the_voters_log_after_the_run_changes_no_figure(self):
+        # The harness's mark, then the digest's walk and the transfer: n2
+        # takes the lead, and both use CPU and establish commands.
+        def metrics(uptime, cpu, fast):
+            used = {"secs": cpu, "nanos": 0}
+            read = json.dumps({"cost": {"Observed": {
+                "executed": fast, "busy": used, "uptime": {"secs": uptime, "nanos": 0}, "established_fast": fast,
+                "cpu": {"Observed": {"loop_thread": used, "process": used}}}}})
+            return f"metrics {read}\n"
+
+        start = ("2026-09-27 10:00:00 Jepsen starting coordd\n"
+                 "coordd domain=tuplesky-harness roles=[Voter] phase=starting votes=true\n")
+        n1 = start + "this voter leads ballot 0\n" + metrics(100, 10, 50)
+        n2 = start + metrics(100, 5, 0)
+        mark = js.END_OF_RUN + "\n"
+        run, _ = self.summarize({"n1/coordd.log": n1, "n2/coordd.log": n2})
+        ended, _ = self.summarize({
+            "n1/coordd.log": n1 + mark + "this voter follows ballot 1 led by 02020202\n" + metrics(120, 30, 50),
+            "n2/coordd.log": n2 + mark + "this voter leads ballot 1\n" + metrics(120, 40, 60),
+        }, LOG + self.END_OPS)
+        self.assertIn("leads ballot 0", run)
+        self.assertEqual(run, ended)
+        # Without the mark, all of it would count.
+        unmarked, _ = self.summarize({
+            "n1/coordd.log": n1, "n2/coordd.log": n2 + "this voter leads ballot 1\n" + metrics(120, 40, 60)})
+        self.assertIn("**Leader changes:** 1 after the first ballot", unmarked)
+        # A voter that stops after the mark is still seen to stop.
+        for text, stopped in ((n1, 0), (n1 + mark + js.MARKERS[0][1] + "\n", 1)):
+            v = js.parse_voter(text.splitlines(keepends=True))
+            self.assertEqual(v.counts.get(js.MARKERS[0][0], 0), stopped)
+            self.assertEqual(v.process_cpu, 10)
+
+    def test_one_state_and_a_moved_lead(self):
+        same = f"node=n2 position=120 revision=80 root={self.ROOT}"
+        text, findings = self.summarize({
+            "digests-barrier.txt": self.digests("barrier", "agree", same),
+            "digests-transfer.txt": self.digests("transfer", "agree", same),
+            "transfer.txt": "result=moved target=n2 why=restarted-last from=n1 ballot_before=4 ballot_after=5 "
+                            "waited_s=0.4\nok=190 fail=3 info=0\n"})
+        self.assertEqual(findings, [])
+        self.assertNotIn("**After the barrier:**", text)
+        self.assertIn(f"**State digests:** every voter has one state at position 120 (`{self.ROOT[:16]}`), "
+                      "1.2 s after they were asked.", text)
+        self.assertIn("**Leadership transfer:** n2 (restarted last) took the lead from n1 in 0.4 s, ballot 4 to 5; "
+                      "then 190 `ok`, 3 `fail`, 0 `info` on fresh keys.", text)
+        self.assertLess(text.index("**Leadership transfer:**"), text.index("**State digests after the transfer:**"))
+
+    def test_two_states_at_one_position(self):
+        text, findings = self.summarize({"digests-barrier.txt": self.digests(
+            "barrier", "differ",
+            f"node=n2 position=120 revision=80 root={self.OTHER}\n"
+            f"differs_at=120 root={self.ROOT} voters=n1\ndiffers_at=120 root={self.OTHER} voters=n2")})
+        self.assertEqual(findings, ["voters hold different states at one position, at the barrier"])
+        self.assertIn("**After the barrier:** voters hold different states at one position", text)
+        self.assertIn(f"| n2 | 120 | 80 | `{self.OTHER[:16]}` | - |", text)
+        self.assertIn(f"120: `{self.OTHER[:16]}` from n2", text)
+
+    def test_a_voter_that_gave_no_digest(self):
+        text, findings = self.summarize({"digests-transfer.txt": self.digests(
+            "transfer", "apart", "node=n2 position=- revision=- root=- why=exit_124")})
+        self.assertEqual(findings, ["the voters did not all answer with a digest at one position, after the transfer"])
+        self.assertIn("| n2 | - | - | `-` | exit_124 |", text)
+
+    def test_a_lead_that_did_not_move_or_did_not_serve(self):
+        text, findings = self.summarize({"transfer.txt": "result=not-moved target=n2 why=caught-up from=n1 "
+                                         "ballot_before=4 ballot_after=- waited_s=60.0\nok=9 fail=0 info=0\n"})
+        self.assertEqual(findings, ["leadership did not move to n2"])
+        self.assertIn("**Leadership transfer: not moved.** n2 was asked to lead after n1 and did not in 60.0 s.", text)
+        _, findings = self.summarize({"transfer.txt": "result=moved target=n2 why=caught-up from=n1 ballot_before=4 "
+                                      "ballot_after=5 waited_s=1.0\nok=0 fail=2 info=4\n"})
+        self.assertEqual(findings, ["no operation was served after leadership moved to n2"])
+
+    def test_a_lead_that_went_on_to_another_voter(self):
+        moved = ("result=moved target=n2 why=caught-up from=n1 ballot_before=4 ballot_after=5 waited_s=1.0\n"
+                 "ok=190 fail=2 info=0 taken_by={} taken_ballot={}\n")
+        text, findings = self.summarize({"transfer.txt": moved.format("n1", "6")})
+        finding = "n1 took the lead on from n2, at ballot 6, before the operations after the transfer ended"
+        self.assertEqual(findings, [finding])
+        self.assertIn(f"**After the barrier:** {finding} (below).", text)
+        _, findings = self.summarize({"transfer.txt": moved.format("?", "-")})
+        self.assertEqual(findings, ["who led when the operations after the transfer ended was not read from every voter"])
+        _, findings = self.summarize({"transfer.txt": moved.format("-", "-")})
+        self.assertEqual(findings, [])
+
+    def test_a_build_without_digests_is_not_a_finding(self):
+        text, findings = self.summarize({"digests-barrier.txt": self.digests(
+            "barrier", "unsupported", "node=n2 position=- revision=- root=- why=unsupported")})
+        self.assertEqual(findings, [])
+        self.assertIn("**State digests:** not compared", text)
 
 
 class BarrierTests(unittest.TestCase):

@@ -3,7 +3,7 @@
 What an operator should know about a build before running it. The
 newest entry comes first.
 
-## After v0.1.0-alpha.2: large frames no longer wait on each other until a connection closes
+## After alpha.2: large frames no longer wait on each other until a connection closes
 
 task-d171. A node's receive budget and a connection's flow-control window
 could wait on each other: a large frame held its share of the budget
@@ -26,6 +26,20 @@ of it has arrived, and the frames of one connection take turns.
   request never reached the node's loop, but its client can't tell, and
   treats it as any request without an answer.
 - **Upgrading.** Nothing to do. Nothing changes on the wire.
+
+## After alpha.2: ask a voter for its state's digest
+
+`coordctl state --socket <admin.sock> digest` prints the position a running
+voter's state is at and the root of everything replicated there
+(task-d152). Voters at one position must print one root; at different
+positions the roots say nothing about each other. Use it to check that a
+restarted or restored voter holds what the others hold, for instance before
+moving leadership to it.
+
+The voter goes on serving while a thread of its own reads the state. It
+computes one digest at a time and gives one up after 60 s, saying so. An
+older `coordd` refuses the request, and an older `coordctl` doesn't know
+it. No store or wire format changes.
 
 ## v0.1.0-alpha.2
 
