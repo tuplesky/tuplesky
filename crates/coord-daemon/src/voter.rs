@@ -168,6 +168,9 @@ pub struct Voter<P: Persistence> {
     /// rather than from its synchronized selection, a superseded Sync's
     /// (Astra on #326's five-voter case, again on #327), kept until the
     /// peer-store batches settle: a failed one is learned again.
+    /// The domain's admission rate, kept while this voter leads
+    /// (task-d170).
+    domain_rate: Option<crate::domain_rate::DomainRate>,
     counted_unsettled: Vec<(
         Ballot,
         std::collections::BTreeMap<
@@ -232,7 +235,22 @@ impl<P: Persistence> Voter<P> {
             held_peers: crate::peer_store::HeldFrames::default(),
             learned_sync: None,
             counted_unsettled: Vec::new(),
+            domain_rate: None,
         }
+    }
+
+    /// Bound the new commands this voter proposes while it leads to
+    /// `per_second` (task-d170): the domain's admission rate, which no
+    /// frontend's own bound sets for the domain as a whole. `None` is no
+    /// bound.
+    pub fn set_domain_rate(&mut self, per_second: Option<u32>) {
+        self.domain_rate = per_second.map(crate::domain_rate::DomainRate::new);
+    }
+
+    /// The domain's admission rate this voter keeps when it leads, if one
+    /// is set (task-d170).
+    pub const fn domain_rate(&self) -> Option<&crate::domain_rate::DomainRate> {
+        self.domain_rate.as_ref()
     }
 
     /// The identity this voter's evidence reaches a collector under.
@@ -893,6 +911,19 @@ impl<P: Persistence> Voter<P> {
         } else {
             command_of(&admitted.frame)
         };
+        // The domain's admission rate (task-d170): a leader with no token
+        // left drops a submission of a command it doesn't hold, as it
+        // drops one its full table has no room for, and the caller
+        // retries it. One it holds is a retry, answered as before.
+        let leads = self.node.machine().leads();
+        if let Some(rate) = self.domain_rate.as_mut().filter(|_| leads)
+            && !rate.allows(std::time::Instant::now())
+            && !command_of(&admitted.frame).is_some_and(|c| self.node.machine().holds_payload(&c))
+        {
+            rate.refuse();
+            return Ok(Ok(Outbound::default()));
+        }
+        let entered_before = self.node.machine().entered();
         // A submission sent as answered on the release alone (task-d100,
         // step A) marks its command as the machine derives it, so the
         // proposal or acknowledgement this step leads to already knows
@@ -909,6 +940,9 @@ impl<P: Persistence> Voter<P> {
             self.node.mark_next_relayed();
         }
         let out = self.node.on_event(Event::Admitted(admitted), &self.ballot);
+        if let Some(rate) = self.domain_rate.as_mut() {
+            rate.take(self.node.machine().entered().saturating_sub(entered_before));
+        }
         let command = early.or_else(|| self.node.machine().admitted());
         #[cfg(debug_assertions)]
         debug_assert_eq!(command, expected, "the machine's command is the frame's");

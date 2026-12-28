@@ -1333,12 +1333,21 @@ fn refused_at_admission(closed: bool, refused_before: u64, refused_now: u64) -> 
 
 /// The admission line (task-d26): the frontend's rate, `none` where it
 /// has none, and its refusals by why.
-fn admission_text(per_second: Option<u32>, r: coord_collector::AdmissionRefusals) -> String {
-    let per_second = per_second.map_or_else(|| "none".to_owned(), |n| n.to_string());
+fn admission_text(
+    per_second: Option<u32>,
+    r: coord_collector::AdmissionRefusals,
+    domain_per_second: Option<u32>,
+) -> String {
+    let rate = |n: Option<u32>| n.map_or_else(|| "none".to_owned(), |n| n.to_string());
     format!(
-        "admission: per_second={per_second} rate_limited={} session_busy={} other={} \
-         collection_bound={}",
-        r.rate_limited, r.session_busy, r.other, r.collection_bound
+        "admission: per_second={} rate_limited={} session_busy={} other={} \
+         collection_bound={} domain_per_second={}",
+        rate(per_second),
+        r.rate_limited,
+        r.session_busy,
+        r.other,
+        r.collection_bound,
+        rate(domain_per_second)
     )
 }
 
@@ -2343,6 +2352,9 @@ impl<P: Persistence + LocalBaseline> Domain<P> {
             reproposed_commit_dependency_refusals: voter
                 .node()
                 .reproposed_commit_dependency_refusals(),
+            domain_rate_limited: voter
+                .domain_rate()
+                .map_or(0, coord_daemon::domain_rate::DomainRate::refused),
             flush_causes: self.flush_causes,
             busy,
             uptime: now.saturating_duration_since(self.started),
@@ -2812,14 +2824,23 @@ impl<P: Persistence + LocalBaseline> Domain<P> {
     }
 
     /// The admission line: this frontend's admission rate and what its
-    /// gate refused, by why. Said with every metrics snapshot, so a
-    /// reading carries the bound it was taken under and whether that
-    /// bound refused anything.
+    /// gate refused, by why, and the domain's rate its voter keeps when
+    /// it leads (task-d170). Said with every metrics snapshot, so a
+    /// reading carries the bounds it was taken under and whether the
+    /// frontend's refused anything; the domain rate's refusals are the
+    /// metrics line's `domain_rate_limited`.
     pub fn admission_line(&self) -> String {
         let admission = self.frontend.frontend.dispatcher().admission();
+        let domain = match &self.backing {
+            Backing::Voting(voter) => voter
+                .domain_rate()
+                .map(coord_daemon::domain_rate::DomainRate::per_second),
+            Backing::Serving(_) => None,
+        };
         admission_text(
             admission.limits().max_admitted_per_second,
             admission.refusals(),
+            domain,
         )
     }
 
@@ -8190,12 +8211,14 @@ mod tests {
             collection_bound: 5,
         };
         assert_eq!(
-            super::admission_text(Some(1000), refusals),
-            "admission: per_second=1000 rate_limited=7 session_busy=3 other=1 collection_bound=5"
+            super::admission_text(Some(1000), refusals, Some(3000)),
+            "admission: per_second=1000 rate_limited=7 session_busy=3 other=1 collection_bound=5 \
+             domain_per_second=3000"
         );
         assert_eq!(
-            super::admission_text(None, coord_collector::AdmissionRefusals::default()),
-            "admission: per_second=none rate_limited=0 session_busy=0 other=0 collection_bound=0"
+            super::admission_text(None, coord_collector::AdmissionRefusals::default(), None),
+            "admission: per_second=none rate_limited=0 session_busy=0 other=0 collection_bound=0 \
+             domain_per_second=none"
         );
     }
 

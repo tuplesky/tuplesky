@@ -768,6 +768,12 @@ pub struct Cost {
     /// doesn't say that.
     #[serde(default)]
     pub reproposed_commit_dependency_refusals: u64,
+    /// Submissions this voter dropped while it led because the domain's
+    /// admission rate had no token left (task-d170), since it started:
+    /// each a new command its caller retries. Zero where no rate is set
+    /// ([`crate::config::Limits::max_domain_admitted_per_second`]).
+    #[serde(default)]
+    pub domain_rate_limited: u64,
     /// Why the domain loop lowered when it did (task-d73): beside
     /// `flushes`, which counts how many events each flush followed.
     #[serde(default)]

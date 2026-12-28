@@ -1366,6 +1366,10 @@ fn main() -> ExitCode {
             early_proposal,
             &mut voter_phases,
         )
+        .map(|mut v| {
+            v.set_domain_rate(config.limits.max_domain_admitted_per_second);
+            v
+        })
         .and_then(|v| keep_floor(&placed, &config, v))
         .and_then(|v| pipeline(v, &materialized, &mut waits))
         {

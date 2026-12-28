@@ -577,6 +577,7 @@ fn a_rendered_snapshot_carries_no_secret_or_key_shaped_text() {
             },
             table_full: 31,
             reproposed_commit_dependency_refusals: 2,
+            domain_rate_limited: 9,
             flush_causes: FlushCauses {
                 idle: 5000,
                 events: 40,
@@ -687,8 +688,8 @@ fn a_rendered_snapshot_carries_no_secret_or_key_shaped_text() {
     assert_eq!(cost.gate.holds, 0);
     assert_eq!(cost.gate.remembered, 40, "the rest of the gate stands");
 
-    // A reading from a build before task-d125's refusals were exported
-    // parses, with them zero.
+    // A reading from a build before task-d125's refusals were exported,
+    // or task-d170's, parses, with them zero.
     let mut older: serde_json::Value = serde_json::from_str(&rendered).expect("a value");
     let fields = older["cost"]
         .as_object_mut()
@@ -700,11 +701,18 @@ fn a_rendered_snapshot_carries_no_secret_or_key_shaped_text() {
         Some(serde_json::Value::from(2)),
         "the refusals are on the line"
     );
+    // Nor task-d170's domain rate refusals.
+    assert_eq!(
+        fields.remove("domain_rate_limited"),
+        Some(serde_json::Value::from(9)),
+        "the domain rate's refusals are on the line"
+    );
     let older: MetricsSnapshot = serde_json::from_value(older).expect("an older line parses");
     let Measure::Observed(cost) = older.cost else {
         panic!("the cost is still observed");
     };
     assert_eq!(cost.reproposed_commit_dependency_refusals, 0);
+    assert_eq!(cost.domain_rate_limited, 0);
     assert_eq!(cost.table_full, 31, "the rest of the cost stands");
 }
 
