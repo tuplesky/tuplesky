@@ -3,6 +3,29 @@
 What an operator should know about a build before running it. The
 newest entry comes first.
 
+## After alpha.2: a campaign gives up when a later leader is heard
+
+Alpha limit 3 is gone (task-d160, #390). A voter that began a campaign
+and hasn't bound it now gives it up as soon as the leader of a later
+ballot of its epoch sends it a Sync, a proposal or its commit frontier:
+that leader holds a quorum of promises, so nothing the campaign proposes
+can be accepted. Before, the campaign went on waiting for missing
+payloads and its own durable write, and could bind a ballot that can't
+win.
+
+- **What an operator sees.** The voter logs the refusal as
+  `CampaignSuperseded` and promises the later ballot when its leader asks
+  again. A campaign whose selection is already on its way to the journal
+  is left to finish, and is found lost there, as before.
+- **A counter on the metrics line.** The cost reading's
+  `reproposed_commit_dependency_refusals` counts task-d125's `Behind`
+  refusal of a re-proposed commit's dependency, since the voter started,
+  including refusals a campaign then waited out. The log line for it is
+  the same as task-d05's give-up. A count that keeps rising while the
+  domain has no leader is task-d125's stall; one rise alone isn't. A
+  reader of older lines gets 0.
+- **Upgrading.** Nothing to do. No store or wire format changes.
+
 ## After alpha.2: large frames no longer wait on each other until a connection closes
 
 task-d171. A node's receive budget and a connection's flow-control window

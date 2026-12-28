@@ -305,6 +305,18 @@ pub enum FollowerRejection {
         /// What it executed through.
         executed: ExecutionPosition,
     },
+    /// This replica's campaign, not yet bound, was given up on hearing
+    /// from the leader of a later ballot of its epoch (#390): a Sync,
+    /// a proposal or a commit frontier of `by`. That leader holds a quorum
+    /// of promises for it, so no quorum can accept what the campaign would
+    /// propose. Waiting on for payloads or reports was wasted work and
+    /// traffic, and a bind it reached was one that couldn't win.
+    CampaignSuperseded {
+        /// The campaign's ballot.
+        ballot: Ballot,
+        /// The later ballot heard from.
+        by: Ballot,
+    },
     /// A campaign was requested while this replica is still behind the
     /// position a voter refused it at: it executed through `executed`,
     /// and does not campaign again until it reaches `needed` (task-d10).
@@ -7133,12 +7145,61 @@ impl Follower {
             .map_or_else(Vec::new, |o| o.release(&promised))
     }
 
+    /// Give up this replica's campaign if `from` leads `ballot`, a later
+    /// ballot of the campaign's epoch, and the campaign has not bound.
+    ///
+    /// Only a leader sends a Sync, a proposal or its commit frontier, and
+    /// it sends them for its own ballot only once a quorum promised it. A
+    /// voter that promised it refuses every lower ballot's proposal, so
+    /// the campaign can't have what it proposes accepted by a quorum.
+    /// Until now it went on waiting for the payloads its selection lacked,
+    /// or for the reports of task-d120's wait, and could bind a ballot
+    /// that couldn't win (protocol_sim seeds 20/5/755 and 20/3/704, and
+    /// 19/5/928). Not campaigning is safe by construction, as the
+    /// refusal of task-d10 gives a campaign up; a campaign that has bound
+    /// is left as it is, since its row is on its way to the journal and
+    /// the durable path already finds it lost there.
+    ///
+    /// The voter does not follow the later ballot here: it promises it
+    /// when that leader asks again (task-d33), as it would without the
+    /// campaign.
+    fn give_up_superseded_campaign(&mut self, from: ReplicaId, ballot: Ballot) {
+        let Some(c) = self.campaign.as_ref() else {
+            return;
+        };
+        let own = c.ballot();
+        if ballot.leader != from
+            || own.compare_same_epoch(&ballot) != Some(core::cmp::Ordering::Less)
+            || c.binding().is_some()
+            || c.is_durable()
+        {
+            return;
+        }
+        self.campaign = None;
+        self.rejections.push(FollowerRejection::CampaignSuperseded {
+            ballot: own,
+            by: ballot,
+        });
+    }
+
     fn on_peer(&mut self, from: PeerId, frame: &[u8]) -> Vec<Effect> {
         let Ok(message) = ProtocolMessage::decode(frame) else {
             self.rejections
                 .push(FollowerRejection::MalformedPeerMessage);
             return Vec::new();
         };
+        let heard = match &message {
+            ProtocolMessage::Sync(decision) => Some(decision.ballot),
+            ProtocolMessage::Committed { ballot, .. }
+            | ProtocolMessage::ProposalFrame { ballot, .. } => Some(*ballot),
+            ProtocolMessage::Proposal(p) | ProtocolMessage::RelayedProposal { vote: p, .. } => {
+                Some(p.ballot)
+            }
+            _ => None,
+        };
+        if let Some(ballot) = heard {
+            self.give_up_superseded_campaign(from.replica, ballot);
+        }
         match message {
             ProtocolMessage::NewLeader {
                 ballot, executed, ..

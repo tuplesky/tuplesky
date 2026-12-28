@@ -2482,6 +2482,110 @@ fn deliver_report(node: &mut Follower, report: &RecoveryReport) {
     deliver(node, report.replica, core::iter::once(promise).chain(pages));
 }
 
+/// A campaign that hasn't bound is given up on hearing from the leader of
+/// a later ballot of its epoch: its commit frontier, a proposal (in a
+/// frame, alone, or relayed with its payload) or its Sync (#390, row 6). That leader holds a quorum of promises, so nothing
+/// the campaign proposes can be accepted by a quorum; before, it went on
+/// waiting for payloads and reports and could bind a ballot that couldn't
+/// win (protocol_sim seeds 20/5/755, 20/3/704 and 19/5/928).
+///
+/// Only that ballot's own leader counts, and only for a later ballot of
+/// the campaign's epoch: the same frame from another voter, or for the
+/// campaign's own or a lower ballot, leaves it running.
+#[test]
+fn a_campaign_is_given_up_on_hearing_from_a_later_ballots_leader() {
+    let committed = |b: Ballot| ProtocolMessage::Committed {
+        ballot: b,
+        through: 1,
+    };
+    let start = || {
+        let mut cluster = Cluster::new(59);
+        for n in 0..3u64 {
+            cluster.admit(n + 1, 1);
+            cluster.settle();
+        }
+        cluster.crash(0);
+        let mine = ballot(1, 2);
+        cluster.campaign(2, mine);
+        assert!(cluster.nodes[2].follower().campaign_state().is_some());
+        (cluster, mine)
+    };
+    let (mut cluster, mine) = start();
+    let later = ballot(2, 1);
+    // Not the later ballot's leader: r0 doesn't lead ballot 2/1.
+    for (from, b) in [(r(0), later), (r(1), mine), (r(1), ballot(0, 1))] {
+        let effects = cluster.nodes[2].step(peer_event(from, committed(b)));
+        cluster.handle(2, effects);
+        assert!(
+            cluster.nodes[2].follower().campaign_state().is_some(),
+            "a frontier of {b:?} from {from:?} stopped the campaign"
+        );
+    }
+    let effects = cluster.nodes[2].step(peer_event(r(1), committed(later)));
+    cluster.handle(2, effects);
+    assert!(
+        cluster.nodes[2].follower().campaign_state().is_none(),
+        "given up on the later leader's frontier"
+    );
+    let r2 = cluster.nodes[2].follower_mut().take_rejections();
+    assert!(
+        r2.contains(&FollowerRejection::CampaignSuperseded {
+            ballot: mine,
+            by: later,
+        }),
+        "{r2:?}"
+    );
+    // A proposal frame of the later ballot does the same.
+    let (mut cluster, mine) = start();
+    let frame = ProtocolMessage::ProposalFrame {
+        replica: r(1),
+        ballot: later,
+        proposals: Vec::new(),
+    };
+    let effects = cluster.nodes[2].step(peer_event(r(1), frame));
+    cluster.handle(2, effects);
+    assert!(cluster.nodes[2].follower().campaign_state().is_none());
+    let r2 = cluster.nodes[2].follower_mut().take_rejections();
+    assert!(
+        r2.contains(&FollowerRejection::CampaignSuperseded {
+            ballot: mine,
+            by: later,
+        }),
+        "{r2:?}"
+    );
+    // So does a relayed proposal on its own, as a batch of one relayed
+    // command goes out (Astra on #472).
+    let (mut cluster, mine) = start();
+    let (command, payload) = payload_rows(&cluster.nodes[2].storage)
+        .into_iter()
+        .next()
+        .expect("a payload row");
+    let relay = ProtocolMessage::RelayedProposal {
+        vote: coord_consensus::FastAck {
+            replica: r(1),
+            ballot: later,
+            command,
+            deps: vec![],
+            paths: Vec::new(),
+            path: coord_consensus::empty_path(),
+            admission: payload.admission_digest(),
+            seqnum: Some(0),
+        },
+        payload,
+    };
+    let effects = cluster.nodes[2].step(peer_event(r(1), relay));
+    cluster.handle(2, effects);
+    assert!(cluster.nodes[2].follower().campaign_state().is_none());
+    let r2 = cluster.nodes[2].follower_mut().take_rejections();
+    assert!(
+        r2.contains(&FollowerRejection::CampaignSuperseded {
+            ballot: mine,
+            by: later,
+        }),
+        "{r2:?}"
+    );
+}
+
 /// A replica refused at a position campaigns again once it has executed
 /// that far, and not before (task-d10).
 ///
