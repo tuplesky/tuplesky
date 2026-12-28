@@ -1,5 +1,9 @@
 # TupleSky alpha.2 on slow storage against etcd with mutual TLS
 
+The [controlled stall tests](alpha2-stalls.md) revisit the 5 ms losses
+below, with identical scheduled pauses for all three builds and
+separate CPU and network comparisons.
+
 The candidate completed more operations than alpha.2 in **seven of eight**
 paired comparisons and more than etcd TLS in **six of eight**. It won
 every pair at 12 and 25 ms of added flush latency. Both losses to etcd
