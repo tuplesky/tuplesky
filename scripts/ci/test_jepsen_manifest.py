@@ -139,6 +139,26 @@ class ManifestTests(unittest.TestCase):
                 self.tmp.cleanup()
                 self.assertEqual(self.run_of(replace={"barrier.txt": text})["why_not"], why)
 
+    def test_a_head_that_gave_no_state_digest_is_not_qualified(self):
+        why = ["this build gave no state digest, so the voters' states were not compared"]
+        agree, none = "result=agree at={} position=900\n", "result=unsupported at={}\n"
+        cases = ((none, agree, "head", "", why), (agree, none, "head, pair 1", "main", why),
+                 (agree, agree, "head", "", []),
+                 # A pair's base may be a build from before the digests, and
+                 # +env: may run the head's side as one.
+                 (none, none, "base, pair 1", "main", []), (none, none, "head, pair 1", "main+env:A=1", []))
+        for barrier, transfer, label, base, expected in cases:
+            with self.subTest(label=label, base=base, barrier=barrier):
+                self.tmp.cleanup()
+                self.store(replace={
+                    "digests-barrier.txt": barrier.format("barrier"),
+                    "digests-transfer.txt": transfer.format("transfer"),
+                    "run.env": f"label={label}\nsource={SOURCE}\nprofile=replay\n"})
+                [run] = jm.build(self.ws, env={"IN_PAIR_BASE": base})["runs"]
+                self.assertEqual(run["why_not"], expected)
+                self.assertEqual(run["digests"], {"barrier": barrier.split()[0][7:],
+                                                  "transfer": transfer.split()[0][7:]})
+
     def test_a_disk_full_run_must_have_filled_the_disk_and_restarted_the_voter(self):
         filled = nemesis(2, "fill-disk", "nil") + nemesis(3, "fill-disk", '{:node "n1", :free-after 0}')
         cleared = nemesis(5, "clear-disk", "nil") + nemesis(6, "clear-disk", '{:node "n1", :exited true}')

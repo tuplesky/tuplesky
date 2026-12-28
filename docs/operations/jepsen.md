@@ -557,7 +557,8 @@ are kept three, and its table is in the job summary. It holds:
   named) counts as none;
 * the offered and the achieved load, and the latency by kind;
 * the outcome: the test's exit status, `:valid?`, the anomalies, the
-  end-of-run barrier, and the voters that stopped on a divergence.
+  end-of-run barrier, how the voters' state digests compared, and the voters
+  that stopped on a divergence.
 
 A run is `qualified` only when all of these hold: the test exited with
 status 0 and says `:valid? true`, every voter caught up at the barrier and
@@ -566,7 +567,8 @@ the barrier, every fault it asked for was injected at least
 once, every voter's features at genesis are known, every voter but a wiped
 one ended with the features the test activated, and its commit, profile and
 seed are known. A disk-full run must also have filled the disk and restarted
-the voter (`scripts/ci/jepsen_disk_check.py`). `why_not` lists what doesn't
+the voter (`scripts/ci/jepsen_disk_check.py`), and a head's voters must have
+given their state digests, by the rule that fails the job. `why_not` lists what doesn't
 hold. The manifest is a record and fails no job, since the job's
 other steps do that, so read `qualified` before citing a green run. The
 `etcd-baseline` and `swiftpaxos-baseline` jobs write none; a baseline run
