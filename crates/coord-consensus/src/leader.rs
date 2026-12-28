@@ -588,6 +588,11 @@ pub struct Leader {
     /// (task-d60, step 3): the voter files where its evidence is owed
     /// under it instead of decoding the request a second time.
     admitted: Option<CommandId>,
+    /// Commands this leader proposed from clients' submissions, since it
+    /// began leading: each one a submission entered its table as. The
+    /// service's own commands (`propose_service`) aren't counted. The
+    /// domain's admission rate takes a token for each (task-d170).
+    entered: u64,
     /// Whether the next admitted request's command is marked as answered
     /// on the leader's release alone once it is derived (task-d100, step
     /// A): the submission carried the mark, and the voter set this
@@ -818,6 +823,7 @@ impl Leader {
             announced: None,
             frontier_at_turn_end: false,
             admitted: None,
+            entered: 0,
             mark_next_admitted: false,
             mark_next_relayed: false,
             fenced: None,
@@ -932,6 +938,7 @@ impl Leader {
             announced: None,
             frontier_at_turn_end: false,
             admitted: None,
+            entered: 0,
             mark_next_admitted: false,
             mark_next_relayed: false,
             fenced: None,
@@ -2415,6 +2422,14 @@ impl Leader {
         self.admitted
     }
 
+    /// Commands this leader proposed from clients' submissions since it
+    /// began leading: one for each submission that entered its table as
+    /// a new command (task-d170). The service's own commands aren't
+    /// counted.
+    pub const fn entered(&self) -> u64 {
+        self.entered
+    }
+
     /// Propose one of the service's own commands.
     ///
     /// This is the path the scheduler's expiry candidates take, and it
@@ -2519,6 +2534,9 @@ impl Leader {
     }
 
     fn propose(&mut self, frame: &[u8], admission: Option<AdmissionFacts>) -> Vec<Effect> {
+        // A client's submission, not one of the service's own commands
+        // (`propose_service`): only those count as entered (task-d170).
+        let submitted = admission.is_some();
         let Some(boot) = self.boot else {
             return Vec::new();
         };
@@ -2639,7 +2657,12 @@ impl Leader {
             },
             alloc::vec![CONSERVATIVE_KEY.to_vec()],
         ) {
-            Entered::Took(init) => init,
+            Entered::Took(init) => {
+                if submitted {
+                    self.entered += 1;
+                }
+                init
+            }
             Entered::Full => {
                 self.rejections.push(Rejection::Backpressure);
                 return Vec::new();

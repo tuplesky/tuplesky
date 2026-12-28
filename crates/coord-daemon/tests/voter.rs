@@ -440,6 +440,43 @@ fn the_same_submission_twice_is_still_one_command() {
     );
 }
 
+/// task-d170: a leader with a domain rate proposes a second's worth of
+/// new commands, then drops a submission of a command it doesn't hold,
+/// as it drops one its full table has no room for, and counts it. A
+/// retry of a command it holds still reaches its machine and takes no
+/// token. With no rate set, nothing is dropped.
+#[test]
+fn a_leader_drops_new_commands_past_the_domain_rate_and_not_retries() {
+    let boot = BootId([7; 16]);
+    let mut voter = leader(boot, IngressBudget::default());
+    voter.set_domain_rate(Some(2));
+    let serve = |voter: &mut Voter<StoreWorker<ModelEngine>>, sequence: u64| {
+        voter.route().offer(&submission(sequence)).expect("room");
+        voter.serve_local(8).expect("served").0
+    };
+    for sequence in [1, 2] {
+        let out = serve(&mut voter, sequence);
+        assert!(!out.peer.is_empty(), "{sequence} was proposed: {out:?}");
+    }
+    let dropped = serve(&mut voter, 3);
+    assert!(dropped.peer.is_empty(), "past the rate: {dropped:?}");
+    assert!(!voter.node().machine().holds_payload(&command_of(3)));
+    let rate = voter.domain_rate().expect("a rate is set");
+    assert_eq!((rate.per_second(), rate.refused()), (2, 1));
+    // A retry of one it holds reaches the machine: no new proposal, and
+    // not counted as refused.
+    assert_eq!(voter.node().machine().entered(), 2);
+    serve(&mut voter, 1);
+    assert_eq!(voter.domain_rate().map(|r| r.refused()), Some(1));
+    assert_eq!(voter.node().machine().entered(), 2, "no new proposal");
+    assert!(voter.node().machine().holds_payload(&command_of(1)));
+    // No rate: the third goes through.
+    voter.set_domain_rate(None);
+    let out = serve(&mut voter, 3);
+    assert!(!out.peer.is_empty(), "with no rate: {out:?}");
+    assert!(voter.node().machine().holds_payload(&command_of(3)));
+}
+
 /// A voter remembers which collector submitted each command, so its
 /// evidence can go back to the one that is waiting for it.
 ///

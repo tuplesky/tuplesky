@@ -92,6 +92,19 @@ pub struct Limits {
     /// ([`DEFAULT_MAX_ADMITTED_PER_SECOND`]).
     #[serde(default = "default_max_admitted_per_second")]
     pub max_admitted_per_second: u32,
+    /// New commands the domain admits a second, with a second's worth as
+    /// a burst, kept by its leader (task-d170): one bound for the domain
+    /// however many frontends serve it, where
+    /// [`Limits::max_admitted_per_second`] bounds each frontend alone.
+    /// Past it the leader drops a submission of a command it doesn't hold
+    /// yet, as it does one its full table has no room for, and the caller
+    /// retries it. A retry of a command it holds is not a new one.
+    ///
+    /// Not set by default: nothing is refused at the domain until an
+    /// operator names a rate. Each voter reads its own, and the one that
+    /// leads keeps it, so voters of one domain should name the same.
+    #[serde(default)]
+    pub max_domain_admitted_per_second: Option<u32>,
     /// How long, in milliseconds, a voter's frontend still answers from
     /// its own policy after the send time of its last freshness ask that
     /// its leader confirmed and its store then reached (#312, #320). Past
@@ -215,6 +228,7 @@ impl Default for Limits {
             checkpoint_after_seconds: None,
             command_table_capacity: default_command_table_capacity(),
             max_admitted_per_second: default_max_admitted_per_second(),
+            max_domain_admitted_per_second: None,
             max_policy_staleness_millis: default_max_policy_staleness_millis(),
         }
     }
@@ -1148,6 +1162,13 @@ impl Config {
                 max: u64::from(u32::MAX),
             });
         }
+        if self.limits.max_domain_admitted_per_second == Some(0) {
+            return Err(ConfigError::OutOfRange {
+                field: "limits.max_domain_admitted_per_second",
+                min: 1,
+                max: u64::from(u32::MAX),
+            });
+        }
         if !(MIN_POLICY_STALENESS_MILLIS..=MAX_POLICY_STALENESS_MILLIS)
             .contains(&self.limits.max_policy_staleness_millis)
         {
@@ -1368,6 +1389,26 @@ allow_insecure_loopback = {allow}
         // Deserialized without validating, so each build's answer can be
         // asked for from the one build the tests run in.
         toml::from_str(&text).expect("the fixture parses")
+    }
+
+    /// task-d170: no domain rate unless one is named, and a named rate
+    /// of zero is refused, as the frontend's is.
+    #[test]
+    fn the_domain_rate_is_off_unless_named_and_never_zero() {
+        let mut config = with_renewal(true);
+        assert_eq!(config.limits.max_domain_admitted_per_second, None);
+        assert_eq!(config.validate_as(Build::Test), Ok(()));
+        config.limits.max_domain_admitted_per_second = Some(3000);
+        assert_eq!(config.validate_as(Build::Test), Ok(()));
+        config.limits.max_domain_admitted_per_second = Some(0);
+        assert_eq!(
+            config.validate_as(Build::Test),
+            Err(ConfigError::OutOfRange {
+                field: "limits.max_domain_admitted_per_second",
+                min: 1,
+                max: u64::from(u32::MAX),
+            })
+        );
     }
 
     #[test]

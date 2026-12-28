@@ -81,6 +81,7 @@ macro_rules! specified {
 pub mod catch_up;
 pub mod config;
 pub mod diagnostics;
+pub mod domain_rate;
 pub mod fanout;
 pub mod feature;
 pub mod floor;
