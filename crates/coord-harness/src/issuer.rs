@@ -42,6 +42,10 @@ use rustls_pki_types::{CertificateDer, PrivateKeyDer};
 
 use crate::domain::Provisioned;
 
+/// Tokens this process has minted, by every [`Minter`]: what makes each
+/// one's session its own.
+static MINTED: AtomicU32 = AtomicU32::new(0);
+
 /// How long a minted service token is valid.
 const LIFETIME_SECS: u64 = 3600;
 
@@ -53,7 +57,6 @@ const LIFETIME_SECS: u64 = 3600;
 pub struct Minter {
     ring: coord_sts::KeyRing,
     claims: Claims,
-    minted: AtomicU32,
 }
 
 /// Everything the endpoint needs, loaded once.
@@ -147,7 +150,6 @@ impl Minter {
                 principal: provisioned.principal.clone(),
                 rule: provisioned.trust_rule.clone(),
             },
-            minted: AtomicU32::new(0),
         })
     }
 
@@ -164,7 +166,7 @@ impl Minter {
     /// this process just signed.
     pub fn mint_token(&self) -> Option<(String, [u8; 16])> {
         let issued = SystemTime::now().duration_since(UNIX_EPOCH).ok()?.as_secs();
-        let ordinal = self.minted.fetch_add(1, Ordering::Relaxed);
+        let ordinal = MINTED.fetch_add(1, Ordering::Relaxed);
         let session = session_id(ordinal);
         let token = self.token(session, jti(ordinal), issued, issued + LIFETIME_SECS)?;
         Some((token, session))

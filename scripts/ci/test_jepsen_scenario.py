@@ -123,7 +123,7 @@ class FillDiskTests(unittest.TestCase):
 
 class OwnWorkloadTests(unittest.TestCase):
     def test_a_workload_of_our_own_runs_no_baseline(self):
-        for workload in ("lease", "watch", "session"):
+        for workload in ("lease", "watch", "session", "restore"):
             code, settings, _ = scenario("", IN_WORKLOAD=workload)
             self.assertEqual((code, settings["WORKLOAD"], settings["SWIFTPAXOS_NEMESIS"]), (0, workload, "skip"))
             self.assertEqual(settings["NEMESIS"], "kill,pause,partition")

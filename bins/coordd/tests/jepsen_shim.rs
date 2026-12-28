@@ -561,6 +561,125 @@ async fn a_named_session_opened_again_sends_nothing_under_an_old_identity() {
     assert_eq!(answer["value"], 3, "{answer}");
 }
 
+/// A backup of one voter, restored on every voter of a successor that the
+/// harness provisions for it: the successor holds exactly what the backup's
+/// revision had, with its history, the old cluster's leases are gone but
+/// not the keys they held, and new writes go on above that revision.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_successor_serves_exactly_what_the_backup_held() {
+    let run = |config: &std::path::Path, args: &[&str]| {
+        let done = std::process::Command::new(binary())
+            .arg("--config")
+            .arg(config)
+            .args(args)
+            .output()
+            .expect("coordd ran");
+        let said = String::from_utf8_lossy(&done.stdout).into_owned();
+        assert!(
+            done.status.success(),
+            "{args:?}: {said}{}",
+            String::from_utf8_lossy(&done.stderr)
+        );
+        said
+    };
+    let dir = workspace("restored");
+    let provisioned = provision(&Plan::loopback(dir.clone(), 3, 0)).expect("provisioned");
+    coord_harness::run::initialize(&binary(), &provisioned).expect("initialized");
+    let mut daemons = coord_harness::run::start_all(&binary(), &provisioned).expect("started");
+    meshed(&provisioned);
+    let mut old = Session::open(&dir, 0, 1, timing()).await.expect("bound");
+    let codec = Codec {
+        namespace: old.namespace,
+        prefix: "jepsen-test/".into(),
+    };
+    let write = |value: Value| json!({"f": "group-write", "key": 1, "value": value});
+    let mut revisions = Vec::new();
+    for value in [json!([[0, 1], [1, 1]]), json!([[1, null], [2, 2]])] {
+        let answer = ask(&mut old, &codec, write(value)).await;
+        revisions.push(answer["value"].as_u64().expect("a revision"));
+    }
+    for line in [
+        json!({"f": "lease-grant", "key": 7, "value": 600}),
+        json!({"f": "lease-attach", "key": 7, "value": [2, 5]}),
+    ] {
+        let answer = ask(&mut old, &codec, line).await;
+        assert_eq!(answer["type"], "ok", "{answer}");
+    }
+
+    // Voter 1 has answered all of it, so it is in voter 1's backup.
+    drop(daemons.remove(0));
+    let backup = dir.join("backup");
+    let said = run(
+        &provisioned.voters[0].config,
+        &["backup", "--out", backup.to_str().expect("utf-8")],
+    );
+    let boundary: u64 = said
+        .split_whitespace()
+        .find_map(|word| word.strip_prefix("revision="))
+        .and_then(|revision| revision.parse().ok())
+        .expect("a recovery point");
+    assert!(boundary > revisions[1], "{said}");
+    // And what the others go on to acknowledge isn't.
+    let mut other = Session::open(&dir, 1, 2, timing()).await.expect("bound");
+    let lost = ask(&mut other, &codec, write(json!([[2, 3]]))).await;
+    assert!(lost["value"].as_u64() > Some(boundary), "{lost}");
+    drop(daemons);
+
+    let successor = provision(&Plan {
+        restores: Some(backup.clone()),
+        ..Plan::loopback(dir.join("successor"), 3, 0)
+    })
+    .expect("provisioned");
+    assert_ne!(successor.cluster, provisioned.cluster);
+    for voter in &successor.voters {
+        let fencing = voter.directory.join(coord_harness::domain::FENCING);
+        run(
+            &voter.config,
+            &[
+                "restore",
+                "--dir",
+                backup.to_str().expect("utf-8"),
+                "--fencing",
+                fencing.to_str().expect("utf-8"),
+            ],
+        );
+    }
+    let _daemons = coord_harness::run::start_all(&binary(), &successor).expect("started");
+    meshed(&successor);
+
+    let [a, b] = revisions[..] else {
+        unreachable!()
+    };
+    let list = json!({"f": "group-list", "key": 1});
+    let mut last = boundary;
+    for voter in 0..3 {
+        let mut new = Session::open(&dir.join("successor"), voter, 1, timing())
+            .await
+            .expect("bound");
+        let listed = ask(&mut new, &codec, list.clone()).await;
+        assert_eq!(
+            listed["value"],
+            json!({"revision": last, "items": [[0, 1, a], [2, 2, b]]}),
+            "voter {voter}"
+        );
+        let watch = json!({"f": "group-watch", "key": 1, "value": {"from": a, "ms": 1_000}});
+        let seen = ask(&mut new, &codec, watch).await;
+        assert_eq!(
+            seen["value"]["batches"],
+            json!([[a, [[0, 1], [1, 1]]], [b, [[1, null], [2, 2]]]]),
+            "voter {voter}: {seen}"
+        );
+        let lease = ask(&mut new, &codec, json!({"f": "lease-ttl", "key": 7})).await;
+        assert_eq!(lease["error"], "lease-not-found", "{lease}");
+        let held = json!({"f": "lease-read", "key": 7, "value": 2});
+        assert_eq!(ask(&mut new, &codec, held).await["value"], json!([5, 5]));
+        let more = json!({"f": "group-write", "key": 2, "value": [[voter, 1]]});
+        let wrote = ask(&mut new, &codec, more).await["value"].as_u64();
+        assert!(wrote > Some(last), "{wrote:?} after {last}");
+        last = wrote.expect("a revision");
+    }
+}
+
 /// With the session's frontend gone, a write is `info` and a read is
 /// `fail`: nothing the shim cannot vouch for is reported as not having
 /// happened, and nothing that cannot have happened is reported as

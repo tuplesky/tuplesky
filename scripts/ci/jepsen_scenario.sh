@@ -6,8 +6,8 @@
 #   SCENARIO       faults (default), throughput, wan, wan-throughput or
 #                  service
 #   IN_WORKLOAD    TupleSky's and etcd's workload; empty for the scenario's.
-#                  lease, watch and session are TupleSky's alone
-#                  (jepsen.tuplesky.lease and so on).
+#                  lease, watch, session and restore are TupleSky's
+#                  alone (jepsen.tuplesky.lease and so on).
 #                  register-etcd-mix is the register workload drawn as
 #                  etcd's register test's runs draw their own (jepsen.tuplesky's
 #                  --register-mix etcd; with a jepsen-ref from 50b71de2's
@@ -189,7 +189,7 @@ fi
 # TupleSky's own workloads, which neither etcd's test nor SwiftPaxos's has:
 # their jobs skip themselves (jepsen.yml), and neither runs beside.
 case $workload in
-  lease|watch|session)
+  lease|watch|session|restore)
     if [ "${ETCD_BESIDE:-false}" = true ] || [ "${IN_SWIFTPAXOS:-}" = beside ]; then
       echo "::error::the $workload workload is TupleSky's alone: run nothing beside it" >&2; exit 1
     fi
