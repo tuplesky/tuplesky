@@ -1595,8 +1595,9 @@ covers it (task-d143). A test goes only if all of this is so:
 
 Tests of what is listed above as not covered stay, and so do the tests of
 progress, budgets and cost, `model.rs`, `differential.rs` and the simulator's
-rows. `leader.rs` and `follower.rs` have no contracts, so a test that drives a
-whole replica stays unless other tests that stay notice all that it does.
+rows. `leader.rs` and `follower.rs` have no contracts, so the tests that drive a
+whole replica stay: they check that the machines call what is proved as its
+contracts ask.
 
 To take out another, add its entry; `check_proofs.py retired` checks the names.
 If a proof or a mutant named there goes, the entry needs another, or the test
