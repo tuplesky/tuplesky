@@ -242,6 +242,13 @@ impl CatchUpReserve {
             *t = fresh;
         }
         let (at, was) = t.last;
+        // Reports come on concurrent streams and can arrive out of order.
+        // One behind the last read says nothing new: it moves neither the
+        // baseline nor its freshness, or the next report would count work
+        // twice over a moment and lift the reserve (#476 review).
+        if executed < was {
+            return None;
+        }
         t.last = (now, executed);
         t.lag = lag;
         if lag <= limits.lag {
@@ -505,5 +512,28 @@ mod tests {
         assert_eq!(reserve.rate(None, at(50)), None);
         assert!(reserve.tick(at(50)).is_empty());
         assert!(reserve.lagging(at(35)).is_empty(), "forgotten");
+    }
+
+    /// A report delayed behind a later one is not read: the catch-up rate
+    /// stays the voter's own, and the reserve holds (#476 review, its
+    /// numbers: 800 a second, reports every 2.5 s, a domain of 2,000).
+    #[test]
+    fn a_report_out_of_order_is_not_read() {
+        let t0 = Instant::now();
+        let at = |ms: u64| t0 + Duration::from_millis(ms);
+        let mut reserve = CatchUpReserve::new(limits());
+        let mut executed = 0;
+        for ms in (0..=27_500).step_by(2500) {
+            reserve.report(r(10), executed, executed + 50_000, 0, at(ms));
+            executed += 2000;
+        }
+        // 22,000 read at 27.5 s; 20,000 arrives late at 29.999 s.
+        assert_eq!(reserve.report(r(10), 20_000, 70_000, 0, at(29_999)), None);
+        assert!(matches!(
+            reserve.report(r(10), 24_000, 74_000, 0, at(30_000)),
+            Some(ReserveChange::Started { .. })
+        ));
+        assert_eq!(reserve.rate(Some(2000), at(30_000)), Some(640));
+        assert_eq!(reserve.lagging(at(30_000)), vec![(r(10), 50_000)]);
     }
 }
