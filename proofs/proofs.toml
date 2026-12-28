@@ -5872,6 +5872,15 @@ new = "            if true {\n"
 fails = ["learner::Learner::commit_learned_where"]
 
 [[mutant]]
+name = "learner-lists-nothing"
+what = "a pass over every accepted command looks at none"
+crate = "coord-consensus"
+file = "learner.rs"
+old = "                every = table.in_accept();\n"
+new = "                every = Vec::new();\n"
+fails = ["learner::Learner::commit_learned_where"]
+
+[[mutant]]
 name = "leader-commits-over-a-volatile-proposal"
 what = "a leader counts its own vote before the proposal's batch is durable (task-d89)"
 crate = "coord-consensus"
