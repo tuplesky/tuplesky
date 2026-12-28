@@ -636,6 +636,11 @@ counts why watches ended before their time: `compacted`, `slowconsumer` (a
 start more than a queue behind, which resumes), `sourcelost`, or `lost` for
 a connection that broke. `:largest` is the most events one watch gave.
 
+A list may lack a member because a write of unknown outcome deleted it. The
+checker looks for revisions at which such writes explain what all the lists
+lack together. If that search ends at its limit, `:undecided` counts the
+lists that lack something, and the result is `:unknown`.
+
 It doesn't cover a watch's previous values (`prev_kv`), single-key watches,
 or a policy change under a watch.
 
@@ -695,7 +700,8 @@ The errors of `watch` apply too, to each cluster's history and to what the
 two say of one revision. The result is `:unknown` when no write is known to
 be in the backup, when the successor took no write, or when `:unasked` names
 what one of its voters never answered: some old group's list, its history up
-to the recovery point, or what became of the lease. `:lost` counts the
+to the recovery point, or what became of the lease. So it is when lists are
+`:undecided`, as for `watch`. `:lost` counts the
 acknowledged writes above the recovery point, which every restore loses. Each
 successor voter's log is kept as `coordd-successor.log`.
 
