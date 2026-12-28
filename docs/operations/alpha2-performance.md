@@ -1,5 +1,8 @@
 # TupleSky alpha.2 performance against etcd with mutual TLS
 
+This report covers the first pass. The [second comparison](alpha2-durable.md)
+measures the subsequent read and projection changes on fast and slow storage.
+
 On five voters sharing a four-CPU Intel GitHub runner with 30 Jepsen
 clients, the candidate completed **2,819 operations/s** against **2,442 for etcd
 3.7.5**. The original alpha.2 already completed **2,817** with the same

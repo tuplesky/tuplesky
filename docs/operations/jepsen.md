@@ -934,8 +934,10 @@ the flag only when a run asks for a count. `etcd-version: beside/100` (or
 run at each sweep step. A sweep's table labels it `etcd-snap100`, with its
 ratio to the default run, so the setting's cost has a size.
 
-The [alpha.2 comparison](alpha2-performance.md) reports the matched register
-measurements, worker sizing and crash checks for this setup.
+The [first alpha.2 comparison](alpha2-performance.md) reports the matched
+register measurements, worker sizing and crash checks for this setup. The
+[follow-up](alpha2-durable.md) compares the release and the revised read
+path against etcd with mutual TLS under controlled flush delays.
 
 The plain etcd run speaks HTTP and has auth off, while TupleSky runs QUIC
 with TLS 1.3, client certificates and a grant check on every command.

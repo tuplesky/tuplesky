@@ -853,7 +853,7 @@ So depth buys little while the work stays per command, and a timer pays latency 
 **Already load-following:**
 - **The journal: one append in flight** (`lend_append`). While an append is out, everything queued waits, and the next group is all of it, up to the group's limit. That is this section's rule exactly.
 - **The loop's idle flush.** The `owes_flush` arm of `Domain::serve` flushes only when no event is ready on either plane. So the loop drains its input before it lowers, and at low load it lowers at once.
-- **The store: one commit out a domain** (`hand_off`), lending everything pending. Under `strict` the next commit goes as soon as the last returns. Under `replay` the commit hold of task-d86 waits for 32 records or 5 ms unless a reader asks.
+- **The store: one commit out a domain** (`hand_off`), lending everything pending. Under `strict` the next commit goes as soon as the last returns. Under `replay` task-d86 held commits for 32 records or 5 ms unless a reader asked. The [second alpha.2 comparison](../operations/alpha2-durable.md) raises the default to 128 records or 20 ms. The estimates here use the earlier limit.
 - **The store's durable cadence under `replay`:** a durable commit every 64 commits, 4,096 records or 100 ms. That is etcd's shape: its backend commits every 100 ms or 10,000 writes, while its WAL syncs each `Ready`.
 
 **Cut by a count or a moment, not by the downstream:**
@@ -878,7 +878,7 @@ So depth buys little while the work stays per command, and a timer pays latency 
 | 5 | The leader's reads | a read round is being served | none | one view a read round; due reads by range | 5.4 | leader 1 |
 | 6 | The frame | its proposals' append is out | 1 MiB | cut when that append is lent: one frame a follower an append, encoded once for all four | 3.7 | leader 17 |
 | 7 | The journal record | an append is out | 64 records, 256 KiB | already one append a buffer; one record a buffer saves nothing more, since the appender's work is per byte (Section 4.3) | 0 | — |
-| 8 | The store | a commit is out; under `replay`, until a reader asks | 32 records or 5 ms (`replay`) | one commit for several buffers, with execution from memory in front (Section 9.6) | 15 to 25, modeled | — |
+| 8 | The store | a commit is out; under `replay`, until a reader asks | 32 records or 5 ms (`replay` in the model) | one commit for several buffers, with execution from memory in front (Section 9.6) | 15 to 25, modeled | — |
 | 9 | Intake | the collector has submissions in flight to that voter | 1 | one frame of a collector's queued submissions, behind a feature | not sized: tokio's streams, outside the pass | — |
 | 10 | Releases and answers | the loop's hand-off to that connection is held (lever 8) | 1 | one release frame a collector a buffer, behind a feature | not sized: tokio's streams, outside the pass | leader 11 |
 
@@ -1419,7 +1419,7 @@ Each step has its own PRs and pair.
 - **Settings that count journal records, not commands (review of #288).** Three settings count a voter's journal records:
   - checkpoint publication (`checkpoint_after_records`): 65,536 under strict (4,096 before task-d51), and 65,536 with 30 s under replay;
   - `projection_durable_records` (4,096): what a crash makes the next start replay;
-  - `projection_commit_records` (32): the projection commit hold (task-d86).
+  - `projection_commit_records` sets the projection commit hold (32 in this experiment, now 128).
   - **What step 2 changes.** Under B1 a follower writes 1.11 records a command at 120 callers, not 2.00. So each of those intervals spans 1.8 times as many commands at a follower. With 1b as well it would be 0.18 records a command, and about 11 times as many.
   - **Step 2's PR restates them in commands or bytes,** or keeps them in records and says in its body what each interval becomes. Its pair reports projection commits and checkpoint publications a command.
     - **An effective value is per role.** A follower writes 2.00 records a command today at every load, and the leader's count needn't match it, so one figure in commands can keep one role's interval and move the other's. The PR body says what each interval becomes at the leader and at a follower.
