@@ -4247,6 +4247,7 @@ impl SdkCaller {
                     role: PeerRole::Voter,
                     replica: Some(coord_types::ids::ReplicaId([1; 16])),
                     incarnation: Some(coord_types::ids::ReplicaIncarnation::new(1).expect("one")),
+                    collector_of: None,
                     capabilities: Vec::new(),
                 },
             )

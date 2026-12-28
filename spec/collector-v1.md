@@ -108,7 +108,8 @@ executed. It sends one only where the link was granted capability
 `0x0021` (`spec/wire-v1.md`), so a leader of an older build never gets
 one, and a lost report is sent again with the next ask. Nothing answers
 it. The leader reads a report only while it leads the report's ballot,
-and only from the replica the connection is bound to, and keeps a
+and only from a collector whose certificate names the report's
+replica at that voter's current incarnation, and keeps a
 catch-up reserve from them (`docs/design/tuplesky-design.md` 13.1).
 
 ## Admission

@@ -1905,6 +1905,7 @@ impl coord_transport::IdentityBinder for BindsAnyRole {
             role: *role,
             replica: Some(*replica),
             incarnation: Some(*incarnation),
+            collector_of: None,
             capabilities: hello.capabilities.as_slice().to_vec(),
         })
     }

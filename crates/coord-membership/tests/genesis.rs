@@ -687,6 +687,41 @@ fn a_certificate_for_a_sibling_domain_is_refused_here_in_every_role() {
     );
 }
 
+/// A collector's binding carries the node and incarnation its certificate
+/// names (task-d172), apart from the replica a peer is linked by: a leader
+/// reads a voter's progress report only from the collector beside that
+/// voter. Every other role carries none.
+#[test]
+fn a_collectors_binding_names_the_node_it_serves_and_no_other_role_does() {
+    let admin = admin_key();
+    let mut issuer = build_issuer();
+    let (manifest, _, voter_keys) = manifest_with_voter_keys(&mut issuer, &admin);
+    let binder = PeerBinder::new(Membership::from_genesis(&manifest).unwrap());
+    let mut roles = vec![(1u8, PeerRole::Voter)];
+    roles.extend(ANY_ROLE);
+    for (node, role) in roles {
+        let peer = coord_transport::identity::role_class(role) == coord_transport::Class::Peer;
+        let key = if role == PeerRole::Voter {
+            &voter_keys[0]
+        } else {
+            &ecdsa()
+        };
+        let cert = issuer.issue_as(key, node, 1, "any", "any", Some((role, DOMAIN)));
+        let bound = binder
+            .bind(&[der(&cert)], &hello(role, peer.then_some(1)))
+            .unwrap_or_else(|e| panic!("{role:?}: {e:?}"));
+        let collector = matches!(role, PeerRole::Frontend | PeerRole::KineCollector);
+        assert_eq!(
+            bound.collector_of,
+            collector.then_some((ReplicaId([node; 16]), ReplicaIncarnation::new(1).unwrap())),
+            "{role:?}"
+        );
+        if collector {
+            assert_eq!((bound.replica, bound.incarnation), (None, None), "{role:?}");
+        }
+    }
+}
+
 #[test]
 fn first_boot_establishes_the_journal_before_pinning_the_manifest() {
     // Pinning first and crashing left a pinned digest with no journal,

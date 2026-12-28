@@ -158,13 +158,59 @@ impl CatchUpReserve {
     pub fn lagging(&self, now: Instant) -> Vec<(ReplicaId, u64)> {
         self.voters
             .iter()
-            .filter(|(_, t)| t.reserve.is_some() && !self.stale(t, now))
+            .filter(|(_, t)| self.active(t, now))
             .map(|(v, t)| (*v, t.lag))
             .collect()
     }
 
     fn stale(&self, t: &Track, now: Instant) -> bool {
         now.saturating_duration_since(t.last.0) > self.limits.stale
+    }
+
+    /// Whether `t`'s reserve holds the domain at `now`: started, within
+    /// its bound by the leader's clock, and its voter still reporting.
+    /// [`Self::rate`] and [`Self::lagging`] read only this (#476 review).
+    fn active(&self, t: &Track, now: Instant) -> bool {
+        t.reserve
+            .is_some_and(|start| now.saturating_duration_since(start) < self.limits.bound)
+            && !self.stale(t, now)
+    }
+
+    /// Move the reserves on to `now` by the leader's clock: end each that
+    /// has run its bound, once, whether or not its voter reported since,
+    /// and forget each voter that stopped reporting. Returns the ends,
+    /// for the log.
+    pub fn tick(&mut self, now: Instant) -> Vec<ReserveChange> {
+        let limits = self.limits;
+        let mut ended = Vec::new();
+        self.voters
+            .retain(|_, t| now.saturating_duration_since(t.last.0) <= limits.stale);
+        for (voter, t) in &mut self.voters {
+            if let Some(change) = Self::expire(&limits, *voter, t, now) {
+                ended.push(change);
+            }
+        }
+        self.expired += ended.len() as u64;
+        ended
+    }
+
+    /// End `t`'s reserve if it has run its bound at `now`.
+    fn expire(
+        limits: &ReserveLimits,
+        voter: ReplicaId,
+        t: &mut Track,
+        now: Instant,
+    ) -> Option<ReserveChange> {
+        let start = t.reserve?;
+        if now.saturating_duration_since(start) < limits.bound {
+            return None;
+        }
+        t.reserve = None;
+        t.expired = true;
+        Some(ReserveChange::Expired {
+            voter,
+            behind: t.lag,
+        })
     }
 
     /// `voter` reports it has executed through `executed` at `now`, with
@@ -199,7 +245,9 @@ impl CatchUpReserve {
         t.last = (now, executed);
         t.lag = lag;
         if lag <= limits.lag {
-            let had = t.behind.is_some() || t.expired;
+            // Closed only where a reserve ran: a voter back before its
+            // reserve started changed nothing in the domain (#476 review).
+            let had = t.reserve.is_some() || t.expired;
             t.behind = None;
             t.catch_up = None;
             t.reserve = None;
@@ -219,41 +267,44 @@ impl CatchUpReserve {
         if t.expired {
             return None;
         }
-        match t.reserve {
-            None if now.saturating_duration_since(since) >= limits.behind_for => {
-                t.reserve = Some(now);
-                let over = now.saturating_duration_since(since).as_secs_f64();
-                t.measured =
-                    (over > 0.0).then(|| entered.saturating_sub(entered_then) as f64 / over);
-                self.started += 1;
-                Some(ReserveChange::Started { voter, behind: lag })
-            }
-            Some(start) if now.saturating_duration_since(start) >= limits.bound => {
-                t.reserve = None;
-                t.expired = true;
-                self.expired += 1;
-                Some(ReserveChange::Expired { voter, behind: lag })
-            }
-            _ => None,
+        if t.reserve.is_some() {
+            let ended = Self::expire(&limits, voter, t, now);
+            self.expired += u64::from(ended.is_some());
+            return ended;
         }
+        if now.saturating_duration_since(since) < limits.behind_for {
+            return None;
+        }
+        t.reserve = Some(now);
+        let over = now.saturating_duration_since(since).as_secs_f64();
+        t.measured = (over > 0.0).then(|| entered.saturating_sub(entered_then) as f64 / over);
+        self.started += 1;
+        Some(ReserveChange::Started { voter, behind: lag })
     }
 
     /// The domain's admission rate under the reserve at `now`, if one
     /// runs: for each voter under it, its share of that voter's catch-up
-    /// rate, at least the floor of `base` (the configured domain rate, or
-    /// with none, the rate measured as it fell behind), and the least of
-    /// those. `None` where no reserve runs, so the domain runs at `base`.
+    /// rate, at least the floor of what the domain runs at otherwise (the
+    /// configured domain rate `base`, or with none, the rate measured as
+    /// the voter fell behind), never above `base`, and the least of those.
+    /// A measured rate is a floor only, never a ceiling: a leader idle
+    /// while a voter fell behind measured nothing, and its returning
+    /// traffic still gets the voter's share (#476 review). `None` where no
+    /// reserve runs, or none comes to a whole command a second.
     pub fn rate(&self, base: Option<u32>, now: Instant) -> Option<u32> {
         let limits = self.limits;
         self.voters
             .values()
-            .filter(|t| t.reserve.is_some() && !self.stale(t, now))
+            .filter(|t| self.active(t, now))
             .filter_map(|t| {
-                let otherwise = base.map(f64::from).or(t.measured)?;
+                let otherwise = base.map(f64::from).or(t.measured).unwrap_or(0.0);
                 let floor = otherwise * f64::from(limits.floor) / 100.0;
                 let share = t.catch_up.unwrap_or(0.0) * f64::from(limits.share) / 100.0;
-                let rate = share.max(floor).min(otherwise).max(1.0);
-                Some(rate.round() as u32)
+                let mut rate = share.max(floor);
+                if let Some(base) = base {
+                    rate = rate.min(f64::from(base));
+                }
+                (rate >= 1.0).then(|| rate.round() as u32)
             })
             .min()
     }
@@ -374,5 +425,85 @@ mod tests {
         // Back: behind again from now, so no reserve for 30 s.
         assert_eq!(reserve.report(r(4), 0, 5000, 0, at(60)), None);
         assert_eq!(reserve.rate(Some(1000), at(60)), None);
+    }
+
+    /// A leader idle while a voter fell behind measured nothing: with no
+    /// domain rate set, the measurement is a floor of nothing, never a
+    /// ceiling, and returning traffic gets 80% of the voter's catch-up
+    /// rate, not one command a second (#476 review).
+    #[test]
+    fn an_idle_measurement_is_no_ceiling() {
+        let t0 = Instant::now();
+        let at = |s: u64| t0 + Duration::from_secs(s);
+        let mut reserve = CatchUpReserve::new(limits());
+        let mut executed = 0;
+        reserve.report(r(5), executed, 50_000, 0, at(0));
+        for s in (5..=30).step_by(5) {
+            executed += 4000;
+            reserve.report(r(5), executed, 50_000 + executed, 0, at(s));
+        }
+        assert_eq!(reserve.started(), 1);
+        assert_eq!(reserve.rate(None, at(30)), Some(640));
+        // A domain rate still caps it.
+        assert_eq!(reserve.rate(Some(500), at(30)), Some(500));
+    }
+
+    /// The bound holds by the leader's clock between reports: past it, no
+    /// rate is kept before the next report, the end is counted once, and
+    /// the next report starts no second reserve (#476 review).
+    #[test]
+    fn a_reserve_ends_at_its_bound_between_reports() {
+        let t0 = Instant::now();
+        let at = |s: u64| t0 + Duration::from_secs(s);
+        let mut reserve = CatchUpReserve::new(limits());
+        for s in (0..=625).step_by(5) {
+            reserve.report(r(6), 0, 5000, 0, at(s));
+        }
+        reserve.report(r(6), 0, 5000, 0, at(629));
+        assert_eq!(reserve.rate(Some(1000), at(629)), Some(250));
+        assert_eq!(reserve.rate(Some(1000), at(631)), None, "past the bound");
+        assert!(reserve.lagging(at(631)).is_empty());
+        assert_eq!(
+            reserve.tick(at(631)),
+            vec![ReserveChange::Expired {
+                voter: r(6),
+                behind: 5000
+            }]
+        );
+        assert!(reserve.tick(at(632)).is_empty(), "counted once");
+        assert_eq!(reserve.report(r(6), 0, 5000, 0, at(634)), None);
+        assert_eq!(reserve.rate(Some(1000), at(634)), None);
+        assert_eq!((reserve.started(), reserve.expired()), (1, 1));
+    }
+
+    /// With two voters under a reserve, one coming back leaves the other's
+    /// rate on the domain; a voter back before its reserve started closes
+    /// nothing; and one that stops reporting is forgotten at the next tick.
+    #[test]
+    fn one_voter_back_leaves_the_others_reserve() {
+        let t0 = Instant::now();
+        let at = |s: u64| t0 + Duration::from_secs(s);
+        let mut reserve = CatchUpReserve::new(limits());
+        let (mut fast, mut slow) = (0, 0);
+        for s in (0..=30).step_by(5) {
+            reserve.report(r(7), fast, 50_000, 0, at(s));
+            reserve.report(r(8), slow, 50_000, 0, at(s));
+            fast += 5000;
+            slow += 2500;
+        }
+        // 1,000 and 500 a second: 800 and 400, the least holds.
+        assert_eq!(reserve.rate(None, at(30)), Some(400));
+        assert_eq!(
+            reserve.report(r(8), 50_000, 50_000, 0, at(35)),
+            Some(ReserveChange::Closed { voter: r(8) })
+        );
+        assert_eq!(reserve.rate(None, at(35)), Some(800), "the other's stands");
+        // A third, behind for 5 s and back: nothing ran, nothing closes.
+        assert_eq!(reserve.report(r(9), 0, 50_000, 0, at(30)), None);
+        assert_eq!(reserve.report(r(9), 50_000, 50_000, 0, at(35)), None);
+        // Nobody reports: the reserve lifts, and the tick forgets them.
+        assert_eq!(reserve.rate(None, at(50)), None);
+        assert!(reserve.tick(at(50)).is_empty());
+        assert!(reserve.lagging(at(35)).is_empty(), "forgotten");
     }
 }

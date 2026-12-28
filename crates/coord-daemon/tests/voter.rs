@@ -517,24 +517,24 @@ fn a_lagging_voter_slows_the_leader_until_it_is_back() {
         ..ballot()
     };
     for s in (0..=60).step_by(5) {
-        assert_eq!(voter.on_progress(&report(later, r(1), 0), at(s)), None);
-        assert_eq!(voter.on_progress(&report(ballot(), r(0), 0), at(s)), None);
+        voter.on_progress(&report(later, r(1), 0), at(s));
+        voter.on_progress(&report(ballot(), r(0), 0), at(s));
     }
+    assert!(voter.take_reserve_changes().is_empty());
     assert_eq!(voter.reserve().map(|r| r.started()), Some(0));
     // Replica 1 is behind, executing nothing, for 30 s.
-    let mut change = None;
     for s in (0..=30).step_by(5) {
-        change = voter.on_progress(&report(ballot(), r(1), 0), at(s));
+        voter.on_progress(&report(ballot(), r(1), 0), at(s));
     }
     assert_eq!(
-        change,
-        Some(ReserveChange::Started {
+        voter.take_reserve_changes(),
+        vec![ReserveChange::Started {
             voter: r(1),
             behind: ahead
-        })
+        }]
     );
     // Nothing caught up: the floor, a quarter of the domain rate.
-    assert_eq!(voter.reserve_reading(), (Some(10), 0));
+    assert_eq!(voter.reserve_reading(at(30)), (Some(10), 0));
     // The reserve's bucket starts full, at a second of its rate: what
     // passes it is proposed, and what comes after is dropped and counted.
     let mut proposed = 0;
@@ -547,16 +547,31 @@ fn a_lagging_voter_slows_the_leader_until_it_is_back() {
         (10..20).contains(&proposed),
         "{proposed} proposed under a reserve of 10 a second"
     );
-    let (_, limited) = voter.reserve_reading();
+    let (_, limited) = voter.reserve_reading(at(30));
     assert_eq!(limited, 20 - proposed, "drops at the reserve are its own");
     assert_eq!(voter.domain_rate().map(|r| r.refused()), Some(0));
     // Back: the reserve lifts, and the domain runs at its own rate.
     let executed = voter.node().machine().executed_through().get();
+    voter.on_progress(&report(ballot(), r(1), executed), at(35));
     assert_eq!(
-        voter.on_progress(&report(ballot(), r(1), executed), at(35)),
-        Some(ReserveChange::Closed { voter: r(1) })
+        voter.take_reserve_changes(),
+        vec![ReserveChange::Closed { voter: r(1) }]
     );
-    assert_eq!(voter.reserve_reading().0, None);
+    assert_eq!(voter.reserve_reading(at(35)).0, None);
+    // Behind again under a new reserve, then silent: the reading lifts
+    // by the leader's clock with no report or submission (#476 review),
+    // and the tick forgets the voter.
+    for s in (40..=70).step_by(5) {
+        voter.on_progress(&report(ballot(), r(1), 0), at(s));
+    }
+    assert_eq!(voter.reserve_reading(at(70)).0, Some(10));
+    assert_eq!(voter.reserve_reading(at(81)).0, None, "no report for 11 s");
+    voter.tick_reserve(at(81));
+    assert!(
+        voter
+            .reserve()
+            .is_some_and(|r| r.lagging(at(70)).is_empty())
+    );
 }
 
 /// A voter remembers which collector submitted each command, so its

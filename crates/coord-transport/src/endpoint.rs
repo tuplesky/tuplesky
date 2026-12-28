@@ -1734,6 +1734,7 @@ impl Dialer {
                         role: bound.role,
                         replica: bound.replica,
                         incarnation: bound.incarnation,
+                        collector_of: bound.collector_of,
                         capabilities: ack.capabilities.as_slice().to_vec(),
                     },
                     control,
@@ -3387,6 +3388,7 @@ async fn negotiate_incoming(
             role: PeerRole::Client,
             replica: None,
             incarnation: None,
+            collector_of: None,
             capabilities: Vec::new(),
         },
         None => {
@@ -3449,6 +3451,7 @@ async fn negotiate_incoming(
             role: bound.role,
             replica: bound.replica,
             incarnation: bound.incarnation,
+            collector_of: bound.collector_of,
             capabilities: granted,
         },
         control,

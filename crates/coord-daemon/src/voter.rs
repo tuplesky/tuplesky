@@ -175,6 +175,8 @@ pub struct Voter<P: Persistence> {
     reserve_rate: Option<crate::domain_rate::DomainRate>,
     /// Submissions dropped at the reserve's rate since this voter started.
     reserve_limited: u64,
+    /// What the reserve changed, kept for the log.
+    reserve_changes: Vec<crate::reserve::ReserveChange>,
     /// The stores of Syncs this voter learned from their durable rows
     /// rather than from its synchronized selection, a superseded Sync's
     /// (Astra on #326's five-voter case, again on #327), kept until the
@@ -248,6 +250,7 @@ impl<P: Persistence> Voter<P> {
             reserve_ballot: None,
             reserve_rate: None,
             reserve_limited: 0,
+            reserve_changes: Vec::new(),
         }
     }
 
@@ -263,63 +266,94 @@ impl<P: Persistence> Voter<P> {
         self.reserve.as_ref()
     }
 
-    /// The rate the reserve holds the domain to now, if one runs, and the
-    /// submissions dropped at it since this voter started.
-    pub fn reserve_reading(&self) -> (Option<u32>, u64) {
-        (
-            self.reserve_rate
-                .as_ref()
-                .map(crate::domain_rate::DomainRate::per_second),
-            self.reserve_limited,
-        )
+    /// The rate the reserve holds the domain to at `now`, if this voter
+    /// leads and one runs, and the submissions dropped at it since this
+    /// voter started. Read afresh from the reserve, by the leader's
+    /// clock, never from the bucket the last submission left (#476
+    /// review).
+    pub fn reserve_reading(&self, now: std::time::Instant) -> (Option<u32>, u64) {
+        let ballot = self.leading().map(|l| l.ballot);
+        let rate = self
+            .reserve
+            .as_ref()
+            .filter(|_| ballot.is_some() && self.reserve_ballot == ballot)
+            .and_then(|r| r.rate(self.domain_per_second(), now));
+        (rate, self.reserve_limited)
+    }
+
+    fn domain_per_second(&self) -> Option<u32> {
+        self.domain_rate
+            .as_ref()
+            .map(crate::domain_rate::DomainRate::per_second)
     }
 
     /// A voter's progress report (task-d172), from its collector: how far
     /// it has executed. Read only while this voter leads the ballot the
-    /// report names. Returns what it changed in the reserve, for the log.
-    pub fn on_progress(
-        &mut self,
-        progress: &coord_collector::ProgressV1,
-        now: std::time::Instant,
-    ) -> Option<crate::reserve::ReserveChange> {
-        let leading = self.leading()?;
-        if progress.ballot != leading.ballot || progress.replica == self.provenance.from() {
-            return None;
+    /// report names. What it changes in the reserve is kept for
+    /// [`Self::take_reserve_changes`].
+    pub fn on_progress(&mut self, progress: &coord_collector::ProgressV1, now: std::time::Instant) {
+        let Some(leading) = self.leading() else {
+            return;
+        };
+        if progress.ballot != leading.ballot
+            || progress.replica == self.provenance.from()
+            || self.reserve.is_none()
+        {
+            return;
         }
         let entered = self.node.machine().entered();
         let executed = self.node.machine().executed_through().get();
-        self.reserve.as_ref()?;
         self.follow_reserve(now);
-        let reserve = self.reserve.as_mut()?;
-        let change = reserve.report(
-            progress.replica,
-            progress.executed.get(),
-            executed,
-            entered,
-            now,
-        );
-        self.follow_reserve(now);
-        change
-    }
-
-    /// Set the reserve's bucket to the rate it holds the domain to at
-    /// `now`, or take it away where none runs.
-    fn follow_reserve(&mut self, now: std::time::Instant) {
-        // What was kept under another ballot says nothing of this one.
-        if self.reserve_ballot != Some(self.ballot) {
-            if let Some(reserve) = self.reserve.as_mut() {
-                reserve.clear();
-            }
-            self.reserve_ballot = Some(self.ballot);
-        }
-        let rate = self.reserve.as_ref().and_then(|r| {
-            r.rate(
-                self.domain_rate
-                    .as_ref()
-                    .map(crate::domain_rate::DomainRate::per_second),
+        let change = self.reserve.as_mut().and_then(|reserve| {
+            reserve.report(
+                progress.replica,
+                progress.executed.get(),
+                executed,
+                entered,
                 now,
             )
         });
+        self.reserve_changes.extend(change);
+        self.follow_reserve(now);
+    }
+
+    /// Move the reserve on to `now` by this voter's clock (task-d172): end
+    /// a reserve past its bound and forget a voter that stopped
+    /// reporting, though no report or submission arrives, and drop it
+    /// all once this voter no longer leads. Called on each turn.
+    pub fn tick_reserve(&mut self, now: std::time::Instant) {
+        if self.reserve.is_some() {
+            self.follow_reserve(now);
+        }
+    }
+
+    /// What the reserve changed since the last call, for the log: a
+    /// reserve's start, its close and its end at the bound.
+    pub fn take_reserve_changes(&mut self) -> Vec<crate::reserve::ReserveChange> {
+        std::mem::take(&mut self.reserve_changes)
+    }
+
+    /// Bring the reserve to `now`: cleared under a new ballot or once
+    /// this voter no longer leads, past-bound reserves ended, and the
+    /// bucket set to the rate it holds the domain to, or taken away
+    /// where none runs.
+    fn follow_reserve(&mut self, now: std::time::Instant) {
+        let ballot = self.leading().map(|l| l.ballot);
+        // What was kept under another ballot, or before this voter
+        // stepped down, says nothing of this one.
+        if self.reserve_ballot != ballot {
+            if let Some(reserve) = self.reserve.as_mut() {
+                reserve.clear();
+            }
+            self.reserve_ballot = ballot;
+        }
+        if ballot.is_some()
+            && let Some(reserve) = self.reserve.as_mut()
+        {
+            let ended = reserve.tick(now);
+            self.reserve_changes.extend(ended);
+        }
+        let (rate, _) = self.reserve_reading(now);
         match (rate, self.reserve_rate.as_mut()) {
             (None, _) => self.reserve_rate = None,
             (Some(r), Some(bucket)) => bucket.set_per_second(r),
