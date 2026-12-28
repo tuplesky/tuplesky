@@ -105,6 +105,14 @@ pub struct Limits {
     /// leads keeps it, so voters of one domain should name the same.
     #[serde(default)]
     pub max_domain_admitted_per_second: Option<u32>,
+    /// Whether a leader slows the domain while a voter that reaches it
+    /// lags (task-d172): more than a command table behind for 30 s, the
+    /// domain's rate drops to 80% of that voter's catch-up rate, never
+    /// below a quarter of what it runs at otherwise, for at most 10
+    /// minutes. On by default; `false` lets a lagging voter stay behind
+    /// under full load, as before.
+    #[serde(default = "default_catch_up_reserve")]
+    pub catch_up_reserve: bool,
     /// How long, in milliseconds, a voter's frontend still answers from
     /// its own policy after the send time of its last freshness ask that
     /// its leader confirmed and its store then reached (#312, #320). Past
@@ -164,6 +172,10 @@ pub const DEFAULT_REPLAY_CHECKPOINT_AFTER_SECONDS: u64 = 30;
 /// the sixfold margin over this bound it was set with, and a domain
 /// admitting the sum of several frontends' bounds outruns it.
 pub const DEFAULT_MAX_ADMITTED_PER_SECOND: u32 = 1000;
+
+const fn default_catch_up_reserve() -> bool {
+    true
+}
 
 const fn default_max_admitted_per_second() -> u32 {
     DEFAULT_MAX_ADMITTED_PER_SECOND
@@ -229,6 +241,7 @@ impl Default for Limits {
             command_table_capacity: default_command_table_capacity(),
             max_admitted_per_second: default_max_admitted_per_second(),
             max_domain_admitted_per_second: None,
+            catch_up_reserve: default_catch_up_reserve(),
             max_policy_staleness_millis: default_max_policy_staleness_millis(),
         }
     }

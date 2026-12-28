@@ -1266,3 +1266,41 @@ async fn one_address_holds_at_most_its_share_of_the_unbound_places() {
     };
     assert!(again.open());
 }
+
+/// A collector's freshness frame at the progress report's version
+/// (task-d172) reaches the runtime as one at the ask's version does; any
+/// other version still closes the connection, as an older build closes
+/// it on a report, which is why a report goes only where it is granted.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_progress_report_reaches_the_runtime_and_an_unknown_freshness_version_closes() {
+    let f = fixture(&[PeerRole::Voter, PeerRole::Frontend]);
+    let mut t = acceptor(&f, limits());
+    let mut frontend = tls(&f, &t, Some(&f.ids[1])).await;
+    frontend.negotiate(PeerRole::Frontend, Lane::Unary).await;
+    assert!(matches!(
+        next_negotiated(&mut t).await,
+        TransportEvent::Connected { .. }
+    ));
+    let report = encode_frame(
+        KIND_COLLECTOR_FRESHNESS,
+        coord_types::wire_v1::COLLECTOR_FRESHNESS_PROGRESS_VERSION,
+        b"report",
+    )
+    .unwrap();
+    let _unread = frontend.send(&report).await;
+    match next_negotiated(&mut t).await {
+        TransportEvent::ApiRequest { frame, .. } => assert_eq!(
+            (frame.kind, frame.version),
+            (
+                KIND_COLLECTOR_FRESHNESS,
+                coord_types::wire_v1::COLLECTOR_FRESHNESS_PROGRESS_VERSION
+            )
+        ),
+        other => panic!("{other:?}"),
+    }
+    assert!(frontend.open());
+    let unknown = encode_frame(KIND_COLLECTOR_FRESHNESS, 3, b"later").unwrap();
+    let _unread = frontend.send(&unknown).await;
+    let (code, reason) = frontend.closed(Duration::from_secs(3)).await;
+    assert_eq!(code, PROTOCOL, "{}", String::from_utf8_lossy(&reason));
+}

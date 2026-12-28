@@ -188,8 +188,21 @@ pub const COLLECTOR_READ_VERSION: u16 = 1;
 /// payload is `coord_collector::wire::FreshnessAskV1`.
 pub const KIND_COLLECTOR_FRESHNESS: u16 = 0x0108;
 
-/// The only schema version of a freshness ask this build understands.
+/// The schema version of a freshness ask.
 pub const COLLECTOR_FRESHNESS_VERSION: u16 = 1;
+
+/// The schema version of a voter's progress report under the same kind
+/// (task-d172): how far the voter has executed, sent beside its freshness
+/// ask to the leader it follows, which reads a voter's lag from it. Its
+/// payload is `coord_collector::wire::ProgressV1`. Sent only on a link
+/// whose `HelloAck` granted [`CAPABILITY_FRESHNESS_PROGRESS`]: a build
+/// from before it closes a connection that carries this version.
+pub const COLLECTOR_FRESHNESS_PROGRESS_VERSION: u16 = 2;
+
+/// The capability an API-plane `Hello` offers, and its `HelloAck`
+/// grants, when the acceptor reads [`COLLECTOR_FRESHNESS_PROGRESS_VERSION`]
+/// frames (task-d172; registered in `spec/wire-v1.md`).
+pub const CAPABILITY_FRESHNESS_PROGRESS: u16 = 0x0021;
 
 /// Registered message kinds with frozen discriminants.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]

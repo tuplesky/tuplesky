@@ -96,6 +96,7 @@ pub mod parked;
 pub mod peer_store;
 pub mod pending;
 pub mod reads;
+pub mod reserve;
 pub mod role;
 pub mod serve;
 pub mod settle;

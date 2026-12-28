@@ -42,6 +42,13 @@ impl DomainRate {
         self.per_second
     }
 
+    /// Change the bound to `per_second`, keeping the tokens held up to a
+    /// second's worth of the new bound (task-d172's reserve moves it).
+    pub fn set_per_second(&mut self, per_second: u32) {
+        self.per_second = per_second;
+        self.tokens = self.tokens.min(u64::from(per_second) * 1000);
+    }
+
     /// Submissions dropped at this bound since the voter started.
     pub const fn refused(&self) -> u64 {
         self.refused

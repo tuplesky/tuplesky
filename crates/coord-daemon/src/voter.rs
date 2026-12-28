@@ -167,6 +167,19 @@ pub struct Voter<P: Persistence> {
     /// The domain's admission rate, kept while this voter leads
     /// (task-d170).
     domain_rate: Option<crate::domain_rate::DomainRate>,
+    /// The catch-up reserve this voter keeps while it leads (task-d172),
+    /// the ballot it was kept under, and the rate it holds the domain
+    /// to while one runs.
+    reserve: Option<crate::reserve::CatchUpReserve>,
+    reserve_ballot: Option<Ballot>,
+    reserve_rate: Option<crate::domain_rate::DomainRate>,
+    /// Submissions dropped at the reserve's rate since this voter started.
+    reserve_limited: u64,
+    /// What the reserve changed, kept for the log.
+    reserve_changes: Vec<crate::reserve::ReserveChange>,
+    /// Progress reports read while leading, and refused (task-d172).
+    progress_read: u64,
+    progress_refused: u64,
     /// The stores of Syncs this voter learned from their durable rows
     /// rather than from its synchronized selection, a superseded Sync's
     /// (Astra on #326's five-voter case, again on #327), kept until the
@@ -236,6 +249,133 @@ impl<P: Persistence> Voter<P> {
             learned_sync: None,
             counted_unsettled: Vec::new(),
             domain_rate: None,
+            reserve: None,
+            reserve_ballot: None,
+            reserve_rate: None,
+            reserve_limited: 0,
+            reserve_changes: Vec::new(),
+            progress_read: 0,
+            progress_refused: 0,
+        }
+    }
+
+    /// Keep a catch-up reserve with `limits` while this voter leads
+    /// (task-d172), or none.
+    pub fn set_reserve(&mut self, limits: Option<crate::reserve::ReserveLimits>) {
+        self.reserve = limits.map(crate::reserve::CatchUpReserve::new);
+        self.reserve_rate = None;
+    }
+
+    /// The catch-up reserve this voter keeps when it leads, if any.
+    pub const fn reserve(&self) -> Option<&crate::reserve::CatchUpReserve> {
+        self.reserve.as_ref()
+    }
+
+    /// The rate the reserve holds the domain to at `now`, if this voter
+    /// leads and one runs, and the submissions dropped at it since this
+    /// voter started. Read afresh from the reserve, by the leader's
+    /// clock, never from the bucket the last submission left (#476
+    /// review).
+    pub fn reserve_reading(&self, now: std::time::Instant) -> (Option<u32>, u64) {
+        let ballot = self.leading().map(|l| l.ballot);
+        let rate = self
+            .reserve
+            .as_ref()
+            .filter(|_| ballot.is_some() && self.reserve_ballot == ballot)
+            .and_then(|r| r.rate(self.domain_per_second(), now));
+        (rate, self.reserve_limited)
+    }
+
+    fn domain_per_second(&self) -> Option<u32> {
+        self.domain_rate
+            .as_ref()
+            .map(crate::domain_rate::DomainRate::per_second)
+    }
+
+    /// A voter's progress report (task-d172), from its collector: how far
+    /// it has executed. Read only while this voter leads the ballot the
+    /// report names. What it changes in the reserve is kept for
+    /// [`Self::take_reserve_changes`].
+    pub fn on_progress(&mut self, progress: &coord_collector::ProgressV1, now: std::time::Instant) {
+        let Some(leading) = self.leading() else {
+            return;
+        };
+        if progress.ballot != leading.ballot
+            || progress.replica == self.provenance.from()
+            || self.reserve.is_none()
+        {
+            return;
+        }
+        self.progress_read += 1;
+        let entered = self.node.machine().entered();
+        let executed = self.node.machine().executed_through().get();
+        self.follow_reserve(now);
+        let change = self.reserve.as_mut().and_then(|reserve| {
+            reserve.report(
+                progress.replica,
+                progress.executed.get(),
+                executed,
+                entered,
+                now,
+            )
+        });
+        self.reserve_changes.extend(change);
+        self.follow_reserve(now);
+    }
+
+    /// Move the reserve on to `now` by this voter's clock (task-d172): end
+    /// a reserve past its bound and forget a voter that stopped
+    /// reporting, though no report or submission arrives, and drop it
+    /// all once this voter no longer leads. Called on each turn.
+    pub fn tick_reserve(&mut self, now: std::time::Instant) {
+        if self.reserve.is_some() {
+            self.follow_reserve(now);
+        }
+    }
+
+    /// Count a progress report refused before it was read: not from the
+    /// collector beside the voter it names, or undecodable.
+    pub const fn refuse_progress(&mut self) {
+        self.progress_refused += 1;
+    }
+
+    /// Progress reports read while this voter led a ballot they named,
+    /// and refused, since it started (task-d172).
+    pub const fn progress_counts(&self) -> (u64, u64) {
+        (self.progress_read, self.progress_refused)
+    }
+
+    /// What the reserve changed since the last call, for the log: a
+    /// reserve's start, its close and its end at the bound.
+    pub fn take_reserve_changes(&mut self) -> Vec<crate::reserve::ReserveChange> {
+        std::mem::take(&mut self.reserve_changes)
+    }
+
+    /// Bring the reserve to `now`: cleared under a new ballot or once
+    /// this voter no longer leads, past-bound reserves ended, and the
+    /// bucket set to the rate it holds the domain to, or taken away
+    /// where none runs.
+    fn follow_reserve(&mut self, now: std::time::Instant) {
+        let ballot = self.leading().map(|l| l.ballot);
+        // What was kept under another ballot, or before this voter
+        // stepped down, says nothing of this one.
+        if self.reserve_ballot != ballot {
+            if let Some(reserve) = self.reserve.as_mut() {
+                reserve.clear();
+            }
+            self.reserve_ballot = ballot;
+        }
+        if ballot.is_some()
+            && let Some(reserve) = self.reserve.as_mut()
+        {
+            let ended = reserve.tick(now);
+            self.reserve_changes.extend(ended);
+        }
+        let (rate, _) = self.reserve_reading(now);
+        match (rate, self.reserve_rate.as_mut()) {
+            (None, _) => self.reserve_rate = None,
+            (Some(r), Some(bucket)) => bucket.set_per_second(r),
+            (Some(r), None) => self.reserve_rate = Some(crate::domain_rate::DomainRate::new(r)),
         }
     }
 
@@ -916,13 +1056,21 @@ impl<P: Persistence> Voter<P> {
         // it drops one its full table has no room for, and the caller
         // retries it. One it knows is answered as before.
         let leads = self.node.machine().leads();
-        if let Some(rate) = self.domain_rate.as_mut().filter(|_| leads)
-            && !rate.allows(std::time::Instant::now())
-            && !command_of(&admitted.frame)
-                .is_some_and(|c| known_to(self.node.machine().table(), &c))
-        {
-            rate.refuse();
-            return Ok(Ok(Outbound::default()));
+        if leads && (self.domain_rate.is_some() || self.reserve.is_some()) {
+            let now = std::time::Instant::now();
+            self.follow_reserve(now);
+            let configured = self.domain_rate.as_mut().is_none_or(|r| r.allows(now));
+            let reserved = self.reserve_rate.as_mut().is_none_or(|r| r.allows(now));
+            if (!configured || !reserved)
+                && !command_of(&admitted.frame)
+                    .is_some_and(|c| known_to(self.node.machine().table(), &c))
+            {
+                match self.domain_rate.as_mut() {
+                    Some(rate) if !configured => rate.refuse(),
+                    _ => self.reserve_limited += 1,
+                }
+                return Ok(Ok(Outbound::default()));
+            }
         }
         let entered_before = self.node.machine().entered();
         // A submission sent as answered on the release alone (task-d100,
@@ -941,8 +1089,12 @@ impl<P: Persistence> Voter<P> {
             self.node.mark_next_relayed();
         }
         let out = self.node.on_event(Event::Admitted(admitted), &self.ballot);
-        if let Some(rate) = self.domain_rate.as_mut() {
-            rate.take(self.node.machine().entered().saturating_sub(entered_before));
+        let proposed = self.node.machine().entered().saturating_sub(entered_before);
+        for rate in [self.domain_rate.as_mut(), self.reserve_rate.as_mut()]
+            .into_iter()
+            .flatten()
+        {
+            rate.take(proposed);
         }
         let command = early.or_else(|| self.node.machine().admitted());
         #[cfg(debug_assertions)]

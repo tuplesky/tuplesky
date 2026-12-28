@@ -20,7 +20,7 @@
 use coord_consensus::ProtocolMessage;
 use coord_core::capability::{AdmissionFacts, ReleasedResult};
 use coord_types::identity::RetryKey;
-use coord_types::ids::{Ballot, ExecutionPosition};
+use coord_types::ids::{Ballot, ExecutionPosition, ReplicaId};
 use coord_types::wire_v1::{Frame, RequestV1, WireError, encode_frame};
 use serde::{Deserialize, Serialize};
 
@@ -169,6 +169,27 @@ pub struct FreshnessAskV1 {
     /// The asker's number for this ask, echoed in the answer.
     pub ask: u64,
 }
+
+/// A voter's progress report (task-d172): how far it has executed, sent
+/// with its freshness ask to the leader of the ballot it follows, under
+/// [`KIND_FRESHNESS`] at [`VERSION_PROGRESS`]. The leader reads each
+/// voter's lag from it, and its catch-up rate from two of them. Nothing
+/// answers it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProgressV1 {
+    /// The reporting voter. Its collector sends this on the voter's
+    /// behalf, a trusted role, as it sends the voter's freshness ask.
+    pub replica: ReplicaId,
+    /// The ballot the reporting voter follows.
+    pub ballot: Ballot,
+    /// How far it has executed.
+    pub executed: ExecutionPosition,
+}
+
+/// The version of a [`ProgressV1`] under [`KIND_FRESHNESS`] (task-d172),
+/// sent only on a link that granted
+/// [`coord_types::wire_v1::CAPABILITY_FRESHNESS_PROGRESS`].
+pub const VERSION_PROGRESS: u16 = coord_types::wire_v1::COLLECTOR_FRESHNESS_PROGRESS_VERSION;
 
 /// The leader's answer to a [`FreshnessAskV1`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -407,6 +428,18 @@ pub fn decode_freshness(frame: &Frame) -> Result<FreshnessAskV1, CollectorWireEr
     exact(&frame.payload)
 }
 
+/// Encode a progress report (task-d172).
+pub fn progress_frame(progress: &ProgressV1) -> Result<Vec<u8>, CollectorWireError> {
+    let payload = postcard::to_allocvec(progress).map_err(|_| CollectorWireError::TooLarge)?;
+    frame_versioned(KIND_FRESHNESS, VERSION_PROGRESS, &payload)
+}
+
+/// Decode a progress report.
+pub fn decode_progress(frame: &Frame) -> Result<ProgressV1, CollectorWireError> {
+    check_versions(frame, KIND_FRESHNESS, &[VERSION_PROGRESS])?;
+    exact(&frame.payload)
+}
+
 /// Encode a freshness ask's answer.
 pub fn freshness_answer_frame(answer: &FreshnessAnswerV1) -> Result<Vec<u8>, CollectorWireError> {
     let payload = postcard::to_allocvec(answer).map_err(|_| CollectorWireError::TooLarge)?;
@@ -417,4 +450,48 @@ pub fn freshness_answer_frame(answer: &FreshnessAnswerV1) -> Result<Vec<u8>, Col
 pub fn decode_freshness_answer(frame: &Frame) -> Result<FreshnessAnswerV1, CollectorWireError> {
     check(frame, KIND_FRESHNESS_ANSWER)?;
     exact(&frame.payload)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use coord_types::ids::ConfigurationEpoch;
+    use coord_types::wire_v1::FrameReader;
+
+    fn parse(bytes: &[u8]) -> Frame {
+        let mut reader = FrameReader::new();
+        reader.push(bytes).expect("a frame");
+        reader.next_frame().expect("whole").expect("one")
+    }
+
+    /// A progress report (task-d172) goes under the freshness kind at its
+    /// own version: it round-trips, a freshness ask's decoder refuses it,
+    /// and its own decoder refuses an ask, so neither is read as the other.
+    #[test]
+    fn a_progress_report_is_never_read_as_a_freshness_ask() {
+        let ballot = Ballot {
+            epoch: ConfigurationEpoch::new(1).unwrap(),
+            number: 3,
+            leader: ReplicaId([1; 16]),
+        };
+        let progress = ProgressV1 {
+            replica: ReplicaId([2; 16]),
+            ballot,
+            executed: ExecutionPosition::new(4096).unwrap(),
+        };
+        let frame = parse(&progress_frame(&progress).unwrap());
+        assert_eq!(
+            (frame.kind, frame.version),
+            (KIND_FRESHNESS, VERSION_PROGRESS)
+        );
+        assert_eq!(decode_progress(&frame), Ok(progress));
+        assert_eq!(
+            decode_freshness(&frame),
+            Err(CollectorWireError::UnsupportedVersion {
+                version: VERSION_PROGRESS
+            })
+        );
+        let ask = parse(&freshness_frame(&FreshnessAskV1 { ballot, ask: 7 }).unwrap());
+        assert!(decode_progress(&ask).is_err());
+    }
 }

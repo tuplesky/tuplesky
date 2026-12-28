@@ -774,6 +774,29 @@ pub struct Cost {
     /// ([`crate::config::Limits::max_domain_admitted_per_second`]).
     #[serde(default)]
     pub domain_rate_limited: u64,
+    /// The rate the catch-up reserve holds the domain to now, while this
+    /// voter leads and a voter lags (task-d172); `None` where none runs.
+    #[serde(default)]
+    pub reserve_per_second: Option<u32>,
+    /// Catch-up reserves this voter started while it led, since it
+    /// started.
+    #[serde(default)]
+    pub reserves_started: u64,
+    /// Of those, reserves that ran their 10 minutes with the voter still
+    /// behind: the domain went back to full speed one fault short.
+    #[serde(default)]
+    pub reserves_expired: u64,
+    /// Submissions dropped at the reserve's rate, since it started.
+    #[serde(default)]
+    pub reserve_limited: u64,
+    /// Voters' progress reports this voter read while it led the ballot
+    /// they named, since it started: what the reserve is kept from.
+    #[serde(default)]
+    pub progress_reports: u64,
+    /// Progress reports refused: not from the collector beside the voter
+    /// named, or undecodable.
+    #[serde(default)]
+    pub progress_reports_refused: u64,
     /// Why the domain loop lowered when it did (task-d73): beside
     /// `flushes`, which counts how many events each flush followed.
     #[serde(default)]

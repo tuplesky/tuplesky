@@ -102,6 +102,7 @@ impl TestIdentity {
             role: self.role,
             replica: peer.then_some(self.replica),
             incarnation: peer.then_some(self.incarnation),
+            collector_of: None,
             capabilities: Vec::new(),
         }
     }
@@ -294,6 +295,10 @@ impl IdentityBinder for TestBinder {
             role: *role,
             replica: peer.then_some(*replica),
             incarnation: peer.then_some(*incarnation),
+            // As the membership's binder does (task-d172).
+            collector_of: role
+                .may_submit_for_clients()
+                .then_some((*replica, *incarnation)),
             capabilities: hello.capabilities.as_slice().to_vec(),
         })
     }

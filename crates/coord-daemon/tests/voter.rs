@@ -477,6 +477,104 @@ fn a_leader_drops_new_commands_past_the_domain_rate_and_not_retries() {
     assert!(voter.node().machine().holds_payload(&command_of(3)));
 }
 
+/// The catch-up reserve (task-d172): a voter that reports itself behind
+/// the leader for long enough holds the domain to its share of that
+/// voter's catch-up rate, over the configured domain rate, and the leader
+/// drops new commands past it and counts them apart. A report for another
+/// ballot, or from the leader itself, is not read. Once the voter is back,
+/// the reserve lifts.
+#[test]
+fn a_lagging_voter_slows_the_leader_until_it_is_back() {
+    use coord_collector::ProgressV1;
+    use coord_daemon::reserve::{ReserveChange, ReserveLimits};
+    use coord_types::ids::ExecutionPosition;
+    use std::time::{Duration, Instant};
+
+    let boot = BootId([7; 16]);
+    let mut voter = leader(boot, IngressBudget::default());
+    voter.set_domain_rate(Some(40));
+    // A lag of none: any command short of the leader counts.
+    voter.set_reserve(Some(ReserveLimits {
+        lag: 0,
+        ..ReserveLimits::with_table(0)
+    }));
+    let serve = |voter: &mut Voter<StoreWorker<ModelEngine>>, sequence: u64| {
+        voter.route().offer(&submission(sequence)).expect("room");
+        voter.serve_local(8).expect("served").0
+    };
+    let ahead = voter.node().machine().executed_through().get();
+    assert!(ahead > 0, "the bootstrap executed something");
+    let report = |ballot: Ballot, replica: ReplicaId, executed: u64| ProgressV1 {
+        replica,
+        ballot,
+        executed: ExecutionPosition::new(executed).unwrap(),
+    };
+    let t0 = Instant::now();
+    let at = |s: u64| t0 + Duration::from_secs(s);
+    // Another ballot's report, or the leader's own, is not read.
+    let later = Ballot {
+        number: 1,
+        ..ballot()
+    };
+    for s in (0..=60).step_by(5) {
+        voter.on_progress(&report(later, r(1), 0), at(s));
+        voter.on_progress(&report(ballot(), r(0), 0), at(s));
+    }
+    assert!(voter.take_reserve_changes().is_empty());
+    assert_eq!(voter.progress_counts(), (0, 0), "neither was read");
+    assert_eq!(voter.reserve().map(|r| r.started()), Some(0));
+    // Replica 1 is behind, executing nothing, for 30 s.
+    for s in (0..=30).step_by(5) {
+        voter.on_progress(&report(ballot(), r(1), 0), at(s));
+    }
+    assert_eq!(
+        voter.take_reserve_changes(),
+        vec![ReserveChange::Started {
+            voter: r(1),
+            behind: ahead
+        }]
+    );
+    // Nothing caught up: the floor, a quarter of the domain rate.
+    assert_eq!(voter.reserve_reading(at(30)), (Some(10), 0));
+    // The reserve's bucket starts full, at a second of its rate: what
+    // passes it is proposed, and what comes after is dropped and counted.
+    let mut proposed = 0;
+    for sequence in 1..=20 {
+        if !serve(&mut voter, sequence).peer.is_empty() {
+            proposed += 1;
+        }
+    }
+    assert!(
+        (10..20).contains(&proposed),
+        "{proposed} proposed under a reserve of 10 a second"
+    );
+    let (_, limited) = voter.reserve_reading(at(30));
+    assert_eq!(limited, 20 - proposed, "drops at the reserve are its own");
+    assert_eq!(voter.domain_rate().map(|r| r.refused()), Some(0));
+    // Back: the reserve lifts, and the domain runs at its own rate.
+    let executed = voter.node().machine().executed_through().get();
+    voter.on_progress(&report(ballot(), r(1), executed), at(35));
+    assert_eq!(
+        voter.take_reserve_changes(),
+        vec![ReserveChange::Closed { voter: r(1) }]
+    );
+    assert_eq!(voter.reserve_reading(at(35)).0, None);
+    // Another voter behind under a new reserve, then silent: the reading
+    // lifts by the leader's clock with no report or submission (#476
+    // review), and the tick forgets the voter.
+    for s in (40..=70).step_by(5) {
+        voter.on_progress(&report(ballot(), r(2), 0), at(s));
+    }
+    assert_eq!(voter.reserve_reading(at(70)).0, Some(10));
+    assert_eq!(voter.reserve_reading(at(81)).0, None, "no report for 11 s");
+    voter.tick_reserve(at(81));
+    assert!(
+        voter
+            .reserve()
+            .is_some_and(|r| r.lagging(at(70)).is_empty())
+    );
+}
+
 /// A voter remembers which collector submitted each command, so its
 /// evidence can go back to the one that is waiting for it.
 ///
