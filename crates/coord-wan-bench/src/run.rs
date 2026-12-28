@@ -47,8 +47,12 @@ pub struct RunSpec {
     pub arrival_ns: u64,
     /// Operations offered before measurement starts.
     pub warmup_ops: u64,
-    /// Operations measured.
+    /// Operations measured, at most.
     pub measured_ops: u64,
+    /// Stop offering once the measured window has been open this long, so
+    /// two domains of different speed are measured over the same time.
+    /// `measured_ops` still caps the run.
+    pub measured_for: Option<Duration>,
     /// Callers, each with its own session and connection.
     pub callers: u32,
     /// Per-operation deadline.
@@ -118,6 +122,12 @@ fn namespace_of(provisioned: &Provisioned) -> Result<NamespaceId, RunError> {
             .map_err(|_| RunError::Material("the namespace is not hexadecimal".into()))?;
     }
     Ok(NamespaceId(out))
+}
+
+/// Whether a window opened at `opened` has been open for `limit` at `now`.
+/// Without a limit it never is: the operation count alone ends the run.
+fn window_over(opened: Instant, now: Instant, limit: Option<Duration>) -> bool {
+    limit.is_some_and(|limit| now.saturating_duration_since(opened) >= limit)
 }
 
 /// Drive one run against the domain provisioned in `dir`.
@@ -229,6 +239,9 @@ pub async fn run(dir: &Path, mut spec: RunSpec) -> Result<WanRunV1, RunError> {
             if scheduled > now {
                 tokio::time::sleep(scheduled - now).await;
             }
+        }
+        if measured && offered > 0 && window_over(measured_started, scheduled, spec.measured_for) {
+            break;
         }
         if measured && offered == 0 {
             measured_started = scheduled;
@@ -383,5 +396,29 @@ impl Receiver {
             Receiver::Bounded(rx) => rx.recv().await,
             Receiver::Unbounded(rx) => rx.recv().await,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::{Duration, Instant};
+
+    use super::window_over;
+
+    #[test]
+    fn a_window_ends_at_its_limit_and_never_without_one() {
+        let opened = Instant::now();
+        let limit = Some(Duration::from_secs(2));
+        assert!(!window_over(
+            opened,
+            opened + Duration::from_millis(1999),
+            limit
+        ));
+        assert!(window_over(opened, opened + Duration::from_secs(2), limit));
+        assert!(!window_over(
+            opened,
+            opened + Duration::from_secs(3600),
+            None
+        ));
     }
 }

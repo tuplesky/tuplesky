@@ -40,6 +40,10 @@ struct Cli {
     /// Operations measured.
     #[arg(long, default_value_t = 2000)]
     measured_ops: u64,
+    /// Stop offering after this many measured seconds; `--measured-ops`
+    /// still caps the run. Without it the operation count alone ends it.
+    #[arg(long)]
+    measured_seconds: Option<u64>,
     /// Callers, each with its own session and connection.
     #[arg(long, default_value_t = 8)]
     callers: u32,
@@ -131,6 +135,7 @@ fn drive() -> Result<(), Box<dyn std::error::Error>> {
         arrival_ns: cli.arrival_ns,
         warmup_ops: cli.warmup_ops,
         measured_ops: cli.measured_ops,
+        measured_for: cli.measured_seconds.map(Duration::from_secs),
         callers: cli.callers,
         deadline: Duration::from_millis(cli.deadline_ms),
         workload: Workload {

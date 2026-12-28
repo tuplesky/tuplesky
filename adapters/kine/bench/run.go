@@ -73,6 +73,10 @@ type Spec struct {
 	ArrivalNs   uint64
 	WarmupOps   uint64
 	MeasuredOps uint64
+	// MeasuredFor, when it is set, stops offering once the measured
+	// window has been open this long, so two systems of different speed
+	// are measured over the same time. MeasuredOps still caps the run.
+	MeasuredFor time.Duration
 	Callers     int
 	Deadline    time.Duration
 	Workload    Workload
@@ -187,6 +191,10 @@ func Run(ctx context.Context, arm Arm, spec Spec) (*RunV1, error) {
 				if wait := time.Until(scheduled); wait > 0 {
 					time.Sleep(wait)
 				}
+			}
+			if measured && offered > 0 && spec.MeasuredFor > 0 &&
+				scheduled.Sub(measuredStart) >= spec.MeasuredFor {
+				break
 			}
 			if measured && offered == 0 {
 				measuredStart = scheduled
