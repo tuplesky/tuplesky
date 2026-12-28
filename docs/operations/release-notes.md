@@ -27,6 +27,23 @@ of it has arrived, and the frames of one connection take turns.
   treats it as any request without an answer.
 - **Upgrading.** Nothing to do. Nothing changes on the wire.
 
+## After alpha.2: strict holds projection commits too
+
+Under either journal profile a projection commit now waits for 32
+records or 5 ms, or less when something that reads the projection asks
+(task-d86, #390). Before, only replay held them.
+
+- **Durability is unchanged.** Under strict each commit the hold lets
+  out is still durable, and held records are already in the journal,
+  replayed after a crash before the voter serves.
+- **Why.** On the Jepsen runner it cut strict voters' CPU per operation
+  by 2 to 21% and the materializer's by 26 to 42%, with the same p50 at
+  low load.
+- **Upgrade.** A node that names strict gets the hold on its next
+  start. `projection_commit_records = 0` in `[journal]` turns it off.
+- **Rust callers.** `JournaledError::HoldUnderStrict` is gone; a match
+  on it drops that arm.
+
 ## After alpha.2: ask a voter for its state's digest
 
 `coordctl state --socket <admin.sock> digest` prints the position a running
