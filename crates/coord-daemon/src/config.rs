@@ -518,11 +518,11 @@ impl JournalConfig {
 }
 
 fn projection_commit_records() -> u32 {
-    32
+    128
 }
 
 fn projection_commit_ms() -> u64 {
-    5
+    20
 }
 
 fn projection_durable_commits() -> u32 {
