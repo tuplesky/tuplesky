@@ -612,7 +612,7 @@ reports:
 | `:disordered` | batches out of order, below the watch's start or above what it was complete through |
 | `:compacted` | a watch was refused as compacted with no compaction above its start asked for |
 | `:stale` | a list lacked what had completed before it, or a write got a revision below one already answered |
-| `:bad-list` | a list didn't hold a key's newest version at its revision |
+| `:bad-list` | a list didn't hold each key once, in its newest version at its revision |
 | `:violation` | the watch's messages broke the protocol: one revision inside another, or anything at or below the revision it had said it was complete through |
 | `:unreached` | a voter's final watch stayed open, or was ended where it began, below the group's last change |
 
