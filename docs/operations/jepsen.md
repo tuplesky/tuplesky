@@ -552,10 +552,11 @@ themselves, and nothing runs beside them.
 `workload: lease` (`jepsen.tuplesky.lease`, task-d154) tests design
 Sections 7.1 to 7.3. Each key is one lease, granted once with a TTL of 2, 5
 or 10 s. Two clients on two voters renew it, attach three keys to it and
-read it for 5 to 20 s. Then one lease in three is revoked, and the others
-are left to their TTLs, while the clients watch them end. An ending is no
-operation of the history's, so the checker compares the operations' times,
-and reports only what no order of events explains:
+read it. Half the leases are then revoked, within a TTL of their grant so
+that most are still alive, and the others are left to run out after 5 to
+20 s, while the clients watch them end. An ending is no operation of the
+history's, so the checker compares the operations' times, and reports only
+what no order of events explains:
 
 | Error | What it means |
 | --- | --- |

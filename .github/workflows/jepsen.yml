@@ -36,7 +36,7 @@ on:
       jepsen-ref:
         # The default is a commit, not a branch, so a push to the fork
         # never changes what an undispatched run tests: tuplesky/jepsen's
-        # claude/project-thread-7kvyxq at 0da4367: the lease, watch,
+        # claude/project-thread-7kvyxq at 6e7fcfb: the lease, watch,
         # session and restore workloads (#390 row D), on
         # claude/project-thread-wwvgdf at 4d3369a: the voters' state
         # digests compared after the barrier and leadership moved to the
@@ -62,7 +62,7 @@ on:
         # and the no-traffic cell (45480058610, 45482504015, 45484606315,
         # 45486698038).
         description: Branch, tag or commit of tuplesky/jepsen to run
-        default: 0da4367cff3c4971c5a5bb39382f3a287f929263
+        default: 6e7fcfb83893a9ba17b7e1d1bdb62d84c4535ce0
       scenario:
         description: "faults (kill, pause, partition at 20/s), throughput (no faults, unthrottled, register), wan (three simulated regions, packet faults), wan-throughput, or service (wr at about 80% reads, 1000 uniform keys, 300/s from 4 clients, no faults; etcd at the same rate)"
         type: choice
@@ -182,7 +182,7 @@ env:
   # Scheduled runs have no inputs; these are the dispatch defaults. The
   # load, faults and network come from the scenario, in each job's first
   # step (scripts/ci/jepsen_scenario.sh); a non-empty input overrides it.
-  JEPSEN_REF: ${{ inputs.jepsen-ref || '0da4367cff3c4971c5a5bb39382f3a287f929263' }}
+  JEPSEN_REF: ${{ inputs.jepsen-ref || '6e7fcfb83893a9ba17b7e1d1bdb62d84c4535ce0' }}
   SCENARIO: ${{ inputs.scenario || 'faults' }}
   IN_WORKLOAD: ${{ inputs.workload }}
   IN_NEMESIS: ${{ inputs.nemesis }}
