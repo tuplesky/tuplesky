@@ -23,7 +23,7 @@ pays, and where. Milestone 2's readings
 | Limit | How | What it leaves |
 | --- | --- | --- |
 | CPU | `--state` in memory, five servers on three CPUs | work an operation |
-| Storage | `--state` on the runner's disk, or on `scripts/bench/slow-disk.sh`'s, whose every flush takes a fixed time | syncs an operation waits for |
+| Storage | `--state` on the runner's disk, or `--disks` with one of `scripts/bench/slow-disk.sh`'s for each server, whose every flush takes a fixed time | syncs an operation waits for |
 | Network | `--rtt-ms`, between any two servers and not between a client and its server; `--loss` | round trips an operation waits for |
 
 The `perf-lab` workflow runs all three on GitHub's Intel, AMD and arm64

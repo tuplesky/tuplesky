@@ -3,7 +3,7 @@
 
     scripts/bench/lab.py --out DIR --side NAME=BIN_DIR ... --side etcd=BIN_DIR \
         [--voters 5] [--callers 30] [--ops 40000] [--rounds 3] \
-        [--state DIR] [--server-cpus 0-2] [--client-cpus 3] [--rtt-ms 0]
+        [--state DIR] [--disks DIR] [--server-cpus 0-2] [--client-cpus 3] [--rtt-ms 0]
 
 Every side is stood up fresh for each run, in rotation: a round runs every
 side once and the next round starts one side later, so a drift of the machine
@@ -23,9 +23,9 @@ upper-case key is an environment variable of its servers, and any other a
 line for a voter's coordd.toml as section.key (runtime.worker_threads=0).
 
 What limits the servers is the caller's choice. --state on tmpfs with little
-CPU leaves the CPU; --state on a disk, or on one scripts/bench/slow-disk.sh
-made with a delay on every flush, leaves the storage; and --rtt-ms puts a
-round trip between any two servers and none between a client and its server
+CPU leaves the CPU; --state on a disk, or --disks with one that
+scripts/bench/slow-disk.sh made with a delay on every flush for each server,
+leaves the storage; and --rtt-ms puts a round trip between any two servers and none between a client and its server
 (netem on the loopback, both ways, under sudo), which leaves the network.
 """
 
@@ -237,7 +237,6 @@ class Etcd:
                 "-days", "2", "-extfile", "ext", "-out", f"{name}.pem")
 
     def up(self, a, state):
-        state.mkdir(parents=True)
         self.certificates(state)
         ports = free_ports(2 * a.voters)
         self.clients = [f"https://127.0.0.1:{p}" for p in ports[: a.voters]]
@@ -283,8 +282,19 @@ class Etcd:
         stop(self.members, self.pids)
 
 
-def one(a, round_, name, side, run_dir, state):
+def clear(a, state):
     shutil.rmtree(state, ignore_errors=True)
+    for i in range(1, a.voters + 1) if a.disks else ():
+        shutil.rmtree(a.disks / str(i) / "store", ignore_errors=True)
+
+
+def one(a, round_, name, side, run_dir, state):
+    clear(a, state)
+    state.mkdir(parents=True)
+    for i in range(1, a.voters + 1) if a.disks else ():
+        store = a.disks / str(i) / "store"
+        store.mkdir()
+        (state / f"n{i}").symlink_to(store)
     run_dir.mkdir(parents=True, exist_ok=True)
     pids = side.up(a, state)
     link = Link(a.rtt_ms, a.loss)
@@ -344,7 +354,7 @@ def one(a, round_, name, side, run_dir, state):
     }
     (run_dir / "reading.json").write_text(json.dumps(reading, indent=2))
     if not a.keep:
-        shutil.rmtree(state, ignore_errors=True)
+        clear(a, state)
     return reading
 
 
@@ -386,6 +396,8 @@ def main():
     p.add_argument("--side", action="append", required=True, help="NAME[@SETTINGS]=BIN_DIR")
     p.add_argument("--reference", default="", help="the side the others are compared with; etcd if there is one")
     p.add_argument("--state", type=pathlib.Path, default=pathlib.Path("/dev/shm/tuplesky-lab"))
+    p.add_argument("--disks", type=pathlib.Path,
+                   help="a directory with one filesystem a server, 1 to --voters: server N keeps its store on DISKS/N")
     p.add_argument("--voters", type=int, default=5)
     p.add_argument("--callers", type=int, default=30)
     p.add_argument("--ops", type=int, default=30000)
@@ -406,6 +418,7 @@ def main():
     p.add_argument("--keep", action="store_true", help="keep the last run's state directory")
     a = p.parse_args()
     a.out = a.out.resolve()
+    a.disks = a.disks and a.disks.resolve()
     sides = {}
     for spec in a.side:
         label, _, bins = spec.rpartition("=")
