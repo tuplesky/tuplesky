@@ -225,6 +225,11 @@ pub struct PeerTraffic {
     /// address already held [`crate::Limits::max_unbound_per_address`]
     /// places (#390).
     pub refused_per_address: u64,
+    /// Clients' frames refused at their headers, their streams reset,
+    /// because they had to wait for their turn and the node had no window
+    /// left for them to wait in (task-d171;
+    /// [`crate::BudgetLimits::window_bytes`]).
+    pub refused_no_room: u64,
 }
 
 /// What QUIC sent and received on one class of connections (task-d70).

@@ -336,6 +336,11 @@ async fn a_bind_the_gate_passes_reaches_the_runtime_and_its_ack_raises_the_conne
             .is_err(),
         "raised before the binding was acknowledged"
     );
+    assert_eq!(
+        t.receive_windows(),
+        256 * 1024,
+        "a share of the windows before the binding was acknowledged"
+    );
     responder
         .respond(encode_frame(KIND_SESSION_BIND_ACK, SESSION_BIND_VERSION, b"ack").unwrap())
         .await
@@ -349,6 +354,10 @@ async fn a_bind_the_gate_passes_reaches_the_runtime_and_its_ack_raises_the_conne
         .await
         .expect("raised to the lane once acknowledged")
         .unwrap();
+    assert_eq!(
+        t.receive_windows(),
+        coord_transport::LaneLimits::UNARY.receive_window
+    );
     send.write_all(&bind_frame(b"a rebind goes to the runtime unchecked"))
         .await
         .unwrap();
