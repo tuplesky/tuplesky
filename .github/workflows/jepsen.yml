@@ -218,7 +218,11 @@ env:
 
 jobs:
   jepsen:
-    name: jepsen (docker cluster)
+    strategy:
+      fail-fast: false
+      matrix:
+        cell: [stall, cpu, net, smooth, normal]
+    name: jepsen profile ${{ matrix.cell }}
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     env:
@@ -227,6 +231,8 @@ jobs:
       # in nine samples of ten, below the runtime's block_on. Every build in
       # the job, a pair's base included, takes them, so a pair compares like
       # with like.
+      CELL: ${{ matrix.cell }}
+      IN_WAN: ${{ matrix.cell == 'net' && '5@local' || 'none' }}
       RUSTFLAGS: ${{ inputs.leader-profile == 'call-graph' && '-C force-frame-pointers=yes' || '' }}
       # The C the build compiles through `cc` too (mimalloc's, task-d60),
       # which Rust's flag does not reach: without it the walk gives out
@@ -395,6 +401,17 @@ jobs:
           echo "$LEIN_SHA256  $HOME/bin/lein" | sha256sum -c -
           chmod +x "$HOME/bin/lein"
           echo "$HOME/bin" >> "$GITHUB_PATH"
+          python3 - <<'PY'
+          from pathlib import Path
+          p=Path("jepsen/jepsen/src/jepsen/generator/interpreter.clj")
+          old="; Dispatch it to a worker"
+          assert p.read_text().count(old)==1
+          p.write_text(p.read_text().replace(old, """
+                                _ (when (and (zero? op-index) goes-in-history?)
+                                    (when-let [path (System/getenv "JEPSEN_CLOCK_MARKER")]
+                                      (spit path (str (System/nanoTime)))))
+                                ; Dispatch it to a worker"""))
+          PY
           (cd jepsen/jepsen && "$HOME/bin/lein" install)
       - name: Run the Jepsen project's unit tests
         working-directory: jepsen/tuplesky
@@ -468,12 +485,25 @@ jobs:
         # device under it with its write cache, and an fdatasync's latency
         # there while the disk is idle (scripts/ci/disk_probe.py). Run for
         # tmpfs too, so every job says what disk its runner has.
+        if: matrix.cell != 'stall' && matrix.cell != 'smooth'
         continue-on-error: true
         run: |
           root=$(docker info -f '{{.DockerRootDir}}' 2>/dev/null || echo /var/lib/docker)
           sudo python3 -E -s tuplesky/scripts/ci/disk_probe.py "$root/tuplesky-disk-probe" | tee "$RUNNER_TEMP/disk-probe.txt"
           sudo rmdir "$root/tuplesky-disk-probe" || true
           { echo "**Runner's disk** (store $STORE; Docker's data root $root):"; echo; sed 's/^/- /' "$RUNNER_TEMP/disk-probe.txt"; echo; } >> "$GITHUB_STEP_SUMMARY"
+      - name: Set up a private delayed-flush filesystem for all three systems
+        if: matrix.cell == 'stall' || matrix.cell == 'smooth'
+        env:
+          DELAY_MS: 5
+        run: |
+          test "$STORE" = disk-barrier
+          test "$NODES" = 5
+          test -z "$FILL_DISK"
+          bash tuplesky/scripts/ci/slow.sh
+          sudo python3 -Es tuplesky/scripts/ci/disk_probe.py "$RUNNER_TEMP/slow/probe-dir" --count 250 | tee "$RUNNER_TEMP/disk-probe.txt"
+          echo "STORE_SUFFIX=, private ext4, write barriers on, dm-delay $DELAY_MS ms on flush" >> "$GITHUB_ENV"
+          sed -i 's|docker run -d --name|docker run -d --volume "$RUNNER_TEMP/slow/$node:/opt" --name|' jepsen/tuplesky/docker/up.sh
       - name: Stand the cluster up
         # With store tmpfs, /opt, which holds each voter's binary and store
         # (/opt/tuplesky), is a tmpfs. Not /opt/tuplesky itself: the test
@@ -499,6 +529,27 @@ jobs:
           fi
           jepsen/tuplesky/docker/up.sh --nodes "$NODES" --dir "$RUNNER_TEMP/cluster" \
             ${up[@]+"${up[@]}"}
+      - name: Check every node's storage mount
+        if: matrix.cell == 'stall' || matrix.cell == 'smooth'
+        run: |
+          for node in n{1..5}; do
+            source=$(docker inspect --format '{{range .Mounts}}{{if eq .Destination "/opt"}}{{.Source}}{{end}}{{end}}' "$node")
+            echo "$node mounted $source at /opt"
+            test "$source" = "$RUNNER_TEMP/slow/$node"
+            test "$(findmnt -n -o SOURCE -T "$source")" = "/dev/mapper/delay-$GITHUB_RUN_ID"
+          done
+      - name: Verify the CPU allocation and the selected cell
+        run: |
+          echo "CELL $CELL $TIME_LIMIT $IN_WAN $WAN $WAN_CLIENTS"
+          if [ "$CELL" = net ]; then test "$WAN" = 5 && test "$WAN_CLIENTS" = local || exit 1; fi
+          if [ "$CELL" = cpu ]; then
+            for node in n{1..5}; do
+              docker update --cpuset-cpus=0 "$node"
+              cpu=$(docker inspect --format '{{.HostConfig.CpusetCpus}}' "$node")
+              echo "PIN $node $cpu"
+              test "$cpu" = 0
+            done
+          fi
       - name: Read the nodes' CPU quota
         # Each node container's cgroup CPU limit and its throttling so far
         # (cgroup v2's cpu.max and cpu.stat): a quota would hold a voter's
@@ -1194,21 +1245,21 @@ jobs:
           # Paired: base and head in turn, the order alternating from pair
           # to pair, then the head's difference from the base pair by pair.
           for i in $(seq 1 "$IN_PAIRS"); do
-            if [ $((i % 2)) = 1 ]; then order="base head"; else order="head base"; fi
+            case $((i%3)) in
+              1) order="base head etcd" ;;
+              2) order="head etcd base" ;;
+              0) order="etcd base head" ;;
+            esac
             for side in $order; do
-              # The call graph on the first pair's two runs: the rest of the
-              # pairs keep the flat profile, which costs the loop less.
-              graph=flat; if [ "$IN_LEADER_PROFILE" = call-graph ] && [ "$i" = 1 ]; then graph=graph; fi
-              # Numbered, as etcd's run below is, so a run that leaves no
-              # store drops its own pair or its own etcd comparison and not
-              # those of the pairs after it.
-              one_side "$side" "$graph" "pair $i" "$side#$i"
+              echo "SLOT $CELL $i $side"
+              if [ "$side" = etcd ]; then
+                test "$ETCD_BESIDE" = true
+                n=$((n + 1))
+                if etcd_one "$RUNNER_TEMP/run-$n" "pair $i${ETCD_HEADLINE:+, $ETCD_HEADLINE}" "" "${ETCD_HEADLINE:-}"; then runs+=("etcd#$i=$etcd_store"); fi
+              else
+                one_side "$side" flat "pair $i" "$side#$i"
+              fi
             done
-            # etcd after the pair, so each pair has its own on this runner.
-            if [ "$ETCD_BESIDE" = true ]; then
-              n=$((n + 1))
-              if etcd_one "$RUNNER_TEMP/run-$n" "pair $i${ETCD_HEADLINE:+, $ETCD_HEADLINE}" "" "${ETCD_HEADLINE:-}"; then runs+=("etcd#$i=$etcd_store"); fi
-            fi
           done
           compared=0
           python3 "$ci/jepsen_pairs.py" \
@@ -1356,7 +1407,7 @@ jobs:
         if: always() && env.CPU_MISS != 'true'
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
-          name: jepsen-store-${{ env.SCENARIO }}-${{ env.WORKLOAD }}
+          name: jepsen-store-${{ matrix.cell }}-${{ env.SCENARIO }}-${{ env.WORKLOAD }}
           path: |
             ${{ runner.temp }}/jepsen-store.tgz
             ${{ runner.temp }}/jepsen-store-etcd.tgz
@@ -1657,3 +1708,25 @@ jobs:
       - name: Take the cluster down
         if: always()
         run: jepsen/tuplesky/docker/down.sh --dir "$RUNNER_TEMP/cluster"
+
+  results:
+    if: always()
+    needs: jepsen
+    permissions:
+      actions: read
+      contents: read
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8
+        with:
+          persist-credentials: false
+      - name: Save the three-way summaries and actual traces
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          for id in $(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/jobs" --jq '.jobs[] | select(.name | startswith("jepsen profile ")) | .id'); do
+            echo "Run $id"
+            gh api --allow-escape-sequences "repos/$GITHUB_REPOSITORY/actions/jobs/$id/logs" | python3 scripts/ci/measure_extract.py
+          done
