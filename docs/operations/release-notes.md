@@ -29,6 +29,18 @@ the issuer, so remove it there first.
   this build: `coordctl feature --socket "$sock" activate
   session-retirement`. After that no voter can go back to an older build.
 
+## After alpha.2: a session still being created refuses no credential
+
+task-d161. Creating a session takes one command of the domain. A second
+connection that presented the same credential meanwhile, such as a retry
+after a timeout, was closed with "bind refused". A client drops its
+credential on that, so while a domain had no quorum, clients threw away
+good ones and went back to the issuer. A voter now says "bind unavailable",
+as a stale one does: the client keeps its credential and binds again.
+"bind refused" is left for a credential that won't do here.
+
+- **Upgrading.** Nothing to do. Clients already know both reasons.
+
 ## After alpha.2: a watch that is far behind catches up
 
 task-d155. A watch that started more than 4,096 matching events behind the

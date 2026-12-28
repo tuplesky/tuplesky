@@ -1898,6 +1898,80 @@ fn a_second_binding_after_the_establishment_executed_is_bound_from_its_outcome()
     );
 }
 
+/// While the domain hasn't decided a session's establishment, another
+/// connection that presents the same credential is told that the node
+/// can't say yet, never that the credential is refused. What the domain
+/// did decide is final, unless it only says that the session exists and
+/// this node doesn't show it yet.
+#[test]
+fn an_undecided_establishment_refuses_no_credential() {
+    let ring = ring();
+    let hub = WatchHub::new(KvRevision::ZERO, KvRevision::ZERO);
+    let bind = frame_of(&bind_frame(&token(&ring, SESSION, NOW + 1000)).unwrap());
+    let ok = |outcome| OutcomeV1::Ok {
+        revision: None,
+        result: BoundedBytes::new(
+            postcard::to_allocvec(&Response {
+                revision: KvRevision::ZERO,
+                outcome,
+            })
+            .unwrap(),
+        )
+        .unwrap(),
+    };
+    let err = |code| OutcomeV1::Err {
+        code,
+        detail: BoundedBytes::new(Vec::new()).unwrap(),
+    };
+    let mut retired = Domain::new();
+    retired.revoke();
+    let retired = retired.policy();
+    let behind: &dyn coord_session::PolicySource = &Behind;
+    let consumed = || ok(Outcome::ErrReceiptConsumed);
+    for (outcome, policy, reason) in [
+        (OutcomeV1::Pending, behind, BindError::Unavailable),
+        (OutcomeV1::Unknown, behind, BindError::Unavailable),
+        (err(codes::BACKPRESSURE), behind, BindError::Unavailable),
+        (consumed(), behind, BindError::Unavailable),
+        (consumed(), &retired, BindError::SessionDisagrees),
+        (err(codes::NOT_ADMITTED), behind, BindError::NotEstablished),
+        (
+            ok(Outcome::ErrTrustRuleInvalid),
+            behind,
+            BindError::NotEstablished,
+        ),
+    ] {
+        let mut f = frontend(&ring);
+        let Ingress::Establishing(plan) = f.on_frame(&clock(NOW), at(NOW), 7, &bind, &hub, &Behind)
+        else {
+            panic!("the first binding did not submit its establishment");
+        };
+        assert_eq!(
+            f.on_frame(&clock(NOW), at(NOW), 8, &bind, &hub, &Behind),
+            Ingress::Rejected(BindError::Unavailable),
+            "while the first is undecided"
+        );
+        let said = format!("{outcome:?}");
+        let answer = Delivery {
+            connection: 7,
+            retry_key: plan.retry_key,
+            frame: MessageV1::Response(ResponseV1 {
+                command_id: plan.command,
+                outcome,
+            })
+            .encode()
+            .unwrap(),
+        };
+        match f.deliver(answer, policy) {
+            coord_session::Delivered::Unbound { reason: got, .. } => {
+                assert_eq!(got, reason, "{said}");
+            }
+            _ => panic!("{said} bound the session"),
+        }
+        assert!(f.binding(7).is_none());
+    }
+}
+
 /// The bind barrier counts as having seen the row. A connection that
 /// bound against a present session and read nothing before that session
 /// was retired gets the real refusal on its first gated read, not a

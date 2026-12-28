@@ -11299,7 +11299,7 @@ unserved_order_above=25 unserved_no_snapshot=26 unserved_first_row=27";
                     );
                     assert_eq!(
                         close.reason.as_ref(),
-                        coord_transport::BIND_REFUSED.as_bytes()
+                        coord_transport::BIND_UNAVAILABLE.as_bytes()
                     );
                 }
                 other => panic!("not closed by the application: {other:?}"),

@@ -23,7 +23,7 @@ use std::sync::Arc;
 
 use coord_authn::ClockHealth;
 use coord_collector::MonotonicMillis;
-use coord_collector::{Action, BatchVerdict, Delivery, Dispatcher, codes};
+use coord_collector::{Action, BatchVerdict, Delivery, Dispatcher, SubmitRefusal, codes};
 use coord_core::event::AdmittedRequest;
 use coord_state::Response;
 use coord_state::plan::Outcome;
@@ -525,8 +525,14 @@ impl BoundFrontend {
             // command. Its outcome is this one's too, but only one
             // stream is attached to an invocation, so this caller is
             // told to present its credential again rather than left
-            // waiting for an answer addressed elsewhere.
-            Ok(_) | Err(_) => Ingress::Rejected(BindError::Unavailable),
+            // waiting for an answer addressed elsewhere. So is one whose
+            // command finds no room.
+            Ok(_) | Err(SubmitRefusal::Backpressure { .. }) => {
+                Ingress::Rejected(BindError::Unavailable)
+            }
+            Err(SubmitRefusal::Malformed | SubmitRefusal::RequestIdentityConflict { .. }) => {
+                Ingress::Rejected(BindError::NotEstablished)
+            }
         }
     }
 
@@ -542,40 +548,29 @@ impl BoundFrontend {
             binding,
             ack,
         } = waiting;
-        let outcome = match decode_stream(&delivery.frame).as_deref() {
+        let refused = match decode_stream(&delivery.frame).as_deref() {
             Ok([MessageV1::Response(r)]) => match &r.outcome {
-                OutcomeV1::Ok { result, .. } => postcard::from_bytes::<Response>(result.as_slice())
-                    .ok()
-                    .map(|r| r.outcome),
-                _ => None,
-            },
-            _ => None,
-        };
-        let established = match outcome {
-            // The command this caller submitted created the session.
-            Some(Outcome::SessionCreated { session }) => session == binding.session,
-            // Somebody else's command got there first: the receipt or
-            // the session identity was already consumed. That is
-            // convergence, not failure -- but only if the row that
-            // exists is the session this credential describes, which
-            // current replicated state answers and this node does not.
-            Some(Outcome::ErrReceiptConsumed) => {
-                let agrees = self.barrier_agrees(policy, &binding).unwrap_or(false);
-                // That barrier showed the row; the outcome above did
-                // not, since this node may not have projected the
-                // command it answers yet.
-                if agrees {
-                    self.seen.insert(connection);
+                OutcomeV1::Ok { result, .. } => {
+                    match postcard::from_bytes::<Response>(result.as_slice()) {
+                        Ok(r) => self.refused_by(&r.outcome, connection, &binding, policy),
+                        Err(_) => Some(BindError::Unavailable),
+                    }
                 }
-                agrees
-            }
-            _ => false,
+                OutcomeV1::Err { code, .. } if *code != codes::BACKPRESSURE => {
+                    Some(BindError::NotEstablished)
+                }
+                // Nothing is decided yet, or nothing is known here.
+                OutcomeV1::Err { .. } | OutcomeV1::Pending | OutcomeV1::Unknown => {
+                    Some(BindError::Unavailable)
+                }
+            },
+            _ => Some(BindError::Unavailable),
         };
-        if !established {
+        if let Some(reason) = refused {
             return Delivered::Unbound {
                 connection,
                 retry_key: delivery.retry_key,
-                reason: BindError::Unavailable,
+                reason,
             };
         }
         self.bindings.insert(connection, binding);
@@ -586,18 +581,47 @@ impl BoundFrontend {
         })
     }
 
-    /// Whether current replicated state holds a session this binding may
-    /// be admitted under.
+    /// Why the decided `outcome` of an establishment binds nothing, or
+    /// `None` when `binding`'s session exists.
+    fn refused_by(
+        &mut self,
+        outcome: &Outcome,
+        connection: u64,
+        binding: &Binding,
+        policy: &dyn PolicySource,
+    ) -> Option<BindError> {
+        match outcome {
+            // The command this caller submitted created the session.
+            Outcome::SessionCreated { session } if *session == binding.session => None,
+            // Somebody else's command got there first: the receipt or
+            // the session identity was already consumed. That is
+            // convergence, not failure -- but only if the row that
+            // exists is the session this credential describes, which
+            // current replicated state answers and this node does not.
+            Outcome::ErrReceiptConsumed => match self.barrier_agrees(policy, binding) {
+                Some(true) => {
+                    // That barrier showed the row; the outcome above did
+                    // not, since this node may not have projected the
+                    // command it answers yet.
+                    self.seen.insert(connection);
+                    None
+                }
+                Some(false) => Some(BindError::SessionDisagrees),
+                None => Some(BindError::Unavailable),
+            },
+            _ => Some(BindError::NotEstablished),
+        }
+    }
+
+    /// Whether the session that current replicated state holds is one this
+    /// binding may be admitted under. `None` when this node can't read
+    /// that state, or doesn't show the session yet.
     fn barrier_agrees(&mut self, policy: &dyn PolicySource, binding: &Binding) -> Option<bool> {
         self.sessions_checked += 1;
         let barrier = policy
             .barrier(self.config.load().namespace(), &binding.session)
             .ok()?;
-        Some(
-            barrier
-                .session_record()
-                .is_some_and(|r| binding.agrees_with(r)),
-        )
+        barrier.session_record().map(|r| binding.agrees_with(r))
     }
 
     /// Bind the disclosure metadata of `key` to the command it was
