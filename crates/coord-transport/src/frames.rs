@@ -199,6 +199,12 @@ impl<'a> FrameStream<'a> {
         .map_err(|_| FrameError::Timeout)?
     }
 
+    /// Wait for the next frame to begin, however long that takes: false
+    /// once the stream has ended instead.
+    pub(crate) async fn begun(&mut self) -> Result<bool, FrameError> {
+        Ok(self.reader.pending() > 0 || self.fill(HEADER_LEN).await?)
+    }
+
     /// The next frame, whole within `deadline`, with its hold on the
     /// receive budget, so the bytes stay counted for as
     /// long as the frame is kept (#312 finding 5); `None` once the stream

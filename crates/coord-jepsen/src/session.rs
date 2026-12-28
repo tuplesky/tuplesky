@@ -33,10 +33,11 @@ use coord_harness::issuer::Minter;
 use coord_sdk::{Client, Completion, Outcome, RetryError, SdkAction, StaticProvider};
 use coord_state::Response;
 use coord_types::ids::{
-    ClientInstanceId, ClusterId, DomainId, NamespaceId, ReplicaId, ReplicaIncarnation, SessionId,
+    ClientInstanceId, ClusterId, DomainId, KvRevision, NamespaceId, ReplicaId, ReplicaIncarnation,
+    SessionId,
 };
 use coord_types::logical_v1::LogicalRequest;
-use coord_types::wire_v1::PeerRole;
+use coord_types::wire_v1::{BoundedBytes, EventV1, MessageV1, PeerRole, WatchOpenV1, decode};
 
 use crate::ops::Answer;
 
@@ -101,6 +102,109 @@ pub struct Session {
     pub connects: u64,
     /// What this session's operations met, cumulative.
     pub stats: Stats,
+    /// Watches opened, which names each on its connection.
+    watches: u64,
+}
+
+/// What one watch delivered.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Watched {
+    /// The last revision it said it was complete through: a whole batch's,
+    /// a progress notification's, or the one its close names. The revision
+    /// before its start when it said nothing.
+    pub through: u64,
+    /// Each complete revision's events, in the order they came.
+    pub batches: Vec<(u64, Vec<EventV1>)>,
+    /// Why it ended before its time was up, or `None`: the close's reason,
+    /// `lost`, or `violation: ` and what a watch may not send.
+    pub closed: Option<String>,
+}
+
+/// A watch being read, message by message.
+///
+/// What a message says about the revisions before it is checked as it
+/// arrives. [`Watched`] keeps only where the watch got to, from which
+/// nobody could tell afterwards that a batch came after the watch had said
+/// it was complete past it.
+struct Following {
+    watch_id: u64,
+    watched: Watched,
+    /// The revision under way, and its events so far.
+    part: Option<(u64, Vec<EventV1>)>,
+}
+
+impl Following {
+    fn new(watch_id: u64, from: KvRevision) -> Self {
+        Following {
+            watch_id,
+            watched: Watched {
+                through: from.get().saturating_sub(1),
+                ..Watched::default()
+            },
+            part: None,
+        }
+    }
+
+    /// Take the next message. The watch is over once `watched` says why it
+    /// closed.
+    fn take<E: core::fmt::Debug>(&mut self, message: Result<MessageV1, E>) {
+        let through = self.watched.through;
+        let wrong = match message {
+            Ok(MessageV1::WatchEvents(e)) if e.watch_id == self.watch_id => {
+                let revision = e.revision.get();
+                match &self.part {
+                    Some((at, _)) if *at != revision => {
+                        Some(format!("revision {revision} came inside revision {at}"))
+                    }
+                    None if revision <= through => Some(format!(
+                        "revision {revision} came after it was complete through {through}"
+                    )),
+                    _ => {
+                        let (_, events) = self.part.get_or_insert_with(|| (revision, Vec::new()));
+                        events.extend(e.events.into_inner());
+                        if e.complete {
+                            self.watched.through = revision;
+                            self.watched.batches.extend(self.part.take());
+                        }
+                        None
+                    }
+                }
+            }
+            Ok(MessageV1::WatchProgress(p)) if p.watch_id == self.watch_id => {
+                let revision = p.revision.get();
+                match &self.part {
+                    Some((at, _)) => Some(format!("progress {revision} came inside revision {at}")),
+                    None if revision < through => Some(format!(
+                        "progress {revision} came after it was complete through {through}"
+                    )),
+                    None => {
+                        self.watched.through = revision;
+                        None
+                    }
+                }
+            }
+            Ok(MessageV1::WatchClose(c)) if c.watch_id == self.watch_id => {
+                let last = c.last_complete_revision.map(KvRevision::get);
+                match (&self.part, last) {
+                    (_, Some(last)) if last < through => Some(format!(
+                        "its close named {last} after it was complete through {through}"
+                    )),
+                    (Some((at, _)), Some(last)) if last >= *at => {
+                        Some(format!("its close named {last} inside revision {at}"))
+                    }
+                    _ => {
+                        self.watched.through = last.unwrap_or(through);
+                        self.watched.closed = Some(format!("{:?}", c.reason).to_lowercase());
+                        None
+                    }
+                }
+            }
+            other => Some(format!("the watch was sent {other:?}")),
+        };
+        if let Some(wrong) = wrong {
+            self.watched.closed = Some(format!("violation: {wrong}"));
+        }
+    }
 }
 
 /// What a session's operations met, cumulative since it opened: where an
@@ -306,6 +410,7 @@ impl Session {
             session: SessionId(session),
             connects: 0,
             stats: Stats::default(),
+            watches: 0,
         };
         // A voter whose policy is not yet confirmed fresh refuses a bind
         // as unavailable (#320): "not yet", not "no". So the opening
@@ -471,6 +576,77 @@ impl Session {
     /// holds.
     pub async fn execute_read_by(&mut self, request: &LogicalRequest, deadline: Instant) -> Answer {
         self.carry(request, true, deadline).await
+    }
+
+    /// Watch the keys from `start` to `end` from revision `from`, asking
+    /// for progress, until `time` has passed or the watch closes. An error
+    /// is a watch that could not be opened within the operation's budget.
+    pub async fn watch(
+        &mut self,
+        start: Vec<u8>,
+        end: Vec<u8>,
+        from: KvRevision,
+        time: Duration,
+    ) -> Result<Watched, String> {
+        let deadline = self.deadline();
+        self.drain_events().await;
+        let connection = loop {
+            if let Some(connection) = self.connection {
+                break connection;
+            }
+            let by = deadline.min(Instant::now() + self.timing.connect);
+            if let Err(e) = self.connect(by).await {
+                let left = deadline.saturating_duration_since(Instant::now());
+                if left.is_zero() {
+                    return Err(e);
+                }
+                tokio::time::sleep(Duration::from_millis(250).min(left)).await;
+            }
+        };
+        self.watches += 1;
+        let watch_id = self.watches;
+        let open = MessageV1::WatchOpen(WatchOpenV1 {
+            watch_id,
+            namespace: self.namespace,
+            key: BoundedBytes::new(start).map_err(|e| format!("watch key: {e:?}"))?,
+            range_end: Some(BoundedBytes::new(end).map_err(|e| format!("watch end: {e:?}"))?),
+            start_revision: Some(from),
+            prev_kv: false,
+            progress_notify: true,
+        })
+        .encode()
+        .map_err(|e| format!("watch open: {e:?}"))?;
+        let until = Instant::now() + time;
+        let mut subscription = match self
+            .transport
+            .subscribe(connection, open, self.timing.attempt)
+            .await
+        {
+            Ok(subscription) => subscription,
+            Err(e) => {
+                self.lost();
+                return Err(format!("watch open: {e:?}"));
+            }
+        };
+        let mut following = Following::new(watch_id, from);
+        loop {
+            let left = until.saturating_duration_since(Instant::now());
+            let frame = match subscription.next(left).await {
+                Ok(Some(frame)) => frame,
+                Err(coord_transport::RequestError::Timeout) => return Ok(following.watched),
+                ended => {
+                    if ended.is_err() {
+                        self.lost();
+                    }
+                    following.watched.closed = Some("lost".into());
+                    return Ok(following.watched);
+                }
+            };
+            following.take(decode(&frame));
+            if following.watched.closed.is_some() {
+                return Ok(following.watched);
+            }
+        }
     }
 
     /// The deadline of an operation starting now: one budget for all of
@@ -725,6 +901,90 @@ fn load_roots(path: &Path) -> Result<rustls::RootCertStore, OpenError> {
 mod tests {
     use super::*;
     use crate::ops::{Verdict, read_verdict, write_verdict};
+
+    /// What a watch from revision 1 is sent, as `(revision, whole)` for
+    /// events, and what it is then taken for.
+    enum Sent {
+        Events(u64, bool),
+        Progress(u64),
+        Close(Option<u64>),
+    }
+
+    fn follow(sent: &[Sent]) -> Watched {
+        use coord_types::wire_v1::{
+            BoundedVec, WatchCloseReasonV1, WatchCloseV1, WatchEventsV1, WatchProgressV1,
+        };
+        let revision = |r| KvRevision::new(r).unwrap();
+        let mut following = Following::new(7, revision(1));
+        for message in sent {
+            assert_eq!(following.watched.closed, None, "sent more after it closed");
+            following.take(Ok::<_, ()>(match *message {
+                Sent::Events(r, complete) => MessageV1::WatchEvents(WatchEventsV1 {
+                    watch_id: 7,
+                    revision: revision(r),
+                    events: BoundedVec::new(Vec::new()).unwrap(),
+                    complete,
+                }),
+                Sent::Progress(r) => MessageV1::WatchProgress(WatchProgressV1 {
+                    watch_id: 7,
+                    revision: revision(r),
+                }),
+                Sent::Close(last) => MessageV1::WatchClose(WatchCloseV1 {
+                    watch_id: 7,
+                    reason: WatchCloseReasonV1::SlowConsumer,
+                    last_complete_revision: last.map(revision),
+                }),
+            }));
+        }
+        following.watched
+    }
+
+    /// Progress is a promise that nothing at or below it is still to come,
+    /// so what comes after it is held to it, in either order of the same
+    /// messages.
+    #[test]
+    fn a_watch_is_held_to_the_progress_it_reported() {
+        use Sent::{Close, Events, Progress};
+        let allowed = |sent: &[Sent], through, batches: &[u64], closed: Option<&str>| {
+            let got = follow(sent);
+            assert_eq!(got.through, through);
+            assert_eq!(got.batches.iter().map(|b| b.0).collect::<Vec<_>>(), batches);
+            assert_eq!(got.closed.as_deref(), closed);
+        };
+        allowed(
+            &[Events(1, true), Events(2, true), Progress(2), Progress(4)],
+            4,
+            &[1, 2],
+            None,
+        );
+        // A revision in several messages, and one cut short by the close.
+        allowed(
+            &[
+                Events(3, false),
+                Events(3, true),
+                Events(5, false),
+                Close(Some(4)),
+            ],
+            4,
+            &[3],
+            Some("slowconsumer"),
+        );
+        allowed(&[Close(None)], 0, &[], Some("slowconsumer"));
+
+        for sent in [
+            &[Progress(2), Events(1, true)][..],
+            &[Progress(2), Events(2, false)],
+            &[Events(2, true), Events(2, true)],
+            &[Events(2, true), Progress(1)],
+            &[Events(2, false), Progress(2)],
+            &[Events(2, false), Events(3, true)],
+            &[Events(2, true), Close(Some(1))],
+            &[Events(2, false), Close(Some(2))],
+        ] {
+            let closed = follow(sent).closed.expect("over");
+            assert!(closed.starts_with("violation: "), "{closed}");
+        }
+    }
 
     /// An operation is counted once; one whose attempt went unanswered is
     /// split by how it ended, and one never submitted is not counted.

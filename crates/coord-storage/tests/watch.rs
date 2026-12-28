@@ -446,6 +446,110 @@ fn a_start_revision_beyond_the_frontier_suppresses_earlier_live_revisions() {
     assert_eq!(revisions(&items), vec![8, 9]);
 }
 
+/// A watch further behind than its queue holds gets what fits and a close
+/// that names where it got to, and reaches the present by resuming there:
+/// every revision once, in order, one larger than the queue included.
+#[test]
+fn a_replay_longer_than_the_queue_catches_up_by_resuming() {
+    let mut d = Domain::new();
+    for i in 0..3u8 {
+        d.put(b"a", &[i]); // 1..=3
+        d.put(b"z", &[i]); // not the watch's
+    }
+    let put = |key: &str| {
+        BranchOp::Put(PutOp {
+            key: key.as_bytes().to_vec(),
+            value: b"v".to_vec(),
+            lease: None,
+            prev_kv: false,
+        })
+    };
+    let mut four = LogicalRequest::new(
+        NS,
+        CanonicalOperation::Txn(TxnOp {
+            compares: Vec::new(),
+            success: ["a", "b", "c", "d"].map(put).to_vec(),
+            failure: Vec::new(),
+        }),
+    );
+    four.canonicalize();
+    assert_eq!(d.apply(&four), Some(rev(7)));
+    d.put(b"a", b"8");
+    let mut seen = Vec::new();
+    let mut from = 1;
+    let mut opened = 0;
+    loop {
+        opened += 1;
+        assert!(opened <= 4, "no progress: {seen:?}");
+        let mut small = spec(b"a", Some(b"e"), Some(from));
+        small.queue_capacity = 2;
+        let id = d.register_and_replay(small).unwrap();
+        if opened == 1 {
+            d.put(b"b", b"9"); // live, above the part not replayed
+        }
+        let items = drain(&d.hub, id);
+        seen.extend(revisions(&items));
+        match items.last() {
+            Some(WatchItem::Closed {
+                reason: CloseReason::SlowConsumer,
+                last_complete_revision,
+            }) => {
+                assert_eq!(seen.last(), Some(&last_complete_revision.get()));
+                from = last_complete_revision.get() + 1;
+            }
+            _ => break,
+        }
+    }
+    assert_eq!(seen, [1, 3, 5, 7, 8, 9]);
+    assert_eq!(opened, 4);
+}
+
+/// Revisions published between the registration and the replay can fill the
+/// queue before the first one is replayed. They wait for the replay, so it
+/// comes first: a watch that has history to deliver always gets some of it
+/// (#473 review).
+#[test]
+fn live_batches_queued_before_the_replay_do_not_keep_it_from_starting() {
+    for (history, live, capacity, first) in [
+        (1u8, 1u8, 1, vec![1]),
+        (3, 2, 2, vec![1, 2]),
+        // With room for both, neither gives way.
+        (1, 1, 2, vec![1, 2]),
+    ] {
+        let mut d = Domain::new();
+        for i in 0..history {
+            d.put(b"a", &[i]);
+        }
+        let mut small = spec(b"a", None, Some(1));
+        small.queue_capacity = capacity;
+        let registration = d.hub.register(small.clone()).unwrap();
+        for i in 0..live {
+            d.put(b"a", &[i]);
+        }
+        let (from, through) = registration.replay.unwrap();
+        let gated = d.worker.reader().snapshot().unwrap();
+        replay_from_view(&d.hub, gated.view(), registration.id, NS, from, through).unwrap();
+        drop(gated);
+        let items = drain(&d.hub, registration.id);
+        assert_eq!(revisions(&items), first);
+        let last = *first.last().unwrap();
+        if last == u64::from(history + live) {
+            continue;
+        }
+        assert_eq!(
+            items.last(),
+            Some(&WatchItem::Closed {
+                reason: CloseReason::SlowConsumer,
+                last_complete_revision: rev(last),
+            })
+        );
+        // What gave way comes when the watch resumes.
+        small.start_revision = Some(rev(last + 1));
+        let id = d.register_and_replay(small).unwrap();
+        assert_eq!(revisions(&drain(&d.hub, id)).first(), Some(&(last + 1)));
+    }
+}
+
 #[test]
 fn a_full_replay_queue_can_be_drained_and_the_revision_retried() {
     let mut d = Domain::new();

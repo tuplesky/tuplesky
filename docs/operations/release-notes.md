@@ -29,6 +29,24 @@ long as the load lasted, and the domain ran one fault short.
   older build, nothing is reported and nothing slows; an older voter
   reports nothing to a newer leader, which never slows for it.
 
+## After alpha.2: a watch that is far behind catches up
+
+task-d155. A watch that started more than 4,096 matching events behind the
+present (`[limits] max_live_subscriptions`, which also bounds each watch's
+queue) was closed as source-lost with no revision to resume from, on every
+voter alike. A watcher that far behind could only list again.
+
+Such a watch now delivers what fits and closes as a slow consumer, naming
+the last revision it delivered. The client resumes after that revision, as
+it does after any slow-consumer close, and catches up in steps.
+
+A watch whose client stops its stream is now forgotten at once. With
+nothing to write to it, a voter used to keep it, and its stream, until the
+connection closed. A client that gave up on many quiet watches could then
+open no more streams on that connection.
+
+- **Upgrading.** Nothing to do. The wire doesn't change.
+
 ## After alpha.2: one admission rate for the whole domain
 
 `limits.max_domain_admitted_per_second` bounds the new commands a domain

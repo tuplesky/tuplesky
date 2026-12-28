@@ -484,6 +484,16 @@ impl Responder {
             .map_err(|e| SendError::Stream(e.to_string()))
     }
 
+    /// Ends when the peer stops the stream: nobody reads what would be
+    /// written on it from then on. A subscription that has nothing to
+    /// write learns of that only here. The connection closing doesn't end
+    /// it, since [`TransportEvent::Closed`] says that for all its streams.
+    pub async fn stopped(&self) {
+        if self.send.stopped().await.is_err() {
+            std::future::pending().await
+        }
+    }
+
     /// [`Responder::admit`] by `until`, or not at all (#312 finding 2).
     ///
     /// The deadline passing ends the wait for room, and so does the peer
@@ -571,6 +581,103 @@ pub enum RequestError {
     Malformed(String),
     /// The stream failed.
     Stream(String),
+}
+
+/// What a question holds of its destination's and the node's budgets, and
+/// of its destination's opens, until it is dropped.
+struct Admitted {
+    _dest: crate::budget::BytesPermit,
+    _node: crate::budget::BytesPermit,
+    _open: tokio::sync::OwnedSemaphorePermit,
+}
+
+/// The error of a question whose answer could not be read.
+fn answer_error(e: FrameError) -> RequestError {
+    match e {
+        FrameError::Timeout => RequestError::Timeout,
+        FrameError::Wire(e) => RequestError::Malformed(format!("{e:?}")),
+        e => RequestError::Stream(format!("{e:?}")),
+    }
+}
+
+/// The frames that answer one question for as long as the node has any
+/// ([`Transport::subscribe`]).
+pub struct Subscription {
+    frames: tokio::sync::mpsc::Receiver<Result<Frame, FrameError>>,
+    reader: tokio::task::AbortHandle,
+}
+
+impl Subscription {
+    /// The next frame, or `None` once the node has ended the stream.
+    ///
+    /// [`RequestError::Timeout`] says only that no whole frame came within
+    /// `wait`, and nothing is lost by it. After any other error the stream
+    /// is over.
+    pub async fn next(&mut self, wait: Duration) -> Result<Option<Frame>, RequestError> {
+        timeout(wait, self.frames.recv())
+            .await
+            .map_err(|_| RequestError::Timeout)?
+            .transpose()
+            .map_err(answer_error)
+    }
+}
+
+impl Drop for Subscription {
+    fn drop(&mut self) {
+        self.reader.abort();
+    }
+}
+
+/// Read a subscription's stream to its end, frame by frame, into `frames`.
+///
+/// It reads on its own, whether or not the caller asks for the next frame:
+/// bytes left unread would fill the window that the connection's other
+/// answers arrive on (task-d171). So each frame takes its turn as it
+/// arrives, under the frame deadline, and no receive budget, as an answer
+/// does. A caller that is behind holds one whole frame in the channel and
+/// one here, and the window is widened for what its stream holds beyond.
+async fn read_subscription(
+    peer: Arc<Peer>,
+    recv: RecvStream,
+    frame_timeout: Duration,
+    frames: tokio::sync::mpsc::Sender<Result<Frame, FrameError>>,
+) {
+    let mut stream = FrameStream::new(recv, &peer.arrivals, None);
+    loop {
+        let read = async {
+            // The next frame may be long in coming.
+            if !stream.begun().await? {
+                return Ok(None);
+            }
+            stream.next_frame(frame_timeout).await
+        };
+        let (next, last) = match read.await {
+            Ok(Some((frame, _))) => (Ok(frame), false),
+            Ok(None) => return,
+            // To the caller a timeout would say that more can come.
+            Err(FrameError::Timeout) => (
+                Err(FrameError::Stream("a frame did not arrive in time".into())),
+                true,
+            ),
+            Err(e) => (Err(e), true),
+        };
+        let sent = match frames.try_send(next) {
+            Ok(()) => true,
+            Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => false,
+            Err(tokio::sync::mpsc::error::TrySendError::Full(next)) => {
+                match peer.arrivals.wait(usize::MAX) {
+                    Ok(_waits) => frames.send(next).await.is_ok(),
+                    Err(crate::arrive::NoRoom) => {
+                        let _ = frames.send(Err(FrameError::NoRoom)).await;
+                        false
+                    }
+                }
+            }
+        };
+        if last || !sent {
+            return;
+        }
+    }
 }
 
 impl core::fmt::Display for RequestError {
@@ -2478,6 +2585,62 @@ impl Transport {
         frame: Vec<u8>,
         deadline: Duration,
     ) -> Result<Frame, RequestError> {
+        // One instant for the whole request. Every phase below is bounded
+        // by what is left of it, so the phases together take no longer
+        // than the caller asked to wait.
+        let until = tokio::time::Instant::now() + deadline;
+        // Admission is held until the answer is in: the question and its
+        // stream are this caller's until then.
+        let (peer, recv, _admitted) = self.question(connection, &frame, until).await?;
+        let left = until.saturating_duration_since(tokio::time::Instant::now());
+        // The answer takes its turn among the frames arriving on its
+        // connection, and no receive budget (#406 review): that is held by
+        // frames waiting for the runtime, which may be this caller, and
+        // takes no event while it waits here.
+        FrameStream::new(recv, &peer.arrivals, None)
+            .only_frame(left)
+            .await
+            .map(|(answer, _)| answer)
+            .map_err(answer_error)
+    }
+
+    /// Ask for a stream of frames on `connection`: a watch's open, whose
+    /// events, progress and close come back on the stream it was written
+    /// on ([`Responder::push`] is the other end).
+    ///
+    /// [`Transport::request`]'s shape and bounds as far as the question
+    /// goes, which `deadline` covers. The answer has no end of its own:
+    /// [`Subscription::next`] waits for each of its frames. Dropping the subscription stops the stream, which
+    /// the node writing to it sees.
+    pub async fn subscribe(
+        &self,
+        connection: ConnectionId,
+        frame: Vec<u8>,
+        deadline: Duration,
+    ) -> Result<Subscription, RequestError> {
+        let until = tokio::time::Instant::now() + deadline;
+        // The question's admission ends with its write. A subscription
+        // lives as long as its caller likes, and holding its open for that
+        // long would let a few of them keep every other question out.
+        let (peer, recv, _) = self.question(connection, &frame, until).await?;
+        let (frames, next) = tokio::sync::mpsc::channel(1);
+        let frame_timeout = self.shared.limits.frame_timeout;
+        let reader = tokio::spawn(read_subscription(peer, recv, frame_timeout, frames));
+        Ok(Subscription {
+            frames: next,
+            reader: reader.abort_handle(),
+        })
+    }
+
+    /// Write one question on a stream of its own by `until`, and hand back
+    /// the half its answer comes on, with what the question was admitted
+    /// under.
+    async fn question(
+        &self,
+        connection: ConnectionId,
+        frame: &[u8],
+        until: tokio::time::Instant,
+    ) -> Result<(Arc<Peer>, RecvStream, Admitted), RequestError> {
         let peer = self
             .shared
             .peers
@@ -2501,20 +2664,16 @@ impl Transport {
                 return Err(RequestError::Send(SendError::TooLarge { bytes, limit }));
             }
         }
-        // One instant for the whole request. Every phase below is bounded
-        // by what is left of it, so the phases together take no longer
-        // than the caller asked to wait.
-        let until = tokio::time::Instant::now() + deadline;
         let not_admitted = |_| RequestError::Send(SendError::Timeout);
-        let _dest = timeout_at(until, link.budget.acquire(lane, bytes))
+        let dest = timeout_at(until, link.budget.acquire(lane, bytes))
             .await
             .map_err(not_admitted)?
             .map_err(|_| RequestError::Send(SendError::NotConnected))?;
-        let _node = timeout_at(until, self.shared.node_budget.acquire(lane, bytes))
+        let node = timeout_at(until, self.shared.node_budget.acquire(lane, bytes))
             .await
             .map_err(not_admitted)?
             .map_err(|_| RequestError::Send(SendError::NotConnected))?;
-        let _open = timeout_at(until, link.opens.acquire())
+        let open = timeout_at(until, link.opens.acquire())
             .await
             .map_err(not_admitted)?;
         let (mut send, recv) = timeout_at(until, peer.conn.open_bi())
@@ -2528,7 +2687,7 @@ impl Transport {
         timeout_at(until, async {
             tokio::select! {
                 biased;
-                written = send.write_all(&frame) => written,
+                written = send.write_all(frame) => written,
                 _ = refused => Err(quinn::WriteError::Stopped(VarInt::from_u32(0))),
             }
             .map_err(|e| RequestError::Stream(e.to_string()))?;
@@ -2537,18 +2696,12 @@ impl Transport {
         })
         .await
         .map_err(|_| RequestError::Timeout)??;
-        let left = until.saturating_duration_since(tokio::time::Instant::now());
-        // The answer takes its turn among the frames arriving on its
-        // connection, and no receive budget (#406 review): that is held by
-        // frames waiting for the runtime, which may be this caller, and
-        // takes no event while it waits here.
-        let answer = FrameStream::new(recv, &peer.arrivals, None);
-        match answer.only_frame(left).await {
-            Ok((answer, _)) => Ok(answer),
-            Err(FrameError::Timeout) => Err(RequestError::Timeout),
-            Err(FrameError::Wire(e)) => Err(RequestError::Malformed(format!("{e:?}"))),
-            Err(e) => Err(RequestError::Stream(format!("{e:?}"))),
-        }
+        let admitted = Admitted {
+            _dest: dest,
+            _node: node,
+            _open: open,
+        };
+        Ok((peer, recv, admitted))
     }
 
     /// Whether the connection holding `lane` of the link to `replica` at

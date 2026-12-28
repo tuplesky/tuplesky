@@ -9,7 +9,7 @@
 //! that could not complete is `fail`.
 
 use std::path::PathBuf;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use coord_harness::domain::{Plan, provision};
 use coord_jepsen::{Codec, Session, Timing, protocol};
@@ -265,6 +265,156 @@ async fn a_lease_ends_with_its_keys_by_revocation_or_by_its_ttl() {
     }
     let ttl = ask(&mut session, &codec, op("lease-ttl", 2, Value::Null)).await;
     assert_eq!(ttl, fail("lease-not-found"));
+}
+
+/// A group through the line protocol: writes and lists that name their
+/// revisions, and watches that give each revision whole and in order,
+/// replayed and live, and refuse a start that was compacted.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_watch_gives_each_revision_of_a_group_once_and_in_order() {
+    let dir = workspace("watches");
+    let provisioned = provision(&Plan::loopback(dir.clone(), 3, 0)).expect("provisioned");
+    coord_harness::run::initialize(&binary(), &provisioned).expect("initialized");
+    let _daemons = coord_harness::run::start_all(&binary(), &provisioned).expect("started");
+    meshed(&provisioned);
+    let minter = coord_harness::issuer::Minter::of(&provisioned).expect("minter");
+    let mut writer = Session::open_minted(&provisioned, &minter, 1, 1, timing())
+        .await
+        .expect("bound");
+    let mut watcher = Session::open_minted(&provisioned, &minter, 2, 2, timing())
+        .await
+        .expect("bound");
+    let codec = Codec {
+        namespace: writer.namespace,
+        prefix: "jepsen-test/".into(),
+    };
+    let write = |value: Value| json!({"f": "group-write", "key": 1, "value": value});
+    let watch = |from: u64, ms: u64| json!({"f": "group-watch", "key": 1, "value": {"from": from, "ms": ms}});
+
+    let mut revisions = Vec::new();
+    for value in [
+        json!([[0, 1], [1, 1]]),
+        json!([[1, 2]]),
+        json!([[0, null], [2, 3]]),
+    ] {
+        let answer = ask(&mut writer, &codec, write(value)).await;
+        assert_eq!(answer["type"], "ok", "{answer}");
+        revisions.push(answer["value"].as_u64().expect("a revision"));
+    }
+    let [a, b, c] = revisions[..] else {
+        unreachable!()
+    };
+    assert!(a < b && b < c, "{revisions:?}");
+    // Another group's write is no event of this one.
+    let other = json!({"f": "group-write", "key": 12, "value": [[0, 9]]});
+    let d = ask(&mut writer, &codec, other).await["value"]
+        .as_u64()
+        .expect("a revision");
+    assert_eq!(
+        ask(&mut writer, &codec, json!({"f": "group-list", "key": 1})).await["value"],
+        json!({"revision": d, "items": [[1, 2, b], [2, 3, c]]})
+    );
+
+    // History, then a write that comes while the watch is open.
+    let (seen, live) = tokio::join!(ask(&mut watcher, &codec, watch(a, 3_000)), async {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        ask(&mut writer, &codec, write(json!([[1, null]]))).await
+    });
+    let e = live["value"].as_u64().expect("a revision");
+    assert_eq!(
+        seen["value"],
+        json!({
+            "from": a,
+            "through": e,
+            "batches": [
+                [a, [[0, 1], [1, 1]]],
+                [b, [[1, 2]]],
+                [c, [[0, null], [2, 3]]],
+                [e, [[1, null]]],
+            ],
+            "closed": null,
+        })
+    );
+    // A start in the middle, and one that has only another group's writes
+    // after it, whose progress still covers them.
+    let seen = ask(&mut watcher, &codec, watch(c, 1_000)).await;
+    assert_eq!(
+        seen["value"]["batches"],
+        json!([[c, [[0, null], [2, 3]]], [e, [[1, null]]]])
+    );
+
+    // Once history below a revision is gone, a watch from below it says
+    // so, as soon as the node's projection holds the compaction (until
+    // then it serves that history whole). One from there is served.
+    let compacted = ask(&mut writer, &codec, json!({"f": "compact", "value": c})).await;
+    assert_eq!(compacted, json!({"type": "ok", "value": c}));
+    let by = Instant::now() + Duration::from_secs(20);
+    loop {
+        let seen = ask(&mut writer, &codec, watch(b, 500)).await;
+        if seen["value"]["closed"] == "compacted" {
+            assert_eq!(seen["value"]["batches"], json!([]));
+            break;
+        }
+        assert_eq!(
+            seen["value"]["batches"],
+            json!([[b, [[1, 2]]], [c, [[0, null], [2, 3]]], [e, [[1, null]]]])
+        );
+        assert!(Instant::now() < by, "the compaction never showed: {seen}");
+    }
+    let seen = ask(&mut writer, &codec, watch(c, 1_000)).await;
+    assert_eq!(
+        seen["value"]["batches"],
+        json!([[c, [[0, null], [2, 3]]], [e, [[1, null]]]])
+    );
+}
+
+/// A watch that starts further back than its queue holds (4,096 events by
+/// default) still reaches the present: each time it is cut short it says
+/// how far it got, and starting again from there goes on.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_watch_far_behind_catches_up_in_steps() {
+    const MEMBERS: u64 = 100;
+    const WRITES: u64 = 60;
+    let dir = workspace("far-behind");
+    let provisioned = provision(&Plan::loopback(dir.clone(), 3, 0)).expect("provisioned");
+    coord_harness::run::initialize(&binary(), &provisioned).expect("initialized");
+    let _daemons = coord_harness::run::start_all(&binary(), &provisioned).expect("started");
+    meshed(&provisioned);
+    let mut session = Session::open(&dir, 1, 1, timing()).await.expect("bound");
+    let codec = Codec {
+        namespace: session.namespace,
+        prefix: "jepsen-test/".into(),
+    };
+    let mut revisions = Vec::new();
+    for n in 0..WRITES {
+        let writes: Vec<Value> = (0..MEMBERS).map(|m| json!([m, n])).collect();
+        let line = json!({"f": "group-write", "key": 1, "value": writes});
+        let answer = ask(&mut session, &codec, line).await;
+        revisions.push(answer["value"].as_u64().expect("a revision"));
+    }
+    let last = *revisions.last().expect("writes");
+    let mut from = revisions[0];
+    let mut seen = Vec::new();
+    for _ in 0..10 {
+        let line = json!({"f": "group-watch", "key": 1, "value": {"from": from, "ms": 3000}});
+        let answer = ask(&mut session, &codec, line).await;
+        let watched = &answer["value"];
+        for batch in watched["batches"].as_array().expect("batches") {
+            assert_eq!(batch[1].as_array().map(Vec::len), Some(MEMBERS as usize));
+            seen.push(batch[0].as_u64().expect("a revision"));
+        }
+        let through = watched["through"].as_u64().expect("a revision");
+        if through >= last {
+            break;
+        }
+        assert!(
+            through >= from,
+            "the watch from {from} got nowhere: closed {}",
+            watched["closed"]
+        );
+        from = through + 1;
+    }
+    assert_eq!(seen, revisions);
 }
 
 /// With the session's frontend gone, a write is `info` and a read is
