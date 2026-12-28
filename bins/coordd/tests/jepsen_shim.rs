@@ -507,6 +507,60 @@ async fn a_named_session_ends_when_it_is_revoked_or_its_credential_runs_out() {
     }
 }
 
+/// A shim that lost a named session's connection opens the session again,
+/// as a client instance of its own: a new write is none of those that it
+/// sent before.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_named_session_opened_again_sends_nothing_under_an_old_identity() {
+    let dir = workspace("reopened");
+    let provisioned = provision(&Plan::loopback(dir.clone(), 3, 0)).expect("provisioned");
+    coord_harness::run::initialize(&binary(), &provisioned).expect("initialized");
+    let mut daemons = coord_harness::run::start_all(&binary(), &provisioned).expect("started");
+    meshed(&provisioned);
+    let codec = Codec {
+        namespace: Session::open(&dir, 0, 1, timing())
+            .await
+            .expect("bound")
+            .namespace,
+        prefix: "jepsen-test/".into(),
+    };
+    let mut shim = Named::new(dir.clone(), 2, 12, timing());
+    let issued = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("after 1970")
+        .as_secs();
+    let session = json!({"key": 1, "issued": issued, "lifetime": 3_600});
+    let write = |value: u64| json!({"f": "write", "key": 1, "value": value, "session": session});
+    let read = json!({"f": "read", "key": 1, "session": session});
+    for value in [1, 2] {
+        let answer = shim.handle(&codec, &write(value)).await;
+        assert_eq!(answer["type"], "ok", "{answer}");
+    }
+
+    drop(daemons.remove(2));
+    let answer = shim.handle(&codec, &read).await;
+    assert_eq!(answer["type"], "fail", "{answer}");
+    let voter = &provisioned.voters[2];
+    daemons.push(
+        coord_harness::run::start_node(&binary(), &voter.node, &voter.config, &voter.directory)
+            .expect("started"),
+    );
+    // Until the session is bound again, nothing is sent.
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let answer = loop {
+        let answer = shim.handle(&codec, &write(3)).await;
+        let unopened = answer["error"]
+            .as_str()
+            .is_some_and(|e| e.starts_with("session-not-open"));
+        if !unopened || Instant::now() > deadline {
+            break answer;
+        }
+    };
+    assert_eq!(answer["type"], "ok", "{answer}");
+    let answer = shim.handle(&codec, &read).await;
+    assert_eq!(answer["value"], 3, "{answer}");
+}
+
 /// With the session's frontend gone, a write is `info` and a read is
 /// `fail`: nothing the shim cannot vouch for is reported as not having
 /// happened, and nothing that cannot have happened is reported as

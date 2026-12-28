@@ -8901,6 +8901,28 @@ async fn an_operator_revokes_a_session_in_a_running_domain() {
     assert_eq!((sessions.len(), more), (2, None), "{}", listed.text);
     assert!(sessions[0].starts_with(&format!("session {ended} principal ")));
 
+    // Every voter has the session before it ends, so one that doesn't
+    // list it later has applied the retirement.
+    let shows = async |n: u8, listed: bool| {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        loop {
+            let sessions = admin(&dir, n, "session list").await;
+            if sessions.ok && sessions.text.contains(&ended) == listed {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "voter {n}, listed {listed}: {}\n{}",
+                sessions.text,
+                running[usize::from(n) - 1].said()
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+    };
+    for n in 1..=3 {
+        shows(n, true).await;
+    }
+
     // Asked twice at once and once more after: one retirement.
     let (first, second) = tokio::join!(admin(&dir, 1, &revoke), admin(&dir, 1, &revoke));
     for answer in [first, second, admin(&dir, 1, &revoke).await] {
@@ -8914,19 +8936,43 @@ async fn an_operator_revokes_a_session_in_a_running_domain() {
     let listed = admin(&dir, 1, "session list").await;
     assert!(!listed.text.contains(&ended), "{}", listed.text);
 
-    // Its credential is still good for an hour, and binds nowhere, on a
-    // voter that has applied the retirement as every one soon has.
+    // Its credential is still good for an hour, and every voter that has
+    // applied the retirement refuses it for good.
     let token = service_token(&cluster.ring, [0x72; 16]);
     let bind = coord_session::bind_frame(token.as_bytes()).expect("bind frame");
-    for node in &running {
-        assert!(node.waits_until(60, policy_fresh), "{}", node.said());
-        let (_endpoint, connection, _control, _recv) = Caller::negotiated(node, &cluster.ca).await;
-        let answered = try_ask(&connection, &bind).await;
-        assert!(
-            !matches!(&answered, Ok(Some(a)) if coord_session::decode_bind_ack(a).is_ok()),
-            "a revoked session was bound: {}",
-            node.said()
-        );
+    for (n, node) in (1u8..).zip(&running) {
+        shows(n, false).await;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        loop {
+            let (_endpoint, connection, _control, _recv) =
+                Caller::negotiated(node, &cluster.ca).await;
+            let answered = try_ask(&connection, &bind).await;
+            assert!(
+                !matches!(&answered, Ok(Some(_))),
+                "a revoked session was bound: {}",
+                node.said()
+            );
+            // An empty answer comes before the close that says why.
+            let why = tokio::time::timeout(Duration::from_secs(10), connection.closed()).await;
+            match &why {
+                Ok(quinn::ConnectionError::ApplicationClosed(close))
+                    if close.reason[..] == *coord_transport::BIND_REFUSED.as_bytes() =>
+                {
+                    break;
+                }
+                // A voter whose policy isn't fresh says so, and is asked again.
+                Ok(quinn::ConnectionError::ApplicationClosed(close))
+                    if close.reason[..] == *coord_transport::BIND_UNAVAILABLE.as_bytes()
+                        && std::time::Instant::now() < deadline =>
+                {
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                }
+                _ => panic!(
+                    "voter {n} never refused the credential: {why:?}\n{}",
+                    node.said()
+                ),
+            }
+        }
     }
 
     // No caller may order one itself, and no voter is even asked.

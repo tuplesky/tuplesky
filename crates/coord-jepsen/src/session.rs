@@ -26,6 +26,7 @@
 use std::net::SocketAddr;
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
 use coord_harness::domain::Provisioned;
@@ -295,6 +296,11 @@ async fn resolve(address: &str, by: Instant) -> Result<SocketAddr, OpenError> {
     .ok_or_else(|| OpenError(format!("`{address}` resolves to nothing")))
 }
 
+/// Sessions this process has opened. Each counts its requests from one, so
+/// each is a client instance of its own, also when it opens a session that
+/// this process had open before.
+static OPENED: AtomicU32 = AtomicU32::new(0);
+
 impl Session {
     /// Dial voter `voter` (zero-based) of the domain provisioned in `dir`
     /// and bind a fresh session on it. `instance` distinguishes this
@@ -401,7 +407,8 @@ impl Session {
 
         let mut instance_id = [0u8; 16];
         instance_id[..2].copy_from_slice(&instance.to_be_bytes());
-        instance_id[2..].copy_from_slice(&session.0[..14]);
+        instance_id[2..6].copy_from_slice(&OPENED.fetch_add(1, Ordering::Relaxed).to_be_bytes());
+        instance_id[6..].copy_from_slice(&session.0[..10]);
         let client = Client::new(
             coord_sdk::ClientConfig::default(),
             coord_sdk::ClientInstance::new(cluster, domain, session, ClientInstanceId(instance_id)),
@@ -559,9 +566,9 @@ impl Session {
     /// Carry `request` to an answer: established, refused before
     /// submission, or unknown once the budget is spent.
     ///
-    /// An unknown outcome keeps its identity bound, so a later session
-    /// of the same instance could still resolve it; the caller reports
-    /// it `info`.
+    /// An unknown outcome keeps its identity bound, but no later session
+    /// is of the same instance to resolve it; the caller reports it
+    /// `info`.
     pub async fn execute(&mut self, request: &LogicalRequest) -> Answer {
         let deadline = self.deadline();
         self.carry(request, false, deadline).await
