@@ -1084,4 +1084,19 @@ D178Kept == Done => 4 \in bound /\ kind[4][2] = K_ACC /\ edeps[4][2] = {1}
 \* Node 3's record of 2 once b2's marker is durable.
 D178Demoted == step = 14 => rec[3][2].ph = PRE /\ sync[3] = 2
 
+\* The same up to 1's payload, and node 3 crashes before the marker is
+\* durable: the journal keeps no batch behind one it lost, so 1's record
+\* goes with the marker and leaves the key's tail, 2 waits to be installed
+\* again, and node 3 is still at b1. It installs b2's Sync after (Astra on
+\* #485).
+\* @type: Seq({a: Str, v: Int, w: Int, b: Int, c: Int, q: Set(Int)});
+D178Lost == SubSeq(D178, 1, 12) \o
+    << St("Restart", 3, 0, 0),
+       St("Marker", 3, 2, 0),
+       St("Install", 3, 2, 0) >>
+D178Behind == step = 13 => rec[3][1].ph = PRE /\ rec[3][2].ph = ACC /\ mark[3].mark = 2
+D178GoneToo == step = 14 => /\ rec[3][1] = NoRec /\ rpath[3][1] = <<>>
+                            /\ rec[3][2].ph = NONE /\ 2 \in pending[3]
+                            /\ ktail[3] = {} /\ sync[3] = 1 /\ prom[3] = 2
+
 ================================================================================

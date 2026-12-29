@@ -353,8 +353,11 @@ VARIABLES
     \* whose batch its later promise fenced (`lost`), each with the record
     \* and path of its row (`back`, `backp`); the ballot whose Sync marker v
     \* has written and not yet durable, or -1; and what a batch behind that
-    \* marker wrote again as the table held it ("d178" in FixesOff).
-    \* @type: Int -> {lost: Set(Int), back: Int -> {ph: Int, deps: Set(Int), bal: Int}, backp: Int -> Seq(Int), mark: Int, late: Set(Int)};
+    \* marker wrote again as the table held it ("d178" in FixesOff). A crash
+    \* that loses the marker loses what was written behind it, the new
+    \* records too (`behind`, kept only while a restart is left; Astra on
+    \* #485).
+    \* @type: Int -> {lost: Set(Int), back: Int -> {ph: Int, deps: Set(Int), bal: Int}, backp: Int -> Seq(Int), mark: Int, late: Set(Int), behind: Set(Int)};
     mark,
     \* Env's "reads" (part 7): one current read at the leader read barrier
     \* (`reads.rs`, task-d50): its stage, ballot and leader, its index (the
@@ -435,9 +438,9 @@ WindowSealed(v) ==
     \/ \E d \in Cmds : Unacked(v, d) /\ unack[v][d].aw
     \/ Len(exec[v]) > cwin[v].xpos
 
-\* @type: {lost: Set(Int), back: Int -> {ph: Int, deps: Set(Int), bal: Int}, backp: Int -> Seq(Int), mark: Int, late: Set(Int)};
+\* @type: {lost: Set(Int), back: Int -> {ph: Int, deps: Set(Int), bal: Int}, backp: Int -> Seq(Int), mark: Int, late: Set(Int), behind: Set(Int)};
 NoMark == [lost |-> {}, back |-> [c \in Cmds |-> NoRec], backp |-> [c \in Cmds |-> <<>>],
-           mark |-> -1, late |-> {}]
+           mark |-> -1, late |-> {}, behind |-> {}]
 \* While its marker is in flight a voter only takes payloads in: it installs
 \* and activates nothing (task-d20, task-d85), and what it sends for a
 \* later promise waits for the marker's batch, which is ahead (FIFO).
@@ -857,8 +860,10 @@ PreAccept(v, b, c) ==
     \* written as that marker leaves it (`durability::as_written`,
     \* task-d178), so the marker's own demotion says it all; before
     \* ("d178" in FixesOff), as the table had it.
-    /\ mark' = IF MarkerDone(v) \/ Fix("d178") THEN mark
-               ELSE [mark EXCEPT ![v].late = @ \cup (Named(v, ktail[v] \ {c}) \cap mark[v].lost)]
+    /\ mark' = IF MarkerDone(v) THEN mark
+               ELSE [mark EXCEPT ![v].late = IF Fix("d178") THEN @
+                                             ELSE @ \cup (Named(v, ktail[v] \ {c}) \cap mark[v].lost),
+                                 ![v].behind = IF RowGhosts THEN @ \cup {c} ELSE @]
     /\ UNCHANGED <<exec, row, prom, sync, copyKind, copyDeps, pending, propd, pdeps,
                    pnothing, accepted, bound, kind, edeps, reporters, cut, tail, submitted,
                    restarts, commitLinkRefusals, incompatible,
@@ -1154,6 +1159,8 @@ RestartKeeping(v, k) ==
                                  ELSE IF heldAcc(c) THEN DoneRec(v, c)
                                  \* An entry whose batch was refused has its older row.
                                  ELSE IF c \in mark[v].lost THEN mark[v].back[c]
+                                 \* A record written behind a marker the crash loses.
+                                 ELSE IF c \in mark[v].behind THEN NoRec
                                  ELSE rec[v][c]]
            \* Caught-up rows whose window is durable stay at COMMIT, through
            \* any number of restarts until the execution is durable
@@ -1163,6 +1170,7 @@ RestartKeeping(v, k) ==
                                  ELSE IF Unacked(v, c) /\ ~unack[v][c].win /\ unack[v][c].xpos >= k THEN unack[v][c].p
                                  ELSE IF heldAcc(c) THEN DonePath(v, c)
                                  ELSE IF c \in mark[v].lost THEN mark[v].backp[c]
+                                 ELSE IF c \in mark[v].behind THEN <<>>
                                  ELSE rpath[v][c]]
            still == {c \in rows : \A i \in 1..k : exec[v][i] # c}
            \* The COMMIT record installing a Sync copy's COMMIT entry wrote

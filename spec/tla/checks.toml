@@ -1696,6 +1696,14 @@ config = "witness/d178-on.cfg"
 expect = "violates:NotDone"
 
 [[check]]
+name = "marker-lost"
+set = "pr"
+tool = "tlc"
+module = "Fast"
+config = "witness/marker-lost.cfg"
+expect = "violates:NotDone"
+
+[[check]]
 name = "mexp-d78-on"
 set = "pr"
 tool = "tlc"
