@@ -48,27 +48,33 @@ type EdgeConfig struct {
 
 // NewEdgeArm prepares the arm.
 func NewEdgeArm(cfg EdgeConfig) (*EdgeArm, error) {
-	certificate, err := tls.LoadX509KeyPair(cfg.ClientCertificate, cfg.ClientKey)
+	tlsConf, err := clientTLS(cfg.ClientCertificate, cfg.ClientKey, cfg.ServerCA, cfg.ServerName)
+	if err != nil {
+		return nil, err
+	}
+	return &EdgeArm{endpoint: cfg.Endpoint, tlsConf: tlsConf, deadline: cfg.Deadline}, nil
+}
+
+// clientTLS is a client's side of mutual TLS, read from the files a
+// harness wrote.
+func clientTLS(certificateFile, keyFile, caFile, serverName string) (*tls.Config, error) {
+	certificate, err := tls.LoadX509KeyPair(certificateFile, keyFile)
 	if err != nil {
 		return nil, fmt.Errorf("client identity: %w", err)
 	}
 	roots := x509.NewCertPool()
-	pem, err := os.ReadFile(cfg.ServerCA)
+	pem, err := os.ReadFile(caFile)
 	if err != nil {
-		return nil, fmt.Errorf("edge CA: %w", err)
+		return nil, fmt.Errorf("server CA: %w", err)
 	}
 	if !roots.AppendCertsFromPEM(pem) {
-		return nil, fmt.Errorf("edge CA %s holds no certificate", cfg.ServerCA)
+		return nil, fmt.Errorf("server CA %s holds no certificate", caFile)
 	}
-	return &EdgeArm{
-		endpoint: cfg.Endpoint,
-		tlsConf: &tls.Config{
-			Certificates: []tls.Certificate{certificate},
-			RootCAs:      roots,
-			ServerName:   cfg.ServerName,
-			MinVersion:   tls.VersionTLS13,
-		},
-		deadline: cfg.Deadline,
+	return &tls.Config{
+		Certificates: []tls.Certificate{certificate},
+		RootCAs:      roots,
+		ServerName:   serverName,
+		MinVersion:   tls.VersionTLS13,
 	}, nil
 }
 
