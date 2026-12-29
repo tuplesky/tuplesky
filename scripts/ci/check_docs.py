@@ -36,7 +36,7 @@ from pathlib import Path
 LINK_RE = re.compile(r"(?<!\!)\[([^\]]*)\]\(([^)\s]+)(?:\s+\"[^\"]*\")?\)")
 ANCHOR_RE = re.compile(r"<a\s+id=\"([^\"]+)\"\s*></a>")
 HEADING_RE = re.compile(r"^(#{1,6})\s+(.*?)\s*#*\s*$")
-TASK_ID_RE = re.compile(r"\btask-(?:[a-z]\d{2}|\d{2})\b")
+TASK_ID_RE = re.compile(r"\btask-(?:[a-z]\d{2,3}|\d{2})\b")
 INDEX_ROW_RE = re.compile(
     r"^\|\s*<a id=\"(task-[a-z0-9]+)\"></a>\[(task-[a-z0-9]+)\]\(([^)\s#]+)#(task-[a-z0-9]+)\)"
     r"\s*\|\s*(.*?)\s*\|\s*(.*?)\s*\|\s*$"
@@ -52,6 +52,9 @@ MERMAID_TYPES = (
     "requirementDiagram", "C4Context", "xychart-beta", "block-beta", "sankey-beta",
 )
 RETIRED_TASKS = {"task-s05", "task-s06", "task-s07", "task-s08"}
+# Work that is on main under an identifier whose entry never reached the
+# plan: task-d111's cuts (d) and (e) came in with #221 and #225.
+UNLISTED_TASKS = {"task-d111"}
 SPEC_FILES = ("docs/tuplesky-beta-prs-plan.md", "docs/archive/tuplesky-alpha-prs-plan.md")
 SKIP_DIRS = {".git", "target", "node_modules", ".cargo"}
 
@@ -254,7 +257,7 @@ def check_duplicate_headings(files: list[Path], report: Report) -> None:
 
 
 def check_task_references(files: list[Path], known: set[str], report: Report) -> None:
-    allowed = known | RETIRED_TASKS
+    allowed = known | RETIRED_TASKS | UNLISTED_TASKS
     for path in files:
         for lineno, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
             for task in TASK_ID_RE.findall(line):
