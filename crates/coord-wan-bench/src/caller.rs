@@ -181,7 +181,6 @@ impl Caller {
                     role: PeerRole::Voter,
                     replica: Some(replica),
                     incarnation: Some(ReplicaIncarnation::new(1).expect("one is positive")),
-                    collector_of: None,
                     capabilities: Vec::new(),
                 },
             )

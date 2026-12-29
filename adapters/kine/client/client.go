@@ -34,9 +34,9 @@ var (
 	// token was not accepted, or the answer was not an acknowledgement).
 	ErrBindRejected = errors.New("bind rejected")
 	// ErrBindUnavailable: the frontend can't bind now (its copy of the
-	// policy may be behind the domain's, or the session isn't decided
-	// yet). Nothing refused the token, so it is kept. Bind again, here
-	// later or at another frontend.
+	// policy may be behind the domain's), and said so before it read the
+	// token, so the token is kept. Bind again, here later or at another
+	// frontend.
 	ErrBindUnavailable = errors.New("bind unavailable")
 	// ErrWatchLost: the watch stream or its connection ended without a
 	// close frame; resume from the last complete revision.
@@ -464,7 +464,8 @@ func readHelloAck(ctx context.Context, stream *quic.Stream, lane Lane) error {
 const closeRejected = 2
 
 // reasonBindUnavailable is the close reason of a frontend that can't
-// bind now, and that refuses no token by saying so (#320 follow-up).
+// bind now: it says so before it reads the token, so the answer says
+// nothing about the token (#320 follow-up).
 const reasonBindUnavailable = "bind unavailable"
 
 // bindSession presents the token on its own stream and requires a
