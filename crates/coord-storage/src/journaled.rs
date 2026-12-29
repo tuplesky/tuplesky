@@ -777,6 +777,70 @@ struct Durable {
     record: JournalRecordV1,
 }
 
+/// Durable records waiting for the projection, in journal order, with the
+/// bytes they encode to. The two change together, so the records change
+/// only through the methods here.
+#[derive(Default)]
+struct Owed {
+    records: Vec<Durable>,
+    bytes: usize,
+}
+
+impl Owed {
+    fn push(&mut self, item: Durable) {
+        self.bytes += Self::cost(&item);
+        self.records.push(item);
+    }
+
+    /// Put `records` back in front.
+    fn give_back(&mut self, mut records: Vec<Durable>) {
+        self.bytes += records.iter().map(Self::cost).sum::<usize>();
+        records.append(&mut self.records);
+        self.records = records;
+    }
+
+    /// The first `count` records, taken out.
+    fn take_front(&mut self, count: usize) -> Vec<Durable> {
+        let taken: Vec<Durable> = self.records.drain(..count).collect();
+        self.bytes -= taken.iter().map(Self::cost).sum::<usize>();
+        taken
+    }
+
+    /// Every record, taken out, and their bytes.
+    fn take(&mut self) -> (Vec<Durable>, usize) {
+        let taken = std::mem::take(self);
+        (taken.records, taken.bytes)
+    }
+
+    fn cost(item: &Durable) -> usize {
+        item.record
+            .encoded_len()
+            .expect("counted when the record was sealed or decoded")
+    }
+}
+
+impl From<Vec<Durable>> for Owed {
+    fn from(records: Vec<Durable>) -> Self {
+        let mut owed = Owed::default();
+        owed.give_back(records);
+        owed
+    }
+}
+
+impl std::ops::Deref for Owed {
+    type Target = [Durable];
+    fn deref(&self) -> &[Durable] {
+        &self.records
+    }
+}
+
+/// What a [`Materializer`] was lent for one projection commit.
+#[derive(Clone, Copy)]
+struct Lent {
+    records: usize,
+    bytes: usize,
+}
+
 /// One domain: its stream, its accepted durable head, its frontiers and the
 /// durable projection it materializes into.
 struct Domain<E: LocalEngine> {
@@ -806,7 +870,7 @@ struct Domain<E: LocalEngine> {
     /// outcome can be reconciled without re-sealing anything.
     inflight: Vec<Durable>,
     /// Durable records waiting for the projection, in journal order.
-    pending: Vec<Durable>,
+    pending: Owed,
     /// Projection metadata an uncertain materialization would have
     /// produced, how many of the front `pending` records it took, and its
     /// changes to the index by command, published only if it landed
@@ -816,7 +880,7 @@ struct Domain<E: LocalEngine> {
     /// projection with the lent engine (task-d52). They come before
     /// `pending` in journal order, and the job carries them: its outcome
     /// gives them back unless they were committed.
-    lent: Option<usize>,
+    lent: Option<Lent>,
     status: DomainStatus,
     fence: Option<Ballot>,
     /// The projection's last durable commit (task-j06): what a crash
@@ -1757,7 +1821,7 @@ impl<J: JournalEngine, E: LocalEngine> JournaledStore<J, E> {
             queued_bytes: 0,
             queued_since: None,
             inflight: Vec::new(),
-            pending: Vec::new(),
+            pending: Owed::default(),
             pending_meta: None,
             lent: None,
             status: DomainStatus::Ready,
@@ -2075,7 +2139,7 @@ impl<J: JournalEngine, E: LocalEngine> JournaledStore<J, E> {
                 }
             }
             let last = batch.last().expect("nonempty page").record.digest();
-            domain.pending = batch;
+            domain.pending = batch.into();
             domain.pending_meta = None;
             let report = Self::materialize_domain(domain, profile)?;
             if report.materialized == 0 {
@@ -2145,7 +2209,8 @@ impl<J: JournalEngine, E: LocalEngine> JournaledStore<J, E> {
                         barrier: None,
                         record,
                     })
-                    .collect();
+                    .collect::<Vec<_>>()
+                    .into();
                 Self::materialize_domain(state, self.profile)?;
                 Ok(())
             }
@@ -2827,7 +2892,15 @@ impl<J: JournalEngine, E: LocalEngine> JournaledStore<J, E> {
     pub fn unmaterialized(&self, domain: DomainId) -> usize {
         self.domains
             .get(&domain)
-            .map_or(0, |d| d.pending.len() + d.lent.unwrap_or(0))
+            .map_or(0, |d| d.pending.len() + d.lent.map_or(0, |l| l.records))
+    }
+
+    /// The bytes those records encode to: what holding them costs, to
+    /// within the rows built from them.
+    pub fn unmaterialized_bytes(&self, domain: DomainId) -> usize {
+        self.domains
+            .get(&domain)
+            .map_or(0, |d| d.pending.bytes + d.lent.map_or(0, |l| l.bytes))
     }
 
     /// Validate and queue one transition. Nothing is journaled here: the
@@ -3901,7 +3974,7 @@ impl<J: JournalEngine, E: LocalEngine> JournaledStore<J, E> {
                     // pipelined store journaled more behind them while it
                     // ran, and those are still owed.
                     let taken = taken.min(state.pending.len());
-                    let applied: Vec<Durable> = state.pending.drain(..taken).collect();
+                    let applied = state.pending.take_front(taken);
                     if state.pending.is_empty() {
                         state.held_since = None;
                     }
@@ -4097,7 +4170,7 @@ impl<J: JournalEngine, E: LocalEngine> JournaledStore<J, E> {
                 "a projection commit while the engine is lent",
             ));
         };
-        let pending = std::mem::take(&mut state.pending);
+        let (pending, _) = state.pending.take();
         // The batch ends with this commit, whatever its outcome: one that
         // did not land is planned again from the cursors it left.
         let maintenance = std::mem::take(&mut state.maintenance);
@@ -4124,12 +4197,12 @@ impl<J: JournalEngine, E: LocalEngine> JournaledStore<J, E> {
         ) {
             Ok(commit) => commit,
             Err(e) => {
-                state.pending = pending;
+                state.pending.give_back(pending);
                 return Err(e);
             }
         };
         let Some(commit) = commit else {
-            state.pending = pending;
+            state.pending.give_back(pending);
             let what = failure.expect("failure set");
             return Err(state.quarantine(what));
         };
@@ -4169,12 +4242,12 @@ impl<J: JournalEngine, E: LocalEngine> JournaledStore<J, E> {
                 // The journal record stays authoritative: the projection
                 // simply has not caught up, so the records are held and
                 // applied again rather than reported as a failed batch.
-                state.pending = pending;
+                state.pending.give_back(pending);
                 state.status = DomainStatus::MaterializationDeferred;
             }
             Err(CommitFailure::Indeterminate(_)) => {
                 let taken = pending.len();
-                state.pending = pending;
+                state.pending.give_back(pending);
                 state.pending_meta = Some((meta, taken, held.unwrap_or_default()));
                 state.status = DomainStatus::MaterializationUncertain;
                 report.indeterminate = true;
@@ -4578,8 +4651,11 @@ impl<J: JournalEngine, E: LocalEngine> JournaledStore<J, E> {
                 ask: spent_ask,
                 held_since: state.held_since.take(),
             });
-            let records = std::mem::take(&mut state.pending);
-            state.lent = Some(records.len());
+            let (records, bytes) = state.pending.take();
+            state.lent = Some(Lent {
+                records: records.len(),
+                bytes,
+            });
             let maintenance = std::mem::take(&mut state.maintenance);
             state.maintenance_lent = !maintenance.is_empty();
             materializer.submit(MaterializeJob {
@@ -4624,6 +4700,31 @@ impl<J: JournalEngine, E: LocalEngine> JournaledStore<J, E> {
             self.deferred_uncertain |= report.indeterminate;
         }
         Ok(())
+    }
+
+    /// Wait for the one commit the materializer has out, if any, and take
+    /// it back. Nothing else is waited for: an append out stays out, and
+    /// what was journaled meanwhile is lent by the next hand-off.
+    pub fn finish_commit(&mut self) -> Result<FlushReport, JournaledError> {
+        let mut report = FlushReport::default();
+        report.events.append(&mut self.deferred_events);
+        report.indeterminate |= std::mem::take(&mut self.deferred_uncertain);
+        let done = self.materializer.as_mut().and_then(|m| m.take());
+        let taken = done.map_or(Ok(FlushReport::default()), |done| {
+            take_back(&mut self.domains, done)
+        });
+        match taken {
+            Ok(taken) => {
+                report.absorb(taken);
+                self.cost.charge(&report);
+                Ok(report)
+            }
+            Err(e) => {
+                self.deferred_events.append(&mut report.events);
+                self.deferred_uncertain |= report.indeterminate;
+                Err(e)
+            }
+        }
     }
 
     /// Wait for every commit the materializer has out and take each back
@@ -4720,7 +4821,7 @@ fn take_back<E: LocalEngine>(
     let MaterializeDone {
         domain,
         engine,
-        mut records,
+        records,
         outcome,
         durable,
     } = done;
@@ -4733,10 +4834,9 @@ fn take_back<E: LocalEngine>(
     // The records go back in front of what was journaled meanwhile,
     // unless the projection conclusively took them.
     let spent = state.lent_spent.take();
-    let give_back = |state: &mut Domain<E>, records: &mut Vec<Durable>| {
+    let give_back = |state: &mut Domain<E>, records: Vec<Durable>| {
         let taken = records.len();
-        records.append(&mut state.pending);
-        state.pending = std::mem::take(records);
+        state.pending.give_back(records);
         // Not committed, so what the lend spent is put back (#238
         // review): the records' wait from when they were first held, and
         // the ask, unless a later one, which reaches further, stands.
@@ -4776,7 +4876,7 @@ fn take_back<E: LocalEngine>(
             }
         }
         Outcome::NotCommitted => {
-            give_back(state, &mut records);
+            give_back(state, records);
             // A journal append in doubt meanwhile keeps its own status:
             // it is what has to be reconciled first.
             if state.status == DomainStatus::Ready {
@@ -4784,7 +4884,7 @@ fn take_back<E: LocalEngine>(
             }
         }
         Outcome::Indeterminate(meta, delta) => {
-            let taken = give_back(state, &mut records);
+            let taken = give_back(state, records);
             if !matches!(
                 state.status,
                 DomainStatus::Ready | DomainStatus::MaterializationDeferred
@@ -4797,11 +4897,11 @@ fn take_back<E: LocalEngine>(
             report.indeterminate = true;
         }
         Outcome::Refused(what) => {
-            give_back(state, &mut records);
+            give_back(state, records);
             return Err(state.quarantine(what));
         }
         Outcome::Failed(e) => {
-            give_back(state, &mut records);
+            give_back(state, records);
             return Err(e);
         }
     }

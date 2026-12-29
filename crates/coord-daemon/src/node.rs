@@ -1281,10 +1281,19 @@ const GROUP_COMMANDS: usize = 32;
 const GROUP_QUEUE_ROOM: usize = 128;
 
 /// Durable records a pipelined store may owe its projection before
-/// execution waits for the materializer (task-d52): one full journal group.
-/// Past it the learner is held, not dropped: the domain thread drains the
-/// commit out, and the next group is planned over what it committed.
-const PIPELINE_RECORDS: usize = 256;
+/// execution waits for the materializer (task-d52). Past it the learner is
+/// held, not dropped: the domain thread waits for the commit out, and the
+/// next group is planned over what it committed.
+///
+/// It bounds memory, and is not meant to bind while the projection keeps
+/// up, because the domain thread serves nobody while it waits. So it is
+/// many commits (`projection_commit_records` is 128): a durable commit on a
+/// slow disk can take a tenth of a second, and a voter journals about three
+/// records a command meanwhile.
+const PIPELINE_RECORDS: usize = 4096;
+
+/// The bytes of those records, for commands with large values.
+const PIPELINE_BYTES: usize = 32 << 20;
 
 impl<P: Persistence> Node<P> {
     /// A node over `machine` and `applier`, publishing to `frontend`.
@@ -3702,7 +3711,8 @@ impl<P: Persistence> Node<P> {
     /// store as each command executed. Everything else it led to is held
     /// until the projection has committed through it ([`Node::settle`]). Execution
     /// goes on meanwhile, planning over the groups in flight. Past
-    /// `PIPELINE_RECORDS` owed it waits for them.
+    /// `PIPELINE_RECORDS` or `PIPELINE_BYTES` owed it waits for the commit
+    /// out.
     fn close_group(
         &mut self,
         held: &mut Vec<Effect>,
@@ -3749,10 +3759,28 @@ impl<P: Persistence> Node<P> {
         };
         out.absorb(self.release_through_settled(ballot)?);
         out.absorb(self.release_journaled(ballot)?);
-        if self.applier.store().unmaterialized() > PIPELINE_RECORDS {
-            out.absorb(self.drain(ballot)?);
+        while self.projection_behind() {
+            let owed = self.applier.store().unmaterialized();
+            let applier = &mut self.applier;
+            let through = Self::measured(self.recorder.as_deref(), Stage::Materialization, || {
+                applier.await_commit()
+            })
+            .map_err(Self::group_error)?;
+            out.absorb(self.release_through(through, ballot)?);
+            // The projection took nothing: it refuses its commits. Every
+            // group is waited for, which fails if they do not materialize.
+            if self.applier.store().unmaterialized() >= owed {
+                out.absorb(self.drain(ballot)?);
+                break;
+            }
         }
         Ok(out)
+    }
+
+    /// Whether the projection is owed more than execution goes on over.
+    fn projection_behind(&self) -> bool {
+        let store = self.applier.store();
+        store.unmaterialized() > PIPELINE_RECORDS || store.unmaterialized_bytes() > PIPELINE_BYTES
     }
 
     /// Take back what a pipelined store's materializer has committed and
