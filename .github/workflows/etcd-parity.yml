@@ -81,8 +81,11 @@ jobs:
           tar -xzf "$RUNNER_TEMP/etcd.tgz" -C "$RUNNER_TEMP/etcd" --strip-components=1
       - name: The runner's CPUs and the disk under the state
         run: |
-          lscpu | head -n 25
-          python3 scripts/ci/disk_probe.py "$RUNNER_TEMP"
+          scripts/ci/disk_barrier.sh
+          test "$(findmnt -no TARGET -T "$RUNNER_TEMP")" = "$(findmnt -no TARGET -T /var/lib/docker)"
+          mkdir "$RUNNER_TEMP/etcd-parity"
+          lscpu -e=CPU,CORE,SOCKET | tee "$RUNNER_TEMP/etcd-parity/topology.txt"
+          python3 scripts/ci/disk_probe.py "$RUNNER_TEMP" | tee "$RUNNER_TEMP/etcd-parity/disk-probe.txt"
       - name: Compare
         env:
           PAIRS: ${{ inputs.pairs || '1' }}
@@ -96,10 +99,15 @@ jobs:
             --etcd-bin "$RUNNER_TEMP/etcd" --state "$RUNNER_TEMP/etcd-parity-state" \
             --pairs "$PAIRS" --seconds "$SECONDS_A_RUN" --callers "$CALLERS" \
             --loads "$LOADS" --profile "$PROFILE" --runtime "$VOTER_RUNTIME"
-      - name: Keep the readings and the servers' logs
+      - name: Keep the readings and the mount evidence
         if: always()
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: light-${{ matrix.callers }}
-          path: ${{ runner.temp }}/etcd-parity
+          path: |
+            ${{ runner.temp }}/etcd-parity/*.txt
+            ${{ runner.temp }}/etcd-parity/*.json
+            ${{ runner.temp }}/etcd-parity/bench/
+            ${{ runner.temp }}/etcd-parity/runs/
+            ${{ runner.temp }}/etcd-parity/summary.md
           if-no-files-found: warn
