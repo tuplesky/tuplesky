@@ -26,6 +26,14 @@ for it.
   is the longest a record waits when no write comes and nothing asks for
   it.
 
+## After alpha.2: a connection attempt no longer goes unanswered now and then
+
+With a few hundred connections open, one attempt in several thousand got no
+answer and failed after 5 s with `Rejected(Timeout)`. The voter had asked the
+caller to come back under a connection ID that another connection already
+held, because only 24 bits of an ID were random. All 64 are now. Nothing to
+configure, and voters of either version work with callers of the other.
+
 ## After alpha.2: a journal sync that costs one device write
 
 A journal file's blocks were allocated and never written until an append

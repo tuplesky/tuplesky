@@ -1202,6 +1202,51 @@ async fn a_caller_that_answers_the_retry_binds_as_before() {
     assert_eq!(t.peer_traffic().retries, 1);
 }
 
+/// Every Retry names a connection ID of its own. quinn looks at no other
+/// connection's when it names one, and an attempt that comes back under
+/// an ID in use is never answered: 24 random bits, quinn's default,
+/// repeated about twelve of these 20,000.
+#[tokio::test(flavor = "multi_thread")]
+async fn no_two_retries_name_the_same_connection_id() {
+    const ATTEMPTS: usize = 20_000;
+    let f = fixture(&[PeerRole::Voter]);
+    let t = acceptor(&f, limits());
+    let to = t.local_addr().unwrap();
+    // One Initial, sent again and again: a Retry holds no state, so each
+    // gets one of its own.
+    let mut buf = Vec::new();
+    let (_, mut conn) = quinn_proto::Endpoint::new(
+        Arc::new(quinn_proto::EndpointConfig::default()),
+        None,
+        false,
+        None,
+    )
+    .connect(Instant::now(), client_config(&f, None), to, &f.ids[0].name)
+    .unwrap();
+    let initial = conn
+        .poll_transmit(Instant::now(), 1, &mut buf)
+        .expect("an Initial to send")
+        .size;
+    let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let mut named = std::collections::HashSet::new();
+    let mut answer = [0u8; 2048];
+    for _ in 0..ATTEMPTS {
+        socket.send_to(&buf[..initial], to).await.unwrap();
+        let len = timeout(Duration::from_secs(5), socket.recv(&mut answer))
+            .await
+            .expect("a Retry")
+            .unwrap();
+        // A long header of type 3 (RFC 9000 section 17.2.5): the first
+        // byte, the version, then each ID after its length.
+        assert_eq!(answer[0] & 0xb0, 0xb0, "not a Retry");
+        let source = 6 + usize::from(answer[5]);
+        let id = &answer[source + 1..source + 1 + usize::from(answer[source])];
+        assert!(id.len() == 8 && source + 9 < len);
+        assert!(named.insert(id.to_vec()), "an ID named twice");
+    }
+    assert_eq!(t.peer_traffic().retries, ATTEMPTS as u64);
+}
+
 /// One address holds at most its share of the unbound places; the
 /// others stay free for other addresses and certificate holders, and a
 /// place it gives back can be taken again (#390).
