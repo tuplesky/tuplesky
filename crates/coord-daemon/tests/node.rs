@@ -1056,6 +1056,59 @@ fn lowering_in_groups_a_group_that_would_overfill_the_queue_in_bytes_is_lowered_
     );
 }
 
+/// A queue filled by executions' records held for the next acceptance's
+/// group sends them when that acceptance finds no room, rather than refuse
+/// it, which would stop the voter.
+#[test]
+fn a_queue_filled_by_held_executions_makes_room_for_an_acceptance() {
+    let boot = BootId([12; 16]);
+    let limits = JournalLimits {
+        max_queued_bytes_per_domain: 24 * 1024,
+        ..JournalLimits::default()
+    };
+    let mut node = journaled_lone_leader_within(boot, limits);
+    let (materializer, commits) = coord_storage::ManualMaterializer::new();
+    let (appender, appends) = coord_storage::ManualAppender::new();
+    let store = node.applier_mut().store_mut().store_mut();
+    store.pipeline(Box::new(materializer)).unwrap();
+    store.pipeline_journal(Box::new(appender)).unwrap();
+    store.hold_appends(coord_storage::AppendHold {
+        records: std::num::NonZeroU32::new(8).unwrap(),
+        wait: std::time::Duration::from_secs(3600),
+    });
+    node.set_release_at_execution(true);
+    node.on_event(
+        Event::Boot {
+            boot_id: boot,
+            incarnation: inc(),
+        },
+        &ballot(),
+    )
+    .expect("boot");
+    node.lower_in_groups();
+    let admit = |node: &mut Node<JournaledDomain<ModelJournal, ModelEngine>>, sequence, bytes| {
+        node.on_event(
+            Event::Admitted(admitted_putting(sequence, vec![7; bytes])),
+            &ballot(),
+        )
+    };
+    admit(&mut node, 1, 9 * 1024).expect("admitted");
+    for _ in 0..8 {
+        if node.executed == 1 {
+            break;
+        }
+        node.flush(&ballot()).expect("flushed");
+        while appends.run() || commits.run() {
+            node.flush(&ballot()).expect("taken back");
+        }
+        node.stage(&ballot()).expect("staged");
+        node.finish(&ballot()).expect("handed off");
+    }
+    assert_eq!(node.executed, 1);
+    assert_eq!(node.applier().store().queued(), 1, "its record is held");
+    admit(&mut node, 2, 18 * 1024).expect("the held record made room");
+}
+
 /// Lowering in groups, a proposal goes to the voters only once the flush
 /// has made its own record journal-durable (task-d47).
 ///

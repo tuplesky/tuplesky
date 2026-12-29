@@ -3453,6 +3453,9 @@ impl<P: Persistence> Node<P> {
                 if self.applier.store().appending() {
                     self.lower_once(next, Lowering::Await)?;
                 }
+                // Executions' records held for the next acceptance's
+                // group are what takes the room.
+                self.applier.store_mut().request_append();
                 self.lower_once(next, Lowering::Journal)?;
             } else {
                 self.lower_once(next, Lowering::Lower)?;
