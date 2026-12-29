@@ -8944,9 +8944,11 @@ thread journals a group and goes on executing while the group commits.
     rather than being refused (`Frontier::begin_commit`).
   - A commit that fails leaves the gate where it was, and the reader is
     refused as before.
-- **The bound.** Past 256 durable records owed to the projection, the
-  domain thread waits for the commit out (`PIPELINE_RECORDS`). The
-  learner is held there, not dropped.
+- **The bound.** Past 4,096 durable records or 32 MiB owed to the
+  projection, the domain thread waits for the commit out
+  (`PIPELINE_RECORDS`, `PIPELINE_BYTES`). The learner is held there, not
+  dropped. It was 256 records, and waited for everything owed; with
+  commits held for 128 records that bound was met whenever one took long.
 - **What stays on the domain thread.**
   - Execution itself: planning, admission and the retry layer. Only
     the commit moved. It was the part with the syncs, and in the

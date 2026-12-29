@@ -117,6 +117,11 @@ pub trait Persistence {
     /// because a durable journal record is never a failed batch.
     fn unmaterialized(&self) -> usize;
 
+    /// The bytes those records encode to. Zero where nothing is owed.
+    fn unmaterialized_bytes(&self) -> usize {
+        0
+    }
+
     /// Whether an application batch may be submitted while the one before
     /// it is still waiting to materialize (task-d47): whether
     /// [`Persistence::application_base`] already counts what is queued.
@@ -215,6 +220,13 @@ pub trait Persistence {
     /// Where nothing is pipelined this is [`Persistence::lower`].
     fn hand_off(&mut self) -> Result<Lowered, EngineError> {
         self.lower()
+    }
+
+    /// Wait for the one projection commit out, if any, and take it back,
+    /// without waiting for an append or for what is not lent yet. Nothing
+    /// is out where nothing is pipelined.
+    fn finish_commit(&mut self) -> Result<Lowered, EngineError> {
+        Ok(Lowered::default())
     }
 
     /// Wait for every projection commit out and take it back (task-d52).
@@ -612,6 +624,10 @@ impl<J: coord_journal_api::JournalEngine, E: coord_store_api::engine::LocalEngin
         self.store.unmaterialized(self.domain)
     }
 
+    fn unmaterialized_bytes(&self) -> usize {
+        self.store.unmaterialized_bytes(self.domain)
+    }
+
     fn has_room(&self, batch: &PersistBatch) -> bool {
         self.store.has_room(self.domain, batch)
     }
@@ -711,6 +727,13 @@ impl<J: coord_journal_api::JournalEngine, E: coord_store_api::engine::LocalEngin
     fn hand_off(&mut self) -> Result<Lowered, EngineError> {
         self.store
             .hand_off()
+            .map(lowered_from_journal)
+            .map_err(engine)
+    }
+
+    fn finish_commit(&mut self) -> Result<Lowered, EngineError> {
+        self.store
+            .finish_commit()
             .map(lowered_from_journal)
             .map_err(engine)
     }

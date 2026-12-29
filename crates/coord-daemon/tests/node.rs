@@ -1192,6 +1192,78 @@ fn releases_in(frames: &[Vec<u8>]) -> usize {
         .count()
 }
 
+/// A projection commit that takes as long as hundreds of commands holds
+/// none of them: they execute, are journaled and answered over what the
+/// projection is owed, and the domain thread waits for nothing.
+#[test]
+fn pipelined_execution_goes_on_while_one_projection_commit_takes_hundreds_of_commands() {
+    let mut node = grouped_lone_leader(BootId([31; 16]));
+    let handle = pipeline(&mut node);
+    let base = node.applier().store().materialized_through().unwrap();
+    for from in (1..=300).step_by(3) {
+        let (_, frames) = admit_and_flush(&mut node, from..=from + 2);
+        assert_eq!(releases_in(&frames), 3);
+        assert_eq!(handle.waiting(), 1, "the first commit is still out");
+    }
+    assert!(node.applier().store().unmaterialized() > 512);
+    assert_eq!(
+        node.applier().store().materialized_through().unwrap(),
+        base,
+        "nobody ran the commit"
+    );
+    while handle.run() {
+        node.settle(&ballot()).expect("settled");
+    }
+    assert_eq!(node.applier().store().unmaterialized(), 0);
+    assert_eq!(node.applier().store().unmaterialized_bytes(), 0);
+    assert_eq!(node.awaiting_materialization(), 0);
+}
+
+/// Owed too much, execution waits for the commit out and for no more than
+/// that: what was journaled after it is still owed, within the bound.
+#[test]
+fn pipelined_past_the_bytes_it_may_owe_execution_waits_for_the_commit_out() {
+    const BOUND: usize = 32 << 20;
+    let mut node = grouped_lone_leader(BootId([32; 16]));
+    let handle = pipeline(&mut node);
+    let through = |node: &Node<JournaledDomain<ModelJournal, ModelEngine>>| {
+        node.applier().store().materialized_through().unwrap()
+    };
+    let mut base = through(&node);
+    let mut waited = None;
+    for sequence in 1..=80 {
+        if sequence == 12 {
+            // The commit out from here on carries what the first eleven
+            // commands journaled behind the first.
+            assert!(handle.run());
+            node.settle(&ballot()).expect("settled");
+            base = through(&node);
+        }
+        let value = vec![sequence as u8; 512 << 10];
+        let mut out = node
+            .on_event(
+                Event::Admitted(admitted_putting(sequence, value)),
+                &ballot(),
+            )
+            .expect("admitted");
+        out.absorb(node.flush(&ballot()).expect("flushed"));
+        out.absorb(node.stage(&ballot()).expect("staged"));
+        out.absorb(node.flush(&ballot()).expect("flushed"));
+        out.absorb(node.finish(&ballot()).expect("finished"));
+        let owed = node.applier().store().unmaterialized_bytes();
+        assert!(owed <= BOUND, "{owed} bytes owed after command {sequence}");
+        // Nobody ran a commit, so only a wait can have moved it.
+        if through(&node) > base {
+            waited = Some((sequence, owed));
+            break;
+        }
+    }
+    let (sequence, owed) = waited.expect("eighty commands owe more than the bound");
+    assert!(sequence > 12, "waited after {sequence} commands");
+    assert!(owed > 0, "waited for more than the commit out");
+    assert_eq!(handle.waiting(), 1, "what is still owed was lent at once");
+}
+
 /// Pipelined (task-d52), a group's results go out once the group is in
 /// the journal, before its projection commit comes back (task-d63,
 /// design Section 4.5); its watch revisions wait for the commit, and

@@ -750,6 +750,27 @@ impl<P: Persistence> Applier<P> {
         self.publish_materialized()
     }
 
+    /// Wait for the projection commit out, if any, take it back, and hand
+    /// the materializer what was journaled meanwhile, held for nothing
+    /// larger. For a caller that owes the projection too much to go on: it
+    /// waits for one commit, and not for the journal or for what that
+    /// commit did not carry, as [`Applier::drain`] does.
+    pub fn await_commit(&mut self) -> Result<coord_types::ids::ExecutionPosition, ApplyError> {
+        self.usable()?;
+        if self.store.pipelined() {
+            self.store.request_projection_commit();
+            // One is out from here on, unless the store lends none.
+            let handed = self.store.hand_off()?;
+            self.take_lowered(handed)?;
+            let back = self.store.finish_commit()?;
+            self.take_lowered(back)?;
+            self.store.request_projection_commit();
+            let handed = self.store.hand_off()?;
+            self.take_lowered(handed)?;
+        }
+        self.publish_materialized()
+    }
+
     /// Wait until every group handed off has materialized (task-d52):
     /// the projection commit out is waited for, and what was journaled
     /// meanwhile is committed after it.
