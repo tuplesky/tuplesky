@@ -436,7 +436,8 @@ def main():
     for round_ in range(a.rounds):
         for step in range(len(names)):
             name = names[(round_ + step) % len(names)]
-            slug = re.sub(r"[^\w.-]+", "_", name)
+            # A side of many settings has a name longer than a file may.
+            slug = f"{names.index(name) + 1}-" + re.sub(r"[^\w.-]+", "_", name)[:80]
             try:
                 r = one(a, round_ + 1, name, sides[name], a.out / f"{round_ + 1}-{slug}", a.state)
             except ClientFailed as e:
