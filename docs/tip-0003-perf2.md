@@ -9,7 +9,7 @@
 
 **The proposal.** From a chosen ballot on, a domain keeps one log. A position in it is durable and means the same in every ballot. Voters acknowledge how far they hold the leader's log, not each command. Recovery takes the longest log at the newest ballot.
 
-**Why.** Without a protocol change we reach 0.7 times etcd on writes only at 120 callers, the milestone's hardest load. In a throwaway build, deciding by frame took that to 1.0 to 1.26 times, with p99 and memory at or under etcd's ([Section 2](#2-what-was-measured)).
+**Why.** Without a protocol change, milestone 2's performance branch reaches 0.7 times etcd on writes only at 120 callers, the milestone's hardest load. In a throwaway build, deciding by frame took that to 1.0 to 1.26 times, with p99 and memory at or under etcd's ([Section 2](#2-what-was-measured)).
 
 **What is new against Section 10.** That plan kept the per-command recovery rules and put frames beside them. This design replaces them. A voter's dependency path is already the digest of a linear history, since a domain has one conflict key. Once positions are durable, the dependency graph adds nothing that the log does not say. So:
 - recovery is one rule in place of the source rule, the possible-fast rule and their three orders;
@@ -22,7 +22,7 @@
 
 ## 2. What was measured
 
-From [the milestone 2 notes](tip-0003-m2-notes.md). **B2:** followers take the leader's frame whole. **B3:** the leader proposes by frame too. Both builds leave out recovery, catch-up and re-sends, so they are upper bounds.
+From [the milestone 2 notes](tip-0003-m2-notes.md). **B2:** followers take the leader's frame whole. **B3:** the leader proposes by frame too. Both builds leave out recovery, catch-up and re-sends, so they are upper bounds. **Today's branch** is `claude/youthful-hawking-ewpc68`, milestone 2's performance work, which is not merged.
 
 | Against etcd with TLS | today's branch | B2 | B3 |
 |---|---|---|---|
