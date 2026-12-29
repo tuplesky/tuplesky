@@ -1909,6 +1909,7 @@ impl Sim {
     fn handle(&mut self, i: u8, effects: Vec<Effect>) {
         #[cfg(debug_assertions)]
         self.check_premises(i);
+        self.count_selection(i);
         for e in effects {
             match e {
                 Effect::Persist(batch) => {
@@ -2638,6 +2639,13 @@ impl Sim {
                         ));
                     }
                 }
+                // Its budget covers the selection it won with, which may have
+                // been made, bound and won since the budgets were last
+                // checked (Astra on #487).
+                assert!(
+                    sync_entries(&decision) <= self.sync_entries[usize::from(i)],
+                    "node {i} won with a selection its budget did not count"
+                );
                 self.stats.nothing_selected += u32::try_from(fresh).unwrap_or(u32::MAX);
                 self.stats.nothing_marked +=
                     u32::try_from(fresh.saturating_sub(decision.nothing.len() as u64))
@@ -4166,6 +4174,30 @@ impl Sim {
             || payload_rows(storage).iter().any(|(c, _)| c == command)
     }
 
+    /// Count the selection that a step of node `i` leaves as a Sync it is
+    /// given. One that waits for a payload is made again when more reports
+    /// come (`Campaign::made`), and what the new one adds counts too (row
+    /// 19's seed 491). Asked at every step: the last one can be made, bound
+    /// and won before the budgets are next checked (Astra on #487).
+    fn count_selection(&mut self, i: u8) {
+        let i = usize::from(i);
+        let Some(Role::Follower(f)) = &self.nodes[i].role else {
+            return;
+        };
+        let Some(d) = f.campaign_state().and_then(|c| c.decision()) else {
+            return;
+        };
+        let size = sync_size(d);
+        let counted = self.selection_counted[i]
+            .filter(|(b, _)| *b == d.ballot)
+            .map_or(0, |(_, size)| size);
+        if size > counted {
+            self.selection_counted[i] = Some((d.ballot, size));
+            self.sync_work[i] += size - counted;
+        }
+        self.sync_entries[i] = self.sync_entries[i].max(sync_entries(d));
+    }
+
     /// Node `i` was given the Sync `d`: its table may hold that many
     /// commands past the capacity.
     fn given_sync(&mut self, i: u8, d: &SyncDecision) {
@@ -5055,20 +5087,7 @@ impl Sim {
                 // (task-d26). A candidate's own selection is installed as
                 // one. What a replica carries into a Sync it was given,
                 // the commits it holds that the Sync leaves out (task-d80),
-                // is installed with it. A selection waiting for a payload is
-                // made again when more reports come (`Campaign::made`), and
-                // what the new one adds counts too (row 19's seed 491).
-                if let Some(d) = f.campaign_state().and_then(|c| c.decision()) {
-                    let size = sync_size(d);
-                    let last = &mut self.selection_counted[usize::from(i)];
-                    let counted = last.filter(|(b, _)| *b == d.ballot).map_or(0, |(_, s)| s);
-                    if size > counted {
-                        *last = Some((d.ballot, size));
-                        self.sync_work[usize::from(i)] += size - counted;
-                    }
-                    let most = &mut self.sync_entries[usize::from(i)];
-                    *most = (*most).max(sync_entries(d));
-                }
+                // is installed with it (`count_selection`).
                 let work = self.sync_work[usize::from(i)] + f.sync_carried();
                 let examinations = f.sync_examinations();
                 if examinations > 4 * work {
@@ -8085,6 +8104,18 @@ fn a_selection_made_again_is_held_to_the_premises_too() {
         replaced > at_timer,
         "none was made again as a report arrived"
     );
+}
+
+/// A selection made again as the last report arrives can bind and win before
+/// the budgets are next checked: the winner's budget covers it all the same,
+/// which `Sim::convert` asserts of every win (Astra on #487).
+#[test]
+fn a_selection_that_wins_at_once_is_counted() {
+    let knobs = Knobs {
+        decide_nothing: Some(true),
+        ..row_knobs(2)
+    };
+    run_knobs(5, knobs, 56, None).unwrap();
 }
 
 /// A leader's proposal can be durable before its acceptance (task-d89): only
