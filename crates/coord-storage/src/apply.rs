@@ -754,21 +754,27 @@ impl<P: Persistence> Applier<P> {
     /// the materializer what was journaled meanwhile, held for nothing
     /// larger. For a caller that owes the projection too much to go on: it
     /// waits for one commit, and not for the journal or for what that
-    /// commit did not carry, as [`Applier::drain`] does.
-    pub fn await_commit(&mut self) -> Result<coord_types::ids::ExecutionPosition, ApplyError> {
+    /// commit did not carry, as [`Applier::drain`] does. Returned with the
+    /// position is how many records the projection took: with none, asking
+    /// again gets no further.
+    pub fn await_commit(
+        &mut self,
+    ) -> Result<(coord_types::ids::ExecutionPosition, usize), ApplyError> {
         self.usable()?;
+        let mut taken = 0;
         if self.store.pipelined() {
             self.store.request_projection_commit();
             // One is out from here on, unless the store lends none.
             let handed = self.store.hand_off()?;
             self.take_lowered(handed)?;
-            let back = self.store.finish_commit()?;
+            let (back, records) = self.store.finish_commit()?;
+            taken = records;
             self.take_lowered(back)?;
             self.store.request_projection_commit();
             let handed = self.store.hand_off()?;
             self.take_lowered(handed)?;
         }
-        self.publish_materialized()
+        Ok((self.publish_materialized()?, taken))
     }
 
     /// Wait until every group handed off has materialized (task-d52):
