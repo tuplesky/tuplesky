@@ -11700,8 +11700,8 @@ are puts alone:
 | 40 ms round trip | mixed, 120 | 1.28x (1.28 to 1.30) | 1.30x (1.30 to 1.30) | 86, 83, 84 |
 | 40 ms round trip | writes, 120 | 0.95x (0.94 to 0.97) | 0.99x (0.98 to 0.99) | 89, 84, 84 |
 
-A voter's memory in these short runs is 42 to 70 MiB, against 71 to 129
-for alpha.2 and 49 to 62 for etcd. The p99 of the runner's disk is mostly
+A voter's memory in these rows is 42 to 70 MiB (medians), against 78 to
+129 for alpha.2 and 53 to 62 for etcd. The p99 of the runner's disk is mostly
 that of the two 9V74 runners, whose disk stalled every side.
 
 **What is left is CPU,** 441 to 535 µs an operation against 289 to 330 for
