@@ -976,6 +976,51 @@ async fn next_attempt(
     .await
 }
 
+/// When this voter asks for a durable projection commit: twice in the
+/// interval that bounds one (task-j06), and at its own turn among the
+/// voters.
+///
+/// A durable commit writes seconds of pages, and this voter's journal waits
+/// beside it. Voters that start together would all make theirs at once,
+/// and a write would find no quorum clear of one; on turns spread over the
+/// half interval, one voter is at it at a time. The turns are the wall
+/// clock's, which the voters share well enough, whenever each started. A
+/// clock that is wrong costs only the spread.
+struct DurableTurns {
+    half: std::time::Duration,
+    next: std::time::Instant,
+}
+
+impl DurableTurns {
+    /// The `at`th of `of` turns, `clock` after the epoch at `now`.
+    fn new(
+        every: std::time::Duration,
+        (at, of): (u32, u32),
+        clock: std::time::Duration,
+        now: std::time::Instant,
+    ) -> Self {
+        let half = (every / 2).max(std::time::Duration::from_nanos(1));
+        let period = half.as_nanos();
+        let turn = period * u128::from(at) / u128::from(of.max(1));
+        let wait = (turn + period - clock.as_nanos() % period) % period;
+        DurableTurns {
+            half,
+            next: now + std::time::Duration::from_nanos(u64::try_from(wait).unwrap_or(0)),
+        }
+    }
+
+    /// Whether a turn has come by `now`. The next is a later one of this
+    /// voter's, however late this was taken.
+    fn take(&mut self, now: std::time::Instant) -> bool {
+        let Some(late) = now.checked_duration_since(self.next) else {
+            return false;
+        };
+        let missed = late.as_nanos() / self.half.as_nanos();
+        self.next += self.half * u32::try_from(missed + 1).unwrap_or(u32::MAX);
+        true
+    }
+}
+
 /// One domain running in this process: the voter that writes its store,
 /// and the frontend in front of it.
 ///
@@ -988,10 +1033,9 @@ pub struct Domain<P: Persistence> {
     frontend: Frontend,
     /// This node's own recovery baseline, where it keeps one.
     housekeeping: Option<Housekeeping>,
-    /// How long a working projection commit may wait for a durable one
-    /// under the replay-backed profile, and when one was last asked for
-    /// (task-j06). `None` under the strict profile.
-    durable_projection: Option<(std::time::Duration, std::time::Instant)>,
+    /// When a durable projection commit is next asked for under the
+    /// replay-backed profile (task-j06). `None` under the strict profile.
+    durable_projection: Option<DurableTurns>,
     /// The GC driver (task-d114, design Section 17.5.1).
     gc: coord_storage::compaction::GcDriver,
     /// The other voters, where this process votes. `None` for a process
@@ -2711,9 +2755,18 @@ impl<P: Persistence + LocalBaseline> Domain<P> {
 
     /// Ask for a durable projection commit at least every `every` under
     /// the replay-backed profile (task-j06): the time bound beside the
-    /// store's own count of commits and records.
-    pub fn with_durable_projection_every(mut self, every: std::time::Duration) -> Self {
-        self.durable_projection = Some((every, std::time::Instant::now()));
+    /// store's own count of commits and records. This voter asks at the
+    /// `turn.0`th of `turn.1` turns ([`DurableTurns`]).
+    pub fn with_durable_projection_every(
+        mut self,
+        every: std::time::Duration,
+        turn: (u32, u32),
+    ) -> Self {
+        let clock = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default();
+        let turns = DurableTurns::new(every, turn, clock, std::time::Instant::now());
+        self.durable_projection = Some(turns);
         self
     }
 
@@ -4030,8 +4083,9 @@ impl<P: Persistence + LocalBaseline> Domain<P> {
         // (task-j06).
         let durable_projection = self
             .durable_projection
+            .as_ref()
             .filter(|_| self.backing.applier().store().projection_volatile())
-            .map(|(every, last)| last + every / 2);
+            .map(|turns| turns.next);
         // A held projection commit goes out at its bound on a quiet
         // domain too, and nothing arrives to say it is due (task-d86).
         let held_commit = self.backing.applier().store().projection_commit_due();
@@ -4681,19 +4735,17 @@ impl<P: Persistence + LocalBaseline> Domain<P> {
         // idle, and the projection is made durable here -- one empty
         // durable commit on a thread with nothing else to do. Either way
         // a working commit is durable within the interval.
-        if let Some((every, last)) = &mut self.durable_projection {
-            let now = std::time::Instant::now();
-            if now.duration_since(*last) >= *every / 2 {
-                *last = now;
-                let store = self.backing.applier_mut().store_mut();
-                // A failure is said and left, as at the stop: the journal
-                // holds every record, and the next commit says whether
-                // the engine can still commit at all.
-                if let Err(e) = store.sync_idle_projections() {
-                    eprintln!("the idle projection could not be made durable: {e}");
-                }
-                store.request_durable_projection();
+        if let Some(turns) = &mut self.durable_projection
+            && turns.take(std::time::Instant::now())
+        {
+            let store = self.backing.applier_mut().store_mut();
+            // A failure is said and left, as at the stop: the journal
+            // holds every record, and the next commit says whether
+            // the engine can still commit at all.
+            if let Err(e) = store.sync_idle_projections() {
+                eprintln!("the idle projection could not be made durable: {e}");
             }
+            store.request_durable_projection();
         }
         self.collect();
         let Some(mut housekeeping) = self.housekeeping.take() else {
@@ -8602,6 +8654,45 @@ fn linked_voter(identity: &coord_transport::BoundIdentity) -> Option<ReplicaId> 
 
 #[cfg(test)]
 mod tests {
+    /// Five voters that start within a moment of each other take turns a
+    /// fifth of the half interval apart, whatever the wall clock says, and
+    /// each keeps its own through a turn it was late for (task-j06).
+    #[test]
+    fn voters_take_turns_at_a_durable_projection() {
+        use std::time::{Duration, Instant};
+        let every = Duration::from_secs(2);
+        let started = Instant::now();
+        for clock in [0, 1, 199, 200, 999_999, 1_767_000_123_456] {
+            let mut offsets: Vec<u64> = (0..5)
+                .map(|at| {
+                    // Started 7 ms apart, as their clocks also say.
+                    let after = Duration::from_millis(7 * u64::from(at));
+                    let clock = Duration::from_millis(clock) + after;
+                    let mut turns =
+                        super::DurableTurns::new(every, (at, 5), clock, started + after);
+                    let first = turns.next;
+                    let wait = first - (started + after);
+                    assert!(wait < every / 2, "the first turn is past the bound's half");
+                    assert!(!turns.take(first - Duration::from_nanos(1)));
+                    assert!(turns.take(first));
+                    assert_eq!(turns.next, first + every / 2);
+                    // Late by two and a half turns: one is taken, and the
+                    // next is this voter's own again.
+                    assert!(turns.take(first + every / 2 * 7 / 2));
+                    assert_eq!(turns.next, first + every / 2 * 4);
+                    u64::try_from((clock + wait).as_millis() % 1000).unwrap()
+                })
+                .collect();
+            offsets.sort_unstable();
+            assert_eq!(offsets, [0, 200, 400, 600, 800]);
+        }
+        // The least a configuration allows, and a process that is no voter.
+        let mut least =
+            super::DurableTurns::new(Duration::from_millis(1), (0, 0), Duration::ZERO, started);
+        assert!(least.take(started));
+        assert_eq!(least.next, started + Duration::from_micros(500));
+    }
+
     /// A progress report is read only from the collector beside the voter
     /// it names, at that voter's current generation (task-d172, #476
     /// review): not from a connection whose certificate names no node, nor
