@@ -1121,4 +1121,57 @@ D178Row == Done => rec[3][2].ph = ACC /\ ktail[3] = {2}
 D178Carried == D178Alike \o << St("PreAccept", 3, 2, 1), St("Restart", 3, 0, 0) >>
 D178Both == Done => rec[3][2].ph = ACC /\ rec[3][1].ph = PRE /\ rec[3][1].deps = {2}
 
+\* b2's selection from nodes 1, 2 and 4 meets no record of 2, which node 3's
+\* report names, so its marker releases it. 1's payload names 2 while the
+\* marker is in flight. Before task-d178 ("d178" in FixesOff) its batch
+\* carried 2's row, which outlived the release: node 3 then reports b1's
+\* acceptance as b2's.
+\* @type: Seq({a: Str, v: Int, w: Int, b: Int, c: Int, q: Set(Int)});
+D178Release ==
+    SubSeq(D178, 1, 3) \o SubSeq(D178, 5, 13)
+D178Released == Done => /\ sync[3] = 2 /\ rec[3][2] = NoRec /\ rpath[3][2] = <<>>
+                        /\ rec[3][1].ph = PRE /\ 2 \notin pending[3]
+
+\* Node 3 pre-accepted 2 at b0 under b1's dependencies: that row stands for
+\* the entry whose batch was refused (`row_current` leaves the phase out),
+\* so 1's payload doesn't write 2 again, and a crash gives the
+\* pre-acceptance back.
+\* @type: Seq({a: Str, v: Int, w: Int, b: Int, c: Int, q: Set(Int)});
+D178Current ==
+    << St("Propose", 0, 0, 2),
+       St("Accept", 0, 0, 2),
+       St("PreAccept", 3, 0, 2),
+       Camp(1, 1, {0, 1, 3}),
+       St("Marker", 3, 1, 0),
+       St("Install", 3, 1, 0),
+       Camp(2, 2, {0, 1, 2}),
+       St("Report", 3, 2, 0),
+       St("Refused", 3, 0, 2),
+       St("PreAccept", 3, 1, 1),
+       St("Restart", 3, 0, 0) >>
+D178Stands == Done => /\ rec[3][2].ph = PRE /\ 2 \in pending[3]
+                      /\ rec[3][1].ph = PRE /\ rec[3][1].deps = {2}
+
+\* b1 decides 2 at nodes 0, 1 and 2, and node 3 learns it over an entry
+\* whose batch was refused. A commit writes no row, so a crash before 2
+\* executes leaves only the entry.
+\* @type: Seq({a: Str, v: Int, w: Int, b: Int, c: Int, q: Set(Int)});
+D178Commit ==
+    << St("Propose", 0, 0, 2),
+       St("Accept", 0, 0, 2),
+       Camp(1, 1, {0, 1, 3}),
+       St("Report", 2, 1, 0),
+       St("Marker", 1, 1, 0), St("Install", 1, 1, 0), St("InstallEntry", 1, 0, 2),
+       St("Marker", 0, 1, 0), St("Install", 0, 1, 0), St("InstallEntry", 0, 0, 2),
+       St("Marker", 2, 1, 0), St("Install", 2, 1, 0), St("InstallEntry", 2, 0, 2),
+       St("Marker", 3, 1, 0), St("Install", 3, 1, 0),
+       Camp(2, 2, {0, 1, 2}),
+       St("Report", 3, 2, 0),
+       St("Refused", 3, 0, 2),
+       St("Marker", 3, 2, 0),
+       St("Commit", 3, 1, 2),
+       St("Restart", 3, 0, 0) >>
+D178Uncommitted == Done => rec[3][2] = NoRec /\ 2 \in pending[3]
+D178Learned == step = 21 => rec[3][2].ph = COM /\ mark[3].mark = 2
+
 ================================================================================

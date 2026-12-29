@@ -1728,6 +1728,38 @@ config = "witness/marker-carried.cfg"
 expect = "violates:NotDone"
 
 [[check]]
+name = "marker-released-off"
+set = "pr"
+tool = "tlc"
+module = "Fast"
+config = "witness/marker-released-off.cfg"
+expect = "violates:D178Released"
+
+[[check]]
+name = "marker-released"
+set = "pr"
+tool = "tlc"
+module = "Fast"
+config = "witness/marker-released.cfg"
+expect = "violates:NotDone"
+
+[[check]]
+name = "marker-settled"
+set = "pr"
+tool = "tlc"
+module = "Fast"
+config = "witness/marker-settled.cfg"
+expect = "violates:NotDone"
+
+[[check]]
+name = "marker-commit"
+set = "pr"
+tool = "tlc"
+module = "Fast"
+config = "witness/marker-commit.cfg"
+expect = "violates:NotDone"
+
+[[check]]
 name = "mexp-d78-on"
 set = "pr"
 tool = "tlc"
