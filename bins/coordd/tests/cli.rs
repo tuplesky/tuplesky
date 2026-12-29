@@ -9418,6 +9418,13 @@ async fn the_last_recovered_voter_takes_the_lead_and_every_state_digest_agrees()
         put(n, format!("k{n}").as_bytes(), b"while it was down").await;
     }
     running.push(start(&cluster.configs[2]));
+    // Its loop says so, and the admin socket the digest is asked over is
+    // open before the loop runs; its listeners open earlier than either.
+    assert!(
+        running[2].waits_to_say("voters submittable="),
+        "{}",
+        running[2].said()
+    );
     let caught_up = agreed_digest(&dir, 60).await;
     assert_ne!(before, caught_up);
 
