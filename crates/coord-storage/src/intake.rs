@@ -980,15 +980,17 @@ impl<'a> Assigner<'a> {
         let rows = std::mem::take(self.rows_mut(command));
         let dependencies = rows.iter().filter(|row| row.tag == DEPENDENCY_TAG);
         let proposals = rows.iter().filter(|row| row.tag == PROPOSAL_TAG);
-        let mut out: Vec<StoreUpdate> = dependencies
-            .clone()
-            .chain(proposals)
-            .map(|row| StoreUpdate {
-                collection: protocol,
-                key: intake_key(row.epoch_bytes(), row.tag, row.order(), command),
-                value: None,
-            })
-            .collect();
+        let mut out = Vec::with_capacity(rows.len() + 4);
+        out.extend(
+            dependencies
+                .clone()
+                .chain(proposals)
+                .map(|row| StoreUpdate {
+                    collection: protocol,
+                    key: intake_key(row.epoch_bytes(), row.tag, row.order(), command),
+                    value: None,
+                }),
+        );
         // The decided record is the latest epoch's dependency row: read
         // for its bytes, from the latest down past any row not there.
         for row in dependencies.rev() {

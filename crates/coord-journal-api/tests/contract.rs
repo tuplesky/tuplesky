@@ -173,6 +173,39 @@ fn a_pointer_naming_an_older_image_format_still_decodes() {
 }
 
 #[test]
+fn shared_sealing_preserves_the_chain_wire_bytes_and_rejections() {
+    use std::sync::Arc;
+
+    let predecessor = genesis().digest();
+    for body in [protocol(), application()] {
+        let shared = Arc::new(body.clone());
+        for n in [1, 2, 127, 128, 16_384] {
+            let expected = seal(seq(n), predecessor, body.clone());
+            let actual =
+                JournalRecordV1::seal_shared(origin(), seq(n), predecessor, Arc::clone(&shared));
+            assert_eq!(actual, expected);
+            if let Ok(record) = actual {
+                assert!(std::ptr::eq(record.body(), shared.as_ref()));
+                let bytes = record.encode().unwrap();
+                assert_eq!(bytes.len(), record.encoded_len().unwrap());
+                assert_eq!(JournalRecordV1::decode(&bytes).unwrap(), record);
+            }
+        }
+    }
+    let mut invalid = update(1);
+    invalid.key = vec![0; MAX_RECORD_KEY_BYTES + 1];
+    let body = RecordBody::ProtocolTransition {
+        context: context(),
+        updates: vec![invalid],
+    };
+    let err = seal(seq(2), predecessor, body.clone()).unwrap_err();
+    assert_eq!(
+        JournalRecordV1::seal_shared(origin(), seq(2), predecessor, Arc::new(body)),
+        Err(err)
+    );
+}
+
+#[test]
 fn chained_records_verify_and_round_trip_exactly() {
     let records = stream();
     let mut expect = RecordExpectation::genesis(origin());

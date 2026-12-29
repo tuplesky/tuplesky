@@ -237,10 +237,10 @@ pub struct MetricsConfig {
 
 /// The process's async runtime (task-d91).
 ///
-/// coordd's network, timers and serve loop run on tokio's multi-thread
-/// runtime; the domain loop and the store workers are threads of their
-/// own and are not counted here. Set, it is the count, whatever
-/// `TOKIO_WORKER_THREADS` says. Unset, tokio chooses: that variable's
+/// With one requested worker, the calling thread polls the domain,
+/// network and timers together. Otherwise the domain and Tokio workers
+/// run on separate threads. Store workers are independent in either case.
+/// An explicit count overrides `TOKIO_WORKER_THREADS`. Unset, Tokio uses that
 /// count where it is set, as the Jepsen job sets it, and otherwise a
 /// worker a core. On one host with every voter sharing its cores that runs
 /// several workers a core: in task-d91's local pair one worker a voter

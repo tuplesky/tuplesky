@@ -153,7 +153,6 @@ async fn read_frame_inner(
     admit: Option<Admit>,
 ) -> Result<(Frame, Option<BytesPermit>), FrameError> {
     let mut reader = FrameReader::new();
-    let mut buf = vec![0u8; CHUNK];
     let mut held = None;
     let mut admitted = admit.is_none();
     loop {
@@ -184,7 +183,7 @@ async fn read_frame_inner(
                 // Nothing may follow: the reader must be empty and the
                 // stream must end.
                 reader.finish().map_err(|_| FrameError::Trailing)?;
-                match recv.read(&mut buf).await {
+                match recv.read_chunk(1, true).await {
                     Ok(None) => {}
                     Ok(Some(_)) => return Err(FrameError::Trailing),
                     Err(e) => return Err(FrameError::Stream(e.to_string())),
@@ -192,8 +191,10 @@ async fn read_frame_inner(
             }
             return Ok((frame, held));
         }
-        match recv.read(&mut buf[..want]).await {
-            Ok(Some(n)) => reader.push(&buf[..n]).map_err(FrameError::Wire)?,
+        // The stream already owns a contiguous chunk. Bound it by exactly
+        // the same remaining header or admitted body budget as above.
+        match recv.read_chunk(want, true).await {
+            Ok(Some(chunk)) => reader.push(&chunk.bytes).map_err(FrameError::Wire)?,
             Ok(None) => return Err(FrameError::Truncated),
             Err(e) => return Err(FrameError::Stream(e.to_string())),
         }

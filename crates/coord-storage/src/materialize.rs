@@ -27,7 +27,7 @@ pub fn plan_to_batch(
     plan: &ApplyPlan,
     binding: Option<&RetryBinding>,
 ) -> Result<PersistBatch, EngineError> {
-    let mut updates = Vec::new();
+    let mut updates = Vec::with_capacity(8);
     if let Some(binding) = binding {
         let response = postcard::to_allocvec(&plan.response).map_err(|_| {
             EngineError::new(

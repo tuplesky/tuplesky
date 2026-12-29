@@ -1512,12 +1512,22 @@ fn main() -> ExitCode {
     // on the address it reported.
     let api_socket = listeners.take_api();
     let peer_socket = listeners.take_peer();
-    // The runtime's worker count is the configuration's if it sets one,
-    // and tokio's (a worker a core) otherwise (task-d91).
-    let mut builder = tokio::runtime::Builder::new_multi_thread();
-    if let Some(workers) = config.runtime.worker_threads {
-        builder.worker_threads(workers.get());
-    }
+    // On a single worker, poll the network and the domain on the
+    // calling thread. The journal and materializer keep their own threads.
+    // An explicit configuration still takes precedence over Tokio's env.
+    let single = match config.runtime.worker_threads {
+        Some(n) => n.get() == 1,
+        None => std::env::var("TOKIO_WORKER_THREADS").as_deref() == Ok("1"),
+    };
+    let mut builder = if single {
+        tokio::runtime::Builder::new_current_thread()
+    } else {
+        let mut builder = tokio::runtime::Builder::new_multi_thread();
+        if let Some(workers) = config.runtime.worker_threads {
+            builder.worker_threads(workers.get());
+        }
+        builder
+    };
     let runtime = match builder.enable_all().build() {
         Ok(r) => r,
         Err(e) => {

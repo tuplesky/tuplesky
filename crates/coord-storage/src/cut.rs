@@ -67,6 +67,15 @@ impl CutOverlay {
         }
     }
 
+    /// The caller owns these pending application rows. Insert the same
+    /// keys in the same order as extend, moving the buffers into the cut.
+    pub(crate) fn extend_owned(&mut self, updates: Vec<StoreUpdate>) {
+        for update in updates {
+            self.rows
+                .insert((update.collection, update.key), update.value);
+        }
+    }
+
     /// Apply the updates of the record at `seq` in order, each under the
     /// key materialization will write it at: the assignment `assigner`
     /// makes over the index at `base`'s stamp, with this overlay's own
@@ -584,6 +593,24 @@ mod tests {
             }
         }
         out
+    }
+
+    #[test]
+    fn owned_rows_and_borrowed_rows_apply_tombstones_in_the_same_order() {
+        let mut borrowed = CutOverlay::new();
+        let mut owned = CutOverlay::new();
+        for batch in [
+            vec![update(b"a", Some(b"first")), update(b"b", None)],
+            vec![
+                update(b"b", Some(b"second")),
+                update(b"a", None),
+                update(b"b", Some(b"last")),
+            ],
+        ] {
+            borrowed.extend(&batch);
+            owned.extend_owned(batch);
+            assert_eq!(borrowed, owned);
+        }
     }
 
     #[test]

@@ -395,12 +395,12 @@ struct RecordWireV1 {
 /// order, so the same bytes, encoded without copying the body (task-d60).
 #[derive(Serialize)]
 #[serde(rename = "RecordWireV1")]
-struct RecordWireRefV1<'a> {
+struct RecordWireRefV1<'a, B = RecordBody> {
     format: u16,
     origin: &'a RecordOrigin,
     seq: LocalJournalSeq,
     predecessor: Digest32,
-    body: &'a RecordBody,
+    body: &'a B,
     digest: Digest32,
 }
 
@@ -629,7 +629,9 @@ fn check_body(
 }
 
 fn encode_body(body: &RecordBody) -> Result<Vec<u8>, RecordError> {
-    postcard::to_allocvec(body).map_err(|_| RecordError::TooLarge)
+    let mut buf = Vec::with_capacity(768);
+    postcard::serialize_with_flavor(body, Append(&mut buf)).map_err(|_| RecordError::TooLarge)?;
+    Ok(buf)
 }
 
 impl JournalRecordV1 {
@@ -644,35 +646,62 @@ impl JournalRecordV1 {
     /// reader's fixtures: the records of a format its successor writes,
     /// such as [`JOURNAL_RECORD_FORMAT_GROUPS`].
     pub fn seal_as(format: u16, draft: RecordDraft) -> Result<Self, RecordError> {
+        Self::seal_body(
+            format,
+            draft.origin,
+            draft.seq,
+            draft.predecessor,
+            Arc::new(draft.body),
+        )
+    }
+
+    /// Seal a queued, immutable body without copying its updates. Sequence,
+    /// chain and body validation are identical to sealing an owned draft.
+    pub fn seal_shared(
+        origin: RecordOrigin,
+        seq: LocalJournalSeq,
+        predecessor: Digest32,
+        body: Arc<RecordBody>,
+    ) -> Result<Self, RecordError> {
+        Self::seal_body(JOURNAL_RECORD_FORMAT_V1, origin, seq, predecessor, body)
+    }
+
+    fn seal_body(
+        format: u16,
+        origin: RecordOrigin,
+        seq: LocalJournalSeq,
+        predecessor: Digest32,
+        body: Arc<RecordBody>,
+    ) -> Result<Self, RecordError> {
         if !readable(format) {
             return Err(RecordError::UnsupportedFormat { found: format });
         }
-        check_body(
-            format,
-            &draft.origin,
-            draft.seq,
-            &draft.predecessor,
-            &draft.body,
-        )?;
-        let body_bytes = encode_body(&draft.body)?;
-        let digest = digest_of(
-            format,
-            &draft.origin,
-            draft.seq,
-            &draft.predecessor,
-            &body_bytes,
-        );
+        check_body(format, &origin, seq, &predecessor, &body)?;
+        let body_bytes = encode_body(&body)?;
+        let digest = digest_of(format, &origin, seq, &predecessor, &body_bytes);
         let mut record = JournalRecordV1 {
             format,
-            origin: draft.origin,
-            seq: draft.seq,
-            predecessor: draft.predecessor,
-            body: Arc::new(draft.body),
+            origin,
+            seq,
+            predecessor,
+            body,
             digest,
             encoded_len: 0,
         };
-        record.encoded_len = postcard::experimental::serialized_size(&record.wire())
+        // Postcard concatenates the fields and encodes () as zero bytes.
+        // Count the very same wire layout with an empty body, then add
+        // the bytes just encoded for the digest. Keep the full count as
+        // a cross-check in debug builds.
+        let overhead = postcard::experimental::serialized_size(&record.wire_with(&()))
             .map_err(|_| RecordError::TooLarge)?;
+        record.encoded_len = body_bytes
+            .len()
+            .checked_add(overhead)
+            .ok_or(RecordError::TooLarge)?;
+        debug_assert_eq!(
+            postcard::experimental::serialized_size(&record.wire()),
+            Ok(record.encoded_len)
+        );
         if record.encoded_len > MAX_RECORD_BYTES {
             return Err(RecordError::TooLarge);
         }
@@ -788,12 +817,16 @@ impl JournalRecordV1 {
     }
 
     fn wire(&self) -> RecordWireRefV1<'_> {
+        self.wire_with(self.body())
+    }
+
+    fn wire_with<'a, B>(&'a self, body: &'a B) -> RecordWireRefV1<'a, B> {
         RecordWireRefV1 {
             format: self.format,
             origin: &self.origin,
             seq: self.seq,
             predecessor: self.predecessor,
-            body: &self.body,
+            body,
             digest: self.digest,
         }
     }
