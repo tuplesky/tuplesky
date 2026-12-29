@@ -502,8 +502,9 @@ pub struct JournalConfig {
     #[serde(default = "projection_durable_commits")]
     pub projection_durable_commits: u32,
     /// Under [`JOURNAL_REPLAY_PROFILE`], journal records at most applied
-    /// by working commits between durable ones: what a crash makes the
-    /// next start replay.
+    /// by working commits between durable ones. A crash makes the next
+    /// start replay them, and with them what the projection was still owed:
+    /// 4,096 records or 32 MiB at most.
     #[serde(default = "projection_durable_records")]
     pub projection_durable_records: u32,
     /// Under [`JOURNAL_REPLAY_PROFILE`], milliseconds at most a working

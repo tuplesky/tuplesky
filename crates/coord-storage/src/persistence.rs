@@ -223,10 +223,11 @@ pub trait Persistence {
     }
 
     /// Wait for the one projection commit out, if any, and take it back,
-    /// without waiting for an append or for what is not lent yet. Nothing
+    /// without waiting for an append or for what is not lent yet. Also how
+    /// many records the projection took: none if it refused them. Nothing
     /// is out where nothing is pipelined.
-    fn finish_commit(&mut self) -> Result<Lowered, EngineError> {
-        Ok(Lowered::default())
+    fn finish_commit(&mut self) -> Result<(Lowered, usize), EngineError> {
+        Ok((Lowered::default(), 0))
     }
 
     /// Wait for every projection commit out and take it back (task-d52).
@@ -731,11 +732,10 @@ impl<J: coord_journal_api::JournalEngine, E: coord_store_api::engine::LocalEngin
             .map_err(engine)
     }
 
-    fn finish_commit(&mut self) -> Result<Lowered, EngineError> {
-        self.store
-            .finish_commit()
-            .map(lowered_from_journal)
-            .map_err(engine)
+    fn finish_commit(&mut self) -> Result<(Lowered, usize), EngineError> {
+        let report = self.store.finish_commit().map_err(engine)?;
+        let taken = report.materialized;
+        Ok((lowered_from_journal(report), taken))
     }
 
     fn drain(&mut self) -> Result<Lowered, EngineError> {

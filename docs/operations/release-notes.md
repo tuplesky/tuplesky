@@ -55,8 +55,8 @@ written.
 - **Where syncs are slow and the load is mostly writes,**
   `projection_durable_ms = 500` in `[journal]` gave 120 writers about 6%
   more on top. The default stays 100: on faster disks 500 raised p99 by 4 to
-  13%. After a crash the voter then replays up to 500 ms of its journal, and
-  still at most 4,096 records.
+  13%. After a crash the voter then replays up to 500 ms of its journal,
+  about 8,000 records at most.
 
 ## After alpha.2: more writes share a journal sync under load
 

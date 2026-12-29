@@ -3219,16 +3219,16 @@ impl<P: Persistence> Node<P> {
         out.absorb(self.release_through_settled(ballot)?);
         out.absorb(self.release_journaled(ballot)?);
         while self.projection_behind() {
-            let owed = self.applier.store().unmaterialized();
             let applier = &mut self.applier;
-            let through = Self::measured(self.recorder.as_deref(), Stage::Materialization, || {
-                applier.await_commit()
-            })
-            .map_err(Self::group_error)?;
+            let (through, taken) =
+                Self::measured(self.recorder.as_deref(), Stage::Materialization, || {
+                    applier.await_commit()
+                })
+                .map_err(Self::group_error)?;
             out.absorb(self.release_through(through, ballot)?);
-            // The projection took nothing: it refuses its commits. Every
-            // group is waited for, which fails if they do not materialize.
-            if self.applier.store().unmaterialized() >= owed {
+            // The projection refuses its commits. Every group is waited
+            // for, which fails if they do not materialize.
+            if taken == 0 {
                 out.absorb(self.drain(ballot)?);
                 break;
             }
