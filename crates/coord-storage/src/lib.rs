@@ -96,44 +96,76 @@
 //!   only after the durable commit.
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
+#![cfg_attr(verus_keep_ghost, feature(proc_macro_hygiene))]
+
+// task-j05 step 7's negative controls each remove a guard so the suite can
+// show it catches the removal. A build without debug assertions refuses
+// them: every build of the workspace's release profile, though not a
+// profile that turns them on.
+#[cfg(all(
+    not(debug_assertions),
+    any(
+        feature = "negative-control-commit-before-journal-sync",
+        feature = "negative-control-reconcile-from-completion",
+        feature = "negative-control-late-completion-after-reconcile",
+        feature = "negative-control-pointer-before-durable-stamp",
+        feature = "negative-control-skip-replay-validation",
+    )
+))]
+compile_error!("negative-control features are for tests only; a release build refuses them");
 
 pub mod apply;
+pub mod authorizations;
 pub mod codecs;
 pub mod compaction;
 pub mod cut;
+pub mod intake;
 pub mod journaled;
+pub mod kv_index;
+pub mod latency;
 pub mod lowering;
 pub mod materialize;
 pub mod persistence;
+pub mod pipeline;
 pub mod policy;
 pub mod protocol;
+pub mod recovery_map;
 pub mod retry;
 pub mod speculate;
 pub mod sync;
+pub mod tails;
 pub mod view;
 pub mod views;
 pub mod watch;
 pub mod worker;
 
-pub use apply::{AppliedOutcomeParts, Applier, ApplyError};
+pub use apply::{AppliedOutcomeParts, Applier, ApplyError, ReadView};
+pub use authorizations::AuthorizationCacheStats;
 pub use compaction::{GcBudget, GcPlan, HoldGuard, RetentionHolds, plan_gc};
 pub use cut::{CutOverlay, RecoveryCut};
 pub use journaled::{
-    CutError, DomainStatus, FlushReport, JournalLimits, JournaledError, JournaledStore, Published,
-    Submission, SubmitRefused, TransitionKind,
+    AppendDone, AppendJob, Appender, AskCause, CutError, DomainStatus, FlushReport, GroupMix,
+    HoldEnds, JournalLimits, JournaledError, JournaledStore, LoweringCost, MaterializeDone,
+    MaterializeJob, Materializer, PublishPhases, PublishThread, Published, Replayed, Submission,
+    SubmitRefused, ThreadClock, ThreadTime, TransitionKind,
 };
 pub use lowering::{GroupDigest, batch_digest};
 pub use materialize::{
-    ApplyOutcome, Pending, Submitted, apply_plan, complete, plan_to_batch, prepare, submit,
+    ApplyOutcome, Pending, Submitted, apply_plan, apply_refused_plan, complete, plan_to_batch,
+    prepare, submit,
 };
-pub use persistence::{JournaledDomain, Lowered, Persistence, Refused};
+pub use persistence::{JournaledDomain, Lowered, Persistence, Refused, StorageCost};
+pub use pipeline::{
+    JobTimes, ManualAppendHandle, ManualAppender, ManualHandle, ManualMaterializer, ThreadAppender,
+    ThreadMaterializer, Waits, Waker,
+};
 pub use retry::{Admission, Resolution, RetryBinding};
 pub use speculate::{Overlay, SpeculationLimits, SpeculationRefused, speculable, speculate};
 pub use view::{GatedReader, GatedView, ViewError};
 pub use views::{
     ActiveLeasePage, StoredEvent, ViewBudget, ViewBuildError, active_leases, active_leases_page,
-    build_authorized_view, build_internal_view, build_read_view, events_at, load_authorization,
-    scan_current_page, stored_events_at,
+    build_authorized_view, build_internal_view, build_read_view, build_view_under, events_at,
+    load_authorization, scan_current_page, stored_events_at,
 };
 pub use watch::{CloseReason, WatchBatch, WatchHub, WatchId, WatchItem, WatchSpec};
 pub use worker::{FlushOutcome, GroupLimits, StoreWorker, SubmitError, WorkerState};

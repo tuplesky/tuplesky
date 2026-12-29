@@ -271,6 +271,48 @@ func TestWatchReplaysResumesAndReportsProgress(t *testing.T) {
 	}
 }
 
+// An API server watches every resource type at once -- k3s opens about
+// seventy watches, more with custom resources -- and its storage edge
+// carries all of them to the domain. Each is served: a watch is not
+// left waiting behind the others for room to open.
+func TestManyWatchesAreServedAtOnce(t *testing.T) {
+	h := load(t)
+	cli := authorized(t, h)
+	ctx := ctxFor(t)
+	root := prefix(t)
+	const watches = 128
+
+	watched, cancel := context.WithCancel(ctx)
+	defer cancel()
+	chans := make([]clientv3.WatchChan, watches)
+	for i := range chans {
+		chans[i] = cli.Watch(watched, fmt.Sprintf("%s%03d/", root, i),
+			clientv3.WithPrefix(), clientv3.WithCreatedNotify())
+	}
+	// Every watch is established before anything is written, so each
+	// event below is live and not replayed.
+	for i, ch := range chans {
+		created := next(t, ch, fmt.Sprintf("watch %d created", i))
+		if !created.Created {
+			t.Fatalf("watch %d: first response is not its creation: %+v", i, created)
+		}
+	}
+	for i := range chans {
+		if _, err := cli.Put(ctx, fmt.Sprintf("%s%03d/k", root, i), "v"); err != nil {
+			t.Fatalf("write %d: %v", i, err)
+		}
+	}
+	for i, ch := range chans {
+		got := next(t, ch, fmt.Sprintf("watch %d event", i))
+		for len(got.Events) == 0 {
+			got = next(t, ch, fmt.Sprintf("watch %d event", i))
+		}
+		if len(got.Events) != 1 || string(got.Events[0].Kv.Key) != fmt.Sprintf("%s%03d/k", root, i) {
+			t.Fatalf("watch %d: %+v", i, got.Events)
+		}
+	}
+}
+
 // Compaction removes history, and a watch that asks for a compacted
 // revision is refused rather than quietly started at the wrong place --
 // the refusal is what makes the API server re-list.

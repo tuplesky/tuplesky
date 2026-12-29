@@ -92,7 +92,18 @@ const BOUNDARY_CONSTRUCTORS: &[(&str, &[&str])] = &[
 ];
 
 /// Crates that must not appear anywhere in the resolved graph.
-const FORBIDDEN: &[&str] = &["openssl", "openssl-sys", "native-tls", "hyper-tls"];
+/// Verus's crates are here because the proofs reach them through Verus
+/// itself (task-d137): a build that needed them would ship proof code.
+const FORBIDDEN: &[&str] = &[
+    "openssl",
+    "openssl-sys",
+    "native-tls",
+    "hyper-tls",
+    "vstd",
+    "verus_builtin",
+    "verus_builtin_macros",
+    "verus_state_machines_macros",
+];
 
 /// Allowed Git sources (repository URL and exact revision).
 const ALLOWED_GIT: &[(&str, &str)] = &[(

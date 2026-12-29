@@ -1,0 +1,233 @@
+# Release tags (#313, steps 4 and 6).
+#
+# Creates an annotated tag, and optionally a GitHub release, from the
+# Actions runner, so nobody pushes a tag by hand. Start it from the
+# Actions tab ("Run workflow") or through the API:
+#
+#   gh api -X POST repos/tuplesky/tuplesky/actions/workflows/release.yml/dispatches \
+#     -f ref=main -f 'inputs[tag]=alpha-rc1' -f 'inputs[commit]=<40-hex sha>' \
+#     -f 'inputs[dry_run]=true'
+#
+# What it accepts:
+#
+# - `alpha-rcN`: a release candidate (#313 step 4). The commit must be on
+#   `main` or on the carry (`CARRY_BRANCH` below).
+# - `vX.Y.Z` or `vX.Y.Z-alpha.N`, `-beta.N`, `-rc.N`: a release (#313
+#   step 6, e.g. `v0.1.0-alpha.1`). The commit must be on `main`.
+#
+# The commit is a full 40-character SHA, never a branch name, so the tag
+# lands on the commit that was tested even if the branch moves meanwhile.
+# An existing tag is never moved or replaced: the run fails instead.
+# `same_tree_as` names an existing tag whose tree the commit must equal.
+# Step 5 asks for exactly that when the release tag goes on the
+# carry→`main` merge commit: `same_tree_as=alpha-rc1` fails the run if
+# `git diff alpha-rc1 <merge commit>` is not empty.
+#
+# `dry_run` runs every check and stops before writing anything. A
+# release's notes are `docs/operations/release-notes.md` at the tagged
+# commit; a draft release is left for the owner to read and publish.
+#
+# The workflow must be on `main` for GitHub to offer it; it is on the
+# carry too, so the carry→`main` merge commit's tree still equals the
+# carry's. A tag made with `GITHUB_TOKEN` starts no other workflow, and
+# none runs on tags today.
+name: release
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Tag to create: alpha-rcN (candidate) or vX.Y.Z[-alpha.N|-beta.N|-rc.N] (release)"
+        required: true
+        type: string
+      commit:
+        description: "Full 40-character SHA of the commit to tag"
+        required: true
+        type: string
+      same_tree_as:
+        description: "Optional existing tag whose tree the commit must equal (e.g. alpha-rc1 for v0.1.0-alpha.1)"
+        required: false
+        type: string
+        default: ""
+      message:
+        description: "Optional first line of the tag message (default: TupleSky <tag>)"
+        required: false
+        type: string
+        default: ""
+      release:
+        description: "GitHub release to create with the tag"
+        required: true
+        type: choice
+        options:
+          - none
+          - draft
+          - publish
+        default: none
+      dry_run:
+        description: "Check everything, create nothing"
+        required: true
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+env:
+  # The alpha candidate's branch (#313). Candidates may be tagged here or
+  # on `main`; releases only on `main`.
+  CARRY_BRANCH: claude/batch-carry-d90-d99
+
+jobs:
+  tag:
+    name: tag ${{ inputs.tag }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Check the tag, the commit and its branch
+        id: check
+        env:
+          TAG: ${{ inputs.tag }}
+          COMMIT: ${{ inputs.commit }}
+          SAME_TREE_AS: ${{ inputs.same_tree_as }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          fail() { echo "::error::$*"; exit 1; }
+
+          if [[ "$TAG" =~ ^alpha-rc[1-9][0-9]*$ ]]; then
+            kind=candidate
+          elif [[ "$TAG" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-(alpha|beta|rc)\.[1-9][0-9]*)?$ ]]; then
+            kind=release
+          else
+            fail "tag '$TAG' is neither alpha-rcN nor vX.Y.Z[-alpha.N|-beta.N|-rc.N]"
+          fi
+          if [[ "$TAG" == *-* ]]; then prerelease=true; else prerelease=false; fi
+
+          [[ "$COMMIT" =~ ^[0-9a-f]{40}$ ]] \
+            || fail "commit must be a full 40-character lowercase SHA, got '$COMMIT'"
+          git cat-file -e "${COMMIT}^{commit}" 2>/dev/null \
+            || fail "commit $COMMIT is not in this repository"
+
+          # The remote is authoritative: a tag that exists is never moved.
+          if gh api "repos/${GITHUB_REPOSITORY}/git/ref/tags/${TAG}" >/dev/null 2>&1; then
+            fail "tag $TAG already exists; tags are never moved or replaced"
+          fi
+
+          on_branch=""
+          if git merge-base --is-ancestor "$COMMIT" origin/main; then
+            on_branch=main
+          elif [[ "$kind" == candidate ]] \
+            && git merge-base --is-ancestor "$COMMIT" "origin/${CARRY_BRANCH}"; then
+            on_branch="$CARRY_BRANCH"
+          fi
+          if [[ -z "$on_branch" ]]; then
+            if [[ "$kind" == release ]]; then
+              fail "release tag $TAG must be on main; $COMMIT is not"
+            fi
+            fail "candidate tag $TAG must be on main or $CARRY_BRANCH; $COMMIT is on neither"
+          fi
+          head=$(git rev-parse "origin/${on_branch}")
+          behind=$(git rev-list --count "${COMMIT}..${head}")
+
+          if [[ -n "$SAME_TREE_AS" ]]; then
+            git rev-parse -q --verify "refs/tags/${SAME_TREE_AS}" >/dev/null \
+              || fail "same_tree_as: tag '$SAME_TREE_AS' does not exist"
+            want=$(git rev-parse "refs/tags/${SAME_TREE_AS}^{tree}")
+            have=$(git rev-parse "${COMMIT}^{tree}")
+            if [[ "$want" != "$have" ]]; then
+              git diff --stat "refs/tags/${SAME_TREE_AS}" "$COMMIT" || true
+              fail "tree of $COMMIT differs from $SAME_TREE_AS (git diff above)"
+            fi
+            echo "Tree equals ${SAME_TREE_AS}'s ($have)."
+          fi
+
+          {
+            echo "kind=$kind"
+            echo "prerelease=$prerelease"
+            echo "branch=$on_branch"
+          } >> "$GITHUB_OUTPUT"
+          {
+            echo "### ${TAG}"
+            echo
+            echo "| | |"
+            echo "|---|---|"
+            echo "| Kind | $kind |"
+            echo "| Commit | \`$COMMIT\` $(git log -1 --format='%s' "$COMMIT" | sed 's/|/\\|/g') |"
+            echo "| On | \`$on_branch\`, $behind commit(s) behind its head \`$head\` |"
+            if [[ -n "$SAME_TREE_AS" ]]; then echo "| Tree | equals \`$SAME_TREE_AS\` |"; fi
+            echo "| Dispatched by | @${GITHUB_ACTOR} |"
+          } >> "$GITHUB_STEP_SUMMARY"
+          echo "OK: $TAG ($kind) on $COMMIT, reachable from $on_branch ($behind behind $head)."
+
+      - name: Create the annotated tag
+        if: ${{ !inputs.dry_run }}
+        env:
+          TAG: ${{ inputs.tag }}
+          COMMIT: ${{ inputs.commit }}
+          SAME_TREE_AS: ${{ inputs.same_tree_as }}
+          MESSAGE: ${{ inputs.message }}
+          BRANCH: ${{ steps.check.outputs.branch }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          run_url="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
+          {
+            echo "${MESSAGE:-TupleSky ${TAG}}"
+            echo
+            echo "Commit: ${COMMIT} (on ${BRANCH})"
+            if [[ -n "$SAME_TREE_AS" ]]; then echo "Tree equals: ${SAME_TREE_AS}"; fi
+            echo "Created by: ${run_url}"
+            echo "Dispatched by: ${GITHUB_ACTOR}"
+          } > "$RUNNER_TEMP/tag-message"
+
+          tag_object=$(gh api "repos/${GITHUB_REPOSITORY}/git/tags" \
+            -f tag="$TAG" -f object="$COMMIT" -f type=commit \
+            -F message=@"$RUNNER_TEMP/tag-message" --jq .sha)
+          # Creating the ref fails (422) if the tag appeared since the check.
+          gh api "repos/${GITHUB_REPOSITORY}/git/refs" \
+            -f ref="refs/tags/${TAG}" -f sha="$tag_object" >/dev/null
+
+          git fetch --no-tags origin "+refs/tags/${TAG}:refs/tags/${TAG}"
+          [[ "$(git cat-file -t "refs/tags/${TAG}")" == tag ]] \
+            || { echo "::error::$TAG is not an annotated tag"; exit 1; }
+          [[ "$(git rev-parse "refs/tags/${TAG}^{commit}")" == "$COMMIT" ]] \
+            || { echo "::error::$TAG does not point at $COMMIT"; exit 1; }
+          git cat-file -p "refs/tags/${TAG}"
+          echo "Tag created: annotated tag object \`$tag_object\`." >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Create the GitHub release
+        if: ${{ !inputs.dry_run && inputs.release != 'none' }}
+        env:
+          TAG: ${{ inputs.tag }}
+          COMMIT: ${{ inputs.commit }}
+          RELEASE: ${{ inputs.release }}
+          PRERELEASE: ${{ steps.check.outputs.prerelease }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          notes="$RUNNER_TEMP/release-notes.md"
+          if ! git show "${COMMIT}:docs/operations/release-notes.md" > "$notes" 2>/dev/null; then
+            echo "TupleSky ${TAG}." > "$notes"
+          fi
+          args=(--repo "$GITHUB_REPOSITORY" --verify-tag --title "TupleSky ${TAG}" --notes-file "$notes")
+          if [[ "$PRERELEASE" == true ]]; then args+=(--prerelease); fi
+          if [[ "$RELEASE" == draft ]]; then args+=(--draft); fi
+          url=$(gh release create "$TAG" "${args[@]}")
+          echo "Release ($RELEASE): $url" >> "$GITHUB_STEP_SUMMARY"
+          echo "$url"
+
+      - name: Dry run
+        if: ${{ inputs.dry_run }}
+        run: |
+          echo "Dry run: every check passed, nothing was created." >> "$GITHUB_STEP_SUMMARY"

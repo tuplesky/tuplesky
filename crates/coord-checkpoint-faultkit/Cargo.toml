@@ -1,0 +1,18 @@
+[package]
+name = "coord-checkpoint-faultkit"
+description = "Fault-injecting in-memory ImageFs with volatile/durable images for checkpoint publication crash qualification (test-only, task-j05 step 4)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[package.metadata.tuplesky]
+# Qualification harness; never linked into production artifacts.
+role = "test-only"
+
+[dependencies]
+coord-checkpoint.workspace = true
+rand_chacha.workspace = true
+rand_core.workspace = true

@@ -66,6 +66,7 @@ fn identity(me: u8) -> ConfigurationIdentity {
         voters: (0..VOTERS).map(r).collect(),
         replica: r(me),
         incarnation: ReplicaIncarnation::new(1).unwrap(),
+        store: coord_types::ids::StoreInstanceId(r(me).0),
         role: ReplicaRole::Voter,
     }
 }
@@ -122,8 +123,16 @@ struct Cluster {
     nodes: Vec<Node>,
     seed: u64,
     /// Nodes whose incoming acknowledgements from other followers are
-    /// dropped. The leader's proposals still reach them.
+    /// dropped, and the commit frontier the leader announces in a step
+    /// (task-d74): only the one its re-send timer announces reaches them.
+    /// Since task-d74 no follower sends another an acknowledgement, so
+    /// this is a follower that missed every prompt frontier, which the
+    /// timer's repairs. The leader's proposals still reach them.
     deaf: Vec<u8>,
+    /// Whether the frontier being routed is the re-send timer's.
+    ticking: bool,
+    /// Acknowledgements one follower sent another.
+    between_followers: usize,
     /// Nodes that receive no proposals at all.
     unproposed: Vec<u8>,
     /// Nodes that are down: they send, receive and do nothing.
@@ -132,16 +141,25 @@ struct Cluster {
     announced: Vec<(u8, u64)>,
     /// Every payload ask sent: (from, commands).
     asks: Vec<(u8, Vec<CommandId>)>,
-    /// The voters' table capacity.
-    capacity: usize,
+    /// Each voter's table capacity.
+    capacity: Vec<usize>,
+    /// The most records each node's table held after a delivery.
+    peak: Vec<usize>,
 }
 
 const SETTLE_STEPS: u32 = 200_000;
 
 impl Cluster {
     fn new(seed: u64, capacity: usize) -> Self {
+        Self::sized(seed, |_| capacity)
+    }
+
+    /// A cluster whose voter `me` has a table of `capacity(me)`.
+    fn sized(seed: u64, capacity: impl Fn(usize) -> usize) -> Self {
         let mut nodes = Vec::new();
+        let capacities: Vec<usize> = (0..VOTERS as usize).map(capacity).collect();
         for me in 0..VOTERS {
+            let capacity = capacities[me as usize];
             let role = if me == 0 {
                 Role::Leader(Leader::new(
                     LeaderConfig {
@@ -180,11 +198,14 @@ impl Cluster {
             nodes,
             seed,
             deaf: Vec::new(),
+            ticking: false,
+            between_followers: 0,
             unproposed: Vec::new(),
             down: Vec::new(),
             announced: Vec::new(),
             asks: Vec::new(),
-            capacity,
+            capacity: capacities,
+            peak: vec![0; VOTERS as usize],
         }
     }
 
@@ -218,9 +239,22 @@ impl Cluster {
                         continue;
                     }
                     let message = ProtocolMessage::decode(&frame).unwrap();
+                    if matches!(
+                        message,
+                        ProtocolMessage::FastAck(_) | ProtocolMessage::SlowAck(_)
+                    ) && i != 0
+                        && dest != 0
+                    {
+                        self.between_followers += 1;
+                    }
                     match &message {
                         ProtocolMessage::FastAck(_) | ProtocolMessage::SlowAck(_)
                             if i != 0 && self.deaf.contains(&dest) =>
+                        {
+                            continue;
+                        }
+                        ProtocolMessage::Committed { .. }
+                            if !self.ticking && self.deaf.contains(&dest) =>
                         {
                             continue;
                         }
@@ -247,11 +281,21 @@ impl Cluster {
 
     fn deliver(&mut self, to: usize, from: ReplicaId, frame: Vec<u8>) {
         let event = Event::Peer(AuthenticatedPeerMessage::new(
-            PeerProvenance::from_transport(from, ReplicaIncarnation::new(1).unwrap(), 1),
+            PeerProvenance::from_transport(
+                from,
+                ReplicaIncarnation::new(1).unwrap(),
+                coord_types::wire_v1::PeerRole::Voter,
+                1,
+            ),
             frame,
         ));
         let effects = self.nodes[to].step(event);
         self.handle(to, effects);
+        let records = match &self.nodes[to].role {
+            Role::Leader(m) => m.table().len(),
+            Role::Follower(m) => m.table().len(),
+        };
+        self.peak[to] = self.peak[to].max(records);
     }
 
     fn settle(&mut self) {
@@ -343,14 +387,16 @@ impl Cluster {
             panic!("r0 leads")
         };
         let effects = l.announce_committed();
+        self.ticking = true;
         self.handle(0, effects);
+        self.ticking = false;
     }
 
     /// Kill node `i` and bring it back at once from its durable rows, as
     /// `coordd` restores a voter: its volatile state is gone, and its
     /// adoptions come back without the ballot's sequence numbers.
     fn restart(&mut self, i: usize) {
-        let capacity = self.capacity;
+        let capacity = self.capacity[i];
         let node = &mut self.nodes[i];
         node.inbox.clear();
         node.storage.crash();
@@ -510,6 +556,27 @@ fn a_follower_that_hears_only_the_leader_executes_what_it_commits() {
     }
 }
 
+/// Every follower learns from the leader's commit frontier, announced
+/// in the step that moves it (task-d74): no re-send timer, and no
+/// acknowledgement from one follower to another.
+#[test]
+fn every_follower_executes_from_the_frontier_announced_in_the_step_that_moves_it() {
+    let mut cluster = Cluster::new(19, 64);
+    let commands: Vec<CommandId> = (1..=12).map(|n| cluster.admit(n)).collect();
+    cluster.settle();
+    for i in 0..VOTERS as usize {
+        assert_eq!(cluster.nodes[i].executed, commands, "node {i}");
+    }
+    assert_eq!(
+        cluster.between_followers, 0,
+        "a follower acknowledged to another"
+    );
+    assert!(
+        (1..VOTERS).all(|f| cluster.announced.iter().any(|(to, _)| *to == f)),
+        "the frontier reached every follower"
+    );
+}
+
 /// Two followers cut off from each other's acknowledgements under a live
 /// leader both execute, and so does everyone else.
 ///
@@ -539,9 +606,15 @@ fn two_followers_cut_from_their_peers_both_execute() {
 /// Its first eight commands are adopted and wait for a commit. Every later
 /// payload is refused as backpressure, and so is every later proposal's
 /// placeholder: those proposals are held with nothing in the table.
+///
+/// The other voters' tables hold the whole run, so the leader still has
+/// every proposal and payload r3 asks for: they are not history yet. Past
+/// its window a command's are dropped (task-d111 item 4 (d)), as a history
+/// sweep dropped them before, and a voter that far behind catches up by
+/// pages (task-d08).
 fn stalled(seed: u64) -> (Cluster, Vec<CommandId>) {
     let capacity = 8;
-    let mut cluster = Cluster::new(seed, capacity);
+    let mut cluster = Cluster::sized(seed, |me| if me == 3 { capacity } else { capacity * 4 });
     cluster.deaf = vec![3];
     let commands: Vec<CommandId> = (1..=(capacity as u64 * 4))
         .map(|n| {
@@ -595,7 +668,10 @@ fn a_follower_whose_table_filled_while_it_could_not_learn_catches_up() {
 fn a_follower_asks_first_for_what_the_leader_committed_in_its_order() {
     let capacity = 32;
     let mut cluster = Cluster::new(19, capacity);
-    let commands: Vec<CommandId> = (1..=capacity as u64)
+    // As many as new admission takes: the capacity less the recovery
+    // reserve (task-d24).
+    let admitted = capacity - capacity / coord_consensus::RECOVERY_RESERVE_PARTS;
+    let commands: Vec<CommandId> = (1..=admitted as u64)
         .map(|n| cluster.admit_to(n, &[0, 1, 2, 4], 9))
         .collect();
     // Only the leader's proposals reach r3, and nothing is settled, so it
@@ -777,14 +853,17 @@ fn a_follower_that_took_a_command_under_other_facts_before_its_proposal_rebinds(
 fn a_command_whose_turn_has_come_is_admitted_before_the_leader_commits_it() {
     let capacity = 8;
     let mut cluster = Cluster::new(53, capacity);
-    let later: Vec<CommandId> = (2..=(capacity as u64 + 1))
+    // A table full for new admission: the capacity less the recovery
+    // reserve (task-d24).
+    let full = capacity - capacity / coord_consensus::RECOVERY_RESERVE_PARTS;
+    let later: Vec<CommandId> = (2..=(full as u64 + 1))
         .map(|n| cluster.admit_to(n, &[2, 3, 4], 9))
         .collect();
     cluster.settle();
     let head = cluster.admit_to(1, &[0, 1], 9);
     cluster.settle_ticking(3);
     // The collector re-offers the later commands to the rest.
-    for n in 2..=(capacity as u64 + 1) {
+    for n in 2..=(full as u64 + 1) {
         cluster.admit_to(n, &[0, 1], 9);
     }
     cluster.settle_ticking(capacity * 2);
@@ -792,6 +871,43 @@ fn a_command_whose_turn_has_come_is_admitted_before_the_leader_commits_it() {
     all.extend(later);
     for i in 0..VOTERS as usize {
         assert_eq!(cluster.nodes[i].executed, all, "node {i}");
+    }
+}
+
+/// The commands whose turn has come take the recovery reserve, and pass
+/// the capacity by one (task-d71, protocol_sim row 3, five voters, seed
+/// 158).
+///
+/// As above, three followers fill their tables with later commands; then
+/// three commands they all depend on, each after the one before, reach
+/// only the leader and r1. Each is admitted once its turn comes, and the
+/// next one's turn comes as soon as it is adopted, before it executes:
+/// let past the capacity each time, the chain of them grew a follower's
+/// table by every one of them.
+#[test]
+fn commands_whose_turn_has_come_stay_within_the_capacity() {
+    let capacity = 8;
+    let mut cluster = Cluster::new(53, capacity);
+    let full = capacity - capacity / coord_consensus::RECOVERY_RESERVE_PARTS;
+    let later: Vec<CommandId> = (4..=(full as u64 + 3))
+        .map(|n| cluster.admit_to(n, &[2, 3, 4], 9))
+        .collect();
+    cluster.settle();
+    let heads: Vec<CommandId> = (1..=3).map(|n| cluster.admit_to(n, &[0, 1], 9)).collect();
+    cluster.settle_ticking(3);
+    for n in 4..=(full as u64 + 3) {
+        cluster.admit_to(n, &[0, 1], 9);
+    }
+    cluster.settle_ticking(capacity * 4);
+    let mut all = heads;
+    all.extend(later);
+    for i in 0..VOTERS as usize {
+        assert_eq!(cluster.nodes[i].executed, all, "node {i}");
+        assert!(
+            cluster.peak[i] <= capacity + 1,
+            "node {i} held {} records, capacity {capacity}",
+            cluster.peak[i]
+        );
     }
 }
 
@@ -878,4 +994,142 @@ fn the_leaders_frontier_stops_at_the_first_command_it_has_not_committed() {
     for i in 0..VOTERS as usize {
         assert_eq!(cluster.nodes[i].executed, all, "node {i}");
     }
+}
+
+/// A proposal a voter has not adopted is re-sent to it once its answer
+/// is due, and then with a gap that doubles up to `RESEND_BACKOFF_CAP`
+/// calls, not on every call (task-d33, task-d49).
+///
+/// r4 receives no proposals and three voters are down, so nothing is
+/// decided and on every call of the re-send r4 lacks all of them.
+/// Re-sent on every call, a voter that is merely behind was sent the
+/// same proposals four times a second, each came back as a duplicate
+/// adoption, and the leader's lane to it filled with them. The first
+/// re-send waits an interval after the proposals went out (task-d49).
+/// Once r4 can hear the leader, the next re-send due reaches it and the
+/// re-sends to it stop.
+#[test]
+fn a_proposal_a_voter_lacks_is_resent_with_a_growing_gap() {
+    let mut cluster = Cluster::new(11, 64);
+    cluster.unproposed = vec![4];
+    cluster.down = vec![1, 2, 3];
+    let commands: Vec<CommandId> = (1..=3).map(|n| cluster.admit(n)).collect();
+    cluster.settle();
+    assert!(
+        commands
+            .iter()
+            .all(|c| cluster.nodes[0].phase_of(c) < Some(Phase::Commit)),
+        "decided without a majority"
+    );
+    let proposals_to_r4 = |effects: &[Effect]| {
+        effects
+            .iter()
+            .filter(|e| {
+                matches!(e, Effect::SendWhenDurable { to, frame, .. }
+                    if to.replica == r(4)
+                        && matches!(ProtocolMessage::decode(frame), Ok(ProtocolMessage::Proposal(_))))
+            })
+            .count()
+    };
+
+    // Which calls send r4 anything, over three cap-lengths of calls.
+    let calls = 3 * coord_consensus::RESEND_BACKOFF_CAP as usize;
+    let mut sent_on = Vec::new();
+    for call in 0..calls {
+        let Role::Leader(l) = &mut cluster.nodes[0].role else {
+            panic!("r0 leads")
+        };
+        let effects = l.resend_unvoted(coord_consensus::RESEND_PER_VOTER);
+        let to_r4 = proposals_to_r4(&effects);
+        if to_r4 > 0 {
+            assert_eq!(to_r4, commands.len(), "call {call} sent only some of them");
+            sent_on.push(call);
+        }
+    }
+    let cap = u64::from(coord_consensus::RESEND_BACKOFF_CAP);
+    let mut expected = Vec::new();
+    // Not on the first call: the proposals went out just before it.
+    let (mut call, mut gap) = (1, 1);
+    while call < calls as u64 {
+        expected.push(call as usize);
+        call += gap;
+        gap = (gap * 2).min(cap);
+    }
+    assert_eq!(sent_on, expected);
+    assert!(
+        sent_on.len() < calls / 2,
+        "re-sent on {} calls of {calls}",
+        sent_on.len()
+    );
+
+    // r4 hears the leader again: the next re-send due is adopted, and
+    // nothing is sent it after that.
+    cluster.unproposed.clear();
+    let mut delivered = false;
+    for _ in 0..coord_consensus::RESEND_BACKOFF_CAP {
+        let Role::Leader(l) = &mut cluster.nodes[0].role else {
+            panic!("r0 leads")
+        };
+        let effects = l.resend_unvoted(coord_consensus::RESEND_PER_VOTER);
+        delivered |= proposals_to_r4(&effects) > 0;
+        cluster.handle(0, effects);
+        cluster.settle();
+    }
+    assert!(delivered, "no re-send came due within the cap");
+    assert!(
+        commands.iter().all(|c| cluster.nodes[4]
+            .phase_of(c)
+            .is_some_and(|p| p >= Phase::Accept)),
+        "r4 did not adopt what was re-sent"
+    );
+    for _ in 0..coord_consensus::RESEND_BACKOFF_CAP {
+        let Role::Leader(l) = &mut cluster.nodes[0].role else {
+            panic!("r0 leads")
+        };
+        let effects = l.resend_unvoted(coord_consensus::RESEND_PER_VOTER);
+        assert_eq!(
+            proposals_to_r4(&effects),
+            0,
+            "a proposal r4 adopted was sent again"
+        );
+    }
+}
+
+/// A restarted voter queues only the restored executions its table has
+/// not forgotten yet (#221 review). Queued whole, the restored history
+/// waited at the front of the forget queue for the first execution after
+/// the restart, which let all but the queue's bound go in one call,
+/// unforgotten as far as the queue knew, and owed them to a sweep.
+#[test]
+fn a_restarted_voter_queues_only_what_it_has_not_forgotten() {
+    let capacity = 8;
+    let mut cluster = Cluster::new(37, capacity);
+    for n in 1..=(capacity as u64 * 16) {
+        cluster.admit(n);
+        cluster.settle();
+    }
+    cluster.settle_ticking(2);
+    assert_eq!(cluster.nodes[1].executed.len(), capacity * 16);
+    cluster.restart(1);
+    let queued = cluster.nodes[1]
+        .follower_mut()
+        .ledger()
+        .forget_queued()
+        .len();
+    assert!(
+        queued <= capacity * 2,
+        "{queued} restored executions queued at a capacity of {capacity}"
+    );
+    for n in 1..=(capacity as u64 * 2) {
+        cluster.admit(1_000 + n);
+        cluster.settle();
+    }
+    cluster.settle_ticking(2);
+    let f = cluster.nodes[1].follower_mut();
+    assert_eq!(f.ledger().forgets_skipped(), 0, "the queue let some go");
+    assert_eq!(f.ledger().owed_sweep(), None);
+    assert_eq!(
+        cluster.nodes[1].executed.len(),
+        cluster.nodes[0].executed.len()
+    );
 }

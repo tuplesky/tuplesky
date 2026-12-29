@@ -14,8 +14,7 @@
 //! [`EstablishedResult`] and only then does the machine emit
 //! `Effect::Established`. A leader reply, or any single response, can
 //! never establish anything here.
-
-use alloc::collections::{BTreeMap, BTreeSet};
+use alloc::collections::BTreeSet;
 use alloc::vec::Vec;
 
 use coord_core::capability::{EstablishError, EstablishedResult, EstablishmentEvidence};
@@ -26,9 +25,23 @@ use serde::{Deserialize, Serialize};
 
 use crate::commands::CommandTable;
 use crate::graph::ClosureProgress;
+use crate::index::CommandMap;
 use crate::phase::{GuardViolation, Phase, guard_execute};
-use crate::vote::{Learned, VoteSet};
+use crate::vote::{LearnedBy, VoteSet};
+#[cfg(verus_keep_ghost)]
+use vstd::prelude::*;
 
+#[cfg(verus_keep_ghost)]
+pub mod proof;
+#[cfg(verus_keep_ghost)]
+use proof::*;
+
+#[cfg(verus_keep_ghost)]
+verus! {
+
+broadcast use laws;
+
+} // verus!
 /// Which learning predicates a replica applies (design Section 18.3:
 /// the slow path is the reference; fast learning is the measured
 /// optimization with the same evidence structures).
@@ -88,6 +101,7 @@ pub enum LearnError {
 /// The learner of one replica: the execution frontier, the learning mode
 /// and which committed commands the fast predicate learned (measurement
 /// evidence carried into the established result).
+#[cfg_attr(verus_keep_ghost, verus_verify)]
 #[derive(Clone, Debug)]
 pub struct Learner {
     executed_through: ExecutionPosition,
@@ -95,14 +109,38 @@ pub struct Learner {
     fast: BTreeSet<CommandId>,
 }
 
+/// What learned the command `votes` are for, by the predicates `mode`
+/// applies.
+#[cfg_attr(verus_keep_ghost, verus_spec(r =>
+    requires votes.inv(),
+    ensures r == learned_in(mode, votes@),
+))]
+fn learned_in_mode(mode: LearningMode, votes: &VoteSet) -> Option<LearnedBy> {
+    match mode {
+        LearningMode::Full => votes.learned_by(),
+        LearningMode::SlowOnly => votes.learned_slow_by(),
+    }
+}
+
+#[cfg_attr(verus_keep_ghost, verus_verify)]
 impl Learner {
     /// A learner whose durable execution frontier is `executed_through`,
     /// with full learning.
+    #[cfg_attr(verus_keep_ghost, verus_spec(r =>
+        ensures
+            r.inv(),
+            r@ == Learning::from(executed_through, LearningMode::Full),
+    ))]
     pub const fn new(executed_through: ExecutionPosition) -> Self {
         Self::with_mode(executed_through, LearningMode::Full)
     }
 
     /// A learner with an explicit learning mode.
+    #[cfg_attr(verus_keep_ghost, verus_spec(r =>
+        ensures
+            r.inv(),
+            r@ == Learning::from(executed_through, mode),
+    ))]
     pub const fn with_mode(executed_through: ExecutionPosition, mode: LearningMode) -> Self {
         Learner {
             executed_through,
@@ -112,63 +150,276 @@ impl Learner {
     }
 
     /// The learning mode.
+    #[cfg_attr(verus_keep_ghost, verus_spec(r => ensures r == self@.mode))]
     pub const fn mode(&self) -> LearningMode {
         self.mode
     }
 
     /// Change the learning mode (a forced slow path for comparison runs).
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        requires old(self).inv(),
+        ensures
+            final(self).inv(),
+            final(self)@ == (Learning { mode, ..old(self)@ }),
+    ))]
     pub const fn set_mode(&mut self, mode: LearningMode) {
         self.mode = mode;
     }
 
     /// Highest executed position.
+    #[cfg_attr(verus_keep_ghost, verus_spec(r => ensures r == self@.executed_through))]
     pub const fn executed_through(&self) -> ExecutionPosition {
         self.executed_through
     }
 
-    /// Commit every accepted command whose learning predicate holds and
-    /// whose dependencies are committed; repeat while progress is made.
-    /// Returns the commands committed. Fast and slow learning yield the
-    /// same dependencies (the leader's); only the evidence differs.
-    pub fn commit_learned(
-        &mut self,
-        table: &mut CommandTable,
-        votes: &BTreeMap<CommandId, VoteSet>,
-    ) -> Vec<CommandId> {
-        let mut committed = Vec::new();
-        loop {
-            let candidates: Vec<(CommandId, Learned)> = votes
-                .iter()
-                .filter(|(c, _)| table.phase_of(c) == Some(Phase::Accept))
-                .filter_map(|(c, v)| {
-                    let learned = match self.mode {
-                        LearningMode::Full => v.learned(),
-                        LearningMode::SlowOnly => v.learned_slow(),
-                    }?;
-                    Some((*c, learned))
-                })
-                .collect();
-            let mut progressed = false;
-            for (c, learned) in candidates {
-                if table.commit(c).is_ok() {
-                    if matches!(learned, Learned::Fast { .. }) {
-                        self.fast.insert(c);
-                    }
-                    committed.push(c);
-                    progressed = true;
-                }
-            }
-            if !progressed {
-                return committed;
-            }
-        }
-    }
-
     /// Whether `command` was committed by the fast predicate here.
+    #[cfg_attr(verus_keep_ghost, verus_spec(r =>
+        requires self.inv(),
+        ensures r == self@.fast.contains(*command),
+    ))]
     pub fn learned_fast(&self, command: &CommandId) -> bool {
         self.fast.contains(command)
     }
 
+    /// The position the next command executes at, if the materializer
+    /// executed at it (`got`).
+    #[cfg_attr(verus_keep_ghost, verus_spec(r =>
+        ensures match r {
+            Ok(position) => position == got && self@.is_next(position),
+            Err(LearnError::PositionMismatch { expected, got: said }) => {
+                said == got && got != expected && self@.is_next(expected)
+            },
+            Err(LearnError::Overflow) => self@.executed_through@ == u64::MAX,
+            Err(_) => false,
+        },
+    ))]
+    fn next_position(&self, got: ExecutionPosition) -> Result<ExecutionPosition, LearnError> {
+        let Ok(expected) = self.executed_through.checked_next() else {
+            return Err(LearnError::Overflow);
+        };
+        if got != expected {
+            return Err(LearnError::PositionMismatch { expected, got });
+        }
+        Ok(expected)
+    }
+
+    /// Take `command`'s turn at `position`, the next one, and seal what it
+    /// came to there.
+    #[cfg_attr(verus_keep_ghost, verus_spec(r =>
+        requires
+            old(self).inv(),
+            old(self)@.is_next(position),
+        ensures
+            final(self).inv(),
+            final(self)@ == old(self)@.executing(command, position),
+            r matches Ok(result) ==> {
+                &&& result@.command == command
+                &&& result@.epoch == under.0
+                &&& result@.ballot == under.1
+                &&& result@.position == position
+                &&& result@.result_digest == outcome.result_digest
+                &&& result@.revision == outcome.revision
+                &&& result@.fast_path == old(self)@.fast.contains(command)
+                &&& closes(command, closed@)
+            },
+            r is Err ==> under.0 != under.1.epoch || !closes(command, closed@),
+    ))]
+    fn execute(
+        &mut self,
+        command: CommandId,
+        under: (ConfigurationEpoch, Ballot),
+        position: ExecutionPosition,
+        closed: Vec<CommandId>,
+        outcome: &AppliedOutcome,
+    ) -> Result<EstablishedResult, EstablishError> {
+        self.executed_through = position;
+        let fast_path = self.fast.remove(&command);
+        EstablishedResult::establish(EstablishmentEvidence {
+            command,
+            epoch: under.0,
+            ballot: under.1,
+            position,
+            closed_predecessors: closed,
+            result_digest: outcome.result_digest,
+            revision: outcome.revision,
+            fast_path,
+        })
+    }
+}
+
+/// What the learner commits.
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+impl Learner {
+    /// Commit every accepted command whose learning predicate holds and
+    /// whose dependencies are committed; repeat while progress is made.
+    /// Returns the commands committed. Fast and slow learning yield the
+    /// same dependencies (the leader's); only the evidence differs.
+    #[cfg_attr(verus_keep_ghost, verus_spec(r =>
+        requires
+            old(self).inv(),
+            old(table).inv(),
+            are_sets(votes@),
+        ensures
+            final(self).inv(),
+            final(table).inv(),
+            commits_all(old(table)@, final(table)@, r@),
+            final(self)@ == (Learning { fast: final(self)@.fast, ..old(self)@ }),
+            notes_fast(old(self)@, votes@, r@, final(self)@.fast),
+            forall|i: int| 0 <= i < r@.len()
+                ==> learned_as(old(self)@.mode, votes@, #[trigger] r@[i]) is Some,
+            forall|c: CommandId| #[trigger] final(table)@.committable(c)
+                ==> learned_as(old(self)@.mode, votes@, c) is None,
+    ))]
+    pub(crate) fn commit_learned(
+        &mut self,
+        table: &mut CommandTable,
+        votes: &CommandMap<VoteSet>,
+    ) -> Vec<CommandId> {
+        self.commit_learned_where(
+            table,
+            votes,
+            #[cfg_attr(verus_keep_ghost, verus_spec(r: bool => ensures r))]
+            |_c: &CommandId| true,
+        )
+    }
+
+    /// [`Learner::commit_learned`], over the accepted commands `eligible`
+    /// admits only. A leader commits its fresh proposal only once its
+    /// proposal batch is durable, since its own fast vote is that
+    /// proposal (task-d89): a follower's acknowledgement can arrive
+    /// before it, and a fast quorum counted over a volatile proposal is
+    /// one a restarted leader's report would deny.
+    #[cfg_attr(verus_keep_ghost, verus_spec(r =>
+        requires
+            old(self).inv(),
+            old(table).inv(),
+            are_sets(votes@),
+            forall|c: CommandId| #[trigger] eligible.requires((&c,)),
+        ensures
+            final(self).inv(),
+            final(table).inv(),
+            commits_all(old(table)@, final(table)@, r@),
+            final(self)@ == (Learning { fast: final(self)@.fast, ..old(self)@ }),
+            notes_fast(old(self)@, votes@, r@, final(self)@.fast),
+            forall|i: int| 0 <= i < r@.len()
+                ==> eligible.ensures((&#[trigger] r@[i],), true)
+                    && learned_as(old(self)@.mode, votes@, r@[i]) is Some,
+            forall|c: CommandId| #[trigger] final(table)@.committable(c)
+                ==> eligible.ensures((&c,), false)
+                    || learned_as(old(self)@.mode, votes@, c) is None,
+    ))]
+    pub(crate) fn commit_learned_where<E: Fn(&CommandId) -> bool>(
+        &mut self,
+        table: &mut CommandTable,
+        votes: &CommandMap<VoteSet>,
+        eligible: E,
+    ) -> Vec<CommandId> {
+        let mut committed: Vec<CommandId> = Vec::new();
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            assert(commits_all(table@, table@, committed@));
+        }
+        #[cfg_attr(verus_keep_ghost, verus_spec(
+            invariant
+                old(self).inv(),
+                self.inv(),
+                table.inv(),
+                are_sets(votes@),
+                forall|c: CommandId| #[trigger] eligible.requires((&c,)),
+                commits_all(old(table)@, table@, committed@),
+                self@ == (Learning { fast: self@.fast, ..old(self)@ }),
+                notes_fast(old(self)@, votes@, committed@, self@.fast),
+                forall|i: int| 0 <= i < committed@.len()
+                    ==> eligible.ensures((&#[trigger] committed@[i],), true)
+                        && learned_as(old(self)@.mode, votes@, committed@[i]) is Some,
+            decreases accepted(table@).len(),
+        ))]
+        loop {
+            // The commands at ACCEPT, not every vote set held: executed
+            // ones keep theirs until the history sweep, and a pass over
+            // them costs the history rather than the change (task-d46).
+            // The same commands as filtering the vote sets by phase, in
+            // the same order.
+            let candidates = table.in_accept();
+            #[cfg(verus_keep_ghost)]
+            proof_decl! {
+                let ghost began = table@;
+            }
+            let mut progressed = false;
+            #[cfg_attr(verus_keep_ghost, verus_spec(iter =>
+                invariant
+                    iter.seq().unref() == candidates@,
+                    old(self).inv(),
+                    self.inv(),
+                    table.inv(),
+                    are_sets(votes@),
+                    forall|c: CommandId| #[trigger] eligible.requires((&c,)),
+                    commits_all(old(table)@, table@, committed@),
+                    self@ == (Learning { fast: self@.fast, ..old(self)@ }),
+                    notes_fast(old(self)@, votes@, committed@, self@.fast),
+                    forall|i: int| 0 <= i < committed@.len()
+                        ==> eligible.ensures((&#[trigger] committed@[i],), true)
+                            && learned_as(old(self)@.mode, votes@, committed@[i]) is Some,
+                    progressed ==> accepted(table@).len() < accepted(began).len(),
+                    !progressed ==> table@ == began,
+                    !progressed ==> forall|i: int| 0 <= i < iter.index()
+                        ==> !began.committable(#[trigger] candidates@[i])
+                            || eligible.ensures((&candidates@[i],), false)
+                            || learned_as(old(self)@.mode, votes@, candidates@[i]) is None,
+            ))]
+            for candidate in &candidates {
+                if !eligible(candidate) {
+                    continue;
+                }
+                let learned = match votes.get(candidate) {
+                    Some(set) => learned_in_mode(self.mode, set),
+                    None => None,
+                };
+                let by = match learned {
+                    Some(by) => by,
+                    None => continue,
+                };
+                #[cfg(verus_keep_ghost)]
+                proof_decl! {
+                    let ghost before = table@;
+                    let ghost held = self@.fast;
+                    let ghost done = committed@;
+                }
+                if table.commit_accepted(*candidate) {
+                    if matches!(by, LearnedBy::Fast) {
+                        self.fast.insert(*candidate);
+                    }
+                    committed.push(*candidate);
+                    progressed = true;
+                    #[cfg(verus_keep_ghost)]
+                    proof! {
+                        lemma_commits_one_more(
+                            old(table)@, before, table@, done, *candidate,
+                        );
+                        lemma_notes_one_more(
+                            old(self)@, votes@, done, held, *candidate, self@.fast,
+                        );
+                    }
+                }
+            }
+            if !progressed {
+                #[cfg(verus_keep_ghost)]
+                proof! {
+                    assert forall|c: CommandId| #[trigger] table@.committable(c) implies
+                        eligible.ensures((&c,), false)
+                            || learned_as(old(self)@.mode, votes@, c) is None by {
+                        assert(candidates@.contains(c));
+                    }
+                }
+                return committed;
+            }
+        }
+    }
+}
+
+/// What the learner does with the command table, which is Ring 2's to prove
+/// (task-d139).
+impl Learner {
     /// The next command to execute: committed, every dependency executed,
     /// lowest leader sequence number (then identity).
     pub fn next_executable(
@@ -176,11 +427,13 @@ impl Learner {
         table: &CommandTable,
         seqnum_of: impl Fn(&CommandId) -> Option<u64>,
     ) -> Option<CommandId> {
+        // The ready records only (task-d107): a record blocked on a
+        // dependency is not looked at until that dependency executes. The
+        // choice among them stays here, since the sequence numbers are
+        // the caller's.
         table
-            .records()
-            .filter(|(_, r)| r.phase == Phase::Commit)
-            .filter(|(_, r)| guard_execute(&r.deps, |d| table.phase_of(d)).is_ok())
-            .map(|(c, _)| (seqnum_of(c).unwrap_or(u64::MAX), *c))
+            .ready()
+            .map(|c| (seqnum_of(c).unwrap_or(u64::MAX), *c))
             .min()
             .map(|(_, c)| c)
     }
@@ -202,37 +455,19 @@ impl Learner {
             return Err(LearnError::NotExecutable(command));
         }
         guard_execute(&record.deps.clone(), |d| table.phase_of(d)).map_err(LearnError::Guard)?;
-        let expected = self
-            .executed_through
-            .checked_next()
-            .map_err(|_| LearnError::Overflow)?;
-        if outcome.position != expected {
-            return Err(LearnError::PositionMismatch {
-                expected,
-                got: outcome.position,
-            });
-        }
+        let position = self.next_position(outcome.position)?;
         let cursor = table.closure_start(command).map_err(LearnError::Guard)?;
+        // Stop at what already executed: its predecessors were
+        // established then (task-d53).
         let closed = match table
-            .closure_step(cursor, usize::MAX)
+            .unexecuted_closure_step(cursor, usize::MAX)
             .map_err(LearnError::Guard)?
         {
             ClosureProgress::Complete(c) => c.members.into_iter().collect(),
             ClosureProgress::Continue(_) => Vec::new(),
         };
         table.execute(command).map_err(LearnError::Guard)?;
-        self.executed_through = expected;
-        let fast_path = self.fast.remove(&command);
-        EstablishedResult::establish(EstablishmentEvidence {
-            command,
-            epoch,
-            ballot,
-            position: expected,
-            closed_predecessors: closed,
-            result_digest: outcome.result_digest,
-            revision: outcome.revision,
-            fast_path,
-        })
-        .map_err(LearnError::Establish)
+        self.execute(command, (epoch, ballot), position, closed, outcome)
+            .map_err(LearnError::Establish)
     }
 }

@@ -1,25 +1,20 @@
-//! task-20 acceptance: promise replies wait for complete durable state;
-//! old messages cannot lower a recovered promise; wrong configuration
-//! identity never votes; a same-boot election fences obsolete vote
-//! callbacks while their bookkeeping still completes; initialization and
-//! index publication are atomic and placeholders are invisible.
-
-use std::collections::BTreeSet;
+//! task-20 acceptance, what the proofs leave to it: the promise and the
+//! seal as rows and frames, which wait for complete durable state, and a
+//! same-boot election that fences obsolete vote callbacks while their
+//! bookkeeping still completes. The rest is proved (`proofs/README.md`,
+//! "What is proved of ballots" and "of the command table"), and
+//! `proofs/retired.toml` lists the tests that checked it here.
 
 use coord_consensus::{
-    BallotState, CommandTable, ConfigurationIdentity, GuardViolation, InitError, Phase,
-    PromiseOutcome, PromiseRecordV1, PromiseRejection, ProtocolMessage, ReplicaRole, SyncRejection,
-    decode_promise, promise_key,
+    BallotState, ConfigurationIdentity, PromiseOutcome, PromiseRejection, ProtocolMessage,
+    ReplicaRole, promise_key,
 };
-use coord_core::effect::{BarrierId, BootId, Effect, PeerId, PersistBatch, StoreUpdate};
+use coord_core::effect::{BarrierId, BootId, Effect, PeerId};
 use coord_core::event::{StorageError, StorageEvent};
 use coord_core::outbox::{BarrierAllocator, Outbox, PendingSend, ReleaseError};
-use coord_sim::storage::StorageModel;
 use coord_store_api::registry::Collection;
 use coord_types::identity::Digest32;
 use coord_types::ids::*;
-use coord_types::logical_v1::{CanonicalOperation, LogicalRequest, PutOp};
-use coord_types::{CommandId, RetryKey};
 
 fn peer(i: u8) -> PeerId {
     PeerId {
@@ -52,6 +47,7 @@ fn identity(role: ReplicaRole) -> ConfigurationIdentity {
         voters: (0..3).map(r).collect(),
         replica: r(1),
         incarnation: ReplicaIncarnation::new(1).unwrap(),
+        store: coord_types::ids::StoreInstanceId(r(1).0),
         role,
     }
 }
@@ -111,6 +107,7 @@ fn promise_reply_waits_for_the_row_and_every_batch_before_the_cut() {
             ballot: ballot(1, 1, 2),
             synced: ballot(1, 0, 0),
             replica: r(1),
+            store: coord_types::ids::StoreInstanceId(r(1).0),
         }
     );
     outbox.publish(effects.reply.clone());
@@ -165,128 +162,6 @@ fn promise_reply_waits_for_the_row_and_every_batch_before_the_cut() {
 }
 
 #[test]
-fn old_messages_cannot_lower_a_recovered_promise() {
-    let b1 = boot(1);
-    let mut a = alloc(b1);
-    let mut storage = StorageModel::default();
-    let mut state = voter();
-    let e = state
-        .on_new_leader(peer(2), ballot(1, 7, 2), b1, &mut a, &[])
-        .unwrap();
-    let Effect::Persist(batch) = e.persist else {
-        panic!()
-    };
-    let barrier = batch.barrier;
-    storage.submit(batch);
-    storage.complete(barrier).unwrap();
-    state.on_storage(&durable(barrier, 1));
-    assert_eq!(state.promised(), ballot(1, 7, 2));
-    // Crash and reboot: the promise is recovered from the row.
-    storage.crash();
-    let row = storage
-        .durable_rows()
-        .into_iter()
-        .find(|(c, k, _)| *c == Collection::ProtocolV1.id().0 && *k == promise_key(epoch(1)))
-        .map(|(_, _, v)| decode_promise(&v).unwrap())
-        .expect("promise row survives");
-    assert_eq!(
-        row,
-        PromiseRecordV1 {
-            promised: ballot(1, 7, 2),
-            synced: ballot(1, 0, 0)
-        }
-    );
-    let b2 = boot(2);
-    let mut a2 = alloc(b2);
-    let mut recovered =
-        BallotState::recover(identity(ReplicaRole::Voter), ballot(1, 0, 0), Some(row));
-    assert_eq!(recovered.promised(), ballot(1, 7, 2));
-    assert_eq!(recovered.elections(), 0);
-    // An old NewLeader arriving after the restart cannot lower it; the same
-    // ballot is not higher either; a higher one is accepted.
-    assert_eq!(
-        recovered.on_new_leader(peer(0), ballot(1, 3, 0), b2, &mut a2, &[]),
-        Err(PromiseRejection::NotHigher {
-            promised: ballot(1, 7, 2)
-        })
-    );
-    assert_eq!(
-        recovered.on_new_leader(peer(2), ballot(1, 7, 2), b2, &mut a2, &[]),
-        Err(PromiseRejection::NotHigher {
-            promised: ballot(1, 7, 2)
-        })
-    );
-    assert!(
-        recovered
-            .on_new_leader(peer(0), ballot(1, 8, 0), b2, &mut a2, &[])
-            .is_ok()
-    );
-    // A promise that was in flight at the crash never became durable: the
-    // recovered state does not know it, and the outbox of the new boot
-    // never replays its reply.
-    let mut state = voter();
-    let mut storage = StorageModel::default();
-    let e = state
-        .on_new_leader(peer(2), ballot(1, 9, 2), b1, &mut a, &[])
-        .unwrap();
-    let Effect::Persist(batch) = e.persist else {
-        panic!()
-    };
-    storage.submit(batch);
-    assert_eq!(storage.crash(), 1);
-    assert!(storage.durable_rows().is_empty());
-    let mut outbox = Outbox::new(b2);
-    outbox.publish(e.reply);
-    assert_eq!(
-        outbox.pending().len(),
-        0,
-        "a send from another boot is dropped"
-    );
-    assert!(matches!(
-        outbox.take_dropped().as_slice(),
-        [(_, ReleaseError::WrongBoot)]
-    ));
-}
-
-#[test]
-fn wrong_configuration_identity_never_votes() {
-    let b = boot(1);
-    let mut a = alloc(b);
-    // Another epoch.
-    let mut state = voter();
-    assert_eq!(
-        state.on_new_leader(peer(2), ballot(2, 1, 2), b, &mut a, &[]),
-        Err(PromiseRejection::WrongEpoch {
-            expected: epoch(1),
-            got: epoch(2)
-        })
-    );
-    // A non-voter candidate.
-    assert_eq!(
-        state.on_new_leader(peer(9), ballot(1, 1, 9), b, &mut a, &[]),
-        Err(PromiseRejection::NotAVoter { from: r(9) })
-    );
-    // A ballot naming a leader other than the sender.
-    assert_eq!(
-        state.on_new_leader(peer(2), ballot(1, 1, 0), b, &mut a, &[]),
-        Err(PromiseRejection::LeaderMismatch {
-            leader: r(0),
-            from: r(2)
-        })
-    );
-    assert_eq!(state.in_flight(), None);
-    assert_eq!(state.promised(), ballot(1, 0, 0));
-    // Observers and learners never promise, whatever the ballot.
-    for role in [ReplicaRole::Observer, ReplicaRole::Learner] {
-        let mut s = BallotState::recover(identity(role), ballot(1, 0, 0), None);
-        assert_eq!(
-            s.on_new_leader(peer(2), ballot(1, 1, 2), b, &mut a, &[]),
-            Err(PromiseRejection::NotVoting { role })
-        );
-    }
-}
-
-#[test]
 fn a_same_boot_election_fences_obsolete_vote_callbacks() {
     let b = boot(1);
     let mut a = alloc(b);
@@ -330,127 +205,28 @@ fn a_same_boot_election_fences_obsolete_vote_callbacks() {
     assert_eq!(dropped[0].0.frame, b"fast-ack".to_vec());
 }
 
-fn cmd(i: u8) -> CommandId {
-    let key = RetryKey {
-        cluster_id: ClusterId([1; 16]),
-        domain_id: DomainId([2; 16]),
-        session_id: SessionId([3; 16]),
-        client_instance_id: ClientInstanceId([4; 16]),
-        request_sequence: RequestSequence::new(u64::from(i) + 1).unwrap(),
-    };
-    let request = LogicalRequest::new(
-        NamespaceId([5; 16]),
-        CanonicalOperation::Put(PutOp {
-            key: vec![i],
-            value: vec![],
-            lease: None,
-            prev_kv: false,
-        }),
-    );
-    CommandId::derive(&key, &request).unwrap()
-}
-
+/// A promise is repeated for a leader that asks again only while no
+/// higher promise is in flight (task-d33, #130 review): that promise
+/// voids the lower one, and repeating it would tell the lower leader this
+/// replica still follows it.
 #[test]
-fn initialization_publishes_atomically_and_placeholders_are_invisible() {
-    let mut table = CommandTable::new();
-    let (c1, c2, c3) = (cmd(1), cmd(2), cmd(3));
-    let k = vec![b"k".to_vec()];
-    // Leader evidence for c1 arrives first: a placeholder, invisible to
-    // conflict lookups and to the guards.
-    table.expect(c1).unwrap();
-    assert_eq!(table.phase_of(&c1), None);
-    assert_eq!(table.conflicts(&k), vec![]);
-    assert_eq!(
-        table.accept(c2, vec![c1]),
-        Err(GuardViolation::DependencyUnknown { dep: c1 })
-    );
-    // c2 initializes while c1 is still a placeholder: it cannot see c1.
-    assert_eq!(
-        table
-            .initialize(c2, Digest32([2; 32]), k.clone())
-            .unwrap()
-            .deps,
-        vec![]
-    );
-    assert_eq!(table.phase_of(&c2), Some(Phase::PreAccept));
-    // c1's payload arrives: one transition binds it, computes deps from the
-    // index (now c2) and publishes it.
-    assert_eq!(
-        table
-            .initialize(c1, Digest32([1; 32]), k.clone())
-            .unwrap()
-            .deps,
-        vec![c2]
-    );
-    assert_eq!(table.conflicts(&k), vec![c1]);
-    // Duplicate / reordered initialization converges without change; a
-    // different payload under the same identity is a conflict.
-    assert_eq!(
-        table.initialize(c1, Digest32([1; 32]), k.clone()),
-        Err(InitError::AlreadyInitialized)
-    );
-    assert_eq!(
-        table.initialize(c1, Digest32([9; 32]), k.clone()),
-        Err(InitError::PayloadConflict)
-    );
-    assert_eq!(table.record(&c1).unwrap().deps, vec![c2]);
-    // Rebinding the facts is only for a record nothing was accepted over
-    // (task-d09): at PRE-ACCEPT it replaces them, past it nothing changes.
-    assert!(table.rebind(&c1, Digest32([8; 32])));
-    assert_eq!(table.record(&c1).unwrap().payload, Some(Digest32([8; 32])));
-    assert!(table.rebind(&c1, Digest32([1; 32])));
-    // Dependency-phase prerequisites: c1 cannot be accepted with dep c2
-    // until c2 is accepted; nor committed until c2 is committed.
-    assert_eq!(
-        table.accept(c1, vec![c2]),
-        Err(GuardViolation::DependencyNotAccepted { dep: c2 })
-    );
-    table.accept(c2, vec![]).unwrap();
-    table.accept(c1, vec![c2]).unwrap();
-    assert!(!table.rebind(&c1, Digest32([8; 32])));
-    assert_eq!(table.record(&c1).unwrap().payload, Some(Digest32([1; 32])));
-    assert_eq!(
-        table.commit(c1),
-        Err(GuardViolation::DependencyNotCommitted { dep: c2 })
-    );
-    table.commit(c2).unwrap();
-    table.commit(c1).unwrap();
-    assert_eq!(
-        table.execute(c1),
-        Err(GuardViolation::DependencyNotExecuted { dep: c2 })
-    );
-    table.execute(c2).unwrap();
-    table.execute(c1).unwrap();
-    assert_eq!(table.phase_of(&c1), Some(Phase::Executed));
-    // Phases only advance: a delayed or duplicate ACCEPT or COMMIT for an
-    // executed command is idempotent and keeps the dependencies the later
-    // phase was reached with.
-    table.accept(c1, vec![]).unwrap();
-    table.commit(c1).unwrap();
-    table.execute(c1).unwrap();
-    assert_eq!(table.phase_of(&c1), Some(Phase::Executed));
-    assert_eq!(table.record(&c1).unwrap().deps, vec![c2]);
-    // A third command initialized now depends on the last in the index.
-    assert_eq!(
-        table.initialize(c3, Digest32([3; 32]), k).unwrap().deps,
-        vec![c1]
-    );
-    assert_eq!(table.len(), 3);
-    let _ = BTreeSet::<u8>::new();
-    let _ = StoreUpdate {
-        collection: Collection::ProtocolV1.id(),
-        key: vec![],
-        value: None,
+fn a_promise_is_not_repeated_below_one_in_flight() {
+    let b = boot(1);
+    let mut a = alloc(b);
+    let mut state = voter();
+    let low = ballot(1, 5, 2);
+    let e5 = state.on_new_leader(peer(2), low, b, &mut a, &[]).unwrap();
+    let barrier = match &e5.persist {
+        Effect::Persist(batch) => batch.barrier,
+        other => panic!("{other:?}"),
     };
-    let _ = PersistBatch {
-        barrier: BarrierId {
-            node_generation: ReplicaIncarnation::ZERO,
-            boot_id: boot(0),
-            sequence: 0,
-        },
-        base: None,
-        updates: vec![],
-    };
+    state.on_storage(&durable(barrier, 1));
+    assert_eq!(state.promised(), low);
+    assert!(state.promise_again(peer(2), low, b).is_some());
+    state
+        .on_new_leader(peer(0), ballot(1, 10, 0), b, &mut a, &[])
+        .unwrap();
+    assert!(state.promise_again(peer(2), low, b).is_none());
 }
 
 #[test]
@@ -516,36 +292,33 @@ fn every_in_flight_promise_completes_independently() {
     assert_eq!(state.in_flight(), None);
 }
 
+/// The highest promise bounds a new ballot, not the last one in flight
+/// (task-d138): with ballot 7 durable before ballot 6, a row for a ballot
+/// between them would lower the promise on disk, and this replica would
+/// have promised 7 and then less.
 #[test]
-fn the_synchronized_ballot_never_regresses_or_leaves_the_epoch() {
+fn a_promise_durable_out_of_order_still_bounds_a_new_ballot() {
+    let b = boot(1);
+    let mut a = alloc(b);
     let mut state = voter();
-    let record = state.mark_synced(ballot(1, 4, 0)).unwrap();
-    assert_eq!(record.synced, ballot(1, 4, 0));
-    // A delayed Sync of an older ballot, and one from another epoch, are
-    // rejected without touching the record; the same ballot is idempotent.
+    state
+        .on_new_leader(peer(0), ballot(1, 6, 0), b, &mut a, &[])
+        .unwrap();
+    let e7 = state
+        .on_new_leader(peer(2), ballot(1, 7, 2), b, &mut a, &[])
+        .unwrap();
+    let Effect::Persist(row) = &e7.persist else {
+        panic!("{:?}", e7.persist);
+    };
+    state.on_storage(&durable(row.barrier, 2));
+    assert_eq!(state.in_flight().unwrap().ballot, ballot(1, 6, 0));
     assert_eq!(
-        state.mark_synced(ballot(1, 2, 2)),
-        Err(SyncRejection::Regression {
-            synced: ballot(1, 4, 0),
-            got: ballot(1, 2, 2)
+        state.on_new_leader(peer(2), ballot(1, 6, 2), b, &mut a, &[]),
+        Err(PromiseRejection::NotHigher {
+            promised: ballot(1, 7, 2)
         })
     );
-    assert_eq!(
-        state.mark_synced(ballot(2, 9, 0)),
-        Err(SyncRejection::WrongEpoch {
-            expected: epoch(1),
-            got: epoch(2)
-        })
-    );
-    assert_eq!(state.synced(), ballot(1, 4, 0));
-    assert_eq!(
-        state.mark_synced(ballot(1, 4, 0)).unwrap().synced,
-        ballot(1, 4, 0)
-    );
-    assert_eq!(
-        state.mark_synced(ballot(1, 6, 2)).unwrap().synced,
-        ballot(1, 6, 2)
-    );
+    assert!(state.promise_again(peer(2), ballot(1, 7, 2), b).is_some());
 }
 
 // ---------------------------------------------------------------------
@@ -623,164 +396,6 @@ fn the_seal_report_waits_for_the_row_and_every_batch_before_the_cut() {
         &released[0],
         Effect::SendWhenDurable { to, .. } if to.replica == r(2)
     ));
-}
-
-/// A sealed configuration admits no ordinary voting under any ballot,
-/// and a restart comes back sealed because it reads the row.
-#[test]
-fn a_sealed_configuration_admits_no_ballot_and_a_restart_comes_back_sealed() {
-    let b = boot(1);
-    let mut a = alloc(b);
-    let mut state = voter();
-    let effects = state.seal(transition(), peer(2), b, &mut a, &[]).unwrap();
-    let Effect::Persist(batch) = &effects.persist else {
-        panic!("a seal persists first")
-    };
-    let row = batch.updates[0].value.clone().expect("a written row");
-    state.on_storage(&durable(batch.barrier, 1));
-
-    // Not a higher ballot, not the highest imaginable one. A higher
-    // ballot is not an exception to a fence; it is what a fence is for.
-    for number in [1, 2, u64::MAX] {
-        assert_eq!(
-            state.on_new_leader(peer(2), ballot(1, number, 2), b, &mut a, &[]),
-            Err(PromiseRejection::Sealed {
-                transition: transition()
-            })
-        );
-    }
-
-    // The restart. The row is what says so: nothing is remembered and
-    // nothing is inferred.
-    let recovered = BallotState::recover_sealed(
-        identity(ReplicaRole::Voter),
-        ballot(1, 0, 0),
-        None,
-        Some(coord_consensus::decode_seal(&row).unwrap()),
-    );
-    assert!(recovered.is_sealed());
-    let mut recovered = recovered;
-    assert_eq!(
-        recovered.on_new_leader(peer(2), ballot(1, 4, 2), b, &mut a, &[]),
-        Err(PromiseRejection::Sealed {
-            transition: transition()
-        })
-    );
-
-    // A replica that reads no seal row has no seal. That is not
-    // evidence that the transition was cancelled -- a cancellation is a
-    // quorum's fact, and nothing here turns one replica's missing row
-    // into it.
-    let mut unsealed =
-        BallotState::recover_sealed(identity(ReplicaRole::Voter), ballot(1, 0, 0), None, None);
-    assert!(!unsealed.is_sealed());
-    assert!(
-        unsealed
-            .on_new_leader(peer(2), ballot(1, 4, 2), b, &mut a, &[])
-            .is_ok()
-    );
-}
-
-/// Sealing is idempotent for the transition it recorded and refused for
-/// any other, before and after the row is durable.
-#[test]
-fn a_competing_initiator_does_not_get_a_second_seal() {
-    let b = boot(1);
-    let mut a = alloc(b);
-    let mut state = voter();
-    let other = coord_consensus::handoff::Transition {
-        subject: Digest32([0xb2; 32]),
-        ..transition()
-    };
-
-    // While the row is in flight the recorded transition already binds:
-    // a second initiator arriving in the window between the persist and
-    // its completion must not get a competing seal.
-    let first = state.seal(transition(), peer(2), b, &mut a, &[]).unwrap();
-    assert_eq!(
-        state.seal(other, peer(3), b, &mut a, &[]).unwrap_err(),
-        coord_consensus::SealRejection::AlreadySealed { held: transition() }
-    );
-    let Effect::Persist(batch) = &first.persist else {
-        panic!("a seal persists first")
-    };
-    state.on_storage(&durable(batch.barrier, 1));
-
-    // And once durable. Retrying the same transition is the same seal,
-    // which is what makes a retry after a lost report safe.
-    state
-        .seal(transition(), peer(2), b, &mut a, &[])
-        .expect("the same seal again");
-    assert_eq!(
-        state.seal(other, peer(3), b, &mut a, &[]).unwrap_err(),
-        coord_consensus::SealRejection::AlreadySealed { held: transition() }
-    );
-}
-
-/// A failed seal row leaves the replica unsealed and says so.
-///
-/// It is not a cancellation and it is not a timeout: the initiator
-/// learns that this replica did not fence, and may ask again. Nothing
-/// here turns the failure into a licence to resume anything.
-#[test]
-fn a_failed_seal_row_leaves_the_replica_unsealed() {
-    let b = boot(1);
-    let mut a = alloc(b);
-    let mut state = voter();
-    let effects = state.seal(transition(), peer(2), b, &mut a, &[]).unwrap();
-    let Effect::Persist(batch) = &effects.persist else {
-        panic!("a seal persists first")
-    };
-    let failed = StorageEvent::Failed {
-        barrier_id: batch.barrier,
-        error: StorageError::DefinitelyNotCommitted,
-    };
-    assert_eq!(
-        state.on_storage(&failed),
-        Some(PromiseOutcome::SealFailed(transition()))
-    );
-    assert!(!state.is_sealed());
-    // Ordinary voting is still admitted, because nothing was fenced.
-    assert!(
-        state
-            .on_new_leader(peer(2), ballot(1, 1, 2), b, &mut a, &[])
-            .is_ok()
-    );
-    // And the initiator may ask again.
-    let mut state = voter();
-    state.on_storage(&failed);
-    state
-        .seal(transition(), peer(2), b, &mut a, &[])
-        .expect("asking again is allowed");
-}
-
-/// What never seals: another configuration's transition, and a replica
-/// that does not vote here.
-#[test]
-fn a_seal_binds_its_own_configuration_and_only_a_voter_writes_one() {
-    let b = boot(1);
-    let mut a = alloc(b);
-    let mut state = voter();
-    let elsewhere = coord_consensus::handoff::Transition {
-        from: epoch(9),
-        ..transition()
-    };
-    assert_eq!(
-        state.seal(elsewhere, peer(2), b, &mut a, &[]).unwrap_err(),
-        coord_consensus::SealRejection::WrongEpoch {
-            expected: epoch(1),
-            got: epoch(9)
-        }
-    );
-    for role in [ReplicaRole::Observer, ReplicaRole::Learner] {
-        let mut other = BallotState::recover(identity(role), ballot(1, 0, 0), None);
-        assert_eq!(
-            other
-                .seal(transition(), peer(2), b, &mut a, &[])
-                .unwrap_err(),
-            coord_consensus::SealRejection::NotVoting { role }
-        );
-    }
 }
 
 /// A retry of the same seal while the first row is still in flight is the

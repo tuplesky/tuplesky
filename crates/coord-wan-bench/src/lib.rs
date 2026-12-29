@@ -13,6 +13,8 @@
 //! * [`run`] schedules arrivals against absolute instants so that a
 //!   caller falling behind widens the reported wait instead of quietly
 //!   stretching the measurement window.
+//! * [`register`] is a register history and the check that it is
+//!   linearizable, for the `coord-register` workload (task-d50).
 //! * [`report`] is the published shape: offered against achieved load,
 //!   three separate latency distributions per operation kind, refusals
 //!   by bounded reason, this host's resources, and the domain's own
@@ -28,13 +30,14 @@
 #![warn(missing_docs)]
 
 pub mod caller;
+pub mod register;
 pub mod report;
 pub mod run;
 pub mod workload;
 
 pub use caller::{Answer, Caller, CallerError};
 pub use report::{Absent, Measured, WanRunV1};
-pub use run::{RunError, RunSpec, run};
+pub use run::{MeasuredWindow, RunError, RunSpec, run};
 pub use workload::{Kind, Mix, Workload};
 
 /// Crate role marker used by the dependency-policy check.

@@ -65,26 +65,50 @@
 //!   user data never appear.
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
+#![cfg_attr(verus_keep_ghost, feature(proc_macro_hygiene))]
 
+/// A closure with its contract, which only Verus reads: a `verus_spec`
+/// attribute on an expression, which stable Rust does not take.
+#[cfg(not(verus_keep_ghost))]
+macro_rules! specified {
+    (($($spec:tt)*) $($closure:tt)*) => { $($closure)* };
+}
+#[cfg(verus_keep_ghost)]
+macro_rules! specified {
+    (($($spec:tt)*) $($closure:tt)*) => { #[verus_spec($($spec)*)] $($closure)* };
+}
+
+pub mod catch_up;
 pub mod config;
 pub mod diagnostics;
+pub mod domain_rate;
 pub mod fanout;
+pub mod feature;
+pub mod floor;
 pub mod identity;
+pub mod learned;
 pub mod lifecycle;
 pub mod listen;
 pub mod mailbox;
 pub mod metrics;
 pub mod node;
 pub mod parked;
+pub mod peer_store;
 pub mod pending;
+pub mod reads;
+pub mod reserve;
 pub mod role;
 pub mod serve;
 pub mod settle;
 pub mod startup;
 pub mod supervise;
+pub mod unreturned;
 pub mod voter;
 
-pub use config::{Config, ConfigError, Limits, ListenConfig, RenewalConfig, capability_covers};
+pub use config::{
+    Config, ConfigError, Limits, ListenConfig, ReadPath, ReadsConfig, RenewalConfig,
+    capability_covers,
+};
 pub use diagnostics::{Diagnostics, Redacted};
 pub use fanout::{
     Dispatched, LocalIngress, NotQueued, PeerFanOut, Queued, Route, Saturated, dispatch,

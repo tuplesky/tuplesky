@@ -3,6 +3,8 @@
 //! revision reaches the watch hub exactly once and in order, including one
 //! established by reconciliation after an indeterminate acknowledgement.
 
+mod support;
+
 use coord_consensus::PayloadRecordV1;
 use coord_core::effect::PersistBatch;
 use coord_core::outbox::BarrierAllocator;
@@ -17,6 +19,7 @@ use coord_store_testkit::model::{CommitScript, ModelEngine};
 use coord_types::ids::*;
 use coord_types::logical_v1::*;
 use coord_types::{CommandId, RetryKey};
+use support::Staged;
 
 const NS: NamespaceId = NamespaceId([5; 16]);
 const SESSION: SessionId = SessionId([3; 16]);
@@ -112,12 +115,12 @@ fn a_terminal_semantic_rejection_is_a_result_and_never_blocks_successors() {
         prev_kv: false,
     }));
     let (command, record) = payload(1, &doomed);
-    let outcome = applier.apply(command, &record).unwrap();
+    let outcome = applier.apply_staged(command, &record).unwrap();
     assert_eq!(outcome.revision, None, "nothing was written");
     assert_eq!(applier.kv_revision().unwrap(), before);
     // It is retry-resolvable: the same identity returns the same result at
     // the same position, and does not execute again.
-    let again = applier.apply(command, &record).unwrap();
+    let again = applier.apply_staged(command, &record).unwrap();
     assert_eq!(again.position, outcome.position);
     assert_eq!(again.result_digest, outcome.result_digest);
     // The recorded result names the rejection.
@@ -135,7 +138,7 @@ fn a_terminal_semantic_rejection_is_a_result_and_never_blocks_successors() {
     );
     // A valid write after it proceeds: nothing is wedged.
     let (command, record) = payload(2, &put(b"after", b"1"));
-    let outcome = applier.apply(command, &record).unwrap();
+    let outcome = applier.apply_staged(command, &record).unwrap();
     assert!(outcome.revision.is_some());
     assert_eq!(
         outcome.position.get(),
@@ -207,11 +210,11 @@ fn a_commit_established_by_reconciliation_still_reaches_open_watches() {
         .engine_mut()
         .script_commit(CommitScript::Indeterminate { applied: true });
     let (command, record) = payload(1, &put(b"a", b"1"));
-    let first = applier.apply(command, &record).unwrap();
+    let first = applier.apply_staged(command, &record).unwrap();
     let r1 = first.revision.expect("the commit took effect");
     // A following ordinary write.
     let (command, record) = payload(2, &put(b"b", b"2"));
-    let second = applier.apply(command, &record).unwrap();
+    let second = applier.apply_staged(command, &record).unwrap();
     let r2 = second.revision.expect("applied");
     assert_eq!(r2.get(), r1.get() + 1);
     // The watch saw both revisions, in order and once each: the hub never
@@ -239,23 +242,20 @@ fn a_view_too_large_to_build_is_a_rejection_and_never_blocks_successors() {
     let rows = ViewBudget::SCHEMA.max_rows + 1;
     seed_keys(&mut applier, rows);
     let before = applier.kv_revision().unwrap();
-    // A bounded read: the limit is one row, but the interval it is taken
-    // from is loaded first.
-    let doomed = req(CanonicalOperation::Range(RangeOp {
+    // A range delete loads every key of its interval (a read loads only
+    // its page, #390), and this one holds more than the view's budget.
+    let doomed = req(CanonicalOperation::DeleteRange(DeleteRangeOp {
         range: KeyRange::interval(vec![0], vec![0xff, 0xff, 0xff, 0xff]),
-        revision: None,
-        limit: 1,
-        count_only: false,
-        keys_only: false,
+        prev_kv: false,
     }));
     let (command, record) = payload(1, &doomed);
     let outcome = applier
-        .apply(command, &record)
+        .apply_staged(command, &record)
         .expect("a result, not an error");
-    assert_eq!(outcome.revision, None, "a read writes nothing");
+    assert_eq!(outcome.revision, None, "a refusal writes nothing");
     assert_eq!(applier.kv_revision().unwrap(), before);
     // Retry-resolvable at the same position, with the same result.
-    let again = applier.apply(command, &record).unwrap();
+    let again = applier.apply_staged(command, &record).unwrap();
     assert_eq!(again.position, outcome.position);
     assert_eq!(again.result_digest, outcome.result_digest);
     let gated = applier.store().reader().snapshot().unwrap();
@@ -272,7 +272,7 @@ fn a_view_too_large_to_build_is_a_rejection_and_never_blocks_successors() {
     );
     // The write behind it proceeds.
     let (command, record) = payload(2, &put(b"after", b"1"));
-    let outcome = applier.apply(command, &record).unwrap();
+    let outcome = applier.apply_staged(command, &record).unwrap();
     assert!(outcome.revision.is_some());
     assert_eq!(
         outcome.position.get(),
@@ -454,7 +454,7 @@ fn local_garbage_collection_progress_never_changes_a_replicated_outcome() {
     for a in [&mut churned, &mut collected] {
         set_kv_revision(a, start);
         let (command, record) = payload(1, &put(b"hot", b"final"));
-        a.apply(command, &record).unwrap();
+        a.apply_staged(command, &record).unwrap();
     }
     let revision = churned.kv_revision().unwrap();
     assert_eq!(revision, collected.kv_revision().unwrap());
@@ -472,9 +472,9 @@ fn local_garbage_collection_progress_never_changes_a_replicated_outcome() {
     }));
     let (command, record) = payload(2, &historical);
     let churned_outcome = churned
-        .apply(command, &record)
+        .apply_staged(command, &record)
         .expect("a result, not a local failure");
-    let collected_outcome = collected.apply(command, &record).expect("a result");
+    let collected_outcome = collected.apply_staged(command, &record).expect("a result");
 
     let stored_response = |a: &mut Applier<StoreWorker<ModelEngine>>| {
         let gated = a.store().reader().snapshot().unwrap();
@@ -519,7 +519,7 @@ fn an_admission_refusal_finishes_the_command_it_refuses() {
     let beyond = 1u64 << 40;
     let (command, record) = payload(beyond, &put(b"k", b"v"));
     let outcome = applier
-        .apply(command, &record)
+        .apply_staged(command, &record)
         .expect("a result, not an error");
     assert_eq!(outcome.revision, None, "a refusal writes nothing");
     let gated = applier.store().reader().snapshot().unwrap();
@@ -534,13 +534,71 @@ fn an_admission_refusal_finishes_the_command_it_refuses() {
     drop(gated);
     // The command behind it proceeds at the next position.
     let (next, next_record) = payload(1, &put(b"after", b"1"));
-    let after = applier.apply(next, &next_record).unwrap();
+    let after = applier.apply_staged(next, &next_record).unwrap();
     assert!(after.revision.is_some());
     assert_eq!(
         after.position.get(),
         outcome.position.get() + 1,
         "the refusal occupied exactly one position"
     );
+}
+
+#[test]
+fn a_refused_command_is_recorded_as_executed() {
+    // A refusal took its position and left no executed row, so a restart
+    // read the command back as unexecuted and executed it again at the
+    // next free position. Positions after it shifted on that voter only,
+    // and a new leader it became chained after the stale command (the
+    // d12-11 divergence, task-d12).
+    let mut applier = applier(ModelEngine::new());
+    let (first, first_record) = payload(1, &put(b"before", b"1"));
+    applier.apply_staged(first, &first_record).unwrap();
+    // An out-of-window sequence: refused at admission.
+    let beyond = 1u64 << 40;
+    let (window, window_record) = payload(beyond, &put(b"k", b"v"));
+    let refused_window = applier.apply_staged(window, &window_record).unwrap();
+    // The establishing operation with no admission: refused before any
+    // admission is consulted.
+    let (mismatch, mut mismatch_record) = payload(2, &req(CanonicalOperation::ConsumeAdmission));
+    mismatch_record.admission = None;
+    let refused_mismatch = applier.apply_staged(mismatch, &mismatch_record).unwrap();
+    let gated = applier.store().reader().snapshot().unwrap();
+    use coord_store_api::engine::OrderedRead as _;
+    for (command, outcome) in [(window, &refused_window), (mismatch, &refused_mismatch)] {
+        // Keyed by its position, naming the command (task-d113, step 2).
+        let bytes = gated
+            .view()
+            .get(
+                coord_store_api::registry::Collection::ExecutionV1.id(),
+                &coord_storage::codecs::position_key(outcome.position),
+            )
+            .unwrap()
+            .expect("a refused command executed");
+        let execution = coord_storage::codecs::decode_execution(&bytes).unwrap();
+        assert_eq!(execution.command, command);
+        let row = execution.executed;
+        assert_eq!(row.position, outcome.position);
+        assert_eq!(row.revision, None);
+        assert_eq!(row.result_digest, outcome.result_digest);
+    }
+    // Still nothing under the refused command's retry key.
+    assert!(
+        coord_storage::retry::lookup(gated.view(), &retry_key(beyond))
+            .unwrap()
+            .is_none()
+    );
+    // What a restart replays: every executed command, in the order it
+    // executed.
+    let recovered = coord_storage::protocol::read_protocol(
+        gated.view(),
+        ConfigurationEpoch::new(1).unwrap(),
+        ViewBudget::default(),
+    )
+    .unwrap();
+    assert_eq!(recovered.history, vec![first, window, mismatch]);
+    // A refusal is no nothing's execution: its digest covers the
+    // revision it ran at (#328's item 6).
+    assert!(recovered.nothing_history.is_empty());
 }
 
 #[test]
@@ -555,11 +613,11 @@ fn a_planner_valid_response_always_fits_its_retry_record() {
     let value = vec![b'x'; 768 * 1024];
     for (i, key) in [b"big-1", b"big-2", b"big-3"].iter().enumerate() {
         let (command, record) = payload(i as u64 + 1, &put(key.as_slice(), &value));
-        applier.apply(command, &record).unwrap();
+        applier.apply_staged(command, &record).unwrap();
     }
     let (command, record) = payload(10, &range_all());
     let outcome = applier
-        .apply(command, &record)
+        .apply_staged(command, &record)
         .expect("a result, not a storage error");
     let gated = applier.store().reader().snapshot().unwrap();
     let stored = coord_storage::retry::lookup(gated.view(), &retry_key(10))
@@ -578,6 +636,382 @@ fn a_planner_valid_response_always_fits_its_retry_record() {
     }
     // And the command behind it proceeds.
     let (next, next_record) = payload(11, &put(b"after", b"1"));
-    let after = applier.apply(next, &next_record).unwrap();
+    let after = applier.apply_staged(next, &next_record).unwrap();
     assert_eq!(after.position.get(), outcome.position.get() + 1);
+}
+
+/// A command decided as nothing (task-d121) executes as its canonical
+/// refusal: it takes the next position, changes no key and no revision,
+/// binds nothing under a retry key, and its executed row holds the one
+/// digest a decided nothing's row holds, with no payload at its position.
+#[test]
+fn a_decided_nothing_executes_as_its_canonical_refusal() {
+    use coord_consensus::commands::NOTHING_ADMISSION;
+    use coord_store_api::engine::OrderedRead as _;
+    use coord_store_api::registry::Collection;
+    let mut applier = applier(ModelEngine::new());
+    let (first, first_record) = payload(1, &put(b"before", b"1"));
+    let before = applier.apply_staged(first, &first_record).unwrap();
+    let nothing = CommandId(coord_types::identity::Digest32([0x4e; 32]));
+    support::stage_record(applier.store_mut(), &nothing, NOTHING_ADMISSION);
+    let outcome = applier.apply_nothing(nothing).unwrap();
+    assert_eq!(outcome.position.get(), before.position.get() + 1);
+    assert_eq!(outcome.revision, None);
+    assert_eq!(
+        outcome.response,
+        coord_storage::retry::decided_nothing_response()
+    );
+    assert_eq!(
+        outcome.result_digest,
+        coord_storage::retry::decided_nothing_digest()
+    );
+    let response: Response = postcard::from_bytes(&outcome.response).unwrap();
+    assert_eq!(response, Response::decided_nothing());
+
+    let gated = applier.store().reader().snapshot().unwrap();
+    let at = coord_storage::codecs::position_key(outcome.position);
+    let bytes = gated
+        .view()
+        .get(Collection::ExecutionV1.id(), &at)
+        .unwrap()
+        .expect("the nothing executed");
+    let execution = coord_storage::codecs::decode_execution(&bytes).unwrap();
+    assert_eq!(execution.command, nothing);
+    assert_eq!(execution.executed.revision, None);
+    assert_eq!(
+        execution.executed.result_digest,
+        coord_storage::retry::decided_nothing_digest()
+    );
+    assert!(
+        gated
+            .view()
+            .get(Collection::PayloadV1.id(), &at)
+            .unwrap()
+            .is_none(),
+        "no payload at a nothing's position"
+    );
+    let recovered = coord_storage::protocol::read_protocol(
+        gated.view(),
+        ConfigurationEpoch::new(1).unwrap(),
+        ViewBudget::default(),
+    )
+    .unwrap();
+    // Its decided record comes back as a nothing, executed at its
+    // position, with no payload to recover.
+    assert!(
+        recovered
+            .records
+            .iter()
+            .any(|(c, r)| *c == nothing && r.is_nothing())
+    );
+    assert!(recovered.executed.contains(&(nothing, outcome.position)));
+    assert!(recovered.payloads.iter().all(|(c, _)| *c != nothing));
+    // Its record answers for it, so it is no history to read as nothing.
+    assert!(recovered.nothing_history.is_empty());
+    // Read under a later epoch, whose decided records these aren't, both
+    // commands are history, and the executed row alone says which one
+    // was a decided nothing (#328's item 6): the tombstone a restart
+    // rebuilds once the record is gone.
+    let later = coord_storage::protocol::read_protocol(
+        gated.view(),
+        ConfigurationEpoch::new(2).unwrap(),
+        ViewBudget::default(),
+    )
+    .unwrap();
+    assert_eq!(later.history, vec![first, nothing]);
+    assert_eq!(later.nothing_history, vec![nothing]);
+    // A donor serves it in a catch-up page with no payload, on its decided
+    // record and the canonical digest together. The write before it comes
+    // with its payload.
+    let epoch = ConfigurationEpoch::new(1).unwrap();
+    let entry = coord_storage::protocol::catch_up_entry(&gated, epoch, &nothing)
+        .unwrap()
+        .expect("a donor serves an executed nothing");
+    assert_eq!(entry.payload, None);
+    assert!(entry.decided.as_ref().is_some_and(|r| r.is_nothing()));
+    assert_eq!(entry.position, outcome.position);
+    assert_eq!(
+        entry.result_digest,
+        coord_storage::retry::decided_nothing_digest()
+    );
+    assert_eq!(entry.admission(), Some(NOTHING_ADMISSION));
+    // Short of the canonical digest, the same decided record is no
+    // nothing's to serve without a payload (#328 review).
+    let executed = coord_storage::protocol::executed_record(&gated, &nothing)
+        .unwrap()
+        .expect("executed");
+    let other = coord_storage::codecs::ExecutedRecordV1 {
+        result_digest: coord_types::identity::Digest32([0x11; 32]),
+        ..executed
+    };
+    assert!(
+        coord_storage::protocol::catch_up_entry_at(&gated, epoch, &nothing, other)
+            .unwrap()
+            .is_none()
+    );
+    let ordinary = coord_storage::protocol::catch_up_entry(&gated, epoch, &first)
+        .unwrap()
+        .expect("served");
+    assert!(ordinary.payload.is_some());
+    drop(gated);
+
+    // The revision did not move: the next write takes the one after the
+    // write before the nothing.
+    let (next, next_record) = payload(2, &put(b"after", b"1"));
+    let after = applier.apply_staged(next, &next_record).unwrap();
+    assert_eq!(after.position.get(), outcome.position.get() + 1);
+    assert_eq!(
+        after.revision.map(|r| r.get()),
+        before.revision.map(|r| r.get() + 1)
+    );
+}
+
+/// A restart reads a decided nothing's record back with no payload row
+/// (task-d121), and refuses one that has a payload row beside it: two
+/// values of one command. The negative control is the plain record, whose
+/// missing payload row is still corrupt.
+#[test]
+fn a_restart_reads_a_nothing_without_a_payload_and_refuses_one_with() {
+    use coord_consensus::commands::NOTHING_ADMISSION;
+    use coord_storage::Persistence as _;
+    let read = |applier: &Applier<StoreWorker<ModelEngine>>| {
+        let gated = applier.store().reader().snapshot().unwrap();
+        coord_storage::protocol::read_protocol(
+            gated.view(),
+            ConfigurationEpoch::new(1).unwrap(),
+            ViewBudget::default(),
+        )
+    };
+    let mut applier = applier(ModelEngine::new());
+    let nothing = CommandId(coord_types::identity::Digest32([0x4e; 32]));
+    support::stage_record(applier.store_mut(), &nothing, NOTHING_ADMISSION);
+    applier.store_mut().lower().unwrap();
+    let recovered = read(&applier).unwrap();
+    assert!(
+        recovered
+            .records
+            .iter()
+            .any(|(c, r)| *c == nothing && r.is_nothing())
+    );
+    assert!(recovered.payloads.iter().all(|(c, _)| *c != nothing));
+
+    // A payload put before the nothing's record, and never deleted.
+    let mut applier = applier_fresh();
+    let (with, with_payload) = payload(3, &put(b"k", b"v"));
+    support::stage(applier.store_mut(), &with, &with_payload);
+    support::stage_record(applier.store_mut(), &with, NOTHING_ADMISSION);
+    applier.store_mut().lower().unwrap();
+    let err = read(&applier).unwrap_err();
+    assert!(format!("{err:?}").contains("decided nothing"), "{err:?}");
+
+    // Under facts, a record without its payload row is corrupt.
+    let mut applier = applier_fresh();
+    let plain = CommandId(coord_types::identity::Digest32([0x50; 32]));
+    support::stage_record(
+        applier.store_mut(),
+        &plain,
+        coord_types::identity::Digest32([7; 32]),
+    );
+    applier.store_mut().lower().unwrap();
+    let err = read(&applier).unwrap_err();
+    assert!(
+        format!("{err:?}").contains("without its payload row"),
+        "{err:?}"
+    );
+}
+
+fn applier_fresh() -> Applier<StoreWorker<ModelEngine>> {
+    applier(ModelEngine::new())
+}
+
+/// What the applier answered command `seq`, from its retained response.
+fn answered(applier: &mut Applier<StoreWorker<ModelEngine>>, seq: u64) -> Outcome {
+    let gated = applier.store().reader().snapshot().unwrap();
+    let stored = coord_storage::retry::lookup(gated.view(), &retry_key(seq))
+        .unwrap()
+        .expect("retained");
+    drop(gated);
+    postcard::from_bytes::<Response>(&stored.response)
+        .unwrap()
+        .outcome
+}
+
+fn range(lower: &[u8], upper: &[u8], limit: u32, count_only: bool) -> RangeOp {
+    RangeOp {
+        range: KeyRange::interval(lower.to_vec(), upper.to_vec()),
+        revision: None,
+        limit,
+        count_only,
+        keys_only: false,
+    }
+}
+
+#[test]
+fn a_range_past_the_view_budget_returns_its_page_and_counts_the_rest() {
+    // Found by T5 (#394): every read of a range holding more live keys
+    // than the view's budget was refused as too large, a page of 500 and
+    // a count alike, because the view loaded the whole range before the
+    // planner paged it. It loads the page now and counts the rest.
+    let mut applier = applier(ModelEngine::new());
+    let total = ViewBudget::SCHEMA.max_rows + 5;
+    seed_keys(&mut applier, total);
+    let all = (&[0u8][..], &[0xffu8, 0xff, 0xff, 0xff][..]);
+    let key = |i: u32| i.to_be_bytes().to_vec();
+    let cases = [
+        (500, false, 500),
+        // Zero is the schema's largest page, the whole budget's rows.
+        (0, false, ViewBudget::SCHEMA.max_rows as usize),
+        (0, true, 0),
+    ];
+    for (seq, (limit, count_only, rows)) in (1u64..).zip(cases) {
+        let read = req(CanonicalOperation::Range(range(
+            all.0, all.1, limit, count_only,
+        )));
+        let (command, record) = payload(seq, &read);
+        applier.apply_staged(command, &record).unwrap();
+        let Outcome::Range { items, count, more } = answered(&mut applier, seq) else {
+            panic!("limit {limit}, count_only {count_only}: not a range result");
+        };
+        assert_eq!(count, u64::from(total), "every live key is counted");
+        assert_eq!(more, !count_only, "the page is not the whole range");
+        assert_eq!(items.len(), rows);
+        for (i, item) in (0u32..).zip(&items) {
+            assert_eq!(item.key, key(i), "the page is the range's first keys");
+        }
+    }
+    // The next page starts after the last key of the first: the last
+    // page of the range is what the rest held.
+    let next = req(CanonicalOperation::Range(range(
+        &key(ViewBudget::SCHEMA.max_rows),
+        all.1,
+        0,
+        false,
+    )));
+    let (command, record) = payload(4, &next);
+    applier.apply_staged(command, &record).unwrap();
+    let Outcome::Range { items, count, more } = answered(&mut applier, 4) else {
+        panic!("not a range result");
+    };
+    assert_eq!((count, more, items.len()), (5, false, 5));
+    assert_eq!(items[4].key, key(total - 1));
+}
+
+#[test]
+fn a_transaction_counts_its_own_writes_in_a_paged_range() {
+    let mut applier = applier(ModelEngine::new());
+    let total = ViewBudget::SCHEMA.max_rows + 5;
+    seed_keys(&mut applier, total);
+    let all = (&[0u8][..], &[0xffu8, 0xff, 0xff, 0xff][..]);
+    let write = |key: Vec<u8>| {
+        BranchOp::Put(PutOp {
+            key,
+            value: b"w".to_vec(),
+            lease: None,
+            prev_kv: false,
+        })
+    };
+    // A new key before the first page's keys, and a key the range already
+    // holds, past the page: the count gains one, and the page starts at
+    // the new key.
+    let txn = req(CanonicalOperation::Txn(TxnOp {
+        compares: Vec::new(),
+        success: vec![
+            write(vec![0, 0, 0]),
+            write((total - 1).to_be_bytes().to_vec()),
+            BranchOp::Range(range(all.0, all.1, 3, false)),
+            BranchOp::Range(range(all.0, all.1, 0, true)),
+        ],
+        failure: Vec::new(),
+    }));
+    let (command, record) = payload(1, &txn);
+    applier.apply_staged(command, &record).unwrap();
+    let Outcome::Txn { results, .. } = answered(&mut applier, 1) else {
+        panic!("not a transaction result");
+    };
+    let Outcome::Range { items, count, more } = &results[2] else {
+        panic!("not a range result: {:?}", results[2]);
+    };
+    assert_eq!((*count, *more), (u64::from(total) + 1, true));
+    let keys: Vec<_> = items.iter().map(|i| i.key.clone()).collect();
+    assert_eq!(
+        keys,
+        vec![
+            vec![0, 0, 0],
+            0u32.to_be_bytes().to_vec(),
+            1u32.to_be_bytes().to_vec()
+        ]
+    );
+    let Outcome::Range { count, items, .. } = &results[3] else {
+        panic!("not a range result: {:?}", results[3]);
+    };
+    assert_eq!((*count, items.len()), (u64::from(total) + 1, 0));
+}
+
+#[test]
+fn a_read_at_a_revision_loads_its_page_and_counts_the_rest() {
+    // A small budget stands in for the schema's: a read at revision R
+    // keeps only the keys its page returns, counts the rest at R, and is
+    // no longer charged for the keys live now as well.
+    let mut applier = applier(ModelEngine::new());
+    let key = |i: u32| format!("k{i:02}").into_bytes();
+    let mut seq = 0u64;
+    let mut apply = |applier: &mut Applier<StoreWorker<ModelEngine>>, request: &LogicalRequest| {
+        seq += 1;
+        let (command, record) = payload(seq, request);
+        applier.apply_staged(command, &record).unwrap();
+    };
+    for i in 0..30 {
+        apply(&mut applier, &put(&key(i), b"old"));
+    }
+    let at = applier.kv_revision().unwrap();
+    // After R: ten more keys, and the first five rewritten.
+    for i in 30..40 {
+        apply(&mut applier, &put(&key(i), b"new"));
+    }
+    for i in 0..5 {
+        apply(&mut applier, &put(&key(i), b"new"));
+    }
+    let budget = ViewBudget {
+        max_rows: 8,
+        max_bytes: ViewBudget::SCHEMA.max_bytes,
+    };
+    let read = |revision: Option<KvRevision>, limit: u32, count_only: bool| {
+        let mut r = range(b"k", b"l", limit, count_only);
+        r.revision = revision;
+        req(CanonicalOperation::Range(r))
+    };
+    let gated = applier.store().reader().snapshot().unwrap();
+    let outcome = |request: &LogicalRequest| {
+        let view = coord_storage::build_read_view(&gated, NS, ALICE, request, budget)
+            .expect("the page fits the budget");
+        coord_state::plan(request, &view, &coord_state::PlanLimits::default())
+            .unwrap()
+            .response
+            .outcome
+    };
+    for (revision, total, value) in [(Some(at), 30, &b"old"[..]), (None, 40, &b"new"[..])] {
+        let Outcome::Range { items, count, more } = outcome(&read(revision, 5, false)) else {
+            panic!("not a range result");
+        };
+        assert_eq!((count, more), (total, true), "at {revision:?}");
+        let keys: Vec<_> = items.iter().map(|i| i.key.clone()).collect();
+        assert_eq!(keys, (0..5).map(key).collect::<Vec<_>>());
+        assert!(
+            items.iter().all(|i| i.entry.value == value),
+            "at {revision:?}"
+        );
+        let Outcome::Range { items, count, more } = outcome(&read(revision, 0, true)) else {
+            panic!("not a range result");
+        };
+        assert_eq!(
+            (count, more, items.len()),
+            (total, false, 0),
+            "at {revision:?}"
+        );
+    }
+    // A page larger than the budget is still refused by it.
+    assert_eq!(
+        coord_storage::build_read_view(&gated, NS, ALICE, &read(Some(at), 9, false), budget),
+        Err(coord_storage::ViewBuildError::BudgetExceeded)
+    );
 }

@@ -61,7 +61,6 @@
 //! The module is pure: no I/O, no clock, no row encoding. What a
 //! subject digest is computed over, where a readiness row lives and how
 //! a floor is published are task-53's.
-
 use alloc::collections::BTreeSet;
 use alloc::vec::Vec;
 
@@ -69,7 +68,20 @@ use crate::quorum::EpochVoters;
 use coord_types::identity::Digest32;
 use coord_types::ids::{ConfigurationEpoch, ExecutionPosition, ReplicaId};
 use serde::{Deserialize, Serialize};
+#[cfg(verus_keep_ghost)]
+use vstd::prelude::*;
 
+#[cfg(verus_keep_ghost)]
+pub mod proof;
+#[cfg(verus_keep_ghost)]
+use proof::*;
+
+#[cfg(verus_keep_ghost)]
+verus! {
+
+broadcast use {laws, configuration_epoch::comparisons, floor_candidate::comparisons};
+
+} // verus!
 /// What one floor names.
 ///
 /// `subject` is the whole identity of the checkpoint: cluster, domain,
@@ -79,7 +91,9 @@ use serde::{Deserialize, Serialize};
 /// them exactly. A floor whose signers agreed on a position but not on
 /// a subject would be a majority certifying two different states at one
 /// executed prefix.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[cfg_attr(not(verus_keep_ghost), derive(Serialize, Deserialize))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct FloorCandidate {
     /// Configuration the floor belongs to.
     pub epoch: ConfigurationEpoch,
@@ -96,7 +110,9 @@ pub struct FloorCandidate {
 /// once the complete checkpoint the subject names is durably its own,
 /// and recording it binds the voter never to vote again from a baseline
 /// below the candidate's position.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[cfg_attr(not(verus_keep_ghost), derive(Serialize, Deserialize))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Readiness {
     /// The voter that promised.
     pub voter: ReplicaId,
@@ -132,15 +148,21 @@ pub enum ReadinessError {
 }
 
 /// One voter's durable readiness row.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[cfg_attr(not(verus_keep_ghost), derive(Serialize))]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ReadinessLedger {
     voter: ReplicaId,
     epoch: ConfigurationEpoch,
     held: Option<FloorCandidate>,
 }
 
+#[cfg_attr(verus_keep_ghost, verus_verify)]
 impl ReadinessLedger {
     /// An empty ledger for `voter` in `epoch`.
+    #[cfg_attr(verus_keep_ghost, verus_spec(r =>
+        ensures r@ == (Promise { voter, epoch, held: None }),
+    ))]
     pub const fn new(voter: ReplicaId, epoch: ConfigurationEpoch) -> Self {
         ReadinessLedger {
             voter,
@@ -150,6 +172,9 @@ impl ReadinessLedger {
     }
 
     /// Rebuild from a durable row.
+    #[cfg_attr(verus_keep_ghost, verus_spec(r =>
+        ensures r@ == (Promise { voter, epoch, held }),
+    ))]
     pub const fn recovered(
         voter: ReplicaId,
         epoch: ConfigurationEpoch,
@@ -159,13 +184,18 @@ impl ReadinessLedger {
     }
 
     /// What this voter has promised, if anything.
+    #[cfg_attr(verus_keep_ghost, verus_spec(r => ensures r == self@.held))]
     pub const fn held(&self) -> Option<FloorCandidate> {
         self.held
     }
 
     /// The baseline this voter may not vote from below.
+    #[cfg_attr(verus_keep_ghost, verus_spec(r => ensures r@ == self@.floor()))]
     pub fn floor(&self) -> ExecutionPosition {
-        self.held.map_or(ExecutionPosition::ZERO, |c| c.position)
+        match self.held {
+            Some(candidate) => candidate.position,
+            None => ExecutionPosition::ZERO,
+        }
     }
 
     /// Record readiness for `candidate`, returning the evidence a
@@ -175,6 +205,31 @@ impl ReadinessLedger {
     /// nothing: readiness is a promise, and promising the same thing
     /// twice is the same promise. That is what makes a retry after a
     /// lost reply safe.
+    #[cfg_attr(verus_keep_ghost, verus_spec(r =>
+        ensures
+            old(self)@.keeps(final(self)@),
+            match r {
+                Ok(readiness) => {
+                    &&& readiness == (Readiness { voter: old(self)@.voter, candidate })
+                    &&& candidate.epoch == old(self)@.epoch
+                    &&& voters.of_epoch() == old(self)@.epoch
+                    &&& voters@.contains(old(self)@.voter)
+                    &&& final(self)@.held == Some(candidate)
+                },
+                Err(why) => {
+                    &&& final(self)@ == old(self)@
+                    &&& match why {
+                        ReadinessError::EpochMismatch => candidate.epoch != old(self)@.epoch
+                            || voters.of_epoch() != old(self)@.epoch,
+                        ReadinessError::NotAVoter => !voters@.contains(old(self)@.voter),
+                        ReadinessError::Regression { held } => old(self)@.held == Some(held)
+                            && candidate.position@ < held.position@,
+                        ReadinessError::Competing { held } => old(self)@.held == Some(held)
+                            && candidate.position == held.position && candidate != held,
+                    }
+                },
+            },
+    ))]
     pub fn record(
         &mut self,
         voters: &EpochVoters,
@@ -234,30 +289,37 @@ pub enum ActivationError {
 }
 
 /// A floor a majority of the configuration's voters has certified.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[cfg_attr(not(verus_keep_ghost), derive(PartialEq, Eq, Serialize))]
+#[derive(Clone, Debug)]
 pub struct ActivatedFloor {
     candidate: FloorCandidate,
     signers: BTreeSet<ReplicaId>,
 }
 
+#[cfg_attr(verus_keep_ghost, verus_verify)]
 impl ActivatedFloor {
     /// What was certified.
+    #[cfg_attr(verus_keep_ghost, verus_spec(r => ensures r == self@.candidate))]
     pub const fn candidate(&self) -> FloorCandidate {
         self.candidate
     }
 
     /// The executed prefix at or below which protocol state may be
     /// forgotten.
+    #[cfg_attr(verus_keep_ghost, verus_spec(r => ensures r == self@.candidate.position))]
     pub const fn position(&self) -> ExecutionPosition {
         self.candidate.position
     }
 
     /// The checkpoint identity every signer agreed on.
+    #[cfg_attr(verus_keep_ghost, verus_spec(r => ensures r == self@.candidate.subject))]
     pub const fn subject(&self) -> Digest32 {
         self.candidate.subject
     }
 
     /// The configuration this floor belongs to.
+    #[cfg_attr(verus_keep_ghost, verus_spec(r => ensures r == self@.candidate.epoch))]
     pub const fn epoch(&self) -> ConfigurationEpoch {
         self.candidate.epoch
     }
@@ -265,6 +327,7 @@ impl ActivatedFloor {
     /// The voters that promised. Retained in the certificate because a
     /// floor's authority is the promises behind it, and an operator
     /// reading one has to be able to see whose they were.
+    #[cfg_attr(verus_keep_ghost, verus_spec(r => ensures r@ == self@.signers))]
     pub const fn signers(&self) -> &BTreeSet<ReplicaId> {
         &self.signers
     }
@@ -276,11 +339,17 @@ impl ActivatedFloor {
     /// forget, so its votes would be cast from a discarded baseline. It
     /// obtains the floor's state first; nothing about the floor makes
     /// it eligible in the meantime.
+    #[cfg_attr(verus_keep_ghost, verus_spec(r =>
+        ensures r == (baseline@ >= self@.candidate.position@),
+    ))]
     pub fn admits_voter(&self, baseline: ExecutionPosition) -> bool {
         baseline >= self.position()
     }
 
     /// What a message about `position` may do.
+    #[cfg_attr(verus_keep_ghost, verus_spec(r =>
+        ensures r is Retained <==> position@ <= self@.candidate.position@,
+    ))]
     pub fn verdict(&self, position: ExecutionPosition) -> FenceVerdict {
         if position <= self.position() {
             FenceVerdict::Retained
@@ -309,6 +378,30 @@ pub enum FenceVerdict {
 /// Every offered readiness must name one candidate of this epoch and
 /// come from a voter of it; duplicates from one voter count once. A
 /// majority certifies.
+#[cfg_attr(verus_keep_ghost, verus_spec(r =>
+    ensures match r {
+        Ok(floor) => {
+            &&& floor@.candidate.epoch == voters.of_epoch()
+            &&& is_majority(voters@, floor@.signers)
+            &&& forall|signer: ReplicaId| #[trigger] floor@.signers.contains(signer)
+                <==> ready@.contains(Readiness { voter: signer, candidate: floor@.candidate })
+            &&& forall|i: int| 0 <= i < ready.len()
+                ==> (#[trigger] ready[i]).candidate == floor@.candidate
+        },
+        Err(ActivationError::Empty) => ready.len() == 0,
+        Err(ActivationError::EpochMismatch) => exists|i: int| 0 <= i < ready.len()
+            && (#[trigger] ready[i]).candidate.epoch != voters.of_epoch(),
+        Err(ActivationError::Divided) => exists|i: int| 0 <= i < ready.len()
+            && (#[trigger] ready[i]).candidate != ready[0].candidate,
+        Err(ActivationError::NotAVoter { replica }) => !voters@.contains(replica)
+            && exists|i: int| 0 <= i < ready.len() && (#[trigger] ready[i]).voter == replica,
+        Err(ActivationError::NoQuorum { have, need }) => {
+            &&& have < need
+            &&& need == majority_of(voters@)
+            &&& have == signers_of(ready@).len()
+        },
+    },
+))]
 pub fn activate(
     voters: &EpochVoters,
     ready: &[Readiness],
@@ -321,7 +414,23 @@ pub fn activate(
         return Err(ActivationError::EpochMismatch);
     }
     let mut signers = BTreeSet::new();
+    #[cfg_attr(verus_keep_ghost, verus_spec(iter =>
+        invariant
+            iter.seq().unref() == ready@,
+            ready.len() > 0,
+            candidate == ready[0].candidate,
+            candidate.epoch == voters.of_epoch(),
+            btree_set_inv(&signers),
+            signers@ == signers_of(ready@.take(iter.index())),
+            signers@.subset_of(voters@),
+            forall|i: int| 0 <= i < iter.index() ==> (#[trigger] ready[i]).candidate == candidate,
+    ))]
     for offered in ready {
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            assert(ready@[iter.index()] == *offered);
+            lemma_signers_next(ready@, iter.index());
+        }
         if offered.candidate.epoch != voters.epoch() {
             return Err(ActivationError::EpochMismatch);
         }
@@ -334,6 +443,11 @@ pub fn activate(
             });
         }
         signers.insert(offered.voter);
+    }
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        assert(ready@.take(ready.len() as int) =~= ready@);
+        lemma_signed(ready@, candidate);
     }
     let need = voters.majority();
     if signers.len() < need {
@@ -379,7 +493,9 @@ pub struct FloorConflict {
 /// read itself holds a majority for one subject; otherwise the caller
 /// must resolve it with more evidence (the certificate, or a wider
 /// read) before installing anything. That resolution is task-53's.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[cfg_attr(not(verus_keep_ghost), derive(PartialEq, Eq, Serialize))]
+#[derive(Clone, Debug)]
 pub struct Discovered {
     /// Highest position any report is ready for.
     pub position: ExecutionPosition,
@@ -390,24 +506,63 @@ pub struct Discovered {
     pub evidence: Vec<Readiness>,
 }
 
+#[cfg_attr(verus_keep_ghost, verus_verify)]
 impl Discovered {
     /// The one subject, when the reports agree on it.
+    #[cfg_attr(verus_keep_ghost, verus_spec(r =>
+        requires btree_set_inv(&self.subjects),
+        ensures match r {
+            Some(subject) => self.subjects@ == set![subject],
+            None => self.subjects@.len() != 1,
+        },
+    ))]
     pub fn subject(&self) -> Option<Digest32> {
-        if self.subjects.len() == 1 {
-            self.subjects.iter().next().copied()
-        } else {
-            None
+        if self.subjects.len() != 1 {
+            return None;
         }
+        let mut subjects = self.subjects.iter();
+        #[cfg(verus_keep_ghost)]
+        proof_decl! {
+            let ghost all = subjects.remaining().unref();
+        }
+        let subject = subjects.next();
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            lemma_only_member(self.subjects@, all);
+        }
+        subject.copied()
     }
 
     /// The distinct voters of the read that reported readiness for
     /// `subject` at the discovered position.
+    #[cfg_attr(verus_keep_ghost, verus_spec(r =>
+        ensures
+            btree_set_inv(&r),
+            r@ == ready_among(self.evidence@, subject),
+    ))]
     pub fn ready_for(&self, subject: Digest32) -> BTreeSet<ReplicaId> {
-        self.evidence
-            .iter()
-            .filter(|r| r.candidate.subject == subject)
-            .map(|r| r.voter)
-            .collect()
+        let mut ready = BTreeSet::new();
+        #[cfg_attr(verus_keep_ghost, verus_spec(iter =>
+            invariant
+                iter.seq().unref() == self.evidence@,
+                btree_set_inv(&ready),
+                ready@ == ready_among(self.evidence@.take(iter.index()), subject),
+        ))]
+        for report in &self.evidence {
+            #[cfg(verus_keep_ghost)]
+            proof! {
+                assert(self.evidence@[iter.index()] == *report);
+                lemma_ready_next(self.evidence@, iter.index(), subject);
+            }
+            if report.candidate.subject == subject {
+                ready.insert(report.voter);
+            }
+        }
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            assert(self.evidence@.take(self.evidence@.len() as int) =~= self.evidence@);
+        }
+        ready
     }
 
     /// The subject a majority of `voters` in this read is ready for, if
@@ -419,15 +574,73 @@ impl Discovered {
     /// when no subject reaches a majority within the read, which is not
     /// evidence that nothing was certified -- only that this read
     /// cannot tell which.
+    #[cfg_attr(verus_keep_ghost, verus_spec(r =>
+        requires btree_set_inv(&self.subjects),
+        ensures match r {
+            Some(subject) => {
+                &&& self.subjects@.contains(subject)
+                &&& is_majority(voters@, ready_among(self.evidence@, subject).intersect(voters@))
+            },
+            None => forall|subject: Digest32| #[trigger] self.subjects@.contains(subject)
+                ==> !is_majority(
+                    voters@,
+                    ready_among(self.evidence@, subject).intersect(voters@),
+                ),
+        },
+    ))]
     pub fn certified(&self, voters: &EpochVoters) -> Option<Digest32> {
-        self.subjects.iter().copied().find(|subject| {
-            self.ready_for(*subject)
-                .iter()
-                .filter(|v| voters.is_voter(v))
-                .count()
-                >= voters.majority()
-        })
+        #[cfg_attr(verus_keep_ghost, verus_spec(iter =>
+            invariant
+                iter.seq().unref().to_set() == self.subjects@,
+                forall|i: int| 0 <= i < iter.index() ==> !is_majority(
+                    voters@,
+                    ready_among(self.evidence@, #[trigger] iter.seq().unref()[i])
+                        .intersect(voters@),
+                ),
+        ))]
+        for subject in self.subjects.iter() {
+            #[cfg(verus_keep_ghost)]
+            proof! {
+                assert(iter.seq().unref()[iter.index()] == *subject);
+            }
+            if ready_voters(&self.ready_for(*subject), voters) >= voters.majority() {
+                return Some(*subject);
+            }
+        }
+        None
     }
+}
+
+/// How many of `ready` vote.
+#[cfg_attr(verus_keep_ghost, verus_spec(r =>
+    requires btree_set_inv(ready),
+    ensures r == ready@.intersect(voters@).len(),
+))]
+fn ready_voters(ready: &BTreeSet<ReplicaId>, voters: &EpochVoters) -> usize {
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        lemma_none_votes(voters@);
+    }
+    let mut voting = 0;
+    #[cfg_attr(verus_keep_ghost, verus_spec(iter =>
+        invariant
+            iter.seq().unref().to_set() == ready@,
+            iter.seq().unref().no_duplicates(),
+            voting <= iter.index(),
+            iter.seq().len() == ready.len(),
+            voting == voters_in(iter.seq().unref(), iter.index(), voters@),
+            iter.index() == iter.seq().len() ==> voting == ready@.intersect(voters@).len(),
+    ))]
+    for voter in ready.iter() {
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            lemma_one_more_votes(iter.seq().unref(), iter.index(), voters@);
+        }
+        if voters.is_voter(voter) {
+            voting += 1;
+        }
+    }
+    voting
 }
 
 /// The floor a recovery discovers from the readiness a majority
@@ -456,19 +669,63 @@ impl Discovered {
 /// proceed below a majority before it calls this; in this repository
 /// that is `coord-checkpoint`'s `recovery_obligation` (task-53), which
 /// answers a short read with `TrimError::NoQuorum`.
+#[cfg_attr(verus_keep_ghost, verus_spec(r =>
+    ensures match r {
+        Some(found) => btree_set_inv(&found.subjects) && found.is_of(reports@),
+        None => reports.len() == 0,
+    },
+))]
 pub fn discover(reports: &[Readiness]) -> Option<Discovered> {
-    let position = reports.iter().map(|r| r.candidate.position).max()?;
-    let evidence: Vec<Readiness> = reports
-        .iter()
-        .filter(|r| r.candidate.position == position)
-        .copied()
-        .collect();
-    let subjects = evidence.iter().map(|r| r.candidate.subject).collect();
-    Some(Discovered {
+    let mut position = reports.first()?.candidate.position;
+    #[cfg_attr(verus_keep_ghost, verus_spec(iter =>
+        invariant
+            iter.seq().unref() == reports@,
+            exists|i: int| 0 <= i < reports.len()
+                && (#[trigger] reports[i]).candidate.position == position,
+            forall|i: int| 0 <= i < iter.index()
+                ==> (#[trigger] reports[i]).candidate.position@ <= position@,
+    ))]
+    for report in reports {
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            assert(reports@[iter.index()] == *report);
+        }
+        if report.candidate.position > position {
+            position = report.candidate.position;
+        }
+    }
+    let mut found = Discovered {
         position,
-        subjects,
-        evidence,
-    })
+        subjects: BTreeSet::new(),
+        evidence: Vec::new(),
+    };
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        lemma_found_none(found, reports@);
+    }
+    #[cfg_attr(verus_keep_ghost, verus_spec(iter =>
+        invariant
+            iter.seq().unref() == reports@,
+            found.position == position,
+            btree_set_inv(&found.subjects),
+            found.holds(reports@.take(iter.index())),
+    ))]
+    for report in reports {
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            assert(reports@[iter.index()] == *report);
+            lemma_found_next(found, reports@, iter.index());
+        }
+        if report.candidate.position == position {
+            found.subjects.insert(report.candidate.subject);
+            found.evidence.push(*report);
+        }
+    }
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        assert(reports@.take(reports.len() as int) =~= reports@);
+    }
+    Some(found)
 }
 
 /// What installing a floor did.
@@ -483,36 +740,83 @@ pub enum FloorInstall {
 }
 
 /// The activated floor one replica holds. Never lowered.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[cfg_attr(not(verus_keep_ghost), derive(PartialEq, Eq, Serialize))]
+#[derive(Clone, Debug)]
 pub struct FloorLedger {
     epoch: ConfigurationEpoch,
     held: Option<ActivatedFloor>,
 }
 
+#[cfg_attr(verus_keep_ghost, verus_verify)]
 impl FloorLedger {
     /// An empty ledger for `epoch`.
+    #[cfg_attr(verus_keep_ghost, verus_spec(r =>
+        ensures r@ == (Held { epoch, floor: None }),
+    ))]
     pub const fn new(epoch: ConfigurationEpoch) -> Self {
         FloorLedger { epoch, held: None }
     }
 
     /// Rebuild from a durable certificate.
+    #[cfg_attr(verus_keep_ghost, verus_spec(r =>
+        ensures r@ == (Held { epoch, floor: held }),
+    ))]
     pub const fn recovered(epoch: ConfigurationEpoch, held: Option<ActivatedFloor>) -> Self {
         FloorLedger { epoch, held }
     }
 
     /// The floor held, if any.
+    #[cfg_attr(verus_keep_ghost, verus_spec(r =>
+        ensures match r {
+            Some(floor) => self@.floor == Some(*floor),
+            None => self@.floor is None,
+        },
+    ))]
     pub const fn held(&self) -> Option<&ActivatedFloor> {
         self.held.as_ref()
     }
 
     /// The executed prefix this replica may forget at or below.
+    #[cfg_attr(verus_keep_ghost, verus_spec(r => ensures r@ == self@.position()))]
     pub fn position(&self) -> ExecutionPosition {
-        self.held
-            .as_ref()
-            .map_or(ExecutionPosition::ZERO, ActivatedFloor::position)
+        match &self.held {
+            Some(floor) => floor.position(),
+            None => ExecutionPosition::ZERO,
+        }
     }
 
     /// Install `floor`, keeping the higher of the two.
+    #[cfg_attr(verus_keep_ghost, verus_spec(r =>
+        ensures
+            final(self)@.epoch == old(self)@.epoch,
+            match r {
+                Ok(FloorInstall::Advanced) => {
+                    &&& final(self)@.floor == Some(floor)
+                    &&& floor@.candidate.epoch == old(self)@.epoch
+                    &&& old(self)@.floor matches Some(held)
+                        ==> held@.candidate.position@ < floor@.candidate.position@
+                },
+                Ok(FloorInstall::AlreadyCovered) => {
+                    &&& final(self)@ == old(self)@
+                    &&& floor@.candidate.epoch == old(self)@.epoch ==> {
+                        &&& old(self)@.floor matches Some(held)
+                        &&& floor@.candidate.position@ <= held@.candidate.position@
+                        &&& floor@.candidate.position == held@.candidate.position
+                            ==> floor@.candidate.subject == held@.candidate.subject
+                    }
+                },
+                Err(conflict) => {
+                    &&& final(self)@ == old(self)@
+                    &&& old(self)@.floor matches Some(held)
+                    &&& conflict.position == held@.candidate.position
+                    &&& conflict.position == floor@.candidate.position
+                    &&& conflict.left == held@.candidate.subject
+                    &&& conflict.right == floor@.candidate.subject
+                    &&& conflict.left != conflict.right
+                },
+            },
+    ))]
     pub fn install(&mut self, floor: ActivatedFloor) -> Result<FloorInstall, FloorConflict> {
         if floor.epoch() != self.epoch {
             return Ok(FloorInstall::AlreadyCovered);

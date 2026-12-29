@@ -17,7 +17,9 @@ use alloc::vec::Vec;
 use serde::{Deserialize, Serialize};
 
 use crate::error::ValidationError;
-use crate::ids::{KvRevision, LeaseAuthorityEpoch, LeaseGeneration, LeaseId, NamespaceId};
+use crate::ids::{
+    KvRevision, LeaseAuthorityEpoch, LeaseGeneration, LeaseId, NamespaceId, SessionId,
+};
 
 /// Semantic limits (Section 19.3). Local scheduling budgets may be lower but
 /// cannot change a chosen result.
@@ -351,6 +353,18 @@ pub enum CanonicalOperation {
         /// Authority epoch the scheduler runs under.
         authority_epoch: LeaseAuthorityEpoch,
     },
+    /// Retire a session, for good (discriminant 15; task-d157).
+    ///
+    /// The service's own, as [`CanonicalOperation::ExpireLease`] is: a
+    /// leader proposes it for an operator who asked over its admin socket.
+    /// A command of the session ordered after it is refused. A build from
+    /// before it can't decode it, so a leader proposes one only while
+    /// `Feature::SessionRetirement` is active, and a collector takes none
+    /// from a caller.
+    RetireSession {
+        /// The session to end.
+        session: SessionId,
+    },
 }
 
 /// A canonical logical request: domain-scoped tenant plus operation.
@@ -402,10 +416,13 @@ impl LogicalRequest {
     }
 
     /// Canonical postcard encoding (the identity payload). Fails only when
-    /// the request is invalid or not canonical.
+    /// the request is invalid or not canonical. Counted, then encoded into
+    /// a buffer of that size, rather than one grown a field at a time.
     pub fn canonical_bytes(&self) -> Result<Vec<u8>, ValidationError> {
         self.validate()?;
-        postcard::to_allocvec(self).map_err(|_| ValidationError::RequestTooLarge)
+        let too_large = |_| ValidationError::RequestTooLarge;
+        let len = postcard::experimental::serialized_size(self).map_err(too_large)?;
+        postcard::to_extend(self, Vec::with_capacity(len)).map_err(too_large)
     }
 }
 
@@ -554,7 +571,8 @@ impl CanonicalOperation {
             // an unknown lease or a moved renewal sequence is a no-op
             // outcome, not a malformed request.
             CanonicalOperation::EstablishLeaseAuthority { .. }
-            | CanonicalOperation::ExpireLease { .. } => {}
+            | CanonicalOperation::ExpireLease { .. }
+            | CanonicalOperation::RetireSession { .. } => {}
         }
         if cost > limits::MAX_REQUEST_BYTES {
             return Err(ValidationError::RequestTooLarge);

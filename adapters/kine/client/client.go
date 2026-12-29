@@ -33,6 +33,11 @@ var (
 	// ErrBindRejected: the frontend refused the session binding (the
 	// token was not accepted, or the answer was not an acknowledgement).
 	ErrBindRejected = errors.New("bind rejected")
+	// ErrBindUnavailable: the frontend can't bind now (its copy of the
+	// policy may be behind the domain's, or the session isn't decided
+	// yet). Nothing refused the token, so it is kept. Bind again, here
+	// later or at another frontend.
+	ErrBindUnavailable = errors.New("bind unavailable")
 	// ErrWatchLost: the watch stream or its connection ended without a
 	// close frame; resume from the last complete revision.
 	ErrWatchLost = errors.New("watch lost")
@@ -88,6 +93,10 @@ type Outcome struct {
 type PoolLimits struct {
 	// MaxStreams is the concurrent request streams in flight.
 	MaxStreams int
+	// MaxWait bounds how long a call waits for one of them when all are
+	// in flight, before it is refused with ErrPoolExhausted (default: the
+	// frame timeout).
+	MaxWait time.Duration
 }
 
 // Config configures a Client.
@@ -199,6 +208,9 @@ func withDefaults(cfg Config) Config {
 	}
 	if cfg.Limits.MaxStreams <= 0 {
 		cfg.Limits.MaxStreams = 64
+	}
+	if cfg.Limits.MaxWait <= 0 {
+		cfg.Limits.MaxWait = cfg.FrameTimeout
 	}
 	if cfg.BindingMargin == 0 {
 		cfg.BindingMargin = 5 * time.Second
@@ -447,9 +459,20 @@ func readHelloAck(ctx context.Context, stream *quic.Stream, lane Lane) error {
 	}
 }
 
+// closeRejected is the close code a frontend refuses a binding with
+// (spec/wire-v1.md: Rejected).
+const closeRejected = 2
+
+// reasonBindUnavailable is the close reason of a frontend that can't
+// bind now, and that refuses no token by saying so (#320 follow-up).
+const reasonBindUnavailable = "bind unavailable"
+
 // bindSession presents the token on its own stream and requires a
-// BindAck within the frame timeout; anything else (a Close, a reset, a
-// timeout) is a rejected binding and the connection is not used.
+// BindAck within the frame timeout; anything else the frontend answers
+// (a Close, a reset) is a rejected binding and the connection is not
+// used. Two exceptions keep the token: a frontend that says it can't bind
+// now, and a wait that runs out before the frontend answers at all.
+// ErrBindUnavailable says to bind again.
 func (c *Client) bindSession(ctx context.Context, conn *quic.Conn, token string) error {
 	frame, err := wire.EncodeBind(wire.Bind{Token: []byte(token)})
 	if err != nil {
@@ -467,8 +490,27 @@ func (c *Client) bindSession(ctx context.Context, conn *quic.Conn, token string)
 	_ = stream.Close()
 	answer, err := readOneFrame(bindCtx, stream)
 	if err != nil {
+		if bindUnavailable(bindCtx, conn, err) {
+			return ErrBindUnavailable
+		}
+		if bindCtx.Err() != nil {
+			// The wait ran out here before the frontend said anything:
+			// its own deadline starts after ours, so its answer (a
+			// retryable close included) can still be on the way. Nothing
+			// refused the token, so it is kept (#334 review).
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			return ErrBindUnavailable
+		}
 		c.invalidateToken()
 		return ErrBindRejected
+	}
+	if msg, err := wire.Decode(answer); err == nil {
+		if closing, ok := msg.(wire.Close); ok && closing.Code == closeRejected &&
+			string(closing.Reason) == reasonBindUnavailable {
+			return ErrBindUnavailable
+		}
 	}
 	ack, err := wire.DecodeBindAck(answer)
 	if err != nil {
@@ -476,6 +518,28 @@ func (c *Client) bindSession(ctx context.Context, conn *quic.Conn, token string)
 		return ErrBindRejected
 	}
 	return c.adopt(ack, sha256.Sum256([]byte(token)))
+}
+
+// bindUnavailable says whether a bind read that failed with readErr was a
+// frontend saying it can't bind now. The frontend ends the bind stream
+// unanswered and then closes the connection with the reason, so the read
+// can see either first: an ended stream waits, within ctx, for the close
+// that explains it.
+func bindUnavailable(ctx context.Context, conn *quic.Conn, readErr error) bool {
+	said := func(err error) bool {
+		var app *quic.ApplicationError
+		return errors.As(err, &app) && app.Remote &&
+			app.ErrorCode == closeRejected && app.ErrorMessage == reasonBindUnavailable
+	}
+	if said(readErr) {
+		return true
+	}
+	select {
+	case <-conn.Context().Done():
+		return said(context.Cause(conn.Context()))
+	case <-ctx.Done():
+		return false
+	}
 }
 
 // invalidateToken tells a caching token source that the credential it
@@ -592,13 +656,30 @@ func (c *Client) Close() {
 // outcome. A stream reset or a timeout is an explicit unknown outcome,
 // never a silent success; the connection is dropped so the next call
 // warm-reconnects with the same identity.
+//
+// The pool never holds more than MaxStreams requests in flight. A call
+// that finds it full waits for a slot, for at most MaxWait (a frame
+// timeout by default) and never past its context, and is then refused with ErrPoolExhausted,
+// having sent nothing. Waiting is what an etcd client expects of its
+// server: a Kubernetes API server starting up lists and watches every
+// resource type at once, far past 64, and a refusal there fails those
+// calls instead of queuing them behind the rest.
 func (c *Client) Do(ctx context.Context, frame []byte) (Outcome, error) {
 	select {
 	case c.sem <- struct{}{}:
-		defer func() { <-c.sem }()
 	default:
-		return Outcome{}, ErrPoolExhausted
+		wait := time.NewTimer(c.cfg.Limits.MaxWait)
+		select {
+		case c.sem <- struct{}{}:
+			wait.Stop()
+		case <-wait.C:
+			return Outcome{}, ErrPoolExhausted
+		case <-ctx.Done():
+			wait.Stop()
+			return Outcome{}, ctx.Err()
+		}
 	}
+	defer func() { <-c.sem }()
 	conn, err := c.connect(ctx)
 	if err != nil {
 		return Outcome{}, err

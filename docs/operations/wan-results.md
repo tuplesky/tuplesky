@@ -152,7 +152,7 @@ caller's plane in a biased select, peer first, and on a busy domain the
 peer plane is ready on every poll, so the caller's plane was never
 polled: 4560 api events served and then not one more while the peer arm
 took another 80000. The bias is a budget now. Both are written up in
-[the implementation notes](../tuplesky-impl-notes.md).
+[the implementation notes](../archive/tuplesky-alpha-impl-notes.md).
 
 The remaining losses are what a deadline is for. The rows that lose 2
 or 4 of 400 report a p99 at 10.09 and 10.17 seconds against a 10-second

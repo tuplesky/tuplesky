@@ -4,21 +4,25 @@
 //! table, the bound Sync selections, the payloads and the execution
 //! frontier all come from durable state, never from a message.
 
+mod payloads;
+
 use std::ops::Bound;
 
 use coord_consensus::rows::{
     DEPENDENCY_TAG, PromiseRecordV1, SYNC_TAG, SealRecordV1, decode_dependency, decode_payload,
-    decode_promise, decode_seal, decode_sync, payload_key, promise_key, seal_key,
+    decode_promise, decode_seal, decode_sync, promise_key, seal_key,
 };
-use coord_consensus::{CommandRecord, PayloadRecordV1, SyncDecision};
+use coord_consensus::{CatchUpEntry, CommandRecord, PayloadRecordV1, SyncDecision};
 use coord_store_api::engine::{Direction, EngineError, ErrorClass, OrderedRead, ScanRequest};
 use coord_store_api::registry::Collection;
-use coord_types::identity::Digest32;
 use coord_types::ids::{Ballot, ConfigurationEpoch, ExecutionPosition};
 use coord_types::logical_v1::LogicalRequest;
 use coord_types::{CommandId, RetryKey};
 
-use crate::codecs::{self, ExecutedRecordV1};
+use self::payloads::{Broken, Handed};
+use crate::codecs::{self, ExecutedRecordV1, ExecutionRecordV1, position_key};
+use crate::intake::ProtocolKey;
+use crate::view::GatedView;
 use crate::views::ViewBudget;
 
 /// The epoch's durable promise row, if any.
@@ -50,21 +54,22 @@ pub struct RecoveredProtocol {
     /// says this replica has no seal, never that the transition was
     /// cancelled -- that is a quorum's fact, not one replica's.
     pub seal: Option<SealRecordV1>,
-    /// Dependency rows, keyed by command.
+    /// Dependency rows, keyed by command, in command order.
     pub records: Vec<(CommandId, CommandRecord)>,
     /// Bound Sync selections, in key (ballot number, leader) order.
     pub syncs: Vec<(Ballot, SyncDecision)>,
     /// Payloads of the recovered commands (a recovered command whose
-    /// payload row is missing is a corrupt projection, reported as such).
+    /// payload row is missing is a corrupt projection, reported as such,
+    /// except a decided nothing, which has none: task-d121).
     pub payloads: Vec<(CommandId, PayloadRecordV1)>,
     /// Executed identities with their positions, in position order.
     ///
     /// Trimming may remove the dependency rows of executed commands, so
     /// this is what still has rows, not the whole executed history.
     pub executed: Vec<(CommandId, ExecutionPosition)>,
-    /// Every other executed identity: commands whose `executed_v1` row
-    /// survives and whose dependency row does not, in key order
-    /// (task-d05).
+    /// Every other executed identity: commands whose executed row
+    /// survives and whose dependency row does not, in execution order
+    /// (task-d05; the order since task-d12).
     ///
     /// A checkpoint trim removes the dependency rows of an executed
     /// prefix and keeps its executed rows. Read only through the
@@ -73,6 +78,25 @@ pub struct RecoveredProtocol {
     /// retired latest -- failed the execution guard on every restart.
     /// This is the executed answer for them.
     pub history: Vec<CommandId>,
+    /// The commands of `history` executed as a decided nothing
+    /// (task-d121): their executed row holds the canonical refusal's
+    /// digest and no revision, which no other execution writes
+    /// ([`crate::retry::decided_nothing_digest`]). Their dependency rows
+    /// are gone, so the row is the only place a restart reads that they
+    /// were decided as nothing, and a submission of one is refused as
+    /// decided rather than answered `Forgotten` (#328's item 6).
+    pub nothing_history: Vec<CommandId>,
+    /// Every executed identity, with its position, in position order: what
+    /// a restart restores as executed, so the last one restored is the
+    /// last command this replica executed (task-d12). Unlike `executed`
+    /// and `history` apart, one list in the order executed: under the
+    /// bounded read (task-d116) the identities without a record are spread
+    /// through history.
+    pub identities: Vec<(CommandId, ExecutionPosition)>,
+    /// How many of `records` are keys' tails below the recent window,
+    /// handed with only the keys whose tails name them (task-d116): zero
+    /// from the full read.
+    pub tails: usize,
     /// The durable execution frontier: how far this store has actually
     /// executed, whatever protocol rows survive.
     pub frontier: ExecutionPosition,
@@ -88,6 +112,9 @@ impl Default for RecoveredProtocol {
             payloads: Vec::new(),
             executed: Vec::new(),
             history: Vec::new(),
+            nothing_history: Vec::new(),
+            identities: Vec::new(),
+            tails: 0,
             frontier: ExecutionPosition::ZERO,
         }
     }
@@ -162,12 +189,278 @@ fn corrupt(what: &'static str) -> EngineError {
 /// result; applied to the whole recovery, it made a healthy voter whose
 /// history outgrew it unable ever to start again. What recovery keeps in
 /// memory is what the machine keeps for the life of the process anyway,
-/// as with [`read_history`].
+/// as with its executed history.
 pub fn read_protocol<V: OrderedRead>(
     view: &V,
     epoch: ConfigurationEpoch,
     budget: ViewBudget,
 ) -> Result<RecoveredProtocol, EngineError> {
+    let Live {
+        promise,
+        seal,
+        mut records,
+        syncs,
+    } = read_live(view, epoch, budget)?;
+    // Every executed row, in the order executed (task-d113, step 2: keyed
+    // by position, so no sort). The commands with a decided record of this
+    // epoch are the machine's executed answers; the rest are its history.
+    let mut executions: std::collections::BTreeMap<CommandId, ExecutionPosition> =
+        std::collections::BTreeMap::new();
+    let mut by_position: std::collections::BTreeMap<ExecutionPosition, CommandId> =
+        std::collections::BTreeMap::new();
+    let Identities { in_order, nothings } = read_identities(view, budget, |command, position| {
+        executions.insert(command, position);
+        by_position.insert(position, command);
+    })?;
+    // An executed command's decided record moved at its execution to
+    // `decided_v1`, under its position (task-d113, step 2, the bound). Those
+    // of this epoch are restored as its dependency row was before the move,
+    // so each key's latest command, which a key keeps naming after the
+    // command executes, comes back with its paths.
+    let epoch_bytes = epoch.to_be_bytes();
+    scan_rows(view, Collection::DecidedV1, budget, |key, value| {
+        let position = codecs::position_of(key)?;
+        let (decided_in, record) = codecs::split_decided(value)?;
+        if decided_in != epoch_bytes {
+            return Ok(());
+        }
+        let command = by_position
+            .get(&position)
+            .copied()
+            .ok_or_else(|| corrupt("a decided record at a position with no executed row"))?;
+        records.push((command, decode_dependency(record)?));
+        Ok(())
+    })?;
+    finish(
+        view,
+        records,
+        &executions,
+        None,
+        in_order,
+        &nothings,
+        promise,
+        seal,
+        syncs,
+        0,
+        budget,
+    )
+}
+
+/// The follower a restart builds from `recovered` (design Section 5.2):
+/// its ledger and table from the records, then every executed identity
+/// restored in execution order, so the last one restored is the last
+/// command this replica executed (task-d12), then the decided nothings
+/// and the payloads. With the bounded read (task-d116) the identities
+/// with no record are spread through history, not all older than every
+/// record, so one list in position order, not history then executed.
+///
+/// One place for coordd and for the tests that hold the bounded read to
+/// the full one: the follower each builds is the one compared.
+pub fn recover_follower(
+    config: coord_consensus::FollowerConfig,
+    recovered: RecoveredProtocol,
+    executed_through: ExecutionPosition,
+) -> coord_consensus::Follower {
+    let RecoveredProtocol {
+        promise,
+        seal,
+        records,
+        payloads,
+        syncs,
+        nothing_history,
+        identities,
+        ..
+    } = recovered;
+    coord_consensus::Follower::recover_with_syncs(
+        config,
+        promise,
+        seal,
+        records,
+        payloads.iter().map(|(c, p)| (*c, p.clone())),
+        syncs,
+        executed_through,
+    )
+    .restore_execution(executed_through, identities.iter().map(|(c, _)| *c))
+    .restore_nothing_history(nothing_history)
+    .restore_payloads(payloads)
+}
+
+/// Read only what a restarted follower keeps (task-d116; design Section
+/// 17.18, point 1), where [`read_protocol`] reads every record it ever
+/// executed and the follower forgets nearly all of them.
+///
+/// * **The records:** the commands not executed, as before; the decided
+///   records of the recent window, the top `window` of this epoch that
+///   the follower retires, read down from the top of `decided_v1`; and
+///   each key's tails of this epoch below it, from
+///   the recovery map (point 2), each handed with only the keys whose
+///   tails name it, so `restore` counts it for those keys alone and
+///   builds every key's `last` as the full read does.
+/// * **The payloads:** the pending ones and the window's. A tail below the
+///   window comes without one.
+/// * **The identities:** every executed command, in position order, from
+///   `execution_v1`. This and their restore are what still grow with
+///   history.
+///
+/// The window bounds the records handed over, not the rows read. The
+/// scan down `decided_v1` passes over records of other epochs, so where
+/// this epoch's records are sparse among records rewritten into a later
+/// one, it reads down through those, as far as the whole of `decided_v1`.
+/// It cannot stop at the first record of an older epoch: an older
+/// rewrite may sit above more of this epoch's.
+///
+/// Tails the map does not keep past the last stale record (a store with
+/// no map, the reference one; or a cut above a stale record not yet
+/// rebuilt) are folded from `decided_v1` here instead, which reads every
+/// decided record as the full read does.
+pub fn read_protocol_kept<V: OrderedRead>(
+    view: &V,
+    epoch: ConfigurationEpoch,
+    budget: ViewBudget,
+    window: usize,
+) -> Result<RecoveredProtocol, EngineError> {
+    let Live {
+        promise,
+        seal,
+        mut records,
+        syncs,
+    } = read_live(view, epoch, budget)?;
+    let Identities { in_order, nothings } = read_identities(view, budget, |_, _| {})?;
+    let command_at = |position: ExecutionPosition| {
+        in_order
+            .binary_search_by_key(&position, |(_, p)| *p)
+            .ok()
+            .map(|at| in_order[at].0)
+    };
+    // The window: the top `window` decided records of this epoch that the
+    // follower retires (those with a payload, a decided nothing's
+    // included), read down from the top of `decided_v1`, with any other
+    // record of the epoch among them. These are what its `recent`
+    // remembers after the restore, as after the full read.
+    let mut executions: std::collections::BTreeMap<CommandId, ExecutionPosition> =
+        std::collections::BTreeMap::new();
+    let epoch_bytes = epoch.to_be_bytes();
+    let mut retiring = 0usize;
+    let mut low: Option<ExecutionPosition> = None;
+    let mut resume: Option<Vec<u8>> = None;
+    'window: loop {
+        if window == 0 {
+            break;
+        }
+        let page = view.scan_page(
+            Collection::DecidedV1.id(),
+            &ScanRequest {
+                lower: Bound::Unbounded,
+                upper: Bound::Unbounded,
+                direction: Direction::Reverse,
+                resume_after: resume.take(),
+                max_rows: budget.max_rows.max(1).try_into().expect("non-zero"),
+                max_bytes: budget.max_bytes.max(1).try_into().expect("non-zero"),
+            },
+        )?;
+        for row in &page.rows {
+            let position = codecs::position_of(&row.key)?;
+            let (decided_in, record) = codecs::split_decided(&row.value)?;
+            if decided_in != epoch_bytes {
+                continue;
+            }
+            let command = command_at(position)
+                .ok_or_else(|| corrupt("a decided record at a position with no executed row"))?;
+            let record = decode_dependency(record)?;
+            if record.payload.is_some() {
+                retiring += 1;
+            }
+            executions.insert(command, position);
+            records.push((command, record));
+            low = Some(position);
+            if retiring == window {
+                break 'window;
+            }
+        }
+        match page.rows.last() {
+            Some(last) if !page.exhausted => resume = Some(last.key.clone()),
+            _ => {
+                // Fewer than `window`: the window is all of them, and
+                // nothing executed is below it.
+                low = in_order.first().map(|(_, p)| *p);
+                break;
+            }
+        }
+    }
+    // Each key's tails below the window, with the keys whose tails name
+    // them (design Section 17.18, point 2: the restriction).
+    // The first position of the window: everything executed below it is
+    // forgotten by the follower. With no window, that is everything.
+    let below = if window == 0 {
+        in_order.last().and_then(|(_, p)| p.checked_next().ok())
+    } else {
+        low
+    };
+    let held = if crate::tails::kept_in(view)? {
+        crate::tails::read_tails(view, epoch_bytes)?
+    } else {
+        crate::tails::read_tails(&crate::tails::Fold::of_view(view)?.into_map(), epoch_bytes)?
+    };
+    // Each tail's position, its decided value, and the keys naming it.
+    let mut tails: std::collections::BTreeMap<CommandId, (ExecutionPosition, Vec<u8>, Keys)> =
+        std::collections::BTreeMap::new();
+    for (key, named) in held {
+        for (tail, decided) in named {
+            if below.is_some_and(|below| tail.position >= below) {
+                // In the window: its record is there whole.
+                continue;
+            }
+            tails
+                .entry(tail.command)
+                .or_insert_with(|| (tail.position, decided, Vec::new()))
+                .2
+                .push(key.clone());
+        }
+    }
+    let count = tails.len();
+    for (command, (position, decided, keys)) in tails {
+        let (decided_in, record) = codecs::split_decided(&decided)?;
+        if decided_in != epoch_bytes {
+            return Err(corrupt("a key's tail kept under another epoch's record"));
+        }
+        let mut record = decode_dependency(record)?;
+        record.keys.retain(|k| keys.contains(k));
+        executions.insert(command, position);
+        records.push((command, record));
+    }
+    finish(
+        view,
+        records,
+        &executions,
+        below,
+        in_order,
+        &nothings,
+        promise,
+        seal,
+        syncs,
+        count,
+        budget,
+    )
+}
+
+/// A record's keys.
+type Keys = Vec<Vec<u8>>;
+
+/// What [`read_live`] reads.
+struct Live {
+    promise: Option<PromiseRecordV1>,
+    seal: Option<SealRecordV1>,
+    records: Vec<(CommandId, CommandRecord)>,
+    syncs: Vec<(Ballot, SyncDecision)>,
+}
+
+/// The epoch's live protocol state: its promise and seal, the dependency
+/// rows of the commands not executed, and the bound Sync selections.
+fn read_live<V: OrderedRead>(
+    view: &V,
+    epoch: ConfigurationEpoch,
+    budget: ViewBudget,
+) -> Result<Live, EngineError> {
     let promise = read_promise(view, epoch)?;
     let seal = match view.get(Collection::ProtocolV1.id(), &seal_key(epoch))? {
         None => None,
@@ -194,11 +487,20 @@ pub fn read_protocol<V: OrderedRead>(
         )?;
         for row in &page.rows {
             match row.key.get(8) {
-                Some(&DEPENDENCY_TAG) if row.key.len() == 41 => {
-                    let mut id = [0u8; 32];
-                    id.copy_from_slice(&row.key[9..]);
-                    records.push((CommandId(Digest32(id)), decode_dependency(&row.value)?));
-                }
+                // Keyed by intake order (task-d113): the command is the
+                // key's suffix.
+                Some(&DEPENDENCY_TAG) => match crate::intake::parse(&row.key) {
+                    ProtocolKey::Intake { command, .. } => {
+                        records.push((command, decode_dependency(&row.value)?));
+                    }
+                    ProtocolKey::ByCommand { .. } => {
+                        return Err(corrupt(
+                            "a dependency row keyed by command: a store of the layout before \
+                             task-d113",
+                        ));
+                    }
+                    ProtocolKey::Other => {}
+                },
                 Some(&SYNC_TAG) if row.key.len() == 33 => {
                     let decision = decode_sync(&row.value)?.decision;
                     syncs.push((decision.ballot, decision));
@@ -211,39 +513,141 @@ pub fn read_protocol<V: OrderedRead>(
             _ => break,
         }
     }
-    let mut payloads = Vec::with_capacity(records.len());
-    let mut executed = Vec::new();
-    for (command, record) in &records {
-        if record.payload.is_some() {
-            match view.get(Collection::PayloadV1.id(), &payload_key(command))? {
-                Some(bytes) => {
-                    let payload = decode_payload(&bytes)?;
-                    // The row is only this command's payload if it rehashes
-                    // to this identity. A well-formed payload under the
-                    // wrong key would otherwise be bound to a retry key and
-                    // served to peers, and the mismatch would surface only
-                    // when the command executed.
-                    let request: LogicalRequest = postcard::from_bytes(&payload.logical)
-                        .map_err(|_| corrupt("recovered payload is not a canonical request"))?;
-                    let derived = CommandId::derive(&payload.retry_key, &request)
-                        .map_err(|_| corrupt("recovered payload has no derivable identity"))?;
-                    if derived != *command {
-                        return Err(corrupt("recovered payload does not match its command key"));
-                    }
-                    payloads.push((*command, payload));
-                }
-                None => return Err(corrupt("recovered command without its payload row")),
+    Ok(Live {
+        promise,
+        seal,
+        records,
+        syncs,
+    })
+}
+
+/// Every executed identity [`read_identities`] read.
+struct Identities {
+    /// In position order.
+    in_order: Vec<(CommandId, ExecutionPosition)>,
+    /// Those executed as a decided nothing (task-d121).
+    nothings: std::collections::BTreeSet<CommandId>,
+}
+
+/// Every executed row, in the order executed (task-d113, step 2: keyed by
+/// position, so no sort), each also passed to `each`.
+fn read_identities<V: OrderedRead>(
+    view: &V,
+    budget: ViewBudget,
+    mut each: impl FnMut(CommandId, ExecutionPosition),
+) -> Result<Identities, EngineError> {
+    let mut in_order = Vec::new();
+    let mut nothings = std::collections::BTreeSet::new();
+    let nothing_digest = crate::retry::decided_nothing_digest();
+    scan_executions(
+        view,
+        Bound::Unbounded,
+        Bound::Unbounded,
+        budget,
+        |position, row| {
+            if position != row.executed.position {
+                return Err(corrupt("an executed row under another position's key"));
             }
-        }
-        if let Some(bytes) =
-            view.get(Collection::ExecutedV1.id(), &codecs::executed_key(command))?
-        {
-            let ExecutedRecordV1 { position, .. } = codecs::decode_executed(&bytes)?;
-            executed.push((*command, position));
-        }
+            each(row.command, position);
+            in_order.push((row.command, position));
+            if row.executed.result_digest == nothing_digest && row.executed.revision.is_none() {
+                nothings.insert(row.command);
+            }
+            Ok(())
+        },
+    )?;
+    Ok(Identities { in_order, nothings })
+}
+
+/// The rest of a read, from the records it hands over: their payloads,
+/// which are executed, and every other identity, its history.
+///
+/// `positions` names where each executed record executed. A record that
+/// executed below `below` is a key's tail below the window (task-d116):
+/// it comes without a payload, which the follower would forget anyway.
+#[allow(clippy::too_many_arguments)]
+fn finish<V: OrderedRead>(
+    view: &V,
+    mut records: Vec<(CommandId, CommandRecord)>,
+    executions: &std::collections::BTreeMap<CommandId, ExecutionPosition>,
+    below: Option<ExecutionPosition>,
+    in_order: Vec<(CommandId, ExecutionPosition)>,
+    nothings: &std::collections::BTreeSet<CommandId>,
+    promise: Option<PromiseRecordV1>,
+    seal: Option<SealRecordV1>,
+    syncs: Vec<(Ballot, SyncDecision)>,
+    tails: usize,
+    budget: ViewBudget,
+) -> Result<RecoveredProtocol, EngineError> {
+    // In command order, as the rows were when they were keyed by command,
+    // and one row a command: a rewrite stays in place under its intake key,
+    // and a command's record moves once, so a second row of a command is a
+    // broken lowering.
+    records.sort_unstable_by_key(|(command, _)| *command);
+    if records.windows(2).any(|w| w[0].0 == w[1].0) {
+        return Err(corrupt("two dependency rows of one command in an epoch"));
     }
+    // A payload not yet executed is pending, by intake order: read them
+    // all, which the table's capacity bounds.
+    let mut pending: std::collections::BTreeMap<CommandId, Vec<u8>> =
+        std::collections::BTreeMap::new();
+    scan_rows(view, Collection::PendingPayloadV1, budget, |key, value| {
+        let (_, command) = crate::intake::parse_pending(key)
+            .ok_or_else(|| corrupt("a pending payload key of the wrong length"))?;
+        pending.insert(command, value.to_vec());
+        Ok(())
+    })?;
+    let Handed {
+        payloads,
+        mut executed,
+    } = payloads::hand_over(
+        &records,
+        executions,
+        below,
+        |command, position| match position {
+            Some(position) => view.get(Collection::PayloadV1.id(), &position_key(position)),
+            None => Ok(pending.get(command).cloned()),
+        },
+        |command, bytes| {
+            let payload = decode_payload(bytes)?;
+            // The row is only this command's payload if it rehashes
+            // to this identity. A well-formed payload under the
+            // wrong key would otherwise be bound to a retry key and
+            // served to peers, and the mismatch would surface only
+            // when the command executed.
+            let request: LogicalRequest = postcard::from_bytes(&payload.logical)
+                .map_err(|_| corrupt("recovered payload is not a canonical request"))?;
+            let derived = CommandId::derive(&payload.retry_key, &request)
+                .map_err(|_| corrupt("recovered payload has no derivable identity"))?;
+            if derived != *command {
+                return Err(corrupt("recovered payload does not match its command key"));
+            }
+            Ok(payload)
+        },
+        |broken| {
+            corrupt(match broken {
+                Broken::NothingWithRow => "a decided nothing recovered with a payload row",
+                Broken::NoRow => "recovered command without its payload row",
+            })
+        },
+    )?;
     executed.sort_by_key(|(_, p)| *p);
-    let history = read_history(view, &records, budget)?;
+    // Every executed identity without a dependency row among `records`
+    // (task-d05), in the order executed, not key order (task-d12): a
+    // restart replays them into the machine's table, and the last one
+    // replayed is the command a new leader chains its first proposals
+    // after when its selection gives it nothing to follow.
+    let known: std::collections::BTreeSet<CommandId> = records.iter().map(|(c, _)| *c).collect();
+    let history: Vec<CommandId> = in_order
+        .iter()
+        .map(|(c, _)| *c)
+        .filter(|c| !known.contains(c))
+        .collect();
+    let nothing_history: Vec<CommandId> = history
+        .iter()
+        .filter(|c| nothings.contains(c))
+        .copied()
+        .collect();
     let frontier = crate::lowering::DurableMeta::read(view)?
         .frontier
         .execution_position;
@@ -255,53 +659,298 @@ pub fn read_protocol<V: OrderedRead>(
         payloads,
         executed,
         history,
+        nothing_history,
+        identities: in_order,
+        tails,
         frontier,
     })
 }
 
-/// Every executed identity without a dependency row among `records`,
-/// read from `executed_v1` itself (task-d05).
+/// Every executed row whose position is within `radius` of one of
+/// `around`, in position order (task-d17).
 ///
-/// Paged within `budget` per page, like the protocol rows: the answer is one identity per command executed, which
-/// the machine keeps in memory for the life of the process anyway (its
-/// executed answer). It grows with the history until a floor lets
-/// `executed_v1` forget a prefix every voter executed, which is the same
-/// bound that set is waiting for.
-fn read_history<V: OrderedRead>(
+/// What a node that stopped on a release its execution contradicts shows
+/// of its own execution: the commands it executed next to where it put
+/// the command and next to where the leader did. Keyed by position
+/// (task-d113, step 2), each is a range of `execution_v1`.
+pub fn executed_near<V: OrderedRead>(
     view: &V,
-    records: &[(CommandId, CommandRecord)],
+    around: &[ExecutionPosition],
+    radius: u64,
     budget: ViewBudget,
-) -> Result<Vec<CommandId>, EngineError> {
-    let known: std::collections::BTreeSet<CommandId> = records.iter().map(|(c, _)| *c).collect();
-    let mut history = Vec::new();
+) -> Result<Vec<(CommandId, ExecutedRecordV1)>, EngineError> {
+    let mut rows: std::collections::BTreeMap<ExecutionPosition, (CommandId, ExecutedRecordV1)> =
+        std::collections::BTreeMap::new();
+    for centre in around {
+        let low = ExecutionPosition::new(centre.get().saturating_sub(radius).max(1))
+            .map_err(|_| corrupt("a position at zero"))?;
+        let high = ExecutionPosition::new(centre.get().saturating_add(radius))
+            .map_err(|_| corrupt("a position at zero"))?;
+        scan_executions(
+            view,
+            Bound::Included(low),
+            Bound::Included(high),
+            budget,
+            |position, row| {
+                rows.insert(position, (row.command, row.executed));
+                Ok(())
+            },
+        )?;
+    }
+    Ok(rows.into_values().collect())
+}
+
+/// At most `max` executed rows from `after` (exclusive) through `through`
+/// (inclusive), in position order, as (position, row): what a donor serves
+/// a lagging voter from (task-d08), one range of `execution_v1` since
+/// task-d113's step 2. Fewer than `max` where the rows run out or one
+/// page of `budget` does: a page is a prefix, so a short read is one too.
+pub fn executed_between<V: OrderedRead>(
+    view: &V,
+    after: ExecutionPosition,
+    through: ExecutionPosition,
+    max: usize,
+    budget: ViewBudget,
+) -> Result<Vec<(ExecutionPosition, ExecutionRecordV1)>, EngineError> {
+    if max == 0 {
+        return Ok(Vec::new());
+    }
+    let page = view.scan_page(
+        Collection::ExecutionV1.id(),
+        &ScanRequest {
+            lower: Bound::Excluded(position_key(after).to_vec()),
+            upper: Bound::Included(position_key(through).to_vec()),
+            direction: Direction::Forward,
+            resume_after: None,
+            max_rows: budget
+                .max_rows
+                .clamp(1, u32::try_from(max).unwrap_or(u32::MAX))
+                .try_into()
+                .expect("non-zero"),
+            max_bytes: budget.max_bytes.max(1).try_into().expect("non-zero"),
+        },
+    )?;
+    page.rows
+        .iter()
+        .map(|row| {
+            Ok((
+                codecs::position_of(&row.key)?,
+                codecs::decode_execution(&row.value)?,
+            ))
+        })
+        .collect()
+}
+
+/// Every executed row at or below `through`, as (position, command), in
+/// position order: one range of `execution_v1` (task-d113, step 2). What
+/// a reader with no gate behind its view -- the trim's -- asks "executed
+/// at or below" with, since a command's position is not a lookup without
+/// the index's executed part.
+pub fn executed_through<V: OrderedRead>(
+    view: &V,
+    through: ExecutionPosition,
+    budget: ViewBudget,
+) -> Result<Vec<(ExecutionPosition, CommandId)>, EngineError> {
+    let mut out = Vec::new();
+    scan_executions(
+        view,
+        Bound::Unbounded,
+        Bound::Included(through),
+        budget,
+        |position, row| {
+            out.push((position, row.command));
+            Ok(())
+        },
+    )?;
+    Ok(out)
+}
+
+/// Every executed row, as (position, command), in position order
+/// (task-d08). Keyed by position since task-d113's step 2, so it is one
+/// scan with no sort.
+pub fn executed_order<V: OrderedRead>(
+    view: &V,
+    budget: ViewBudget,
+) -> Result<Vec<(ExecutionPosition, CommandId)>, EngineError> {
+    let mut order = Vec::new();
+    scan_executions(
+        view,
+        Bound::Unbounded,
+        Bound::Unbounded,
+        budget,
+        |position, row| {
+            order.push((position, row.command));
+            Ok(())
+        },
+    )?;
+    Ok(order)
+}
+
+/// The executed row of `command`, through the index's executed part of the
+/// gate `gated` came through (task-d113, step 2): the position, and the
+/// row there, which names its command.
+pub fn executed_record<V: OrderedRead>(
+    gated: &GatedView<V>,
+    command: &CommandId,
+) -> Result<Option<ExecutedRecordV1>, EngineError> {
+    let Some(gate) = gated.gate() else {
+        return Ok(None);
+    };
+    let candidates: Vec<ExecutionPosition> = gate.index().executed_candidates(command).collect();
+    for position in candidates {
+        if let Some(bytes) = gated
+            .view()
+            .get(Collection::ExecutionV1.id(), &position_key(position))?
+        {
+            let row = codecs::decode_execution(&bytes)?;
+            if row.command == *command {
+                return Ok(Some(row.executed));
+            }
+        }
+    }
+    Ok(None)
+}
+
+/// Call `f` with each `execution_v1` row between `lower` and `upper`, in
+/// position order, paged within `budget`.
+fn scan_executions<V: OrderedRead>(
+    view: &V,
+    lower: Bound<ExecutionPosition>,
+    upper: Bound<ExecutionPosition>,
+    budget: ViewBudget,
+    mut f: impl FnMut(ExecutionPosition, ExecutionRecordV1) -> Result<(), EngineError>,
+) -> Result<(), EngineError> {
+    let key = |b: Bound<ExecutionPosition>| b.map(|p| position_key(p).to_vec());
+    let (lower, upper) = (key(lower), key(upper));
     let mut resume: Option<Vec<u8>> = None;
     loop {
         let page = view.scan_page(
-            Collection::ExecutedV1.id(),
+            Collection::ExecutionV1.id(),
             &ScanRequest {
-                lower: Bound::Unbounded,
-                upper: Bound::Unbounded,
+                lower: lower.clone(),
+                upper: upper.clone(),
                 direction: Direction::Forward,
-                resume_after: resume.clone(),
+                resume_after: resume.take(),
                 max_rows: budget.max_rows.max(1).try_into().expect("non-zero"),
                 max_bytes: budget.max_bytes.max(1).try_into().expect("non-zero"),
             },
         )?;
         for row in &page.rows {
-            let id: [u8; 32] = row
-                .key
-                .as_slice()
-                .try_into()
-                .map_err(|_| corrupt("an executed row's key is not a command identity"))?;
-            let command = CommandId(Digest32(id));
-            if !known.contains(&command) {
-                history.push(command);
-            }
+            f(
+                codecs::position_of(&row.key)?,
+                codecs::decode_execution(&row.value)?,
+            )?;
         }
         match page.rows.last() {
             Some(last) if !page.exhausted => resume = Some(last.key.clone()),
-            _ => break,
+            _ => return Ok(()),
         }
     }
-    Ok(history)
+}
+
+/// Call `f` with each row of `collection`, in key order, paged within
+/// `budget`.
+fn scan_rows<V: OrderedRead>(
+    view: &V,
+    collection: Collection,
+    budget: ViewBudget,
+    mut f: impl FnMut(&[u8], &[u8]) -> Result<(), EngineError>,
+) -> Result<(), EngineError> {
+    let mut resume: Option<Vec<u8>> = None;
+    loop {
+        let page = view.scan_page(
+            collection.id(),
+            &ScanRequest {
+                lower: Bound::Unbounded,
+                upper: Bound::Unbounded,
+                direction: Direction::Forward,
+                resume_after: resume.take(),
+                max_rows: budget.max_rows.max(1).try_into().expect("non-zero"),
+                max_bytes: budget.max_bytes.max(1).try_into().expect("non-zero"),
+            },
+        )?;
+        for row in &page.rows {
+            f(&row.key, &row.value)?;
+        }
+        match page.rows.last() {
+            Some(last) if !page.exhausted => resume = Some(last.key.clone()),
+            _ => return Ok(()),
+        }
+    }
+}
+
+/// What a donor sends a lagging voter of one command it executed
+/// (task-d08), read from its durable rows: the execution from
+/// `execution_v1` and the payload from `payload_v1`, both at the command's
+/// position (task-d113, step 2), and the decided record from `decided_v1`
+/// at the same position, if it keeps one of the asker's epoch.
+///
+/// `None` when the command has no executed row or no payload here: a
+/// donor serves only what it executed and can show.
+///
+/// The position is found through the index's executed part of the gate
+/// `gated` came through, and the row there, which names its command,
+/// settles it (rule (c)). The decided record moved there from the
+/// command's dependency row at its execution (the bound), so no lookup of
+/// the intake part is needed.
+pub fn catch_up_entry<V: OrderedRead>(
+    gated: &GatedView<V>,
+    epoch: ConfigurationEpoch,
+    command: &CommandId,
+) -> Result<Option<CatchUpEntry>, EngineError> {
+    let Some(executed) = executed_record(gated, command)? else {
+        return Ok(None);
+    };
+    catch_up_entry_at(gated, epoch, command, executed)
+}
+
+/// [`catch_up_entry`] for a command whose executed row the caller has read
+/// in `gated`'s snapshot: a range of `execution_v1` names its command.
+pub fn catch_up_entry_at<V: OrderedRead>(
+    gated: &GatedView<V>,
+    epoch: ConfigurationEpoch,
+    command: &CommandId,
+    executed: ExecutedRecordV1,
+) -> Result<Option<CatchUpEntry>, EngineError> {
+    let view = gated.view();
+    let ExecutedRecordV1 {
+        position,
+        revision,
+        result_digest,
+    } = executed;
+    // The decided record moved to `decided_v1` at the command's execution
+    // (the bound), under the same position: served only in its own epoch,
+    // as the epoch's dependency row was.
+    let decided = match view.get(Collection::DecidedV1.id(), &position_key(position))? {
+        Some(bytes) => {
+            let (decided_in, record) = codecs::split_decided(&bytes)?;
+            if decided_in == epoch.to_be_bytes() {
+                Some(decode_dependency(record)?)
+            } else {
+                None
+            }
+        }
+        None => None,
+    };
+    let payload = match view.get(Collection::PayloadV1.id(), &position_key(position))? {
+        Some(bytes) => Some(decode_payload(&bytes)?),
+        // A command decided as nothing executed with none (task-d121): it
+        // is served without one, on its decided record and the canonical
+        // refusal's digest together. Short of both, a missing payload is
+        // one this donor can't serve.
+        None if decided.as_ref().is_some_and(CommandRecord::is_nothing)
+            && result_digest == crate::retry::decided_nothing_digest() =>
+        {
+            None
+        }
+        None => return Ok(None),
+    };
+    Ok(Some(CatchUpEntry {
+        command: *command,
+        payload,
+        decided,
+        position,
+        revision,
+        result_digest,
+    }))
 }

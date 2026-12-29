@@ -14,6 +14,15 @@
 //! 4. retire the journal prefix it represents;
 //! 5. reclaim the images it supersedes.
 //!
+//! Steps 1 and 2 are split so that they need not run on the thread that
+//! owns the store (task-d51). [`LocalBaseline::pin_local`] pins the
+//! snapshot there, [`Pinned::write`] produces and writes the image
+//! anywhere, [`LocalBaseline::finish_local`] runs steps 3 and 4 back on
+//! the owning thread, and [`reclaim_local`] runs step 5 anywhere again.
+//! An image is a copy of the whole projection, so its export grows with
+//! it, and so does removing the one it supersedes; the pin and the
+//! pointer do not.
+//!
 //! *When* is not decided here either. The caller asks how far the
 //! journal has run past the last baseline and spends the I/O when it
 //! judges the prefix worth reclaiming, because that is a local
@@ -31,18 +40,29 @@
 //! [`local`]: crate::local
 //! [`JournaledStore`]: coord_storage::journaled::JournaledStore
 
+use core::cell::Cell;
 use core::fmt;
+use std::time::{Duration, Instant};
 
 use coord_journal_api::JournalEngine;
+use coord_journal_api::RecordOrigin;
 use coord_journal_api::frontier::CheckpointPointerV1;
+use coord_journal_api::stream::{ShardId, StorageStreamId};
 use coord_storage::JournaledDomain;
-use coord_storage::journaled::JournaledError;
-use coord_storage::view::ViewError;
-use coord_store_api::engine::LocalEngine;
+use coord_storage::journaled::{
+    JournaledError, JournaledStore, PublishPhases, Published, RecoveryImage,
+};
+use coord_storage::recovery_map::WithRecovery;
+use coord_storage::view::{GatedView, ViewError};
+use coord_store_api::engine::{
+    CollectionId, EngineError, ErrorClass, LocalEngine, OrderedRead, RowPage, ScanRequest,
+    SnapshotSource,
+};
+use coord_types::ids::DomainId;
 use coord_types::ids::LocalJournalSeq;
 
-use crate::local::{LocalError, LocalLimits, export_local};
-use crate::store::{LocalCheckpointStore, StoreError};
+use crate::local::{LocalError, LocalLimits};
+use crate::store::{LocalCheckpointStore, StoreError, StreamedError};
 
 /// What one completed publication did.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -59,6 +79,29 @@ pub struct Publication {
     pub retired: bool,
     /// Images the publication superseded and removed.
     pub reclaimed: usize,
+    /// How long each step took.
+    pub phases: Phases,
+}
+
+/// How long each step of a publication took, in the order they run.
+///
+/// The image is written from a snapshot and the pointer appended to the
+/// journal, and the two grow for different reasons: the export with the
+/// projection it copies, the journal's part with what was lent out and
+/// with the profile. Reported apart so that a run whose publications
+/// grow says which.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Phases {
+    /// Step 1: pinning the snapshot, on the thread that owns the store.
+    pub pin: Duration,
+    /// Step 2's read: producing the image from the snapshot.
+    pub export: Duration,
+    /// Step 2's write: the image file, synced, and its directory.
+    pub write: Duration,
+    /// Steps 3 and 4, the journal's.
+    pub journal: PublishPhases,
+    /// Step 5.
+    pub reclaim: Duration,
 }
 
 /// Why a publication did not complete.
@@ -75,6 +118,13 @@ pub enum BaselineError {
     Image(StoreError),
     /// The pointer could not be made durable.
     Journal(JournaledError),
+    /// The export ran past its deadline and was given up. The snapshot
+    /// is released and nothing was written.
+    Abandoned,
+    /// The domain was reattached under another origin while the image
+    /// was written, so the image describes storage this node no longer
+    /// has. Nothing was published.
+    Superseded,
 }
 
 impl fmt::Display for BaselineError {
@@ -85,6 +135,10 @@ impl fmt::Display for BaselineError {
             BaselineError::Export(e) => write!(f, "the image could not be produced: {e}"),
             BaselineError::Image(e) => write!(f, "{e}"),
             BaselineError::Journal(e) => write!(f, "the pointer was refused: {e}"),
+            BaselineError::Abandoned => write!(f, "the export ran past its deadline"),
+            BaselineError::Superseded => {
+                write!(f, "the domain was reattached while its image was written")
+            }
         }
     }
 }
@@ -115,6 +169,147 @@ impl From<JournaledError> for BaselineError {
     }
 }
 
+/// A publication whose snapshot is pinned and whose image is still to
+/// be produced (task-d51).
+///
+/// Holding it holds the snapshot, and the engine cannot reuse pages
+/// freed while a snapshot is open: the file grows by about what is
+/// written meanwhile. [`Pinned::write`] releases it as soon as the image
+/// is produced, and a deadline bounds how long that may take.
+pub struct Pinned<V> {
+    view: GatedView<V>,
+    origin: RecordOrigin,
+    represented: LocalJournalSeq,
+    pin: Duration,
+}
+
+impl<V: OrderedRead> Pinned<V> {
+    /// The sequence the image will represent (`C` once published).
+    pub fn represented(&self) -> LocalJournalSeq {
+        self.represented
+    }
+
+    /// Step 2: produce the image from the snapshot and write it as a
+    /// complete inactive image.
+    ///
+    /// Touches neither the store's writer nor the journal, so it runs on
+    /// any thread while the owner goes on committing. Each chunk is
+    /// written to its file as it is sealed (task-d126), so the export
+    /// holds one chunk, and the snapshot is held until the last chunk is
+    /// written, and released before the manifest, the syncs and the
+    /// rename (or a failed export's cleanup). A read after `deadline`, or
+    /// a chunk written past it, fails the export as
+    /// [`BaselineError::Abandoned`] and leaves no image; the manifest and
+    /// the rename after the last chunk are not interrupted.
+    pub fn write(
+        self,
+        images: &LocalCheckpointStore,
+        limits: &LocalLimits,
+        deadline: Option<Instant>,
+    ) -> Result<Written, BaselineError> {
+        let started = Instant::now();
+        let (chunks, abandoned) = {
+            let bounded = Bounded::new(self.view.view(), deadline);
+            let chunks =
+                images.stream_chunks(&bounded, self.origin, self.represented, limits, || {
+                    bounded.check().map_err(LocalError::from)
+                });
+            (chunks, bounded.exceeded.get())
+        };
+        // Nothing reads the snapshot past the last chunk, so the engine
+        // may reuse its pages while the image is sealed.
+        drop(self.view);
+        let streamed = chunks.seal();
+        let took = started.elapsed();
+        let image = match streamed {
+            Ok(image) => image,
+            Err(_) if abandoned => return Err(BaselineError::Abandoned),
+            Err(StreamedError::Export(e)) => return Err(e.into()),
+            Err(StreamedError::Image(e)) => return Err(e.into()),
+        };
+        // The files' writes are inside the export's time now; `export`
+        // is the rest of it, so the two still add up to the step.
+        Ok(Written {
+            pointer: image.pointer,
+            pin: self.pin,
+            export: took.saturating_sub(image.write),
+            write: image.write,
+        })
+    }
+}
+
+/// An image written and not yet selected: what [`Pinned::write`] hands
+/// back to the thread that owns the store.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Written {
+    /// The pointer that would select it.
+    pub pointer: CheckpointPointerV1,
+    /// How long the pin took.
+    pub pin: Duration,
+    /// How long producing the image took.
+    pub export: Duration,
+    /// How long writing it took.
+    pub write: Duration,
+}
+
+/// An image whose pointer is queued for the store's journal worker
+/// (task-d66): what [`LocalBaseline::queue_local`] hands back, and what
+/// [`LocalBaseline::take_local`] turns into the publication.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct QueuedPointer {
+    /// The image whose pointer is queued.
+    pub written: Written,
+}
+
+/// A snapshot whose reads fail once a deadline has passed.
+///
+/// `export_local` reads a page at a time, so a read that refuses ends
+/// the export within a page of the deadline.
+pub(crate) struct Bounded<'a, V> {
+    view: &'a V,
+    deadline: Option<Instant>,
+    exceeded: Cell<bool>,
+}
+
+impl<'a, V> Bounded<'a, V> {
+    pub(crate) const fn new(view: &'a V, deadline: Option<Instant>) -> Self {
+        Bounded {
+            view,
+            deadline,
+            exceeded: Cell::new(false),
+        }
+    }
+
+    fn check(&self) -> Result<(), EngineError> {
+        match self.deadline {
+            Some(deadline) if Instant::now() > deadline => {
+                self.exceeded.set(true);
+                Err(EngineError::new(
+                    ErrorClass::Limit,
+                    "the read of the pinned state ran past its deadline",
+                ))
+            }
+            _ => Ok(()),
+        }
+    }
+}
+
+impl<V: OrderedRead> OrderedRead for Bounded<'_, V> {
+    fn get(&self, collection: CollectionId, key: &[u8]) -> Result<Option<Vec<u8>>, EngineError> {
+        self.check()?;
+        self.view.get(collection, key)
+    }
+
+    fn scan_page(
+        &self,
+        collection: CollectionId,
+        request: &ScanRequest,
+    ) -> Result<RowPage, EngineError> {
+        self.check()?;
+        self.view.scan_page(collection, request)
+    }
+}
+
 /// Storage that keeps a local recovery baseline of its own.
 ///
 /// A narrow seam rather than a method on the coordinator: publishing
@@ -122,6 +317,10 @@ impl From<JournaledError> for BaselineError {
 /// deliberately ignorant of both. A caller holds the store the images
 /// live in and asks for the cycle to be run against it.
 pub trait LocalBaseline {
+    /// The snapshot an image is produced from. It is sent to the thread
+    /// that writes the image.
+    type View: OrderedRead + Send + 'static;
+
     /// Journal records this node holds that the current baseline does
     /// not represent: `J - C`.
     ///
@@ -140,19 +339,106 @@ pub trait LocalBaseline {
     /// position" would hide both.
     fn frontiers(&self) -> Option<(u64, u64, u64)>;
 
-    /// Run the publication cycle once.
+    /// Step 1: pin a snapshot covering everything the projection has
+    /// materialized.
     ///
     /// `Ok(None)` when there is nothing new to represent: the baseline
     /// already covers everything the projection has materialized, and
     /// an image of it would select the same state and retire nothing.
+    fn pin_local(&mut self) -> Result<Option<Pinned<Self::View>>, BaselineError>;
+
+    /// Pin a snapshot of what the projection has materialized, with the
+    /// recovery map at its stamp, for reading alone: nothing is published
+    /// from it (task-d152). It may be read on another thread, and holding
+    /// it holds the engine's pages as [`Pinned`]'s does.
+    fn pin_state(&self) -> Result<GatedView<Self::View>, BaselineError>;
+
+    /// Steps 3 and 4 for an image [`Pinned::write`] wrote: append the
+    /// pointer and retire the prefix. Step 5 is [`reclaim_local`]'s, and
+    /// until it runs the publication says it reclaimed nothing.
+    fn finish_local(&mut self, written: Written) -> Result<Publication, BaselineError>;
+
+    /// Steps 3 and 4 off this thread (task-d66): queue the pointer for
+    /// the store's journal worker, which appends it with the next group
+    /// and retires the prefix once the append is synced, in that order.
+    /// Nothing is written here. [`LocalBaseline::take_local`] gives the
+    /// publication, and step 5 follows it as it follows
+    /// [`LocalBaseline::finish_local`].
+    fn queue_local(&mut self, written: Written) -> Result<QueuedPointer, BaselineError>;
+
+    /// The publication `queued` became, once the group that carried its
+    /// pointer is taken back; `None` while that group waits or is out.
+    fn take_local(&mut self, queued: &QueuedPointer) -> Option<Result<Publication, BaselineError>>;
+
+    /// Run the publication cycle once, every step on this thread.
+    ///
+    /// `Ok(None)` when there is nothing new to represent, as for
+    /// [`LocalBaseline::pin_local`].
     fn publish_local(
         &mut self,
         images: &LocalCheckpointStore,
         limits: &LocalLimits,
-    ) -> Result<Option<Publication>, BaselineError>;
+    ) -> Result<Option<Publication>, BaselineError> {
+        let Some(pinned) = self.pin_local()? else {
+            return Ok(None);
+        };
+        let written = pinned.write(images, limits, None)?;
+        let mut publication = self.finish_local(written)?;
+        reclaim_local(images, &mut publication)?;
+        Ok(Some(publication))
+    }
 }
 
-impl<J: JournalEngine, E: LocalEngine> LocalBaseline for JournaledDomain<J, E> {
+/// Attach `domain` as a node boots it (task-d117, step 2): at the baseline
+/// its journal selects, with the recovery map rebuilt from the image that
+/// baseline names in `images` and the journal above it. With no baseline,
+/// the whole journal is the redo.
+///
+/// The projection is attached as it is: one behind the baseline is
+/// refused as invalid, and reinstalling it from the image is the caller's.
+pub fn attach_at_baseline<J: JournalEngine, E: LocalEngine>(
+    store: &mut JournaledStore<J, E>,
+    images: &LocalCheckpointStore,
+    domain: DomainId,
+    shard: ShardId,
+    engine: E,
+) -> Result<StorageStreamId, BaselineError> {
+    let image = match store.recovery_baseline(domain)? {
+        // `load` checks the image against its pointer; one not pinned at
+        // what it represents is an invalid image, as `load` reports one.
+        Some(pointer) => images
+            .load(&pointer)?
+            .recovery_image()
+            .map_err(|e| BaselineError::Image(StoreError::Invalid(e)))?,
+        None => RecoveryImage::initial(),
+    };
+    Ok(store.attach_with_image(domain, shard, engine, image)?)
+}
+
+/// Step 5: remove the images `publication` supersedes, and record what
+/// it removed and how long that took.
+///
+/// Last, and on any thread: an image is removed only once a newer one
+/// is durably selected, so a crash anywhere before it leaves a baseline
+/// that still loads, and nothing but this removes an image. A failure
+/// leaves the publication standing and the images on disk for the next
+/// one to remove.
+pub fn reclaim_local(
+    images: &LocalCheckpointStore,
+    publication: &mut Publication,
+) -> Result<(), BaselineError> {
+    let started = Instant::now();
+    publication.reclaimed = images.reclaim(&publication.pointer)?;
+    publication.phases.reclaim = started.elapsed();
+    Ok(())
+}
+
+impl<J: JournalEngine, E: LocalEngine> LocalBaseline for JournaledDomain<J, E>
+where
+    <E::Reader as SnapshotSource>::View: Send + 'static,
+{
+    type View = WithRecovery<<E::Reader as SnapshotSource>::View>;
+
     fn unreclaimed(&self) -> u64 {
         self.store().frontiers(self.domain()).map_or(0, |f| {
             f.durable().get().saturating_sub(f.checkpoint().get())
@@ -169,11 +455,7 @@ impl<J: JournalEngine, E: LocalEngine> LocalBaseline for JournaledDomain<J, E> {
         })
     }
 
-    fn publish_local(
-        &mut self,
-        images: &LocalCheckpointStore,
-        limits: &LocalLimits,
-    ) -> Result<Option<Publication>, BaselineError> {
+    fn pin_local(&mut self) -> Result<Option<Pinned<Self::View>>, BaselineError> {
         let domain = self.domain();
         let store = self.store();
         let frontiers = store.frontiers(domain).ok_or(BaselineError::Unattached)?;
@@ -182,32 +464,106 @@ impl<J: JournalEngine, E: LocalEngine> LocalBaseline for JournaledDomain<J, E> {
         // owes is an obligation this node has taken on and does not yet
         // hold, and an image claiming it would be a baseline missing
         // what its own pointer promised.
-        let represented = frontiers.materialized();
-        if represented <= frontiers.checkpoint() {
+        if frontiers.materialized() <= frontiers.checkpoint() {
             return Ok(None);
         }
         let origin = store.origin(domain).ok_or(BaselineError::Unattached)?;
         // The snapshot is pinned after the frontier is read, and one
-        // `&mut` owns both, so it covers at least `represented`. Being
-        // ahead of it is harmless -- the pointer retires through what
-        // it claims, never through what the image happens to contain.
-        let gated = store
+        // `&mut` owns both, so it covers at least `M` as read. A
+        // materializer on its own thread may have committed since, so it
+        // can be ahead. The image represents exactly the snapshot's stamp
+        // (task-d117, step 2): it carries the recovery map at that stamp,
+        // which the next attach lays the records after it over, so the
+        // pointer has to name the stamp the map is at, not one below it.
+        // The snapshot's stamp is materialized, so it is durable in the
+        // journal. What is committed after the pin is not in the snapshot,
+        // so the image may be produced on another thread while it is.
+        let started = Instant::now();
+        let view = store
             .reader(domain)
             .ok_or(BaselineError::Unattached)?
-            .snapshot()?;
-        let checkpoint = export_local(gated.view(), origin, represented, limits)?;
-        let pointer = images.write(&checkpoint)?;
-        // Step 3 and step 4, in that order and inside the journal.
-        let published = self.store_mut().publish_checkpoint(domain, &pointer)?;
-        // Step 5, last: an image is removed only once a newer one is
-        // durably selected, so a crash anywhere above leaves a baseline
-        // that still loads.
-        let reclaimed = images.reclaim(&pointer)?;
-        Ok(Some(Publication {
-            pointer,
-            represented: published.published,
-            retired: published.retired,
-            reclaimed,
+            .recovery_snapshot()?;
+        let represented = view.meta().stamp.journal_seq();
+        Ok(Some(Pinned {
+            view,
+            origin,
+            represented,
+            pin: started.elapsed(),
         }))
+    }
+
+    fn pin_state(&self) -> Result<GatedView<Self::View>, BaselineError> {
+        let reader = self
+            .store()
+            .reader(self.domain())
+            .ok_or(BaselineError::Unattached)?;
+        Ok(reader.recovery_snapshot()?)
+    }
+
+    fn finish_local(&mut self, written: Written) -> Result<Publication, BaselineError> {
+        let domain = self.domain();
+        // Why an image produced while this thread went on serving is
+        // still the baseline it claims: under one origin, a position
+        // names one projection state, because the projection is the
+        // journal's prefix applied in order. So an image of (origin,
+        // `represented`) stays valid whatever was committed after the
+        // pin, provided the origin is still the domain's -- checked here
+        // -- and `C <= M` holds -- checked by `publish_checkpoint`.
+        //
+        // A domain reattached since the pin, from a peer's baseline
+        // (task-d08), has another origin, and the image describes
+        // storage it no longer has. It is left unselected, and the next
+        // publication's reclaim removes it. A reinstall from this node's
+        // own image keeps the origin and replays to the same state, and
+        // happens at attach, not while a publication is in flight.
+        if self.store().origin(domain) != Some(written.pointer.origin) {
+            return Err(BaselineError::Superseded);
+        }
+        // Step 3 and step 4, in that order and inside the journal.
+        let published = self
+            .store_mut()
+            .publish_checkpoint(domain, &written.pointer)?;
+        Ok(publication(&written, published))
+    }
+
+    fn queue_local(&mut self, written: Written) -> Result<QueuedPointer, BaselineError> {
+        let domain = self.domain();
+        // The image is still the baseline it claims for the reasons
+        // `finish_local` gives, asked here before the pointer is queued.
+        // The origin cannot change while it is: a reattach replaces the
+        // store's domain, queue and all.
+        if self.store().origin(domain) != Some(written.pointer.origin) {
+            return Err(BaselineError::Superseded);
+        }
+        self.store_mut()
+            .queue_checkpoint(domain, &written.pointer)?;
+        Ok(QueuedPointer { written })
+    }
+
+    fn take_local(&mut self, queued: &QueuedPointer) -> Option<Result<Publication, BaselineError>> {
+        let domain = self.domain();
+        let published = self.store_mut().take_published(domain)?;
+        Some(
+            published
+                .map(|published| publication(&queued.written, published))
+                .map_err(BaselineError::from),
+        )
+    }
+}
+
+/// The publication of the image `written`, its pointer published.
+fn publication(written: &Written, published: Published) -> Publication {
+    Publication {
+        pointer: written.pointer,
+        represented: published.published,
+        retired: published.retired,
+        reclaimed: 0,
+        phases: Phases {
+            pin: written.pin,
+            export: written.export,
+            write: written.write,
+            journal: published.phases,
+            reclaim: Duration::ZERO,
+        },
     }
 }

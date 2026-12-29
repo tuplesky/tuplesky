@@ -41,11 +41,12 @@ use std::collections::{BTreeMap, VecDeque};
 use std::sync::Arc;
 
 use coord_consensus::{
-    BallotConfiguration, FastAck, Learned, ProtocolMessage, Vote, VoteError, VoteSet,
+    BallotConfiguration, FastAck, ProtocolMessage, SubmissionRefusal, Vote, VoteError,
 };
 use coord_core::capability::{ReleasedResult, admission_digest};
 use coord_core::event::{AdmittedRequest, PeerProvenance};
-use coord_types::ids::{KvRevision, ReplicaId, SessionId};
+use coord_types::identity::Digest32;
+use coord_types::ids::{ExecutionPosition, KvRevision, ReplicaId, SessionId};
 use coord_types::wire_v1::{
     BoundedBytes, MessageV1, OutcomeV1, ResolveRequestV1, ResponseV1, decode_stream,
 };
@@ -53,13 +54,15 @@ use coord_types::{CommandId, RetryKey};
 
 use crate::clock::MonotonicMillis;
 use crate::codes;
+use crate::outcome::{Answered, Corroboration, Held, RecordRuling, Ruling};
+pub use crate::outcome::{Differs, HoldReason, ReleaseOrigin, Said};
 
 use crate::trace::{CollectorEvent, command_hex, replica_hex};
-use crate::wire::{SubmitV1, submit_frame};
+use crate::wire::{SubmitV1, submit_frame, submit_frame_answer_on_release, submit_frame_relayed};
 
 /// The largest result a client can actually be handed: an API-class
 /// frame, less room for the response's own fields and the frame header.
-const MAX_DELIVERABLE_RESULT_BYTES: usize =
+pub(crate) const MAX_DELIVERABLE_RESULT_BYTES: usize =
     (coord_types::wire_v1::KindRange::Api.max_frame_length() as usize) - 64 * 1024;
 
 /// What a submission envelope may carry beyond its request's own bytes.
@@ -274,6 +277,56 @@ const OFFER_FLOOR_MILLIS: u64 = 25;
 /// and the acknowledgement would be lost for good.
 pub const OFFER_CEILING_MILLIS: u64 = 1_000;
 
+/// How long a pending command may hold neither half of a release --
+/// neither the learning predicate nor the leader's release -- before it
+/// is submitted to every voter again, in milliseconds (task-d22).
+///
+/// A voter answers a submission it already holds by publishing its
+/// evidence again, or by saying why it refuses it, so asking again is how
+/// an entry whose evidence was lost, dropped with a closed connection or
+/// voided by a ballot change gets it back. Well past the offer ceiling,
+/// so an ordinary command whose evidence is on its way is never asked
+/// twice. From the second time on, the entry may also be settled from
+/// this node's durable record of the command, if it has one.
+pub const SOLICIT_AFTER_MILLIS: u64 = 5 * OFFER_CEILING_MILLIS;
+
+/// How long a command answered on the release alone (task-d100, step A)
+/// may hold neither half of a release before it is submitted again to
+/// its ballot's leader only, once, in milliseconds (#204 review).
+///
+/// Such a command has no votes at this collector, so a lost release is
+/// what it waits on, and only the leader can publish that again. One
+/// frame, once a command, bounds what this costs under overload; the
+/// all-voter solicit at [`SOLICIT_AFTER_MILLIS`] stays as it is, and this
+/// one doesn't count toward settling from the record, so a collector
+/// whose view of the leader is stale ends as it would without it.
+pub const SOLICIT_LEADER_AFTER_MILLIS: u64 = OFFER_CEILING_MILLIS;
+
+/// How long a relayed entry (task-d102, task-d100's step B) waits on its
+/// leader before the collector acts on it, in milliseconds: at the first
+/// bound it asks a leader that took the entry again, and otherwise, or at
+/// the next bound, it fans out.
+///
+/// A relayed submission reaches one voter, so a leader that went away,
+/// or a view of the leader that is stale, would hold it until the
+/// all-voter solicit -- and that one goes to the leader alone too.
+///
+/// At this bound, an entry whose leader took the relayed frame is
+/// submitted to that leader alone again, once (storm fix 3 on #185). The
+/// leader is the one voter that can publish a lost release again: an
+/// exact duplicate makes it do so once it has executed the command. One
+/// frame, where fanning out is a frame to every follower and their
+/// evidence back, and the followers are where a full table drops
+/// relayed payloads.
+///
+/// Past the bound again, or at the first bound for an entry its leader
+/// never took (the link refused it or went away), the entry is submitted
+/// as it would have been without the relay, and the voters' own
+/// acknowledgements to their leader decide it. A leader that answers
+/// that it isn't leading ([`SubmissionRefusal::NotLeading`]) brings the
+/// fan-out forward to at once, without asking it again.
+pub const RELAY_FALLBACK_MILLIS: u64 = OFFER_CEILING_MILLIS;
+
 /// What a submission produced.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Submitted {
@@ -307,7 +360,7 @@ pub enum SubmitRefusal {
 }
 
 /// Why evidence was not counted.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum EvidenceError {
     /// The acknowledgement claims a replica other than the bound sender.
     SenderMismatch {
@@ -333,15 +386,27 @@ pub enum EvidenceError {
     NotEvidence,
     /// A second, different release for the command.
     ReleaseMismatch,
-}
-
-/// What a release still waits for.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum HoldReason {
-    /// The learning predicate does not hold over counted votes.
-    AwaitingVotes,
-    /// The leader's release-gate result has not arrived.
-    AwaitingRelease,
+    /// Evidence from a replica that is not a voter of the current
+    /// configuration (task-d22), or from a link bound under any role but
+    /// a voter's (design Section 10.1).
+    NotAVoter {
+        /// Sender.
+        sender: ReplicaId,
+    },
+    /// The leader's release of a command this collector already answered
+    /// says something else than the answer it gave (task-d12).
+    ///
+    /// The answer came from this node's own record of the command, before
+    /// the release arrived. The two disagree only if this node executed the
+    /// command in another order than the leader, and then the caller was
+    /// told something the domain did not decide. The node stops, as it does
+    /// when a record contradicts a release it holds, and says what it
+    /// compared (task-d17).
+    ///
+    /// Also a voter's `DecidedNothing` against a final release of
+    /// anything else, held or answered from, in whichever order the two
+    /// arrive (task-d121, [`MismatchCheck::DecidedNothingAgainstRelease`]).
+    AnsweredOtherwise(Box<Mismatch>),
 }
 
 /// A released result for a caller.
@@ -403,7 +468,7 @@ pub struct Expired {
 
 /// Why the durable record of a command's execution did not settle it
 /// here (task-c02).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SettleError {
     /// Not pending here: never submitted through this collector, or
     /// already resolved and beyond the retained window.
@@ -415,21 +480,58 @@ pub enum SettleError {
     /// for a command this collector holds nothing for.
     Uncorroborated,
     /// The release this collector holds and the record disagree on what
-    /// the command produced. Neither is believed over the other.
-    Mismatch,
+    /// the command produced. Neither is believed over the other, and both
+    /// are carried out, for the stop to say what it compared (task-d17).
+    Mismatch(Box<Mismatch>),
+}
+
+/// A leader's release of a command and this node's own execution of it,
+/// disagreeing (task-d17).
+///
+/// This node's side is its own record of the command, or the answer this
+/// collector already gave from a record or an earlier release. Both are
+/// carried whole, so a node that stops on the disagreement can say what
+/// it compared rather than only that the comparison failed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Mismatch {
+    /// The command.
+    pub command: CommandId,
+    /// Which comparison it was.
+    pub check: MismatchCheck,
+    /// What the leader's release says.
+    pub release: Said,
+    /// What this node's record, or the answer it gave, says.
+    pub own: Said,
+    /// Which of the compared fields differ.
+    pub differs: Differs,
+}
+
+/// Which comparison a [`Mismatch`] comes from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MismatchCheck {
+    /// A release this collector holds, against this node's own record of
+    /// the command (task-d06).
+    HeldReleaseAgainstRecord,
+    /// A release that arrived after this collector answered, against the
+    /// answer it gave (task-d12).
+    LateReleaseAgainstAnswer,
+    /// A command this node pulled from a peer's executed history, its own
+    /// execution against the one the peer served with it (task-d08). The
+    /// release side is the donor's execution.
+    CatchUpAgainstDonor,
+    /// A voter's word that the command was decided as nothing (task-d121),
+    /// against a final release this collector held or answered from that
+    /// says something else, in either order (Astra on #328). The own side
+    /// is the canonical refusal at the release's position.
+    DecidedNothingAgainstRelease,
 }
 
 #[derive(Debug)]
 struct Pending {
     retry_key: RetryKey,
     session: SessionId,
-    /// Digest of the admission this collector submitted the command
-    /// with. Evidence counted for the command must agree with it: a
-    /// voter that acknowledged the same identity under other attested
-    /// facts did not acknowledge this request.
-    admission: coord_types::identity::Digest32,
-    votes: VoteSet,
-    released: Option<ReleasedResult>,
+    /// What it holds that may answer it.
+    held: Held,
     attached: bool,
     deadline: Option<MonotonicMillis>,
     timed_out: bool,
@@ -443,6 +545,35 @@ struct Pending {
     /// is the rule that keeps a client deadline from silently becoming
     /// the lifetime of work the domain has accepted.
     dissemination: Dissemination,
+    /// The submission, kept until the command settles so it can be sent
+    /// again to ask for evidence (task-d22). `dissemination` lets go of
+    /// its copy once every voter has taken it; this is the same bytes.
+    frame: Arc<[u8]>,
+    /// When the entry is next submitted again if it still holds neither
+    /// half of a release (task-d22).
+    solicit_at: MonotonicMillis,
+    /// How many times it has been.
+    solicited: u32,
+    /// When a marked entry is submitted again to its ballot's leader
+    /// alone, once, if it still holds neither half of a release
+    /// ([`SOLICIT_LEADER_AFTER_MILLIS`]); `None` for an unmarked entry
+    /// and once it has been.
+    solicit_leader_at: Option<MonotonicMillis>,
+    /// Whether it is still relayed to its ballot's leader alone
+    /// (task-d102, task-d100's step B): `frame` is the relayed
+    /// submission, and every voter but the leader is no destination.
+    relayed: bool,
+    /// When a relayed entry still waiting is next acted on
+    /// ([`RELAY_FALLBACK_MILLIS`]): asked of its leader again, or fanned
+    /// out as a step-A submission. `None` once it has been fanned out,
+    /// and for an entry never relayed.
+    relay_fallback_at: Option<MonotonicMillis>,
+    /// Whether a relayed entry's leader was asked again at the bound, or
+    /// said it isn't leading: either way, the next bound fans it out.
+    relay_asked_leader: bool,
+    /// The step-A submission a relayed entry falls back to: the same
+    /// payload under the answer-on-release version.
+    fanout_frame: Option<Arc<[u8]>>,
 }
 
 /// The collector of one domain.
@@ -451,9 +582,21 @@ pub struct Collector {
     config: CollectorConfig,
     pending: BTreeMap<CommandId, Pending>,
     bindings: BTreeMap<RetryKey, CommandId>,
-    resolved: BTreeMap<RetryKey, (CommandId, ResponseV1)>,
+    /// Answers given, for retries and resolution, with the execution
+    /// they were given from: a late release is compared with both
+    /// (task-d12), and a stop on the comparison shows both (task-d17).
+    ///
+    /// The response alone does not say where the command executed. Two
+    /// executions at different positions can answer with the same bytes,
+    /// and an answer over the deliverable bound is the same
+    /// `RESULT_TOO_LARGE` whatever it replaced.
+    ///
+    resolved: BTreeMap<RetryKey, (CommandId, ResponseV1, Answered)>,
     resolved_order: VecDeque<RetryKey>,
-    trace: Vec<CollectorEvent>,
+    /// The golden event trace, kept only by a collector made with
+    /// [`Collector::traced`]: it grows with every transition and nothing
+    /// in the daemon reads it.
+    trace: Option<Vec<CollectorEvent>>,
     /// Envelope bytes reserved by commands that still owe a
     /// destination. The sum of every pending entry's `reserved`, kept
     /// incrementally so admission is a comparison rather than a walk.
@@ -462,6 +605,32 @@ pub struct Collector {
     /// destination's congestion cannot spend the whole budget on the
     /// same command every turn.
     offer_cursor: usize,
+    /// Whether new submissions are marked as answered on the leader's
+    /// release alone (task-d100, step A): while this collector's node
+    /// reads `Feature::AnswerOnRelease` active.
+    answer_on_release: bool,
+    /// Evidence frames taken for commands submitted as answered on the
+    /// release alone (diagnostic, #204 review): what a voter that learned
+    /// such a command from the leader's proposal alone still sends.
+    evidence_for_marked: u64,
+    /// Early solicits sent to the leader alone for marked entries still
+    /// waiting at [`SOLICIT_LEADER_AFTER_MILLIS`] (diagnostic, #204
+    /// review): the commands whose release took over a second.
+    early_solicits: u64,
+    /// Whether marked submissions are relayed to the leader alone
+    /// (task-d102, task-d100's step B): while this collector's node reads
+    /// `Feature::BatchedRound` active. Only beside `answer_on_release`.
+    relay: bool,
+    /// Relayed entries fanned out to every voter (diagnostic, task-d102):
+    /// at [`RELAY_FALLBACK_MILLIS`], or at once on a `NotLeading`.
+    relay_fallbacks: u64,
+    /// Relayed entries asked of their leader alone again at
+    /// [`RELAY_FALLBACK_MILLIS`] (diagnostic, storm fix 3).
+    relay_leader_asks: u64,
+    /// `NotLeading` refusals taken for relayed entries (diagnostic).
+    not_leading: u64,
+    /// Submissions sent to the leader alone (diagnostic, task-d102).
+    relayed: u64,
 }
 
 impl Collector {
@@ -473,9 +642,17 @@ impl Collector {
             bindings: BTreeMap::new(),
             resolved: BTreeMap::new(),
             resolved_order: VecDeque::new(),
-            trace: Vec::new(),
+            trace: None,
             undelivered_bytes: 0,
             offer_cursor: 0,
+            answer_on_release: false,
+            evidence_for_marked: 0,
+            early_solicits: 0,
+            relay: false,
+            relay_fallbacks: 0,
+            relay_leader_asks: 0,
+            not_leading: 0,
+            relayed: 0,
         }
     }
 
@@ -492,7 +669,76 @@ impl Collector {
     /// The admission digest `command` was submitted under, while it is
     /// outstanding: what evidence for it has to agree with.
     pub fn admission(&self, command: &CommandId) -> Option<coord_types::identity::Digest32> {
-        self.pending.get(command).map(|p| p.admission)
+        self.pending.get(command).map(|p| p.held.admission())
+    }
+
+    /// Mark the commands submitted from now on as answered on the
+    /// leader's release alone, or stop (task-d100, step A). Entries
+    /// already pending keep what they were submitted as, so marked and
+    /// unmarked commands mix while the feature activates and neither
+    /// waits for evidence nobody sends.
+    pub fn set_answer_on_release(&mut self, on: bool) {
+        self.answer_on_release = on;
+    }
+
+    /// Whether new submissions are marked as answered on the release.
+    pub const fn answers_on_release(&self) -> bool {
+        self.answer_on_release
+    }
+
+    /// Relay the marked submissions made from now on to the ballot's
+    /// leader alone, or stop (task-d102, task-d100's step B). Only marked
+    /// ones: a submission relayed is answered on the release alone, so
+    /// this does nothing while [`Collector::set_answer_on_release`] is
+    /// off. Entries already pending keep how they were submitted.
+    pub fn set_relay(&mut self, on: bool) {
+        self.relay = on;
+    }
+
+    /// Whether new marked submissions are relayed to the leader alone.
+    pub const fn relays(&self) -> bool {
+        self.relay && self.answer_on_release
+    }
+
+    /// Relayed entries fanned out to every voter (task-d102): at
+    /// [`RELAY_FALLBACK_MILLIS`] or on a leader's `NotLeading`.
+    pub const fn relay_fallbacks(&self) -> u64 {
+        self.relay_fallbacks
+    }
+
+    /// Relayed entries asked of their leader alone again at
+    /// [`RELAY_FALLBACK_MILLIS`], before any fan-out (storm fix 3): one
+    /// frame each, where a fan-out is one to every follower.
+    pub const fn relay_leader_asks(&self) -> u64 {
+        self.relay_leader_asks
+    }
+
+    /// `NotLeading` refusals this collector took for relayed entries.
+    pub const fn not_leading(&self) -> u64 {
+        self.not_leading
+    }
+
+    /// Submissions this collector sent to the leader alone (task-d102).
+    pub const fn relayed(&self) -> u64 {
+        self.relayed
+    }
+
+    /// Evidence frames this collector took for commands it submitted as
+    /// answered on the release alone, while they were pending (#204
+    /// review): the acknowledgements that still reach a frontend for
+    /// them, from voters that learned them from the leader's proposal
+    /// alone. One that arrives after the answer is counted as settled
+    /// evidence, not here.
+    pub const fn evidence_for_marked(&self) -> u64 {
+        self.evidence_for_marked
+    }
+
+    /// Early solicits this collector sent to its ballot's leader alone,
+    /// one at most for each marked entry (#204 review): how many commands
+    /// waited past [`SOLICIT_LEADER_AFTER_MILLIS`] for their release,
+    /// which is the frames the early solicit costs under overload.
+    pub const fn early_solicits(&self) -> u64 {
+        self.early_solicits
     }
 
     /// Whether `command` is outstanding here.
@@ -500,14 +746,25 @@ impl Collector {
         self.pending.contains_key(command)
     }
 
-    /// The transitions so far.
-    pub fn trace(&self) -> &[CollectorEvent] {
-        &self.trace
+    /// A collector under `config` that keeps its golden event trace,
+    /// for the tests and differential runs that read it.
+    pub fn traced(config: CollectorConfig) -> Self {
+        Collector {
+            trace: Some(Vec::new()),
+            ..Collector::new(config)
+        }
     }
 
-    /// Take the transitions so far.
+    /// The transitions so far: empty unless made with
+    /// [`Collector::traced`].
+    pub fn trace(&self) -> &[CollectorEvent] {
+        self.trace.as_deref().unwrap_or_default()
+    }
+
+    /// Take the transitions so far: empty unless made with
+    /// [`Collector::traced`].
     pub fn take_trace(&mut self) -> Vec<CollectorEvent> {
-        std::mem::take(&mut self.trace)
+        self.trace.as_mut().map(std::mem::take).unwrap_or_default()
     }
 
     /// Submit an admitted request at `now`, the monotonic reading its
@@ -517,25 +774,53 @@ impl Collector {
         now: MonotonicMillis,
         admitted: &AdmittedRequest,
     ) -> Result<Submitted, SubmitRefusal> {
+        self.submit_since(now, now, admitted)
+    }
+
+    /// Whether `key` is bound to a command here: one being collected, or
+    /// one whose result is retained.
+    pub fn is_bound(&self, key: &RetryKey) -> bool {
+        self.bindings.contains_key(key)
+    }
+
+    /// Whether `key`'s outcome is retained here for retries and
+    /// resolution: a frame naming it is answered from what the command
+    /// produced, not from anything still to happen.
+    pub fn retains(&self, key: &RetryKey) -> bool {
+        self.resolved.contains_key(key)
+    }
+
+    /// Retry keys bound to a command here: being collected, or retained.
+    pub fn bound(&self) -> usize {
+        self.bindings.len()
+    }
+
+    /// Submit at `now` a request admitted at `since`, its client deadline
+    /// measured from `since`: a read that waited on its leader first
+    /// (task-d50) keeps the deadline it was admitted with.
+    pub fn submit_since(
+        &mut self,
+        now: MonotonicMillis,
+        since: MonotonicMillis,
+        admitted: &AdmittedRequest,
+    ) -> Result<Submitted, SubmitRefusal> {
         let request = match decode_stream(&admitted.frame).as_deref() {
             Ok([MessageV1::Request(r)]) => r.clone(),
             _ => return Err(SubmitRefusal::Malformed),
         };
-        let logical = request.logical().map_err(|_| SubmitRefusal::Malformed)?;
-        let command = CommandId::derive(&request.retry_key, &logical)
-            .map_err(|_| SubmitRefusal::Malformed)?;
+        let (_, command) = request.command().map_err(|_| SubmitRefusal::Malformed)?;
         let key = request.retry_key;
         let sequence = key.request_sequence.get();
         if let Some(bound) = self.bindings.get(&key).copied() {
             if bound != command {
-                self.trace.push(CollectorEvent::Refused {
+                record(&mut self.trace, || CollectorEvent::Refused {
                     sequence,
                     reason: "request-identity-conflict".into(),
                 });
                 return Err(SubmitRefusal::RequestIdentityConflict { bound });
             }
-            if let Some((_, response)) = self.resolved.get(&key) {
-                self.trace.push(CollectorEvent::Retained {
+            if let Some((_, response, _)) = self.resolved.get(&key) {
+                record(&mut self.trace, || CollectorEvent::Retained {
                     command: command_hex(&command),
                     sequence,
                 });
@@ -544,8 +829,8 @@ impl Collector {
             if let Some(entry) = self.pending.get_mut(&command) {
                 entry.attached = true;
                 entry.timed_out = false;
-                entry.deadline = deadline(now, request.deadline_ms);
-                self.trace.push(CollectorEvent::Attached {
+                entry.deadline = deadline(since, request.deadline_ms);
+                record(&mut self.trace, || CollectorEvent::Attached {
                     command: command_hex(&command),
                     sequence,
                 });
@@ -555,7 +840,7 @@ impl Collector {
             // moved past it; it is new work again under the same identity.
         }
         if self.pending.len() >= self.config.max_pending {
-            self.trace.push(CollectorEvent::Refused {
+            record(&mut self.trace, || CollectorEvent::Refused {
                 sequence,
                 reason: "backpressure".into(),
             });
@@ -563,11 +848,28 @@ impl Collector {
                 pending: self.pending.len(),
             });
         }
-        let frame = submit_frame(&SubmitV1 {
+        let marked = self.answer_on_release;
+        let relayed = marked && self.relay;
+        let submit = SubmitV1 {
             receipt: admitted.receipt.facts(),
             request: request.clone(),
-        })
+        };
+        let frame = if relayed {
+            submit_frame_relayed(&submit)
+        } else if marked {
+            submit_frame_answer_on_release(&submit)
+        } else {
+            submit_frame(&submit)
+        }
         .map_err(|_| SubmitRefusal::Malformed)?;
+        // What a relayed entry falls back to: the step-A submission.
+        let fanout_frame = if relayed {
+            let f =
+                submit_frame_answer_on_release(&submit).map_err(|_| SubmitRefusal::Malformed)?;
+            Some(Arc::<[u8]>::from(f.into_boxed_slice()))
+        } else {
+            None
+        };
         // The second half of the reservation, and the last point at
         // which refusing is honest. Accepting a command means owing its
         // dissemination until it settles, and that obligation is the
@@ -578,7 +880,7 @@ impl Collector {
         // because by then it may be anywhere.
         let bytes = frame.len();
         if self.undelivered_bytes.saturating_add(bytes) > self.config.max_undelivered_bytes {
-            self.trace.push(CollectorEvent::Refused {
+            record(&mut self.trace, || CollectorEvent::Refused {
                 sequence,
                 reason: "undelivered-bytes".into(),
             });
@@ -587,7 +889,13 @@ impl Collector {
             });
         }
         let frame: Arc<[u8]> = Arc::from(frame.into_boxed_slice());
-        let targets: Vec<ReplicaId> = self.config.quorum.voters().iter().copied().collect();
+        // A relayed submission goes to its ballot's leader alone.
+        let targets: Vec<ReplicaId> = if relayed {
+            self.relayed += 1;
+            vec![self.config.quorum.leader()]
+        } else {
+            self.config.quorum.voters().iter().copied().collect()
+        };
         self.undelivered_bytes += bytes;
         self.bindings.insert(key, command);
         self.pending.insert(
@@ -595,12 +903,26 @@ impl Collector {
             Pending {
                 retry_key: key,
                 session: admitted.receipt.session(),
-                admission: admission_digest(Some(&admitted.receipt.facts()), request.ack_through),
-                votes: VoteSet::new(self.config.quorum.clone(), command),
-                released: None,
+                held: Held::new(
+                    self.config.quorum.clone(),
+                    command,
+                    admission_digest(Some(&admitted.receipt.facts()), request.ack_through),
+                    marked,
+                ),
                 attached: true,
-                deadline: deadline(now, request.deadline_ms),
+                deadline: deadline(since, request.deadline_ms),
                 timed_out: false,
+                frame: Arc::clone(&frame),
+                solicit_at: now.plus(SOLICIT_AFTER_MILLIS),
+                solicited: 0,
+                // A relayed entry goes to the leader alone already; it
+                // falls back to fan-out instead.
+                solicit_leader_at: (marked && !relayed)
+                    .then(|| now.plus(SOLICIT_LEADER_AFTER_MILLIS)),
+                relayed,
+                relay_fallback_at: relayed.then(|| now.plus(RELAY_FALLBACK_MILLIS)),
+                relay_asked_leader: false,
+                fanout_frame,
                 dissemination: Dissemination {
                     envelope: Some(Arc::clone(&frame)),
                     reserved: bytes,
@@ -616,7 +938,7 @@ impl Collector {
                 },
             },
         );
-        self.trace.push(CollectorEvent::Submitted {
+        record(&mut self.trace, || CollectorEvent::Submitted {
             command: command_hex(&command),
             sequence,
             targets: targets.iter().map(replica_hex).collect(),
@@ -743,7 +1065,7 @@ impl Collector {
             if targets.is_empty() {
                 continue;
             }
-            self.trace.push(CollectorEvent::Reoffered {
+            record(&mut self.trace, || CollectorEvent::Reoffered {
                 command: command_hex(&command),
                 targets: targets.iter().map(replica_hex).collect(),
             });
@@ -755,6 +1077,143 @@ impl Collector {
             });
         }
         self.offer_cursor = start.wrapping_add(examined);
+        out
+    }
+
+    /// Commands that have held neither half of a release -- neither the
+    /// learning predicate nor the leader's release -- for
+    /// [`SOLICIT_AFTER_MILLIS`], submitted to every voter again, at most
+    /// `budget` destinations in total (task-d22).
+    ///
+    /// A voter answers a submission it holds by publishing its evidence
+    /// again or by saying why it refuses it, so this is how an entry whose
+    /// evidence was lost, dropped with a closed connection or voided by a
+    /// ballot change gets it back. It is not delivery: the offer schedule
+    /// ([`Collector::due_offers`]) is about a voter taking the frame at
+    /// all, and this is about what a voter that took it said. From the
+    /// second time on the entry may be settled from this node's durable
+    /// record ([`Collector::settle_from_record`]).
+    ///
+    /// A marked entry (task-d100, step A) is also submitted once, at
+    /// [`SOLICIT_LEADER_AFTER_MILLIS`], to its ballot's leader alone: one
+    /// destination of the budget. That one leaves the all-voter schedule
+    /// and the count toward the record as they are.
+    ///
+    /// A relayed entry (task-d102) still waiting at
+    /// [`RELAY_FALLBACK_MILLIS`] is asked of its leader alone again, once,
+    /// if that leader took it, and fanned out to every voter a bound later
+    /// -- at once if the leader never took it or said it isn't leading.
+    pub fn due_solicits(&mut self, now: MonotonicMillis, budget: usize) -> Vec<FanOut> {
+        let voters: Vec<ReplicaId> = self.config.quorum.voters().iter().copied().collect();
+        let leader = self.config.quorum.leader();
+        let mut out = Vec::new();
+        let mut spent = 0usize;
+        for (command, entry) in &mut self.pending {
+            let waiting = entry.held.waits_for_both();
+            // A relayed entry its leader took and hasn't answered within
+            // the bound is asked of that leader alone again, once: the
+            // leader is the one voter that can publish a lost release
+            // again (storm fix 3).
+            if waiting
+                && entry.relay_fallback_at.is_some_and(|at| at <= now)
+                && !entry.relay_asked_leader
+                && matches!(entry.dissemination.owed.get(&leader), Some(Owed::Queued))
+            {
+                if spent + 1 > budget {
+                    break;
+                }
+                entry.relay_asked_leader = true;
+                entry.relay_fallback_at = Some(now.plus(RELAY_FALLBACK_MILLIS));
+                spent += 1;
+                self.relay_leader_asks += 1;
+                record(&mut self.trace, || CollectorEvent::RelayAskedLeader {
+                    command: command_hex(command),
+                    to: replica_hex(&leader),
+                });
+                out.push(FanOut {
+                    command: *command,
+                    retry_key: entry.retry_key,
+                    targets: vec![leader],
+                    frame: Arc::clone(&entry.frame),
+                });
+                continue;
+            }
+            // One its leader still hasn't answered a bound after that, or
+            // never took, or whose leader said it isn't leading, is
+            // submitted as a step-A one to every voter (task-d102).
+            if waiting && entry.relay_fallback_at.is_some_and(|at| at <= now) {
+                if spent + voters.len() > budget {
+                    break;
+                }
+                let targets = fall_back(entry, &voters, now, &mut self.undelivered_bytes);
+                spent += targets.len();
+                self.relay_fallbacks += 1;
+                record(&mut self.trace, || CollectorEvent::RelayFellBack {
+                    command: command_hex(command),
+                    targets: targets.iter().map(replica_hex).collect(),
+                });
+                out.push(FanOut {
+                    command: *command,
+                    retry_key: entry.retry_key,
+                    targets,
+                    frame: Arc::clone(&entry.frame),
+                });
+                continue;
+            }
+            if waiting
+                && entry.solicit_leader_at.is_some_and(|at| at <= now)
+                && entry.solicit_at > now
+            {
+                if spent + 1 > budget {
+                    break;
+                }
+                entry.solicit_leader_at = None;
+                spent += 1;
+                self.early_solicits += 1;
+                record(&mut self.trace, || CollectorEvent::SolicitedLeader {
+                    command: command_hex(command),
+                    to: replica_hex(&leader),
+                });
+                out.push(FanOut {
+                    command: *command,
+                    retry_key: entry.retry_key,
+                    targets: vec![leader],
+                    frame: Arc::clone(&entry.frame),
+                });
+                continue;
+            }
+            if spent + voters.len() > budget {
+                break;
+            }
+            if entry.solicit_at > now || !waiting {
+                continue;
+            }
+            // The all-voter solicit covers the leader too.
+            entry.solicit_leader_at = None;
+            entry.solicit_at = now.plus(SOLICIT_AFTER_MILLIS);
+            entry.solicited = entry.solicited.saturating_add(1);
+            if entry.solicited >= 2 {
+                entry.held.ask_the_record();
+            }
+            // Still relayed: asked of the leader alone, as it was
+            // submitted (task-d102).
+            let targets = if entry.relayed {
+                vec![leader]
+            } else {
+                voters.clone()
+            };
+            spent += targets.len();
+            record(&mut self.trace, || CollectorEvent::Solicited {
+                command: command_hex(command),
+                times: entry.solicited,
+            });
+            out.push(FanOut {
+                command: *command,
+                retry_key: entry.retry_key,
+                targets,
+                frame: Arc::clone(&entry.frame),
+            });
+        }
         out
     }
 
@@ -815,6 +1274,22 @@ impl Collector {
             .min()
     }
 
+    /// When the next command holding neither half of a release is due to
+    /// be asked for again ([`Collector::due_solicits`]), for the runtime
+    /// to wake on (task-d22).
+    pub fn next_solicit(&self) -> Option<MonotonicMillis> {
+        self.pending
+            .values()
+            .filter(|entry| entry.held.waits_for_both())
+            .map(|entry| {
+                let at = entry
+                    .solicit_leader_at
+                    .map_or(entry.solicit_at, |at| at.min(entry.solicit_at));
+                entry.relay_fallback_at.map_or(at, |f| f.min(at))
+            })
+            .min()
+    }
+
     /// Commands that still owe a destination an enqueue (diagnostic).
     pub fn undelivered(&self) -> usize {
         self.pending
@@ -836,6 +1311,11 @@ impl Collector {
         message: ProtocolMessage,
     ) -> Result<Progress, EvidenceError> {
         let sender = from.from();
+        // An observer's or learner's link names a replica too, and may
+        // name any; only a voter's is a vote.
+        if !from.is_voter() {
+            return Err(EvidenceError::NotAVoter { sender });
+        }
         let (kind, vote) = match message {
             ProtocolMessage::LeaderReply {
                 ballot,
@@ -862,12 +1342,15 @@ impl Collector {
                     admission: self
                         .pending
                         .get(&command)
-                        .map_or_else(|| admission_digest(None, 0), |p| p.admission),
+                        .map_or_else(|| admission_digest(None, 0), |p| p.held.admission()),
                     seqnum: Some(seqnum),
                 }),
             ),
             ProtocolMessage::FastAck(ack) => ("fast-ack", Vote::Fast(ack)),
             ProtocolMessage::SlowAck(ack) => ("slow-ack", Vote::Slow(ack)),
+            ProtocolMessage::Refused {
+                command, refusal, ..
+            } => return self.on_refused(sender, command, refusal),
             _ => return Err(EvidenceError::NotEvidence),
         };
         let command = vote.command();
@@ -875,31 +1358,138 @@ impl Collector {
         let result = if claimed != sender {
             Err(EvidenceError::SenderMismatch { sender, claimed })
         } else if let Some(entry) = self.pending.get_mut(&command) {
-            entry.votes.add(vote).map_err(EvidenceError::Vote)
+            if entry.held.marked() {
+                self.evidence_for_marked += 1;
+            }
+            entry.held.count(vote).map_err(EvidenceError::Vote)
         } else if self.is_resolved(&command) {
-            self.trace
-                .push(evidence_event(&command, &sender, kind, true, None));
+            record(&mut self.trace, || {
+                evidence_event(&command, &sender, kind, true, None)
+            });
             return Ok(Progress::Settled);
         } else {
             Err(EvidenceError::UnknownCommand)
         };
         match result {
             Ok(()) => {
-                self.trace
-                    .push(evidence_event(&command, &sender, kind, true, None));
+                record(&mut self.trace, || {
+                    evidence_event(&command, &sender, kind, true, None)
+                });
                 Ok(self.try_release(command))
             }
             Err(e) => {
-                self.trace.push(evidence_event(
-                    &command,
-                    &sender,
-                    kind,
-                    false,
-                    Some(format!("{e:?}")),
-                ));
+                record(&mut self.trace, || {
+                    evidence_event(&command, &sender, kind, false, Some(format!("{e:?}")))
+                });
                 Err(e)
             }
         }
+    }
+
+    /// A voter refused `command` and said why (task-d22).
+    ///
+    /// A retry key the voter holds bound to another command ends the
+    /// entry with a conflict: the caller named another request under a
+    /// key that already has one, which no amount of waiting changes. The
+    /// answer is not kept for the key, so a later release of the command
+    /// is never compared with it; it is what this collector learned, not
+    /// what the domain decided. A command the voter holds under other
+    /// admission facts, or executed so long ago it kept no payload, is
+    /// one only its durable record can answer: the entry is settled from
+    /// this node's record.
+    fn on_refused(
+        &mut self,
+        sender: ReplicaId,
+        command: CommandId,
+        refusal: SubmissionRefusal,
+    ) -> Result<Progress, EvidenceError> {
+        let reason = match refusal {
+            SubmissionRefusal::OtherCommand { .. } => "other-command",
+            SubmissionRefusal::OtherFacts { .. } => "other-facts",
+            SubmissionRefusal::Forgotten => "forgotten",
+            SubmissionRefusal::NotLeading => "not-leading",
+            SubmissionRefusal::DecidedNothing => "decided-nothing",
+        };
+        if !self.config.quorum.voters().contains(&sender) {
+            record(&mut self.trace, || {
+                evidence_event(
+                    &command,
+                    &sender,
+                    "refused",
+                    false,
+                    Some("not a voter".into()),
+                )
+            });
+            return Err(EvidenceError::NotAVoter { sender });
+        }
+        if !self.pending.contains_key(&command) {
+            // Answered from a release or a record of anything but the
+            // nothing: a voter's `DecidedNothing` contradicts it, as the
+            // release would contradict the voter's answer in the other
+            // order (Astra on #328).
+            if matches!(refusal, SubmissionRefusal::DecidedNothing) {
+                let denied = self
+                    .answered(&command)
+                    .and_then(|(_, answered)| answered.denies_nothing());
+                if let Some(denied) = denied {
+                    return Err(self.decided_otherwise(command, sender, denied));
+                }
+            }
+            return if self.is_resolved(&command) {
+                Ok(Progress::Settled)
+            } else {
+                Err(EvidenceError::UnknownCommand)
+            };
+        }
+        record(&mut self.trace, || CollectorEvent::VoterRefused {
+            command: command_hex(&command),
+            from: replica_hex(&sender),
+            reason: reason.into(),
+        });
+        // One voter's word settles nothing, whichever refusal it is. A
+        // voter that bound the key to another request may be a minority
+        // that saw the other presentation first, while a quorum binds and
+        // executes this one (Codex review): only the domain's decided
+        // outcome, this node's durable record of the key, answers it
+        // ([`Collector::settle_from_record`] for this command's own
+        // record, [`Collector::settle_conflict_from_record`] for another's).
+        // But one answer is a decision, not a voter's view: the command
+        // was decided as nothing (task-d121, #325). A voter gives it only
+        // from a nothing committed or executed there, or its tombstone,
+        // never from a binding a minority could hold or a nothing below
+        // COMMIT, which a later ballot can still replace with the
+        // payload. Held instead, a caller whose release was lost waited
+        // after the outcome was final: an executed nothing writes no
+        // record under the key to settle from.
+        if matches!(refusal, SubmissionRefusal::DecidedNothing) {
+            // A final release the entry holds of anything but the nothing
+            // says otherwise (#328 reviews): a divergence, not an answer.
+            // The entry stays as it is, and the node stops on it as it
+            // does when the release comes second.
+            let denied = self
+                .pending
+                .get(&command)
+                .and_then(|entry| entry.held.denies_nothing());
+            if let Some(denied) = denied {
+                return Err(self.decided_otherwise(command, sender, denied));
+            }
+            return Ok(self.settle_decided_nothing(command));
+        }
+        let entry = self.pending.get_mut(&command).expect("present");
+        // A voter that isn't leading says nothing about the command
+        // (task-d102): a relayed entry falls back to fan-out at once, and
+        // any other is waiting on voters that are deciding it.
+        if matches!(refusal, SubmissionRefusal::NotLeading) {
+            if entry.relayed {
+                self.not_leading += 1;
+                entry.relay_fallback_at = Some(MonotonicMillis::ZERO);
+                // Asking it again would get the same answer.
+                entry.relay_asked_leader = true;
+            }
+            return Ok(Progress::Held(HoldReason::AwaitingRelease));
+        }
+        entry.held.ask_the_record();
+        Ok(Progress::Held(HoldReason::AwaitingRecord))
     }
 
     /// Take the leader's release-gate result.
@@ -909,25 +1499,25 @@ impl Collector {
         released: ReleasedResult,
     ) -> Result<Progress, EvidenceError> {
         let sender = from.from();
+        if !from.is_voter() {
+            return Err(EvidenceError::NotAVoter { sender });
+        }
         let command = released.established().command();
-        let result = self.check_release(sender, &released);
+        let result = self.check_release(sender, released);
         match result {
             Ok(settled) => {
-                self.trace
-                    .push(evidence_event(&command, &sender, "release", true, None));
+                record(&mut self.trace, || {
+                    evidence_event(&command, &sender, "release", true, None)
+                });
                 if settled {
                     return Ok(Progress::Settled);
                 }
                 Ok(self.try_release(command))
             }
             Err(e) => {
-                self.trace.push(evidence_event(
-                    &command,
-                    &sender,
-                    "release",
-                    false,
-                    Some(format!("{e:?}")),
-                ));
+                record(&mut self.trace, || {
+                    evidence_event(&command, &sender, "release", false, Some(format!("{e:?}")))
+                });
                 Err(e)
             }
         }
@@ -937,7 +1527,7 @@ impl Collector {
     fn check_release(
         &mut self,
         sender: ReplicaId,
-        released: &ReleasedResult,
+        released: ReleasedResult,
     ) -> Result<bool, EvidenceError> {
         let quorum = &self.config.quorum;
         if sender != quorum.leader() {
@@ -952,53 +1542,113 @@ impl Collector {
         }
         let command = established.command();
         let Some(entry) = self.pending.get_mut(&command) else {
-            return if self.is_resolved(&command) {
-                Ok(true)
-            } else {
-                Err(EvidenceError::UnknownCommand)
+            // Already answered. A late release is still evidence: the
+            // answer may have come from this node's own record, which
+            // agrees with the leader's only if this node executed the
+            // command where the leader did (task-d12).
+            let Some((_, answer, answered)) =
+                self.resolved.values_mut().find(|(c, _, _)| *c == command)
+            else {
+                return Err(EvidenceError::UnknownCommand);
+            };
+            let response = answer_of(command, established.revision(), released.response());
+            let release = Said::released(sender, &released);
+            return match answered.hear(&release, !released.speculative(), response == *answer) {
+                None => Ok(true),
+                Some((own, differs)) => Err(EvidenceError::AnsweredOtherwise(Box::new(Mismatch {
+                    command,
+                    check: MismatchCheck::LateReleaseAgainstAnswer,
+                    release,
+                    own,
+                    differs,
+                }))),
             };
         };
-        if let Some(previous) = &entry.released {
-            // A final release may follow a speculative one; anything else
-            // that differs is a mismatch.
-            if previous.established().result_digest() != established.result_digest()
-                || previous.established().position() != established.position()
-                || previous.response() != released.response()
-            {
-                return Err(EvidenceError::ReleaseMismatch);
-            }
+        // A final release may follow a speculative one; anything else
+        // that differs is a mismatch.
+        if entry.held.hear(sender, released) {
+            Ok(false)
+        } else {
+            Err(EvidenceError::ReleaseMismatch)
         }
-        entry.released = Some(released.clone());
-        Ok(false)
+    }
+
+    /// The answer kept for `command`, and what it was answered with.
+    fn answered(&self, command: &CommandId) -> Option<(&ResponseV1, &Answered)> {
+        self.resolved
+            .values()
+            .find(|(c, _, _)| c == command)
+            .map(|(_, response, answered)| (response, answered))
+    }
+
+    /// `voter` says that `command` was decided as nothing, which what this
+    /// collector holds or answered denies.
+    fn decided_otherwise(
+        &self,
+        command: CommandId,
+        voter: ReplicaId,
+        (release, own, differs): (Said, Said, Differs),
+    ) -> EvidenceError {
+        EvidenceError::AnsweredOtherwise(Box::new(Mismatch {
+            command,
+            check: MismatchCheck::DecidedNothingAgainstRelease,
+            release,
+            own: Said {
+                release: Some(self.refusal_origin(voter)),
+                ..own
+            },
+            differs,
+        }))
+    }
+
+    /// Where a voter's `DecidedNothing` came from, shown on its side of a
+    /// [`MismatchCheck::DecidedNothingAgainstRelease`]: it is not a
+    /// release, but the stop names the voter that said it.
+    fn refusal_origin(&self, voter: ReplicaId) -> ReleaseOrigin {
+        ReleaseOrigin {
+            sender: voter,
+            epoch: self.config.quorum.epoch(),
+            ballot: self.config.quorum.ballot(),
+            speculative: false,
+        }
     }
 
     fn is_resolved(&self, command: &CommandId) -> bool {
-        self.resolved.values().any(|(c, _)| c == command)
+        self.answered(command).is_some()
     }
 
-    /// The release rule: both the collector's learning predicate and the
-    /// leader's release must hold.
+    /// The release rule ([`Held::ruling`]): answer `command` if what it
+    /// holds answers it.
     fn try_release(&mut self, command: CommandId) -> Progress {
         let Some(entry) = self.pending.get(&command) else {
             return Progress::Settled;
         };
-        let Some(learned) = entry.votes.learned() else {
-            self.trace.push(CollectorEvent::Held {
-                command: command_hex(&command),
-                reason: "awaiting-votes".into(),
-            });
-            return Progress::Held(HoldReason::AwaitingVotes);
+        let (speculative, fast, learned) = match entry.held.ruling() {
+            Ruling::Answer {
+                speculative,
+                fast,
+                learned,
+            } => (speculative, fast, learned),
+            Ruling::Hold(reason) => {
+                record(&mut self.trace, || CollectorEvent::Held {
+                    command: command_hex(&command),
+                    reason: match reason {
+                        HoldReason::AwaitingVotes => "awaiting-votes",
+                        HoldReason::AwaitingRelease => "awaiting-release",
+                        HoldReason::AwaitingRecord => "awaiting-record",
+                        HoldReason::ReleaseNotAnswerable => "release-not-answerable",
+                    }
+                    .into(),
+                });
+                return Progress::Held(reason);
+            }
         };
-        let Some(released) = entry.released.clone() else {
-            self.trace.push(CollectorEvent::Held {
-                command: command_hex(&command),
-                reason: "awaiting-release".into(),
-            });
-            return Progress::Held(HoldReason::AwaitingRelease);
-        };
-        let entry = self.pending.remove(&command).expect("present");
-        // Settled, so the dissemination obligation ends here. A command
-        // may legitimately be established by the quorum it needed
+        let (sender, released) = entry.held.release().expect("answered with it");
+        let revision = released.established().revision();
+        let response = answer_of(command, revision, released.response());
+        let executed = Said::released(*sender, released);
+        let entry = self.take(&command);
+        // A command may legitimately be established by the quorum it needed
         // before a saturated voter ever took its submission, and
         // holding this collector's capacity open for an unreachable
         // minority after the answer exists would be paying for a
@@ -1006,42 +1656,25 @@ impl Collector {
         // the replication and recovery path's to close, which is what
         // it is for; what is owed here is to say so rather than let it
         // pass unrecorded.
-        self.undelivered_bytes = self
-            .undelivered_bytes
-            .saturating_sub(entry.dissemination.reserved);
         let missed = entry.dissemination.missing();
-        if !missed.is_empty() {
-            self.trace.push(CollectorEvent::Undisseminated {
+        if learned && !missed.is_empty() {
+            record(&mut self.trace, || CollectorEvent::Undisseminated {
                 command: command_hex(&command),
                 missed: missed.iter().map(replica_hex).collect(),
             });
         }
-        let fast = matches!(learned, Learned::Fast { .. });
-        let established = released.established();
-        let response = self.answer_of(command, established.revision(), released.response());
-        self.finish(command, entry, response, released.speculative(), fast)
+        self.finish(command, entry, (response, executed), speculative, fast)
     }
 
-    /// The response a caller is handed for a result, bounded by what
-    /// can be delivered.
-    ///
-    /// Bounded by the API frame class, not by the storage result bound:
-    /// a result between the two is real but undeliverable, and saying so
-    /// is an answer while silence is not.
-    fn answer_of(
-        &self,
-        command: CommandId,
-        revision: Option<KvRevision>,
-        result: &[u8],
-    ) -> ResponseV1 {
-        let deliverable = result.len() <= MAX_DELIVERABLE_RESULT_BYTES;
-        match BoundedBytes::new(result.to_vec()) {
-            Ok(result) if deliverable => ResponseV1 {
-                command_id: command,
-                outcome: OutcomeV1::Ok { revision, result },
-            },
-            _ => codes::error_response(command, codes::RESULT_TOO_LARGE, "result bound"),
-        }
+    /// Take `command` out of the pending ones, now that it has its answer.
+    /// The obligation to disseminate it ends here, and with it the bytes
+    /// reserved for that.
+    fn take(&mut self, command: &CommandId) -> Pending {
+        let entry = self.pending.remove(command).expect("present");
+        self.undelivered_bytes = self
+            .undelivered_bytes
+            .saturating_sub(entry.dissemination.reserved);
+        entry
     }
 
     /// Retire a pending entry with its answer: retain the outcome for
@@ -1050,21 +1683,25 @@ impl Collector {
         &mut self,
         command: CommandId,
         entry: Pending,
-        response: ResponseV1,
+        (response, executed): (ResponseV1, Said),
         speculative: bool,
         fast: bool,
     ) -> Progress {
-        let voters: Vec<String> = entry.votes.voted().iter().map(replica_hex).collect();
         let revision = match &response.outcome {
             OutcomeV1::Ok { revision, .. } => revision.map(|r| r.get()),
             _ => None,
         };
-        self.retain(entry.retry_key, command, response.clone());
-        self.trace.push(CollectorEvent::Released {
+        self.retain(
+            entry.retry_key,
+            command,
+            response.clone(),
+            Answered::with(executed),
+        );
+        record(&mut self.trace, || CollectorEvent::Released {
             command: command_hex(&command),
             speculative,
             fast,
-            voters,
+            voters: entry.held.votes().voted().iter().map(replica_hex).collect(),
             revision,
             delivered: entry.attached,
         });
@@ -1087,10 +1724,14 @@ impl Collector {
     /// are the ones something arrived for and something else did not,
     /// which is the shape a lost frontend delivery leaves behind, and the
     /// only shape the durable record is consulted for.
+    ///
+    /// Also every entry the record may settle alone (task-d22): one a
+    /// voter refused in a way only the record answers, one asked for
+    /// more than once, and every one a ballot change voided.
     pub fn half_established(&self) -> Vec<(CommandId, RetryKey)> {
         self.pending
             .iter()
-            .filter(|(_, e)| e.votes.learned().is_some() != e.released.is_some())
+            .filter(|(_, e)| e.held.may_settle_from_record())
             .map(|(c, e)| (*c, e.retry_key))
             .collect()
     }
@@ -1102,8 +1743,8 @@ impl Collector {
     /// node's own committed state -- the same thing that answers a
     /// caller's retry before anything is submitted -- and it is trusted
     /// here only to complete what the collector already half holds. When
-    /// the release is held, the record must agree with it on the digest
-    /// and the bytes, and then it confirms what the missing votes would
+    /// the release is held, the record must agree with it on the digest,
+    /// the bytes, the position and the revision, and then it confirms what the missing votes would
     /// have: the command executed. When the learning predicate holds, the
     /// record supplies the response the missing release would have
     /// carried. With neither, the record is not used, deliberately: a
@@ -1116,9 +1757,68 @@ impl Collector {
     pub fn settle_from_record(
         &mut self,
         command: CommandId,
-        result_digest: coord_types::identity::Digest32,
+        result_digest: Digest32,
+        position: ExecutionPosition,
         revision: Option<KvRevision>,
         response: &[u8],
+    ) -> Result<Progress, SettleError> {
+        let own = Said {
+            release: None,
+            position,
+            revision,
+            result_digest,
+            response_len: response.len(),
+        };
+        let Some(entry) = self.pending.get(&command) else {
+            return if self.is_resolved(&command) {
+                Ok(Progress::Settled)
+            } else {
+                Err(SettleError::NotPending)
+            };
+        };
+        let (by, fast) = match entry.held.rule_on_record(&own, response) {
+            RecordRuling::Answer { by, fast } => (by, fast),
+            RecordRuling::Uncorroborated => return Err(SettleError::Uncorroborated),
+            RecordRuling::Contradicted { release, differs } => {
+                return Err(SettleError::Mismatch(Box::new(Mismatch {
+                    command,
+                    check: MismatchCheck::HeldReleaseAgainstRecord,
+                    release,
+                    own,
+                    differs,
+                })));
+            }
+        };
+        let entry = self.take(&command);
+        record(&mut self.trace, || CollectorEvent::SettledFromRecord {
+            command: command_hex(&command),
+            corroborated: match by {
+                Corroboration::Release => "release",
+                Corroboration::Votes => "votes",
+                Corroboration::Record => "record",
+            }
+            .into(),
+        });
+        let response = answer_of(command, revision, response);
+        Ok(self.finish(command, entry, (response, own), false, fast))
+    }
+
+    /// Settle `command` from this node's durable record of its retry key
+    /// naming `bound`, another command (task-d22).
+    ///
+    /// The record is the domain's decision about the key: `bound` was
+    /// executed under it, and a command presented under it with another
+    /// payload is rejected wherever it executes, with nothing mutated. So
+    /// the entry ends with `REQUEST_IDENTITY_CONFLICT`, as a retry of it
+    /// would have been answered before submission. Only an entry the
+    /// record may settle is ended: one a voter refused, or one asked for
+    /// again. The answer is not kept in the resolved window: a release of
+    /// the command, which reports its rejection at its own position, is
+    /// never compared with it.
+    pub fn settle_conflict_from_record(
+        &mut self,
+        command: CommandId,
+        bound: CommandId,
     ) -> Result<Progress, SettleError> {
         let Some(entry) = self.pending.get(&command) else {
             return if self.is_resolved(&command) {
@@ -1127,31 +1827,79 @@ impl Collector {
                 Err(SettleError::NotPending)
             };
         };
-        let learned = entry.votes.learned();
-        let fast = matches!(learned, Some(Learned::Fast { .. }));
-        let corroborated = match (&entry.released, learned.is_some()) {
-            (Some(released), _) => {
-                if released.established().result_digest() != result_digest
-                    || released.response() != response
-                {
-                    return Err(SettleError::Mismatch);
-                }
-                "release"
-            }
-            (None, true) => "votes",
-            (None, false) => return Err(SettleError::Uncorroborated),
-        };
-        let entry = self.pending.remove(&command).expect("present");
-        self.trace.push(CollectorEvent::SettledFromRecord {
+        if bound == command || !entry.held.asks_the_record() {
+            return Err(SettleError::Uncorroborated);
+        }
+        let entry = self.take(&command);
+        self.bindings.remove(&entry.retry_key);
+        record(&mut self.trace, || CollectorEvent::SettledFromRecord {
             command: command_hex(&command),
-            corroborated: corroborated.into(),
+            corroborated: "other-command".into(),
         });
-        let response = self.answer_of(command, revision, response);
-        Ok(self.finish(command, entry, response, false, fast))
+        let response = codes::error_response(
+            command,
+            codes::REQUEST_IDENTITY_CONFLICT,
+            "the retry key is bound to another request",
+        );
+        Ok(Progress::Released(Release {
+            retry_key: entry.retry_key,
+            command,
+            session: entry.session,
+            response,
+            speculative: false,
+            fast: false,
+            attached: entry.attached,
+        }))
     }
 
-    fn retain(&mut self, key: RetryKey, command: CommandId, response: ResponseV1) {
-        self.resolved.insert(key, (command, response));
+    /// End `command`, pending, with the canonical refusal of a decided
+    /// nothing (task-d121): the answer its execution gives, revision none
+    /// and [`coord_storage::retry::decided_nothing_response`]'s bytes, the
+    /// same at every voter and against every state, so the caller gets
+    /// what a release of it would have handed over.
+    ///
+    /// Kept in the resolved window, with no execution (Astra on #328): a
+    /// caller whose reply was lost resolves the invocation, or sends it
+    /// again, and gets the same refusal, not `Unknown` or new work. A
+    /// late release is compared with the canonical refusal at the
+    /// position the release names, since nothing here says where it
+    /// executed.
+    fn settle_decided_nothing(&mut self, command: CommandId) -> Progress {
+        let entry = self.take(&command);
+        record(&mut self.trace, || CollectorEvent::SettledFromRecord {
+            command: command_hex(&command),
+            corroborated: "decided-nothing".into(),
+        });
+        let response = answer_of(
+            command,
+            None,
+            &coord_storage::retry::decided_nothing_response(),
+        );
+        self.retain(
+            entry.retry_key,
+            command,
+            response.clone(),
+            Answered::nothing(),
+        );
+        Progress::Released(Release {
+            retry_key: entry.retry_key,
+            command,
+            session: entry.session,
+            response,
+            speculative: false,
+            fast: false,
+            attached: entry.attached,
+        })
+    }
+
+    fn retain(
+        &mut self,
+        key: RetryKey,
+        command: CommandId,
+        response: ResponseV1,
+        answered: Answered,
+    ) {
+        self.resolved.insert(key, (command, response, answered));
         self.resolved_order.push_back(key);
         while self.resolved_order.len() > self.config.max_resolved {
             let old = self.resolved_order.pop_front().expect("non-empty");
@@ -1166,7 +1914,7 @@ impl Collector {
         let command = *self.bindings.get(retry_key)?;
         let entry = self.pending.get_mut(&command)?;
         entry.attached = false;
-        self.trace.push(CollectorEvent::Cancelled {
+        record(&mut self.trace, || CollectorEvent::Cancelled {
             command: command_hex(&command),
         });
         Some(command)
@@ -1179,12 +1927,12 @@ impl Collector {
             None => Resolution::Unknown,
             Some(bound) if *bound != request.command_id => Resolution::Conflict { bound: *bound },
             Some(bound) => match self.resolved.get(&request.retry_key) {
-                Some((_, response)) => Resolution::Outcome(response.clone()),
+                Some((_, response, _)) => Resolution::Outcome(response.clone()),
                 None if self.pending.contains_key(bound) => Resolution::Pending,
                 None => Resolution::Unknown,
             },
         };
-        self.trace.push(CollectorEvent::Resolved {
+        record(&mut self.trace, || CollectorEvent::Resolved {
             sequence,
             result: match &resolution {
                 Resolution::Outcome(_) => "outcome",
@@ -1217,7 +1965,7 @@ impl Collector {
             }
         }
         for e in &out {
-            self.trace.push(CollectorEvent::TimedOut {
+            record(&mut self.trace, || CollectorEvent::TimedOut {
                 command: command_hex(&e.command),
             });
         }
@@ -1232,8 +1980,13 @@ impl Collector {
         let voters: Vec<ReplicaId> = quorum.voters().iter().copied().collect();
         let mut released = 0usize;
         for (command, entry) in &mut self.pending {
-            entry.votes = VoteSet::new(quorum.clone(), *command);
-            entry.released = None;
+            entry.held.void(quorum.clone(), *command);
+            // What it held is void and nothing sends it again by itself:
+            // a command that executed under the old ballot produces no
+            // evidence under the new one. So every entry is asked for
+            // again at once, and may be settled from this node's record
+            // (task-d22).
+            entry.solicit_at = MonotonicMillis::ZERO;
             // Delivery follows the committed configuration, the same as
             // evidence does. A replica that is no longer a voter is no
             // longer a destination and stops being owed anything; one
@@ -1241,9 +1994,20 @@ impl Collector {
             // it now. Saturation never got a say in either: this is the
             // configuration changing, not a busy queue being
             // reinterpreted as a membership change.
-            entry.dissemination.owed.retain(|r, _| voters.contains(r));
+            // A relayed entry's one destination is the new leader
+            // (task-d102), which the solicit due at once asks too.
+            let leader = quorum.leader();
+            let destinations: &[ReplicaId] = if entry.relayed {
+                core::slice::from_ref(&leader)
+            } else {
+                &voters
+            };
+            entry
+                .dissemination
+                .owed
+                .retain(|r, _| destinations.contains(r));
             let held = entry.dissemination.envelope.is_some();
-            for voter in &voters {
+            for voter in destinations {
                 let owed = entry
                     .dissemination
                     .owed
@@ -1279,12 +2043,54 @@ impl Collector {
             }
         }
         self.undelivered_bytes = self.undelivered_bytes.saturating_sub(released);
-        self.trace.push(CollectorEvent::Reconfigured {
+        record(&mut self.trace, || CollectorEvent::Reconfigured {
             ballot: quorum.ballot().number,
             reset,
         });
         self.config.quorum = quorum;
     }
+}
+
+/// Fan a relayed entry out to every voter as a step-A submission
+/// (task-d102): its frame becomes the step-A one, every voter but those
+/// that took the relayed one becomes a destination, due at once, and its
+/// bytes are reserved again if the leader's taking the relayed frame had
+/// given them back. Returns the voters to offer it to now.
+fn fall_back(
+    entry: &mut Pending,
+    voters: &[ReplicaId],
+    now: MonotonicMillis,
+    undelivered_bytes: &mut usize,
+) -> Vec<ReplicaId> {
+    entry.relayed = false;
+    entry.relay_fallback_at = None;
+    let frame = entry
+        .fanout_frame
+        .take()
+        .expect("a relayed entry keeps its fallback");
+    if entry.dissemination.envelope.is_none() {
+        *undelivered_bytes += frame.len();
+    } else {
+        *undelivered_bytes =
+            undelivered_bytes.saturating_sub(entry.dissemination.reserved) + frame.len();
+    }
+    entry.dissemination.reserved = frame.len();
+    entry.dissemination.envelope = Some(Arc::clone(&frame));
+    entry.frame = frame;
+    // Answered on the release alone from here, as any step-A entry.
+    entry.solicit_leader_at = Some(now.plus(SOLICIT_LEADER_AFTER_MILLIS));
+    let mut targets = Vec::new();
+    for voter in voters {
+        let owed = entry
+            .dissemination
+            .owed
+            .entry(*voter)
+            .or_insert(Owed::Stalled(OfferOutcome::Unreachable));
+        if !matches!(owed, Owed::Queued) {
+            targets.push(*voter);
+        }
+    }
+    targets
 }
 
 /// How long the `attempts`-th repeat waits, in milliseconds.
@@ -1309,6 +2115,14 @@ fn deadline(now: MonotonicMillis, deadline_ms: u32) -> Option<MonotonicMillis> {
     (deadline_ms > 0).then(|| now.plus(u64::from(deadline_ms)))
 }
 
+/// Record a transition, building it only if the trace is kept. A free
+/// function over the field, so recording borrows the trace alone.
+fn record(trace: &mut Option<Vec<CollectorEvent>>, event: impl FnOnce() -> CollectorEvent) {
+    if let Some(trace) = trace {
+        trace.push(event());
+    }
+}
+
 fn evidence_event(
     command: &CommandId,
     from: &ReplicaId,
@@ -1322,5 +2136,22 @@ fn evidence_event(
         kind: kind.into(),
         accepted,
         reason,
+    }
+}
+
+/// The response a caller is handed for a result, bounded by what
+/// can be delivered.
+///
+/// Bounded by the API frame class, not by the storage result bound:
+/// a result between the two is real but undeliverable, and saying so
+/// is an answer while silence is not.
+fn answer_of(command: CommandId, revision: Option<KvRevision>, result: &[u8]) -> ResponseV1 {
+    let deliverable = result.len() <= MAX_DELIVERABLE_RESULT_BYTES;
+    match BoundedBytes::new(result.to_vec()) {
+        Ok(result) if deliverable => ResponseV1 {
+            command_id: command,
+            outcome: OutcomeV1::Ok { revision, result },
+        },
+        _ => codes::error_response(command, codes::RESULT_TOO_LARGE, "result bound"),
     }
 }

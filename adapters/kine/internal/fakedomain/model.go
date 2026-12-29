@@ -346,9 +346,15 @@ func (m *Model) read(op wire.RangeOp) wire.Result {
 	if op.CountOnly {
 		return res
 	}
+	// Zero is the schema's page bound, never an unbounded page, as in
+	// the domain's planner.
 	limit := len(items)
-	if op.Limit != 0 && int(op.Limit) < limit {
-		limit = int(op.Limit)
+	page := int(op.Limit)
+	if page == 0 {
+		page = wire.MaxPageLimit
+	}
+	if page < limit {
+		limit = page
 		res.More = true
 	}
 	items = items[:limit]

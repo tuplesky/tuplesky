@@ -1,8 +1,10 @@
-//! task-21 acceptance: direct-set equality differs from full path
-//! evidence; leader synchronization aligns follower paths; duplicate and
-//! reordered messages converge; closure traversal is exact and
-//! incremental; backpressure refuses new work without deleting unresolved
-//! acceptance; dependency rows round-trip.
+//! task-21 acceptance, what the proofs leave to it: direct-set equality
+//! differs from full path evidence; closure traversal counts what is left
+//! and charges what it visits; backpressure refuses new work without
+//! deleting unresolved acceptance; a reclaim goes in the order commands
+//! executed; dependency rows round-trip. The rest is proved
+//! (`proofs/README.md`, "What is proved of the graph" and "of the command
+//! table"), and `proofs/retired.toml` lists the tests that checked it here.
 
 use std::collections::BTreeSet;
 
@@ -42,6 +44,20 @@ fn payload(i: u8) -> Digest32 {
 
 fn k(s: &str) -> Vec<Vec<u8>> {
     vec![s.as_bytes().to_vec()]
+}
+
+fn ballot(number: u64) -> Option<Ballot> {
+    Some(Ballot {
+        epoch: ConfigurationEpoch::new(1).unwrap(),
+        number,
+        leader: ReplicaId([0; 16]),
+    })
+}
+
+/// A proposal of the ballot numbered `number`, as the follower adopting it
+/// holds that ballot.
+fn in_ballot(number: u64) -> Option<Ballot> {
+    ballot(number)
 }
 
 #[test]
@@ -91,64 +107,100 @@ fn direct_set_equality_differs_from_full_path_evidence() {
     assert_eq!(i1.path, i2.path);
 }
 
+/// A pre-acceptance the leader never orders is let go of at the first
+/// synchronization past it (task-d67), and the fast path resumes.
+///
+/// Before the ordered command in the follower's log, the orphan is set
+/// aside at that command's synchronization, and the next command's path
+/// and dependencies are the leader's. After it, as the key's latest
+/// command, the orphan stays: the next command depends on it, which the
+/// leader's does not, so that one is slow, and its own synchronization
+/// sets the orphan aside, so the one after is fast again.
 #[test]
-fn leader_synchronization_aligns_follower_paths() {
-    // Leader order: a (seq 0), b (seq 1). The follower saw b before a.
-    let (a, b, c) = (cmd(1), cmd(2), cmd(3));
+fn an_orphan_is_set_aside_at_the_first_synchronization_past_it() {
+    let (o, y, z, w) = (cmd(1), cmd(2), cmd(3), cmd(4));
     let mut leader = CommandTable::new();
-    let la = leader.initialize(a, payload(1), k("key")).unwrap();
-    let lb = leader.initialize(b, payload(2), k("key")).unwrap();
-    let mut follower = CommandTable::new();
-    follower.initialize(b, payload(2), k("key")).unwrap();
-    follower.initialize(a, payload(1), k("key")).unwrap();
-    assert_ne!(follower.path_head(b"key"), leader.path_head(b"key"));
-    // The leader's fast acknowledgements (seqnum + path) synchronize the
-    // follower's log: its head now equals the leader's.
-    follower.record_leader_path(a, 0, &la.paths);
-    follower.record_leader_path(b, 1, &lb.paths);
-    assert_eq!(follower.path_head(b"key"), leader.path_head(b"key"));
-    // A next command carries equal evidence on both.
-    let lc = leader.initialize(c, payload(3), k("key")).unwrap();
-    let fc = follower.initialize(c, payload(3), k("key")).unwrap();
-    assert_eq!(lc.path, fc.path);
-    // Leader evidence arriving before the follower appended the command
-    // is applied at the append (no lost synchronization).
-    let d = cmd(4);
-    let ld = leader.initialize(d, payload(4), k("key")).unwrap();
-    let mut late = CommandTable::new();
-    late.record_leader_path(d, 3, &ld.paths);
-    let fd = late.initialize(d, payload(4), k("key")).unwrap();
-    assert_eq!(fd.paths, ld.paths);
+    let ly = leader.initialize(y, payload(2), k("key")).unwrap();
+    let lz = leader.initialize(z, payload(3), k("key")).unwrap();
+    let lw = leader.initialize(w, payload(4), k("key")).unwrap();
+
+    // Before y.
+    let mut before = CommandTable::new();
+    before.initialize(o, payload(1), k("key")).unwrap();
+    before.initialize(y, payload(2), k("key")).unwrap();
+    before.record_leader_path(y, 0, in_ballot(0), &ly.paths);
+    before
+        .adopt(y, ly.deps.clone(), Some(&ly.paths), ly.path)
+        .unwrap();
+    assert_eq!(
+        before.log(b"key").unwrap().set_aside_commands(),
+        &BTreeSet::from([o])
+    );
+    assert_eq!(before.unordered(), (1, BTreeSet::from([o])));
+    let fz = before.initialize(z, payload(3), k("key")).unwrap();
+    assert_eq!((fz.deps, fz.path), (lz.deps.clone(), lz.path));
+    // Its record, phase and dependencies stay.
+    assert_eq!(before.phase_of(&o), Some(Phase::PreAccept));
+
+    // After y: the key's latest.
+    let mut after = CommandTable::new();
+    after.initialize(y, payload(2), k("key")).unwrap();
+    after.initialize(o, payload(1), k("key")).unwrap();
+    after.record_leader_path(y, 0, in_ballot(0), &ly.paths);
+    after
+        .adopt(y, ly.deps.clone(), Some(&ly.paths), ly.path)
+        .unwrap();
+    assert_eq!(after.log(b"key").unwrap().pending(), &[o]);
+    let fz = after.initialize(z, payload(3), k("key")).unwrap();
+    assert_eq!(fz.deps, vec![o], "the next command depends on the orphan");
+    assert_ne!(fz.path, lz.path);
+    after.record_leader_path(z, 1, in_ballot(0), &lz.paths);
+    assert_eq!(
+        after.log(b"key").unwrap().set_aside_commands(),
+        &BTreeSet::from([o])
+    );
+    after
+        .adopt(z, lz.deps.clone(), Some(&lz.paths), lz.path)
+        .unwrap();
+    let fw = after.initialize(w, payload(4), k("key")).unwrap();
+    assert_eq!((fw.deps, fw.path), (lw.deps, lw.path));
 }
 
+/// A command that executes and retires while still in the suffix is set
+/// aside, with every later suffix command (task-d67): retiring it once
+/// left it pending for good, and with task-d34's marker, the head off
+/// every leader path for the rest of the ballot.
 #[test]
-fn duplicate_and_reordered_messages_converge() {
-    let (a, b) = (cmd(1), cmd(2));
+fn a_command_retired_while_pending_is_set_aside() {
+    let (x, y) = (cmd(1), cmd(2));
     let mut t = CommandTable::new();
-    // Leader evidence for b first (placeholder), then a, then b's payload,
-    // then b's payload again, then a's again.
-    t.expect(b).unwrap();
-    t.expect(b).unwrap();
-    assert_eq!(t.conflicts(&k("key")), vec![], "placeholder invisible");
-    t.initialize(a, payload(1), k("key")).unwrap();
-    let first = t.initialize(b, payload(2), k("key")).unwrap();
-    assert_eq!(first.deps, vec![a]);
-    assert_eq!(
-        t.initialize(b, payload(2), k("key")),
-        Err(InitError::AlreadyInitialized)
-    );
-    assert_eq!(
-        t.initialize(a, payload(1), k("key")),
-        Err(InitError::AlreadyInitialized)
-    );
-    assert_eq!(t.record(&b).unwrap().deps, vec![a]);
-    assert_eq!(t.record(&b).unwrap().path, first.path);
-    assert_eq!(t.len(), 2);
-    // An identical table built in the converged order agrees.
-    let mut u = CommandTable::new();
-    u.initialize(a, payload(1), k("key")).unwrap();
-    u.initialize(b, payload(2), k("key")).unwrap();
-    assert_eq!(u.record(&b), t.record(&b));
+    let ix = t.initialize(x, payload(1), k("key")).unwrap();
+    t.initialize(y, payload(2), k("key")).unwrap();
+    t.accept(x, vec![]).unwrap();
+    t.commit(x).unwrap();
+    t.execute(x).unwrap();
+    t.retire(&x).unwrap();
+    let log = t.log(b"key").unwrap();
+    assert_eq!(log.pending(), &[] as &[CommandId]);
+    assert_eq!(log.set_aside_commands(), &BTreeSet::from([y]));
+    assert_eq!(t.path_head(b"key"), empty_path());
+    assert_ne!(t.path_head(b"key"), ix.paths[0].1);
+}
+
+/// A leader synchronizes each of its own proposals as it makes it
+/// (task-d68): its head is unchanged and its suffix stays empty.
+#[test]
+fn a_leaders_own_log_keeps_no_suffix() {
+    let mut synced = CommandTable::new();
+    let mut appended = CommandTable::new();
+    for i in 0..10u8 {
+        synced.initialize(cmd(i), payload(i), k("key")).unwrap();
+        synced.synchronize_own(cmd(i), ballot(0).unwrap(), u64::from(i));
+        appended.initialize(cmd(i), payload(i), k("key")).unwrap();
+        assert_eq!(synced.path_head(b"key"), appended.path_head(b"key"));
+    }
+    assert_eq!(synced.pending_in_logs(), 0);
+    assert_eq!(appended.pending_in_logs(), 10);
 }
 
 #[test]
@@ -207,6 +259,63 @@ fn closure_traversal_is_exact_and_incremental() {
         u.closure_start(cmd(0)),
         Err(GuardViolation::DependencyUnknown { dep: cmd(0) })
     );
+}
+
+/// An execution's evidence stops at what already executed: an executed
+/// command's predecessors were established when it ran, so walking
+/// through them again proves nothing, and the full walk visits every
+/// executed record the table holds on every execution (task-d53).
+#[test]
+fn an_executions_closure_stops_at_what_already_executed() {
+    for executed in [10u8, 200] {
+        let mut t = CommandTable::new();
+        for i in 0..=executed {
+            t.initialize(cmd(i), payload(i), k("chain")).unwrap();
+            let deps = t.record(&cmd(i)).unwrap().deps.clone();
+            t.accept(cmd(i), deps).unwrap();
+            t.commit(cmd(i)).unwrap();
+            if i < executed {
+                t.execute(cmd(i)).unwrap();
+            }
+        }
+        let last = cmd(executed);
+        let ClosureProgress::Complete(full) = t
+            .closure_step(t.closure_start(last).unwrap(), usize::MAX)
+            .unwrap()
+        else {
+            panic!("an unbounded step completes");
+        };
+        assert_eq!(
+            full.visits,
+            usize::from(executed),
+            "the full walk visits every one"
+        );
+        let ClosureProgress::Complete(needed) = t
+            .unexecuted_closure_step(t.closure_start(last).unwrap(), usize::MAX)
+            .unwrap()
+        else {
+            panic!("an unbounded step completes");
+        };
+        assert_eq!(needed.members, BTreeSet::from([cmd(executed - 1)]));
+        assert_eq!(needed.visits, 1, "however many executed before it");
+    }
+    // An unexecuted predecessor is walked through, down to what executed.
+    let mut t = CommandTable::new();
+    for i in 0..4u8 {
+        t.initialize(cmd(i), payload(i), k("chain")).unwrap();
+        let deps = t.record(&cmd(i)).unwrap().deps.clone();
+        t.accept(cmd(i), deps).unwrap();
+        t.commit(cmd(i)).unwrap();
+    }
+    t.execute(cmd(0)).unwrap();
+    let ClosureProgress::Complete(needed) = t
+        .unexecuted_closure_step(t.closure_start(cmd(3)).unwrap(), usize::MAX)
+        .unwrap()
+    else {
+        panic!("an unbounded step completes");
+    };
+    assert_eq!(needed.members, BTreeSet::from([cmd(0), cmd(1), cmd(2)]));
+    assert_eq!(needed.visits, 3);
 }
 
 #[test]
@@ -396,127 +505,6 @@ fn a_hot_key_keeps_working_after_its_executed_predecessor_is_retired() {
         .expect("the tombstone answers for c2");
 }
 
-/// A command retired before the evidence that names it arrives is still
-/// executed as far as that evidence is concerned.
-///
-/// This is the shape a follower is in under concurrent callers. Its
-/// table holds the leader's proposals as well as its own records, so it
-/// fills -- and reclaims -- ahead of the leader, and the proposal that
-/// arrives next names the command it just retired. Nothing in the table
-/// referred to that command when it went, because the dependency the
-/// proposal names lives in the proposal.
-///
-/// Before the tombstone was made unconditional, the guard read "unknown"
-/// here for a command this replica had executed itself. The proposal
-/// could then never be adopted, every later command queued behind it,
-/// and the table stayed full: a replica that had answered two hundred
-/// operations stopped answering any, permanently.
-#[test]
-fn a_dependency_retired_before_its_proposal_arrives_is_still_executed() {
-    let mut t = CommandTable::with_capacity(2);
-    t.initialize(cmd(0), payload(0), k("key")).unwrap();
-    t.accept(cmd(0), vec![]).unwrap();
-    t.commit(cmd(0)).unwrap();
-    t.execute(cmd(0)).unwrap();
-    t.retire(&cmd(0)).unwrap();
-    assert!(
-        !t.records().any(|(_, r)| r.deps.contains(&cmd(0))),
-        "nothing in the table depends on the retired command"
-    );
-
-    // Now the leader's order for a later command arrives, naming it.
-    t.initialize(cmd(1), payload(1), k("key")).unwrap();
-    assert_eq!(
-        t.adopt(cmd(1), vec![cmd(0)], None, Digest32([0; 32])),
-        Ok(()),
-        "the leader's order names a command this replica executed"
-    );
-}
-
-#[test]
-fn applied_synchronizations_are_not_taken_for_early_evidence() {
-    let (a, b) = (cmd(1), cmd(2));
-    let mut t = CommandTable::new();
-    let ia = t.initialize(a, payload(1), k("key")).unwrap();
-    t.record_leader_path(a, 1, &ia.paths);
-    let before = t.log(b"key").unwrap().clone();
-    assert_eq!(before.pending(), &[]);
-    assert!(before.applied().contains(&a));
-    // The same synchronization again, and an older reordered copy: no
-    // change, and no early entry is recorded.
-    t.record_leader_path(a, 1, &ia.paths);
-    t.record_leader_path(a, 0, &[(b"key".to_vec(), Digest32([7; 32]))]);
-    assert_eq!(t.log(b"key").unwrap(), &before);
-    // A genuinely early synchronization is still remembered and applied
-    // on append, and forgotten with the command.
-    t.record_leader_path(b, 2, &[(b"key".to_vec(), Digest32([9; 32]))]);
-    let ib = t.initialize(b, payload(2), k("key")).unwrap();
-    assert_eq!(ib.paths[0].1, Digest32([9; 32]));
-    assert_eq!(t.log(b"key").unwrap().pending(), &[]);
-    t.accept(a, vec![]).unwrap();
-    t.commit(a).unwrap();
-    t.execute(a).unwrap();
-    t.retire(&a).unwrap();
-    assert!(!t.log(b"key").unwrap().applied().contains(&a));
-    assert!(t.log(b"key").unwrap().applied().contains(&b));
-}
-
-/// A full table makes room from what it has finished, and only from
-/// that.
-///
-/// The rule the module states -- only executed records may be retired --
-/// says what may be forgotten. It does not say to forget nothing: a
-/// table that waited for someone to call `retire` would turn its
-/// capacity into a bound on how many commands a replica may execute for
-/// as long as it runs, and the caller of the next one would wait out its
-/// deadline against an idle cluster.
-#[test]
-fn a_full_table_reclaims_what_it_executed_and_nothing_else() {
-    let mut t = CommandTable::with_capacity(2);
-    t.initialize(cmd(0), payload(0), k("key")).unwrap();
-    t.initialize(cmd(1), payload(1), k("key")).unwrap();
-
-    // Nothing has finished, so nothing is reclaimable and the refusal
-    // stands: a record in PRE-ACCEPT is work this replica still owes.
-    assert_eq!(
-        t.initialize(cmd(2), payload(2), k("key")),
-        Err(InitError::Backpressure)
-    );
-    assert_eq!(t.len(), 2);
-    assert_eq!(t.reclaim(), 0);
-
-    // The first one executes. The next initialization needs no explicit
-    // retirement: the table makes room from it, and the new command
-    // still depends on the one that has not executed.
-    t.accept(cmd(0), t.record(&cmd(0)).unwrap().deps.clone())
-        .unwrap();
-    t.commit(cmd(0)).unwrap();
-    t.execute(cmd(0)).unwrap();
-    let third = t.initialize(cmd(2), payload(2), k("key")).unwrap();
-    assert_eq!(t.len(), 2, "the executed record made room for this one");
-    assert_eq!(third.deps, vec![cmd(1)]);
-
-    // And the retired command is still executed as far as anything that
-    // depends on it is concerned.
-    t.accept(cmd(1), t.record(&cmd(1)).unwrap().deps.clone())
-        .unwrap();
-    assert_eq!(t.phase_of(&cmd(0)), Some(Phase::Executed));
-    assert!(t.tombstones().contains(&cmd(0)));
-
-    // A table that never fills reclaims nothing: retirement is what a
-    // full table does, not a policy of forgetting as soon as possible.
-    let mut roomy = CommandTable::with_capacity(8);
-    roomy.initialize(cmd(0), payload(0), k("key")).unwrap();
-    roomy
-        .accept(cmd(0), roomy.record(&cmd(0)).unwrap().deps.clone())
-        .unwrap();
-    roomy.commit(cmd(0)).unwrap();
-    roomy.execute(cmd(0)).unwrap();
-    roomy.initialize(cmd(1), payload(1), k("key")).unwrap();
-    assert_eq!(roomy.phase_of(&cmd(0)), Some(Phase::Executed));
-    assert_eq!(roomy.len(), 2);
-}
-
 /// Run `command` through to EXECUTED under its own dependencies.
 fn run_through(
     t: &mut CommandTable,
@@ -529,115 +517,6 @@ fn run_through(
     t.commit(command).unwrap();
     t.execute(command).unwrap();
     deps
-}
-
-/// The command after a reclaim still depends on the key's latest command,
-/// retired or not (task-d06).
-///
-/// The table reclaims exactly when it is full, and before it computes the
-/// next command's dependencies. Retirement used to clear the key's latest,
-/// so the first command a full leader proposed named no dependency at all;
-/// a follower still behind the command it should have named found it
-/// ready and executed it first. On the leader nothing looked wrong: what
-/// it retired had executed there.
-#[test]
-fn the_command_after_a_reclaim_still_depends_on_the_last_one() {
-    let capacity = 4u8;
-    let mut t = CommandTable::with_capacity(usize::from(capacity));
-    let mut previous = None;
-    for i in 1..=capacity {
-        let deps = run_through(&mut t, cmd(i), i, k("conservative"));
-        assert_eq!(deps, previous.into_iter().collect::<Vec<_>>());
-        previous = Some(cmd(i));
-    }
-    // Full, so this reclaims every executed record first.
-    let next = t
-        .initialize(cmd(100), payload(100), k("conservative"))
-        .unwrap();
-    assert_eq!(
-        next.deps,
-        vec![cmd(capacity)],
-        "the chain broke at the reclaim"
-    );
-    assert!(t.record(&cmd(capacity)).is_none(), "it was retired");
-    assert_eq!(t.phase_of(&cmd(capacity)), Some(Phase::Executed));
-    assert_eq!(t.conflicts(&k("conservative")), vec![cmd(100)]);
-}
-
-/// A key's latest command keeps its tombstone however many retirements
-/// follow on other keys, because the next command on that key will name
-/// it and the guards must answer for it (task-d06). Every other tombstone
-/// still goes by age.
-#[test]
-fn a_keys_latest_tombstone_outlives_the_bound() {
-    let capacity = 2u8;
-    let mut t = CommandTable::with_capacity(usize::from(capacity));
-    run_through(&mut t, cmd(1), 1, k("quiet"));
-    t.retire(&cmd(1)).unwrap();
-    for i in 2..=8u8 {
-        run_through(&mut t, cmd(i), i, k("busy"));
-        t.retire(&cmd(i)).unwrap();
-    }
-    assert!(
-        t.tombstones().contains(&cmd(1)),
-        "the quiet key's latest lost its tombstone"
-    );
-    assert!(!t.tombstones().contains(&cmd(2)), "an old tombstone stayed");
-    let next = t.initialize(cmd(50), payload(50), k("quiet")).unwrap();
-    assert_eq!(next.deps, vec![cmd(1)]);
-    t.accept(cmd(50), next.deps)
-        .expect("the guard answers for it");
-    // Superseded, it goes in its turn.
-    t.commit(cmd(50)).unwrap();
-    t.execute(cmd(50)).unwrap();
-    t.retire(&cmd(50)).unwrap();
-    for i in 9..=12u8 {
-        run_through(&mut t, cmd(i), i, k("busy"));
-        t.retire(&cmd(i)).unwrap();
-    }
-    assert!(
-        !t.tombstones().contains(&cmd(1)),
-        "a superseded tombstone stayed"
-    );
-    assert!(
-        t.tombstones().contains(&cmd(50)),
-        "the quiet key's new latest"
-    );
-}
-
-/// A command this replica executed is answered for as executed however
-/// long ago it was retired, and the tombstones stay bounded (task-d05).
-///
-/// The tombstones are a recency window: what this replica still keeps
-/// about a command. Recovery asks a different question of commands far
-/// older than that window -- did this replica execute it at all -- and a
-/// replica that answered "unknown" for its own history treated it as work
-/// to do: a placeholder, a payload to fetch, a table filling with it.
-#[test]
-fn an_executed_command_is_answered_for_long_after_its_tombstone_went() {
-    let capacity = 2u8;
-    let mut t = CommandTable::with_capacity(usize::from(capacity));
-    for i in 1..=40u8 {
-        run_through(&mut t, cmd(i), i, k("conservative"));
-        t.retire(&cmd(i)).unwrap();
-    }
-    assert!(
-        t.tombstones().len() <= usize::from(capacity) + 1,
-        "the tombstones grew with the history: {}",
-        t.tombstones().len()
-    );
-    assert!(!t.tombstones().contains(&cmd(1)));
-    for i in 1..=40u8 {
-        assert_eq!(t.phase_of(&cmd(i)), Some(Phase::Executed), "command {i}");
-    }
-    // A command never seen is still unknown.
-    assert_eq!(t.phase_of(&cmd(99)), None);
-    // Restored from an executed identity whose rows are gone, a command is
-    // remembered as executed too.
-    let mut restored = CommandTable::with_capacity(usize::from(capacity));
-    restored.restore_executed(&cmd(7));
-    assert_eq!(restored.phase_of(&cmd(7)), Some(Phase::Executed));
-    assert!(restored.record(&cmd(7)).is_none());
 }
 
 /// What a report still names is the last `capacity` retirements, however
@@ -666,58 +545,104 @@ fn history_on_distinct_keys_is_forgotten_past_the_window() {
     }
 }
 
+/// A reclaim retires what executed in the order it executed (task-d33,
+/// protocol_sim row 3, three voters, seed 22).
+///
+/// A table past its capacity -- commands let in beyond it, a recovery's
+/// reserve -- reclaims more executed records at once than the window a
+/// report names. Retired in identity order, a command executed a moment
+/// before could go into the window first and out of it within the same
+/// reclaim: the deposed leader's report left it out, the candidate still
+/// held it pre-accepted and re-proposed it, and the voters executed two
+/// decisions of it. The window has to be the last `capacity` commands
+/// executed, which is what a replica's refusal of a candidate behind it
+/// counts.
+#[test]
+fn a_reclaim_retires_in_the_order_commands_executed() {
+    let capacity = 4usize;
+    let mut t = CommandTable::with_capacity(capacity);
+    for i in 1..=12u8 {
+        let deps = t
+            .initialize_beyond_capacity(cmd(i), payload(i), vec![alloc_key(i)])
+            .unwrap()
+            .deps;
+        t.accept(cmd(i), deps).unwrap();
+        t.commit(cmd(i)).unwrap();
+        t.execute(cmd(i)).unwrap();
+    }
+    assert_eq!(t.reclaim(), 12);
+    let remembered: Vec<u8> = (1..=12u8).filter(|i| !t.forgotten(&cmd(*i))).collect();
+    assert_eq!(remembered, vec![9, 10, 11, 12]);
+}
+
+/// A command whose turn has come takes the recovery reserve and stops one
+/// past the capacity (task-d71, protocol_sim row 3, five voters, seed 158).
+/// New admission stops an eighth short of it; recovery work alone passes
+/// it, bounded by the largest Sync and catch-up page.
+#[test]
+fn the_reserve_takes_a_command_whose_turn_has_come_one_past_the_capacity() {
+    let capacity = 16usize;
+    let reserve = capacity / coord_consensus::RECOVERY_RESERVE_PARTS;
+    let mut t = CommandTable::with_capacity(capacity);
+    let mut n = 0u8;
+    let mut next = || {
+        n += 1;
+        n
+    };
+    for _ in 0..capacity - reserve {
+        let i = next();
+        t.initialize(cmd(i), payload(i), vec![alloc_key(i)])
+            .unwrap();
+    }
+    let i = next();
+    assert_eq!(
+        t.initialize(cmd(i), payload(i), vec![alloc_key(i)]).err(),
+        Some(InitError::Backpressure)
+    );
+    for _ in 0..=reserve {
+        let i = next();
+        t.initialize_in_reserve(cmd(i), payload(i), vec![alloc_key(i)])
+            .unwrap();
+    }
+    assert_eq!(t.len(), capacity + 1);
+    let i = next();
+    assert_eq!(
+        t.initialize_in_reserve(cmd(i), payload(i), vec![alloc_key(i)])
+            .err(),
+        Some(InitError::Backpressure)
+    );
+    t.initialize_beyond_capacity(cmd(i), payload(i), vec![alloc_key(i)])
+        .unwrap();
+    assert_eq!(t.len(), capacity + 2);
+}
+
 fn alloc_key(i: u8) -> Vec<u8> {
     vec![b'k', i]
 }
 
-/// The closure of a record stops at any command this replica executed and
-/// retired, however long ago, not only at one still in the tombstone
-/// window (task-d05).
-///
-/// A restart retires every executed record at once, and the tombstones
-/// then keep only the last `capacity` of them. A record still live after
-/// the restart -- committed, not yet executed -- whose dependencies reach
-/// further back met a command the guards answer EXECUTED for and the
-/// closure called unknown. Executing it failed as `DependencyUnknown` on
-/// every restart: the `--fault leader` stop on #98.
+/// A released command that was set aside leaves the counts (task-d24 with
+/// task-d67): released, it stands for no history at all.
 #[test]
-fn a_closure_stops_at_history_older_than_the_tombstones() {
-    let record = |phase: Phase, deps: &[u8]| coord_consensus::CommandRecord {
-        phase,
-        deps: deps.iter().copied().map(cmd).collect(),
-        keys: k("conservative"),
-        payload: Some(payload(0)),
-        paths: Vec::new(),
-        synced_seq: None,
-        path: empty_path(),
-    };
-    // Six commands executed in a chain, and a seventh, committed and not
-    // executed, that depends on the first.
-    let mut rows: Vec<_> = (1..=6u8)
-        .map(|i| {
-            let deps: Vec<u8> = if i == 1 { Vec::new() } else { vec![i - 1] };
-            (cmd(i), record(Phase::Accept, &deps))
-        })
-        .collect();
-    rows.push((cmd(7), record(Phase::Commit, &[1])));
-    let mut t = CommandTable::restore(Some(2), rows);
-    for i in 1..=6u8 {
-        t.restore_executed(&cmd(i));
-    }
-    for i in 1..=6u8 {
-        t.retire(&cmd(i)).unwrap();
-    }
-    assert!(
-        !t.tombstones().contains(&cmd(1)),
-        "command 1 left the window"
+fn a_released_set_aside_command_leaves_the_counts() {
+    let (x, y) = (cmd(1), cmd(2));
+    let mut leader = CommandTable::new();
+    let ly = leader.initialize(y, payload(2), k("key")).unwrap();
+    let mut follower = CommandTable::new();
+    follower.initialize(x, payload(1), k("key")).unwrap();
+    follower.initialize(y, payload(2), k("key")).unwrap();
+    follower.record_leader_path(y, 0, in_ballot(0), &ly.paths);
+    assert_eq!(
+        follower.log(b"key").unwrap().set_aside_commands(),
+        &BTreeSet::from([x])
     );
-    assert_eq!(t.phase_of(&cmd(1)), Some(Phase::Executed));
-    let cursor = t.closure_start(cmd(7)).unwrap();
-    let ClosureProgress::Complete(closure) = t
-        .closure_step(cursor, usize::MAX)
-        .expect("the closure stops at an executed command")
-    else {
-        panic!("an unbounded step completes");
-    };
-    assert_eq!(closure.members, BTreeSet::from([cmd(1)]));
+    assert_eq!(follower.path_head(b"key"), leader.path_head(b"key"));
+    assert!(follower.release(&x));
+    assert!(
+        follower
+            .log(b"key")
+            .unwrap()
+            .set_aside_commands()
+            .is_empty()
+    );
+    assert_eq!(follower.unordered(), (0, BTreeSet::new()));
 }

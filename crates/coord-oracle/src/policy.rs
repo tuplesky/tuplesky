@@ -241,7 +241,8 @@ impl PolicyOracle {
             // command carrying an admission at all is refused before
             // any permission is consulted.
             CanonicalOperation::EstablishLeaseAuthority { .. }
-            | CanonicalOperation::ExpireLease { .. } => Vec::new(),
+            | CanonicalOperation::ExpireLease { .. }
+            | CanonicalOperation::RetireSession { .. } => Vec::new(),
         }
     }
 

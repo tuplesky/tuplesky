@@ -38,7 +38,7 @@ fn honest_model_passes_every_check() {
     let mut h = ModelHarness(ModelEngine::new());
     let report = run_all(&mut h);
     assert!(report.all_passed(), "{report:?}");
-    assert_eq!(report.results.len(), 7);
+    assert_eq!(report.results.len(), 8);
     assert!(report.skipped().is_empty());
 }
 
@@ -253,4 +253,21 @@ fn replay_rejects_an_engine_whose_scans_never_advance() {
             .unwrap()
             .matches_oracle
     );
+}
+
+/// Clearing the injected faults clears the queued snapshot errors too
+/// (review on #414): two queued, one consumed, then cleared, and the next
+/// snapshot succeeds.
+#[test]
+fn clearing_the_injected_faults_clears_queued_snapshot_errors() {
+    use coord_store_api::engine::ErrorClass;
+    let engine = ModelEngine::new();
+    engine.inject_snapshot_error(ErrorClass::Busy);
+    engine.inject_snapshot_error(ErrorClass::Io);
+    assert_eq!(
+        engine.reader().snapshot().err().map(|e| e.class),
+        Some(ErrorClass::Busy)
+    );
+    engine.clear_injected_faults();
+    assert!(engine.reader().snapshot().is_ok());
 }

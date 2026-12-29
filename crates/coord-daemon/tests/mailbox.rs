@@ -57,6 +57,8 @@ fn membership() -> Membership {
         wif_rules: vec![serde_json::json!({ "issuer": "test" })],
         admin: hex(&[0xa; 16]),
         protocol_version: 1,
+        features: Vec::new(),
+        restores: None,
     };
     Membership::from_genesis(&manifest).expect("membership")
 }

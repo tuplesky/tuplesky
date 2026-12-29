@@ -85,6 +85,25 @@ impl Node {
         Node::open(ModelJournal::new(), ModelEngine::new())
     }
 
+    /// Open as a node boots: at the baseline its journal selects, the
+    /// recovery map from the image in `images` (task-d117, step 2).
+    fn boot(journal: ModelJournal, engine: ModelEngine, images: &LocalCheckpointStore) -> Self {
+        let mut store = JournaledStore::open(
+            journal,
+            CLUSTER,
+            REPLICA,
+            inc(),
+            BOOT,
+            JournalLimits::default(),
+        )
+        .unwrap();
+        coord_checkpoint::attach_at_baseline(&mut store, images, DOMAIN, shard(), engine).unwrap();
+        Node {
+            store,
+            barriers: BarrierAllocator::new(inc(), BOOT),
+        }
+    }
+
     /// A protocol transition: an obligation this node takes on.
     fn protocol(&mut self, key: &[u8], value: &[u8]) -> BarrierId {
         let barrier = self.barriers.allocate();
@@ -121,7 +140,12 @@ impl Node {
     /// Steps 1 and 2: pin a snapshot and write a complete image.
     fn write_image(&self, store: &LocalCheckpointStore) -> CheckpointPointerV1 {
         let represented = self.store.frontiers(DOMAIN).unwrap().materialized();
-        let gated = self.store.reader(DOMAIN).unwrap().snapshot().unwrap();
+        let gated = self
+            .store
+            .reader(DOMAIN)
+            .unwrap()
+            .recovery_snapshot()
+            .unwrap();
         let checkpoint = export_local(
             gated.view(),
             self.origin(),
@@ -133,7 +157,12 @@ impl Node {
     }
 
     fn protocol_rows(&self) -> Vec<(Vec<u8>, Vec<u8>)> {
-        let gated = self.store.reader(DOMAIN).unwrap().snapshot().unwrap();
+        let gated = self
+            .store
+            .reader(DOMAIN)
+            .unwrap()
+            .recovery_snapshot()
+            .unwrap();
         let mut request = coord_store_api::engine::ScanRequest::all(1024, 1 << 20);
         let mut out = Vec::new();
         loop {
@@ -141,7 +170,13 @@ impl Node {
                 .view()
                 .scan_page(Collection::ProtocolV1.id(), &request)
                 .unwrap();
-            for row in &page.rows {
+            // Each key's tails' rows and their mark (task-d116) are the
+            // map's own, not obligations this test journals.
+            for row in page
+                .rows
+                .iter()
+                .filter(|row| !coord_storage::tails::in_region(&row.key))
+            {
                 out.push((row.key.clone(), row.value.clone()));
             }
             if page.exhausted {
@@ -221,7 +256,7 @@ fn a_reclaimed_prefix_is_recovered_from_the_image_and_the_suffix() {
         &InstallLocalLimits::default(),
     )
     .expect("installed");
-    let recovered = Node::open(journal, fresh);
+    let recovered = Node::boot(journal, fresh, &images);
 
     assert_eq!(
         recovered.protocol_rows(),
@@ -281,7 +316,12 @@ fn no_published_pointer_is_not_a_fresh_start() {
     assert_eq!(node.store.recovery_baseline(DOMAIN).unwrap(), None);
     // The whole journal is still the redo, and the projection still has
     // the obligation.
-    let gated = node.store.reader(DOMAIN).unwrap().snapshot().unwrap();
+    let gated = node
+        .store
+        .reader(DOMAIN)
+        .unwrap()
+        .recovery_snapshot()
+        .unwrap();
     assert!(
         gated
             .view()

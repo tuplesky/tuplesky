@@ -19,3 +19,8 @@ blake3.workspace = true
 [dev-dependencies]
 proptest.workspace = true
 serde_json.workspace = true
+
+[lints.rust]
+# Verus sets it when it checks the identifiers' proofs (task-d138); no build
+# does.
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(verus_keep_ghost)"] }

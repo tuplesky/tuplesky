@@ -68,7 +68,9 @@ pub const TICK: Duration = Duration::from_millis(1);
 pub struct LinkFaults {
     /// Minimum one-way delay in ticks.
     pub delay_min: u64,
-    /// Maximum one-way delay in ticks.
+    /// Maximum one-way delay in ticks. Both bounds are inclusive: each
+    /// datagram's delay is drawn uniformly from `delay_min..=delay_max`,
+    /// so equal bounds make a constant delay.
     pub delay_max: u64,
     /// Loss per datagram, parts per million.
     pub loss_ppm: u32,
@@ -287,6 +289,13 @@ struct Node {
     by_link: BTreeMap<(ReplicaId, ReplicaIncarnation, Lane), ConnectionHandle>,
     /// Bytes this node may hold in flight across every destination.
     node_budget: Budget,
+    /// Bytes of frames queued across every destination.
+    node_queued: Budget,
+    /// Bytes of frames queued for each replica, across its lanes, held
+    /// from the queue until the frame is handed to a stream, as
+    /// production's link holds them until it is admitted in flight (#312
+    /// finding 5).
+    queued: BTreeMap<(ReplicaId, ReplicaIncarnation), Budget>,
     stalled: BTreeSet<Lane>,
     /// Frames this node handed to QUIC, per lane (message-level view).
     sent: Vec<(Lane, Vec<u8>)>,
@@ -331,8 +340,7 @@ impl Node {
         let quic_server = QuicServerConfig::try_from(server).expect("quic server");
         let limits = config.limits;
         let lane_config = |l: &LaneLimits| {
-            coord_transport::lane::transport_config(l, limits.idle_timeout, limits.keep_alive)
-                .expect("lane config")
+            coord_transport::lane::transport_config(l, &limits).expect("lane config")
         };
         let lane_transport = [
             lane_config(&limits.lanes[0]),
@@ -391,6 +399,11 @@ impl Node {
                 config.limits.budget.node_bytes,
                 config.limits.budget.control_reserve,
             ),
+            node_queued: Budget::new(
+                config.limits.budget.node_queued_bytes,
+                config.limits.budget.control_reserve,
+            ),
+            queued: BTreeMap::new(),
             stalled: BTreeSet::new(),
             sent: Vec::new(),
         }
@@ -779,7 +792,12 @@ impl Node {
         self.events.push(SimEvent::PeerFrame {
             node: self.id,
             lane,
-            provenance: PeerProvenance::from_transport(replica, incarnation, connection_id),
+            provenance: PeerProvenance::from_transport(
+                replica,
+                incarnation,
+                identity.role,
+                connection_id,
+            ),
             kind: frame.kind,
             payload: frame.payload,
         });
@@ -868,6 +886,7 @@ impl Node {
             role: bound.role,
             replica: bound.replica,
             incarnation: bound.incarnation,
+            collector_of: bound.collector_of,
             capabilities: granted,
         };
         let limits = self.limits.lanes[lane.index()];
@@ -942,6 +961,7 @@ impl Node {
             role: expected.role,
             replica: expected.replica,
             incarnation: expected.incarnation,
+            collector_of: expected.collector_of,
             capabilities: ack.capabilities.as_slice().to_vec(),
         };
         let class = role_class(local_role);
@@ -1036,6 +1056,7 @@ pub struct PacketWorld {
     trace: blake3::Hasher,
     datagrams: u64,
     dropped: u64,
+    drop_next: BTreeMap<(NodeId, NodeId), u32>,
     time: Arc<VirtualTime>,
     sequence: u64,
 }
@@ -1067,6 +1088,7 @@ impl PacketWorld {
             trace: blake3::Hasher::new(),
             datagrams: 0,
             dropped: 0,
+            drop_next: BTreeMap::new(),
             time,
             sequence: 0,
         }
@@ -1080,6 +1102,13 @@ impl PacketWorld {
     /// Faults of one directed link.
     pub fn set_link(&mut self, from: NodeId, to: NodeId, faults: LinkFaults) {
         self.faults.insert((from, to), faults);
+    }
+
+    /// Drop the next `count` datagrams sent from `from` to `to`, before
+    /// the link's own faults: a loss placed where a test needs it, such
+    /// as a connection's first flight.
+    pub fn drop_next(&mut self, from: NodeId, to: NodeId, count: u32) {
+        self.drop_next.insert((from, to), count);
     }
 
     /// Current tick.
@@ -1215,6 +1244,14 @@ impl PacketWorld {
             .get(&(replica, incarnation, lane))
             .ok_or(coord_transport::SendError::NotConnected)?;
         let node_budget = &node.node_budget;
+        let node_queued = &node.node_queued;
+        let limits = &node.limits;
+        let queued = node
+            .queued
+            .entry((replica, incarnation))
+            .or_insert_with(|| {
+                Budget::new(limits.budget.queued_bytes, limits.budget.control_reserve)
+            });
         let c = node
             .connections
             .get_mut(&ch)
@@ -1229,10 +1266,15 @@ impl PacketWorld {
                 return Err(coord_transport::SendError::TooLarge { bytes, limit });
             }
         }
+        let Some(resident) = coord_transport::Resident::try_new(queued, node_queued, lane, bytes)
+        else {
+            return Err(coord_transport::SendError::QueueFull { lane });
+        };
         match c.pending_opens.push(Queued {
             group,
             frame: frame.clone(),
             enqueued: now,
+            resident: Some(resident),
         }) {
             Ok(()) => {}
             Err(QueueError::GroupFull) => {
@@ -1270,6 +1312,27 @@ impl PacketWorld {
             .count()
     }
 
+    /// What quinn counts on each of a node's connections, in handle
+    /// order: packets sent, packets it called lost, congestion events,
+    /// the window and the round trip.
+    pub fn path_stats(&self, node: NodeId) -> Vec<quinn_proto::PathStats> {
+        self.connection_stats(node)
+            .into_iter()
+            .map(|s| s.path)
+            .collect()
+    }
+
+    /// All quinn counts on each of a node's connections, in handle order:
+    /// the path's, and the datagrams and frames sent and received (the
+    /// acknowledgements a node sent among them).
+    pub fn connection_stats(&self, node: NodeId) -> Vec<quinn_proto::ConnectionStats> {
+        self.nodes[node]
+            .connections
+            .values()
+            .map(|c| c.conn.stats())
+            .collect()
+    }
+
     /// Frames a node queued, per lane (the message-level view).
     pub fn sent(&self, node: NodeId) -> &[(Lane, Vec<u8>)] {
         &self.nodes[node].sent
@@ -1279,6 +1342,12 @@ impl PacketWorld {
     /// across the links, then advance to the next wakeup. Returns false
     /// when nothing is pending.
     pub fn step(&mut self) -> bool {
+        self.step_within(u64::MAX)
+    }
+
+    /// One step, as [`PacketWorld::step`], that moves virtual time no
+    /// further than `limit` (which is past the current tick).
+    fn step_within(&mut self, limit: u64) -> bool {
         for i in 0..self.nodes.len() {
             self.nodes[i].drive_incoming(&self.clock);
             self.nodes[i].drive_outgoing(&self.clock);
@@ -1296,10 +1365,24 @@ impl PacketWorld {
             Some(t) => {
                 // Never spin at one tick: a timer that re-arms at "now"
                 // still moves virtual time forward by one tick.
-                self.clock.tick = t.max(self.clock.tick + 1);
+                self.clock.tick = t.max(self.clock.tick + 1).min(limit);
                 true
             }
             None => false,
+        }
+    }
+
+    /// Move virtual time to `tick` without passing it, driving every
+    /// node at each wakeup before it. A step jumps to the next wakeup,
+    /// which can be tens of milliseconds away, so a caller that acts on
+    /// a schedule (a frame each millisecond) advances to each time it
+    /// acts at rather than stepping. Nodes are driven at `tick` by the
+    /// next step, after the caller has acted. No-op at or past `tick`.
+    pub fn advance_to(&mut self, tick: u64) {
+        while self.clock.tick < tick {
+            if !self.step_within(tick) {
+                self.clock.tick = tick;
+            }
         }
     }
 
@@ -1335,6 +1418,13 @@ impl PacketWorld {
             .get(&(from, to))
             .copied()
             .unwrap_or(self.default_faults);
+        if let Some(left) = self.drop_next.get_mut(&(from, to))
+            && *left > 0
+        {
+            *left -= 1;
+            self.dropped += 1;
+            return;
+        }
         let name = format!("link-{from}-{to}");
         if faults.cut || bytes.len() > faults.mtu || self.rng.chance(&name, faults.loss_ppm) {
             self.dropped += 1;
@@ -1349,7 +1439,7 @@ impl PacketWorld {
             let mut delay = self.rng.range(
                 &name,
                 faults.delay_min,
-                faults.delay_max.max(faults.delay_min) + 1,
+                faults.delay_max.max(faults.delay_min),
             );
             if self.rng.chance(&name, faults.reorder_ppm) {
                 delay += faults.reorder_ticks;

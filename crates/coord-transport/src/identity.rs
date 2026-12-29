@@ -32,6 +32,11 @@ pub struct BoundIdentity {
     pub replica: Option<ReplicaId>,
     /// Incarnation for peer roles.
     pub incarnation: Option<ReplicaIncarnation>,
+    /// The node and incarnation a collector's certificate names (task-d172):
+    /// the voter it submits for, beside it. `None` for every other role,
+    /// and where no binder reads it. Kept apart from `replica`, which
+    /// names a peer the transport links to by it.
+    pub collector_of: Option<(ReplicaId, ReplicaIncarnation)>,
     /// Capabilities granted.
     pub capabilities: Vec<u16>,
 }
@@ -45,6 +50,16 @@ pub enum BindError {
     UnknownCertificate,
     /// The certificate is not entitled to the declared role.
     RoleNotAuthorized,
+    /// An observer's or learner's certificate names a committed voter's
+    /// node (design Section 10.1).
+    ///
+    /// Apart from every other refusal because no issuer that follows its
+    /// policy signs one: the node is a voter's, and until a prepared
+    /// transition names a staged learner's incarnation (task-d39), a
+    /// non-voter role for it means an issuer signed what it never should. The accepting
+    /// node counts it ([`crate::PeerTraffic::refused_voter_names`]) for
+    /// an operator to see; the peer learns only that it was refused.
+    NonVoterNamesVoter,
     /// The declared cluster is not the certificate's.
     ClusterMismatch,
     /// The declared domain is not one the certificate may reach.

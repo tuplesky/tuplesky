@@ -708,3 +708,53 @@ fn non_mutating_commands_plan_at_the_maximum_revision() {
         PlanError::CounterOverflow
     );
 }
+
+#[test]
+fn a_windowed_range_pages_below_its_rest_and_counts_from_the_window() {
+    // The builder loaded `a` and `b` of a range holding five live keys
+    // (#390): a page of two is answered from them with the window's
+    // count, and a page that would reach past them is the builder's
+    // error, never a short page.
+    let mut current = BTreeMap::new();
+    current.insert(b"a".to_vec(), entry_at(b"1", 1));
+    current.insert(b"b".to_vec(), entry_at(b"2", 1));
+    let mut v = view(&current, 1, 1);
+    let range = KeyRange::interval(b"a".to_vec(), b"z".to_vec());
+    v.windows.push(coord_state::RangeWindow {
+        revision: None,
+        range: range.clone(),
+        rest: b"c".to_vec(),
+        count: 5,
+    });
+    let read = |limit, count_only| {
+        req(CanonicalOperation::Range(RangeOp {
+            range: range.clone(),
+            revision: None,
+            limit,
+            keys_only: false,
+            count_only,
+        }))
+    };
+    let p = plan(&read(2, false), &v, &PlanLimits::default()).unwrap();
+    let Outcome::Range { items, count, more } = p.response.outcome else {
+        panic!("not a range result");
+    };
+    assert_eq!((count, more), (5, true));
+    assert_eq!(
+        items.iter().map(|i| i.key.clone()).collect::<Vec<_>>(),
+        vec![b"a".to_vec(), b"b".to_vec()]
+    );
+    let p = plan(&read(0, true), &v, &PlanLimits::default()).unwrap();
+    assert!(matches!(
+        p.response.outcome,
+        Outcome::Range {
+            count: 5,
+            more: false,
+            ..
+        }
+    ));
+    assert_eq!(
+        plan(&read(3, false), &v, &PlanLimits::default()).unwrap_err(),
+        PlanError::ViewIncomplete
+    );
+}

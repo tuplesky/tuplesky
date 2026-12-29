@@ -4,12 +4,14 @@
 //! identifier order, each in unsigned key order through bounded pages, and
 //! decides per row whether it is common state at the boundary:
 //!
-//! * `payload_v1`: only commands present in `executed_v1` (an unexecuted
-//!   payload is post-boundary evidence the donor supplies separately);
-//! * `kv_history_v1`: for every key, the newest version at or below the
-//!   replicated retention floor plus every newer version (what local
-//!   garbage collection converges to, whatever its progress);
-//! * `events_v1`: only revisions at or above the floor;
+//! * `payload_v1` and `execution_v1`: keyed by position (task-d113, step
+//!   2), every row at or below the boundary; `payload_v1` holds executed
+//!   commands' payloads only (an unexecuted payload is pending in the
+//!   node-private `pending_payload_v1`, post-boundary evidence the donor
+//!   supplies separately);
+//! * `events_v1`: every revision at or above the floor and, below it,
+//!   each key's newest put at or below the floor (task-d105: the version a
+//!   read at the floor finds, which the key index is rebuilt from);
 //! * every other common collection: every row.
 //!
 //! Rows past the boundary (an executed or retry record above the
@@ -23,14 +25,15 @@
 //! successful export is one that can actually be transmitted.
 
 use std::fmt;
+use std::time::Instant;
 
 use coord_storage::codecs;
 use coord_storage::lowering::DurableMeta;
-use coord_store_api::engine::{EngineError, OrderedRead, ScanRequest};
+use coord_store_api::engine::{EngineError, ErrorClass, OrderedRead, ScanRequest};
 use coord_store_api::registry::{Collection, meta_fields};
 use coord_types::ids::{ClusterId, DomainId, KvRevision};
-use coord_types::ordered_key;
 
+use crate::maintain::Bounded;
 use crate::manifest::{
     CHUNK_TARGET_BYTES, CheckpointBoundary, ChunkDescriptorV1, ChunkV1, CollectionSummaryV1,
     MAX_CHUNKS, MAX_ROW_KEY_BYTES, MAX_ROW_VALUE_BYTES, RowV1, SHARED_CHECKPOINT_FORMAT_V1,
@@ -135,6 +138,8 @@ fn fence<V: OrderedRead>(view: &V) -> Result<Fence, EngineError> {
 struct ChunkWriter {
     target: usize,
     max_chunks: usize,
+    /// Whether closed chunks are kept, or only described (a root alone).
+    keep: bool,
     current: Vec<RowV1>,
     current_bytes: usize,
     chunks: Vec<ChunkV1>,
@@ -156,12 +161,13 @@ impl ChunkWriter {
         if self.current.is_empty() {
             return Ok(());
         }
-        if self.chunks.len() >= self.max_chunks {
+        if self.descriptors.len() >= self.max_chunks {
             return Err(ExportError::TooManyChunks);
         }
         let rows = std::mem::take(&mut self.current);
         self.current_bytes = 0;
-        let ordinal = self.chunks.len() as u32;
+        let ordinal =
+            u32::try_from(self.descriptors.len()).map_err(|_| ExportError::TooManyChunks)?;
         let chunk = ChunkV1 { ordinal, rows };
         let encoded = chunk.encode().map_err(|_| ExportError::RowTooLarge {
             collection: chunk.rows[0].collection,
@@ -176,16 +182,11 @@ impl ChunkWriter {
             last: (last.collection, last.key.clone()),
             digest: ChunkV1::digest_of(&encoded),
         });
-        self.chunks.push(chunk);
+        if self.keep {
+            self.chunks.push(chunk);
+        }
         Ok(())
     }
-}
-
-/// Per-collection canonical filter state.
-struct HistoryState {
-    group: Option<(Vec<u8>, Vec<u8>)>,
-    /// The newest version at or below the floor seen for `group`.
-    below: Option<RowV1>,
 }
 
 fn corrupt(collection: Collection) -> ExportError {
@@ -200,11 +201,104 @@ fn beyond(collection: Collection) -> ExportError {
     }
 }
 
+/// The key and value bytes of every row in the collections an export
+/// reads, counted until they pass `stop_above`: a result above it is how
+/// far the count got, not the whole.
+///
+/// Every row counts, a payload not yet executed as well, so the count is
+/// never less than what an export of the same view would carry; stopping
+/// early bounds its cost by `stop_above` rather than by the state.
+pub fn common_state_bytes<V: OrderedRead>(
+    view: &V,
+    stop_above: u64,
+    limits: &ExportLimits,
+) -> Result<u64, ExportError> {
+    let mut bytes = 0u64;
+    for collection in Collection::ALL {
+        if !collection.in_common_hash() {
+            continue;
+        }
+        let mut request = ScanRequest::all(limits.page_rows, limits.page_bytes);
+        loop {
+            let page = view.scan_page(collection.id(), &request)?;
+            for row in &page.rows {
+                bytes += (row.key.len() + row.value.len()) as u64;
+            }
+            if bytes > stop_above {
+                return Ok(bytes);
+            }
+            match page.rows.last() {
+                Some(last) if !page.exhausted => request.resume_after = Some(last.key.clone()),
+                _ => break,
+            }
+        }
+    }
+    Ok(bytes)
+}
+
 /// Export the common state of `view` at its closed boundary.
 pub fn export_shared<V: OrderedRead>(
     view: &V,
     origin: CheckpointOrigin,
     limits: &ExportLimits,
+) -> Result<SharedCheckpointV1, ExportError> {
+    let max_chunks = limits.max_chunks.clamp(1, MAX_CHUNKS);
+    let checkpoint = walk(view, origin, limits, max_chunks, true)?;
+    // The manifest is carried whole in one snapshot frame, so an export
+    // whose descriptors outgrow that frame has not succeeded: it would
+    // hand back an artifact that verifies and cannot be sent. Chunk count
+    // alone cannot decide this, because each descriptor also carries the
+    // chunk's first and last key, so the encoded manifest is measured.
+    if checkpoint.manifest.encode().is_err() {
+        return Err(ExportError::ManifestTooLarge);
+    }
+    Ok(checkpoint)
+}
+
+/// The digest of a domain's common state at one position (task-d152).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StateRoot {
+    /// The boundary the state is closed at.
+    pub boundary: CheckpointBoundary,
+    /// Rows the root covers.
+    pub rows: u64,
+    /// The root a shared checkpoint of the same view has.
+    pub root: coord_types::identity::Digest32,
+}
+
+/// The root [`export_shared`] would give `view`'s common state, without
+/// keeping the state: one chunk's rows are held at a time, and neither the
+/// chunk count nor the manifest's frame bounds it, since nothing is sent.
+/// What grows with the state is a descriptor a chunk and, above a retention
+/// floor of zero, the export's index of the versions at or below the floor.
+///
+/// Replicas that executed the same commands have equal roots at equal
+/// boundaries. Roots at different boundaries say nothing about each other.
+/// A read after `deadline` fails, so the walk ends within a page of it and
+/// the view is not held longer.
+pub fn state_root<V: OrderedRead>(
+    view: &V,
+    origin: CheckpointOrigin,
+    limits: &ExportLimits,
+    deadline: Option<Instant>,
+) -> Result<StateRoot, ExportError> {
+    let bounded = Bounded::new(view, deadline);
+    let manifest = walk(&bounded, origin, limits, usize::MAX, false)?.manifest;
+    Ok(StateRoot {
+        boundary: manifest.boundary,
+        rows: manifest.rows(),
+        root: manifest.root,
+    })
+}
+
+/// The traversal both share: every common row in canonical order, chunked
+/// and described, the chunks themselves only where `keep`.
+fn walk<V: OrderedRead>(
+    view: &V,
+    origin: CheckpointOrigin,
+    limits: &ExportLimits,
+    max_chunks: usize,
+    keep: bool,
 ) -> Result<SharedCheckpointV1, ExportError> {
     let fence_before = fence(view)?;
     let meta = DurableMeta::read(view)?;
@@ -216,7 +310,8 @@ pub fn export_shared<V: OrderedRead>(
     };
     let mut writer = ChunkWriter {
         target: limits.chunk_target_bytes.max(1),
-        max_chunks: limits.max_chunks.clamp(1, MAX_CHUNKS),
+        max_chunks,
+        keep,
         current: Vec::new(),
         current_bytes: 0,
         chunks: Vec::new(),
@@ -249,14 +344,6 @@ pub fn export_shared<V: OrderedRead>(
         root: coord_types::identity::Digest32([0; 32]),
     };
     manifest.root = manifest.compute_root();
-    // The manifest is carried whole in one snapshot frame, so an export
-    // whose descriptors outgrow that frame has not succeeded: it would
-    // hand back an artifact that verifies and cannot be sent. Chunk count
-    // alone cannot decide this, because each descriptor also carries the
-    // chunk's first and last key, so the encoded manifest is measured.
-    if manifest.encode().is_err() {
-        return Err(ExportError::ManifestTooLarge);
-    }
     Ok(SharedCheckpointV1 {
         manifest,
         chunks: writer.chunks,
@@ -273,9 +360,21 @@ fn traverse<V: OrderedRead>(
 ) -> Result<(u64, u64), ExportError> {
     let id = collection.id();
     let mut request = ScanRequest::all(limits.page_rows, limits.page_bytes);
-    let mut history = HistoryState {
-        group: None,
-        below: None,
+    // Below the floor, the event rows kept are each key's newest put at or
+    // below it (task-d105): found through a key index of this view's own
+    // event rows at or below the floor, built once for the traversal. A row
+    // that does not decode there is the same corruption the traversal
+    // reports for it.
+    let index = if collection == Collection::EventsV1 {
+        Some(
+            coord_storage::kv_index::KvIndex::build_at_or_below(view, boundary.retention_floor)
+                .map_err(|e| match e.class {
+                    ErrorClass::Corrupt => corrupt(collection),
+                    _ => ExportError::Engine(e),
+                })?,
+        )
+    } else {
+        None
     };
     let mut rows = 0u64;
     let mut bytes = 0u64;
@@ -298,15 +397,26 @@ fn traverse<V: OrderedRead>(
                 value: engine_row.value.clone(),
             };
             match collection {
+                // Keyed by position since task-d113's step 2, and only an
+                // executed command's: a payload not yet executed is pending
+                // in the node-private `pending_payload_v1`.
                 Collection::PayloadV1 => {
-                    // Only executed commands are closed state.
-                    if view.get(Collection::ExecutedV1.id(), &row.key)?.is_some() {
-                        include(row, writer)?;
+                    let position =
+                        codecs::position_of(&row.key).map_err(|_| corrupt(collection))?;
+                    if position > boundary.execution_position {
+                        return Err(beyond(collection));
                     }
+                    include(row, writer)?;
                 }
-                Collection::ExecutedV1 => {
-                    let record =
-                        codecs::decode_executed(&row.value).map_err(|_| corrupt(collection))?;
+                Collection::ExecutionV1 => {
+                    let position =
+                        codecs::position_of(&row.key).map_err(|_| corrupt(collection))?;
+                    let record = codecs::decode_execution(&row.value)
+                        .map_err(|_| corrupt(collection))?
+                        .executed;
+                    if record.position != position {
+                        return Err(corrupt(collection));
+                    }
                     if record.position > boundary.execution_position {
                         return Err(beyond(collection));
                     }
@@ -339,38 +449,20 @@ fn traverse<V: OrderedRead>(
                     }
                     include(row, writer)?;
                 }
-                Collection::KvHistoryV1 => {
-                    let decoded =
-                        ordered_key::decode_history(&row.key).map_err(|_| corrupt(collection))?;
-                    let revision = decoded.revision.ok_or_else(|| corrupt(collection))?;
-                    if revision > boundary.kv_revision {
-                        return Err(beyond(collection));
-                    }
-                    let group = (decoded.namespace.as_bytes().to_vec(), decoded.key);
-                    if history.group.as_ref() != Some(&group) {
-                        if let Some(kept) = history.below.take() {
-                            include(kept, writer)?;
-                        }
-                        history.group = Some(group);
-                    }
-                    if revision <= boundary.retention_floor {
-                        // Ascending revisions: the last one at or below the
-                        // floor is the newest.
-                        history.below = Some(row);
-                    } else {
-                        if let Some(kept) = history.below.take() {
-                            include(kept, writer)?;
-                        }
-                        include(row, writer)?;
-                    }
-                }
                 Collection::EventsV1 => {
                     let (revision, _) =
                         codecs::decode_event_key(&row.key).map_err(|_| corrupt(collection))?;
                     if revision > boundary.kv_revision {
                         return Err(beyond(collection));
                     }
-                    if revision >= boundary.retention_floor || revision == KvRevision::ZERO {
+                    let kept = revision >= boundary.retention_floor
+                        || revision == KvRevision::ZERO
+                        || index
+                            .as_ref()
+                            .expect("built for events")
+                            .keeps_below_floor(&row.key, &row.value, boundary.retention_floor)
+                            .map_err(|_| corrupt(collection))?;
+                    if kept {
                         include(row, writer)?;
                     }
                 }
@@ -390,9 +482,6 @@ fn traverse<V: OrderedRead>(
                 .into());
             }
         }
-    }
-    if let Some(kept) = history.below.take() {
-        include(kept, writer)?;
     }
     Ok((rows, bytes))
 }

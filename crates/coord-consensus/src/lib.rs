@@ -111,31 +111,59 @@
 //!   consult, and no path from a fence back to `Stable`.
 //! * [`rows`], [`messages`]: the promise, payload, dependency and proposal
 //!   rows and the postcard-encoded protocol messages of this increment.
+#![cfg_attr(kani, feature(const_type_name))]
 #![forbid(unsafe_code)]
 #![no_std]
 #![warn(missing_docs)]
+#![cfg_attr(verus_keep_ghost, feature(proc_macro_hygiene))]
 extern crate alloc;
+
+/// A closure with its contract, which only Verus reads: a `verus_spec`
+/// attribute on an expression, which stable Rust does not take.
+#[cfg(not(verus_keep_ghost))]
+macro_rules! specified {
+    (($($spec:tt)*) $($closure:tt)*) => { $($closure)* };
+}
+#[cfg(verus_keep_ghost)]
+macro_rules! specified {
+    (($($spec:tt)*) $($closure:tt)*) => { #[verus_spec($($spec)*)] $($closure)* };
+}
 
 pub mod ballot;
 pub mod campaign;
+pub mod catch_up;
 pub mod commands;
+pub mod digest;
 pub mod feature;
 pub mod floor;
 pub mod follower;
+mod forgetting;
 pub mod graph;
 pub mod handoff;
+#[cfg(kani)]
+mod harnesses;
+mod index;
 pub mod leader;
 pub mod learner;
+#[cfg(verus_keep_ghost)]
+mod link;
 pub mod messages;
+mod nothing;
 pub mod phase;
 pub mod publication;
 pub mod quorum;
 pub mod recovery;
 pub mod replay;
+mod reporting;
 pub mod role;
 pub mod rows;
 pub mod speculation;
+mod submission;
 pub mod summary;
+#[cfg(verus_keep_ghost)]
+mod system;
+#[cfg(verus_keep_ghost)]
+pub mod trusted;
 pub mod vote;
 
 pub use ballot::{
@@ -143,53 +171,72 @@ pub use ballot::{
     PromiseRejection, ReplicaRole, SealEffects, SealRejection, SyncRejection,
 };
 pub use campaign::Campaign;
-pub use commands::{CommandRecord, CommandTable, InitError, Initialized, RetireError};
+pub use catch_up::{CatchUpDivergence, CatchUpPaths, DonorExecution, OwnExecution};
+pub use commands::{
+    CommandRecord, CommandTable, InitError, Initialized, NOTHING_ADMISSION, RECOVERY_RESERVE_PARTS,
+    RelayRoom, RetireError, TableWait, TableWaits, is_nothing,
+};
 pub use floor::{
     ActivatedFloor, ActivationError, Discovered, FenceVerdict, FloorCandidate, FloorConflict,
     FloorInstall, FloorLedger, Readiness, ReadinessError, ReadinessLedger, activate, discover,
 };
 pub use follower::{
-    Follower, FollowerConfig, FollowerRejection, HELD_PROPOSAL_SLACK, HeldProposal,
+    COMMIT_ROWS_BATCH_BYTES, COMMIT_ROWS_BATCH_UPDATES, FRAME_BATCH_BYTES, FRAME_BATCH_UPDATES,
+    Follower, FollowerConfig, FollowerRejection, HELD_PROPOSAL_SLACK, HeldProposal, LearnPasses,
+    MAX_KEPT_RELAYED_BYTES, RelayTaken, UnreportedDrops, kept_relayed_size,
 };
 pub use graph::{
-    Closure, ClosureCursor, ClosureProgress, PathLog, chain, combined_path, empty_path,
+    Closure, ClosureCursor, ClosureProgress, PathLog, Position, anchored_path, chain,
+    combined_path, demoted_path, empty_path,
 };
 pub use handoff::{
     ActivationCertificate, CancellationCertificate, Evidence, HandoffError, InstallRecord,
     SealCertificate, Stage, Stance, StanceError, StanceLedger, StanceRecord, TerminalCertificate,
     TerminalReport, TerminalReportError, Transition, cancel, resume, seal, select_terminal,
 };
+pub use index::{keep_in_map, same_key};
 pub use leader::{
     CONSERVATIVE_KEY, FenceReason, Leader, LeaderConfig, MAX_PROPOSAL_ATTEMPTS, Proposal,
-    REPROPOSE_BATCH, RESEND_PER_VOTER, Rejection,
+    REPROPOSE_BATCH, RESEND_BACKOFF_CAP, RESEND_HANDOFF_CALLS, RESEND_INTERVAL_CAP,
+    RESEND_LATENCY_SAMPLES, RESEND_PER_VOTER, Rejection, ResendCounts, SentBytes,
 };
 pub use learner::{AppliedOutcome, LearnError, Learner, LearningMode};
 pub use messages::{
-    MAX_PAYLOAD_TRANSFER, MAX_PROPOSAL_ASK, PathAnchors, ProtocolMessage, is_payload_transfer,
+    CatchUpEntry, FeatureRecord, FramedProposal, MAX_CATCH_UP_BYTES, MAX_CATCH_UP_COMMANDS,
+    MAX_PAYLOAD_TRANSFER, MAX_PROPOSAL_ASK, MAX_PROPOSAL_FRAME_BYTES, PathAnchors, ProtocolMessage,
+    SubmissionRefusal, is_payload_transfer,
 };
 pub use phase::{GuardViolation, Phase, guard_accept, guard_commit, guard_execute};
 pub use publication::{DurableRecord, Publication};
 pub use quorum::{BallotConfiguration, ConfigurationError, EpochVoters, FastQuorumClass};
-pub use recovery::{RecoveryError, RecoveryReport, ReportEntry, SyncDecision, SyncEntry, select};
+pub use recovery::{
+    CandidateDecisions, CountedStore, ExecutedFacts, MAX_REPORT_ENTRIES, MAX_TABLE_CAPACITY,
+    RecoveryError, RecoveryReport, ReportEntry, SelectionRules, SyncDecision, SyncEntry,
+    entry_order, max_report_entries, select, select_decided, select_from, select_ruled,
+    select_with,
+};
 pub use replay::{MAX_EVIDENCE_REPAIRS, ReplayRefusal};
-pub use role::{PendingReport, RecoveredState};
+pub use role::{PendingReport, RecoveredState, ServedRefusal};
 pub use rows::{
     PayloadRecordV1, PromiseRecordV1, ProposalRecordV1, SYNC_KIND, SYNC_SCHEMA_VERSION,
-    SealRecordV1, SyncRecordV1, decode_dependency, decode_payload, decode_promise, decode_proposal,
-    decode_seal, decode_sync, dependency_key, dependency_update, encode_dependency, encode_payload,
-    encode_promise, encode_proposal, encode_seal, encode_sync, payload_key, payload_update,
-    promise_key, promise_update, proposal_key, proposal_update, seal_key, seal_update, sync_key,
-    sync_update,
+    SealRecordV1, SyncRecordV1, bounded_sync_update, decode_dependency, decode_payload,
+    decode_promise, decode_proposal, decode_seal, decode_sync, dependency_delete, dependency_key,
+    dependency_update, encode_dependency, encode_payload, encode_promise, encode_proposal,
+    encode_seal, encode_sync, payload_delete, payload_key, payload_update, promise_key,
+    promise_update, proposal_key, proposal_update, seal_key, seal_update, sync_key, sync_update,
 };
 pub use speculation::{
-    DEFAULT_SPECULATION_BOUND, ReleaseGate, Speculation, SpeculationMismatch, SpeculationRequest,
-    TentativeOutcome,
+    DEFAULT_SPECULATION_BOUND, Speculation, SpeculationMismatch, SpeculationRequest,
+    TentativeOutcome, release_prefix,
 };
 pub use summary::{
-    DurableLedger, MAX_PAGE_ENTRIES, MAX_REPORT_PAGES, PageError, ReportAssembler, ReportPage,
-    paginate,
+    DurableLedger, HistoryMaps, MAX_PAGE_ASK, MAX_PAGE_ENTRIES, MAX_REPORT_PAGES, PageError,
+    ReportAssembler, ReportPage, ServedReport, paginate,
 };
-pub use vote::{FastAck, Learned, SlowAck, Vote, VoteError, VoteSet};
+pub use vote::{
+    FastAck, FastPathCounts, Learned, LearnedBy, MissedFast, MissedLog, SlowAck, Vote, VoteError,
+    VoteSet,
+};
 
 /// Crate role marker used by the dependency-policy check.
 pub const CRATE_ROLE: &str = "core";
